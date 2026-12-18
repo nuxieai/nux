@@ -51,6 +51,16 @@ pub const PROP_DRAG_SOURCE_TRAVEL: u16 = 60047;
 pub const SWIPE_THRESHOLD_POINTS: f32 = 64.0;
 /// Fraction of finger movement applied past `SWIPE_THRESHOLD_POINTS`.
 pub const SWIPE_PAST_RESISTANCE: f32 = 0.2;
+/// Stillness window in seconds before pointer lift that zeros release velocity
+/// (matches Android `VelocityTracker` 40 ms assume-stopped horizon).
+pub const LIFT_STILL_S: f32 = 0.04;
+/// Default leading-edge inset in points for `TransitionDragMode::EdgeLeft`.
+pub const DEFAULT_EDGE_POP_INSET: f32 = 24.0;
+/// Property key on a route root box configuring interactive presentation drag mode:
+/// `0` = none, `1` = `ContentLeft`, `2` = `EdgeLeft`, `3` = `Down`; bit `8` (`0x100`) = RTL.
+pub const PROP_TRANSITION_DRAG_MODE: u16 = 62051;
+/// Property key on a route root box configuring interactive presentation drag travel in points.
+pub const PROP_TRANSITION_DRAG_TRAVEL: u16 = 62052;
 
 // ---------------------------------------------------------------------------
 // UIKit UIScrollView physics constants (traced to UIKitCore iOS 27.1 arm64)
@@ -747,6 +757,14 @@ impl AndroidEdgeEffect {
         self.velocity_px_s = velocity_dp_s * scale * ANDROID_EDGE_ON_ABSORB_VEL_ADJ;
     }
 
+    /// Hold an active receding stretch on `ACTION_DOWN` so touch catches it cleanly.
+    fn on_catch(&mut self) {
+        if self.state == AndroidEdgeState::Recede && self.distance > 0.0 {
+            self.velocity_px_s = 0.0;
+            self.state = AndroidEdgeState::Pull;
+        }
+    }
+
     /// Step the underdamped stretch spring (`EdgeEffect.updateSpring`).
     /// Returns `true` while the animation is still active.
     fn step(&mut self, dt_s: f64, extent_dp: f64, pixel_scale: f64) -> bool {
@@ -1304,13 +1322,111 @@ pub struct SwipeReport {
 /// 1:1 up to 64 points, then 0.2x past 64 points.
 #[inline]
 pub fn held_displacement(delta: f32) -> f32 {
-    let mag = delta.abs();
-    if mag <= SWIPE_THRESHOLD_POINTS {
-        delta
+    rubberband_displacement(0.0, delta, SWIPE_THRESHOLD_POINTS, SWIPE_PAST_RESISTANCE)
+}
+
+/// Inverse-resistance rubberband displacement when re-catching a moving element
+/// from `base` and dragging by `delta` with threshold `knee` and slope `resistance`.
+///
+/// If `|base| > knee`, inverts the resistance curve first so catching a bouncing
+/// sheet/card past the knee produces zero visual jump.
+#[inline]
+pub fn rubberband_displacement(base: f32, delta: f32, knee: f32, resistance: f32) -> f32 {
+    let k = knee.max(0.0);
+    let r = resistance.clamp(1e-4, 1.0);
+    let raw_base = if base.abs() <= k {
+        base
     } else {
-        delta.signum()
-            * (SWIPE_THRESHOLD_POINTS + SWIPE_PAST_RESISTANCE * (mag - SWIPE_THRESHOLD_POINTS))
+        base.signum() * (k + (base.abs() - k) / r)
+    };
+    let raw = raw_base + delta;
+    let mag = raw.abs();
+    if mag <= k {
+        raw
+    } else {
+        raw.signum() * (k + r * (mag - k))
     }
+}
+
+/// Convenience inverse-resistance swipe displacement using `SWIPE_THRESHOLD_POINTS`
+/// (`64pt`) and `SWIPE_PAST_RESISTANCE` (`0.2`).
+#[inline]
+pub fn swipe_displacement(base: f32, delta: f32) -> f32 {
+    rubberband_displacement(base, delta, SWIPE_THRESHOLD_POINTS, SWIPE_PAST_RESISTANCE)
+}
+
+/// Interactive route presentation drag mode registered on a route root box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TransitionDragMode {
+    #[default]
+    None = 0,
+    /// Full-width horizontal swipe back (iOS 26 style), yielding to inner horizontal scrollers with room.
+    ContentLeft = 1,
+    /// Leading-edge-only horizontal swipe back, overriding inner horizontal scrollers.
+    EdgeLeft = 2,
+    /// Downward drag-to-dismiss, yielding to vertical scrollers until at top (`offset_y <= 0`).
+    Down = 3,
+}
+
+impl TransitionDragMode {
+    #[inline]
+    pub fn decode_property(raw: u32) -> (Self, bool) {
+        let rtl = (raw & 0x100) != 0;
+        let mode = match raw & 0xFF {
+            1 => Self::ContentLeft,
+            2 => Self::EdgeLeft,
+            3 => Self::Down,
+            _ => Self::None,
+        };
+        (mode, rtl)
+    }
+}
+
+/// Configuration for an engine-owned interactive presentation drag constraint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransitionDragConfig {
+    pub mode: TransitionDragMode,
+    /// Travel distance in points corresponding to `1.0` full presentation scrub (0 = auto from viewport).
+    pub travel: f32,
+    pub rtl: bool,
+}
+
+impl Default for TransitionDragConfig {
+    fn default() -> Self {
+        Self {
+            mode: TransitionDragMode::None,
+            travel: 0.0,
+            rtl: false,
+        }
+    }
+}
+
+/// Lifecycle phase of an engine-claimed interactive presentation drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PresentationDragPhase {
+    Begin = 0,
+    Scrub = 1,
+    Release = 2,
+    Cancel = 3,
+}
+
+/// Interactive presentation drag report emitted by `InputTable` / `EnginePlayer::step`.
+///
+/// `progress` is in presentation convention: `1.0` = top route fully presented,
+/// `0.0` = top route fully dismissed/away (may rubberband slightly outside `[0.0, 1.0]`).
+/// `velocity` is in progress units per second (negative = moving toward dismiss `0.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentationDragReport {
+    pub node: NodeIdx,
+    /// Object identity captured when the presentation drag emitted, before any
+    /// same-step driver rounds can drop `node`.
+    pub object: Option<ObjectRef>,
+    pub phase: PresentationDragPhase,
+    pub progress: f32,
+    pub velocity: f32,
+    pub commit: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1626,13 +1742,15 @@ impl ScrollEntry {
     }
 
     /// Whether this scroller currently has any autonomous motion in flight
-    /// (inertia, bounce-back, animated reveal, or child snap) that a touch down catches.
+    /// (inertia, bounce-back, Android edge stretch, animated reveal, or child snap)
+    /// that a touch down catches.
     #[inline]
     pub fn is_moving(&self) -> bool {
         self.is_decelerating
             || self.reveal.is_some()
             || self.snap_target_x.is_some()
             || self.snap_target_y.is_some()
+            || self.has_active_android_edge()
     }
 
     /// Destination scroll offset along X (in-flight reveal target when animating).
@@ -1687,6 +1805,10 @@ impl ScrollEntry {
         self.snap_target_x = None;
         self.snap_target_y = None;
         self.reveal = None;
+        self.edge_left.on_catch();
+        self.edge_right.on_catch();
+        self.edge_top.on_catch();
+        self.edge_bottom.on_catch();
     }
 
     /// Resume elastic bounce-back (iOS) or release held edge stretch (Android)

@@ -63,6 +63,11 @@ pub const PROP_PROP_TRANSITION_INTERP_ID: u16 = 60036;
 pub const PROP_PROP_TRANSITION_REDUCIBLE: u16 = 60037;
 pub const PROP_PROP_TRANSITION_END_EVENT: u16 = 60051;
 pub const PROP_SM_LAYER_BLEND_MODE: u16 = 60052;
+/// Follow axis selector for route presentation progress (`0` = Y, `1` = X, `2` = Presentation).
+pub const FOLLOW_AXIS_PRESENTATION: u8 = 2;
+/// Per-node presentation progress property (`0.0` away -> `1.0` resting on top),
+/// sampled by `AnimationFollow` bindings with `FOLLOW_AXIS_PRESENTATION`.
+pub const PROP_PRESENTATION_PROGRESS: u16 = 62050;
 pub const PROP_SM_LAYER_MIX_VALUE: u16 = 60053;
 pub const PROP_SM_LAYER_MIX_INPUT_ID: u16 = 60054;
 pub const PROP_TRANSITION_IS_HOLD: u16 = 60023;
@@ -715,6 +720,16 @@ impl TransitionValue {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SpringIvpState {
+    omega0: f64,
+    zeta: f64,
+    x0: f64,
+    v0: f64,
+    target: f64,
+    rest_time: f64,
+}
+
 #[derive(Clone, Debug)]
 struct RunningPropertyTransition {
     target: NodeIdx,
@@ -727,6 +742,7 @@ struct RunningPropertyTransition {
     delay: f32,
     duration: f32,
     interp: Option<InterpolatorDef>,
+    spring_ivp: Option<SpringIvpState>,
     reducible: bool,
     end_event: Option<String>,
 }
@@ -751,9 +767,65 @@ impl RunningPropertyTransition {
     }
 
     fn current_value(&self) -> TransitionValue {
+        let active = self.elapsed - self.delay;
+        if active < 0.0 {
+            return self.start;
+        }
+        if let Some(ivp) = self.spring_ivp {
+            let (x, _) = spring_eval_ivp(ivp.omega0, ivp.zeta, ivp.x0, ivp.v0, active as f64);
+            return TransitionValue::Number((ivp.target + x) as f32);
+        }
         match self.progress_at(self.elapsed) {
             None => self.start,
             Some(f) => self.start.lerp(self.end, self.output(f)),
+        }
+    }
+
+    fn current_number_velocity(&self) -> f64 {
+        let active = self.elapsed - self.delay;
+        if active < 0.0 {
+            return 0.0;
+        }
+        if let Some(ivp) = self.spring_ivp {
+            return spring_eval_ivp(ivp.omega0, ivp.zeta, ivp.x0, ivp.v0, active as f64).1;
+        }
+        let (TransitionValue::Number(a), TransitionValue::Number(b)) = (self.start, self.end)
+        else {
+            return 0.0;
+        };
+        let span = (b as f64) - (a as f64);
+        if span.abs() <= 1e-9 {
+            return 0.0;
+        }
+        match self.interp {
+            Some(InterpolatorDef::Spring {
+                bounce,
+                stiffness,
+                damping,
+                mass,
+            }) => {
+                let (w, z) = if stiffness > 0.0 {
+                    spring_params_from_physics(stiffness, damping, mass)
+                } else {
+                    spring_params_from_bounce(self.duration.max(1e-4) as f64, bounce as f64)
+                };
+                // x(t) = (a - b) * normalized_x(t) => v(t) = -span * normalized_v(t)
+                let (_, v_norm) = spring_eval_ivp(w, z, 1.0, 0.0, active as f64);
+                -span * v_norm
+            }
+            _ => {
+                // Finite-difference fallback for non-spring transitions retargeting into a spring.
+                let dt = 1e-3f32;
+                let t0 = (self.elapsed - dt).max(self.delay);
+                let t1 = (self.elapsed + dt).min(self.delay + self.duration);
+                let h = (t1 - t0) as f64;
+                if h <= 1e-6 {
+                    return 0.0;
+                }
+                let f0 = self.progress_at(t0).map_or(0.0, |f| self.output(f)) as f64;
+                let f1 = self.progress_at(t1).map_or(1.0, |f| self.output(f)) as f64;
+                span * (f1 - f0) / h
+            }
         }
     }
 
@@ -761,6 +833,9 @@ impl RunningPropertyTransition {
         let active = self.elapsed - self.delay;
         if active < 0.0 {
             return false;
+        }
+        if let Some(ivp) = self.spring_ivp {
+            return active as f64 >= ivp.rest_time;
         }
         match self.interp {
             Some(InterpolatorDef::Spring {
@@ -966,25 +1041,51 @@ impl MotionTable {
             if !pm.alive || pm.asleep {
                 continue;
             }
-            let PlayingKind::Animation {
-                def_idx,
-                direction,
-                finished,
-                exit_element,
-                ..
-            } = pm.kind
-            else {
-                continue;
+            let (def_idx, reverse_end) = match pm.kind {
+                PlayingKind::Animation {
+                    def_idx,
+                    direction,
+                    finished,
+                    exit_element,
+                    ..
+                } => {
+                    if finished || exit_element.is_some() {
+                        continue;
+                    }
+                    let Some(anim) = self.animations.get(def_idx) else {
+                        continue;
+                    };
+                    if !anim.compiled
+                        || anim.loop_mode != LoopMode::OneShot
+                        || anim.follow.is_some()
+                    {
+                        continue;
+                    }
+                    (def_idx, direction < 0.0)
+                }
+                PlayingKind::Follow {
+                    def_idx, source, ..
+                } => {
+                    if source.is_none() {
+                        continue;
+                    }
+                    let Some(anim) = self.animations.get(def_idx) else {
+                        continue;
+                    };
+                    if !anim.compiled
+                        || anim
+                            .follow
+                            .is_none_or(|f| f.axis != FOLLOW_AXIS_PRESENTATION)
+                    {
+                        continue;
+                    }
+                    (def_idx, false)
+                }
+                PlayingKind::StateMachine { .. } => continue,
             };
-            if finished || exit_element.is_some() {
-                continue;
-            }
             let Some(anim) = self.animations.get(def_idx) else {
                 continue;
             };
-            if !anim.compiled || anim.loop_mode != LoopMode::OneShot || anim.follow.is_some() {
-                continue;
-            }
             for track in &anim.tracks {
                 if track.kind != TrackKind::Number || track.range.start >= track.range.end {
                     continue;
@@ -992,7 +1093,7 @@ impl MotionTable {
                 if pm.targets.get(track.slot as usize) != Some(&Some(target)) {
                     continue;
                 }
-                let end_idx = if direction < 0.0 {
+                let end_idx = if reverse_end {
                     track.range.start as usize
                 } else {
                     track.range.end.saturating_sub(1) as usize
@@ -1002,6 +1103,27 @@ impl MotionTable {
                 }
             }
         }
+    }
+
+    /// Whether any active `AnimationFollow` binds to `FOLLOW_AXIS_PRESENTATION`.
+    #[inline]
+    pub fn has_active_presentation_follows(&self) -> bool {
+        self.playing.iter().any(|m| {
+            m.alive
+                && !m.asleep
+                && matches!(
+                    m.kind,
+                    PlayingKind::Follow {
+                        def_idx,
+                        source: Some(_),
+                        ..
+                    } if self.animations.get(def_idx).is_some_and(|a| {
+                        a.compiled
+                            && a.follow
+                                .is_some_and(|f| f.axis == FOLLOW_AXIS_PRESENTATION)
+                    })
+                )
+        })
     }
 
     #[inline]
@@ -1453,6 +1575,7 @@ impl MotionTable {
                 self.running_prop_transitions.swap_remove(pos);
                 return None;
             }
+            let live_vel = existing.current_number_velocity();
             let (reversing_start, shortening) = if existing.reversing_start == new_value {
                 let out = existing
                     .progress_at(existing.elapsed)
@@ -1463,6 +1586,40 @@ impl MotionTable {
                 (existing.end, s)
             } else {
                 (shown, 1.0)
+            };
+            let next_duration = if is_physics_spring {
+                duration
+            } else {
+                duration * shortening
+            };
+            let spring_ivp = match (interp, shown, new_value) {
+                (
+                    Some(InterpolatorDef::Spring {
+                        bounce,
+                        stiffness,
+                        damping,
+                        mass,
+                    }),
+                    TransitionValue::Number(cur),
+                    TransitionValue::Number(dst),
+                ) if live_vel.abs() > 1e-6 => {
+                    let (w, z) = if stiffness > 0.0 {
+                        spring_params_from_physics(stiffness, damping, mass)
+                    } else {
+                        spring_params_from_bounce(next_duration.max(1e-4) as f64, bounce as f64)
+                    };
+                    let x0 = (cur as f64) - (dst as f64);
+                    let rest_time = spring_ivp_rest_time(w, z, x0, live_vel);
+                    Some(SpringIvpState {
+                        omega0: w,
+                        zeta: z,
+                        x0,
+                        v0: live_vel,
+                        target: dst as f64,
+                        rest_time,
+                    })
+                }
+                _ => None,
             };
             let next = RunningPropertyTransition {
                 target,
@@ -1477,12 +1634,9 @@ impl MotionTable {
                 } else {
                     spec.delay
                 },
-                duration: if is_physics_spring {
-                    duration
-                } else {
-                    duration * shortening
-                },
+                duration: spring_ivp.map_or(next_duration, |ivp| ivp.rest_time as f32),
                 interp,
+                spring_ivp,
                 reducible: spec.reducible,
                 end_event: spec.end_event.clone(),
             };
@@ -1505,6 +1659,7 @@ impl MotionTable {
             delay: spec.delay,
             duration,
             interp,
+            spring_ivp: None,
             reducible: spec.reducible,
             end_event: spec.end_event,
         };
@@ -1554,7 +1709,10 @@ impl MotionTable {
             if !playing.alive || playing.asleep {
                 continue;
             }
-            let PlayingKind::StateMachine { def_idx, layers, .. } = &playing.kind else {
+            let PlayingKind::StateMachine {
+                def_idx, layers, ..
+            } = &playing.kind
+            else {
                 continue;
             };
             let machine_name = self
@@ -5163,30 +5321,171 @@ pub fn elastic_ease(easing: u8, amplitude: f32, period: f32, factor: f32) -> f32
 
 const SPRING_REST_TOLERANCE: f64 = 1e-3;
 const SPRING_CRITICAL_REST: f64 = 9.233_413_476_451_586;
+const SPRING_CRITICAL_EPS: f64 = 1e-4;
+pub const SPRING_MAX_SETTLE_S: f64 = 10.0;
 
-/// Exact 64-bit damped harmonic oscillator rest time (matches `spring_interpolator.rs`).
-pub fn spring_rest_time(stiffness: f32, damping: f32, mass: f32) -> f64 {
+/// Derive `(omega0, zeta)` from physics spring parameters `(stiffness, damping, mass)`.
+pub fn spring_params_from_physics(stiffness: f32, damping: f32, mass: f32) -> (f64, f64) {
     let k = (stiffness as f64).max(1e-6);
     let m = (mass as f64).max(1e-6);
     let c = (damping as f64).max(0.0);
     let w = (k / m).sqrt();
     let z = c / (2.0 * (k * m).sqrt());
+    (w, z)
+}
+
+/// Derive `(omega0, zeta)` from duration-and-bounce spring parameters matching `spring_evaluate`.
+pub fn spring_params_from_bounce(duration_sec: f64, bounce: f64) -> (f64, f64) {
+    let dur = duration_sec.max(1e-4);
+    let b = bounce.clamp(-0.999, 0.999);
+    let z = if b >= 0.0 {
+        (1.0 - b).clamp(1e-3, 1e3)
+    } else {
+        (1.0 / (1.0 + b)).clamp(1e-3, 1e3)
+    };
+    let w = oscillator_rest(1.0, z) / dur;
+    (w, z)
+}
+
+/// Analytical 3-regime damped harmonic oscillator IVP solver.
+///
+/// Solves `x'' + 2 * zeta * omega0 * x' + omega0^2 * x = 0` with initial
+/// displacement `x(0) = x0` and initial velocity `x'(0) = v0`, returning
+/// `(x(t), v(t))` at elapsed time `t >= 0` in seconds.
+pub fn spring_eval_ivp(omega0: f64, zeta: f64, x0: f64, v0: f64, t: f64) -> (f64, f64) {
+    if !t.is_finite() || t <= 0.0 || !omega0.is_finite() || omega0 <= 0.0 {
+        return (x0, v0);
+    }
+    let z = if zeta.is_finite() && zeta >= 0.0 {
+        zeta
+    } else {
+        1.0
+    };
+    if z < 1.0 - SPRING_CRITICAL_EPS {
+        // Underdamped: zeta < 1
+        let wd = omega0 * (1.0 - z * z).sqrt();
+        let a = x0;
+        let b = (v0 + z * omega0 * x0) / wd;
+        let decay = (-z * omega0 * t).exp();
+        let (sin_wt, cos_wt) = (wd * t).sin_cos();
+        let x = decay * (a * cos_wt + b * sin_wt);
+        let v = decay * ((b * wd - z * omega0 * a) * cos_wt - (a * wd + z * omega0 * b) * sin_wt);
+        (x, v)
+    } else if z > 1.0 + SPRING_CRITICAL_EPS {
+        // Overdamped: zeta > 1 (exp_m1-stabilized near zeta -> 1+)
+        let s = (z * z - 1.0).sqrt();
+        let r1 = omega0 / (z + s);
+        let gap = 2.0 * omega0 * s;
+        let r2 = r1 + gap;
+        let e1 = (-r1 * t).exp();
+        let em = (-gap * t).exp_m1();
+        let k = (r1 * x0 + v0) / gap;
+        let x = e1 * (x0 - k * em);
+        let v = e1 * (v0 + r2 * k * em);
+        (x, v)
+    } else {
+        // Critically damped: |zeta - 1| <= 1e-4
+        let a = x0;
+        let b = v0 + omega0 * x0;
+        let decay = (-omega0 * t).exp();
+        let x = decay * (a + b * t);
+        let v = decay * (v0 - omega0 * b * t);
+        (x, v)
+    }
+}
+
+/// Conservative rest time in seconds for an IVP damped harmonic oscillator
+/// to satisfy `|x(tau)| < 1e-3` and `|v(tau)| < 1e-3` for all `tau >= t`,
+/// bounded by [`SPRING_MAX_SETTLE_S`].
+pub fn spring_ivp_rest_time(omega0: f64, zeta: f64, x0: f64, v0: f64) -> f64 {
+    if x0.abs() < SPRING_REST_TOLERANCE && v0.abs() < SPRING_REST_TOLERANCE {
+        return 0.0;
+    }
+    if !omega0.is_finite() || omega0 <= 0.0 || !zeta.is_finite() || zeta <= 0.0 {
+        return SPRING_MAX_SETTLE_S;
+    }
+    let tol = SPRING_REST_TOLERANCE;
+    if zeta < 1.0 - SPRING_CRITICAL_EPS {
+        let wd = omega0 * (1.0 - zeta * zeta).sqrt();
+        let a = x0;
+        let b = (v0 + zeta * omega0 * x0) / wd;
+        let env_x = a.hypot(b);
+        let env_v = (b * wd - zeta * omega0 * a).hypot(a * wd + zeta * omega0 * b);
+        let m = env_x.max(env_v);
+        if m <= tol {
+            return 0.0;
+        }
+        ((m / tol).ln() / (zeta * omega0)).clamp(0.0, SPRING_MAX_SETTLE_S)
+    } else if zeta > 1.0 + SPRING_CRITICAL_EPS {
+        let s = (zeta * zeta - 1.0).sqrt();
+        let r1 = omega0 / (zeta + s);
+        let gap = 2.0 * omega0 * s;
+        let r2 = r1 + gap;
+        let c2 = -(r1 * x0 + v0) / gap;
+        let c1 = x0 - c2;
+        let env_at = |t: f64| -> f64 {
+            let e1 = (-r1 * t).exp();
+            let e2 = (-r2 * t).exp();
+            let bx = c1.abs() * e1 + c2.abs() * e2;
+            let bv = (r1 * c1.abs()) * e1 + (r2 * c2.abs()) * e2;
+            bx.max(bv)
+        };
+        if env_at(0.0) <= tol {
+            return 0.0;
+        }
+        let m = (c1.abs() + c2.abs()).max(r1 * c1.abs() + r2 * c2.abs());
+        let mut hi = ((m / tol).ln() / r1).clamp(0.0, SPRING_MAX_SETTLE_S);
+        let mut lo = 0.0;
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if env_at(mid) <= tol {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    } else {
+        let a = x0.abs();
+        let b = (v0 + omega0 * x0).abs();
+        let env_at = |t: f64| -> f64 {
+            let decay = (-omega0 * t).exp();
+            let bx = decay * (a + b * t);
+            let bv = decay * (v0.abs() + omega0 * b * t);
+            bx.max(bv)
+        };
+        if env_at(0.0) <= tol {
+            return 0.0;
+        }
+        // Find an upper bracket past the peak where env_at(hi) <= tol.
+        let mut hi = (1.0 / omega0).max(0.05);
+        while hi < SPRING_MAX_SETTLE_S && env_at(hi) > tol {
+            hi = (hi * 2.0).min(SPRING_MAX_SETTLE_S);
+        }
+        if env_at(hi) > tol {
+            return SPRING_MAX_SETTLE_S;
+        }
+        let mut lo = 0.0;
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if env_at(mid) <= tol {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    }
+}
+
+/// Exact 64-bit damped harmonic oscillator rest time (matches `spring_interpolator.rs`).
+pub fn spring_rest_time(stiffness: f32, damping: f32, mass: f32) -> f64 {
+    let (w, z) = spring_params_from_physics(stiffness, damping, mass);
     oscillator_rest(w, z)
 }
 
 fn oscillator_remaining(w: f64, z: f64, t: f64) -> f64 {
-    let below = 1.0 - z * z;
-    if z < 1.0 && below > 0.0 {
-        let wd = w * below.sqrt();
-        (-z * w * t).exp() * ((wd * t).cos() + z * w * (wd * t).sin() / wd)
-    } else if z > 1.0 && -below > 0.0 {
-        let s = (-below).sqrt();
-        let a = w / (z + s);
-        let gap = 2.0 * w * s;
-        (-a * t).exp() * (1.0 - a * (-gap * t).exp_m1() / gap)
-    } else {
-        (-w * t).exp() * (1.0 + w * t)
-    }
+    spring_eval_ivp(w, z, 1.0, 0.0, t).0
 }
 
 fn oscillator_rest(w: f64, z: f64) -> f64 {
@@ -5419,17 +5718,9 @@ mod tests {
         assert!(table.create_part(1, MotionPart::Animation, None));
         assert!(table.create_part(2, MotionPart::Animation, None));
         assert!(table.create_part(10, MotionPart::StateMachine, None));
-        assert!(table.set_part_property(
-            10,
-            PROP_ANIM_NAME,
-            BorrowedValue::Text("Card::animator")
-        ));
+        assert!(table.set_part_property(10, PROP_ANIM_NAME, BorrowedValue::Text("Card::animator")));
         assert!(table.create_part(11, MotionPart::SmLayer, Some(10)));
-        assert!(table.set_part_property(
-            11,
-            PROP_SM_COMPONENT_NAME,
-            BorrowedValue::Text("main"),
-        ));
+        assert!(table.set_part_property(11, PROP_SM_COMPONENT_NAME, BorrowedValue::Text("main"),));
         assert!(table.create_part(12, MotionPart::EntryState, Some(11)));
         assert!(table.create_part(13, MotionPart::AnyState, Some(11)));
         assert!(table.create_part(14, MotionPart::AnimState, Some(11)));
@@ -5461,5 +5752,114 @@ mod tests {
         assert_eq!(active[0].layer_index, 0);
         assert_eq!(active[0].layer_name, "main");
         assert_eq!(active[0].authored_state_index, Some(1));
+    }
+
+    #[test]
+    fn spring_ivp_three_regimes_match_boundary_and_derivative() {
+        let cases = [
+            // (omega0, zeta, x0, v0)
+            (18.0, 0.5, 1.0, -4.5),     // underdamped
+            (18.0, 1.0, 1.0, -4.5),     // critically damped
+            (18.0, 1.00005, 1.0, -4.5), // near-critical boundary
+            (18.0, 1.4, 1.0, -4.5),     // overdamped
+            (18.0, 1.001, -0.6, 8.0),   // barely overdamped (exp_m1 stability)
+        ];
+        for (w, z, x0, v0) in cases {
+            let (x_init, v_init) = spring_eval_ivp(w, z, x0, v0, 0.0);
+            assert!((x_init - x0).abs() < 1e-12);
+            assert!((v_init - v0).abs() < 1e-12);
+
+            // Check numerical derivative at t = 0.05s matches analytical velocity.
+            let t = 0.05;
+            let h = 1e-6;
+            let (xm, _) = spring_eval_ivp(w, z, x0, v0, t - h);
+            let (xp, _) = spring_eval_ivp(w, z, x0, v0, t + h);
+            let (_, v_exact) = spring_eval_ivp(w, z, x0, v0, t);
+            let v_num = (xp - xm) / (2.0 * h);
+            assert!(
+                (v_exact - v_num).abs() < 1e-4,
+                "derivative mismatch for w={w}, z={z}: exact={v_exact} num={v_num}"
+            );
+
+            // Check rest time actually satisfies |x| < 1e-3 and |v| < 1e-3.
+            let rest = spring_ivp_rest_time(w, z, x0, v0);
+            assert!(rest > 0.0 && rest <= SPRING_MAX_SETTLE_S);
+            let (xr, vr) = spring_eval_ivp(w, z, x0, v0, rest);
+            assert!(
+                xr.abs() <= 1.05e-3 && vr.abs() <= 1.05e-3,
+                "not at rest for w={w}, z={z}: rest={rest} xr={xr} vr={vr}"
+            );
+        }
+
+        // Bounce helper produces finite positive omega0/zeta with exact continuity.
+        let (w_b, z_b) = spring_params_from_bounce(0.4, 0.25);
+        assert!(w_b > 0.0 && (z_b - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn spring_property_transition_retarget_preserves_live_velocity() {
+        let mut table = MotionTable::new();
+        let target = NodeIdx(5);
+        let spec_node = NodeIdx(6);
+        assert!(table.create_part(50, MotionPart::Spring, None));
+        assert!(table.set_part_property(50, PROP_SPRING_STIFFNESS, BorrowedValue::Number(300.0)));
+        assert!(table.set_part_property(50, PROP_SPRING_DAMPING, BorrowedValue::Number(26.0)));
+        assert!(table.set_part_property(50, PROP_SPRING_MASS, BorrowedValue::Number(1.0)));
+        let spec_id = table.alloc_property_transition(spec_node, target, 1);
+        assert!(table.set_property_transition_property(
+            spec_id,
+            PROP_PROP_TRANSITION_KEY,
+            BorrowedValue::Unsigned(100),
+        ));
+        assert!(table.set_property_transition_property(
+            spec_id,
+            PROP_PROP_TRANSITION_DURATION,
+            BorrowedValue::Number(0.4),
+        ));
+        assert!(table.set_property_transition_property(
+            spec_id,
+            PROP_PROP_TRANSITION_INTERP_ID,
+            BorrowedValue::Id(crate::id::ObjectRef::Id(50)),
+        ));
+
+        // Start 0 -> 100
+        let _ = table.try_start_property_transition(
+            target,
+            100,
+            TransitionValue::Number(0.0),
+            TransitionValue::Number(100.0),
+            2,
+            false,
+            true,
+        );
+        let mut writes = Vec::new();
+        let mut exits = Vec::new();
+        let _ = table.advance(0.04, |_, _| None, &mut writes, &mut exits);
+        let mid_val = match table.running_prop_transitions[0].current_value() {
+            TransitionValue::Number(v) => v,
+            _ => panic!("expected number"),
+        };
+        assert!(mid_val > 5.0 && mid_val < 95.0);
+
+        // Retarget mid-flight back to 0: initial momentum must keep moving upward briefly!
+        let _ = table.try_start_property_transition(
+            target,
+            100,
+            TransitionValue::Number(mid_val),
+            TransitionValue::Number(0.0),
+            3,
+            false,
+            true,
+        );
+        writes.clear();
+        let _ = table.advance(0.005, |_, _| None, &mut writes, &mut exits);
+        let after_tiny_dt = match table.running_prop_transitions[0].current_value() {
+            TransitionValue::Number(v) => v,
+            _ => panic!("expected number"),
+        };
+        assert!(
+            after_tiny_dt > mid_val,
+            "expected positive carried velocity to overshoot past {mid_val}, got {after_tiny_dt}"
+        );
     }
 }

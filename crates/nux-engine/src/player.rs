@@ -945,6 +945,7 @@ pub enum EngineFocusInput {
 pub enum EnginePlayerEvent {
     Press(PressReport),
     Swipe(SwipeReport),
+    PresentationDrag(crate::scroll::PresentationDragReport),
     StateChange(StateChangeReport),
     Reported(String),
     FocusChanged(Option<NodeIdx>),
@@ -984,6 +985,7 @@ pub struct EngineStepOutput {
     pub driver_wrote: bool,
     pub presses: Vec<PressReport>,
     pub swipes: Vec<SwipeReport>,
+    pub presentation_drags: Vec<crate::scroll::PresentationDragReport>,
     pub state_changes: Vec<StateChangeReport>,
     pub reported_events: Vec<String>,
     pub script_events: Vec<ScriptEventReport>,
@@ -1425,6 +1427,7 @@ impl EnginePlayer {
                         || out.script_captured.is_some();
                     if out.scroll_active.is_some()
                         || out.drag_active.is_some()
+                        || out.presentation_drag.is_some()
                         || out.slide.is_some()
                         || out.orbit_active.is_some()
                         || out.script_captured.is_some()
@@ -1432,9 +1435,14 @@ impl EnginePlayer {
                         taken_pointer = true;
                     }
                     // `taken_pointer_ids` maps to `nux_player_step_result_taken_pointer`:
-                    // only pointers taken over by a CSS scroll (listed once in the step
-                    // whose move crossed the scroll threshold), never taps/input presses.
-                    if out.scroll_just_started && !taken_pointer_ids.contains(&pointer_id) {
+                    // pointers taken over by a CSS scroll or interactive presentation drag
+                    // (listed once when the drag crosses its threshold).
+                    let presentation_just_started = out
+                        .presentation_drag
+                        .is_some_and(|pd| pd.phase == crate::scroll::PresentationDragPhase::Begin);
+                    if (out.scroll_just_started || presentation_just_started)
+                        && !taken_pointer_ids.contains(&pointer_id)
+                    {
                         taken_pointer_ids.push(pointer_id);
                     }
                 }
@@ -1446,6 +1454,7 @@ impl EnginePlayer {
                         || out.script_captured.is_some();
                     if out.clicked_node.is_some()
                         || out.swipe.is_some()
+                        || out.presentation_drag.is_some()
                         || out.slide.is_some()
                         || out.orbit_active.is_some()
                         || out.script_captured.is_some()
@@ -1468,6 +1477,7 @@ impl EnginePlayer {
                         || out.script_captured.is_some();
                     if out.clicked_node.is_some()
                         || out.swipe.is_some()
+                        || out.presentation_drag.is_some()
                         || out.slide.is_some()
                         || out.orbit_active.is_some()
                         || out.script_captured.is_some()
@@ -1540,6 +1550,7 @@ impl EnginePlayer {
         };
         let mut all_presses = std::mem::take(&mut report.presses);
         let mut all_swipes = std::mem::take(&mut report.swipes);
+        let mut all_presentation_drags = std::mem::take(&mut report.presentation_drags);
         let mut all_state_changes = std::mem::take(&mut report.state_changes);
         let mut all_reported_events = std::mem::take(&mut report.reported_events);
         let mut all_script_events = std::mem::take(&mut report.script_events);
@@ -1552,6 +1563,7 @@ impl EnginePlayer {
         collect_events(
             &all_presses,
             &all_swipes,
+            &all_presentation_drags,
             &all_state_changes,
             &all_ordered_reports,
             report.focus_changed,
@@ -1617,6 +1629,7 @@ impl EnginePlayer {
                 collect_events(
                     &settle.presses,
                     &settle.swipes,
+                    &settle.presentation_drags,
                     &settle.state_changes,
                     &settle.ordered_reports,
                     settle.focus_changed,
@@ -1625,6 +1638,7 @@ impl EnginePlayer {
                 );
                 all_presses.extend(settle.presses);
                 all_swipes.extend(settle.swipes);
+                all_presentation_drags.extend(settle.presentation_drags);
                 all_state_changes.extend(settle.state_changes);
                 all_ordered_reports.extend(settle.ordered_reports);
                 all_reported_events.extend(settle.reported_events);
@@ -1656,6 +1670,7 @@ impl EnginePlayer {
             driver_wrote,
             presses: all_presses,
             swipes: all_swipes,
+            presentation_drags: all_presentation_drags,
             state_changes: all_state_changes,
             reported_events: all_reported_events,
             script_events: all_script_events,
@@ -1727,6 +1742,7 @@ impl EnginePlayer {
 fn collect_events(
     presses: &[PressReport],
     swipes: &[SwipeReport],
+    presentation_drags: &[crate::scroll::PresentationDragReport],
     state_changes: &[StateChangeReport],
     ordered_reports: &[EngineOrderedReport],
     focus_changed: bool,
@@ -1738,6 +1754,9 @@ fn collect_events(
     }
     for s in swipes {
         out.push(EnginePlayerEvent::Swipe(*s));
+    }
+    for pd in presentation_drags {
+        out.push(EnginePlayerEvent::PresentationDrag(*pd));
     }
     for sc in state_changes {
         out.push(EnginePlayerEvent::StateChange(*sc));
@@ -3044,12 +3063,21 @@ mod tests {
         b.set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 100.0);
         b.set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1);
         b.set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 100.0);
-        b.set_color(ObjectRef::Id(4), PROP_APP_HOVER_BACKGROUND_COLOR, 0xFF27_272A);
+        b.set_color(
+            ObjectRef::Id(4),
+            PROP_APP_HOVER_BACKGROUND_COLOR,
+            0xFF27_272A,
+        );
         b.set_number(ObjectRef::Id(4), PROP_APP_HOVER_OPACITY, 0.85);
         b.set_text(ObjectRef::Id(4), PROP_APP_CURSOR_STYLE, "grab");
 
         // Child B (id 5): 100x100 pressable without explicit cursor -> pointer fallback, no hover look
-        b.create(5, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), Some(ObjectRef::Id(3)));
+        b.create(
+            5,
+            TYPE_LAYOUT_COMPONENT,
+            Some(ObjectRef::Id(1)),
+            Some(ObjectRef::Id(3)),
+        );
         b.create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(5)), None);
         b.set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 1);
         b.set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 100.0);
@@ -3058,7 +3086,12 @@ mod tests {
         b.set_unsigned(ObjectRef::Id(6), css_keys::PRESSABLE, 1);
 
         // Child C (id 7): 100x100 plain unstyled box -> default cursor, zero hover redraw
-        b.create(7, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), Some(ObjectRef::Id(5)));
+        b.create(
+            7,
+            TYPE_LAYOUT_COMPONENT,
+            Some(ObjectRef::Id(1)),
+            Some(ObjectRef::Id(5)),
+        );
         b.create(8, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(7)), None);
         b.set_unsigned(ObjectRef::Id(8), css_keys::WIDTH_KIND, 1);
         b.set_number(ObjectRef::Id(8), css_keys::WIDTH_KIND + 1, 100.0);
@@ -3067,7 +3100,10 @@ mod tests {
 
         let file = EngineFile::new_empty(300.0, 100.0).expect("empty file");
         let mut player = file.instantiate(0).expect("open player");
-        player.scene.apply_command_buffer(&b.finish()).expect("apply scene");
+        player
+            .scene
+            .apply_command_buffer(&b.finish())
+            .expect("apply scene");
         player.set_layout_size(300.0, 100.0).expect("size");
         let _ = player.step(&EngineStepInput::default()).expect("prime");
 
@@ -3083,7 +3119,10 @@ mod tests {
                 ..EngineStepInput::default()
             })
             .expect("hover A");
-        assert!(s1.hover_changed, "entering :hover styled box must mark hover_changed");
+        assert!(
+            s1.hover_changed,
+            "entering :hover styled box must mark hover_changed"
+        );
         assert_eq!(s1.active_cursor, CursorStyle::Grab);
 
         // Moving inside Child A keeps Grab cursor and does not flip hover_changed again.
@@ -3098,14 +3137,20 @@ mod tests {
                 ..EngineStepInput::default()
             })
             .expect("move inside A");
-        assert!(!s2.hover_changed, "moving inside same hovered box must not re-dirty");
+        assert!(
+            !s2.hover_changed,
+            "moving inside same hovered box must not re-dirty"
+        );
         assert_eq!(s2.active_cursor, CursorStyle::Grab);
 
         // Drawing while hovering Child A submits a box draw (synthetic hover fill).
         let mut factory = RecordingFactory::new();
         let mut renderer = factory.make_renderer();
         let draw = player.draw(&mut renderer, &mut factory);
-        assert!(draw.draw.boxes_drawn >= 1, "hovered box with :hover bg must draw");
+        assert!(
+            draw.draw.boxes_drawn >= 1,
+            "hovered box with :hover bg must draw"
+        );
 
         // Move to Child B (x=150, y=50): leaves Child A (hover_changed == true), cursor -> Pointer.
         let s3 = player
@@ -3119,7 +3164,10 @@ mod tests {
                 ..EngineStepInput::default()
             })
             .expect("hover B");
-        assert!(s3.hover_changed, "leaving :hover styled box must mark hover_changed");
+        assert!(
+            s3.hover_changed,
+            "leaving :hover styled box must mark hover_changed"
+        );
         assert_eq!(s3.active_cursor, CursorStyle::Pointer);
 
         // Move to Child C (x=250, y=50): neither B nor C has :hover look -> zero redraw!
@@ -3134,7 +3182,10 @@ mod tests {
                 ..EngineStepInput::default()
             })
             .expect("hover C");
-        assert!(!s4.hover_changed, "moving between unstyled boxes must not mark hover_changed");
+        assert!(
+            !s4.hover_changed,
+            "moving between unstyled boxes must not mark hover_changed"
+        );
         assert_eq!(s4.active_cursor, CursorStyle::Default);
 
         // Re-enter Child A, then emit PointerLeave -> clears hover and restores Default cursor.
@@ -3155,7 +3206,10 @@ mod tests {
                 ..EngineStepInput::default()
             })
             .expect("leave");
-        assert!(s5.hover_changed, "Leave from :hover styled box must mark hover_changed");
+        assert!(
+            s5.hover_changed,
+            "Leave from :hover styled box must mark hover_changed"
+        );
         assert_eq!(s5.active_cursor, CursorStyle::Default);
     }
 
@@ -3254,7 +3308,12 @@ end
 
         // Left box: 200x200 containing the interactive ScriptedDrawable canvas
         b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None);
-        b.create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None);
+        b.create(
+            11,
+            css_keys::LAYOUT_CSS_STYLE,
+            Some(ObjectRef::Id(10)),
+            None,
+        );
         b.set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1);
         b.set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0);
         b.set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1);
@@ -3284,7 +3343,12 @@ end
             Some(ObjectRef::Id(1)),
             Some(ObjectRef::Id(10)),
         );
-        b.create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None);
+        b.create(
+            21,
+            css_keys::LAYOUT_CSS_STYLE,
+            Some(ObjectRef::Id(20)),
+            None,
+        );
         b.set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1);
         b.set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0);
         b.set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1);
@@ -3412,8 +3476,7 @@ end
             .expect("up");
         assert_eq!(s_up.active_cursor, CursorStyle::Pointer);
         assert!(s_up.script_events.iter().any(|ev| {
-            ev.name == "commit"
-                && ev.payload == ScriptEventPayload::String("done".to_owned())
+            ev.name == "commit" && ev.payload == ScriptEventPayload::String("done".to_owned())
         }));
         assert!(
             !s_up.script_events.iter().any(|ev| ev.name == "change"),
