@@ -475,6 +475,7 @@ impl EngineAssetStore {
         if self.models3d.is_empty() {
             return;
         }
+        let mut changed_ids = std::collections::HashSet::new();
         for (slot, m) in self.models3d.iter().enumerate() {
             if let Some(baked) = m.baked_or_bake() {
                 // Only bind `m.name` when this slot is still the authoritative owner
@@ -486,14 +487,19 @@ impl EngineAssetStore {
                     } else {
                         String::new()
                     };
-                let _ = scene.register_baked_model3d_asset_revision(
+                if scene.register_baked_model3d_asset_revision_deferred(
                     m.asset_id,
                     effective_name,
                     baked,
                     m.revision,
-                );
+                ) {
+                    changed_ids.insert(m.asset_id);
+                }
             }
         }
+        scene
+            .models
+            .rebind_live_models_after_bulk_sync(&changed_ids);
     }
 
     fn evict_superseded_models3d_in_scene(&self, scene: &mut Scene) {

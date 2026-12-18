@@ -162,9 +162,9 @@ pub struct Scene3dScriptModuleSummary {
     /// True iff any proto in the module reads Scene3D-exclusive globals
     /// (`Quat` or `Mesh3D`).
     pub references_scene3d_globals: bool,
-    /// True iff the top-level main proto reads Scene3D-exclusive globals
-    /// (`Quat` or `Mesh3D`) during module-scope execution.
-    pub main_references_scene3d_globals: bool,
+    /// True iff the top-level main proto unconditionally indexes a
+    /// Scene3D-exclusive global (`Quat` or `Mesh3D`) before any branch or call.
+    pub main_requires_scene3d_at_load: bool,
     /// Conservative upper bound on `Vm::load` heap bytes for the bytecode itself
     /// (excluding the interned chunk name).
     pub estimated_load_heap_bytes: usize,
@@ -3413,7 +3413,7 @@ impl Scene3dTable {
             Ok(Scene3dScriptModuleSummary {
                 main_returns_pure_closure: summary.main_returns_pure_closure,
                 references_scene3d_globals: summary.references_scene3d_globals,
-                main_references_scene3d_globals: summary.main_references_scene3d_globals,
+                main_requires_scene3d_at_load: summary.main_requires_scene3d_at_load,
                 estimated_load_heap_bytes: summary.estimated_load_heap_bytes,
                 has_env_dependent_constants: summary.has_env_dependent_constants,
                 fits_hardened_vm_zero_boot: luau_bindings::summary_fits_hardened_vm_zero_boot(
@@ -18099,7 +18099,8 @@ mod tests {
         );
 
         // 9. Failed staged reload on a working built-in `<canvas>` drawable must preserve
-        //    the previous working instance instead of blanking it.
+        //    the previous working instance AND still dispatch `resize` if the canvas resized
+        //    in the same batch as the throwing reload.
         let mut file9 = EngineFile::new_empty(400.0, 400.0).expect("file9");
         let working_canvas = compile_luau(
             r#"
@@ -18108,6 +18109,9 @@ mod tests {
                     init = function(self, ctx)
                         ctx:emit("reload_ok", 1)
                         return true
+                    end,
+                    resize = function(self, w, h)
+                        self._resized_w = w
                     end,
                     advance = function(self, dt)
                         return true
@@ -18136,14 +18140,19 @@ mod tests {
         let mut player9 = file9.instantiate(0).expect("player9");
         let mut c9 = NxcbBuilder::new();
         c9.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        c9.create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None);
+        c9.set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1);
+        c9.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 210.0);
+        c9.set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1);
+        c9.set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0);
         c9.create(
-            2,
+            3,
             crate::script::TYPE_SCRIPTED_DRAWABLE,
             Some(ObjectRef::Id(1)),
             None,
         );
         c9.set_unsigned(
-            ObjectRef::Id(2),
+            ObjectRef::Id(3),
             crate::script::PROP_SCRIPTED_DRAWABLE_ASSET_ID,
             cid9,
         );
@@ -18154,10 +18163,35 @@ mod tests {
             .step(&EngineStepInput::default())
             .expect("initial working step");
         assert!(s9_ok.owes_time, "working canvas advance must run");
+        let script_idx9 = player9
+            .scene
+            .resolve_ref(ObjectRef::Id(3))
+            .expect("script node");
+        let script_id9 = crate::id::ScriptId(player9.scene.tree.payload(script_idx9));
+        assert_eq!(
+            player9.scene.scripts.script(script_id9).map(|s| s.solved_width),
+            Some(210.0)
+        );
 
-        // Replace script with throwing version and sync: previous working instance stays alive!
-        file9.register_script("hot_reload.luau", throwing_env);
-        player9.sync_assets();
+        // Replace script with throwing version AND resize 210 -> 220 in the next batch:
+        // surviving instance must stay alive AND receive the resize (bumping revision + updating solved_width to 220).
+        file9.register_script("hot_reload.luau", throwing_env.clone());
+        player9
+            .scene
+            .stage_script_bytecode(cid9, "hot_reload.luau", throwing_env);
+        let rev_before_resize_reload = player9.scene.revision();
+        let mut c9_resize = NxcbBuilder::new();
+        c9_resize.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 220.0);
+        let r9_resize = player9
+            .apply_command_buffer(&c9_resize.finish())
+            .expect("resize during throwing reload");
+        assert_eq!(r9_resize.revision, player9.scene.revision());
+        assert!(r9_resize.revision > rev_before_resize_reload);
+        assert_eq!(
+            player9.scene.scripts.script(script_id9).map(|s| s.solved_width),
+            Some(220.0),
+            "surviving canvas instance must receive resize after failed staged reload"
+        );
         let s9_after = player9
             .step(&EngineStepInput::default())
             .expect("step after failed reload");

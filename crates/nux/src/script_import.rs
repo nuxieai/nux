@@ -586,15 +586,14 @@ impl EngineScriptHost {
             return Ok(());
         }
 
-        // 2. Non-trivial module scope whose top-level main proto reads
-        //    Scene3D-exclusive globals (`Quat` / `Mesh3D`): try Scene3D
-        //    validation first to avoid booting a `<canvas>` `ScriptVm` that
-        //    would error on missing 3D globals. Modules whose top-level main
-        //    proto has side effects (e.g. `math.randomseed`) without referencing
-        //    3D globals at module scope stay on the `<canvas>`-first path so
-        //    shared canvas VM effects are preserved.
+        // 2. Non-trivial module scope whose top-level main proto unconditionally
+        //    indexes a Scene3D-exclusive global (`Quat.*` / `Mesh3D.*`) before
+        //    any branch or call: proven to fail in `<canvas>` `ScriptVm`, so try
+        //    Scene3D validation first to avoid booting a `<canvas>` VM. Modules
+        //    that merely probe `Quat == nil` or execute side effects first stay
+        //    on the `<canvas>`-first path so shared canvas VM state is preserved.
         let mut tried_scene3d = false;
-        if summary.main_references_scene3d_globals {
+        if summary.main_requires_scene3d_at_load {
             tried_scene3d = true;
             if nux_engine::scene3d::Scene3dTable::validate_scene3d_enveloped_module(name, bytes) {
                 self.bound_render_context = Some(candidate_context);

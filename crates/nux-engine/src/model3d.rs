@@ -335,7 +335,37 @@ impl Model3dTable {
         baked_asset: Arc<BakedModel3d>,
         revision: u64,
     ) -> Arc<Model> {
-        let name = name.into();
+        self.register_baked_asset_revision_inner(asset_id, name.into(), baked_asset, revision, true)
+            .0
+    }
+
+    /// Registers a pre-baked [`Arc<BakedModel3d>`] without scanning `self.models`
+    /// so bulk synchronization can resolve all live model bindings in a single
+    /// O(nodes) pass via [`Self::rebind_live_models_after_bulk_sync`].
+    pub(crate) fn register_baked_asset_revision_deferred(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        baked_asset: Arc<BakedModel3d>,
+        revision: u64,
+    ) -> (Arc<Model>, bool) {
+        self.register_baked_asset_revision_inner(
+            asset_id,
+            name.into(),
+            baked_asset,
+            revision,
+            false,
+        )
+    }
+
+    fn register_baked_asset_revision_inner(
+        &mut self,
+        asset_id: u32,
+        name: String,
+        baked_asset: Arc<BakedModel3d>,
+        revision: u64,
+        rebind_models: bool,
+    ) -> (Arc<Model>, bool) {
         if revision != 0
             && let Some(existing) = self.assets.get(&asset_id)
             && existing.revision == revision
@@ -343,18 +373,20 @@ impl Model3dTable {
         {
             if !name.is_empty() {
                 self.asset_names.insert(name.clone(), asset_id);
-                for m in &mut self.models {
-                    if m.alive
-                        && m.asset_id.is_none()
-                        && m.asset_name.as_deref() == Some(name.as_str())
-                    {
-                        m.asset_id = Some(asset_id);
-                        m.dirty = true;
-                        m.last_error = None;
+                if rebind_models {
+                    for m in &mut self.models {
+                        if m.alive
+                            && m.asset_id.is_none()
+                            && m.asset_name.as_deref() == Some(name.as_str())
+                        {
+                            m.asset_id = Some(asset_id);
+                            m.dirty = true;
+                            m.last_error = None;
+                        }
                     }
                 }
             }
-            return Arc::clone(&existing.model);
+            return (Arc::clone(&existing.model), false);
         }
 
         if !name.is_empty() {
@@ -376,19 +408,52 @@ impl Model3dTable {
                 shadow_center: baked_asset.shadow_center,
             },
         );
+        if rebind_models {
+            for m in &mut self.models {
+                if !m.alive {
+                    continue;
+                }
+                let matches_id = m.asset_id == Some(asset_id);
+                let matches_name =
+                    !name.is_empty() && m.asset_name.as_deref() == Some(name.as_str());
+                if matches_id || matches_name {
+                    m.asset_id = Some(asset_id);
+                    m.dirty = true;
+                    m.last_error = None;
+                }
+            }
+        }
+        (model, true)
+    }
+
+    /// Resolve name-bound and changed-asset `<model3d>` entries in a single
+    /// O(nodes) pass after bulk asset registration.
+    pub(crate) fn rebind_live_models_after_bulk_sync(
+        &mut self,
+        changed_asset_ids: &std::collections::HashSet<u32>,
+    ) {
+        if self.models.is_empty() {
+            return;
+        }
         for m in &mut self.models {
             if !m.alive {
                 continue;
             }
-            let matches_id = m.asset_id == Some(asset_id);
-            let matches_name = !name.is_empty() && m.asset_name.as_deref() == Some(name.as_str());
-            if matches_id || matches_name {
-                m.asset_id = Some(asset_id);
+            if let Some(name) = m.asset_name.as_deref()
+                && let Some(&resolved_id) = self.asset_names.get(name)
+            {
+                if m.asset_id != Some(resolved_id) || changed_asset_ids.contains(&resolved_id) {
+                    m.asset_id = Some(resolved_id);
+                    m.dirty = true;
+                    m.last_error = None;
+                }
+            } else if let Some(aid) = m.asset_id
+                && changed_asset_ids.contains(&aid)
+            {
                 m.dirty = true;
                 m.last_error = None;
             }
         }
-        model
     }
 
     /// Registers and parses a `.glb` (or self-contained `.gltf`) asset by `asset_id` and `name`.
