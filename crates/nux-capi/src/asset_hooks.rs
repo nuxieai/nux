@@ -1101,56 +1101,24 @@ fn preflight_encoded_image(
     Ok((dimensions.width, dimensions.height, packed_len))
 }
 
-#[cfg(test)]
-fn validate_decoded_image(
-    encoded: &[u8],
-    decoded: NuxDecodedImage,
-    maximum_dimension: u32,
-    maximum_decoded_bytes: usize,
-) -> Result<CanonicalImage, DecodedImageError> {
-    if !struct_size_supports(decoded.struct_size, NUX_DECODED_IMAGE_V3_MIN_SIZE) {
-        return Err(DecodedImageError::InvalidStructSize);
-    }
-
-    // Acquire callback ownership before semantic validation so every complete
-    // returned owner pair is balanced on success and every rejection path.
-    let pixels =
-        retain_bytes(decoded.pixels, maximum_decoded_bytes).map_err(|error| match error {
-            RetainedBytesError::LimitExceeded => DecodedImageError::LimitExceeded,
-            RetainedBytesError::InvalidStructSize
-            | RetainedBytesError::InvalidOwnership
-            | RetainedBytesError::NullData => DecodedImageError::InvalidPixels,
-        })?;
-    let preflight = preflight_encoded_image(encoded, maximum_dimension, maximum_decoded_bytes)?;
-    validate_retained_decoded_image(preflight, decoded, pixels)
-}
-
 fn validate_decoded_image_with_preflight(
-    preflight: (u32, u32, usize),
-    decoded: NuxDecodedImage,
-    maximum_decoded_bytes: usize,
-) -> Result<CanonicalImage, DecodedImageError> {
-    if !struct_size_supports(decoded.struct_size, NUX_DECODED_IMAGE_V3_MIN_SIZE) {
-        return Err(DecodedImageError::InvalidStructSize);
-    }
-
-    // Acquire callback ownership before semantic validation so every complete
-    // returned owner pair is balanced on success and every rejection path.
-    let pixels =
-        retain_bytes(decoded.pixels, maximum_decoded_bytes).map_err(|error| match error {
-            RetainedBytesError::LimitExceeded => DecodedImageError::LimitExceeded,
-            RetainedBytesError::InvalidStructSize
-            | RetainedBytesError::InvalidOwnership
-            | RetainedBytesError::NullData => DecodedImageError::InvalidPixels,
-        })?;
-    validate_retained_decoded_image(preflight, decoded, pixels)
-}
-
-fn validate_retained_decoded_image(
     (encoded_width, encoded_height, packed_len): (u32, u32, usize),
     decoded: NuxDecodedImage,
-    pixels: RetainedBytesLease,
+    maximum_decoded_bytes: usize,
 ) -> Result<CanonicalImage, DecodedImageError> {
+    if !struct_size_supports(decoded.struct_size, NUX_DECODED_IMAGE_V3_MIN_SIZE) {
+        return Err(DecodedImageError::InvalidStructSize);
+    }
+
+    // Acquire callback ownership before semantic validation so every complete
+    // returned owner pair is balanced on success and every rejection path.
+    let pixels =
+        retain_bytes(decoded.pixels, maximum_decoded_bytes).map_err(|error| match error {
+            RetainedBytesError::LimitExceeded => DecodedImageError::LimitExceeded,
+            RetainedBytesError::InvalidStructSize
+            | RetainedBytesError::InvalidOwnership
+            | RetainedBytesError::NullData => DecodedImageError::InvalidPixels,
+        })?;
     if (decoded.width, decoded.height) != (encoded_width, encoded_height) {
         return Err(DecodedImageError::DimensionMismatch);
     }
@@ -1452,13 +1420,14 @@ mod tests {
             ..NuxDecodedImage::default()
         };
 
-        let canonical = validate_decoded_image(
+        let preflight = preflight_encoded_image(
             encoded,
-            decoded,
             dimensions.width.max(dimensions.height),
             usize::MAX,
         )
-        .expect("valid decoded image");
+        .expect("valid preflight");
+        let canonical = validate_decoded_image_with_preflight(preflight, decoded, usize::MAX)
+            .expect("valid decoded image");
         assert_eq!(
             (canonical.width, canonical.height),
             (dimensions.width, dimensions.height)
@@ -1479,6 +1448,7 @@ mod tests {
         let dimensions = nux_image_codec::preflight_encoded_image(encoded).expect("dimensions");
         let row = dimensions.width * 4;
         let pixels = vec![0x55; row as usize * dimensions.height as usize];
+        let preflight = preflight_encoded_image(encoded, 8_192, usize::MAX).expect("preflight");
         for (expected, mutate) in [
             (
                 DecodedImageError::DimensionMismatch,
@@ -1525,28 +1495,21 @@ mod tests {
                 ..NuxDecodedImage::default()
             };
             assert_eq!(
-                validate_decoded_image(encoded, decoded, 8_192, usize::MAX),
+                validate_decoded_image_with_preflight(preflight, decoded, usize::MAX),
                 Err(expected)
             );
             assert_eq!(probe.retains.load(Ordering::Relaxed), 1);
             assert_eq!(probe.releases.load(Ordering::Relaxed), 1);
         }
 
-        let probe = OwnershipProbe::default();
-        let decoded = NuxDecodedImage {
-            width: dimensions.width,
-            height: dimensions.height,
-            row_bytes: row,
-            pixel_format: NUX_PIXEL_FORMAT_RGBA8_PREMULTIPLIED_SRGB,
-            pixels: retained(&pixels, &probe),
-            ..NuxDecodedImage::default()
-        };
         assert_eq!(
-            validate_decoded_image(encoded, decoded, dimensions.width - 1, usize::MAX),
+            preflight_encoded_image(encoded, dimensions.width - 1, usize::MAX),
             Err(DecodedImageError::DimensionLimit)
         );
-        assert_eq!(probe.retains.load(Ordering::Relaxed), 1);
-        assert_eq!(probe.releases.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            preflight_encoded_image(encoded, 8_192, pixels.len() - 1),
+            Err(DecodedImageError::LimitExceeded)
+        );
 
         let probe = OwnershipProbe::default();
         let decoded = NuxDecodedImage {
@@ -1558,7 +1521,7 @@ mod tests {
             ..NuxDecodedImage::default()
         };
         assert_eq!(
-            validate_decoded_image(encoded, decoded, 8_192, pixels.len() - 1),
+            validate_decoded_image_with_preflight(preflight, decoded, pixels.len() - 1),
             Err(DecodedImageError::LimitExceeded)
         );
         assert_eq!(probe.retains.load(Ordering::Relaxed), 1);
