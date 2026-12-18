@@ -334,6 +334,7 @@ impl SharedModel3dAssetCache {
 #[derive(Default)]
 pub struct Model3dGpuCache {
     pipelines: HashMap<u32, CompiledPbrPipelines>,
+    msaa_disabled: bool,
     uploaded_assets: SharedModel3dAssetCache,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
@@ -362,6 +363,7 @@ impl Model3dGpuCache {
 
     pub fn clear(&mut self) {
         self.pipelines.clear();
+        self.msaa_disabled = false;
         self.uploaded_assets.0.borrow_mut().clear();
         self.fallback_white_tex = None;
         self.fallback_normal_tex = None;
@@ -392,7 +394,8 @@ impl Model3dGpuCache {
             )
         };
 
-        let sample_count = if max_samples >= MODEL3D_MSAA_SAMPLES
+        let mut sample_count = if !self.msaa_disabled
+            && max_samples >= MODEL3D_MSAA_SAMPLES
             && u64::from(params.width).saturating_mul(u64::from(params.height))
                 <= MODEL3D_MSAA_MAX_PIXELS
         {
@@ -401,18 +404,70 @@ impl Model3dGpuCache {
             1
         };
 
-        if !self.pipelines.contains_key(&sample_count) {
-            let compiled = compile_pbr_pipelines(
+        if sample_count > 1 && !self.pipelines.contains_key(&sample_count) {
+            match compile_pbr_pipelines(
                 &ore,
                 params.pbr_shader_rstb,
                 profile,
                 target_format,
                 sample_count,
-            )?;
-            self.pipelines.insert(sample_count, compiled);
+            ) {
+                Ok(compiled) => {
+                    self.pipelines.insert(sample_count, compiled);
+                }
+                Err(_) => {
+                    self.msaa_disabled = true;
+                    sample_count = 1;
+                }
+            }
         }
 
         ensure_retained_target(factory, &ore, &mut state.color, params.width, params.height)?;
+
+        // Allocate MSAA attachments before borrowing `self.pipelines`, falling back
+        // cleanly to 1x if the backend rejects multisampled color/depth attachments.
+        if sample_count > 1 {
+            let msaa_setup = {
+                let mut ctx = ore.borrow_mut();
+                ensure_depth_target_msaa(
+                    &mut *ctx,
+                    &mut state.depth,
+                    params.width,
+                    params.height,
+                    sample_count,
+                )
+                .and_then(|()| {
+                    ensure_msaa_color_target(
+                        &mut *ctx,
+                        &mut state.msaa_color,
+                        params.width,
+                        params.height,
+                        target_format,
+                        sample_count,
+                        "nux.model3d.msaa_color",
+                    )
+                })
+            };
+            if msaa_setup.is_err() {
+                self.msaa_disabled = true;
+                state.msaa_color = None;
+                state.depth = None;
+                sample_count = 1;
+            }
+        }
+        if sample_count == 1 {
+            state.msaa_color = None;
+            if !self.pipelines.contains_key(&1) {
+                let compiled = compile_pbr_pipelines(
+                    &ore,
+                    params.pbr_shader_rstb,
+                    profile,
+                    target_format,
+                    1,
+                )?;
+                self.pipelines.insert(1, compiled);
+            }
+        }
 
         let Some(pipelines) = self.pipelines.get(&sample_count) else {
             return Ok(None);
@@ -597,25 +652,14 @@ impl Model3dGpuCache {
 
         let bind_groups: Vec<AnyResourceHandle> = {
             let mut ctx = ore.borrow_mut();
-            ensure_depth_target_msaa(
-                &mut *ctx,
-                &mut state.depth,
-                params.width,
-                params.height,
-                sample_count,
-            )?;
-            if sample_count > 1 {
-                ensure_msaa_color_target(
+            if sample_count == 1 {
+                ensure_depth_target_msaa(
                     &mut *ctx,
-                    &mut state.msaa_color,
+                    &mut state.depth,
                     params.width,
                     params.height,
-                    target_format,
-                    sample_count,
-                    "nux.model3d.msaa_color",
+                    1,
                 )?;
-            } else {
-                state.msaa_color = None;
             }
             if self.fallback_white_tex.is_none() {
                 self.fallback_white_tex = Some(make_solid_1x1_texture(
