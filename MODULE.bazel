@@ -1,4 +1,4 @@
-module(name = "nux", version = "0.11.0")
+module(name = "nux", version = "0.12.0")
 
 bazel_dep(name = "rules_rust", version = "0.74.0")
 # The wasm no-C-toolchain sentinels are executable Rust outputs. Preserve those

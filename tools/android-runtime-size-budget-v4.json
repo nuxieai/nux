@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "releaseTag": "nux-android-v0.11.0",
+  "releaseTag": "nux-android-v0.12.0",
   "maximums": {
     "archiveBytes": 16777216,
     "expandedBytes": 48234496,

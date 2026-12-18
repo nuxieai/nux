@@ -4,7 +4,7 @@
 # it. Path dependencies still point at the in-repo crates.
 [package]
 name = "nux-fuzz"
-version = "0.11.0"
+version = "0.12.0"
 publish = false
 edition = "2021"
 
