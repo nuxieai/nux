@@ -988,10 +988,7 @@ impl ScriptTable {
                 return false;
             }
             let decoded = crate::scene3d::Scene3dTable::decode_script_bytecode_slice(bytecode);
-            if decoded.is_empty() || decoded.len() > hardened_luau_limits().max_bytecode_bytes {
-                return false;
-            }
-            nux_luau_vm::validate_bytecode(decoded).is_ok()
+            crate::scene3d::Scene3dTable::can_load_raw_bytecode(decoded)
         }
     }
 

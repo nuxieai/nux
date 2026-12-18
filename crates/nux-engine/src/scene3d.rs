@@ -162,6 +162,9 @@ pub struct Scene3dScriptModuleSummary {
     /// True iff any proto in the module reads Scene3D-exclusive globals
     /// (`Quat` or `Mesh3D`).
     pub references_scene3d_globals: bool,
+    /// True iff static validation proves the chunk fits within the hardened VM
+    /// heap budget without environment-dependent import table keys.
+    pub fits_hardened_vm_zero_boot: bool,
 }
 
 /// Shadow mode on `<scene3d>`.
@@ -3381,6 +3384,9 @@ impl Scene3dTable {
             Ok(Scene3dScriptModuleSummary {
                 main_returns_pure_closure: summary.main_returns_pure_closure,
                 references_scene3d_globals: summary.references_scene3d_globals,
+                fits_hardened_vm_zero_boot: luau_bindings::summary_fits_hardened_vm_zero_boot(
+                    &summary,
+                ),
             })
         }
         #[cfg(not(feature = "scripting-luau"))]
@@ -3388,6 +3394,11 @@ impl Scene3dTable {
             let _ = inner;
             Err("Luau scripting disabled".to_owned())
         }
+    }
+
+    #[cfg(feature = "scripting-luau")]
+    pub(crate) fn can_load_raw_bytecode(decoded: &[u8]) -> bool {
+        luau_bindings::Scene3dVmState::can_load_bytecode(decoded)
     }
 
     /// Strictly validates a `SignedContent`-enveloped script payload (as passed to
@@ -17485,7 +17496,7 @@ mod tests {
         bad_child_raw.extend_from_slice(&dupclosure.to_le_bytes());
         bad_child_raw.extend_from_slice(&ret1.to_le_bytes());
         bad_child_raw.extend_from_slice(&[
-            1, 7, 0, // sizek=1, CONSTANT_CLOSURE(7), fid=0
+            1, 6, 0, // sizek=1, CONSTANT_CLOSURE(6), fid=0
             0, 0, 0, 0, 0, // sizep..debug
             1, // main=1
         ]);
@@ -17524,5 +17535,182 @@ mod tests {
             "canvas_tbl.luau",
             &canvas_table_env
         ));
+
+        // Pure factory chunk with a 33 MiB string exceeds the 32 MiB hardened VM
+        // heap limit (while staying below the 64 MiB bytecode size limit) and must
+        // be rejected rather than taking the zero-VM fast path.
+        let huge_str_len: usize = 33 * 1024 * 1024;
+        let mut huge_raw = Vec::with_capacity(huge_str_len + 64);
+        huge_raw.push(3u8); // v3
+        huge_raw.push(1u8); // string_count = 1
+        // varint(33 * 1024 * 1024)
+        let mut rem = huge_str_len as u32;
+        loop {
+            let mut b = (rem & 0x7f) as u8;
+            rem >>= 7;
+            if rem != 0 {
+                b |= 0x80;
+            }
+            huge_raw.push(b);
+            if rem == 0 {
+                break;
+            }
+        }
+        huge_raw.resize(huge_raw.len() + huge_str_len, b'a');
+        huge_raw.extend_from_slice(&[
+            2, // proto_count = 2
+            2, 0, 0, 0, 1, // proto 0: maxstacksize=2, sizecode=1
+        ]);
+        huge_raw.extend_from_slice(&ret0.to_le_bytes());
+        huge_raw.extend_from_slice(&[
+            0, 0, 0, 0, 0, 0, // proto 0 k/p/debug
+            2, 0, 0, 0, 2, // proto 1 (main)
+        ]);
+        huge_raw.extend_from_slice(&dupclosure.to_le_bytes());
+        huge_raw.extend_from_slice(&ret1.to_le_bytes());
+        huge_raw.extend_from_slice(&[1, 6, 0, 0, 0, 0, 0, 0, 1]);
+        let mut huge_env = Vec::with_capacity(huge_raw.len() + 1);
+        huge_env.push(0u8);
+        huge_env.extend_from_slice(&huge_raw);
+        let huge_summary =
+            Scene3dTable::inspect_enveloped_script_bytecode(&huge_env).expect("parses");
+        assert!(huge_summary.main_returns_pure_closure);
+        assert!(!huge_summary.fits_hardened_vm_zero_boot);
+        assert!(!crate::script::ScriptTable::validate_bytecode(&huge_env));
+        assert!(!Scene3dTable::validate_scene3d_enveloped_module(
+            "huge.luau",
+            &huge_env
+        ));
+    }
+
+    #[test]
+    fn lazy_sync_replaces_superseded_script_preserves_batch_revision_and_respects_retired_models() {
+        use crate::model3d::{
+            PROP_MODEL3D_ASSET_ID, TYPE_MODEL3D, glb_bake_count, reset_glb_bake_count,
+        };
+        use crate::player::{EngineFile, EngineStepInput};
+
+        let glb = minimal_test_glb();
+
+        // 1. Replacing a waiting Scene3D script AND registering its missing GLB
+        //    before the next NXCB batch must sync the replacement script first so
+        //    the superseded v1 controller never runs.
+        let v1_luau = r#"
+            return function(scene)
+                return {
+                    init = function(self)
+                        local m = scene:model("late.glb")
+                        scene:spawn(m)
+                        scene:emit("v1_init", 1)
+                    end,
+                }
+            end
+        "#;
+        let v2_luau = r#"
+            return function(scene)
+                return {
+                    init = function(self)
+                        local m = scene:model("late.glb")
+                        scene:spawn(m)
+                        scene:emit("v2_init", 2)
+                    end,
+                }
+            end
+        "#;
+        let mut v1_env = vec![0u8];
+        v1_env.extend_from_slice(&compile_luau(v1_luau));
+        let mut v2_env = vec![0u8];
+        v2_env.extend_from_slice(&compile_luau(v2_luau));
+
+        let mut file = EngineFile::new_empty(400.0, 400.0).expect("empty file");
+        let (sid, _) = file.register_script("ctrl.luau", v1_env);
+        let mut player = file.instantiate(0).expect("instantiate");
+        player
+            .apply_command_buffer(&build_scene3d_box_batch(sid, false))
+            .expect("apply scene3d with missing late.glb");
+        let s0 = player.step(&EngineStepInput::default()).expect("step 0");
+        assert!(
+            !s0.script_events.iter().any(|e| e.name == "v1_init"),
+            "v1 must wait while late.glb is missing"
+        );
+
+        // Replace script with v2 AND register late.glb before next command buffer.
+        file.register_script("ctrl.luau", v2_env);
+        file.register_model3d_validated("late.glb", glb.clone())
+            .expect("register late.glb");
+
+        // Apply an empty batch (triggering lazy sync) followed by step: only v2 must run!
+        let empty_batch = NxcbBuilder::new().finish();
+        let receipt_after = player
+            .apply_command_buffer(&empty_batch)
+            .expect("apply empty batch");
+        assert_eq!(
+            receipt_after.revision,
+            player.scene.revision(),
+            "lazy sync inside apply_command_buffer must not drift scene revision past receipt"
+        );
+        let s1 = player.step(&EngineStepInput::default()).expect("step 1");
+        assert!(
+            !s1.script_events.iter().any(|e| e.name == "v1_init"),
+            "superseded v1 controller must never initialize after script replacement: {:?}",
+            s1.script_events
+        );
+        assert!(
+            s1.script_events.iter().any(|e| e.name == "v2_init"),
+            "replacement v2 controller must initialize cleanly: {:?}",
+            s1.script_events
+        );
+
+        // 2. Batch receipt revision consistency on first model-creation batch and
+        //    immediate empty follow-up batch, PLUS skipping GLB bake after last model retires.
+        let mut file2 = EngineFile::new_empty(400.0, 400.0).expect("file2");
+        file2
+            .register_model3d_validated("hero.glb", glb.clone())
+            .expect("register hero.glb");
+        let mut player2 = file2.instantiate(0).expect("player2");
+
+        let mut create_model = NxcbBuilder::new();
+        create_model.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        create_model.create(2, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None);
+        create_model.set_asset(ObjectRef::Id(2), PROP_MODEL3D_ASSET_ID, "hero.glb");
+        let r1 = player2
+            .apply_command_buffer(&create_model.finish())
+            .expect("create model3d");
+        assert_eq!(
+            r1.revision,
+            player2.scene.revision(),
+            "model-creation batch receipt revision must equal scene.revision()"
+        );
+        let r2 = player2
+            .apply_command_buffer(&empty_batch)
+            .expect("empty follow-up batch");
+        assert_eq!(
+            r2.revision, r1.revision,
+            "empty batch following lazy model sync must not report a revision change"
+        );
+        assert!(player2.scene.has_live_3d_nodes());
+
+        // Drop the model's layout subtree -> player2 is now 2D-only again.
+        let mut drop_model = NxcbBuilder::new();
+        drop_model.drop_element(ObjectRef::Id(1));
+        player2
+            .apply_command_buffer(&drop_model.finish())
+            .expect("drop model subtree");
+        assert!(
+            !player2.scene.has_live_3d_nodes(),
+            "retiring the last <model3d> node must mark the scene 2D-only"
+        );
+
+        // Register a new unbaked GLB (lazy bake) and step player2 -> must NOT bake!
+        reset_glb_bake_count();
+        file2.register_model3d("unbaked_later.glb", glb);
+        let _ = player2
+            .step(&EngineStepInput::default())
+            .expect("step after retiring last model");
+        assert_eq!(
+            glb_bake_count(),
+            0,
+            "retired <model3d> slots must not trigger baking/syncing late GLB registrations"
+        );
     }
 }

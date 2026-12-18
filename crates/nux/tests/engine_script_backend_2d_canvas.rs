@@ -1069,4 +1069,22 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
         "module-scope canvas script referencing optional Quat + Path must instantiate on <canvas>: {:?}",
         canvas_out.script_events
     );
+
+    // Non-persistent factories (e.g. bare CallbackFactory / RecordingFactory) must still
+    // be refused immediately during deferred pure-factory registration without booting a VM.
+    let mut bare_host = EngineScriptHost::new();
+    let mut bare_factory = RecordingFactory::new();
+    let pure_canvas = compile_luau_envelope(
+        br#"return function(ctx) return { draw = function(self, r) end } end"#,
+    );
+    assert!(
+        bare_host
+            .register_script("bare.luau", &pure_canvas, &mut bare_factory)
+            .is_err(),
+        "deferred pure factory registration must reject factories without a PersistentFactory context"
+    );
+    assert!(
+        !bare_host.has_canvas_vm(),
+        "rejecting a non-persistent factory must not boot the <canvas> ScriptVm"
+    );
 }

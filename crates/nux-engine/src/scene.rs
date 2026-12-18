@@ -913,18 +913,30 @@ impl Scene {
         }
     }
 
+    /// Returns `true` iff the scene currently contains any live `<model3d>` or
+    /// `<scene3d>` node (ignoring retired slots retained for reuse).
+    #[inline]
+    pub fn has_live_3d_nodes(&self) -> bool {
+        self.models.has_live_models() || !self.scene3d.is_empty()
+    }
+
     pub(crate) fn set_lazy_model3d_sync(&mut self, sync: Rc<dyn Fn(&mut Scene)>) {
         self.lazy_model3d_sync = Some(sync);
     }
 
     pub(crate) fn sync_lazy_models3d_if_present(&mut self) {
-        if self.models.is_empty() && self.scene3d.is_empty() {
+        if !self.has_live_3d_nodes() {
             return;
         }
         let Some(sync) = self.lazy_model3d_sync.clone() else {
             return;
         };
+        // Lazy asset sync inside `apply_command_buffer` must not advance the
+        // scene revision independently of the batch receipt captured by
+        // `apply_validated_stream`.
+        let saved_revision = self.revision;
         sync(self);
+        self.revision = saved_revision;
     }
 
     /// Update a live scroll/drag follow source's `(position, travel)` for `axis` (`0=Y, 1=X`).
