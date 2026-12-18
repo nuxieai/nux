@@ -6455,68 +6455,152 @@ impl Scene3dTable {
         let world_rc = Rc::clone(&self.entries[id.as_usize()].world);
         world_rc.borrow_mut().update_world_transforms();
 
-        // Reserve 2 MiB headroom for draw UBOs, contact shadows, and dynamic streams
-        // when deciding whether 4x MSAA fits inside the 64 MiB per-scene GPU budget.
-        const SCENE3D_MSAA_DYNAMIC_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
-
-        // Compute static scene buffer footprint (referenced procedural meshes + active
-        // batch instance buffers) and choose the frame's MSAA sample count ONCE BEFORE
-        // compiling custom Material3D shaders or assembling draw packets.
+        // Compute an upper bound on this frame's required non-target GPU memory
+        // (procedural meshes, base/sorted/contact-shadow instance streams, skinned &
+        // morphed glTF vertex streams, and per-draw UBOs) so 4x MSAA falls back to 1x
+        // BEFORE sacrificing animated deformations, contact shadows, or draw slots.
+        let contact_shadow_quad_bytes_est = (self.contact_shadow_quad_vb.len() as u64)
+            .saturating_add(self.contact_shadow_quad_ib.len() as u64);
         let (procedural_mesh_bytes, active_instance_bytes, sample_count) = {
             let reg = self.registry.borrow();
             let w = world_rc.borrow();
             let mut proc_mesh_seen = vec![false; w.meshes.len()];
             let mut procedural_mesh_bytes: u64 = 0;
-            for i in 0..w.alive.len() {
-                if w.alive[i]
-                    && w.visible[i]
-                    && let EntityGeometrySource::Mesh(mh) = w.source[i]
-                    && w.mesh_alive(mh)
-                {
-                    let slot = mh.slot as usize;
-                    if !proc_mesh_seen[slot] {
-                        proc_mesh_seen[slot] = true;
-                        let m = &w.meshes[slot];
-                        procedural_mesh_bytes = procedural_mesh_bytes
-                            .saturating_add(m.vertex_bytes.len() as u64)
-                            .saturating_add(m.index_bytes.len() as u64);
-                    }
-                }
-            }
-            for b in &w.batches {
-                if b.alive
-                    && b.visible
-                    && b.active_count > 0
-                    && let EntityGeometrySource::Mesh(mh) = b.source
-                    && w.mesh_alive(mh)
-                {
-                    let slot = mh.slot as usize;
-                    if !proc_mesh_seen[slot] {
-                        proc_mesh_seen[slot] = true;
-                        let m = &w.meshes[slot];
-                        procedural_mesh_bytes = procedural_mesh_bytes
-                            .saturating_add(m.vertex_bytes.len() as u64)
-                            .saturating_add(m.index_bytes.len() as u64);
-                    }
-                }
-            }
-            let active_instance_bytes: u64 = w
-                .batches
+            let mut estimated_deform_bytes: u64 = 0;
+            let mut estimated_draws: u64 = 0;
+            let use_contact = w.shadow_mode == Scene3dShadowMode::Contact;
+            let use_dir = w.shadow_mode == Scene3dShadowMode::Directional;
+            let max_mat_ubo: u64 = w
+                .materials
                 .iter()
-                .filter(|b| b.alive && b.visible && b.active_count > 0)
-                .fold(0u64, |acc, b| {
-                    acc.saturating_add(
-                        (b.active_count as u64) * u64::from(SCENE3D_INSTANCE_STRIDE),
-                    )
-                });
+                .filter(|m| m.alive)
+                .map(|m| m.ubo_bytes.len() as u64)
+                .max()
+                .unwrap_or(0);
+            for i in 0..w.alive.len() {
+                if !w.alive[i] || !w.visible[i] {
+                    continue;
+                }
+                match w.source[i] {
+                    EntityGeometrySource::Empty => {}
+                    EntityGeometrySource::Mesh(mh) => {
+                        if w.mesh_alive(mh) {
+                            let slot = mh.slot as usize;
+                            if !proc_mesh_seen[slot] {
+                                proc_mesh_seen[slot] = true;
+                                let m = &w.meshes[slot];
+                                procedural_mesh_bytes = procedural_mesh_bytes
+                                    .saturating_add(m.vertex_bytes.len() as u64)
+                                    .saturating_add(m.index_bytes.len() as u64);
+                            }
+                            estimated_draws = estimated_draws
+                                .saturating_add(if use_contact && w.cast_shadow[i] { 2 } else { 1 });
+                        }
+                    }
+                    EntityGeometrySource::Model { asset_id, .. } => {
+                        if let Some(asset) = reg.models_by_id.get(&asset_id) {
+                            let draw_cnt = asset.baked.draws.len() as u64;
+                            estimated_draws = estimated_draws.saturating_add(draw_cnt).saturating_add(
+                                u64::from(use_contact && w.cast_shadow[i] && draw_cnt > 0),
+                            );
+                            if w.anim_state[i].is_some() {
+                                for draw in &asset.baked.draws {
+                                    let Some(bm) = asset.baked.meshes.get(draw.mesh_index) else {
+                                        continue;
+                                    };
+                                    let Some(prim) = asset
+                                        .model
+                                        .meshes
+                                        .get(bm.mesh)
+                                        .and_then(|m| m.primitives.get(bm.primitive))
+                                    else {
+                                        continue;
+                                    };
+                                    if draw.skin.is_some() || !prim.morph_targets.is_empty() {
+                                        let vcount = prim.positions.len().min(MAX_BAKED_VERTICES) as u64;
+                                        estimated_deform_bytes = estimated_deform_bytes
+                                            .saturating_add(
+                                                vcount.saturating_mul(PbrVertex::STRIDE_BYTES as u64),
+                                            );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut active_instance_bytes: u64 = 0;
+            let mut extra_batch_instance_bytes: u64 = 0;
+            for b in &w.batches {
+                if !b.alive || !b.visible || b.active_count == 0 {
+                    continue;
+                }
+                let b_inst_bytes =
+                    (b.active_count as u64).saturating_mul(u64::from(SCENE3D_INSTANCE_STRIDE));
+                active_instance_bytes = active_instance_bytes.saturating_add(b_inst_bytes);
+                let mut batch_draw_cnt: u64 = 0;
+                match b.source {
+                    EntityGeometrySource::Empty => {}
+                    EntityGeometrySource::Mesh(mh) => {
+                        if w.mesh_alive(mh) {
+                            let slot = mh.slot as usize;
+                            if !proc_mesh_seen[slot] {
+                                proc_mesh_seen[slot] = true;
+                                let m = &w.meshes[slot];
+                                procedural_mesh_bytes = procedural_mesh_bytes
+                                    .saturating_add(m.vertex_bytes.len() as u64)
+                                    .saturating_add(m.index_bytes.len() as u64);
+                            }
+                            batch_draw_cnt = 1;
+                        }
+                    }
+                    EntityGeometrySource::Model { asset_id, .. } => {
+                        if let Some(asset) = reg.models_by_id.get(&asset_id) {
+                            batch_draw_cnt = asset.baked.draws.len() as u64;
+                        }
+                    }
+                }
+                if batch_draw_cnt > 0 {
+                    // Reserve extra copy for potential transparent-instance sorting/splitting
+                    // and contact-shadow instanced quads.
+                    extra_batch_instance_bytes = extra_batch_instance_bytes
+                        .saturating_add(b_inst_bytes)
+                        .saturating_add(if use_contact && b.cast_shadow {
+                            b_inst_bytes
+                        } else {
+                            0
+                        });
+                    estimated_draws = estimated_draws
+                        .saturating_add(batch_draw_cnt)
+                        .saturating_add(u64::from(use_contact && b.cast_shadow));
+                }
+            }
+            let per_draw_ubo_upper = (SCENE3D_UBO_BYTE_SIZE as u64)
+                .saturating_add(if use_dir {
+                    SCENE3D_SHADOW_UBO_BYTE_SIZE as u64
+                } else {
+                    0
+                })
+                .saturating_add(max_mat_ubo);
+            let estimated_ubo_bytes = estimated_draws
+                .min(MAX_SCENE3D_DRAWS_PER_FRAME as u64)
+                .saturating_mul(per_draw_ubo_upper);
+            let estimated_contact_quad = if use_contact {
+                contact_shadow_quad_bytes_est
+            } else {
+                0
+            };
             let reserved_bytes = procedural_mesh_bytes
                 .saturating_add(active_instance_bytes)
-                .saturating_add(SCENE3D_MSAA_DYNAMIC_HEADROOM_BYTES);
+                .saturating_add(extra_batch_instance_bytes)
+                .saturating_add(estimated_deform_bytes)
+                .saturating_add(estimated_ubo_bytes)
+                .saturating_add(estimated_contact_quad);
             let sample_count = self.gpu.select_sample_count(
                 factory,
                 pixel_w,
                 pixel_h,
-                w.shadow_mode == Scene3dShadowMode::Directional,
+                use_dir,
                 reserved_bytes,
             );
             let mut mat_ids: Vec<u32> = Vec::new();
