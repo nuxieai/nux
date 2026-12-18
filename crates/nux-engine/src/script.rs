@@ -972,8 +972,8 @@ impl ScriptTable {
     }
 
     /// Validate Luau bytecode (either raw Luau bytecode or a `SignedContent`
-    /// envelope, including nonzero/signed Scene3D envelopes) using a temporary
-    /// bounded VM without mutating this table's assets.
+    /// envelope, including nonzero/signed Scene3D envelopes) structurally within
+    /// the hardened bytecode size ceiling without allocating a throwaway VM.
     ///
     /// Returns `false` when built without the `scripting-luau` feature.
     pub fn validate_bytecode(bytecode: &[u8]) -> bool {
@@ -987,14 +987,11 @@ impl ScriptTable {
             if bytecode.is_empty() {
                 return false;
             }
-            let decoded = crate::scene3d::Scene3dTable::decode_script_bytecode(bytecode);
-            if decoded.is_empty() {
+            let decoded = crate::scene3d::Scene3dTable::decode_script_bytecode_slice(bytecode);
+            if decoded.is_empty() || decoded.len() > hardened_luau_limits().max_bytecode_bytes {
                 return false;
             }
-            let Ok(mut vm) = Vm::with_limits(hardened_luau_limits()) else {
-                return false;
-            };
-            vm.load(b"<validate>", &decoded).is_ok()
+            nux_luau_vm::validate_bytecode(decoded).is_ok()
         }
     }
 

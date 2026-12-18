@@ -856,3 +856,128 @@ end
         .collect();
     assert_eq!(emitted_wheel, vec![format!("W:SC:{wheel_mods}")]);
 }
+
+#[test]
+fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
+    use nux::engine::ObjectRef;
+    use nux::engine::scene3d::{PROP_SCENE3D_SCRIPT_ASSET_ID, TYPE_SCENE3D};
+
+    let pure_s3d = compile_luau_envelope(
+        br#"
+        return function(scene)
+            local box = scene:spawn(Mesh3D.box(1, 1, 1))
+            return {
+                init = function(self)
+                    box:setPosition(0, 1, 0)
+                    scene:emit("pure_s3d_ok", 1)
+                end,
+            }
+        end
+        "#,
+    );
+    let module_scope_s3d = compile_luau_envelope(
+        br#"
+        local Q = Quat.fromAxisAngle(vector.create(0, 1, 0), 0.5)
+        return function(scene)
+            local _ = Q
+            return {
+                init = function(self)
+                    scene:emit("module_s3d_ok", 2)
+                end,
+            }
+        end
+        "#,
+    );
+    let minimal_s3d = compile_luau_envelope(
+        br#"
+        return function(scene)
+            return {
+                init = function(self)
+                    scene:emit("minimal_s3d_ok", 3)
+                end,
+            }
+        end
+        "#,
+    );
+    let throwing_s3d = compile_luau_envelope(br#"local _ = Quat; error("scene3d boom")"#);
+    let throwing_canvas = compile_luau_envelope(br#"error("canvas boom")"#);
+    let non_fn_module = compile_luau_envelope(br#"return 42"#);
+    let bad_bytecode = vec![0u8, 0xff, 0xfe, 0xfd];
+    let trunc_signed = vec![0x80u8, 0x01, 0x02];
+
+    let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+
+    {
+        let mut f = factory.borrow_mut();
+        let mut h = host.borrow_mut();
+
+        // Register all three Scene3D script styles — none should boot the `<canvas>` ScriptVm.
+        h.register_script("pure.luau", &pure_s3d, f.as_mut())
+            .expect("register pure Scene3D");
+        h.register_script("mod_quat.luau", &module_scope_s3d, f.as_mut())
+            .expect("register module-scope Quat Scene3D");
+        h.register_script("minimal.luau", &minimal_s3d, f.as_mut())
+            .expect("register minimal Scene3D");
+        assert!(
+            !h.has_canvas_vm(),
+            "registering Scene3D scripts must not boot the <canvas> ScriptVm"
+        );
+
+        // Invalid bytecode, truncated signed envelope, and throwing Scene3D module must all fail
+        // without booting the `<canvas>` ScriptVm or clobbering existing registrations.
+        assert!(h.register_script("bad.luau", &bad_bytecode, f.as_mut()).is_err());
+        assert!(h.register_script("trunc.luau", &trunc_signed, f.as_mut()).is_err());
+        assert!(h.register_script("pure.luau", &throwing_s3d, f.as_mut()).is_err());
+        assert!(
+            !h.has_canvas_vm(),
+            "invalid bytecode and Scene3D module errors must not boot the <canvas> ScriptVm"
+        );
+    }
+
+    // Mount and run a `<scene3d>` node on an EnginePlayer backed by EngineScriptBackend;
+    // `<canvas>` ScriptVm must remain unbooted end-to-end.
+    let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+    let (sid, _) = file.register_script("pure.luau", pure_s3d);
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("instantiate");
+    let mut b = NxcbBuilder::new();
+    b.create(1, 409, Some(ObjectRef::Loaded(0)), None);
+    b.create(2, TYPE_SCENE3D, Some(ObjectRef::Id(1)), None);
+    b.set_unsigned(ObjectRef::Id(2), PROP_SCENE3D_SCRIPT_ASSET_ID, sid);
+    player
+        .apply_command_buffer(&b.finish())
+        .expect("apply scene3d");
+    let out = player
+        .step(&EngineStepInput::default())
+        .expect("step scene3d");
+    assert!(
+        out.script_events.iter().any(|e| e.name == "pure_s3d_ok"),
+        "Scene3D script must execute cleanly"
+    );
+    assert!(
+        !host.borrow().has_canvas_vm(),
+        "running a Scene3D-only experience must never boot the <canvas> ScriptVm"
+    );
+
+    // Non-Scene3D malformed modules (`error(...)`, `return 42`) still fail immediately on register.
+    {
+        let mut f = factory.borrow_mut();
+        let mut h = host.borrow_mut();
+        assert!(
+            h.register_script("broken.luau", &throwing_canvas, f.as_mut())
+                .is_err()
+        );
+        assert!(
+            h.register_script("num.luau", &non_fn_module, f.as_mut())
+                .is_err()
+        );
+    }
+}

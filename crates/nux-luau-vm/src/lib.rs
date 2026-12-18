@@ -74,7 +74,9 @@ mod vm;
 
 /// The bytecode versions this VM loads (`bytecode` module docs): hosts that
 /// validate bytecode before loading it admit the same range.
-pub use bytecode::validate::{BytecodeValidationError, validate_bytecode};
+pub use bytecode::validate::{
+    BytecodeModuleSummary, BytecodeValidationError, validate_bytecode, validate_bytecode_summary,
+};
 pub use bytecode::{VERSION_MAX as BYTECODE_VERSION_MAX, VERSION_MIN as BYTECODE_VERSION_MIN};
 pub use embed::{
     AnyUserData, Buffer, DirectField, FromLua, FromLuaMulti, Function, HostContFn, HostCtx, HostFn,

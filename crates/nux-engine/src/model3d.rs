@@ -4,6 +4,8 @@
 //! Zero idle cost when static (`autoRotateSpeed == 0`, no active orbit inertia,
 //! and no playing `animationClip`).
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -90,12 +92,89 @@ impl Model3dToneMapping {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static GLB_BAKE_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_glb_bake_count() {
+    GLB_BAKE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn glb_bake_count() -> usize {
+    GLB_BAKE_COUNT.with(Cell::get)
+}
+
 /// Pre-baked vertex/index byte buffers for one primitive of a registered GLB asset.
 #[derive(Clone)]
 pub struct BakedPrimitiveBytes {
     pub vertex_bytes: Vec<u8>,
     pub index_bytes: Vec<u8>,
     pub index_count: u32,
+}
+
+/// Immutable parsed and baked `.glb` model payload shared across `EngineAssetStore`
+/// and every `Scene` / `Model3dTable` / `Scene3dTable` that mounts it so embedded
+/// PBR PNG/JPEG textures and vertex buffers are decoded and packed once.
+pub struct BakedModel3d {
+    pub model: Arc<Model>,
+    pub baked: Arc<BakedScene>,
+    pub baked_bytes: Arc<Vec<BakedPrimitiveBytes>>,
+    /// Pre-baked ground contact shadow quad placed beneath `baked.norm_min[1]`.
+    pub shadow_prim: Arc<BakedPrimitiveBytes>,
+    /// Precomputed 32x32 smooth radial-falloff straight-alpha RGBA8 shadow texture.
+    pub shadow_image: Arc<DecodedTextureImage>,
+    /// Center of the ground contact shadow quad in normalized space (for blend sorting).
+    pub shadow_center: [f32; 3],
+}
+
+impl BakedModel3d {
+    /// Parses, validates, and bakes binary glTF (`.glb`) bytes into a shared
+    /// [`BakedModel3d`] once.
+    pub fn from_glb(glb_bytes: &[u8]) -> Result<Arc<Self>, String> {
+        #[cfg(test)]
+        GLB_BAKE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+        let model = Arc::new(nux_model3d::read(glb_bytes).map_err(|e| e.to_string())?);
+        let baked = Arc::new(try_bake_model(&model).map_err(|e| e.to_string())?);
+        let baked_bytes = Arc::new(
+            baked
+                .meshes
+                .iter()
+                .map(|m| BakedPrimitiveBytes {
+                    vertex_bytes: m.vertex_bytes(),
+                    index_bytes: m.index_bytes(),
+                    index_count: m.indices.len() as u32,
+                })
+                .collect(),
+        );
+        let (shadow_verts, shadow_idxs, shadow_center) =
+            contact_shadow_quad(baked.norm_min, baked.norm_max);
+        let mut shadow_vbytes =
+            Vec::with_capacity(shadow_verts.len() * nux_model3d::bake::PbrVertex::STRIDE_BYTES);
+        for v in &shadow_verts {
+            shadow_vbytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut shadow_ibytes = Vec::with_capacity(shadow_idxs.len() * 4);
+        for &idx in &shadow_idxs {
+            shadow_ibytes.extend_from_slice(&idx.to_le_bytes());
+        }
+        let shadow_prim = Arc::new(BakedPrimitiveBytes {
+            vertex_bytes: shadow_vbytes,
+            index_bytes: shadow_ibytes,
+            index_count: shadow_idxs.len() as u32,
+        });
+        let shadow_image = Arc::new(contact_shadow_texture_rgba());
+        Ok(Arc::new(Self {
+            model,
+            baked,
+            baked_bytes,
+            shadow_prim,
+            shadow_image,
+            shadow_center,
+        }))
+    }
 }
 
 /// Registered parsed GLB model asset shared across all referencing `Model3d` nodes.
@@ -232,9 +311,76 @@ impl Model3dTable {
 
     /// Validates that `glb_bytes` parses and bakes cleanly as a binary glTF asset.
     pub fn validate_glb(glb_bytes: &[u8]) -> Result<(), String> {
-        let model = nux_model3d::read(glb_bytes).map_err(|e| e.to_string())?;
-        let _ = try_bake_model(&model).map_err(|e| e.to_string())?;
-        Ok(())
+        Self::bake_glb(glb_bytes).map(|_| ())
+    }
+
+    /// Parses, validates, and bakes `glb_bytes` into a reusable [`Arc<BakedModel3d>`].
+    pub fn bake_glb(glb_bytes: &[u8]) -> Result<Arc<BakedModel3d>, String> {
+        BakedModel3d::from_glb(glb_bytes)
+    }
+
+    /// Registers a pre-baked [`Arc<BakedModel3d>`] with a monotonic `revision` tag
+    /// without re-parsing `.glb` or re-decoding embedded PBR textures.
+    pub fn register_baked_asset_revision(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        baked_asset: Arc<BakedModel3d>,
+        revision: u64,
+    ) -> Arc<Model> {
+        let name = name.into();
+        if revision != 0
+            && let Some(existing) = self.assets.get(&asset_id)
+            && existing.revision == revision
+        {
+            if !name.is_empty() {
+                self.asset_names.insert(name.clone(), asset_id);
+                for m in &mut self.models {
+                    if m.alive
+                        && m.asset_id.is_none()
+                        && m.asset_name.as_deref() == Some(name.as_str())
+                    {
+                        m.asset_id = Some(asset_id);
+                        m.dirty = true;
+                        m.last_error = None;
+                    }
+                }
+            }
+            return Arc::clone(&existing.model);
+        }
+
+        if !name.is_empty() {
+            self.asset_names.insert(name.clone(), asset_id);
+        }
+        self.gpu.invalidate_asset(asset_id);
+        let model = Arc::clone(&baked_asset.model);
+        self.assets.insert(
+            asset_id,
+            RegisteredModel3dAsset {
+                asset_id,
+                name: name.clone(),
+                revision,
+                model: Arc::clone(&baked_asset.model),
+                baked: Arc::clone(&baked_asset.baked),
+                baked_bytes: Arc::clone(&baked_asset.baked_bytes),
+                shadow_prim: Arc::clone(&baked_asset.shadow_prim),
+                shadow_image: Arc::clone(&baked_asset.shadow_image),
+                shadow_center: baked_asset.shadow_center,
+            },
+        );
+        for m in &mut self.models {
+            if !m.alive {
+                continue;
+            }
+            let matches_id = m.asset_id == Some(asset_id);
+            let matches_name = !name.is_empty() && m.asset_name.as_deref() == Some(name.as_str());
+            if matches_id || matches_name {
+                m.asset_id = Some(asset_id);
+                m.dirty = true;
+                m.last_error = None;
+            }
+        }
+        model
     }
 
     /// Registers and parses a `.glb` (or self-contained `.gltf`) asset by `asset_id` and `name`.
@@ -276,68 +422,8 @@ impl Model3dTable {
             }
             return Ok(Arc::clone(&existing.model));
         }
-        let model = Arc::new(nux_model3d::read(glb_bytes).map_err(|e| e.to_string())?);
-        let baked = Arc::new(try_bake_model(&model).map_err(|e| e.to_string())?);
-        let baked_bytes = Arc::new(
-            baked
-                .meshes
-                .iter()
-                .map(|m| BakedPrimitiveBytes {
-                    vertex_bytes: m.vertex_bytes(),
-                    index_bytes: m.index_bytes(),
-                    index_count: m.indices.len() as u32,
-                })
-                .collect(),
-        );
-        let (shadow_verts, shadow_idxs, shadow_center) =
-            contact_shadow_quad(baked.norm_min, baked.norm_max);
-        let mut shadow_vbytes =
-            Vec::with_capacity(shadow_verts.len() * nux_model3d::bake::PbrVertex::STRIDE_BYTES);
-        for v in &shadow_verts {
-            shadow_vbytes.extend_from_slice(&v.to_le_bytes());
-        }
-        let mut shadow_ibytes = Vec::with_capacity(shadow_idxs.len() * 4);
-        for &idx in &shadow_idxs {
-            shadow_ibytes.extend_from_slice(&idx.to_le_bytes());
-        }
-        let shadow_prim = Arc::new(BakedPrimitiveBytes {
-            vertex_bytes: shadow_vbytes,
-            index_bytes: shadow_ibytes,
-            index_count: shadow_idxs.len() as u32,
-        });
-        let shadow_image = Arc::new(contact_shadow_texture_rgba());
-
-        if !name.is_empty() {
-            self.asset_names.insert(name.clone(), asset_id);
-        }
-        self.gpu.invalidate_asset(asset_id);
-        self.assets.insert(
-            asset_id,
-            RegisteredModel3dAsset {
-                asset_id,
-                name: name.clone(),
-                revision,
-                model: Arc::clone(&model),
-                baked,
-                baked_bytes,
-                shadow_prim,
-                shadow_image,
-                shadow_center,
-            },
-        );
-        for m in &mut self.models {
-            if !m.alive {
-                continue;
-            }
-            let matches_id = m.asset_id == Some(asset_id);
-            let matches_name = !name.is_empty() && m.asset_name.as_deref() == Some(name.as_str());
-            if matches_id || matches_name {
-                m.asset_id = Some(asset_id);
-                m.dirty = true;
-                m.last_error = None;
-            }
-        }
-        Ok(model)
+        let baked_asset = BakedModel3d::from_glb(glb_bytes)?;
+        Ok(self.register_baked_asset_revision(asset_id, name, baked_asset, revision))
     }
 
     pub fn registered_asset(&self, asset_id: u32) -> Option<&RegisteredModel3dAsset> {

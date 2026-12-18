@@ -1513,6 +1513,29 @@ impl Scene {
         Ok(model)
     }
 
+    /// Register a pre-baked [`crate::model3d::BakedModel3d`] asset with a monotonic revision tag,
+    /// sharing its parsed model, baked mesh buffers, and decoded PBR textures with zero re-baking.
+    pub fn register_baked_model3d_asset_revision(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        baked: std::sync::Arc<crate::model3d::BakedModel3d>,
+        revision: u64,
+    ) -> std::sync::Arc<nux_model3d::Model> {
+        let prev_rev = self.models.registered_asset(asset_id).map(|a| a.revision);
+        let model = self
+            .models
+            .register_baked_asset_revision(asset_id, name, baked, revision);
+        if revision == 0 || prev_rev != Some(revision) {
+            if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
+                self.scene3d.sync_model_asset(reg);
+            }
+            self.draw_order.mark_all_dirty();
+            self.revision = self.revision.saturating_add(1);
+        }
+        model
+    }
+
     /// Evaluate a `ScriptedTransitionCondition` node's `evaluate(self) -> bool`.
     pub fn evaluate_script_condition(
         &mut self,

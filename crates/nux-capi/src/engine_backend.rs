@@ -317,11 +317,10 @@ impl EngineFileBackend {
         if name.is_empty() || bytes.is_empty() {
             return Err(NuxStatus::InvalidArgument);
         }
-        nux::engine::Model3dTable::validate_glb(bytes).map_err(|_| NuxStatus::ImportError)?;
-        Ok(self
-            .engine
+        self.engine
             .borrow_mut()
-            .register_model3d(name, bytes.to_vec()))
+            .register_model3d_validated(name, bytes.to_vec())
+            .map_err(|_| NuxStatus::ImportError)
     }
 
     #[allow(dead_code)]
@@ -334,11 +333,10 @@ impl EngineFileBackend {
         if bytes.is_empty() {
             return Err(NuxStatus::InvalidArgument);
         }
-        nux::engine::Model3dTable::validate_glb(bytes).map_err(|_| NuxStatus::ImportError)?;
-        Ok(self
-            .engine
+        self.engine
             .borrow_mut()
-            .register_model3d_with_id(asset_id, name, bytes.to_vec()))
+            .register_model3d_validated_with_id(asset_id, name, bytes.to_vec())
+            .map_err(|_| NuxStatus::ImportError)
     }
 
     pub(crate) fn register_empty_artboard(

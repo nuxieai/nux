@@ -23,6 +23,7 @@ use nux_render_api::{Factory, RenderImage, Renderer};
 
 use crate::draw_order::{DrawOp, InterleavedDrawOp};
 use crate::id::{NodeIdx, ObjectRef};
+use crate::model3d::{BakedModel3d, Model3dTable};
 use crate::motion::StateChangeReport;
 use crate::nxcb::BorrowedValue;
 use crate::scene::{
@@ -147,8 +148,17 @@ struct StoredShader {
 struct StoredModel3d {
     asset_id: u32,
     name: String,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
+    baked: Rc<RefCell<Option<Result<Arc<BakedModel3d>, String>>>>,
     revision: u64,
+}
+
+impl StoredModel3d {
+    fn baked_or_bake(&self) -> Option<Arc<BakedModel3d>> {
+        let mut slot = self.baked.borrow_mut();
+        let entry = slot.get_or_insert_with(|| Model3dTable::bake_glb(&self.bytes));
+        entry.as_ref().ok().map(Arc::clone)
+    }
 }
 
 /// Shared mutable asset store owned by [`EngineFile`] and observed by live
@@ -157,6 +167,7 @@ struct StoredModel3d {
 #[derive(Default)]
 struct EngineAssetStore {
     revision: u64,
+    models3d_revision: u64,
     next_asset_id: u32,
     fonts: Vec<StoredFont>,
     font_by_name: HashMap<String, usize>,
@@ -339,9 +350,12 @@ impl EngineAssetStore {
         explicit_id: Option<u32>,
         name: &str,
         bytes: Vec<u8>,
+        prebaked: Option<Arc<BakedModel3d>>,
     ) -> (u32, bool) {
         self.revision = self.revision.saturating_add(1);
-        let entry_rev = self.revision;
+        self.models3d_revision = self.models3d_revision.saturating_add(1);
+        let entry_rev = self.models3d_revision;
+        let bytes_arc: Arc<[u8]> = Arc::from(bytes);
         if let Some(id) = explicit_id {
             if let Some(slot) = self.models3d.iter().position(|e| e.asset_id == id) {
                 let prev_name = std::mem::replace(&mut self.models3d[slot].name, name.to_owned());
@@ -352,7 +366,13 @@ impl EngineAssetStore {
                     self.model3d_by_name.remove(&prev_name);
                 }
                 let entry = &mut self.models3d[slot];
-                entry.bytes = bytes;
+                let same_bytes = entry.bytes.as_ref() == bytes_arc.as_ref();
+                entry.bytes = bytes_arc;
+                if let Some(baked) = prebaked {
+                    entry.baked = Rc::new(RefCell::new(Some(Ok(baked))));
+                } else if !same_bytes {
+                    entry.baked = Rc::new(RefCell::new(None));
+                }
                 entry.revision = entry_rev;
                 if !name.is_empty() {
                     self.model3d_by_name.insert(name.to_owned(), slot);
@@ -364,7 +384,8 @@ impl EngineAssetStore {
             self.models3d.push(StoredModel3d {
                 asset_id: id,
                 name: name.to_owned(),
-                bytes,
+                bytes: bytes_arc,
+                baked: Rc::new(RefCell::new(prebaked.map(Ok))),
                 revision: entry_rev,
             });
             if !name.is_empty() {
@@ -376,7 +397,13 @@ impl EngineAssetStore {
             && let Some(&slot) = self.model3d_by_name.get(name)
         {
             let entry = &mut self.models3d[slot];
-            entry.bytes = bytes;
+            let same_bytes = entry.bytes.as_ref() == bytes_arc.as_ref();
+            entry.bytes = bytes_arc;
+            if let Some(baked) = prebaked {
+                entry.baked = Rc::new(RefCell::new(Some(Ok(baked))));
+            } else if !same_bytes {
+                entry.baked = Rc::new(RefCell::new(None));
+            }
             entry.revision = entry_rev;
             return (entry.asset_id, false);
         }
@@ -385,13 +412,53 @@ impl EngineAssetStore {
         self.models3d.push(StoredModel3d {
             asset_id,
             name: name.to_owned(),
-            bytes,
+            bytes: bytes_arc,
+            baked: Rc::new(RefCell::new(prebaked.map(Ok))),
             revision: entry_rev,
         });
         if !name.is_empty() {
             self.model3d_by_name.insert(name.to_owned(), slot);
         }
         (asset_id, true)
+    }
+
+    fn find_cached_baked_model3d(
+        &self,
+        explicit_id: Option<u32>,
+        name: &str,
+        bytes: &[u8],
+    ) -> Option<Arc<BakedModel3d>> {
+        let slot = if let Some(id) = explicit_id {
+            self.models3d.iter().position(|e| e.asset_id == id)
+        } else if !name.is_empty() {
+            self.model3d_by_name.get(name).copied()
+        } else {
+            None
+        }?;
+        let entry = self.models3d.get(slot)?;
+        if entry.bytes.as_ref() != bytes {
+            return None;
+        }
+        entry
+            .baked
+            .borrow()
+            .as_ref()
+            .and_then(|res| res.as_ref().ok().map(Arc::clone))
+    }
+
+    fn register_model3d_validated(
+        &mut self,
+        explicit_id: Option<u32>,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(u32, bool), String> {
+        let baked = if let Some(cached) = self.find_cached_baked_model3d(explicit_id, name, &bytes)
+        {
+            cached
+        } else {
+            Model3dTable::bake_glb(&bytes)?
+        };
+        Ok(self.register_model3d(explicit_id, name, bytes, Some(baked)))
     }
 
     fn register_artboard_template(&mut self, template: ScriptArtboardTemplate) {
@@ -406,7 +473,28 @@ impl EngineAssetStore {
         self.revision = self.revision.saturating_add(1);
     }
 
+    fn sync_models3d_into_scene(&self, scene: &mut Scene) {
+        if self.models3d.is_empty() {
+            return;
+        }
+        for m in &self.models3d {
+            if let Some(baked) = m.baked_or_bake() {
+                let _ = scene.register_baked_model3d_asset_revision(
+                    m.asset_id,
+                    m.name.clone(),
+                    baked,
+                    m.revision,
+                );
+            }
+        }
+    }
+
     fn sync_into_scene(&self, scene: &mut Scene) {
+        let sync_models = !scene.models.is_empty() || !scene.scene3d.is_empty();
+        self.sync_into_scene_with_models(scene, sync_models);
+    }
+
+    fn sync_into_scene_with_models(&self, scene: &mut Scene, sync_models: bool) {
         if let Some(default_font) = self.default_font.as_ref() {
             scene.set_default_font(Arc::clone(default_font));
         }
@@ -463,13 +551,8 @@ impl EngineAssetStore {
                 );
             }
         }
-        for m in &self.models3d {
-            let _ = scene.register_model3d_asset_revision(
-                m.asset_id,
-                m.name.clone(),
-                &m.bytes,
-                m.revision,
-            );
+        if sync_models {
+            self.sync_models3d_into_scene(scene);
         }
         // Instantiate pending script / Scene3D controllers AFTER scripts, shaders,
         // and models have all been synchronized so `init(self)` sees every asset.
@@ -725,7 +808,21 @@ impl EngineFile {
 
     /// Register or update a binary glTF (`.glb`) 3D model asset by name. Returns `(asset_id, is_new)`.
     pub fn register_model3d(&mut self, name: &str, bytes: Vec<u8>) -> (u32, bool) {
-        self.assets.borrow_mut().register_model3d(None, name, bytes)
+        self.assets
+            .borrow_mut()
+            .register_model3d(None, name, bytes, None)
+    }
+
+    /// Validate, bake once, and register or update a binary glTF (`.glb`) 3D model
+    /// asset by name, caching its [`Arc<BakedModel3d>`] for every scene that mounts it.
+    pub fn register_model3d_validated(
+        &mut self,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(u32, bool), String> {
+        self.assets
+            .borrow_mut()
+            .register_model3d_validated(None, name, bytes)
     }
 
     /// Register or update a binary glTF (`.glb`) 3D model asset with an explicit
@@ -738,7 +835,20 @@ impl EngineFile {
     ) -> (u32, bool) {
         self.assets
             .borrow_mut()
-            .register_model3d(Some(asset_id), name, bytes)
+            .register_model3d(Some(asset_id), name, bytes, None)
+    }
+
+    /// Validate, bake once, and register or update a binary glTF (`.glb`) 3D model
+    /// asset with an explicit numeric `asset_id` and `name`.
+    pub fn register_model3d_validated_with_id(
+        &mut self,
+        asset_id: u32,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(u32, bool), String> {
+        self.assets
+            .borrow_mut()
+            .register_model3d_validated(Some(asset_id), name, bytes)
     }
 
     /// Look up registered `.glb` model payload bytes by name.
@@ -747,7 +857,7 @@ impl EngineFile {
         let &slot = store.model3d_by_name.get(name)?;
         let entry = store.models3d.get(slot)?;
         debug_assert_eq!(entry.name, name);
-        Some(entry.bytes.clone())
+        Some(entry.bytes.to_vec())
     }
 
     /// Commit an artboard template's command buffers at `artboard_index` so future
@@ -834,7 +944,7 @@ impl EngineFile {
             }));
         let synced_asset_revision = {
             let store = self.assets.borrow();
-            store.sync_into_scene(&mut scene);
+            store.sync_into_scene_with_models(&mut scene, false);
             store.revision
         };
         if !def.init_nxcb.is_empty() {
@@ -842,11 +952,20 @@ impl EngineFile {
                 .apply_command_buffer(&def.init_nxcb)
                 .map_err(|err| PlayerError::InitCommandFailed(format!("{err:?}")))?;
         }
+        let synced_models3d_revision = if !scene.models.is_empty() || !scene.scene3d.is_empty() {
+            let store = self.assets.borrow();
+            store.sync_models3d_into_scene(&mut scene);
+            scene.instantiate_pending_scripts();
+            store.models3d_revision
+        } else {
+            0
+        };
         Ok(EnginePlayer {
             id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed),
             scene,
             assets: Rc::clone(&self.assets),
             synced_asset_revision,
+            synced_models3d_revision,
             driver: None,
             undelivered_events: VecDeque::new(),
             drag_start_distance: 10.0,
@@ -1110,6 +1229,7 @@ pub struct EnginePlayer {
     pub scene: Scene,
     assets: Rc<RefCell<EngineAssetStore>>,
     synced_asset_revision: u64,
+    synced_models3d_revision: u64,
     driver: Option<Box<dyn EngineDriver>>,
     undelivered_events: VecDeque<EnginePlayerEvent>,
     drag_start_distance: f32,
@@ -1156,6 +1276,7 @@ impl EnginePlayer {
     pub fn apply_command_buffer(&mut self, bytes: &[u8]) -> Result<BatchReceipt, ApplyError> {
         let receipt = self.scene.apply_command_buffer(bytes)?;
         self.record_batch_bytes(bytes);
+        self.sync_models3d_if_needed();
         Ok(receipt)
     }
 
@@ -1340,12 +1461,35 @@ impl EnginePlayer {
         self.scene.awake_content_height()
     }
 
+    fn sync_models3d_if_needed(&mut self) {
+        if self.scene.models.is_empty() && self.scene.scene3d.is_empty() {
+            return;
+        }
+        let store = self.assets.borrow();
+        if !store.models3d.is_empty() && store.models3d_revision != self.synced_models3d_revision {
+            store.sync_models3d_into_scene(&mut self.scene);
+            self.scene.instantiate_pending_scripts();
+            self.synced_models3d_revision = store.models3d_revision;
+        }
+    }
+
     /// Pull any late-arriving asset registrations from the owning [`EngineFile`].
     pub fn sync_assets(&mut self) {
         let store = self.assets.borrow();
+        let scene_uses_3d = !self.scene.models.is_empty() || !self.scene.scene3d.is_empty();
         if store.revision != self.synced_asset_revision {
-            store.sync_into_scene(&mut self.scene);
+            store.sync_into_scene_with_models(&mut self.scene, scene_uses_3d);
             self.synced_asset_revision = store.revision;
+            if scene_uses_3d {
+                self.synced_models3d_revision = store.models3d_revision;
+            }
+        } else if scene_uses_3d
+            && !store.models3d.is_empty()
+            && store.models3d_revision != self.synced_models3d_revision
+        {
+            store.sync_models3d_into_scene(&mut self.scene);
+            self.scene.instantiate_pending_scripts();
+            self.synced_models3d_revision = store.models3d_revision;
         }
     }
 
@@ -1611,6 +1755,7 @@ impl EnginePlayer {
                     break;
                 }
                 driver_wrote = true;
+                self.sync_assets();
                 // Settle driver writes within the same frame without replaying
                 // per-frame Scene3D `advance(self, dt)` simulation.
                 let settle = self.scene.step_settle_deferred_audio();
