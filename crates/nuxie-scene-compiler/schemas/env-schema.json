@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "reduceMotion": { "type": "boolean" },
+    "safeArea": {
+      "type": "object",
+      "properties": {
+        "top": { "type": "number" },
+        "bottom": { "type": "number" },
+        "left": { "type": "number" },
+        "right": { "type": "number" }
+      }
+    },
+    "fontScale": { "type": "number", "default": 1 },
+    "colorScheme": { "type": "string", "enum": ["light", "dark"] },
+    "width": { "type": "number" },
+    "height": { "type": "number" },
+    "fold": {
+      "type": "object",
+      "properties": {
+        "available": { "type": "boolean", "default": false },
+        "state": { "type": "string", "enum": ["unavailable", "unknown", "closed", "partially-open", "fully-open"], "default": "unavailable" },
+        "openProgress": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 },
+        "foldProgress": { "type": "number", "minimum": 0, "maximum": 1, "default": 0 }
+      }
+    },
+    "layout": {
+      "type": "object",
+      "description": "Where an active hinge or occlusion splits the screen, in the screen's own points, as the host observes it. axis 0: no split; 1: the band runs top to bottom, so the screen splits into a leading and a trailing column; 2: the band runs side to side, splitting it into an upper and a lower row. leading is where the band begins along the split (its left x, or its top y); gap is its thickness. Hosts with no observation keep the neutral 0s.",
+      "properties": {
+        "split": {
+          "type": "object",
+          "properties": {
+            "axis": { "type": "number", "minimum": 0, "maximum": 2, "default": 0 },
+            "leading": { "type": "number", "minimum": 0, "default": 0 },
+            "gap": { "type": "number", "minimum": 0, "default": 0 }
+          }
+        }
+      }
+    },
+    "platform": { "type": "string", "enum": ["ios", "android"] },
+    "locale": { "type": "string" }
+  }
+}

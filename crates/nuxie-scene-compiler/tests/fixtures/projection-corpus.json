@@ -1,0 +1,1459 @@
+{
+  "version": 1,
+  "authoredHtml": "<div layer-name=\"Projection corpus\" style=\"position:absolute; left:0; top:0; width:600px; height:240px; flex-direction:row\"><div data-show=\"visible\" layer-name=\"Root visible\" style=\"position:absolute; left:8px; top:8px; width:120px; height:24px; background-color:#225588\"><span style=\"font-family:Inter\">Visible</span></div><div data-show=\"settings.beta\" layer-name=\"Nested visible\" style=\"position:absolute; left:8px; top:40px; width:120px; height:24px; background-color:#337755\"><span style=\"font-family:Inter\">Beta</span></div><span data-bind=\"settings.title\" style=\"position:absolute; left:8px; top:72px; width:120px; height:24px; font-size:16px; color:#112233; font-family:Inter\">Nested title</span><div data-bind:opacity=\"dim\" layer-name=\"Dimmed\" style=\"position:absolute; left:144px; top:8px; width:40px; height:40px; opacity:1; background-color:#336699\"></div><div data-show=\"visible\" data-bind:opacity=\"dim\" layer-name=\"Nested composition\" style=\"position:absolute; left:220px; top:8px; width:120px; height:56px; opacity:1; background-color:#112233\"><div data-show=\"settings.beta\" layer-name=\"Nested composition target\" style=\"position:absolute; left:8px; top:8px; width:40px; height:20px; opacity:0.5; background-color:#ff0000\"></div></div><div layer-name=\"Flowing text host\" style=\"position:absolute; left:220px; top:80px; width:160px; height:32px\"><span data-show=\"settings.beta\" layer-name=\"Flowing conditional text\" style=\"width:150px; height:24px; font-size:14px; color:#224466; font-family:Inter\">Flowing text</span></div><instance component=\"ProjectionCorpusCard\" data-show=\"visible\" layer-name=\"Conditional component\" style=\"position:absolute; left:400px; top:8px; width:100px; height:64px; opacity:0.8\"></instance><div data-repeat=\"paywall.products\" data-as=\"product\" style=\"position:absolute; left:8px; top:112px; width:180px; height:72px\"><div data-show=\"product.isSelected\" style=\"position:absolute; left:0; top:0; width:48px; height:20px; background-color:#44aa66\"><span style=\"font-family:Inter\">Selected</span></div><div data-show=\"product.isUnselected\" style=\"position:absolute; left:52px; top:0; width:64px; height:20px; background-color:#aa6644\"><span style=\"font-family:Inter\">Unselected</span></div><div data-show=\"product.available\" style=\"position:absolute; left:0; top:24px; width:64px; height:20px; background-color:#4466aa\"><span style=\"font-family:Inter\">Available</span></div><span data-bind=\"product.name\" style=\"position:absolute; left:0; top:48px; width:120px; height:20px; font-size:14px; color:#112233; font-family:Inter\">Product</span></div></div>",
+  "project": {
+    "id": "project_projection_corpus",
+    "data": {}
+  },
+  "document": {
+    "rootId": "project_projection_corpus",
+    "nodes": [
+      {
+        "id": "project_projection_corpus",
+        "projectId": "project_projection_corpus",
+        "parentId": null,
+        "orderKey": "a0",
+        "kind": "root",
+        "type": "root",
+        "data": {
+          "kind": "root"
+        }
+      },
+      {
+        "id": "vm.root",
+        "projectId": "project_projection_corpus",
+        "parentId": "project_projection_corpus",
+        "orderKey": "b0",
+        "kind": "view_model",
+        "type": "view_model",
+        "name": "Runtime",
+        "data": {
+          "kind": "view_model",
+          "viewModelPathId": 101,
+          "properties": {
+            "visible": {
+              "type": "boolean",
+              "propertyId": 7,
+              "defaultValue": true
+            },
+            "dim": {
+              "type": "number",
+              "propertyId": 8
+            },
+            "settings": {
+              "type": "viewModel",
+              "propertyId": 9,
+              "viewModelId": "vm.settings"
+            },
+            "paywall": {
+              "type": "viewModel",
+              "propertyId": 10,
+              "viewModelId": "vm.paywall"
+            }
+          }
+        }
+      },
+      {
+        "id": "vm.settings",
+        "projectId": "project_projection_corpus",
+        "parentId": "project_projection_corpus",
+        "orderKey": "b1",
+        "kind": "view_model",
+        "type": "view_model",
+        "name": "Settings",
+        "data": {
+          "kind": "view_model",
+          "viewModelPathId": 102,
+          "properties": {
+            "beta": {
+              "type": "boolean",
+              "propertyId": 20,
+              "defaultValue": true
+            },
+            "title": {
+              "type": "string",
+              "propertyId": 21,
+              "defaultValue": "Nested title"
+            }
+          }
+        }
+      },
+      {
+        "id": "vm.paywall",
+        "projectId": "project_projection_corpus",
+        "parentId": "project_projection_corpus",
+        "orderKey": "b2",
+        "kind": "view_model",
+        "type": "view_model",
+        "name": "Paywall",
+        "data": {
+          "kind": "view_model",
+          "viewModelPathId": 104,
+          "properties": {
+            "selectedProductId": {
+              "type": "string",
+              "propertyId": 40,
+              "defaultValue": "pro"
+            },
+            "products": {
+              "type": "list",
+              "propertyId": 41,
+              "itemType": {
+                "type": "viewModel",
+                "viewModelId": "vm_runtime_paywall_product"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "vm_runtime_paywall_product",
+        "projectId": "project_projection_corpus",
+        "parentId": "project_projection_corpus",
+        "orderKey": "b3",
+        "kind": "view_model",
+        "type": "view_model",
+        "name": "PaywallProduct",
+        "data": {
+          "kind": "view_model",
+          "viewModelPathId": 105,
+          "properties": {
+            "isSelected": {
+              "type": "boolean",
+              "propertyId": 30,
+              "defaultValue": false
+            },
+            "available": {
+              "type": "boolean",
+              "propertyId": 31,
+              "defaultValue": false
+            },
+            "productId": {
+              "type": "string",
+              "propertyId": 32,
+              "defaultValue": ""
+            },
+            "name": {
+              "type": "string",
+              "propertyId": 33,
+              "defaultValue": ""
+            }
+          }
+        }
+      },
+      {
+        "id": "vmi.settings",
+        "projectId": "project_projection_corpus",
+        "parentId": "vm.settings",
+        "orderKey": "a0",
+        "kind": "view_model_instance",
+        "type": "view_model_instance",
+        "name": "Settings defaults",
+        "data": {
+          "kind": "view_model_instance",
+          "values": {
+            "beta": true,
+            "title": "Nested title"
+          }
+        }
+      },
+      {
+        "id": "vmi.product.pro",
+        "projectId": "project_projection_corpus",
+        "parentId": "vm_runtime_paywall_product",
+        "orderKey": "a0",
+        "kind": "view_model_instance",
+        "type": "view_model_instance",
+        "name": "Pro",
+        "data": {
+          "kind": "view_model_instance",
+          "values": {
+            "isSelected": true,
+            "available": true,
+            "productId": "pro",
+            "name": "Pro"
+          }
+        }
+      },
+      {
+        "id": "vmi.product.basic",
+        "projectId": "project_projection_corpus",
+        "parentId": "vm_runtime_paywall_product",
+        "orderKey": "a1",
+        "kind": "view_model_instance",
+        "type": "view_model_instance",
+        "name": "Basic",
+        "data": {
+          "kind": "view_model_instance",
+          "values": {
+            "isSelected": false,
+            "available": false,
+            "productId": "basic",
+            "name": "Basic"
+          }
+        }
+      },
+      {
+        "id": "vmi.paywall",
+        "projectId": "project_projection_corpus",
+        "parentId": "vm.paywall",
+        "orderKey": "a0",
+        "kind": "view_model_instance",
+        "type": "view_model_instance",
+        "name": "Paywall defaults",
+        "data": {
+          "kind": "view_model_instance",
+          "values": {
+            "selectedProductId": "pro",
+            "products": [
+              {
+                "vmInstanceId": "vmi.product.pro"
+              },
+              {
+                "vmInstanceId": "vmi.product.basic"
+              },
+              {
+                "vmInstanceId": "vmi.product.pro"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "vmi.root",
+        "projectId": "project_projection_corpus",
+        "parentId": "vm.root",
+        "orderKey": "a0",
+        "kind": "view_model_instance",
+        "type": "view_model_instance",
+        "name": "Runtime defaults",
+        "data": {
+          "kind": "view_model_instance",
+          "values": {
+            "visible": true,
+            "dim": 0.35,
+            "settings": {
+              "vmInstanceId": "vmi.settings"
+            },
+            "paywall": {
+              "vmInstanceId": "vmi.paywall"
+            }
+          }
+        }
+      },
+      {
+        "id": "projection-corpus-screen",
+        "projectId": "project_projection_corpus",
+        "parentId": "project_projection_corpus::artboard_tree",
+        "orderKey": "c0",
+        "kind": "artboard",
+        "type": "artboard",
+        "name": "Projection corpus",
+        "data": {
+          "kind": "artboard",
+          "isComponent": false,
+          "canvas": {
+            "position": {
+              "x": 0,
+              "y": 0
+            },
+            "dimensions": {
+              "width": 600,
+              "height": 240
+            }
+          },
+          "viewModelDefaults": {
+            "viewModelId": "vm.root",
+            "instanceId": "vmi.root"
+          }
+        }
+      },
+      {
+        "id": "projection-corpus-screen::view_tree",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "projection-corpus-screen",
+        "orderKey": "a0",
+        "kind": "view_tree",
+        "type": "view_tree",
+        "data": {
+          "kind": "view_tree"
+        }
+      },
+      {
+        "id": "projection-corpus-screen::animation_tree",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "projection-corpus-screen",
+        "orderKey": "b0",
+        "kind": "animation_tree",
+        "type": "animation_tree",
+        "data": {
+          "kind": "animation_tree"
+        }
+      },
+      {
+        "id": "projection-corpus-root",
+        "projectId": "project_projection_corpus",
+        "parentId": "projection-corpus-screen::view_tree",
+        "orderKey": "a0",
+        "kind": "view",
+        "type": "view",
+        "name": "Projection corpus root",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "projection-corpus-root",
+            "type": "View",
+            "systemId": "View",
+            "props": {
+              "name": "Projection corpus",
+          "style": {
+            "position": "absolute",
+            "left": 0,
+            "top": 0,
+            "width": 600,
+            "height": 240,
+            "flexDirection": "row"
+          }
+            }
+          }
+        }
+      },
+      {
+        "id": "root-visible",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "projection-corpus-root",
+        "orderKey": "c00",
+        "kind": "view",
+        "type": "view",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "root-visible",
+            "type": "Projection",
+            "kind": "Conditional",
+            "structuralMode": "visibility",
+            "test": {
+              "kind": "Path",
+              "root": "vm",
+              "segments": [
+                {
+                  "type": "prop",
+                  "name": "visible"
+                }
+              ],
+              "pathRef": {
+                "kind": "ids",
+                "pathIds": [
+                  101,
+                  7
+                ],
+                "isRelative": false,
+                "nameBased": false
+              }
+            },
+            "consequent": {
+              "kind": "Nodes",
+              "nodes": [
+                {
+                  "id": "root-visible-card",
+                  "type": "View",
+                  "systemId": "View",
+                  "props": {
+                    "name": "Root visible",
+                    "style": {
+                      "position": "absolute",
+                      "left": 8,
+                      "top": 8,
+                      "width": 120,
+                      "height": 24,
+                      "backgroundColor": "#225588"
+                    }
+                  },
+                  "children": [
+                    {
+                      "id": "root-visible-label",
+                      "type": "View",
+                      "systemId": "Text",
+                      "props": {
+                        "style": {
+                          "text": {
+                            "value": "Visible",
+                            "runs": [
+                              {
+                                "id": "root-visible-label.text-run.1",
+                                "text": "Visible"
+                              }
+                            ]
+                          },
+                          "fontFamily": "Inter"
+                        }
+                      },
+                      "children": []
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": "nested-visible",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "projection-corpus-root",
+        "orderKey": "c01",
+        "kind": "view",
+        "type": "view",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "nested-visible",
+            "type": "Projection",
+            "kind": "Conditional",
+            "structuralMode": "visibility",
+            "test": {
+              "kind": "Path",
+              "root": "vm",
+              "segments": [
+                {
+                  "type": "prop",
+                  "name": "settings"
+                },
+                {
+                  "type": "prop",
+                  "name": "beta"
+                }
+              ],
+              "pathRef": {
+                "kind": "ids",
+                "pathIds": [
+                  101,
+                  9,
+                  20
+                ],
+                "isRelative": false,
+                "nameBased": false
+              }
+            },
+            "consequent": {
+              "kind": "Nodes",
+              "nodes": [
+                {
+                  "id": "nested-visible-card",
+                  "type": "View",
+                  "systemId": "View",
+                  "props": {
+                    "name": "Nested visible",
+                    "style": {
+                      "position": "absolute",
+                      "left": 8,
+                      "top": 40,
+                      "width": 120,
+                      "height": 24,
+                      "backgroundColor": "#337755"
+                    }
+                  },
+                  "children": [
+                    {
+                      "id": "nested-visible-label",
+                      "type": "View",
+                      "systemId": "Text",
+                      "props": {
+                        "style": {
+                          "text": {
+                            "value": "Beta",
+                            "runs": [
+                              {
+                                "id": "nested-visible-label.text-run.1",
+                                "text": "Beta"
+                              }
+                            ]
+                          },
+                          "fontFamily": "Inter"
+                        }
+                      },
+                      "children": []
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": "nested-title",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "projection-corpus-root",
+        "orderKey": "c02",
+        "kind": "view",
+        "type": "view",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "nested-title",
+            "type": "View",
+            "systemId": "Text",
+            "props": {
+              "style": {
+                "position": "absolute",
+                "left": 8,
+                "top": 72,
+                "width": 120,
+                "height": 24,
+                "fontSize": 16,
+                "color": "#112233",
+                "fontFamily": "Inter"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "nested-title-value",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "nested-title",
+        "orderKey": "c00",
+        "kind": "view",
+        "type": "view",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "nested-title-value",
+            "type": "Projection",
+            "kind": "Value",
+            "expr": {
+              "kind": "Path",
+              "root": "vm",
+              "segments": [
+                {
+                  "type": "prop",
+                  "name": "settings"
+                },
+                {
+                  "type": "prop",
+                  "name": "title"
+                }
+              ],
+              "pathRef": {
+                "kind": "ids",
+                "pathIds": [
+                  101,
+                  9,
+                  21
+                ],
+                "isRelative": false,
+                "nameBased": false
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "dimmed-panel",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "projection-corpus-root",
+        "orderKey": "c03",
+        "kind": "view",
+        "type": "view",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "dimmed-panel",
+            "type": "View",
+            "systemId": "View",
+            "props": {
+              "name": "Dimmed",
+              "style": {
+                "position": "absolute",
+                "left": 144,
+                "top": 8,
+                "width": 40,
+                "height": 40,
+                "opacity": 1,
+                "backgroundColor": "#336699"
+              }
+            },
+            "propExpressions": {
+              "opacity": {
+                "kind": "Path",
+                "root": "vm",
+                "segments": [
+                  {
+                    "type": "prop",
+                    "name": "dim"
+                  }
+                ],
+                "pathRef": {
+                  "kind": "ids",
+                  "pathIds": [
+                    101,
+                    8
+                  ],
+                  "isRelative": false,
+                  "nameBased": false
+                }
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "nested-composition",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "projection-corpus-root",
+        "orderKey": "c04",
+        "kind": "view",
+        "type": "view",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "nested-composition",
+            "type": "Projection",
+            "kind": "Conditional",
+            "structuralMode": "visibility",
+            "test": {
+              "kind": "Path",
+              "root": "vm",
+              "segments": [
+                {
+                  "type": "prop",
+                  "name": "visible"
+                }
+              ],
+              "pathRef": {
+                "kind": "ids",
+                "pathIds": [
+                  101,
+                  7
+                ],
+                "isRelative": false,
+                "nameBased": false
+              }
+            },
+            "consequent": {
+              "kind": "Nodes",
+              "nodes": [
+                {
+                  "id": "nested-composition-parent",
+                  "type": "View",
+                  "systemId": "View",
+                  "props": {
+                    "name": "Nested composition",
+                    "style": {
+                      "position": "absolute",
+                      "left": 220,
+                      "top": 8,
+                      "width": 120,
+                      "height": 56,
+                      "opacity": 1,
+                      "backgroundColor": "#112233"
+                    }
+                  },
+                  "propExpressions": {
+                    "opacity": {
+                      "kind": "Path",
+                      "root": "vm",
+                      "segments": [
+                        {
+                          "type": "prop",
+                          "name": "dim"
+                        }
+                      ],
+                      "pathRef": {
+                        "kind": "ids",
+                        "pathIds": [
+                          101,
+                          8
+                        ],
+                        "isRelative": false,
+                        "nameBased": false
+                      }
+                    }
+                  },
+                  "children": [
+                    {
+                      "id": "nested-composition-inner",
+                      "type": "Projection",
+                      "kind": "Conditional",
+                      "structuralMode": "visibility",
+                      "test": {
+                        "kind": "Path",
+                        "root": "vm",
+                        "segments": [
+                          {
+                            "type": "prop",
+                            "name": "settings"
+                          },
+                          {
+                            "type": "prop",
+                            "name": "beta"
+                          }
+                        ],
+                        "pathRef": {
+                          "kind": "ids",
+                          "pathIds": [
+                            101,
+                            9,
+                            20
+                          ],
+                          "isRelative": false,
+                          "nameBased": false
+                        }
+                      },
+                      "consequent": {
+                        "kind": "Nodes",
+                        "nodes": [
+                          {
+                            "id": "nested-composition-target",
+                            "type": "View",
+                            "systemId": "View",
+                            "props": {
+                              "name": "Nested composition target",
+                              "style": {
+                                "position": "absolute",
+                                "left": 8,
+                                "top": 8,
+                                "width": 40,
+                                "height": 20,
+                                "opacity": 0.5,
+                                "backgroundColor": "#ff0000"
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": "flowing-text-host",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "projection-corpus-root",
+        "orderKey": "c05",
+        "kind": "view",
+        "type": "view",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "flowing-text-host",
+            "type": "View",
+            "systemId": "View",
+            "props": {
+              "name": "Flowing text host",
+              "style": {
+                "position": "absolute",
+                "left": 220,
+                "top": 80,
+                "width": 160,
+                "height": 32
+              }
+            },
+            "children": []
+          }
+        }
+      },
+      {
+        "id": "flowing-text-conditional",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "flowing-text-host",
+        "orderKey": "c00",
+        "kind": "view",
+        "type": "view",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "flowing-text-conditional",
+            "type": "Projection",
+            "kind": "Conditional",
+            "structuralMode": "visibility",
+            "test": {
+              "kind": "Path",
+              "root": "vm",
+              "segments": [
+                {
+                  "type": "prop",
+                  "name": "settings"
+                },
+                {
+                  "type": "prop",
+                  "name": "beta"
+                }
+              ],
+              "pathRef": {
+                "kind": "ids",
+                "pathIds": [
+                  101,
+                  9,
+                  20
+                ],
+                "isRelative": false,
+                "nameBased": false
+              }
+            },
+            "consequent": {
+              "kind": "Nodes",
+              "nodes": [
+                {
+                  "id": "flowing-text-target",
+                  "type": "View",
+                  "systemId": "Text",
+                  "props": {
+                    "name": "Flowing conditional text",
+                    "style": {
+                      "width": 150,
+                      "height": 24,
+                      "fontSize": 14,
+                      "color": "#224466",
+                      "text": {
+                        "value": "Flowing text",
+                        "runs": [
+                          {
+                            "id": "flowing-text-target.text-run.1",
+                            "text": "Flowing text"
+                          }
+                        ]
+                      },
+                      "fontFamily": "Inter"
+                    }
+                  },
+                  "children": []
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": "projection-corpus-card",
+        "projectId": "project_projection_corpus",
+        "screenId": null,
+        "parentId": "project_projection_corpus::artboard_tree",
+        "orderKey": "c1",
+        "kind": "artboard",
+        "type": "artboard",
+        "name": "ProjectionCorpusCard",
+        "data": {
+          "kind": "artboard",
+          "isComponent": true,
+          "canvas": {
+            "position": {
+              "x": 640,
+              "y": 0
+            },
+            "dimensions": {
+              "width": 100,
+              "height": 64
+            }
+          }
+        }
+      },
+      {
+        "id": "conditional-component",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "projection-corpus-root",
+        "orderKey": "c06",
+        "kind": "view",
+        "type": "view",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "conditional-component",
+            "type": "Projection",
+            "kind": "Conditional",
+            "structuralMode": "visibility",
+            "test": {
+              "kind": "Path",
+              "root": "vm",
+              "segments": [
+                {
+                  "type": "prop",
+                  "name": "visible"
+                }
+              ],
+              "pathRef": {
+                "kind": "ids",
+                "pathIds": [
+                  101,
+                  7
+                ],
+                "isRelative": false,
+                "nameBased": false
+              }
+            },
+            "consequent": {
+              "kind": "Nodes",
+              "nodes": [
+                {
+                  "id": "conditional-component-card",
+                  "type": "View",
+                  "systemId": "ProjectionCorpusCard",
+                  "componentInstance": {
+                    "componentArtboardId": "projection-corpus-card",
+                    "viewNodeId": "conditional-component-card",
+                    "childVmRefPath": "vm.projectionCorpusCard"
+                  },
+                  "props": {
+                    "name": "Conditional component",
+                    "style": {
+                      "position": "absolute",
+                      "left": 400,
+                      "top": 8,
+                      "width": 100,
+                      "height": 64,
+                      "opacity": 0.8
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": "products",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "projection-corpus-root",
+        "orderKey": "c07",
+        "kind": "view",
+        "type": "view",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "products",
+            "type": "Projection",
+            "kind": "List",
+            "alias": "product",
+            "itemViewModelId": "vm_runtime_paywall_product",
+            "source": {
+              "kind": "Path",
+              "root": "vm",
+              "segments": [
+                {
+                  "type": "prop",
+                  "name": "paywall"
+                },
+                {
+                  "type": "prop",
+                  "name": "products"
+                }
+              ],
+              "pathRef": {
+                "kind": "ids",
+                "pathIds": [
+                  101,
+                  10,
+                  41
+                ],
+                "isRelative": false,
+                "nameBased": false
+              }
+            },
+            "props": {
+              "style": {
+                "position": "absolute",
+                "left": 8,
+                "top": 112,
+                "width": 180,
+                "height": 72
+              }
+            },
+            "body": {
+              "kind": "Nodes",
+              "nodes": [
+                {
+                  "id": "product-card",
+                  "type": "View",
+                  "systemId": "View",
+                  "props": {
+                    "style": {
+                      "position": "absolute",
+                      "left": 8,
+                      "top": 112,
+                      "width": 180,
+                      "height": 72
+                    }
+                  },
+                  "children": [
+                    {
+                      "id": "product-selected",
+                      "type": "Projection",
+                      "kind": "Conditional",
+                      "structuralMode": "visibility",
+                      "test": {
+                        "kind": "Binary",
+                        "operator": "===",
+                        "left": {
+                          "kind": "Path",
+                          "root": "alias",
+                          "rootName": "product",
+                          "segments": [
+                            {
+                              "type": "prop",
+                              "name": "productId"
+                            }
+                          ],
+                          "pathRef": {
+                            "kind": "ids",
+                            "pathIds": [
+                              2526435073
+                            ],
+                            "isRelative": true,
+                            "nameBased": true
+                          },
+                          "isRelative": true,
+                          "nameBased": true
+                        },
+                        "right": {
+                          "kind": "Path",
+                          "root": "vm",
+                          "segments": [
+                            {
+                              "type": "prop",
+                              "name": "paywall"
+                            },
+                            {
+                              "type": "prop",
+                              "name": "selectedProductId"
+                            }
+                          ],
+                          "pathRef": {
+                            "kind": "ids",
+                            "pathIds": [
+                              101,
+                              10,
+                              40
+                            ],
+                            "isRelative": false,
+                            "nameBased": false
+                          }
+                        }
+                      },
+                      "consequent": {
+                        "kind": "Nodes",
+                        "nodes": [
+                          {
+                            "id": "selected-badge",
+                            "type": "View",
+                            "systemId": "View",
+                            "props": {
+                              "style": {
+                                "position": "absolute",
+                                "left": 0,
+                                "top": 0,
+                                "width": 48,
+                                "height": 20,
+                                "backgroundColor": "#44aa66"
+                              }
+                            },
+                            "children": [
+                              {
+                                "id": "selected-badge-label",
+                                "type": "View",
+                                "systemId": "Text",
+                                "props": {
+                                  "style": {
+                                    "text": {
+                                      "value": "Selected",
+                                      "runs": [
+                                        {
+                                          "id": "selected-badge-label.text-run.1",
+                                          "text": "Selected"
+                                        }
+                                      ]
+                                    },
+                                    "fontFamily": "Inter"
+                                  }
+                                },
+                                "children": []
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "id": "product-unselected",
+                      "type": "Projection",
+                      "kind": "Conditional",
+                      "structuralMode": "visibility",
+                      "test": {
+                        "kind": "Binary",
+                        "operator": "!==",
+                        "left": {
+                          "kind": "Path",
+                          "root": "alias",
+                          "rootName": "product",
+                          "segments": [
+                            {
+                              "type": "prop",
+                              "name": "productId"
+                            }
+                          ],
+                          "pathRef": {
+                            "kind": "ids",
+                            "pathIds": [
+                              2526435073
+                            ],
+                            "isRelative": true,
+                            "nameBased": true
+                          },
+                          "isRelative": true,
+                          "nameBased": true
+                        },
+                        "right": {
+                          "kind": "Path",
+                          "root": "vm",
+                          "segments": [
+                            {
+                              "type": "prop",
+                              "name": "paywall"
+                            },
+                            {
+                              "type": "prop",
+                              "name": "selectedProductId"
+                            }
+                          ],
+                          "pathRef": {
+                            "kind": "ids",
+                            "pathIds": [
+                              101,
+                              10,
+                              40
+                            ],
+                            "isRelative": false,
+                            "nameBased": false
+                          }
+                        }
+                      },
+                      "consequent": {
+                        "kind": "Nodes",
+                        "nodes": [
+                          {
+                            "id": "unselected-badge",
+                            "type": "View",
+                            "systemId": "View",
+                            "props": {
+                              "style": {
+                                "position": "absolute",
+                                "left": 52,
+                                "top": 0,
+                                "width": 64,
+                                "height": 20,
+                                "backgroundColor": "#aa6644"
+                              }
+                            },
+                            "children": [
+                              {
+                                "id": "unselected-badge-label",
+                                "type": "View",
+                                "systemId": "Text",
+                                "props": {
+                                  "style": {
+                                    "text": {
+                                      "value": "Unselected",
+                                      "runs": [
+                                        {
+                                          "id": "unselected-badge-label.text-run.1",
+                                          "text": "Unselected"
+                                        }
+                                      ]
+                                    },
+                                    "fontFamily": "Inter"
+                                  }
+                                },
+                                "children": []
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "id": "product-available",
+                      "type": "Projection",
+                      "kind": "Conditional",
+                      "structuralMode": "visibility",
+                      "test": {
+                        "kind": "Path",
+                        "root": "alias",
+                        "rootName": "product",
+                        "segments": [
+                          {
+                            "type": "prop",
+                            "name": "available"
+                          }
+                        ],
+                        "pathRef": {
+                          "kind": "ids",
+                          "pathIds": [
+                            1727918744
+                          ],
+                          "isRelative": true,
+                          "nameBased": true
+                        },
+                        "isRelative": true,
+                        "nameBased": true
+                      },
+                      "consequent": {
+                        "kind": "Nodes",
+                        "nodes": [
+                          {
+                            "id": "available-badge",
+                            "type": "View",
+                            "systemId": "View",
+                            "props": {
+                              "style": {
+                                "position": "absolute",
+                                "left": 0,
+                                "top": 24,
+                                "width": 64,
+                                "height": 20,
+                                "backgroundColor": "#4466aa"
+                              }
+                            },
+                            "children": [
+                              {
+                                "id": "available-badge-label",
+                                "type": "View",
+                                "systemId": "Text",
+                                "props": {
+                                  "style": {
+                                    "text": {
+                                      "value": "Available",
+                                      "runs": [
+                                        {
+                                          "id": "available-badge-label.text-run.1",
+                                          "text": "Available"
+                                        }
+                                      ]
+                                    },
+                                    "fontFamily": "Inter"
+                                  }
+                                },
+                                "children": []
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "id": "product-name",
+                      "type": "View",
+                      "systemId": "Text",
+                      "props": {
+                        "style": {
+                          "position": "absolute",
+                          "left": 0,
+                          "top": 48,
+                          "width": 120,
+                          "height": 20,
+                          "fontSize": 14,
+                          "color": "#112233",
+                          "fontFamily": "Inter"
+                        }
+                      },
+                      "children": [
+                        {
+                          "id": "product-name-value",
+                          "type": "Projection",
+                          "kind": "Value",
+                          "expr": {
+                            "kind": "Path",
+                            "root": "alias",
+                            "rootName": "product",
+                            "segments": [
+                              {
+                                "type": "prop",
+                                "name": "name"
+                              }
+                            ],
+                            "pathRef": {
+                              "kind": "ids",
+                              "pathIds": [
+                                2369371622
+                              ],
+                              "isRelative": true,
+                              "nameBased": true
+                            },
+                            "isRelative": true,
+                            "nameBased": true
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": "projection-corpus-card::view_tree",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-card",
+        "parentId": "projection-corpus-card",
+        "orderKey": "a0",
+        "kind": "view_tree",
+        "type": "view_tree",
+        "data": {
+          "kind": "view_tree"
+        }
+      },
+      {
+        "id": "projection-corpus-card::animation_tree",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-card",
+        "parentId": "projection-corpus-card",
+        "orderKey": "b0",
+        "kind": "animation_tree",
+        "type": "animation_tree",
+        "data": {
+          "kind": "animation_tree"
+        }
+      },
+      {
+        "id": "projection-corpus-card-fill",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-card",
+        "parentId": "projection-corpus-card::view_tree",
+        "orderKey": "a0",
+        "kind": "view",
+        "type": "view",
+        "name": "Projection corpus component fill",
+        "data": {
+          "kind": "view",
+          "viewKind": "content",
+          "view": {
+            "id": "projection-corpus-card-fill",
+            "type": "View",
+            "systemId": "View",
+            "props": {
+              "name": "Projection corpus component fill",
+              "style": {
+                "position": "absolute",
+                "left": 0,
+                "top": 0,
+                "width": 100,
+                "height": 64,
+                "backgroundColor": "#cc8844"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "projection-corpus-card::capability_tree",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-card",
+        "parentId": "projection-corpus-card",
+        "orderKey": "c0",
+        "kind": "capability_tree",
+        "type": "capability_tree",
+        "data": {
+          "kind": "capability_tree"
+        }
+      },
+      {
+        "id": "project_projection_corpus::artboard_tree",
+        "projectId": "project_projection_corpus",
+        "screenId": null,
+        "parentId": "project_projection_corpus",
+        "orderKey": "a0",
+        "kind": "artboard_tree",
+        "type": "artboard_tree",
+        "name": "Artboard Tree",
+        "data": {
+          "kind": "artboard_tree"
+        }
+      },
+      {
+        "id": "project_projection_corpus::experiment_tree",
+        "projectId": "project_projection_corpus",
+        "screenId": null,
+        "parentId": "project_projection_corpus",
+        "orderKey": "a1",
+        "kind": "experiment_tree",
+        "type": "experiment_tree",
+        "name": "Experiment Tree",
+        "data": {
+          "kind": "experiment_tree"
+        }
+      },
+      {
+        "id": "project_projection_corpus::journey_root",
+        "projectId": "project_projection_corpus",
+        "screenId": null,
+        "parentId": "project_projection_corpus",
+        "orderKey": "a2",
+        "kind": "journey_root",
+        "type": "journey_root",
+        "name": "Journey Tree",
+        "data": {
+          "kind": "journey_root",
+          "version": 1
+        }
+      },
+      {
+        "id": "project_projection_corpus::journey_canvas_tree",
+        "projectId": "project_projection_corpus",
+        "screenId": null,
+        "parentId": "project_projection_corpus",
+        "orderKey": "a3",
+        "kind": "journey_canvas_tree",
+        "type": "journey_canvas_tree",
+        "name": "Journey Canvas Tree",
+        "data": {
+          "kind": "journey_canvas_tree",
+          "version": 1
+        }
+      },
+      {
+        "id": "projection-corpus-screen::capability_tree",
+        "projectId": "project_projection_corpus",
+        "screenId": "projection-corpus-screen",
+        "parentId": "projection-corpus-screen",
+        "orderKey": "c0",
+        "kind": "capability_tree",
+        "type": "capability_tree",
+        "data": {
+          "kind": "capability_tree"
+        }
+      }
+    ]
+  },
+  "designSystem": {
+    "screenDesignSystems": [],
+    "designSystems": []
+  }
+}

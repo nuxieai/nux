@@ -1,0 +1,232 @@
+{
+  "$comment": "Conformance matrix for the unit-conversion contract (specs/unit-conversion-overhaul-spec.md P1). Consumed by scene-shared Rust tests (field_units.rs) and the TS lowering tests. Each row drives one authored value through the declared field resolver. expect is exactly one of: px (resolved scene px), percent (parent-relative), auto, drop (strict-boundary rejection recorded as a style drop). ctx.fontSize is the node's resolved font size where a field needs it (lineHeight multiplier basis). tokens are design tokens visible to var() resolution.",
+  "rows": [
+    { "field": "fontSize", "value": 32, "expect": { "px": 32 } },
+    { "field": "fontSize", "value": "32px", "expect": { "px": 32 } },
+    { "field": "fontSize", "value": "150%", "expect": { "px": 24 } },
+    { "field": "fontSize", "value": "2rem", "expect": { "drop": "unsupported-unit" } },
+    { "field": "fontSize", "value": "1.5em", "expect": { "drop": "unsupported-unit" } },
+    { "field": "fontSize", "value": "var(--fs)", "tokens": { "--fs": "28px" }, "expect": { "px": 28 } },
+    { "field": "fontSize", "value": "var(--missing)", "expect": { "drop": "unresolved-variable" } },
+
+    { "field": "letterSpacing", "value": -0.6, "expect": { "px": -0.6 } },
+    { "field": "letterSpacing", "value": "-0.6px", "expect": { "px": -0.6 } },
+    { "field": "letterSpacing", "value": "-0.02em", "expect": { "drop": "unsupported-unit" } },
+    { "field": "letterSpacing", "value": "var(--tracking)", "tokens": { "--tracking": "-0.6px" }, "expect": { "px": -0.6 } },
+    { "field": "letterSpacing", "value": "var(--tracking-em)", "tokens": { "--tracking-em": "-0.02em" }, "expect": { "drop": "unsupported-unit" } },
+
+    { "field": "lineHeight", "value": 1.5, "ctx": { "fontSize": 20 }, "expect": { "px": 30 } },
+    { "field": "lineHeight", "value": 4.5, "ctx": { "fontSize": 20 }, "expect": { "px": 90 } },
+    { "field": "lineHeight", "value": 5, "ctx": { "fontSize": 20 }, "expect": { "px": 5 } },
+    { "field": "lineHeight", "value": 24, "ctx": { "fontSize": 20 }, "expect": { "px": 24 } },
+    { "field": "lineHeight", "value": "150%", "ctx": { "fontSize": 20 }, "expect": { "px": 30 } },
+    { "field": "lineHeight", "value": "24px", "ctx": { "fontSize": 20 }, "expect": { "px": 24 } },
+    { "field": "lineHeight", "value": "1.5em", "ctx": { "fontSize": 20 }, "expect": { "drop": "unsupported-unit" } },
+
+    { "field": "gap", "value": 16, "expect": { "px": 16 } },
+    { "field": "gap", "value": "16px", "expect": { "px": 16 } },
+    { "field": "gap", "value": "1rem", "expect": { "drop": "unsupported-unit" } },
+    { "field": "gap", "value": "50%", "expect": { "percent": 50 } },
+
+    { "field": "paddingTop", "value": 24, "expect": { "px": 24 } },
+    { "field": "paddingTop", "value": "0.5rem", "expect": { "drop": "unsupported-unit" } },
+    { "field": "paddingTop", "value": "var(--spacing-lg)", "tokens": { "--spacing-lg": "24px" }, "expect": { "px": 24 } },
+
+    { "field": "width", "value": "100%", "expect": { "percent": 100 } },
+    { "field": "width", "value": "auto", "expect": { "auto": true } },
+    { "field": "width", "value": "2.5rem", "expect": { "drop": "unsupported-unit" } },
+    { "field": "minHeight", "value": "100vh", "expect": { "percent": 100 } },
+
+    { "field": "top", "value": "10%", "expect": { "percent": 10 } },
+    { "field": "x", "value": 12, "expect": { "px": 12 } },
+    { "field": "x", "value": "50%", "expect": { "drop": "unsupported-unit" } },
+
+    { "field": "borderRadius", "value": 12, "expect": { "px": 12 } },
+    { "field": "borderRadius", "value": "50%", "expect": { "percent": 50 } },
+    { "field": "borderWidth", "value": "1px", "expect": { "px": 1 } },
+
+    { "field": "opacity", "value": 0.5, "expect": { "px": 0.5 } },
+    { "field": "zIndex", "value": 3, "expect": { "px": 3 } }
+  ],
+  "$shorthandComment": "Shorthand-valued design-token rows (specs/design-token-var-contract-spec.md). css = the authored declaration (TS parser + e2e input; rows without css are legacy wire shapes). wire = the exact style object the TS parser must produce (and the Rust readers' input). expect: borderWidthEdges [t,r,b,l], borderColor/cornerRadii/gapRow/gapColumn/paddingEdges as resolved scene values (colors are argb hex), borderStyle = the resolved style channel (solid|dashed|dotted; absent = no style contribution, i.e. solid default). drops = exact set of style-drop reasons the Rust read records. parseError = the loud TS parse failure code (no wire/expect).",
+  "shorthandRows": [
+    {
+      "css": "border: var(--card-border)",
+      "tokens": { "--card-border": "1px solid #8c929a" },
+      "wire": { "border": "var(--card-border)" },
+      "expect": {
+        "borderWidthEdges": [1, 1, 1, 1],
+        "borderColor": "ff8c929a",
+        "borderStyle": "solid"
+      },
+      "drops": []
+    },
+    {
+      "css": "border: var(--none-border)",
+      "tokens": { "--none-border": "none" },
+      "wire": { "border": "var(--none-border)" },
+      "expect": {},
+      "drops": []
+    },
+    {
+      "css": "border: var(--dashed-border)",
+      "tokens": { "--dashed-border": "1px dashed #223344" },
+      "wire": { "border": "var(--dashed-border)" },
+      "expect": {
+        "borderWidthEdges": [1, 1, 1, 1],
+        "borderColor": "ff223344",
+        "borderStyle": "dashed"
+      },
+      "drops": []
+    },
+    {
+      "css": "border: var(--dotted-border)",
+      "tokens": { "--dotted-border": "2px dotted #445566" },
+      "wire": { "border": "var(--dotted-border)" },
+      "expect": {
+        "borderWidthEdges": [2, 2, 2, 2],
+        "borderColor": "ff445566",
+        "borderStyle": "dotted"
+      },
+      "drops": []
+    },
+    {
+      "css": "border: var(--double-border)",
+      "tokens": { "--double-border": "3px double #223344" },
+      "wire": { "border": "var(--double-border)" },
+      "expect": { "borderWidthEdges": [3, 3, 3, 3], "borderColor": "ff223344" },
+      "drops": ["unsupported-value"]
+    },
+    {
+      "css": "border: 1px dashed #ccc",
+      "tokens": {},
+      "wire": { "borderWidth": 1, "borderStyle": "dashed", "borderColor": "#ccc" },
+      "expect": {
+        "borderWidthEdges": [1, 1, 1, 1],
+        "borderColor": "ffcccccc",
+        "borderStyle": "dashed"
+      },
+      "drops": []
+    },
+    {
+      "tokens": {},
+      "wire": { "borderWidth": 2, "borderStyle": "double", "borderColor": "#223344" },
+      "expect": { "borderWidthEdges": [2, 2, 2, 2], "borderColor": "ff223344" },
+      "drops": ["unsupported-value"]
+    },
+    {
+      "css": "border: var(--missing-border)",
+      "tokens": {},
+      "parseError": "style_token_unknown"
+    },
+    {
+      "tokens": {},
+      "wire": { "border": "var(--missing-border)" },
+      "expect": {},
+      "drops": ["unresolved-variable"]
+    },
+    {
+      "css": "border-top: var(--card-border)",
+      "tokens": { "--card-border": "1px solid #8c929a" },
+      "wire": { "borderTop": "var(--card-border)" },
+      "expect": {
+        "borderWidthEdges": [1, null, null, null],
+        "borderColor": "ff8c929a",
+        "borderStyle": "solid"
+      },
+      "drops": []
+    },
+    {
+      "css": "border: 1px solid var(--color-primary)",
+      "tokens": { "--color-primary": "#2563eb" },
+      "wire": { "borderWidth": 1, "borderStyle": "solid", "borderColor": "var(--color-primary)" },
+      "expect": {
+        "borderWidthEdges": [1, 1, 1, 1],
+        "borderColor": "ff2563eb",
+        "borderStyle": "solid"
+      },
+      "drops": []
+    },
+    {
+      "css": "border: var(--w) solid var(--c)",
+      "tokens": { "--w": "2px", "--c": "#111214" },
+      "wire": { "borderWidth": "var(--w)", "borderStyle": "solid", "borderColor": "var(--c)" },
+      "expect": {
+        "borderWidthEdges": [2, 2, 2, 2],
+        "borderColor": "ff111214",
+        "borderStyle": "solid"
+      },
+      "drops": []
+    },
+    {
+      "tokens": { "--card-border": "1px solid #8c929a" },
+      "wire": { "borderColor": "var(--card-border)" },
+      "expect": { "borderColor": "ff8c929a" },
+      "drops": ["multi-value"]
+    },
+    {
+      "css": "border-radius: var(--sheet-rounded)",
+      "tokens": { "--sheet-rounded": "24px 24px 0 0" },
+      "wire": { "borderRadius": "var(--sheet-rounded)" },
+      "expect": { "cornerRadii": [24, 24, 0, 0] },
+      "drops": []
+    },
+    {
+      "css": "border-radius: var(--elliptical)",
+      "tokens": { "--elliptical": "12px / 24px" },
+      "wire": { "borderRadius": "var(--elliptical)" },
+      "expect": {},
+      "drops": ["multi-value"]
+    },
+    {
+      "css": "gap: var(--gap-pair)",
+      "tokens": { "--gap-pair": "8px 16px" },
+      "wire": { "gap": "var(--gap-pair)" },
+      "expect": { "gapRow": 8, "gapColumn": 16 },
+      "drops": []
+    },
+    {
+      "css": "border-width: var(--width-pair)",
+      "tokens": { "--width-pair": "1px 2px" },
+      "wire": { "borderWidth": "var(--width-pair)" },
+      "expect": { "borderWidthEdges": [1, 2, 1, 2] },
+      "drops": []
+    },
+    {
+      "css": "padding: var(--card-padding)",
+      "tokens": { "--card-padding": "24px 16px" },
+      "wire": { "padding": "var(--card-padding)" },
+      "expect": { "paddingEdges": [24, 16, 24, 16] },
+      "drops": []
+    },
+    {
+      "css": "padding: calc(env(safe-area-inset-top) + var(--spacing-md))",
+      "tokens": { "--spacing-md": "16px" },
+      "wire": { "padding": "calc(env(safe-area-inset-top) + 16px)" },
+      "expect": { "paddingEdges": [16, 16, 16, 16] },
+      "drops": []
+    },
+    {
+      "css": "padding-top: var(--missing, 12px)",
+      "tokens": {},
+      "wire": { "paddingTop": "var(--missing, 12px)" },
+      "expect": { "paddingEdges": [12, null, null, null] },
+      "drops": []
+    },
+    {
+      "css": "border-color: var(--card-border)",
+      "tokens": { "--card-border": "1px solid #8c929a" },
+      "parseError": "style_token_compound_mismatch"
+    },
+    {
+      "css": "background-color: var(--missing-color)",
+      "tokens": {},
+      "parseError": "style_token_unknown"
+    },
+    {
+      "css": "font: 600 17px Inter",
+      "tokens": {},
+      "parseError": "style_font_shorthand_unsupported"
+    }
+  ]
+}
