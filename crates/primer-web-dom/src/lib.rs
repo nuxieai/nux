@@ -227,6 +227,7 @@ pub struct WebDomManifest {
     pub declared_entry_events: Vec<DeclaredEntryEvent>,
     pub declared_resources: Vec<DeclaredResource>,
     pub declared_extern_answers: Vec<DeclaredExternAnswer>,
+    pub declared_persisted_slots: BTreeMap<String, DeclaredEntryType>,
 }
 
 impl WebDomManifest {
@@ -373,7 +374,17 @@ impl WebDomManifest {
             ext.answer.write_json(&mut out);
             out.push('}');
         }
-        out.push_str("]\n}\n");
+        out.push_str("],\n");
+
+        out.push_str("  \"declaredPersistedSlots\": {");
+        for (i, (name, ty)) in self.declared_persisted_slots.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{}: ", js_string(name));
+            ty.write_json(&mut out);
+        }
+        out.push_str("}\n}\n");
         out
     }
 }
@@ -769,6 +780,28 @@ fn collect_declared_extern_answers(
     Ok(answers)
 }
 
+fn collect_declared_persisted_slots(
+    tables: &Tables,
+) -> Result<BTreeMap<String, DeclaredEntryType>, WebDomError> {
+    let mut slots = BTreeMap::new();
+    let mut remaining_nodes = MAX_DECLARED_ENTRY_TYPE_NODES;
+    let router_slot = tables.router.map(|router| router.slot.index());
+    for (idx, slot) in tables.slots.iter().enumerate() {
+        if !slot.persist || router_slot == Some(idx) {
+            continue;
+        }
+        let Some(name) = tables.string(slot.name) else {
+            continue;
+        };
+        if name.is_empty() || slots.contains_key(name) {
+            continue;
+        }
+        let ty = lower_declared_type(tables, slot.ty, 0, &mut remaining_nodes)?;
+        slots.insert(name.to_owned(), ty);
+    }
+    Ok(slots)
+}
+
 fn normalize_asset_digests(
     raw: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, WebDomError> {
@@ -831,6 +864,7 @@ fn compile_plan_inner(
     let declared_entry_events = collect_declared_entry_events(tables)?;
     let declared_resources = collect_declared_resources(tables)?;
     let declared_extern_answers = collect_declared_extern_answers(tables)?;
+    let declared_persisted_slots = collect_declared_persisted_slots(tables)?;
 
     let routes: Vec<String> = if !tables.stack_routes.is_empty() {
         tables
@@ -876,6 +910,7 @@ fn compile_plan_inner(
         declared_entry_events,
         declared_resources,
         declared_extern_answers,
+        declared_persisted_slots,
     };
 
     let module_js = assemble_module_js(tables, &components_js, &styles_css, &manifest, options, &mut emit_ctx);
