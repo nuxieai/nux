@@ -67,6 +67,6 @@ pub use scrub::{
     KeyframesHoldInfo, MotionTimelineInfo, ScrubError, TimelineLoop, TimelineQuery, TimelineSource, TimelineTarget,
 };
 pub use session::{
-    AskedAbout, CATCH_UP_LIMIT, CatchUp, Control, Delivery, DrawnComponentValues, DrawnForRow, Due, Given, HeldDrawnField, HeldIsland, HostFault, Presentation, PresentationDurations, Reason, Refused, Reported, ReportedScriptPayload, ResourceInfo, ResourceValueKind, Restore, RowStep, Session,
+    AdmittedPlan, AskedAbout, CATCH_UP_LIMIT, CatchUp, Control, Delivery, DrawnComponentValues, DrawnForRow, Due, Given, HeldDrawnField, HeldIsland, HostFault, Presentation, PresentationDurations, Reason, Refused, Reported, ReportedScriptPayload, ResourceInfo, ResourceValueKind, Restore, RowStep, Session,
     Shown, SlotValue, Status, SwipeDown, Taken, VIDEO_TIMEUPDATE_MIN_INTERVAL_MS,
 };

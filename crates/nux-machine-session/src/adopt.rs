@@ -24,6 +24,7 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use nux_machine::{
     CommandValue, ComponentView, Counts, Effect, Event, EventKind, Held as MachineHeld, HeldAnswer, HeldExposure, InstanceView,
@@ -587,6 +588,294 @@ fn validate_pairs(old_t: &Tables, new_t: &Tables, pairs: &[(ElementKey, ElementK
         old_to_new.insert(old_el, new_el);
     }
     Ok(PairIndex { old_to_new })
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ComponentAdoptSig<'a> {
+    name: &'a str,
+    is_artboard: bool,
+    route_names: Vec<&'a str>,
+    prop_names: Vec<&'a str>,
+    slot_count: u32,
+    element_root_kinds: Vec<u16>,
+}
+
+fn collect_artboard_referenced_components(t: &Tables) -> BTreeSet<ComponentId> {
+    let mut out = BTreeSet::new();
+    for constant in &t.constants {
+        if constant.property != nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY {
+            continue;
+        }
+        let Some(name) = (match &constant.value {
+            EngineValue::Asset(sid) | EngineValue::Text(sid) => t.string(*sid),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if let Some(comp) = crate::session::parse_component_artboard_in(t, name) {
+            out.insert(comp);
+        }
+    }
+    for s in &t.strings {
+        if let Some(comp) = crate::session::parse_component_artboard_in(t, s) {
+            out.insert(comp);
+        }
+    }
+    out
+}
+
+fn component_adopt_sigs(t: &Tables) -> Vec<ComponentAdoptSig<'_>> {
+    let artboards = collect_artboard_referenced_components(t);
+    let mut routes_by_comp: BTreeMap<ComponentId, Vec<&str>> = BTreeMap::new();
+    for route in &t.routes {
+        if let Some(rname) = t.string(route.name) {
+            routes_by_comp.entry(route.component).or_default().push(rname);
+        }
+    }
+    for list in routes_by_comp.values_mut() {
+        list.sort_unstable();
+    }
+    let mut el_kinds_by_comp: BTreeMap<ComponentId, Vec<u16>> = BTreeMap::new();
+    for (el_idx, el) in t.elements.iter().enumerate() {
+        if let Ok(el_u32) = u32::try_from(el_idx)
+            && let Some(kind) = t
+                .element_objects_of(ElementId(el_u32))
+                .and_then(|objs| objs.first())
+                .map(|obj| obj.kind)
+        {
+            el_kinds_by_comp.entry(el.component).or_default().push(kind);
+        }
+    }
+    t.components
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let comp_id = u32::try_from(idx).map(ComponentId).unwrap_or(ComponentId(u32::MAX));
+            let name = t.string(row.name).unwrap_or("");
+            let prop_names = t
+                .props_of(comp_id)
+                .map(|props| {
+                    props
+                        .iter()
+                        .filter_map(|p| t.string(p.name))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            ComponentAdoptSig {
+                name,
+                is_artboard: artboards.contains(&comp_id),
+                route_names: routes_by_comp.remove(&comp_id).unwrap_or_default(),
+                prop_names,
+                slot_count: row.slots.len,
+                element_root_kinds: el_kinds_by_comp.remove(&comp_id).unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+/// Builds a one-to-one `old_comp -> new_comp` correspondence that disambiguates
+/// same-named private components across files while preserving exact indices on
+/// unchanged plans:
+/// 1. Explicit element pairings in `pair_index`.
+/// 2. Same index + same name with matching signature / artboard & route role
+///    (or unique name in both plans).
+/// 3. Exact structural signature match across reorders.
+/// 4. One-to-one `(name, is_artboard)` match, then one-to-one `name` match.
+fn build_adopt_component_map(
+    old_t: &Tables,
+    new_t: &Tables,
+    pair_index: &PairIndex,
+) -> BTreeMap<ComponentId, ComponentId> {
+    use std::collections::VecDeque;
+
+    let old_sigs = component_adopt_sigs(old_t);
+    let new_sigs = component_adopt_sigs(new_t);
+
+    let mut old_name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for sig in &old_sigs {
+        if !sig.name.is_empty() {
+            let count = old_name_counts.entry(sig.name).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
+    let mut new_name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for sig in &new_sigs {
+        if !sig.name.is_empty() {
+            let count = new_name_counts.entry(sig.name).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
+
+    let mut mapping: BTreeMap<ComponentId, ComponentId> = BTreeMap::new();
+    let mut new_used: Vec<bool> = vec![false; new_t.components.len()];
+
+    // Pass 1: explicit component correspondences from `pair_index`.
+    let mut pair_targets: BTreeMap<ComponentId, BTreeSet<ComponentId>> = BTreeMap::new();
+    for (&old_el, &new_el) in &pair_index.old_to_new {
+        if let (Some(old_row), Some(new_row)) = (
+            old_t.elements.get(old_el.index()),
+            new_t.elements.get(new_el.index()),
+        ) {
+            pair_targets
+                .entry(old_row.component)
+                .or_default()
+                .insert(new_row.component);
+        }
+    }
+    for (old_comp, targets) in pair_targets {
+        if targets.len() == 1
+            && let Some(&new_comp) = targets.iter().next()
+            && !new_used.get(new_comp.index()).copied().unwrap_or(true)
+        {
+            mapping.insert(old_comp, new_comp);
+            if let Some(used) = new_used.get_mut(new_comp.index()) {
+                *used = true;
+            }
+        }
+    }
+
+    // Pass 2: exact index + same name when structural signature matches or the
+    // name is unique in both plans. Defer role-only same-index fallback until
+    // after Pass 3 so reordered same-named artboards match structurally first.
+    for (idx, old_sig) in old_sigs.iter().enumerate() {
+        let Ok(idx_u32) = u32::try_from(idx) else {
+            continue;
+        };
+        let old_comp = ComponentId(idx_u32);
+        if mapping.contains_key(&old_comp)
+            || old_sig.name.is_empty()
+            || new_used.get(idx).copied().unwrap_or(true)
+        {
+            continue;
+        }
+        let Some(new_sig) = new_sigs.get(idx) else {
+            continue;
+        };
+        if new_sig.name != old_sig.name {
+            continue;
+        }
+        let unique_both = old_name_counts.get(old_sig.name).copied().unwrap_or(0) == 1
+            && new_name_counts.get(old_sig.name).copied().unwrap_or(0) == 1;
+        if old_sig == new_sig || unique_both {
+            mapping.insert(old_comp, ComponentId(idx_u32));
+            if let Some(used) = new_used.get_mut(idx) {
+                *used = true;
+            }
+        }
+    }
+
+    // Pass 3: exact structural signature match 1-to-1 across reorders.
+    let mut by_sig: BTreeMap<&ComponentAdoptSig<'_>, VecDeque<ComponentId>> = BTreeMap::new();
+    for (idx, new_sig) in new_sigs.iter().enumerate() {
+        if new_used.get(idx).copied().unwrap_or(true) || new_sig.name.is_empty() {
+            continue;
+        }
+        if let Ok(idx_u32) = u32::try_from(idx) {
+            by_sig.entry(new_sig).or_default().push_back(ComponentId(idx_u32));
+        }
+    }
+    for (idx, old_sig) in old_sigs.iter().enumerate() {
+        let Ok(idx_u32) = u32::try_from(idx) else {
+            continue;
+        };
+        let old_comp = ComponentId(idx_u32);
+        if mapping.contains_key(&old_comp) || old_sig.name.is_empty() {
+            continue;
+        }
+        if let Some(new_comp) = by_sig.get_mut(old_sig).and_then(VecDeque::pop_front) {
+            mapping.insert(old_comp, new_comp);
+            if let Some(used) = new_used.get_mut(new_comp.index()) {
+                *used = true;
+            }
+        }
+    }
+
+    // Pass 3b: same-index role-only fallback (same name + artboard & route role)
+    // for components edited in place without reordering.
+    for (idx, old_sig) in old_sigs.iter().enumerate() {
+        let Ok(idx_u32) = u32::try_from(idx) else {
+            continue;
+        };
+        let old_comp = ComponentId(idx_u32);
+        if mapping.contains_key(&old_comp)
+            || old_sig.name.is_empty()
+            || new_used.get(idx).copied().unwrap_or(true)
+        {
+            continue;
+        }
+        let Some(new_sig) = new_sigs.get(idx) else {
+            continue;
+        };
+        if new_sig.name == old_sig.name
+            && old_sig.is_artboard == new_sig.is_artboard
+            && old_sig.route_names == new_sig.route_names
+        {
+            mapping.insert(old_comp, ComponentId(idx_u32));
+            if let Some(used) = new_used.get_mut(idx) {
+                *used = true;
+            }
+        }
+    }
+
+    // Pass 4a: one-to-one `(name, is_artboard)` match across reorders.
+    let mut by_name_role: BTreeMap<(&str, bool), VecDeque<ComponentId>> = BTreeMap::new();
+    for (idx, new_sig) in new_sigs.iter().enumerate() {
+        if new_used.get(idx).copied().unwrap_or(true) || new_sig.name.is_empty() {
+            continue;
+        }
+        if let Ok(idx_u32) = u32::try_from(idx) {
+            by_name_role
+                .entry((new_sig.name, new_sig.is_artboard))
+                .or_default()
+                .push_back(ComponentId(idx_u32));
+        }
+    }
+    for (idx, old_sig) in old_sigs.iter().enumerate() {
+        let Ok(idx_u32) = u32::try_from(idx) else {
+            continue;
+        };
+        let old_comp = ComponentId(idx_u32);
+        if mapping.contains_key(&old_comp) || old_sig.name.is_empty() {
+            continue;
+        }
+        if let Some(new_comp) = by_name_role
+            .get_mut(&(old_sig.name, old_sig.is_artboard))
+            .and_then(VecDeque::pop_front)
+        {
+            mapping.insert(old_comp, new_comp);
+            if let Some(used) = new_used.get_mut(new_comp.index()) {
+                *used = true;
+            }
+        }
+    }
+
+    // Pass 4b: one-to-one `name` fallback for remaining unused components.
+    let mut by_name: BTreeMap<&str, VecDeque<ComponentId>> = BTreeMap::new();
+    for (idx, new_sig) in new_sigs.iter().enumerate() {
+        if new_used.get(idx).copied().unwrap_or(true) || new_sig.name.is_empty() {
+            continue;
+        }
+        if let Ok(idx_u32) = u32::try_from(idx) {
+            by_name.entry(new_sig.name).or_default().push_back(ComponentId(idx_u32));
+        }
+    }
+    for (idx, old_sig) in old_sigs.iter().enumerate() {
+        let Ok(idx_u32) = u32::try_from(idx) else {
+            continue;
+        };
+        let old_comp = ComponentId(idx_u32);
+        if mapping.contains_key(&old_comp) || old_sig.name.is_empty() {
+            continue;
+        }
+        if let Some(new_comp) = by_name.get_mut(old_sig.name).and_then(VecDeque::pop_front) {
+            mapping.insert(old_comp, new_comp);
+            if let Some(used) = new_used.get_mut(new_comp.index()) {
+                *used = true;
+            }
+        }
+    }
+
+    mapping
 }
 
 /// Whether `old_ty` in `old_t` is structurally compatible with `new_ty` in
@@ -2269,6 +2558,8 @@ fn reconcile_content_elements(
     new_placing_arms: &[ArmId],
     new_holder_ref: &dyn Fn(ObjectId, &BTreeMap<ElementId, Vec<u64>>) -> Option<ObjectRef>,
     pairs: &PairIndex,
+    asset_ord_map: &[Option<u32>],
+    old_to_new_comp: &BTreeMap<ComponentId, ComponentId>,
     engine_path: &[Step],
     engine_next_id: &mut u64,
     pooled_shared_defs: &mut BTreeMap<ElementObjectId, u64>,
@@ -2675,7 +2966,23 @@ fn reconcile_content_elements(
                             continue;
                         }
                         let was_bound = old_bound.contains(&(old_el, old_pos, property));
-                        let changed = was_bound || old_consts.get(&property) != Some(&new_val);
+                        let old_val = old_consts.get(&property);
+                        // Emit `SetId` if the raw constant changed (for an already-drained
+                        // engine) OR if remapping undrained queued writes rewrites `old_val`
+                        // to something different from `new_val` (e.g. a renamed artboard or
+                        // replaced asset that landed at the same numeric index).
+                        let remapped_differs = old_val.is_some_and(|ov| {
+                            crate::session::remap_engine_value_for_adopt(
+                                old_t,
+                                Some(obj.kind),
+                                property,
+                                ov,
+                                asset_ord_map,
+                                old_to_new_comp,
+                            )
+                            .is_some_and(|remapped| remapped != new_val)
+                        });
+                        let changed = was_bound || old_val != Some(&new_val) || remapped_differs;
                         if changed {
                             sets.push(Write::SetId {
                                 at: engine_path.to_vec(),
@@ -2772,6 +3079,7 @@ fn reconcile_content_elements(
 
 /// Match old bindings to new bindings so unchanged bindings on paired elements
 /// preserve their `written` cache and emit zero redundant `SetId` writes.
+#[allow(clippy::too_many_arguments)]
 fn preserve_written_bindings(
     old_plan: &Plan,
     old_comp: ComponentId,
@@ -2781,6 +3089,8 @@ fn preserve_written_bindings(
     new_comp: ComponentId,
     new_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
     new_obj_was_created: &BTreeSet<u64>,
+    asset_ord_map: &[Option<u32>],
+    old_to_new_comp: &BTreeMap<ComponentId, ComponentId>,
 ) -> Vec<Option<Value>> {
     let old_t = old_plan.tables();
     let new_t = new_plan.tables();
@@ -2814,6 +3124,7 @@ fn preserve_written_bindings(
             continue;
         }
         let mut sig: Option<Vec<(u64, u16)>> = Some(Vec::with_capacity(targets.len()));
+        let mut invalidated_by_remap = false;
         for target in targets {
             let Some(id) = old_elem_ids
                 .get(&target.element)
@@ -2823,11 +3134,47 @@ fn preserve_written_bindings(
                 sig = None;
                 break;
             };
+            let obj_kind = old_t
+                .element_objects_of(target.element)
+                .and_then(|objs| objs.get(target.position as usize))
+                .map(|obj| obj.kind);
+            if let Some(written_val) = target.kind.written(val) {
+                match written_val {
+                    primer_plan::property::Written::Text(ref name)
+                        if target.property == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY
+                            && (obj_kind.is_none()
+                                || primer_plan::Tables::is_script_input_kind(obj_kind))
+                            && crate::session::remap_artboard_ref(old_t, old_to_new_comp, name)
+                                .is_some() =>
+                    {
+                        invalidated_by_remap = true;
+                    }
+                    primer_plan::property::Written::Unsigned(ord)
+                        if ord != u32::MAX
+                            && old_t.numeric_asset_property_matches(
+                                obj_kind,
+                                target.property,
+                                ord,
+                            )
+                            && asset_ord_map
+                                .get(ord as usize)
+                                .copied()
+                                .flatten()
+                                .unwrap_or(u32::MAX)
+                                != ord =>
+                    {
+                        invalidated_by_remap = true;
+                    }
+                    _ => {}
+                }
+            }
             if let Some(vec) = sig.as_mut() {
                 vec.push((id, target.property));
             }
         }
-        if let Some(mut sig) = sig {
+        if !invalidated_by_remap
+            && let Some(mut sig) = sig
+        {
             sig.sort_unstable();
             old_by_targets.entry(sig).or_insert(val);
         }
@@ -3189,7 +3536,7 @@ fn seed_live_fields(
 /// Execute [`Session::adopt`] atomically.
 pub(crate) fn adopt_session(
     session: &mut Session,
-    plan: Plan,
+    plan: Arc<Plan>,
     pairs: &[(ElementKey, ElementKey)],
 ) -> Result<Vec<Write>, AdoptRefused> {
     if session.ended.is_some() {
@@ -3214,6 +3561,8 @@ pub(crate) fn adopt_session(
     // 1. Validate `pairs`.
     let pair_index = validate_pairs(old_t, new_t, pairs)?;
     let new_idx = NewIndex::build(new_t);
+    let asset_ord_map = crate::session::build_adopt_asset_ordinal_map(old_t, new_t);
+    let old_to_new_comp = build_adopt_component_map(old_t, new_t, &pair_index);
 
     // 2. Migrate device-level metadata (`counts`, `marks`, `known`, `held`).
     let mut new_device = session.device.clone();
@@ -3500,6 +3849,8 @@ pub(crate) fn adopt_session(
                 &[],
                 &new_root_holder_fn,
                 &pair_index,
+                &asset_ord_map,
+                &old_to_new_comp,
                 &[],
                 engine_next,
                 ab_pool,
@@ -3578,6 +3929,8 @@ pub(crate) fn adopt_session(
                     &[],
                     &new_root_holder_fn,
                     &pair_index,
+                    &asset_ord_map,
+                    &old_to_new_comp,
                     &[],
                     engine_next,
                     ab_pool,
@@ -3662,6 +4015,8 @@ pub(crate) fn adopt_session(
             new_root_comp,
             &new_root_elem_ids,
             &root_created_objs,
+            &asset_ord_map,
+            &old_to_new_comp,
         );
 
         let mut new_root_state = ComponentView {
@@ -3983,6 +4338,8 @@ pub(crate) fn adopt_session(
                     &new_placing,
                     &resolve_new_holder_for_child,
                     &pair_index,
+                    &asset_ord_map,
+                    &old_to_new_comp,
                     &new_ep,
                     engine_next,
                     ab_pool,
@@ -4050,6 +4407,8 @@ pub(crate) fn adopt_session(
                         &new_placing,
                         &resolve_new_holder_for_child,
                         &pair_index,
+                        &asset_ord_map,
+                        &old_to_new_comp,
                         &new_ep,
                         engine_next,
                         ab_pool,
@@ -4132,6 +4491,8 @@ pub(crate) fn adopt_session(
                 new_comp,
                 &child_elem_ids,
                 &child_created_objs,
+                &asset_ord_map,
+                &old_to_new_comp,
             );
 
             if let Some(node_mut) = new_nested.get_mut(new_nested_idx as usize) {
@@ -4363,18 +4724,6 @@ pub(crate) fn adopt_session(
         per_instance_writes.entry(instance.0).or_default().extend(translated);
     }
 
-    // Build old ComponentId -> new ComponentId map before consuming `plan` so
-    // `session.steps` remaps any recorded `Played::Move`/`Played::Carry`.
-    let mut old_to_new_comp: BTreeMap<ComponentId, ComponentId> = BTreeMap::new();
-    for (idx, comp) in old_t.components.iter().enumerate() {
-        if let Ok(idx_u32) = u32::try_from(idx)
-            && let Some(name) = old_t.string(comp.name)
-            && let Some(&new_comp) = new_idx.components.get(name)
-        {
-            old_to_new_comp.insert(ComponentId(idx_u32), new_comp);
-        }
-    }
-
     // Lower every instance's writes into `Operation`s to verify nothing fails
     // before mutating `session`.
     let mut lowered_ops: BTreeMap<u64, Vec<Operation>> = BTreeMap::new();
@@ -4458,6 +4807,8 @@ pub(crate) fn adopt_session(
             && !dropped_engine_ids.get(&page).is_some_and(|s| s.contains(&eid))
     });
     session.remap_steps(|c| old_to_new_comp.get(&c).copied());
+    session.remap_held_component_ids(|c| old_to_new_comp.get(&c).copied());
+    session.remap_held_ops_for_adopt(&prev_plan, &old_to_new_comp);
 
     for (&bottom, &final_next) in &page_final_next {
         let entry = session.surface_flight_next_ids.entry(bottom).or_insert(1);
@@ -4474,6 +4825,9 @@ pub(crate) fn adopt_session(
         if let Some(ops) = lowered_ops.remove(&inst_id) {
             let count = ops.len();
             session.held.entry(inst_id).or_default().extend(ops);
+            if let Some(writes) = per_instance_writes.get(&inst_id) {
+                session.record_held_component_ids_for_writes(inst_id, writes);
+            }
             if session.is_empty_surface() {
                 let seqs = session.surface_held_seq.entry(inst_id).or_default();
                 for _ in 0..count {
@@ -4483,8 +4837,16 @@ pub(crate) fn adopt_session(
             }
         }
     }
+    session.media_prune_pending.extend(
+        session
+            .created_image_ids
+            .keys()
+            .copied()
+            .chain(session.created_video_ids.keys().copied())
+            .filter(|id| new_stack.iter().any(|e| e.instance.0 == *id)),
+    );
     let _ = session.hold_islands();
-    session.rebuild_peers_after_adopt(&prev_plan);
+    session.rebuild_peers_after_adopt(&prev_plan, &old_to_new_comp);
 
     Ok(all_writes)
 }

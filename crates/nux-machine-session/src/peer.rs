@@ -25,12 +25,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::mem;
+use std::sync::Arc;
 
 use nux_machine::{
     CommandValue, ComponentView, Effect, Event, EventKind, Instance, InstanceView, Moment, Nested, Place, Side, Step, View, Write,
     settle, step,
 };
-use primer_plan::{ComponentId, Plan, RegionKind, Value, property::words};
+use primer_plan::{ComponentId, Plan, RegionKind, RowId, Value, property::words};
 use nux_scene_driver::{
     Fields, Operation, PressReport, PressTarget, SceneTarget, Segment, Stacked, SwipeDirection, SwipeReport, SwipeTarget,
     Uncarried, surface_drop_operations, surface_field_heard, surface_opacity_operations, surface_operations,
@@ -136,6 +137,21 @@ pub(crate) struct PeerDisplay {
     pub(crate) view: View,
     /// Queued engine operations per presented instance (or page bottom for teardowns).
     pub(crate) held: BTreeMap<u64, Vec<Operation>>,
+    /// Per-instance object IDs targeted by pending asset writes in `held`,
+    /// keyed by owning component so `Session::scene_screen_assets` retains
+    /// pending peer-display media until this peer drains them or detaches.
+    pub(crate) held_component_ids:
+        BTreeMap<u64, BTreeMap<ComponentId, std::collections::HashSet<u64>>>,
+    /// Video object IDs created on each live peer instance so pending video
+    /// writes on prop `206` classify accurately even after the create op drained.
+    pub(crate) created_video_ids: BTreeMap<u64, BTreeSet<u64>>,
+    /// Image object IDs (`kind == 100`) created on each live peer instance so
+    /// pending image writes on prop `206` do not classify as video writes after
+    /// the create op drained.
+    pub(crate) created_image_ids: BTreeMap<u64, BTreeSet<u64>>,
+    /// Live peer instances whose topology dropped/hid/removed/reset objects
+    /// since their last `created_video_ids` / `created_image_ids` prune.
+    pub(crate) video_prune_pending: BTreeSet<u64>,
     /// Empty-surface causal ordering counters per instance.
     pub(crate) surface_seq: u64,
     pub(crate) surface_held_seq: BTreeMap<u64, Vec<u64>>,
@@ -167,6 +183,10 @@ impl PeerDisplay {
             places: BTreeMap::new(),
             view,
             held: BTreeMap::new(),
+            held_component_ids: BTreeMap::new(),
+            created_video_ids: BTreeMap::new(),
+            created_image_ids: BTreeMap::new(),
+            video_prune_pending: BTreeSet::new(),
             surface_seq: 0,
             surface_held_seq: BTreeMap::new(),
             surface_next_ids: BTreeMap::new(),
@@ -189,6 +209,10 @@ impl PeerDisplay {
         self.view.environment = env;
         self.view.shared_surface = shared_surface;
         self.held.clear();
+        self.held_component_ids.clear();
+        self.created_video_ids.clear();
+        self.created_image_ids.clear();
+        self.video_prune_pending.clear();
         self.surface_seq = 0;
         self.surface_held_seq.clear();
         self.surface_next_ids.clear();
@@ -360,6 +384,10 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
 
     // Retain per-instance / per-page maps for still-live entries.
     peer.held.retain(|id, _| live_ids.contains(id));
+    peer.held_component_ids.retain(|id, _| live_ids.contains(id));
+    peer.created_video_ids.retain(|id, _| live_ids.contains(id));
+    peer.created_image_ids.retain(|id, _| live_ids.contains(id));
+    peer.video_prune_pending.retain(|id| live_ids.contains(id));
     peer.surface_held_seq.retain(|id, _| live_ids.contains(id));
     peer.places.retain(|id, _| live_ids.contains(id));
     peer.hovered
@@ -461,6 +489,58 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
             } else {
                 (Vec::new(), Vec::new())
             };
+            let mut had_teardown = false;
+            for write in writes {
+                match write {
+                    Write::Create { id, kind, .. } if *kind == 60001 => {
+                        peer.created_video_ids
+                            .entry(instance.0)
+                            .or_default()
+                            .insert(*id);
+                        if let Some(images) = peer.created_image_ids.get_mut(&instance.0) {
+                            images.remove(id);
+                        }
+                    }
+                    Write::Create { id, kind, .. } if *kind == 100 => {
+                        peer.created_image_ids
+                            .entry(instance.0)
+                            .or_default()
+                            .insert(*id);
+                        if let Some(videos) = peer.created_video_ids.get_mut(&instance.0) {
+                            videos.remove(id);
+                        }
+                    }
+                    Write::Create { id, .. } => {
+                        if let Some(videos) = peer.created_video_ids.get_mut(&instance.0) {
+                            videos.remove(id);
+                        }
+                        if let Some(images) = peer.created_image_ids.get_mut(&instance.0) {
+                            images.remove(id);
+                        }
+                    }
+                    Write::Drop { .. }
+                    | Write::Remove { .. }
+                    | Write::Hide { .. }
+                    | Write::Reset { .. } => {
+                        had_teardown = true;
+                    }
+                    _ => {}
+                }
+            }
+            if had_teardown
+                && (peer.created_video_ids.contains_key(&instance.0)
+                    || peer.created_image_ids.contains_key(&instance.0))
+            {
+                peer.video_prune_pending.insert(instance.0);
+            }
+            crate::session::record_held_component_ids_for_view(
+                plan,
+                view_after,
+                *instance,
+                writes,
+                None,
+                &mut peer.held_component_ids,
+            );
             let ops = surface_row_operations_with_roots(writes, overlay_z, &existing_boxes, &existing_styles)
                 .map_err(|_| PeerError::SyncFailed)?;
             peer.push_ops(instance.0, ops, true);
@@ -505,7 +585,171 @@ fn sync_one_peer(session: &Session, peer: &mut PeerDisplay) -> Result<(), PeerEr
         *next_entry = (*next_entry).max(peer_iv.next_id);
     }
     peer.view = result.view;
+    // Retire video IDs for dropped objects on any instance whose peer ops have
+    // already drained so `created_video_ids` stays bounded to live objects.
+    let to_prune: Vec<Instance> = peer
+        .video_prune_pending
+        .iter()
+        .copied()
+        .filter(|id| peer.held.get(id).is_none_or(Vec::is_empty))
+        .map(Instance)
+        .collect();
+    for inst in to_prune {
+        peer.video_prune_pending.remove(&inst.0);
+        prune_peer_video_ids(plan, peer, inst);
+    }
     Ok(())
+}
+
+/// Appends all live made-object ID ranges `[start, end)` reachable from `iv`
+/// under `root_comp` into `live_ranges`.
+pub(crate) fn push_live_view_ranges(
+    plan: &Plan,
+    root_comp: ComponentId,
+    iv: &InstanceView,
+    live_ranges: &mut Vec<(u64, u64)>,
+) {
+    let t = plan.tables();
+    let mut push_state_ranges = |comp: ComponentId, state: &ComponentView| {
+        if let Some(first) = state.made_with {
+            let count = plan.instance_size(comp);
+            if count > 0 {
+                live_ranges.push((first, first.saturating_add(count)));
+            }
+        }
+        if let Some(regions) = t.regions_of(comp) {
+            for (r_idx, &made_first) in state.made.iter().enumerate() {
+                if let Some(first) = made_first
+                    && let Some(Some(arm_offset)) = state.showing.get(r_idx)
+                    && let Some(region) = regions.get(r_idx)
+                    && let Some(arm_id) = region.arms.nth(*arm_offset)
+                {
+                    let count = plan.content_size(arm_id);
+                    if count > 0 {
+                        live_ranges.push((first, first.saturating_add(count)));
+                    }
+                }
+            }
+        }
+    };
+    if let Some(root_state) = iv.state.as_ref() {
+        push_state_ranges(root_comp, root_state);
+    }
+    let mut slot_stack: Vec<Option<(ComponentId, Option<u32>)>> =
+        Vec::with_capacity(iv.nested.len());
+    for nested in &iv.nested {
+        let parent_slot = nested
+            .parent
+            .and_then(|p| slot_stack.get(p as usize).copied().flatten());
+        let Some(region) = t.regions.get(nested.step.region.index()) else {
+            slot_stack.push(None);
+            continue;
+        };
+        let (comp_opt, next_slot) = if region.kind == primer_plan::RegionKind::Children {
+            if let Some((slot_comp, caller)) = parent_slot {
+                let restored = caller.and_then(|c| slot_stack.get(c as usize).copied().flatten());
+                (Some(slot_comp), restored)
+            } else {
+                (None, None)
+            }
+        } else {
+            let arm_pos = match nested.step.key {
+                nux_machine::Key::Arm(a) => a,
+                nux_machine::Key::Row(_) => 0,
+            };
+            let arm_opt = region
+                .arms
+                .nth(arm_pos)
+                .and_then(|id| t.arms.get(id.index()));
+            let comp = arm_opt.and_then(|arm| match arm.shows {
+                primer_plan::Shows::Component { component, .. } => Some(component),
+                primer_plan::Shows::Object(_) => None,
+            });
+            let next_slot = arm_opt
+                .and_then(|arm| arm.slot)
+                .map(|s| (s.component, nested.parent));
+            (comp, next_slot)
+        };
+        if let Some(comp) = comp_opt {
+            push_state_ranges(comp, &nested.state);
+        }
+        slot_stack.push(next_slot);
+    }
+}
+
+/// Sorts and merges overlapping or adjacent `[start, end)` ID ranges.
+pub(crate) fn merge_live_ranges(live_ranges: &mut [(u64, u64)]) -> Vec<(u64, u64)> {
+    live_ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(live_ranges.len());
+    for &(s, e) in live_ranges.iter() {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+}
+
+/// Prunes `peer.created_video_ids` and `peer.created_image_ids` for `inst` down
+/// to IDs still within live made object ranges in `peer.view`, retiring dropped
+/// objects and subtrees while preserving IDs carried to sibling rows on the
+/// same shared native page.
+fn prune_peer_video_ids(plan: &Plan, peer: &mut PeerDisplay, inst: Instance) {
+    let has_videos = peer.created_video_ids.get(&inst.0).is_some_and(|s| !s.is_empty());
+    let has_images = peer.created_image_ids.get(&inst.0).is_some_and(|s| !s.is_empty());
+    if !has_videos {
+        peer.created_video_ids.remove(&inst.0);
+    }
+    if !has_images {
+        peer.created_image_ids.remove(&inst.0);
+    }
+    if !has_videos && !has_images {
+        return;
+    }
+    let Some(iv) = peer.view.of(inst) else {
+        peer.created_video_ids.remove(&inst.0);
+        peer.created_image_ids.remove(&inst.0);
+        return;
+    };
+    let Some(&root_comp) = peer.last_component.get(&inst.0) else {
+        peer.created_video_ids.remove(&inst.0);
+        peer.created_image_ids.remove(&inst.0);
+        return;
+    };
+    let mut raw_ranges: Vec<(u64, u64)> = Vec::new();
+    if peer.view.shared_surface
+        && let Some(&bottom) = peer.last_page_bottom.get(&inst.0)
+    {
+        for other_iv in &peer.view.instances {
+            if peer.last_page_bottom.get(&other_iv.instance.0) == Some(&bottom)
+                && let Some(&comp) = peer.last_component.get(&other_iv.instance.0)
+            {
+                push_live_view_ranges(plan, comp, other_iv, &mut raw_ranges);
+            }
+        }
+    } else {
+        push_live_view_ranges(plan, root_comp, iv, &mut raw_ranges);
+    }
+    let merged = merge_live_ranges(&mut raw_ranges);
+    let retain_live = |map: &mut BTreeMap<u64, BTreeSet<u64>>| {
+        if let Some(ids) = map.get_mut(&inst.0) {
+            let mut cursor = 0usize;
+            ids.retain(|&id| {
+                while merged.get(cursor).is_some_and(|&(_, e)| e <= id) {
+                    cursor = cursor.saturating_add(1);
+                }
+                merged.get(cursor).is_some_and(|&(s, _)| id >= s)
+            });
+            if ids.is_empty() {
+                map.remove(&inst.0);
+            }
+        }
+    };
+    retain_live(&mut peer.created_video_ids);
+    retain_live(&mut peer.created_image_ids);
 }
 
 /// Attach a new peer display to `session` and immediately project any live pages.
@@ -597,10 +841,17 @@ pub(crate) fn sync_all_peers(session: &mut Session) {
 }
 
 /// Rebuild all attached peer displays after [`Session::adopt`] commits a new plan.
-pub(crate) fn rebuild_all_peers_after_adopt(session: &mut Session, old_plan: &Plan) {
+pub(crate) fn rebuild_all_peers_after_adopt(
+    session: &mut Session,
+    old_plan: &Plan,
+    old_to_new_comp: &BTreeMap<ComponentId, ComponentId>,
+) {
     if session.peers.is_empty() {
         return;
     }
+    let old_t = old_plan.tables();
+    let asset_ord_map =
+        crate::session::build_adopt_asset_ordinal_map(old_t, session.plan.tables());
     let is_empty_surface = session.is_empty_surface();
     let new_stack = on_stack(session.device.alive.copy.as_ref());
     let live_ids: BTreeSet<u64> = new_stack.iter().map(|s| s.instance.0).collect();
@@ -630,6 +881,16 @@ pub(crate) fn rebuild_all_peers_after_adopt(session: &mut Session, old_plan: &Pl
                 peer.push_ops(bottom, ops, true);
             }
         }
+        for (&inst_id, ops) in &mut peer.held {
+            crate::session::remap_held_ops_for_adopt(
+                old_t,
+                ops,
+                peer.created_video_ids.get(&inst_id),
+                peer.created_image_ids.get(&inst_id),
+                &asset_ord_map,
+                old_to_new_comp,
+            );
+        }
         peer.view = View::default();
         peer.view.environment = env.clone();
         peer.view.shared_surface = is_empty_surface;
@@ -639,6 +900,10 @@ pub(crate) fn rebuild_all_peers_after_adopt(session: &mut Session, old_plan: &Pl
         peer.paused_scrub_motions.clear();
         peer.resume_motions.clear();
         peer.scrub_defs.clear();
+        peer.video_prune_pending
+            .extend(peer.created_video_ids.keys().copied());
+        peer.video_prune_pending
+            .extend(peer.created_image_ids.keys().copied());
 
         let _ = sync_one_peer(session, &mut peer);
         session.peers.insert(id, peer);
@@ -974,6 +1239,7 @@ fn drain_peer_page_ops(
         let mut scheduled: Vec<(u64, Operation)> = Vec::new();
         for &row in &rows {
             let ops = peer.held.remove(&row.0).unwrap_or_default();
+            peer.held_component_ids.remove(&row.0);
             let seqs = peer.surface_held_seq.remove(&row.0).unwrap_or_default();
             for (idx, op) in ops.into_iter().enumerate() {
                 let seq = seqs.get(idx).copied().unwrap_or(u64::MAX);
@@ -990,6 +1256,7 @@ fn drain_peer_page_ops(
     } else {
         for &row in &rows {
             let ops = peer.held.remove(&row.0).unwrap_or_default();
+            peer.held_component_ids.remove(&row.0);
             for op in ops {
                 if !apply(&op) {
                     session.fail_engine();
@@ -1000,9 +1267,13 @@ fn drain_peer_page_ops(
     }
     // Every field whose value was written onto this peer display has now been
     // applied; align `peer.fields` baselines so subsequent edits/normalizations
-    // emit accurate write-backs (`UNIV-8393`).
+    // emit accurate write-backs (`UNIV-8393`), and prune retired video IDs.
+    let plan = Arc::clone(&session.plan);
     for row in rows {
         peer.fields.applied(row);
+        if peer.video_prune_pending.remove(&row.0) {
+            prune_peer_video_ids(&plan, peer, row);
+        }
     }
     Ok(())
 }

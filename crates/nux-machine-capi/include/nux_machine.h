@@ -353,6 +353,7 @@
 extern "C" {
 #endif
 
+typedef struct NuxMachinePlan NuxMachinePlan;
 typedef struct NuxMachineSession NuxMachineSession;
 
 // A run of UTF-8 bytes, not terminated by NUL.
@@ -738,6 +739,11 @@ enum {
   // host-settable client resource, or the supplied value or JSON does not fit
   // its declared type or size limits. Nothing changed.
   NUX_MACHINE_RESOURCE_DOES_NOT_FIT = 44,
+  // The pointer is not a live `NuxMachinePlan` opened by
+  // `nux_machine_plan_open` (or was already freed).
+  NUX_MACHINE_NOT_A_PLAN = 45,
+  // The plan declares no route, stack route, or component of this name.
+  NUX_MACHINE_UNKNOWN_SCREEN = 46,
 };
 
 // Row kinds.
@@ -879,6 +885,78 @@ enum {
   NUX_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE = 0,
   NUX_MACHINE_HOST_FAULT_ENGINE_DEADLINE = 1,
 };
+
+// Decodes and validates a compiled plan once into an immutable, thread-safe
+// `NuxMachinePlan` handle that callers can inspect (`nux_machine_plan_starts_count`,
+// `nux_machine_plan_start`, `nux_machine_plan_scene_screen_assets`) and reuse
+// across multiple `nux_machine_session_open_plan*` calls without re-decoding
+// `plan.bin`. Pass the returned handle once to `nux_machine_plan_free` once
+// no longer needed; any sessions already opened from it keep their own shared
+// reference to the immutable plan and remain valid after `nux_machine_plan_free`.
+// Same pointer and refusal-buffer rules as `nux_machine_session_open`.
+uint32_t nux_machine_plan_open(const uint8_t *plan, size_t plan_len,
+                               NuxMachinePlan **out_plan,
+                               uint64_t *out_plan_name, uint8_t *refusals,
+                               size_t refusals_capacity, size_t *out_refusals_len);
+
+// Decodes and validates a `profile = "app"` plan using raised structural limits
+// into an immutable, thread-safe `NuxMachinePlan` handle. Plans opened via
+// `nux_machine_plan_open_app` may only open standalone sessions via
+// `nux_machine_session_open_plan_standalone` (`nux_machine_session_open_plan`
+// refuses them with `NUX_MACHINE_REFUSED`). Same ownership and refusal-buffer
+// rules as `nux_machine_plan_open`.
+uint32_t nux_machine_plan_open_app(const uint8_t *plan, size_t plan_len,
+                                   NuxMachinePlan **out_plan,
+                                   uint64_t *out_plan_name, uint8_t *refusals,
+                                   size_t refusals_capacity, size_t *out_refusals_len);
+
+// Frees a shared `NuxMachinePlan`. NULL is NUX_MACHINE_OK. Returns
+// NUX_MACHINE_NOT_A_PLAN for an unknown or already-freed handle and
+// NUX_MACHINE_BUSY if another thread is actively calling into `plan`.
+uint32_t nux_machine_plan_free(NuxMachinePlan *plan);
+
+// How many entries of `plan` start on an event the host sees, matching
+// `nux_machine_start_count`.
+uint32_t nux_machine_plan_starts_count(const NuxMachinePlan *plan, size_t *out_count);
+
+// Entry `index` of `plan`'s event starts, matching `nux_machine_start_event`.
+// `*out_event` is borrowed from `plan` and remains valid until
+// `nux_machine_plan_free(plan)`. NUX_MACHINE_OUT_OF_RANGE when `index` is not
+// below the count.
+uint32_t nux_machine_plan_start(const NuxMachinePlan *plan, size_t index,
+                                NuxMachineStr *out_event, uint32_t *out_place);
+
+// Sorted, deduplicated asset ordinals (indices into `nux_machine_scene_asset`)
+// referenced by the route, stack route, or component named `screen` (including
+// all transitively mounted child components) in `plan`. Lookup checks routes,
+// then stack routes, then components by exact name (unioning all matching
+// components when no route matches and multiple components share the name).
+// Writes the total count to `*out_count` and up to `capacity` ordinals into
+// `out_asset_ordinals` (`out_asset_ordinals` may be NULL when `capacity` is 0).
+// Returns NUX_MACHINE_UNKNOWN_SCREEN when `plan` declares no route or component
+// named `screen`.
+uint32_t nux_machine_plan_scene_screen_assets(const NuxMachinePlan *plan, NuxMachineStr screen,
+                                              uint32_t *out_asset_ordinals, size_t capacity,
+                                              size_t *out_count);
+
+// Opens a cloud-synced session sharing an already-decoded `NuxMachinePlan`
+// without re-decoding or re-validating `plan.bin`. The session retains its own
+// reference to the immutable plan and stays valid even after
+// `nux_machine_plan_free(plan)`. Plans opened via `nux_machine_plan_open_app`
+// require standalone mode and are refused with `NUX_MACHINE_REFUSED`.
+uint32_t nux_machine_session_open_plan(const NuxMachinePlan *plan,
+                                       NuxMachineSession **out_session,
+                                       uint64_t *out_plan_name, uint8_t *refusals,
+                                       size_t refusals_capacity, size_t *out_refusals_len);
+
+// Opens a standalone session sharing an already-decoded `NuxMachinePlan`
+// without re-decoding or re-validating `plan.bin` (same standalone semantics
+// as `nux_machine_session_open_standalone`).
+uint32_t nux_machine_session_open_plan_standalone(const NuxMachinePlan *plan,
+                                                  NuxMachineSession **out_session,
+                                                  uint64_t *out_plan_name, uint8_t *refusals,
+                                                  size_t refusals_capacity,
+                                                  size_t *out_refusals_len);
 
 // Opens a session over the plan a server compiled, `plan_len` bytes at
 // `plan`, with no record yet and a world the host has said nothing of (THE
@@ -1780,6 +1858,19 @@ uint32_t nux_machine_scene_asset(const NuxMachineSession *session, size_t positi
 // or `out_height` is NULL.
 uint32_t nux_machine_scene_asset_dimensions(const NuxMachineSession *session, size_t position,
                                             uint32_t *out_width, uint32_t *out_height);
+
+// Sorted, deduplicated asset ordinals (indices into `nux_machine_scene_asset`)
+// referenced by the route, stack route, or component named `screen` (including
+// all transitively mounted child components). Lookup checks routes, then stack
+// routes, then components by exact name (unioning all matching components when
+// no route matches and multiple components share the name). Writes the total
+// count to `*out_count` and up to `capacity` ordinals into `out_asset_ordinals`
+// (`out_asset_ordinals` may be NULL when `capacity` is 0). Returns
+// NUX_MACHINE_UNKNOWN_SCREEN when the plan declares no route or component
+// named `screen`.
+uint32_t nux_machine_scene_screen_assets(const NuxMachineSession *session, NuxMachineStr screen,
+                                         uint32_t *out_asset_ordinals, size_t capacity,
+                                         size_t *out_count);
 
 // Sets the session's moment (milliseconds since the Unix epoch): the `now` a
 // driver's later rounds step the machine at, until another call hands one

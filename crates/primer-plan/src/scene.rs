@@ -14,6 +14,14 @@ pub const DEFAULT_PRESENTATION_DURATION_MS: u32 = 400;
 /// `packages/models/src/schemas/journey-step-defaults.json`.
 pub const DEFAULT_PRESENTATION_CURVE: [f32; 4] = [0.4, 0.0, 0.2, 1.0];
 
+/// Canonical asset name of an upright platform font in engine commands and
+/// `FaceSlotRow::asset`.
+pub const PLATFORM_FONT_NAME: &str = "System";
+
+/// Canonical asset name of an italic platform font in engine commands and
+/// `FaceSlotRow::asset`.
+pub const PLATFORM_FONT_ITALIC_NAME: &str = "System Italic";
+
 /// One `on` line of the root, as a host sends what it hears: the name the
 /// host sends the event by (an author's own event by its own name, one a
 /// Nuxie library declares by `$` and its name), and the names of the
@@ -58,6 +66,24 @@ pub enum SceneAsset {
     /// `scene3d` controller triggers via `scene:audio(...)`, by its path in
     /// the Experience's folder.
     Audio { path: String },
+}
+
+impl SceneAsset {
+    /// Canonical engine asset name matching `EngineValue::Asset` and
+    /// `FaceSlotRow::asset` references.
+    pub fn name(&self) -> &str {
+        match self {
+            SceneAsset::PlatformFont { italic: false } => PLATFORM_FONT_NAME,
+            SceneAsset::PlatformFont { italic: true } => PLATFORM_FONT_ITALIC_NAME,
+            SceneAsset::Font { path }
+            | SceneAsset::Picture { path, .. }
+            | SceneAsset::Video { path, .. }
+            | SceneAsset::Script { path }
+            | SceneAsset::Shader { path }
+            | SceneAsset::Model3d { path }
+            | SceneAsset::Audio { path } => path.as_str(),
+        }
+    }
 }
 
 /// Easing curve for one half (enter or exit) of an in-scene route presentation.

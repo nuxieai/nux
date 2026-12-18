@@ -143,6 +143,21 @@ rust_test(
 )
 
 rust_test(
+    name = "nux-machine-capi__test_shared_plan_and_screen_assets",
+    crate_name = "shared_plan_and_screen_assets",
+    crate_root = "tests/shared_plan_and_screen_assets.rs",
+    srcs = _test_sources,
+    compile_data = _compile_data,
+    data = _compile_data + [],
+    edition = "2024",
+    version = "0.12.0",
+    crate_features = ["default"],
+    deps = [":nux-machine-capi__test"] + ["//crates/nux-bundle-verify:nux-bundle-verify__test", "//crates/nux-machine-session:nux-machine-session__test", "//crates/nux-machine:nux-machine__test", "//crates/nux-scene-driver:nux-scene-driver__test", "//crates/primer-compile:primer-compile__test", "//crates/primer-folder:primer-folder__test", "//crates/primer-plan:primer-plan__test"],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-machine-capi"),
+    rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-machine-capi"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+)
+
+rust_test(
     name = "nux-machine-capi__test_verify",
     crate_name = "verify",
     crate_root = "tests/verify.rs",

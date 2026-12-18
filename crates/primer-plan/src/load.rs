@@ -316,6 +316,64 @@ impl Plan {
         &self.tables.assets
     }
 
+    /// Sorted, deduplicated ordinals into [`Plan::assets`] referenced by
+    /// `component` and all components it transitively mounts.
+    pub fn component_assets(&self, component: ComponentId) -> Option<Vec<u32>> {
+        self.tables.component_assets(component)
+    }
+
+    /// Sorted, deduplicated ordinals into [`Plan::assets`] referenced by the
+    /// route, stack route, or component named `screen_or_route`.
+    pub fn screen_assets(&self, screen_or_route: &str) -> Option<Vec<u32>> {
+        self.tables.screen_assets(screen_or_route)
+    }
+
+    /// Same as [`Plan::screen_assets`], additionally seeding dataflow analysis
+    /// with live root and component own-slot values (such as preserved state
+    /// after `Session::adopt`).
+    pub fn screen_assets_with_live_state(
+        &self,
+        screen_or_route: &str,
+        live_slots: &[crate::value::Value],
+        live_own_slots: &[(ComponentId, &[crate::value::Value])],
+        live_transferable_own: &[(
+            crate::ids::ArmId,
+            Option<ComponentId>,
+            ComponentId,
+            &[crate::value::Value],
+        )],
+    ) -> Option<Vec<u32>> {
+        self.tables.screen_assets_with_live_state(
+            screen_or_route,
+            live_slots,
+            live_own_slots,
+            live_transferable_own,
+        )
+    }
+
+    /// Full live-state asset query used by `Session::scene_screen_assets`.
+    pub fn screen_assets_with_all_live_state(
+        &self,
+        screen_or_route: &str,
+        live_slots: &[crate::value::Value],
+        live_own_slots: &[(ComponentId, &[crate::value::Value])],
+        live_transferable_own: &[(
+            crate::ids::ArmId,
+            Option<ComponentId>,
+            ComponentId,
+            &[crate::value::Value],
+        )],
+        live_view_own: &[crate::assets::LiveComponentSlots<'_>],
+    ) -> Option<Vec<u32>> {
+        self.tables.screen_assets_with_all_live_state(
+            screen_or_route,
+            live_slots,
+            live_own_slots,
+            live_transferable_own,
+            live_view_own,
+        )
+    }
+
     /// Per-component transition timing (`fade` and `custom`).
     pub fn transitions(&self) -> &[crate::scene::ComponentTransition] {
         &self.tables.transitions

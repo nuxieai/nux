@@ -24,6 +24,8 @@
     clippy::unimplemented
 )]
 
+mod assets;
+pub use assets::{LiveComponentSlots, SiteTargetKindCache};
 mod builder;
 pub mod bytes;
 mod dump;
@@ -76,7 +78,8 @@ pub use load::{LoadError, MACHINE_LEVEL, Malformed, Needs, Plan, Problem, Provid
 pub use load_view::{ArmAt, check_animated};
 pub use scene::{
     ComponentTransition, DEFAULT_PRESENTATION_CURVE, DEFAULT_PRESENTATION_DURATION_MS, FlightSizeMode, Hearing,
-    PresentationTiming, SceneAsset, SharedElementKey, SharedElementRow, SharedElementTarget, TimingCurve, TimingHalf,
+    PLATFORM_FONT_ITALIC_NAME, PLATFORM_FONT_NAME, PresentationTiming, SceneAsset, SharedElementKey, SharedElementRow,
+    SharedElementTarget, TimingCurve, TimingHalf,
 };
 pub use tables::{
     ActionRow, AnswerParts, AnsweredBy, DeriveRow, EnumValueRow, ExternRow, FAILURE_CODES, FeatureRow, FieldRow, Format, Goal, Header, Home, Mode,

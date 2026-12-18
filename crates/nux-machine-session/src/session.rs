@@ -56,6 +56,7 @@
 use core::fmt::Write as _;
 use core::mem;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
 
 use nux_client_host::device_resource::DEVICE;
 use nux_client_host::{BeforeStart, Device, DiskError, LetGo, OnDisk, Track};
@@ -186,6 +187,8 @@ pub enum Status {
     /// host-settable client resource, or the supplied value / JSON does not
     /// fit its declared type or size limits.
     ResourceDoesNotFit,
+    /// The plan declares no route, stack route, or component of this name.
+    UnknownScreen,
 }
 
 /// The top-level kind of a declared plan resource's value type (matching
@@ -295,6 +298,10 @@ pub enum Refused {
     /// cannot know its starting world (`Known::start`). The loader refuses
     /// such a plan, so a plan it admitted never meets this.
     NoStartingWorld,
+    /// The plan was admitted under raised standalone app limits
+    /// ([`Session::load_plan_app`]), which are incompatible with cloud-synced
+    /// sessions ([`Session::open_plan`]); use [`Session::open_plan_standalone`].
+    AppPlanRequiresStandalone,
 }
 
 impl core::fmt::Display for Refused {
@@ -303,6 +310,9 @@ impl core::fmt::Display for Refused {
             Refused::Plan(error) => write!(f, "the plan's bytes were refused: {error}"),
             Refused::Load(error) => write!(f, "the plan was not loaded: {error}"),
             Refused::NoStartingWorld => write!(f, "the plan holds no starting value for one of its facts"),
+            Refused::AppPlanRequiresStandalone => {
+                write!(f, "plans admitted with app limits require standalone mode")
+            }
         }
     }
 }
@@ -376,7 +386,7 @@ pub enum SlotValue<'a> {
 /// drives it: [`Session::delivery`] begins each call that delivers
 /// something, and [`Session::rows`] reads what it gave.
 pub struct Session {
-    pub(crate) plan: Plan,
+    pub(crate) plan: Arc<Plan>,
     /// The device the session runs on (`nux_client_host::Device`), the one
     /// place each of these is held: the copy of the record the Journey
     /// runs, once one has started; its view, and in it the client's
@@ -403,7 +413,14 @@ pub struct Session {
     /// scoped per `Instance` (`instance.0`) across steps so `Write::SetId(206)`
     /// distinguishes video assets from image assets across rounds without
     /// cross-instance id collisions.
-    created_video_ids: BTreeMap<u64, BTreeSet<u64>>,
+    pub(crate) created_video_ids: BTreeMap<u64, BTreeSet<u64>>,
+    /// Live command-created `Image` object ids (`kind == 100`), scoped per
+    /// `Instance` (`instance.0`) across steps so pending property-`206` writes
+    /// on live images do not resolve against video assets after create drains.
+    pub(crate) created_image_ids: BTreeMap<u64, BTreeSet<u64>>,
+    /// Live primary instances whose topology dropped/hid/removed/reset objects
+    /// since their last `created_image_ids` / `created_video_ids` range prune.
+    pub(crate) media_prune_pending: BTreeSet<u64>,
     /// Distinct non-empty runtime image asset names referenced by command
     /// `Image.assetId` or `Video.posterAssetId` writes that are not static
     /// `SceneAsset::Picture` entries, in deterministic first-seen order (UNIV-8019).
@@ -510,6 +527,11 @@ pub struct Session {
     /// so [`Session::apply_page`] preserves strict monotonic ID ordering and
     /// definition availability across waiting and orphaned rows on the same page.
     surface_held_refs: BTreeMap<u64, SurfaceHeldMeta>,
+    /// Per-instance mapping from nested component ID to engine-space object IDs
+    /// attributed while operations remain queued in `self.held[instance]`.
+    /// Preserves component attribution even if a nested component unmounts
+    /// before `round()` drains `self.held`.
+    pub(crate) held_component_ids: BTreeMap<u64, BTreeMap<ComponentId, HashSet<u64>>>,
     /// Monotonic sequence counter for empty-surface operations held across rows
     /// of a shared artboard so [`Session::apply_page`] replays cross-row
     /// commands (such as forward and back `MoveId` carries) in exact causal
@@ -1244,6 +1266,746 @@ pub enum RowStep {
 /// is dropped. The host says when it has left ([`Session::left`]), and the
 /// page's next round removes it, its fields with it. When the page goes, it
 /// goes with the page.
+const NXCB_HEADER_LEN: usize = 24;
+const NXCB_TAG_CREATE: u16 = 1;
+const NXCB_TAG_SET: u16 = 2;
+const NXCB_CREATE_MIN_LEN: usize = 20;
+const NXCB_SET_PREFIX_LEN: usize = 28;
+const NXCB_REF_ID: u8 = 2;
+const NXCB_VALUE_KIND_UNSIGNED: u8 = 2;
+const NXCB_VALUE_KIND_TEXT: u8 = 5;
+const NXCB_VALUE_KIND_ASSET: u8 = 8;
+const IMAGE_OBJECT_TYPE_KEY: u16 = 100;
+const SCRIPTED_DRAWABLE_TYPE_KEY: u16 = 603;
+const SCENE3D_TYPE_KEY: u16 = 63100;
+const PROP_SCRIPTED_DRAWABLE_ASSET_ID: u16 = 848;
+const PROP_SCENE3D_SCRIPT_ASSET_ID: u16 = 63100;
+
+pub(crate) fn parse_component_artboard_in(t: &primer_plan::Tables, name: &str) -> Option<ComponentId> {
+    let idx = name.strip_prefix("nux:component:")?.parse::<u32>().ok()?;
+    let comp = ComponentId(idx);
+    (comp.index() < t.components.len()).then_some(comp)
+}
+
+fn for_each_nxcb_record<'a>(buffer: &'a [u8], mut f: impl FnMut(u16, &'a [u8])) {
+    let Some(header) = buffer.get(..NXCB_HEADER_LEN) else {
+        return;
+    };
+    if header.get(0..4) != Some(b"NXCB".as_slice()) {
+        return;
+    }
+    let Some(rev) = header
+        .get(4..6)
+        .and_then(|s| <[u8; 2]>::try_from(s).ok())
+        .map(u16::from_le_bytes)
+    else {
+        return;
+    };
+    if rev != nux_scene_driver::commands::REVISION {
+        return;
+    }
+    let Some(total) = header
+        .get(8..16)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map(u64::from_le_bytes)
+        .and_then(|n| usize::try_from(n).ok())
+    else {
+        return;
+    };
+    if total < NXCB_HEADER_LEN || total > buffer.len() {
+        return;
+    }
+    let mut offset = NXCB_HEADER_LEN;
+    while offset < total {
+        let Some(rec_head) = buffer.get(offset..offset.saturating_add(8)) else {
+            break;
+        };
+        let Some(tag) = rec_head
+            .get(0..2)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .map(u16::from_le_bytes)
+        else {
+            break;
+        };
+        let Some(len) = rec_head
+            .get(4..8)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(|b| u32::from_le_bytes(b) as usize)
+        else {
+            break;
+        };
+        let Some(end) = offset.checked_add(len) else {
+            break;
+        };
+        if len < 8 || (len & 3) != 0 || end > total {
+            break;
+        }
+        if let Some(rec) = buffer.get(offset..end) {
+            f(tag, rec);
+        }
+        offset = end;
+    }
+}
+
+fn collect_nxcb_created_kinds(ops: &[Operation]) -> BTreeMap<u64, u16> {
+    let mut created_kinds: BTreeMap<u64, u16> = BTreeMap::new();
+    for op in ops {
+        let Operation::Commands { buffer, .. } = op else {
+            continue;
+        };
+        for_each_nxcb_record(buffer, |tag, rec| {
+            if tag == NXCB_TAG_CREATE && rec.len() >= NXCB_CREATE_MIN_LEN {
+                let id = rec
+                    .get(8..16)
+                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                    .map(u64::from_le_bytes);
+                let kind = rec
+                    .get(16..18)
+                    .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                    .map(u16::from_le_bytes);
+                if let (Some(id), Some(kind)) = (id, kind) {
+                    created_kinds.insert(id, kind);
+                }
+            }
+        });
+    }
+    created_kinds
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AssetDescriptorKey<'a> {
+    PlatformFont(bool),
+    Font(&'a str),
+    Picture(&'a str, u32, u32),
+    Video(&'a str, u32, u32),
+    Script(&'a str),
+    Shader(&'a str),
+    Model3d(&'a str),
+    Audio(&'a str),
+}
+
+fn asset_descriptor_key(asset: &SceneAsset) -> AssetDescriptorKey<'_> {
+    match asset {
+        SceneAsset::PlatformFont { italic } => AssetDescriptorKey::PlatformFont(*italic),
+        SceneAsset::Font { path } => AssetDescriptorKey::Font(path.as_str()),
+        SceneAsset::Picture { path, width, height } => {
+            AssetDescriptorKey::Picture(path.as_str(), *width, *height)
+        }
+        SceneAsset::Video { path, width, height } => {
+            AssetDescriptorKey::Video(path.as_str(), *width, *height)
+        }
+        SceneAsset::Script { path } => AssetDescriptorKey::Script(path.as_str()),
+        SceneAsset::Shader { path } => AssetDescriptorKey::Shader(path.as_str()),
+        SceneAsset::Model3d { path } => AssetDescriptorKey::Model3d(path.as_str()),
+        SceneAsset::Audio { path } => AssetDescriptorKey::Audio(path.as_str()),
+    }
+}
+
+/// Builds a one-to-one `old_ordinal -> Option<new_ordinal>` map matching each
+/// old asset in `old_t.assets` to `new_t.assets`:
+/// 1. Exact same index and exact [`SceneAsset`] descriptor (preserving identity
+///    even when multiple assets share a name/kind).
+/// 2. One-to-one exact [`SceneAsset`] descriptor match across reorders.
+/// 3. Exact same index with matching `(name, kind_mask)` (e.g. intrinsic
+///    dimension edit in place), then one-to-one `(name, kind_mask)` fallback.
+pub(crate) fn build_adopt_asset_ordinal_map(
+    old_t: &primer_plan::Tables,
+    new_t: &primer_plan::Tables,
+) -> Vec<Option<u32>> {
+    use std::collections::{HashMap, VecDeque};
+
+    let mut mapping: Vec<Option<u32>> = vec![None; old_t.assets.len()];
+    let mut new_used: Vec<bool> = vec![false; new_t.assets.len()];
+
+    // Pass 1: preserve exact descriptor matches at unchanged ordinals.
+    for (idx, old_asset) in old_t.assets.iter().enumerate() {
+        if primer_plan::Tables::asset_kind_target_mask(old_asset) == 0 {
+            continue;
+        }
+        if new_t.assets.get(idx) == Some(old_asset)
+            && let Ok(ord) = u32::try_from(idx)
+        {
+            if let Some(slot) = mapping.get_mut(idx) {
+                *slot = Some(ord);
+            }
+            if let Some(used) = new_used.get_mut(idx) {
+                *used = true;
+            }
+        }
+    }
+
+    // Pass 2: one-to-one exact descriptor matches across reorders.
+    let mut exact_queues: HashMap<AssetDescriptorKey<'_>, VecDeque<u32>> = HashMap::new();
+    for (idx, new_asset) in new_t.assets.iter().enumerate() {
+        if new_used.get(idx).copied().unwrap_or(true)
+            || primer_plan::Tables::asset_kind_target_mask(new_asset) == 0
+        {
+            continue;
+        }
+        if let Ok(ord) = u32::try_from(idx) {
+            exact_queues
+                .entry(asset_descriptor_key(new_asset))
+                .or_default()
+                .push_back(ord);
+        }
+    }
+    for (idx, old_asset) in old_t.assets.iter().enumerate() {
+        if mapping.get(idx).copied().flatten().is_some()
+            || primer_plan::Tables::asset_kind_target_mask(old_asset) == 0
+        {
+            continue;
+        }
+        if let Some(ord) = exact_queues
+            .get_mut(&asset_descriptor_key(old_asset))
+            .and_then(VecDeque::pop_front)
+        {
+            if let Some(slot) = mapping.get_mut(idx) {
+                *slot = Some(ord);
+            }
+            if let Some(used) = new_used.get_mut(ord as usize) {
+                *used = true;
+            }
+        }
+    }
+
+    // Pass 3a: same-index `(name, kind_mask)` match (e.g. dimension edit in place).
+    for (idx, old_asset) in old_t.assets.iter().enumerate() {
+        if mapping.get(idx).copied().flatten().is_some() {
+            continue;
+        }
+        let mask = primer_plan::Tables::asset_kind_target_mask(old_asset);
+        if mask == 0 || new_used.get(idx).copied().unwrap_or(true) {
+            continue;
+        }
+        if let Some(new_asset) = new_t.assets.get(idx)
+            && new_asset.name() == old_asset.name()
+            && primer_plan::Tables::asset_kind_target_mask(new_asset) == mask
+            && let Ok(ord) = u32::try_from(idx)
+        {
+            if let Some(slot) = mapping.get_mut(idx) {
+                *slot = Some(ord);
+            }
+            if let Some(used) = new_used.get_mut(idx) {
+                *used = true;
+            }
+        }
+    }
+
+    // Pass 3b: one-to-one `(name, kind_mask)` fallback across reorders.
+    let mut name_queues: HashMap<(&str, u8), VecDeque<u32>> = HashMap::new();
+    for (idx, new_asset) in new_t.assets.iter().enumerate() {
+        if new_used.get(idx).copied().unwrap_or(true) {
+            continue;
+        }
+        let mask = primer_plan::Tables::asset_kind_target_mask(new_asset);
+        if mask != 0
+            && let Ok(ord) = u32::try_from(idx)
+        {
+            name_queues
+                .entry((new_asset.name(), mask))
+                .or_default()
+                .push_back(ord);
+        }
+    }
+    for (idx, old_asset) in old_t.assets.iter().enumerate() {
+        if mapping.get(idx).copied().flatten().is_some() {
+            continue;
+        }
+        let mask = primer_plan::Tables::asset_kind_target_mask(old_asset);
+        if mask == 0 {
+            continue;
+        }
+        if let Some(ord) = name_queues
+            .get_mut(&(old_asset.name(), mask))
+            .and_then(VecDeque::pop_front)
+            && let Some(slot) = mapping.get_mut(idx)
+        {
+            *slot = Some(ord);
+        }
+    }
+
+    mapping
+}
+
+pub(crate) fn remap_artboard_ref(
+    old_t: &primer_plan::Tables,
+    old_to_new_comp: &BTreeMap<ComponentId, ComponentId>,
+    name: &str,
+) -> Option<String> {
+    let old_comp = parse_component_artboard_in(old_t, name)?;
+    let replacement = old_to_new_comp
+        .get(&old_comp)
+        .copied()
+        .map(nux_scene_driver::component_artboard_name)
+        .unwrap_or_default();
+    (replacement != name).then_some(replacement)
+}
+
+/// Returns the remapped [`nux_machine::CommandValue`] that
+/// `remap_held_ops_for_adopt` would write for a queued property `(obj_kind, property, val)`,
+/// or `None` when the queued value is unaffected by adoption remapping.
+pub(crate) fn remap_engine_value_for_adopt(
+    old_t: &primer_plan::Tables,
+    obj_kind: Option<u16>,
+    property: u16,
+    val: &nux_machine::CommandValue,
+    asset_ord_map: &[Option<u32>],
+    old_to_new_comp: &BTreeMap<ComponentId, ComponentId>,
+) -> Option<nux_machine::CommandValue> {
+    match val {
+        nux_machine::CommandValue::Unsigned(ord)
+            if *ord != u32::MAX && old_t.numeric_asset_property_matches(obj_kind, property, *ord) =>
+        {
+            let new_ord = asset_ord_map
+                .get(*ord as usize)
+                .copied()
+                .flatten()
+                .unwrap_or(u32::MAX);
+            (new_ord != *ord).then_some(nux_machine::CommandValue::Unsigned(new_ord))
+        }
+        nux_machine::CommandValue::Asset(name)
+            if property == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY
+                && (obj_kind.is_none() || primer_plan::Tables::is_script_input_kind(obj_kind)) =>
+        {
+            remap_artboard_ref(old_t, old_to_new_comp, name).map(nux_machine::CommandValue::Asset)
+        }
+        nux_machine::CommandValue::Text(name)
+            if property == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY
+                && (obj_kind.is_none() || primer_plan::Tables::is_script_input_kind(obj_kind)) =>
+        {
+            remap_artboard_ref(old_t, old_to_new_comp, name).map(nux_machine::CommandValue::Text)
+        }
+        _ => None,
+    }
+}
+
+fn remap_nxcb_buffer_assets_and_artboards(
+    buffer: &mut Vec<u8>,
+    old_t: &primer_plan::Tables,
+    resolve_kind: &impl Fn(u64) -> Option<u16>,
+    asset_ord_map: &[Option<u32>],
+    old_to_new_comp: &BTreeMap<ComponentId, ComponentId>,
+) {
+    let Some(header) = buffer.get(..NXCB_HEADER_LEN) else {
+        return;
+    };
+    if header.get(0..4) != Some(b"NXCB".as_slice()) {
+        return;
+    }
+    let Some(rev) = header
+        .get(4..6)
+        .and_then(|s| <[u8; 2]>::try_from(s).ok())
+        .map(u16::from_le_bytes)
+    else {
+        return;
+    };
+    if rev != nux_scene_driver::commands::REVISION {
+        return;
+    }
+    let Some(total) = header
+        .get(8..16)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map(u64::from_le_bytes)
+        .and_then(|n| usize::try_from(n).ok())
+    else {
+        return;
+    };
+    if total < NXCB_HEADER_LEN || total > buffer.len() {
+        return;
+    }
+
+    // Check whether any `TAG_SET` artboard rewrite changes a record's 4-byte
+    // aligned length. Numeric asset writes are fixed 4 bytes and always edit
+    // in place with zero allocations.
+    let mut needs_rebuild = false;
+    let mut any_change = false;
+    {
+        let mut offset = NXCB_HEADER_LEN;
+        while offset < total {
+            let Some(rec_head) = buffer.get(offset..offset.saturating_add(8)) else {
+                return;
+            };
+            let Some(tag) = rec_head
+                .get(0..2)
+                .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                .map(u16::from_le_bytes)
+            else {
+                return;
+            };
+            let Some(len) = rec_head
+                .get(4..8)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map(|b| u32::from_le_bytes(b) as usize)
+            else {
+                return;
+            };
+            let Some(end) = offset.checked_add(len) else {
+                return;
+            };
+            if len < 8 || (len & 3) != 0 || end > total {
+                return;
+            }
+            if tag == NXCB_TAG_SET
+                && len >= NXCB_SET_PREFIX_LEN
+                && let Some(rec) = buffer.get(offset..end)
+            {
+                let ref_tag = rec.get(8).copied();
+                let ref_id = rec
+                    .get(12..20)
+                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                    .map(u64::from_le_bytes);
+                let prop = rec
+                    .get(20..22)
+                    .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                    .map(u16::from_le_bytes);
+                let val_kind = rec.get(22).copied();
+                let target_kind = if ref_tag == Some(NXCB_REF_ID) {
+                    ref_id.and_then(resolve_kind)
+                } else {
+                    None
+                };
+                if val_kind == Some(NXCB_VALUE_KIND_UNSIGNED) {
+                    if let (Some(prop), Some(ord)) = (
+                        prop,
+                        rec.get(24..28)
+                            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                            .map(u32::from_le_bytes),
+                    ) && ord != u32::MAX
+                        && old_t.numeric_asset_property_matches(target_kind, prop, ord)
+                    {
+                        let new_ord =
+                            asset_ord_map.get(ord as usize).copied().flatten().unwrap_or(u32::MAX);
+                        if new_ord != ord {
+                            any_change = true;
+                        }
+                    }
+                } else if matches!(val_kind, Some(NXCB_VALUE_KIND_ASSET | NXCB_VALUE_KIND_TEXT))
+                    && prop == Some(nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY)
+                    && (target_kind.is_none()
+                        || primer_plan::Tables::is_script_input_kind(target_kind))
+                    && let Some(name_len) = rec
+                        .get(24..28)
+                        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                        .map(|b| u32::from_le_bytes(b) as usize)
+                    && let Some(name_end) = NXCB_SET_PREFIX_LEN.checked_add(name_len)
+                    && let Some(name) = rec
+                        .get(NXCB_SET_PREFIX_LEN..name_end)
+                        .and_then(|b| core::str::from_utf8(b).ok())
+                    && let Some(repl) = remap_artboard_ref(old_t, old_to_new_comp, name)
+                {
+                    any_change = true;
+                    let padded = NXCB_SET_PREFIX_LEN
+                        .checked_add(repl.len())
+                        .and_then(|n| n.checked_add(3))
+                        .map(|n| n & !3);
+                    if padded != Some(len) {
+                        needs_rebuild = true;
+                    }
+                }
+            }
+            offset = end;
+        }
+    }
+    if !any_change {
+        return;
+    }
+
+    if !needs_rebuild {
+        let mut offset = NXCB_HEADER_LEN;
+        while offset < total {
+            let Some(rec_head) = buffer.get(offset..offset.saturating_add(8)) else {
+                break;
+            };
+            let Some(tag) = rec_head
+                .get(0..2)
+                .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                .map(u16::from_le_bytes)
+            else {
+                break;
+            };
+            let Some(len) = rec_head
+                .get(4..8)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map(|b| u32::from_le_bytes(b) as usize)
+            else {
+                break;
+            };
+            let Some(end) = offset.checked_add(len) else {
+                break;
+            };
+            if tag == NXCB_TAG_SET
+                && len >= NXCB_SET_PREFIX_LEN
+                && let Some(rec) = buffer.get_mut(offset..end)
+            {
+                let ref_tag = rec.get(8).copied();
+                let ref_id = rec
+                    .get(12..20)
+                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                    .map(u64::from_le_bytes);
+                let prop = rec
+                    .get(20..22)
+                    .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                    .map(u16::from_le_bytes);
+                let val_kind = rec.get(22).copied();
+                let target_kind = if ref_tag == Some(NXCB_REF_ID) {
+                    ref_id.and_then(resolve_kind)
+                } else {
+                    None
+                };
+                if val_kind == Some(NXCB_VALUE_KIND_UNSIGNED) {
+                    if let (Some(prop), Some(ord)) = (
+                        prop,
+                        rec.get(24..28)
+                            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                            .map(u32::from_le_bytes),
+                    ) && ord != u32::MAX
+                        && old_t.numeric_asset_property_matches(target_kind, prop, ord)
+                    {
+                        let new_ord =
+                            asset_ord_map.get(ord as usize).copied().flatten().unwrap_or(u32::MAX);
+                        if let Some(dst) = rec.get_mut(24..28) {
+                            dst.copy_from_slice(&new_ord.to_le_bytes());
+                        }
+                    }
+                } else if matches!(val_kind, Some(NXCB_VALUE_KIND_ASSET | NXCB_VALUE_KIND_TEXT))
+                    && prop == Some(nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY)
+                    && (target_kind.is_none()
+                        || primer_plan::Tables::is_script_input_kind(target_kind))
+                {
+                    let repl = rec
+                        .get(24..28)
+                        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                        .map(|b| u32::from_le_bytes(b) as usize)
+                        .and_then(|name_len| NXCB_SET_PREFIX_LEN.checked_add(name_len))
+                        .and_then(|name_end| rec.get(NXCB_SET_PREFIX_LEN..name_end))
+                        .and_then(|b| core::str::from_utf8(b).ok())
+                        .and_then(|name| remap_artboard_ref(old_t, old_to_new_comp, name));
+                    if let Some(repl) = repl
+                        && let Ok(repl_len_u32) = u32::try_from(repl.len())
+                        && let Some(repl_end) = NXCB_SET_PREFIX_LEN.checked_add(repl.len())
+                        && repl_end <= len
+                    {
+                        if let Some(dst) = rec.get_mut(24..28) {
+                            dst.copy_from_slice(&repl_len_u32.to_le_bytes());
+                        }
+                        if let Some(dst) = rec.get_mut(NXCB_SET_PREFIX_LEN..repl_end) {
+                            dst.copy_from_slice(repl.as_bytes());
+                        }
+                        if let Some(pad) = rec.get_mut(repl_end..len) {
+                            pad.fill(0);
+                        }
+                    }
+                }
+            }
+            offset = end;
+        }
+        return;
+    }
+
+    let mut out = Vec::with_capacity(buffer.len());
+    if let Some(hdr) = buffer.get(..NXCB_HEADER_LEN) {
+        out.extend_from_slice(hdr);
+    } else {
+        return;
+    }
+    let mut offset = NXCB_HEADER_LEN;
+    while offset < total {
+        let Some(rec_head) = buffer.get(offset..offset.saturating_add(8)) else {
+            return;
+        };
+        let Some(tag) = rec_head
+            .get(0..2)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .map(u16::from_le_bytes)
+        else {
+            return;
+        };
+        let Some(len) = rec_head
+            .get(4..8)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(|b| u32::from_le_bytes(b) as usize)
+        else {
+            return;
+        };
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        let Some(rec) = buffer.get(offset..end) else {
+            return;
+        };
+        let mut wrote_custom = false;
+        if tag == NXCB_TAG_SET && len >= NXCB_SET_PREFIX_LEN {
+            let ref_tag = rec.get(8).copied();
+            let ref_id = rec
+                .get(12..20)
+                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                .map(u64::from_le_bytes);
+            let prop = rec
+                .get(20..22)
+                .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                .map(u16::from_le_bytes);
+            let val_kind = rec.get(22).copied();
+            let target_kind = if ref_tag == Some(NXCB_REF_ID) {
+                ref_id.and_then(resolve_kind)
+            } else {
+                None
+            };
+            if val_kind == Some(NXCB_VALUE_KIND_UNSIGNED) {
+                if let (Some(prop), Some(ord)) = (
+                    prop,
+                    rec.get(24..28)
+                        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                        .map(u32::from_le_bytes),
+                ) && ord != u32::MAX
+                    && old_t.numeric_asset_property_matches(target_kind, prop, ord)
+                {
+                    let new_ord =
+                        asset_ord_map.get(ord as usize).copied().flatten().unwrap_or(u32::MAX);
+                    let start = out.len();
+                    out.extend_from_slice(rec);
+                    if let Some(dst) = out.get_mut(start.saturating_add(24)..start.saturating_add(28))
+                    {
+                        dst.copy_from_slice(&new_ord.to_le_bytes());
+                    }
+                    wrote_custom = true;
+                }
+            } else if matches!(val_kind, Some(NXCB_VALUE_KIND_ASSET | NXCB_VALUE_KIND_TEXT))
+                && prop == Some(nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY)
+                && (target_kind.is_none()
+                    || primer_plan::Tables::is_script_input_kind(target_kind))
+                && let Some(name_len) = rec
+                    .get(24..28)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map(|b| u32::from_le_bytes(b) as usize)
+                && let Some(name_end) = NXCB_SET_PREFIX_LEN.checked_add(name_len)
+                && let Some(name) = rec
+                    .get(NXCB_SET_PREFIX_LEN..name_end)
+                    .and_then(|b| core::str::from_utf8(b).ok())
+                && let Some(repl) = remap_artboard_ref(old_t, old_to_new_comp, name)
+                && let Some(new_padded_len) = NXCB_SET_PREFIX_LEN
+                    .checked_add(repl.len())
+                    .and_then(|n| n.checked_add(3))
+                    .map(|n| n & !3)
+                && let Ok(new_padded_u32) = u32::try_from(new_padded_len)
+                && let Ok(repl_len_u32) = u32::try_from(repl.len())
+                && let Some(prefix_hdr) = rec.get(0..24)
+            {
+                let start = out.len();
+                out.extend_from_slice(prefix_hdr);
+                if let Some(len_dst) =
+                    out.get_mut(start.saturating_add(4)..start.saturating_add(8))
+                {
+                    len_dst.copy_from_slice(&new_padded_u32.to_le_bytes());
+                }
+                out.extend_from_slice(&repl_len_u32.to_le_bytes());
+                out.extend_from_slice(repl.as_bytes());
+                let pad_len = new_padded_len.saturating_sub(NXCB_SET_PREFIX_LEN.saturating_add(repl.len()));
+                out.resize(out.len().saturating_add(pad_len), 0);
+                wrote_custom = true;
+            }
+        }
+        if !wrote_custom {
+            out.extend_from_slice(rec);
+        }
+        offset = end;
+    }
+    let Ok(new_total_u64) = u64::try_from(out.len()) else {
+        return;
+    };
+    if let Some(total_dst) = out.get_mut(8..16) {
+        total_dst.copy_from_slice(&new_total_u64.to_le_bytes());
+    }
+    *buffer = out;
+}
+
+/// Remaps queued numeric asset ordinals and `"nux:component:<id>"` artboard
+/// references inside `ops` from `old_t` into the newly adopted plan so both
+/// `scene_screen_assets` discovery and subsequent `round()` / `peer_round()`
+/// engine commands stay in exact agreement with zero retained string copies.
+pub(crate) fn remap_held_ops_for_adopt(
+    old_t: &primer_plan::Tables,
+    ops: &mut [Operation],
+    known_video_ids: Option<&BTreeSet<u64>>,
+    known_image_ids: Option<&BTreeSet<u64>>,
+    asset_ord_map: &[Option<u32>],
+    old_to_new_comp: &BTreeMap<ComponentId, ComponentId>,
+) {
+    if ops.is_empty() {
+        return;
+    }
+    let created_kinds = collect_nxcb_created_kinds(ops);
+    let resolve_kind = |id: u64| -> Option<u16> {
+        if let Some(&kind) = created_kinds.get(&id) {
+            Some(kind)
+        } else if known_video_ids.is_some_and(|v| v.contains(&id)) {
+            Some(VIDEO_TYPE_KEY)
+        } else if known_image_ids.is_some_and(|i| i.contains(&id)) {
+            Some(IMAGE_OBJECT_TYPE_KEY)
+        } else {
+            None
+        }
+    };
+    for op in ops.iter_mut() {
+        match op {
+            Operation::Set { property, value: primer_plan::property::Written::Unsigned(ord), .. } => {
+                if *ord != u32::MAX && old_t.numeric_asset_property_matches(None, *property, *ord) {
+                    *ord = asset_ord_map
+                        .get(*ord as usize)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(u32::MAX);
+                }
+            }
+            Operation::SetCreated {
+                id,
+                property,
+                value: primer_plan::property::Written::Unsigned(ord),
+                ..
+            } => {
+                if *ord != u32::MAX
+                    && old_t.numeric_asset_property_matches(resolve_kind(*id), *property, *ord)
+                {
+                    *ord = asset_ord_map
+                        .get(*ord as usize)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(u32::MAX);
+                }
+            }
+            Operation::Set { property, value: primer_plan::property::Written::Text(name), .. }
+                if *property == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY =>
+            {
+                if let Some(repl) = remap_artboard_ref(old_t, old_to_new_comp, name.as_str()) {
+                    *name = repl;
+                }
+            }
+            Operation::SetCreated {
+                id,
+                property,
+                value: primer_plan::property::Written::Text(name),
+                ..
+            } if *property == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY => {
+                let target_kind = resolve_kind(*id);
+                if (target_kind.is_none() || primer_plan::Tables::is_script_input_kind(target_kind))
+                    && let Some(repl) = remap_artboard_ref(old_t, old_to_new_comp, name.as_str())
+                {
+                    *name = repl;
+                }
+            }
+            Operation::Commands { buffer, .. } => {
+                remap_nxcb_buffer_assets_and_artboards(
+                    buffer,
+                    old_t,
+                    &resolve_kind,
+                    asset_ord_map,
+                    old_to_new_comp,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Leaving {
     /// The page's bottom entry.
     page: u64,
@@ -1253,6 +2015,9 @@ struct Leaving {
     beneath: Vec<Instance>,
     /// The component it shows.
     component: ComponentId,
+    /// The route/entry it showed when it left, preserved for live screen-asset
+    /// discovery until this departing row is removed.
+    shown: nux_machine::Shown,
     /// How its route presented it, read from the stack as it left: a
     /// `none` row holds no phase ([`Session::write_phase`]).
     presented: primer_plan::Presentation,
@@ -1269,6 +2034,9 @@ struct Leaving {
     /// on empty surfaces, used by [`Session::apply_page`] to flush any earlier
     /// waiting sibling or orphaned parentless defs first.
     held_refs: SurfaceHeldMeta,
+    /// Preserved nested component -> engine object ID attribution for `held`
+    /// operations while this leaving row has not yet drained.
+    held_component_ids: BTreeMap<ComponentId, HashSet<u64>>,
     /// Empty-surface last `InstanceView` snapshot captured when this row left
     /// (and refreshed if a `presentation="move"` carry moves a transferable
     /// subtree out of it before removal), lowered into teardown ops when `left`
@@ -1344,6 +2112,199 @@ pub(crate) fn on_stack(record: Option<&Record>) -> Vec<OnStack> {
 pub(crate) fn native_page(t: &Tables, stack: &[OnStack], instance: Instance) -> Option<Instance> {
     let at = stack.iter().position(|one| one.instance == instance)?;
     stack.get(page::bottom(t, stack, at)?).map(|one| one.instance)
+}
+
+pub(crate) fn record_held_component_ids_for_view(
+    plan: &Plan,
+    view: &View,
+    instance: Instance,
+    writes: &[nux_machine::Write],
+    remap: Option<&IdRemap>,
+    out_by_instance: &mut BTreeMap<u64, BTreeMap<ComponentId, HashSet<u64>>>,
+) {
+    // Fast path: collect ONLY engine-space object IDs targeted by
+    // asset-bearing writes so non-media writes (scroll offsets, opacity,
+    // text, layout, transforms) perform zero allocations and zero view walks.
+    let mut target_engine_ids: Vec<u64> = Vec::new();
+    for write in writes {
+        let nux_machine::Write::SetId {
+            id,
+            property,
+            value,
+            ..
+        } = write
+        else {
+            continue;
+        };
+        let is_asset_write = match value {
+            nux_machine::CommandValue::Asset(name) => !name.is_empty(),
+            nux_machine::CommandValue::Text(name) => {
+                !name.is_empty()
+                    && matches!(
+                        *property,
+                        nux_scene_driver::IMAGE_ASSET_ID_PROPERTY
+                            | nux_scene_driver::VIDEO_POSTER_ASSET_ID_PROPERTY
+                            | 60048
+                            | 60049
+                            | 63000
+                            | 63010
+                            | 63020
+                            | 63043
+                            | 63044
+                            | 63050
+                            | 63060
+                            | 63100
+                            | 63111
+                            | 63112
+                    )
+            }
+            nux_machine::CommandValue::Unsigned(ord) => {
+                *ord != u32::MAX
+                    && matches!(
+                        *property,
+                        nux_scene_driver::IMAGE_ASSET_ID_PROPERTY
+                            | nux_scene_driver::VIDEO_POSTER_ASSET_ID_PROPERTY
+                            | 279
+                            | 848
+                            | 912
+                            | 931
+                            | 1015
+                            | 60048
+                            | 60049
+                            | 63000
+                            | 63010
+                            | 63020
+                            | 63043
+                            | 63044
+                            | 63050
+                            | 63060
+                            | 63100
+                            | 63111
+                            | 63112
+                    )
+            }
+            _ => false,
+        };
+        if is_asset_write {
+            target_engine_ids.push(*id);
+        }
+    }
+    if target_engine_ids.is_empty() {
+        return;
+    }
+    let Some(inst_view) = view.of(instance) else {
+        return;
+    };
+    if inst_view.nested.is_empty() {
+        return;
+    }
+    target_engine_ids.sort_unstable();
+    target_engine_ids.dedup();
+    let mut targets: Vec<(u64, u64)> = target_engine_ids
+        .into_iter()
+        .map(|engine_id| {
+            let machine_id = remap.map_or(engine_id, |r| r.to_machine(engine_id));
+            (machine_id, engine_id)
+        })
+        .collect();
+    targets.sort_unstable_by_key(|&(machine_id, _)| machine_id);
+
+    let t = plan.tables();
+    let mut comp_by_node: Vec<Option<ComponentId>> = Vec::with_capacity(inst_view.nested.len());
+    let mut slot_stack: Vec<Option<(ComponentId, Option<u32>)>> =
+        Vec::with_capacity(inst_view.nested.len());
+    let mut matched_by_node: Vec<(usize, Vec<u64>)> = Vec::new();
+    for (node_idx, nested) in inst_view.nested.iter().enumerate() {
+        let parent_slot = nested
+            .parent
+            .and_then(|p| slot_stack.get(p as usize).copied().flatten());
+        let Some(region) = t.regions.get(nested.step.region.index()) else {
+            comp_by_node.push(None);
+            slot_stack.push(None);
+            continue;
+        };
+        let (comp_opt, next_slot) = if region.kind == primer_plan::RegionKind::Children {
+            if let Some((slot_comp, caller)) = parent_slot {
+                let restored_slot = caller
+                    .and_then(|c| slot_stack.get(c as usize).copied().flatten());
+                (Some(slot_comp), restored_slot)
+            } else {
+                (None, None)
+            }
+        } else {
+            let arm_pos = match nested.step.key {
+                nux_machine::Key::Arm(a) => a,
+                nux_machine::Key::Row(_) => 0,
+            };
+            let arm_opt = region
+                .arms
+                .nth(arm_pos)
+                .and_then(|id| t.arms.get(id.index()));
+            let comp = arm_opt.and_then(|arm| match arm.shows {
+                primer_plan::Shows::Component { component, .. } => Some(component),
+                primer_plan::Shows::Object(_) => None,
+            });
+            let next_slot = arm_opt
+                .and_then(|arm| arm.slot)
+                .map(|s| (s.component, nested.parent));
+            (comp, next_slot)
+        };
+        let mut matched_ids: Vec<u64> = Vec::new();
+        let mut check_range = |first: u64, count: u64| {
+            if count == 0 {
+                return;
+            }
+            let end = first.saturating_add(count);
+            let mut pos = targets.partition_point(|&(m, _)| m < first);
+            while let Some(&(m, engine_id)) = targets.get(pos) {
+                if m >= end {
+                    break;
+                }
+                matched_ids.push(engine_id);
+                pos = pos.saturating_add(1);
+            }
+        };
+        if let Some(comp) = comp_opt {
+            if let Some(first) = nested.state.made_with {
+                check_range(first, plan.instance_size(comp));
+            }
+            if let Some(regions) = t.regions_of(comp) {
+                for (r_idx, &made_first) in nested.state.made.iter().enumerate() {
+                    if let Some(first) = made_first
+                        && let Some(Some(arm_offset)) = nested.state.showing.get(r_idx)
+                        && let Some(region) = regions.get(r_idx)
+                        && let Some(arm_id) = region.arms.nth(*arm_offset)
+                    {
+                        check_range(first, plan.content_size(arm_id));
+                    }
+                }
+            }
+        }
+        comp_by_node.push(comp_opt);
+        slot_stack.push(next_slot);
+        if !matched_ids.is_empty() {
+            matched_by_node.push((node_idx, matched_ids));
+        }
+    }
+    if matched_by_node.is_empty() {
+        return;
+    }
+    let entry = out_by_instance.entry(instance.0).or_default();
+    for (idx, ids) in matched_by_node {
+        let mut cur = Some(idx);
+        while let Some(node_idx) = cur {
+            if let Some(comp) = comp_by_node.get(node_idx).copied().flatten() {
+                entry.entry(comp).or_default().extend(ids.iter().copied());
+            }
+            cur = inst_view
+                .nested
+                .get(node_idx)
+                .and_then(|n| n.parent.map(|p| p as usize));
+        }
+    }
+    if entry.is_empty() {
+        out_by_instance.remove(&instance.0);
+    }
 }
 
 /// Overlay z-index for an in-page row drawn over its native page's bottom
@@ -1650,7 +2611,91 @@ enum Came {
     Gone,
 }
 
+/// A decoded, structurally validated, and machine-admitted plan held behind an
+/// immutable [`Arc<Plan>`].
+///
+/// Only [`Session::load_plan`] and [`Session::load_plan_app`] construct an
+/// `AdmittedPlan`, ensuring callers opening multiple sessions via
+/// [`Session::open_plan`] or [`Session::open_plan_standalone`] decode and admit
+/// `plan.bin` once without bypassing client compatibility or machine admission
+/// checks.
+#[derive(Clone, Debug)]
+pub struct AdmittedPlan {
+    plan: Arc<Plan>,
+    event_starts: Arc<[(primer_plan::StrId, primer_plan::Place)]>,
+    standalone_only: bool,
+}
+
+impl AdmittedPlan {
+    /// The underlying decoded, machine-admitted [`Plan`].
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// The plan's content-addressed name (`u64`).
+    pub fn name(&self) -> u64 {
+        self.plan.name().0
+    }
+
+    /// Number of event-triggered start entries in the plan (cached O(1)).
+    pub fn starts_count(&self) -> usize {
+        self.event_starts.len()
+    }
+
+    /// Event-triggered start entry at `index` in plan entry order (O(1), zero
+    /// allocations).
+    pub fn start(&self, index: usize) -> Option<primer_plan::Start<'_>> {
+        let &(name, place) = self.event_starts.get(index)?;
+        Some(primer_plan::Start {
+            place,
+            event: self.plan.tables().string(name).unwrap_or_default(),
+        })
+    }
+
+    /// Returns the sorted, deduplicated asset ordinals referenced by the route,
+    /// stack route, or component(s) named `screen_or_route`. When no route
+    /// matches and multiple components share that name, their asset sets are
+    /// unioned.
+    pub fn scene_screen_assets(&self, screen_or_route: &str) -> Result<Vec<u32>, Status> {
+        self.plan
+            .screen_assets(screen_or_route)
+            .ok_or(Status::UnknownScreen)
+    }
+}
+
 impl Session {
+    /// Decode, validate, and machine-admit a compiled plan once into an
+    /// immutable, shareable [`AdmittedPlan`] that can be queried for metadata
+    /// (`starts`, `screen_assets`) and reused across multiple
+    /// [`Session::open_plan`] calls without re-decoding `plan.bin`.
+    pub fn load_plan(plan: &[u8]) -> Result<AdmittedPlan, Refused> {
+        Self::load_plan_with_limits(plan, PlanLimits::experience(), false)
+    }
+
+    /// Decode, validate, and machine-admit a `profile = "app"` plan using
+    /// raised structural limits ([`PlanLimits::app`]). Plans admitted with app
+    /// limits may only open standalone sessions ([`Session::open_plan_standalone`]).
+    pub fn load_plan_app(plan: &[u8]) -> Result<AdmittedPlan, Refused> {
+        Self::load_plan_with_limits(plan, PlanLimits::app(), true)
+    }
+
+    /// Open a cloud-synced session from an already-admitted [`AdmittedPlan`]
+    /// ([`Session::load_plan`]), avoiding duplicate decoding and validation.
+    /// Refuses plans admitted via [`Session::load_plan_app`] with
+    /// [`Refused::AppPlanRequiresStandalone`].
+    pub fn open_plan(plan: &AdmittedPlan) -> Result<(Session, u64), Refused> {
+        if plan.standalone_only {
+            return Err(Refused::AppPlanRequiresStandalone);
+        }
+        Self::open_plan_with_mode(Arc::clone(&plan.plan), false)
+    }
+
+    /// Open a standalone session from an already-admitted [`AdmittedPlan`]
+    /// ([`Session::load_plan`]), avoiding duplicate decoding and validation.
+    pub fn open_plan_standalone(plan: &AdmittedPlan) -> Result<(Session, u64), Refused> {
+        Self::open_plan_with_mode(Arc::clone(&plan.plan), true)
+    }
+
     /// Open the plan written as `plan`, and hold it with no record, in a world
     /// the host has said nothing of yet ([`World::new`]). The plan is loaded as
     /// Open a cloud-synced session on `plan` as a phone's host loads it: it
@@ -1658,7 +2703,8 @@ impl Session {
     /// the plan must be a client's, admitted ([`nux_machine::load_plan`]).
     /// Returns the session and the plan's name, or why the bytes were refused.
     pub fn open(plan: &[u8]) -> Result<(Session, u64), Refused> {
-        Self::open_with_mode(plan, false, PlanLimits::experience())
+        let admitted = Self::load_plan(plan)?;
+        Self::open_plan(&admitted)
     }
 
     /// Open a standalone session on `plan` with no Nuxie cloud service: runs
@@ -1667,13 +2713,15 @@ impl Session {
     /// client sends locally, and refuses `server` externs or cloud-sync calls
     /// with [`Status::ServerUnavailable`].
     pub fn open_standalone(plan: &[u8]) -> Result<(Session, u64), Refused> {
-        Self::open_with_mode(plan, true, PlanLimits::experience())
+        let admitted = Self::load_plan(plan)?;
+        Self::open_plan_standalone(&admitted)
     }
 
     /// Open a standalone session on a `profile = "app"` plan using raised
     /// structural limits ([`PlanLimits::app`]).
     pub fn open_standalone_app(plan: &[u8]) -> Result<(Session, u64), Refused> {
-        Self::open_with_mode(plan, true, PlanLimits::app())
+        let admitted = Self::load_plan_app(plan)?;
+        Self::open_plan_standalone(&admitted)
     }
 
     /// Whether this session was opened in standalone mode
@@ -1901,10 +2949,34 @@ impl Session {
         result
     }
 
-    fn open_with_mode(plan: &[u8], standalone: bool, limits: PlanLimits) -> Result<(Session, u64), Refused> {
+    fn load_plan_with_limits(
+        plan: &[u8],
+        limits: PlanLimits,
+        standalone_only: bool,
+    ) -> Result<AdmittedPlan, Refused> {
         let tables = decode_plan(plan).map_err(Refused::Plan)?;
         let provides = Provides::nothing().performing(tables.externs.iter().map(|row| (tables.string(row.name).unwrap_or_default().to_owned(), row.place)));
         let plan = load_plan_with_limits(tables, &provides, limits).map_err(Refused::Load)?;
+        let event_starts: Vec<(primer_plan::StrId, primer_plan::Place)> = plan
+            .tables()
+            .entries
+            .iter()
+            .filter_map(|entry| match entry.on {
+                primer_plan::On::Event(name) => Some((name, entry.starts)),
+                primer_plan::On::Becomes(_)
+                | primer_plan::On::BecomesNot(_)
+                | primer_plan::On::Api
+                | primer_plan::On::Rest(_) => None,
+            })
+            .collect();
+        Ok(AdmittedPlan {
+            plan: Arc::new(plan),
+            event_starts: Arc::from(event_starts),
+            standalone_only,
+        })
+    }
+
+    fn open_plan_with_mode(plan: Arc<Plan>, standalone: bool) -> Result<(Session, u64), Refused> {
         let name = plan.name().0;
         let known = Known::start(plan.tables()).ok_or(Refused::NoStartingWorld)?;
         let mut device = Device::new(known, Counts::new(&plan), Marks::new(&plan));
@@ -1937,6 +3009,8 @@ impl Session {
             static_pictures,
             static_videos,
             created_video_ids: BTreeMap::new(),
+            created_image_ids: BTreeMap::new(),
+            media_prune_pending: BTreeSet::new(),
             runtime_images: Vec::new(),
             runtime_image_set: HashSet::new(),
             runtime_videos: Vec::new(),
@@ -1961,6 +3035,7 @@ impl Session {
             surface_pre_flushed: BTreeMap::new(),
             surface_pre_slept: BTreeSet::new(),
             surface_held_refs: BTreeMap::new(),
+            held_component_ids: BTreeMap::new(),
             surface_seq: 0,
             surface_held_seq: BTreeMap::new(),
             surface_carried_in: BTreeSet::new(),
@@ -2007,13 +3082,13 @@ impl Session {
     /// untouched on the previous plan.
     pub fn adopt(
         &mut self,
-        plan: Plan,
+        plan: impl Into<Arc<Plan>>,
         pairs: &[(ElementKey, ElementKey)],
     ) -> Result<Vec<nux_machine::Write>, AdoptRefused> {
         if self.interactive_back.is_some() || self.native_interactive.is_some() {
             let _ = self.presentation_force_settle_interactive();
         }
-        crate::adopt::adopt_session(self, plan, pairs)
+        crate::adopt::adopt_session(self, plan.into(), pairs)
     }
 
     /// Resolve a machine object id (from [`Session::row_view`] / [`Session::device`])
@@ -2214,8 +3289,12 @@ impl Session {
         crate::peer::peer_scroll_offset(self, display, page, target)
     }
 
-    pub(crate) fn rebuild_peers_after_adopt(&mut self, old_plan: &Plan) {
-        crate::peer::rebuild_all_peers_after_adopt(self, old_plan);
+    pub(crate) fn rebuild_peers_after_adopt(
+        &mut self,
+        old_plan: &Plan,
+        old_to_new_comp: &BTreeMap<ComponentId, ComponentId>,
+    ) {
+        crate::peer::rebuild_all_peers_after_adopt(self, old_plan, old_to_new_comp);
     }
 
     pub(crate) fn mirror_seek_keyframes_to_peers(
@@ -2318,14 +3397,6 @@ impl Session {
         self.surface_active_rows(page)
     }
 
-    pub(crate) fn row_left_page_pub(&self, page: u64, row: u64) -> bool {
-        self.row_left_page(page, row)
-    }
-
-    pub(crate) fn of_page_pub(&self, page: u64, instance: Instance) -> bool {
-        self.of_page(page, instance)
-    }
-
     pub(crate) fn scene_report_pub(&mut self, kind: EventKind, text: Option<&str>, now: Moment) -> Result<(), Status> {
         self.scene_report(kind, text, now)
     }
@@ -2392,6 +3463,7 @@ impl Session {
         };
         let ops = surface_row_operations_with_roots(writes, overlay_z, &existing_boxes, &existing_styles).map_err(|_| ())?;
         self.record_surface_held_refs(inst_id, writes);
+        self.record_held_component_ids_for_writes(inst_id, writes);
         let count = ops.len();
         self.held.entry(inst_id).or_default().extend(ops);
         let seqs = self.surface_held_seq.entry(inst_id).or_default();
@@ -2422,25 +3494,141 @@ impl Session {
         }
     }
 
+    pub(crate) fn record_held_component_ids_for_writes(
+        &mut self,
+        inst_id: u64,
+        writes: &[nux_machine::Write],
+    ) {
+        let remap = if self.id_remaps.is_empty() {
+            None
+        } else {
+            let bottom = self.page_bottom_for(inst_id);
+            self.id_remaps.get(&bottom)
+        };
+        record_held_component_ids_for_view(
+            &self.plan,
+            &self.device.alive.view,
+            Instance(inst_id),
+            writes,
+            remap,
+            &mut self.held_component_ids,
+        );
+    }
+
+    pub(crate) fn remap_held_component_ids(
+        &mut self,
+        mut map_comp: impl FnMut(ComponentId) -> Option<ComponentId>,
+    ) {
+        for by_comp in self.held_component_ids.values_mut() {
+            let old = mem::take(by_comp);
+            for (comp, ids) in old {
+                if let Some(new_comp) = map_comp(comp) {
+                    by_comp.entry(new_comp).or_default().extend(ids);
+                }
+            }
+        }
+        self.held_component_ids.retain(|_, m| !m.is_empty());
+        for one in self.leaving.values_mut() {
+            let old = mem::take(&mut one.held_component_ids);
+            for (comp, ids) in old {
+                if let Some(new_comp) = map_comp(comp) {
+                    one.held_component_ids.entry(new_comp).or_default().extend(ids);
+                }
+            }
+        }
+        for peer in self.peers.values_mut() {
+            for by_comp in peer.held_component_ids.values_mut() {
+                let old = mem::take(by_comp);
+                for (comp, ids) in old {
+                    if let Some(new_comp) = map_comp(comp) {
+                        by_comp.entry(new_comp).or_default().extend(ids);
+                    }
+                }
+            }
+            peer.held_component_ids.retain(|_, m| !m.is_empty());
+        }
+    }
+
+    /// Remaps queued numeric asset ordinals and `"nux:component:<id>"`
+    /// artboard references in primary `self.held` and `self.leaving` from
+    /// `old_plan` to `self.plan` so emitted commands and `scene_screen_assets`
+    /// stay in exact agreement after plan adoption.
+    pub(crate) fn remap_held_ops_for_adopt(
+        &mut self,
+        old_plan: &Plan,
+        old_to_new_comp: &BTreeMap<ComponentId, ComponentId>,
+    ) {
+        let old_t = old_plan.tables();
+        let asset_ord_map = build_adopt_asset_ordinal_map(old_t, self.plan.tables());
+        for (&inst_id, ops) in &mut self.held {
+            remap_held_ops_for_adopt(
+                old_t,
+                ops,
+                self.created_video_ids.get(&inst_id),
+                self.created_image_ids.get(&inst_id),
+                &asset_ord_map,
+                old_to_new_comp,
+            );
+        }
+        for (&inst_id, one) in &mut self.leaving {
+            remap_held_ops_for_adopt(
+                old_t,
+                &mut one.held,
+                self.created_video_ids.get(&inst_id),
+                self.created_image_ids.get(&inst_id),
+                &asset_ord_map,
+                old_to_new_comp,
+            );
+        }
+    }
+
     pub(crate) fn record_media_from_writes(&mut self, instance: u64, writes: &[nux_machine::Write]) {
+        const IMAGE_TYPE_KEY: u16 = 100;
+        let mut had_teardown = false;
         {
-            let entry = self.created_video_ids.entry(instance).or_default();
+            let videos = self.created_video_ids.entry(instance).or_default();
+            let images = self.created_image_ids.entry(instance).or_default();
             for write in writes {
                 match write {
                     nux_machine::Write::Create { id, kind, .. } if *kind == VIDEO_TYPE_KEY => {
-                        entry.insert(*id);
+                        videos.insert(*id);
+                        images.remove(id);
+                    }
+                    nux_machine::Write::Create { id, kind, .. } if *kind == IMAGE_TYPE_KEY => {
+                        images.insert(*id);
+                        videos.remove(id);
+                    }
+                    nux_machine::Write::Create { id, .. } => {
+                        videos.remove(id);
+                        images.remove(id);
                     }
                     nux_machine::Write::Drop { id, .. } => {
-                        if entry.remove(id) {
+                        if videos.remove(id) {
                             self.video_timeupdate_at.remove(&(instance, 2, *id));
                         }
+                        images.remove(id);
+                        had_teardown = true;
+                    }
+                    nux_machine::Write::Remove { .. }
+                    | nux_machine::Write::Hide { .. }
+                    | nux_machine::Write::Reset { .. } => {
+                        had_teardown = true;
                     }
                     _ => {}
                 }
             }
-            if entry.is_empty() {
+            if videos.is_empty() {
                 self.created_video_ids.remove(&instance);
             }
+            if images.is_empty() {
+                self.created_image_ids.remove(&instance);
+            }
+        }
+        if had_teardown
+            && (self.created_image_ids.contains_key(&instance)
+                || self.created_video_ids.contains_key(&instance))
+        {
+            self.media_prune_pending.insert(instance);
         }
         let empty_videos = BTreeSet::new();
         let instance_videos = self.created_video_ids.get(&instance).unwrap_or(&empty_videos);
@@ -2454,6 +3642,108 @@ impl Session {
             if !self.runtime_video_set.contains(name) && !self.static_videos.contains(name) {
                 self.runtime_video_set.insert(name.to_owned());
                 self.runtime_videos.push(name.to_owned());
+            }
+        }
+    }
+
+    /// Prunes primary `created_video_ids` and `created_image_ids` for `inst`
+    /// down to IDs still within live made object ranges in
+    /// `self.device.alive.view`, retiring dropped descendants after subtree
+    /// teardown and pending command drain while preserving IDs temporarily
+    /// carried onto another live or leaving row of the same shared native page.
+    fn prune_primary_media_ids(&mut self, bottom: u64, inst: Instance, root_comp: Option<ComponentId>) {
+        let has_videos = self.created_video_ids.get(&inst.0).is_some_and(|s| !s.is_empty());
+        let has_images = self.created_image_ids.get(&inst.0).is_some_and(|s| !s.is_empty());
+        if !has_videos {
+            self.created_video_ids.remove(&inst.0);
+        }
+        if !has_images {
+            self.created_image_ids.remove(&inst.0);
+        }
+        if !has_videos && !has_images {
+            return;
+        }
+        let Some(iv) = self.device.alive.view.of(inst) else {
+            self.created_video_ids.remove(&inst.0);
+            self.created_image_ids.remove(&inst.0);
+            return;
+        };
+        let Some(root_comp) = root_comp else {
+            self.created_video_ids.remove(&inst.0);
+            self.created_image_ids.remove(&inst.0);
+            return;
+        };
+        let mut raw_ranges: Vec<(u64, u64)> = Vec::new();
+        if self.device.alive.view.shared_surface {
+            let stack = on_stack(self.device.alive.copy.as_ref());
+            let page_live = page_entries(self.plan.tables(), &stack, Instance(bottom));
+            for &row in &page_live {
+                if let Some(row_iv) = self.device.alive.view.of(row)
+                    && let Some(comp) = stack
+                        .iter()
+                        .find(|one| one.instance == row)
+                        .and_then(|one| Stacked::component(one, self.plan.tables()))
+                {
+                    crate::peer::push_live_view_ranges(&self.plan, comp, row_iv, &mut raw_ranges);
+                }
+            }
+            for one in self.leaving.values() {
+                if one.page == bottom
+                    && let Some(last_iv) = one.last_view.as_ref()
+                {
+                    crate::peer::push_live_view_ranges(
+                        &self.plan,
+                        one.component,
+                        last_iv,
+                        &mut raw_ranges,
+                    );
+                }
+            }
+            for left in &self.device.alive.view.left {
+                if let Some(one) = self.leaving.get(&left.view.instance.0)
+                    && one.page == bottom
+                {
+                    crate::peer::push_live_view_ranges(
+                        &self.plan,
+                        one.component,
+                        &left.view,
+                        &mut raw_ranges,
+                    );
+                }
+            }
+        } else {
+            crate::peer::push_live_view_ranges(&self.plan, root_comp, iv, &mut raw_ranges);
+        }
+        let merged = crate::peer::merge_live_ranges(&mut raw_ranges);
+        let remap = self.id_remaps.get(&bottom);
+        let is_live = |engine_id: u64| -> bool {
+            let machine_id = remap.map_or(engine_id, |r| r.to_machine(engine_id));
+            if remap.is_some_and(|r| r.to_engine(machine_id) != engine_id) {
+                return false;
+            }
+            let idx = merged.partition_point(|&(_, e)| e <= machine_id);
+            merged.get(idx).is_some_and(|&(s, _)| machine_id >= s)
+        };
+        if let Some(ids) = self.created_image_ids.get_mut(&inst.0) {
+            ids.retain(|&id| is_live(id));
+            if ids.is_empty() {
+                self.created_image_ids.remove(&inst.0);
+            }
+        }
+        if let Some(ids) = self.created_video_ids.get_mut(&inst.0) {
+            let mut dropped_videos = Vec::new();
+            ids.retain(|&id| {
+                let keep = is_live(id);
+                if !keep {
+                    dropped_videos.push(id);
+                }
+                keep
+            });
+            for vid in dropped_videos {
+                self.video_timeupdate_at.remove(&(inst.0, 2, vid));
+            }
+            if ids.is_empty() {
+                self.created_video_ids.remove(&inst.0);
             }
         }
     }
@@ -2730,6 +4020,7 @@ impl Session {
         self.surface_pre_flushed.clear();
         self.surface_pre_slept.clear();
         self.surface_held_refs.clear();
+        self.held_component_ids.clear();
         self.surface_held_seq.clear();
         self.surface_carried_in.clear();
         self.surface_carried_paths.clear();
@@ -2750,6 +4041,8 @@ impl Session {
         self.steps.clear();
         self.begun.clear();
         self.created_video_ids.clear();
+        self.created_image_ids.clear();
+        self.media_prune_pending.clear();
         self.video_timeupdate_at.clear();
         self.id_remaps.clear();
         self.keyframes_holds.clear();
@@ -3089,6 +4382,13 @@ impl Session {
         );
         let carried = carry(&self.plan, surface_order, &mut self.held, before, presented, effects);
         for effect in effects {
+            if let Effect::Scene { instance, writes } = effect
+                && self.held.contains_key(&instance.0)
+            {
+                self.record_held_component_ids_for_writes(instance.0, writes);
+            }
+        }
+        for effect in effects {
                 let Effect::Scene { instance, writes } = effect else { continue };
                 let meta = self.surface_held_refs.entry(instance.0).or_default();
                 let mut def_ids: BTreeSet<u64> = BTreeSet::new();
@@ -3175,10 +4475,29 @@ impl Session {
         self.surface_pre_flushed.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
         self.surface_pre_slept.retain(|instance| presented.iter().any(|p| p.instance.0 == *instance));
         self.surface_held_refs.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
+        self.held_component_ids.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance));
         self.surface_carried_in.retain(|instance| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
         self.surface_carried_paths.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
         self.surface_fades.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
         self.created_video_ids.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
+        self.created_image_ids.retain(|instance, _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
+        self.media_prune_pending.retain(|instance| presented.iter().any(|p| p.instance.0 == *instance));
+        let ready_to_prune: Vec<u64> = self
+            .media_prune_pending
+            .iter()
+            .copied()
+            .filter(|id| self.held.get(id).is_none_or(Vec::is_empty))
+            .collect();
+        for inst_id in ready_to_prune {
+            self.media_prune_pending.remove(&inst_id);
+            let bottom = native_page(self.plan.tables(), presented, Instance(inst_id))
+                .map_or(inst_id, |b| b.0);
+            let root_comp = presented
+                .iter()
+                .find(|p| p.instance.0 == inst_id)
+                .and_then(|p| Stacked::component(p, self.plan.tables()));
+            self.prune_primary_media_ids(bottom, Instance(inst_id), root_comp);
+        }
         self.video_timeupdate_at.retain(|(instance, _, _), _| presented.iter().any(|p| p.instance.0 == *instance) || self.leaving.contains_key(instance));
         self.surface_flight_next_ids.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
         self.surface_interrupted_flight_records.retain(|page, _| presented.iter().any(|p| p.instance.0 == *page));
@@ -3273,6 +4592,7 @@ impl Session {
         let held = self.held.remove(&instance.0).unwrap_or_default();
         let held_seq = self.surface_held_seq.remove(&instance.0).unwrap_or_default();
         let held_refs = self.surface_held_refs.remove(&instance.0).unwrap_or_default();
+        let held_component_ids = self.held_component_ids.remove(&instance.0).unwrap_or_default();
         let unmounted_defs = self.surface_unmounted_defs.remove(&instance.0).unwrap_or_default();
         let pre_flushed_view = self.surface_pre_flushed.remove(&instance.0);
         self.surface_pre_slept.remove(&instance.0);
@@ -3372,7 +4692,7 @@ impl Session {
         }
         self.leaving.insert(
             instance.0,
-            Leaving { page: bottom.0, beneath, component, presented: presented_as, timing, exit, held, held_seq, held_refs, last_view, interrupted_factor, left: already_settled },
+            Leaving { page: bottom.0, beneath, component, shown: entry.shown, presented: presented_as, timing, exit, held, held_seq, held_refs, held_component_ids, last_view, interrupted_factor, left: already_settled },
         );
     }
 
@@ -3403,6 +4723,7 @@ impl Session {
         self.surface_pre_flushed.clear();
         self.surface_pre_slept.clear();
         self.surface_held_refs.clear();
+        self.held_component_ids.clear();
         self.surface_held_seq.clear();
         self.surface_carried_in.clear();
         self.surface_carried_paths.clear();
@@ -3423,6 +4744,8 @@ impl Session {
         self.steps.clear();
         self.begun.clear();
         self.created_video_ids.clear();
+        self.created_image_ids.clear();
+        self.media_prune_pending.clear();
         self.video_timeupdate_at.clear();
         self.id_remaps.clear();
         self.keyframes_holds.clear();
@@ -3530,6 +4853,1392 @@ impl Session {
     /// registers before drawing.
     pub fn assets(&self) -> &[SceneAsset] {
         self.plan.assets()
+    }
+
+    /// Sorted, deduplicated ordinals into [`Session::assets`] referenced by the
+    /// route, stack route, or component(s) named `screen_or_route` (including
+    /// all transitively mounted child components and any media paths currently
+    /// held in live root or component own slots, such as state preserved across
+    /// [`Session::adopt`]). When no route matches and multiple components share
+    /// that name, their asset sets are unioned.
+    /// Returns [`Status::UnknownScreen`] if no route or component has that name.
+    pub fn scene_screen_assets(&self, screen_or_route: &str) -> Result<Vec<u32>, Status> {
+        let t = self.plan.tables();
+        let live_slots: &[Value] = self
+            .device
+            .alive
+            .copy
+            .as_ref()
+            .map_or(&[], |rec| rec.state().slots());
+        let mut live_own: Vec<(ComponentId, &[Value])> = Vec::new();
+        let mut live_transferable_own: Vec<(
+            primer_plan::ArmId,
+            Option<ComponentId>,
+            ComponentId,
+            &[Value],
+        )> = Vec::new();
+        let mut live_view_own: Vec<primer_plan::LiveComponentSlots<'_>> = Vec::new();
+        let transferable_arms: std::collections::HashSet<primer_plan::ArmId> = t
+            .shared_elements
+            .iter()
+            .filter_map(|se| match (se.target, se.transferable) {
+                (primer_plan::SharedElementTarget::Use(arm), Some(_)) => Some(arm),
+                _ => None,
+            })
+            .collect();
+        let Some((matched_routes, matched_stack_routes, target_components)) =
+            t.resolve_screen_target_ids(screen_or_route)
+        else {
+            return Err(Status::UnknownScreen);
+        };
+        let route_matched = !matched_routes.is_empty() || !matched_stack_routes.is_empty();
+        // `matched_routes`, `matched_stack_routes`, and `target_components` are
+        // strictly sorted by row ID, so every lookup below is O(log N) with zero
+        // repeated string comparisons.
+        let shown_matches_screen = |shown: nux_machine::Shown| -> bool {
+            match shown {
+                nux_machine::Shown::Route(route) => {
+                    matched_routes.binary_search(&route).is_ok()
+                        || (!route_matched
+                            && t.routes
+                                .get(route.index())
+                                .is_some_and(|r| target_components.binary_search(&r.component).is_ok()))
+                }
+                nux_machine::Shown::Entry(route) => {
+                    matched_stack_routes.binary_search(&route).is_ok()
+                        || (!route_matched
+                            && t.stack_routes
+                                .get(route.index())
+                                .is_some_and(|r| target_components.binary_search(&r.component).is_ok()))
+                }
+            }
+        };
+        fn is_rootless_wrapper_arm(
+            t: &primer_plan::Tables,
+            comp: ComponentId,
+            arm_id: primer_plan::ArmId,
+        ) -> bool {
+            t.components.get(comp.index()).is_some_and(|row| {
+                row.regions.len == 1
+                    && t.elements_of(comp).is_none_or(|els| els.is_empty())
+                    && t.regions.get(row.regions.start as usize).is_some_and(|r| {
+                        r.kind == primer_plan::RegionKind::Use
+                            && r.object == primer_plan::ObjectId(0)
+                            && r.arms.len == 1
+                            && primer_plan::ArmId(r.arms.start) == arm_id
+                    })
+            })
+        }
+        fn is_numeric_asset_property(prop: u16) -> bool {
+            matches!(
+                prop,
+                nux_scene_driver::IMAGE_ASSET_ID_PROPERTY
+                    | nux_scene_driver::VIDEO_POSTER_ASSET_ID_PROPERTY
+                    | 279
+                    | 848
+                    | 912
+                    | 931
+                    | 1015
+                    | 60048
+                    | 60049
+                    | 63000
+                    | 63010
+                    | 63020
+                    | 63043
+                    | 63044
+                    | 63050
+                    | 63060
+                    | 63100
+                    | 63111
+                    | 63112
+            )
+        }
+        use std::collections::HashMap;
+        fn parse_component_artboard_name(t: &primer_plan::Tables, name: &str) -> Option<ComponentId> {
+            let idx = name.strip_prefix("nux:component:")?.parse::<u32>().ok()?;
+            let comp = ComponentId(idx);
+            (comp.index() < t.components.len()).then_some(comp)
+        }
+        fn record_named_ref<'a>(out: &mut HashMap<&'a str, u8>, name: &'a str, mask: u8) {
+            if mask != 0 && !name.is_empty() {
+                *out.entry(name).or_insert(0) |= mask;
+            }
+        }
+        fn record_named_owned(out: &mut HashMap<String, u8>, name: String, mask: u8) {
+            if mask != 0 && !name.is_empty() {
+                *out.entry(name).or_insert(0) |= mask;
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn record_written_target<'a>(
+            t: &primer_plan::Tables,
+            kind: primer_plan::property::ValueKind,
+            property: u16,
+            obj_kind: Option<u16>,
+            val: &'a Value,
+            wanted_named: &mut HashMap<&'a str, u8>,
+            wanted_owned_named: &mut HashMap<String, u8>,
+            wanted_ordinals: &mut HashSet<u32>,
+            wanted_artboards: &mut BTreeSet<ComponentId>,
+        ) {
+            match kind {
+                primer_plan::property::ValueKind::Face(face_idx) => {
+                    if let Some(name) = t.face_asset(face_idx, val)
+                        && !name.is_empty()
+                    {
+                        if property == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY
+                            && (obj_kind.is_none()
+                                || primer_plan::Tables::is_script_input_kind(obj_kind))
+                            && let Some(comp) = parse_component_artboard_name(t, name)
+                        {
+                            wanted_artboards.insert(comp);
+                        }
+                        let mask = primer_plan::Tables::named_asset_target_mask(
+                            obj_kind, property, false,
+                        );
+                        let effective = if mask != 0 {
+                            mask
+                        } else {
+                            primer_plan::Tables::font_asset_target_mask()
+                        };
+                        record_named_owned(wanted_owned_named, name.to_owned(), effective);
+                    }
+                }
+                primer_plan::property::ValueKind::ImageAsset
+                | primer_plan::property::ValueKind::VideoAsset => {
+                    let Value::Text(path) = val else {
+                        return;
+                    };
+                    if path.is_empty() {
+                        return;
+                    }
+                    if property == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY
+                        && (obj_kind.is_none()
+                            || primer_plan::Tables::is_script_input_kind(obj_kind))
+                    {
+                        if let Some(comp) = parse_component_artboard_name(t, path.as_str()) {
+                            wanted_artboards.insert(comp);
+                        }
+                        if primer_plan::Tables::is_script_input_kind(obj_kind) {
+                            return;
+                        }
+                    }
+                    let mask = match (obj_kind, property) {
+                        (None, nux_scene_driver::IMAGE_ASSET_ID_PROPERTY) => {
+                            if matches!(kind, primer_plan::property::ValueKind::ImageAsset) {
+                                primer_plan::Tables::picture_asset_target_mask()
+                            } else {
+                                primer_plan::Tables::video_asset_target_mask()
+                            }
+                        }
+                        _ => {
+                            let m = primer_plan::Tables::named_asset_target_mask(
+                                obj_kind, property, false,
+                            );
+                            if m != 0 {
+                                m
+                            } else if matches!(kind, primer_plan::property::ValueKind::ImageAsset) {
+                                primer_plan::Tables::picture_asset_target_mask()
+                            } else {
+                                primer_plan::Tables::video_asset_target_mask()
+                            }
+                        }
+                    };
+                    record_named_ref(wanted_named, path.as_str(), mask);
+                }
+                primer_plan::property::ValueKind::Text => {
+                    let mask =
+                        primer_plan::Tables::named_asset_target_mask(obj_kind, property, true);
+                    if mask == 0 {
+                        return;
+                    }
+                    match val {
+                        Value::Text(path) => record_named_ref(wanted_named, path.as_str(), mask),
+                        Value::Number(n) => record_named_owned(wanted_owned_named, n.text(), mask),
+                        _ => {}
+                    }
+                }
+                other if is_numeric_asset_property(property) => {
+                    if let Some(primer_plan::property::Written::Unsigned(ord)) = other.written(val)
+                        && t.numeric_asset_property_matches(obj_kind, property, ord)
+                    {
+                        wanted_ordinals.insert(ord);
+                    }
+                }
+                _ => {}
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn collect_written_media<'a>(
+            plan: &Plan,
+            t: &primer_plan::Tables,
+            site_kind_cache: &mut primer_plan::SiteTargetKindCache,
+            comp: ComponentId,
+            placing_arms: &[primer_plan::ArmId],
+            written: &'a [Option<Value>],
+            wanted_named: &mut HashMap<&'a str, u8>,
+            wanted_owned_named: &mut HashMap<String, u8>,
+            wanted_ordinals: &mut HashSet<u32>,
+            wanted_artboards: &mut BTreeSet<ComponentId>,
+        ) {
+            let Some(comp_row) = t.components.get(comp.index()) else {
+                return;
+            };
+            for (offset, val_opt) in written.iter().enumerate() {
+                let Some(val) = val_opt else {
+                    continue;
+                };
+                let Ok(offset_u32) = u32::try_from(offset) else {
+                    continue;
+                };
+                let Some(binding_id) = comp_row.bindings.nth(offset_u32) else {
+                    continue;
+                };
+                for row in t.binding_targets_of(binding_id) {
+                    if !placing_arms.is_empty()
+                        && let Some(root_idx) = plan.instance_root_index(row.element)
+                        && placing_arms
+                            .iter()
+                            .any(|&arm| plan.site_overrides(arm, root_idx, row.position, row.property))
+                    {
+                        continue;
+                    }
+                    let obj_kind = t
+                        .elements
+                        .get(row.element.index())
+                        .filter(|el| el.component == comp)
+                        .and_then(|el| el.objects.nth(row.position))
+                        .and_then(|oid| t.element_objects.get(oid.index()))
+                        .map(|o| o.kind);
+                    record_written_target(
+                        t,
+                        row.kind,
+                        row.property,
+                        obj_kind,
+                        val,
+                        wanted_named,
+                        wanted_owned_named,
+                        wanted_ordinals,
+                        wanted_artboards,
+                    );
+                }
+                for row in t.site_targets_of(binding_id) {
+                    if !placing_arms.is_empty()
+                        && is_rootless_wrapper_arm(t, comp, row.arm)
+                        && placing_arms
+                            .iter()
+                            .any(|&arm| plan.site_overrides(arm, row.root, row.position, row.property))
+                    {
+                        continue;
+                    }
+                    let obj_kind =
+                        t.resolve_site_target_kind(row.arm, row.root, row.position, site_kind_cache);
+                    record_written_target(
+                        t,
+                        row.kind,
+                        row.property,
+                        obj_kind,
+                        val,
+                        wanted_named,
+                        wanted_owned_named,
+                        wanted_ordinals,
+                        wanted_artboards,
+                    );
+                }
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn collect_written_site_media_for_arms<'a>(
+            plan: &Plan,
+            t: &primer_plan::Tables,
+            site_kind_cache: &mut primer_plan::SiteTargetKindCache,
+            comp: ComponentId,
+            outer_arms: &[primer_plan::ArmId],
+            written: &'a [Option<Value>],
+            allowed_arms: &HashSet<primer_plan::ArmId>,
+            wanted_named: &mut HashMap<&'a str, u8>,
+            wanted_owned_named: &mut HashMap<String, u8>,
+            wanted_ordinals: &mut HashSet<u32>,
+            wanted_artboards: &mut BTreeSet<ComponentId>,
+        ) {
+            if allowed_arms.is_empty() {
+                return;
+            }
+            let Some(comp_row) = t.components.get(comp.index()) else {
+                return;
+            };
+            for (idx, val_opt) in written.iter().enumerate() {
+                let Some(val) = val_opt else {
+                    continue;
+                };
+                let Ok(offset) = u32::try_from(idx) else {
+                    continue;
+                };
+                let Some(binding_id) = comp_row.bindings.nth(offset) else {
+                    continue;
+                };
+                for row in t.site_targets_of(binding_id) {
+                    if !allowed_arms.contains(&row.arm) {
+                        continue;
+                    }
+                    if !outer_arms.is_empty()
+                        && is_rootless_wrapper_arm(t, comp, row.arm)
+                        && outer_arms
+                            .iter()
+                            .any(|&arm| plan.site_overrides(arm, row.root, row.position, row.property))
+                    {
+                        continue;
+                    }
+                    let obj_kind =
+                        t.resolve_site_target_kind(row.arm, row.root, row.position, site_kind_cache);
+                    record_written_target(
+                        t,
+                        row.kind,
+                        row.property,
+                        obj_kind,
+                        val,
+                        wanted_named,
+                        wanted_owned_named,
+                        wanted_ordinals,
+                        wanted_artboards,
+                    );
+                }
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn collect_held_ops_assets<'a>(
+            t: &primer_plan::Tables,
+            ops: &'a [Operation],
+            known_video_ids: Option<&BTreeSet<u64>>,
+            known_image_ids: Option<&BTreeSet<u64>>,
+            allowed_ids: Option<&HashSet<u64>>,
+            wanted_named: &mut HashMap<&'a str, u8>,
+            wanted_ordinals: &mut HashSet<u32>,
+            wanted_artboards: &mut BTreeSet<ComponentId>,
+            has_canvas_script: &mut bool,
+            has_scene3d: &mut bool,
+        ) {
+            let created_kinds = collect_nxcb_created_kinds(ops);
+            for (&id, &kind) in &created_kinds {
+                if kind == SCENE3D_TYPE_KEY && allowed_ids.is_none_or(|a| a.contains(&id)) {
+                    *has_scene3d = true;
+                }
+            }
+            let resolve_kind = |id: u64| -> Option<u16> {
+                if let Some(&kind) = created_kinds.get(&id) {
+                    Some(kind)
+                } else if known_video_ids.is_some_and(|v| v.contains(&id)) {
+                    Some(VIDEO_TYPE_KEY)
+                } else if known_image_ids.is_some_and(|i| i.contains(&id)) {
+                    Some(IMAGE_OBJECT_TYPE_KEY)
+                } else {
+                    // Unknown/moved target ID (such as a transferable object
+                    // moved into this row without a new `Create`, or an ID
+                    // dropped later in the same batch): leave kind unknown
+                    // so property-206 writes conservatively match both
+                    // pictures and videos.
+                    None
+                }
+            };
+            let note_script_target =
+                |target_kind: Option<u16>, prop: u16, has_canvas: &mut bool, has_s3d: &mut bool| {
+                    if target_kind == Some(SCENE3D_TYPE_KEY) || prop == PROP_SCENE3D_SCRIPT_ASSET_ID
+                    {
+                        *has_s3d = true;
+                    } else if target_kind == Some(SCRIPTED_DRAWABLE_TYPE_KEY)
+                        || prop == PROP_SCRIPTED_DRAWABLE_ASSET_ID
+                    {
+                        *has_canvas = true;
+                    }
+                };
+
+            for op in ops {
+                match op {
+                    Operation::Set { property, value: primer_plan::property::Written::Text(name), .. }
+                        if !name.is_empty() && allowed_ids.is_none() =>
+                    {
+                        note_script_target(None, *property, has_canvas_script, has_scene3d);
+                        if *property == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY
+                            && let Some(comp) = parse_component_artboard_name(t, name.as_str())
+                        {
+                            wanted_artboards.insert(comp);
+                        }
+                        let mask =
+                            primer_plan::Tables::named_asset_target_mask(None, *property, false);
+                        record_named_ref(wanted_named, name.as_str(), mask);
+                    }
+                    Operation::SetCreated {
+                        id,
+                        property,
+                        value: primer_plan::property::Written::Text(name),
+                        ..
+                    } if !name.is_empty()
+                        && allowed_ids.is_none_or(|allowed| allowed.contains(id)) =>
+                    {
+                        let target_kind = resolve_kind(*id);
+                        note_script_target(target_kind, *property, has_canvas_script, has_scene3d);
+                        if *property == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY
+                            && (target_kind.is_none()
+                                || primer_plan::Tables::is_script_input_kind(target_kind))
+                            && let Some(comp) = parse_component_artboard_name(t, name.as_str())
+                        {
+                            wanted_artboards.insert(comp);
+                        }
+                        let mask = primer_plan::Tables::named_asset_target_mask(
+                            target_kind,
+                            *property,
+                            false,
+                        );
+                        record_named_ref(wanted_named, name.as_str(), mask);
+                    }
+                    Operation::Set { property, value: primer_plan::property::Written::Unsigned(ord), .. }
+                        if *ord != u32::MAX
+                            && allowed_ids.is_none()
+                            && t.numeric_asset_property_matches(None, *property, *ord) =>
+                    {
+                        note_script_target(None, *property, has_canvas_script, has_scene3d);
+                        wanted_ordinals.insert(*ord);
+                    }
+                    Operation::SetCreated {
+                        id,
+                        property,
+                        value: primer_plan::property::Written::Unsigned(ord),
+                        ..
+                    } if *ord != u32::MAX
+                        && allowed_ids.is_none_or(|allowed| allowed.contains(id)) =>
+                    {
+                        let target_kind = resolve_kind(*id);
+                        if t.numeric_asset_property_matches(target_kind, *property, *ord) {
+                            note_script_target(
+                                target_kind,
+                                *property,
+                                has_canvas_script,
+                                has_scene3d,
+                            );
+                            wanted_ordinals.insert(*ord);
+                        }
+                    }
+                    Operation::Commands { buffer, .. } => {
+                        for_each_nxcb_record(buffer, |tag, rec| {
+                            if tag != NXCB_TAG_SET || rec.len() < NXCB_SET_PREFIX_LEN {
+                                return;
+                            }
+                            let ref_tag = rec.get(8).copied();
+                            let ref_id = rec
+                                .get(12..20)
+                                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                                .map(u64::from_le_bytes);
+                            if let Some(allowed) = allowed_ids
+                                && (ref_tag != Some(NXCB_REF_ID)
+                                    || !ref_id.is_some_and(|id| allowed.contains(&id)))
+                            {
+                                return;
+                            }
+                            let Some(prop) = rec
+                                .get(20..22)
+                                .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                                .map(u16::from_le_bytes)
+                            else {
+                                return;
+                            };
+                            let target_kind: Option<u16> = if ref_tag == Some(NXCB_REF_ID)
+                                && let Some(id) = ref_id
+                            {
+                                resolve_kind(id)
+                            } else {
+                                None
+                            };
+                            let val_kind = rec.get(22).copied();
+                            if val_kind == Some(NXCB_VALUE_KIND_UNSIGNED) {
+                                if let Some(ord) = rec
+                                    .get(24..28)
+                                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                                    .map(u32::from_le_bytes)
+                                    && ord != u32::MAX
+                                    && t.numeric_asset_property_matches(target_kind, prop, ord)
+                                {
+                                    note_script_target(
+                                        target_kind,
+                                        prop,
+                                        has_canvas_script,
+                                        has_scene3d,
+                                    );
+                                    wanted_ordinals.insert(ord);
+                                }
+                                return;
+                            }
+                            let Some(name_len) = rec
+                                .get(24..28)
+                                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                                .map(|b| u32::from_le_bytes(b) as usize)
+                            else {
+                                return;
+                            };
+                            if name_len == 0 {
+                                return;
+                            }
+                            let Some(name_end) = NXCB_SET_PREFIX_LEN.checked_add(name_len) else {
+                                return;
+                            };
+                            let Some(name) = rec
+                                .get(NXCB_SET_PREFIX_LEN..name_end)
+                                .and_then(|b| core::str::from_utf8(b).ok())
+                            else {
+                                return;
+                            };
+                            match val_kind {
+                                Some(NXCB_VALUE_KIND_ASSET) => {
+                                    note_script_target(
+                                        target_kind,
+                                        prop,
+                                        has_canvas_script,
+                                        has_scene3d,
+                                    );
+                                    if prop == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY
+                                        && (target_kind.is_none()
+                                            || primer_plan::Tables::is_script_input_kind(
+                                                target_kind,
+                                            ))
+                                    {
+                                        if let Some(comp) = parse_component_artboard_name(t, name) {
+                                            wanted_artboards.insert(comp);
+                                        }
+                                        if target_kind.is_none() {
+                                            record_named_ref(
+                                                wanted_named,
+                                                name,
+                                                primer_plan::Tables::any_asset_target_mask(),
+                                            );
+                                        }
+                                    } else {
+                                        let mask = primer_plan::Tables::named_asset_target_mask(
+                                            target_kind,
+                                            prop,
+                                            false,
+                                        );
+                                        let effective = if mask != 0 {
+                                            mask
+                                        } else {
+                                            primer_plan::Tables::any_asset_target_mask()
+                                        };
+                                        record_named_ref(wanted_named, name, effective);
+                                    }
+                                }
+                                Some(NXCB_VALUE_KIND_TEXT) => {
+                                    note_script_target(
+                                        target_kind,
+                                        prop,
+                                        has_canvas_script,
+                                        has_scene3d,
+                                    );
+                                    if prop == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY
+                                        && (target_kind.is_none()
+                                            || primer_plan::Tables::is_script_input_kind(
+                                                target_kind,
+                                            ))
+                                        && let Some(comp) = parse_component_artboard_name(t, name)
+                                    {
+                                        wanted_artboards.insert(comp);
+                                    }
+                                    let mask = primer_plan::Tables::named_asset_target_mask(
+                                        target_kind,
+                                        prop,
+                                        true,
+                                    );
+                                    record_named_ref(wanted_named, name, mask);
+                                }
+                                _ => {}
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        struct PendingScreenMedia<'a> {
+            named: HashMap<&'a str, u8>,
+            owned_named: HashMap<String, u8>,
+            ordinals: HashSet<u32>,
+            artboards: BTreeSet<ComponentId>,
+            has_canvas_script: bool,
+            has_scene3d: bool,
+        }
+        enum HeldScope {
+            None,
+            WholeInstance,
+            NestedRanges(Vec<(u64, u64)>),
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn collect_view_own<'a>(
+            plan: &primer_plan::Plan,
+            transferable_arms: &std::collections::HashSet<primer_plan::ArmId>,
+            target_components: &[ComponentId],
+            same_screen: bool,
+            view_index: usize,
+            shown: nux_machine::Shown,
+            root_comp: ComponentId,
+            inst_view: &'a nux_machine::InstanceView,
+            out_same: &mut Vec<(ComponentId, &'a [Value])>,
+            out_transferable: &mut Vec<(
+                primer_plan::ArmId,
+                Option<ComponentId>,
+                ComponentId,
+                &'a [Value],
+            )>,
+            out_view: &mut Vec<primer_plan::LiveComponentSlots<'a>>,
+            mut out_leaving_media: Option<&mut PendingScreenMedia<'a>>,
+        ) -> HeldScope {
+            let t = plan.tables();
+            let mut site_kind_cache = primer_plan::SiteTargetKindCache::default();
+            let (shown_route, shown_stack_route) = match shown {
+                nux_machine::Shown::Route(route) => (Some(route), None),
+                nux_machine::Shown::Entry(route) => (None, Some(route)),
+            };
+            let root_in_scope = same_screen || target_components.binary_search(&root_comp).is_ok();
+            let mut comp_by_node: Vec<Option<ComponentId>> =
+                Vec::with_capacity(inst_view.nested.len());
+            let mut mount_arm_by_node: Vec<Option<primer_plan::ArmId>> =
+                Vec::with_capacity(inst_view.nested.len());
+            let mut logical_parent_by_node: Vec<usize> =
+                Vec::with_capacity(inst_view.nested.len());
+            type SlotStackEntry = Option<(ComponentId, Option<u32>, Option<primer_plan::ArmId>)>;
+            let mut slot_stack: Vec<SlotStackEntry> =
+                Vec::with_capacity(inst_view.nested.len());
+            let mut carried_stack: Vec<Option<(primer_plan::ArmId, usize, Option<ComponentId>)>> =
+                Vec::with_capacity(inst_view.nested.len());
+            let mut in_scope_stack: Vec<bool> = Vec::with_capacity(inst_view.nested.len());
+            for (idx, nested) in inst_view.nested.iter().enumerate() {
+                let parent_slot = match nested.parent {
+                    None => None,
+                    Some(p) => slot_stack.get(p as usize).copied().flatten(),
+                };
+                let parent_carried = match nested.parent {
+                    None => None,
+                    Some(p) => carried_stack.get(p as usize).copied().flatten(),
+                };
+                let parent_in_scope = match nested.parent {
+                    None => root_in_scope,
+                    Some(p) => in_scope_stack.get(p as usize).copied().unwrap_or(false),
+                };
+                let Some(region) = t.regions.get(nested.step.region.index()) else {
+                    comp_by_node.push(None);
+                    mount_arm_by_node.push(None);
+                    logical_parent_by_node.push(0);
+                    slot_stack.push(None);
+                    carried_stack.push(None);
+                    in_scope_stack.push(false);
+                    continue;
+                };
+                let (comp, my_mount_arm, my_logical_parent, my_slot, my_carried) =
+                    if region.kind == primer_plan::RegionKind::Children {
+                        let Some((slot_comp, caller, slot_arm)) = parent_slot else {
+                            comp_by_node.push(None);
+                            mount_arm_by_node.push(None);
+                            logical_parent_by_node.push(0);
+                            slot_stack.push(None);
+                            carried_stack.push(None);
+                            in_scope_stack.push(false);
+                            continue;
+                        };
+                        let next_slot = caller
+                            .and_then(|c| slot_stack.get(c as usize).copied().flatten());
+                        let carried = parent_carried.map(|(arm_id, root_idx, ext_slot)| {
+                            let next_ext = if caller.is_none_or(|c| (c as usize) < root_idx) {
+                                Some(slot_comp)
+                            } else {
+                                ext_slot
+                            };
+                            (arm_id, root_idx, next_ext)
+                        });
+                        let logical_parent = caller.map_or(0, |c| (c as usize).saturating_add(1));
+                        (slot_comp, slot_arm, logical_parent, next_slot, carried)
+                    } else {
+                        let arm_pos = match nested.step.key {
+                            nux_machine::Key::Arm(a) => a,
+                            nux_machine::Key::Row(_) => 0,
+                        };
+                        let arm_id = region.arms.nth(arm_pos);
+                        let arm_row = arm_id.and_then(|a| t.arms.get(a.index()));
+                        let comp = arm_row.and_then(|a| match a.shows {
+                            primer_plan::Shows::Component { component, .. } => Some(component),
+                            primer_plan::Shows::Object(_) => None,
+                        });
+                        let Some(comp) = comp else {
+                            comp_by_node.push(None);
+                            mount_arm_by_node.push(None);
+                            logical_parent_by_node.push(0);
+                            slot_stack.push(None);
+                            carried_stack.push(None);
+                            in_scope_stack.push(false);
+                            continue;
+                        };
+                        let next_slot = arm_row
+                            .and_then(|a| a.slot)
+                            .map(|fill| (fill.component, nested.parent, arm_id));
+                        let carried = arm_id
+                            .filter(|id| transferable_arms.contains(id))
+                            .map(|id| (id, idx, None))
+                            .or(parent_carried);
+                        let logical_parent =
+                            nested.parent.map_or(0, |p| (p as usize).saturating_add(1));
+                        (comp, arm_id, logical_parent, next_slot, carried)
+                    };
+                let matched_target = target_components.binary_search(&comp).is_ok();
+                let my_in_scope = parent_in_scope || matched_target;
+                comp_by_node.push(Some(comp));
+                mount_arm_by_node.push(my_mount_arm);
+                logical_parent_by_node.push(my_logical_parent);
+                slot_stack.push(my_slot);
+                carried_stack.push(my_carried);
+                in_scope_stack.push(my_in_scope);
+            }
+            let root_slots: &'a [Value] = inst_view
+                .state
+                .as_ref()
+                .map_or(&[], |s| s.slots.as_slice());
+            out_view.push(primer_plan::LiveComponentSlots {
+                view_index,
+                node_id: 0,
+                parent_node_id: None,
+                physical_parent_node_id: None,
+                mount_arm: None,
+                route: shown_route,
+                stack_route: shown_stack_route,
+                view_root: root_comp,
+                component: root_comp,
+                transferable_context: None,
+                slots: root_slots,
+            });
+            if !root_slots.is_empty() && root_in_scope {
+                out_same.push((root_comp, root_slots));
+            }
+            let placing_arms_for_node = |start_idx: usize| -> Vec<primer_plan::ArmId> {
+                let mut arms = Vec::new();
+                let mut cur = Some(start_idx);
+                let mut depth = 0usize;
+                while let Some(node_idx) = cur
+                    && depth < 16
+                {
+                    depth = depth.saturating_add(1);
+                    let Some(node) = inst_view.nested.get(node_idx) else {
+                        break;
+                    };
+                    if t.regions
+                        .get(node.step.region.index())
+                        .is_some_and(|r| r.kind == primer_plan::RegionKind::Children)
+                    {
+                        break;
+                    }
+                    let Some(arm_id) = mount_arm_by_node.get(node_idx).copied().flatten() else {
+                        break;
+                    };
+                    if !t.arms.get(arm_id.index()).is_some_and(|a| a.is_placed()) {
+                        break;
+                    }
+                    arms.push(arm_id);
+                    let Some(parent_idx) = node.parent.map(|p| p as usize) else {
+                        break;
+                    };
+                    let Some(parent_comp) = comp_by_node.get(parent_idx).copied().flatten() else {
+                        break;
+                    };
+                    if !is_rootless_wrapper_arm(t, parent_comp, arm_id) {
+                        break;
+                    }
+                    cur = Some(parent_idx);
+                }
+                arms
+            };
+            if root_in_scope
+                && let Some(out_media) = out_leaving_media.as_deref_mut()
+                && let Some(root_state) = inst_view.state.as_ref()
+            {
+                collect_written_media(
+                    plan,
+                    t,
+                    &mut site_kind_cache,
+                    root_comp,
+                    &[],
+                    &root_state.written,
+                    &mut out_media.named,
+                    &mut out_media.owned_named,
+                    &mut out_media.ordinals,
+                    &mut out_media.artboards,
+                );
+            }
+            let mut scoped_ranges: Vec<(u64, u64)> = Vec::new();
+            for (idx, nested) in inst_view.nested.iter().enumerate() {
+                let Some(comp) = comp_by_node.get(idx).copied().flatten() else {
+                    continue;
+                };
+                let carried_ctx = carried_stack
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .map(|(arm_id, _, ext_slot)| (arm_id, ext_slot));
+                let physical_parent =
+                    nested.parent.map_or(0, |p| (p as usize).saturating_add(1));
+                out_view.push(primer_plan::LiveComponentSlots {
+                    view_index,
+                    node_id: idx.saturating_add(1),
+                    parent_node_id: logical_parent_by_node.get(idx).copied(),
+                    physical_parent_node_id: Some(physical_parent),
+                    mount_arm: mount_arm_by_node.get(idx).copied().flatten(),
+                    route: shown_route,
+                    stack_route: shown_stack_route,
+                    view_root: root_comp,
+                    component: comp,
+                    transferable_context: carried_ctx,
+                    slots: nested.state.slots.as_slice(),
+                });
+                let in_scope = in_scope_stack.get(idx).copied().unwrap_or(false);
+                if in_scope && !root_in_scope {
+                    if let Some(first) = nested.state.made_with {
+                        let count = plan.instance_size(comp);
+                        if count > 0 {
+                            scoped_ranges.push((first, count));
+                        }
+                    }
+                    if let Some(regions) = t.regions_of(comp) {
+                        for (r_idx, &made_first) in nested.state.made.iter().enumerate() {
+                            if let Some(first) = made_first
+                                && let Some(Some(arm_offset)) = nested.state.showing.get(r_idx)
+                                && let Some(region) = regions.get(r_idx)
+                                && let Some(arm_id) = region.arms.nth(*arm_offset)
+                            {
+                                let count = plan.content_size(arm_id);
+                                if count > 0 {
+                                    scoped_ranges.push((first, count));
+                                }
+                            }
+                        }
+                    }
+                }
+                if in_scope
+                    && let Some(out_media) = out_leaving_media.as_deref_mut()
+                {
+                    let placing_arms = placing_arms_for_node(idx);
+                    collect_written_media(
+                        plan,
+                        t,
+                        &mut site_kind_cache,
+                        comp,
+                        &placing_arms,
+                        &nested.state.written,
+                        &mut out_media.named,
+                        &mut out_media.owned_named,
+                        &mut out_media.ordinals,
+                        &mut out_media.artboards,
+                    );
+                }
+                if nested.state.slots.is_empty() {
+                    continue;
+                }
+                if in_scope {
+                    out_same.push((comp, nested.state.slots.as_slice()));
+                } else if let Some((arm_id, _, ext_slot)) = carried_stack.get(idx).copied().flatten()
+                {
+                    out_transferable.push((arm_id, ext_slot, comp, nested.state.slots.as_slice()));
+                }
+            }
+            // For departing direct-component queries (`!root_in_scope`), also
+            // collect `site_targets` media written by out-of-scope parent
+            // placements (and rootless single-use wrapper ancestors) directly
+            // onto in-scope placed children (`nux-machine/src/view.rs::site_sets`).
+            if !root_in_scope
+                && let Some(out_media) = out_leaving_media
+            {
+                let mut site_arms_by_owner: BTreeMap<Option<usize>, HashSet<primer_plan::ArmId>> =
+                    BTreeMap::new();
+                for (idx, nested) in inst_view.nested.iter().enumerate() {
+                    if !in_scope_stack.get(idx).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let parent_in_scope = match nested.parent {
+                        None => root_in_scope,
+                        Some(p) => in_scope_stack.get(p as usize).copied().unwrap_or(false),
+                    };
+                    if parent_in_scope {
+                        continue;
+                    }
+                    let mut cur_child: Option<usize> = Some(idx);
+                    let mut depth = 0usize;
+                    while let Some(child_idx) = cur_child
+                        && depth < 16
+                    {
+                        depth = depth.saturating_add(1);
+                        let Some(child_nested) = inst_view.nested.get(child_idx) else {
+                            break;
+                        };
+                        if t.regions
+                            .get(child_nested.step.region.index())
+                            .is_some_and(|r| r.kind == primer_plan::RegionKind::Children)
+                        {
+                            break;
+                        }
+                        let Some(arm_id) = mount_arm_by_node.get(child_idx).copied().flatten() else {
+                            break;
+                        };
+                        if !t.arms.get(arm_id.index()).is_some_and(|a| a.is_placed()) {
+                            break;
+                        }
+                        let owner_node = child_nested.parent.map(|p| p as usize);
+                        site_arms_by_owner.entry(owner_node).or_default().insert(arm_id);
+                        let Some(parent_idx) = owner_node else {
+                            break;
+                        };
+                        if in_scope_stack.get(parent_idx).copied().unwrap_or(false) {
+                            break;
+                        }
+                        let Some(parent_comp) = comp_by_node.get(parent_idx).copied().flatten()
+                        else {
+                            break;
+                        };
+                        let parent_is_rootless_wrapper = t
+                            .components
+                            .get(parent_comp.index())
+                            .is_some_and(|row| {
+                                row.regions.len == 1
+                                    && t.elements_of(parent_comp)
+                                        .is_none_or(|els| els.is_empty())
+                                    && t.regions
+                                        .get(row.regions.start as usize)
+                                        .is_some_and(|r| {
+                                            r.kind == primer_plan::RegionKind::Use
+                                                && r.object == primer_plan::ObjectId(0)
+                                                && r.arms.len == 1
+                                                && primer_plan::ArmId(r.arms.start) == arm_id
+                                        })
+                            });
+                        if !parent_is_rootless_wrapper {
+                            break;
+                        }
+                        cur_child = Some(parent_idx);
+                    }
+                }
+                for (owner_node, arms) in site_arms_by_owner {
+                    match owner_node {
+                        None => {
+                            if let Some(root_state) = inst_view.state.as_ref() {
+                                collect_written_site_media_for_arms(
+                                    plan,
+                                    t,
+                                    &mut site_kind_cache,
+                                    root_comp,
+                                    &[],
+                                    &root_state.written,
+                                    &arms,
+                                    &mut out_media.named,
+                                    &mut out_media.owned_named,
+                                    &mut out_media.ordinals,
+                                    &mut out_media.artboards,
+                                );
+                            }
+                        }
+                        Some(p_idx) => {
+                            if let (Some(p_comp), Some(p_nested)) = (
+                                comp_by_node.get(p_idx).copied().flatten(),
+                                inst_view.nested.get(p_idx),
+                            ) {
+                                let outer_arms = placing_arms_for_node(p_idx);
+                                collect_written_site_media_for_arms(
+                                    plan,
+                                    t,
+                                    &mut site_kind_cache,
+                                    p_comp,
+                                    &outer_arms,
+                                    &p_nested.state.written,
+                                    &arms,
+                                    &mut out_media.named,
+                                    &mut out_media.owned_named,
+                                    &mut out_media.ordinals,
+                                    &mut out_media.artboards,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if root_in_scope {
+                HeldScope::WholeInstance
+            } else if scoped_ranges.is_empty() {
+                HeldScope::None
+            } else {
+                HeldScope::NestedRanges(scoped_ranges)
+            }
+        }
+        let expand_ranges = |inst_id: u64, ranges: &[(u64, u64)]| -> HashSet<u64> {
+            let mut ids = HashSet::new();
+            let remap = (!self.id_remaps.is_empty())
+                .then(|| self.page_bottom_for(inst_id))
+                .and_then(|bottom| self.id_remaps.get(&bottom));
+            for &(first, count) in ranges {
+                for offset in 0..count {
+                    let machine_id = first.saturating_add(offset);
+                    let engine_id = remap.map_or(machine_id, |r| r.to_engine(machine_id));
+                    ids.insert(engine_id);
+                }
+            }
+            ids
+        };
+        let shown_component = |shown: nux_machine::Shown| -> Option<ComponentId> {
+            match shown {
+                nux_machine::Shown::Route(route) => t.routes.get(route.index()).map(|r| r.component),
+                nux_machine::Shown::Entry(route) => t.stack_routes.get(route.index()).map(|r| r.component),
+            }
+        };
+        let mut pending_media = PendingScreenMedia {
+            named: HashMap::new(),
+            owned_named: HashMap::new(),
+            ordinals: HashSet::new(),
+            artboards: BTreeSet::new(),
+            has_canvas_script: false,
+            has_scene3d: false,
+        };
+        let collect_preserved_ids =
+            |preserved: Option<&BTreeMap<ComponentId, HashSet<u64>>>, out: &mut HashSet<u64>| {
+                let Some(by_comp) = preserved else {
+                    return;
+                };
+                for &comp in &target_components {
+                    if let Some(ids) = by_comp.get(&comp) {
+                        out.extend(ids.iter().copied());
+                    }
+                }
+            };
+        let mut next_view_index: usize = 0;
+        let stack = on_stack(self.device.alive.copy.as_ref());
+        for (idx, entry) in stack.iter().enumerate() {
+            let same_screen = shown_matches_screen(entry.shown);
+            let held_scope = if let (Some(root_comp), Some(inst_view)) =
+                (shown_component(entry.shown), self.device.alive.view.instances.get(idx))
+            {
+                let view_index = next_view_index;
+                next_view_index = next_view_index.saturating_add(1);
+                collect_view_own(
+                    &self.plan,
+                    &transferable_arms,
+                    &target_components,
+                    same_screen,
+                    view_index,
+                    entry.shown,
+                    root_comp,
+                    inst_view,
+                    &mut live_own,
+                    &mut live_transferable_own,
+                    &mut live_view_own,
+                    None,
+                )
+            } else if same_screen {
+                HeldScope::WholeInstance
+            } else {
+                HeldScope::None
+            };
+            if let Some(ops) = self.held.get(&entry.instance.0) {
+                match held_scope {
+                    HeldScope::WholeInstance => {
+                        collect_held_ops_assets(
+                            t,
+                            ops,
+                            self.created_video_ids.get(&entry.instance.0),
+                            self.created_image_ids.get(&entry.instance.0),
+                            None,
+                            &mut pending_media.named,
+                            &mut pending_media.ordinals,
+                            &mut pending_media.artboards,
+                            &mut pending_media.has_canvas_script,
+                            &mut pending_media.has_scene3d,
+                        );
+                    }
+                    HeldScope::None => {
+                        let mut allowed = HashSet::new();
+                        collect_preserved_ids(
+                            self.held_component_ids.get(&entry.instance.0),
+                            &mut allowed,
+                        );
+                        if !allowed.is_empty() {
+                            collect_held_ops_assets(
+                                t,
+                                ops,
+                                self.created_video_ids.get(&entry.instance.0),
+                                self.created_image_ids.get(&entry.instance.0),
+                                Some(&allowed),
+                                &mut pending_media.named,
+                                &mut pending_media.ordinals,
+                                &mut pending_media.artboards,
+                                &mut pending_media.has_canvas_script,
+                                &mut pending_media.has_scene3d,
+                            );
+                        }
+                    }
+                    HeldScope::NestedRanges(ranges) => {
+                        let mut allowed = expand_ranges(entry.instance.0, &ranges);
+                        collect_preserved_ids(
+                            self.held_component_ids.get(&entry.instance.0),
+                            &mut allowed,
+                        );
+                        if !allowed.is_empty() {
+                            collect_held_ops_assets(
+                                t,
+                                ops,
+                                self.created_video_ids.get(&entry.instance.0),
+                                self.created_image_ids.get(&entry.instance.0),
+                                Some(&allowed),
+                                &mut pending_media.named,
+                                &mut pending_media.ordinals,
+                                &mut pending_media.artboards,
+                                &mut pending_media.has_canvas_script,
+                                &mut pending_media.has_scene3d,
+                            );
+                        }
+                    }
+                }
+            }
+            // Also seed live own-slot state from every attached peer display's
+            // mounted view (even after its pending ops have drained!) AND
+            // include any still-queued peer ops until drained via `peer_round`.
+            for peer in self.peers.values() {
+                let peer_held_scope = if let (Some(root_comp), Some(peer_iv)) =
+                    (shown_component(entry.shown), peer.view.of(entry.instance))
+                {
+                    let view_index = next_view_index;
+                    next_view_index = next_view_index.saturating_add(1);
+                    collect_view_own(
+                        &self.plan,
+                        &transferable_arms,
+                        &target_components,
+                        same_screen,
+                        view_index,
+                        entry.shown,
+                        root_comp,
+                        peer_iv,
+                        &mut live_own,
+                        &mut live_transferable_own,
+                        &mut live_view_own,
+                        None,
+                    )
+                } else if same_screen {
+                    HeldScope::WholeInstance
+                } else {
+                    HeldScope::None
+                };
+                let Some(peer_ops) = peer.held.get(&entry.instance.0) else {
+                    continue;
+                };
+                if peer_ops.is_empty() {
+                    continue;
+                }
+                match peer_held_scope {
+                    HeldScope::WholeInstance => {
+                        collect_held_ops_assets(
+                            t,
+                            peer_ops,
+                            peer.created_video_ids.get(&entry.instance.0),
+                            peer.created_image_ids.get(&entry.instance.0),
+                            None,
+                            &mut pending_media.named,
+                            &mut pending_media.ordinals,
+                            &mut pending_media.artboards,
+                            &mut pending_media.has_canvas_script,
+                            &mut pending_media.has_scene3d,
+                        );
+                    }
+                    HeldScope::None => {
+                        let mut allowed = HashSet::new();
+                        collect_preserved_ids(
+                            peer.held_component_ids.get(&entry.instance.0),
+                            &mut allowed,
+                        );
+                        if !allowed.is_empty() {
+                            collect_held_ops_assets(
+                                t,
+                                peer_ops,
+                                peer.created_video_ids.get(&entry.instance.0),
+                                peer.created_image_ids.get(&entry.instance.0),
+                                Some(&allowed),
+                                &mut pending_media.named,
+                                &mut pending_media.ordinals,
+                                &mut pending_media.artboards,
+                                &mut pending_media.has_canvas_script,
+                                &mut pending_media.has_scene3d,
+                            );
+                        }
+                    }
+                    HeldScope::NestedRanges(ranges) => {
+                        let mut allowed = HashSet::new();
+                        for (first, count) in ranges {
+                            for offset in 0..count {
+                                allowed.insert(first.saturating_add(offset));
+                            }
+                        }
+                        collect_preserved_ids(
+                            peer.held_component_ids.get(&entry.instance.0),
+                            &mut allowed,
+                        );
+                        if !allowed.is_empty() {
+                            collect_held_ops_assets(
+                                t,
+                                peer_ops,
+                                peer.created_video_ids.get(&entry.instance.0),
+                                peer.created_image_ids.get(&entry.instance.0),
+                                Some(&allowed),
+                                &mut pending_media.named,
+                                &mut pending_media.ordinals,
+                                &mut pending_media.artboards,
+                                &mut pending_media.has_canvas_script,
+                                &mut pending_media.has_scene3d,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for (&inst_id, one) in &self.leaving {
+            let same_screen = shown_matches_screen(one.shown);
+            let held_scope = if let Some(inst_view) = one.last_view.as_ref() {
+                let view_index = next_view_index;
+                next_view_index = next_view_index.saturating_add(1);
+                collect_view_own(
+                    &self.plan,
+                    &transferable_arms,
+                    &target_components,
+                    same_screen,
+                    view_index,
+                    one.shown,
+                    one.component,
+                    inst_view,
+                    &mut live_own,
+                    &mut live_transferable_own,
+                    &mut live_view_own,
+                    Some(&mut pending_media),
+                )
+            } else if same_screen || target_components.binary_search(&one.component).is_ok() {
+                HeldScope::WholeInstance
+            } else {
+                HeldScope::None
+            };
+            if !one.held.is_empty() {
+                match held_scope {
+                    HeldScope::WholeInstance => {
+                        collect_held_ops_assets(
+                            t,
+                            &one.held,
+                            self.created_video_ids.get(&inst_id),
+                            self.created_image_ids.get(&inst_id),
+                            None,
+                            &mut pending_media.named,
+                            &mut pending_media.ordinals,
+                            &mut pending_media.artboards,
+                            &mut pending_media.has_canvas_script,
+                            &mut pending_media.has_scene3d,
+                        );
+                    }
+                    HeldScope::None => {
+                        let mut allowed = HashSet::new();
+                        collect_preserved_ids(Some(&one.held_component_ids), &mut allowed);
+                        if !allowed.is_empty() {
+                            collect_held_ops_assets(
+                                t,
+                                &one.held,
+                                self.created_video_ids.get(&inst_id),
+                                self.created_image_ids.get(&inst_id),
+                                Some(&allowed),
+                                &mut pending_media.named,
+                                &mut pending_media.ordinals,
+                                &mut pending_media.artboards,
+                                &mut pending_media.has_canvas_script,
+                                &mut pending_media.has_scene3d,
+                            );
+                        }
+                    }
+                    HeldScope::NestedRanges(ranges) => {
+                        let mut allowed = expand_ranges(inst_id, &ranges);
+                        collect_preserved_ids(Some(&one.held_component_ids), &mut allowed);
+                        if !allowed.is_empty() {
+                            collect_held_ops_assets(
+                                t,
+                                &one.held,
+                                self.created_video_ids.get(&inst_id),
+                                self.created_image_ids.get(&inst_id),
+                                Some(&allowed),
+                                &mut pending_media.named,
+                                &mut pending_media.ordinals,
+                                &mut pending_media.artboards,
+                                &mut pending_media.has_canvas_script,
+                                &mut pending_media.has_scene3d,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let pending_artboards: Vec<ComponentId> = pending_media.artboards.into_iter().collect();
+        let mut ordinals = t
+            .screen_assets_with_all_live_state_and_artboards(
+                screen_or_route,
+                &pending_artboards,
+                live_slots,
+                &live_own,
+                &live_transferable_own,
+                &live_view_own,
+            )
+            .ok_or(Status::UnknownScreen)?;
+        if (!pending_media.named.is_empty()
+            || !pending_media.owned_named.is_empty()
+            || !pending_media.ordinals.is_empty()
+            || pending_media.has_canvas_script
+            || pending_media.has_scene3d)
+            && !t.assets.is_empty()
+        {
+            let before_len = ordinals.len();
+            let mut pending_has_canvas_script = pending_media.has_canvas_script;
+            let pending_has_scene3d = pending_media.has_scene3d;
+            for (idx, asset) in t.assets.iter().enumerate() {
+                let Ok(ord) = u32::try_from(idx) else {
+                    continue;
+                };
+                let name = asset.name();
+                let mask = pending_media.named.get(name).copied().unwrap_or(0)
+                    | pending_media.owned_named.get(name).copied().unwrap_or(0);
+                let matched = pending_media.ordinals.contains(&ord)
+                    || (mask != 0 && primer_plan::Tables::asset_matches_target_mask(asset, mask));
+                if matched {
+                    ordinals.push(ord);
+                    if matches!(asset, primer_plan::SceneAsset::Script { .. })
+                        && !pending_has_scene3d
+                    {
+                        pending_has_canvas_script = true;
+                    }
+                }
+            }
+            if pending_has_canvas_script || pending_has_scene3d {
+                for (idx, asset) in t.assets.iter().enumerate() {
+                    let Ok(ord) = u32::try_from(idx) else {
+                        continue;
+                    };
+                    let indirect = match asset {
+                        primer_plan::SceneAsset::Shader { .. } => {
+                            pending_has_canvas_script || pending_has_scene3d
+                        }
+                        primer_plan::SceneAsset::Model3d { .. }
+                        | primer_plan::SceneAsset::Picture { .. }
+                        | primer_plan::SceneAsset::Audio { .. } => pending_has_scene3d,
+                        primer_plan::SceneAsset::Font { .. }
+                        | primer_plan::SceneAsset::PlatformFont { .. }
+                        | primer_plan::SceneAsset::Video { .. }
+                        | primer_plan::SceneAsset::Script { .. } => false,
+                    };
+                    if indirect {
+                        ordinals.push(ord);
+                    }
+                }
+            }
+            if ordinals.len() > before_len {
+                ordinals.sort_unstable();
+                ordinals.dedup();
+            }
+        }
+        Ok(ordinals)
     }
 
     /// Distinct non-empty runtime image asset addresses referenced by
@@ -4516,6 +7225,8 @@ impl Session {
         self.halves.remove(&instance);
         self.steps.remove(&instance);
         self.created_video_ids.remove(&instance);
+        self.created_image_ids.remove(&instance);
+        self.media_prune_pending.remove(&instance);
         self.video_timeupdate_at.retain(|(inst, _, _), _| *inst != instance);
         self.begun.remove(&instance);
         self.surface_carried_in.remove(&instance);
@@ -5372,11 +8083,14 @@ impl Session {
                     .find(|one| one.instance == row)
                     .and_then(|one| Stacked::component(one, self.plan.tables()))
             };
+            let mut drained_rows: Vec<(Instance, Option<ComponentId>)> = Vec::new();
             for row in page_entries(self.plan.tables(), &stack, Instance(bottom)) {
                 if !self.waiting.contains(&row.0) {
                     let ops = self.held.remove(&row.0).unwrap_or_default();
                     let seqs = self.surface_held_seq.remove(&row.0).unwrap_or_default();
                     let meta = self.surface_held_refs.remove(&row.0).unwrap_or_default();
+                    self.held_component_ids.remove(&row.0);
+                    drained_rows.push((row, component_for(row)));
                     max_scheduled_alloc = max_scheduled_alloc.max(meta.max_alloc);
                     scheduled_refs.extend(meta.refs);
                     for (idx, op) in ops.into_iter().enumerate() {
@@ -5403,6 +8117,7 @@ impl Session {
                 let ops = mem::take(&mut one.held);
                 let seqs = mem::take(&mut one.held_seq);
                 let meta = mem::take(&mut one.held_refs);
+                one.held_component_ids.clear();
                 max_scheduled_alloc = max_scheduled_alloc.max(meta.max_alloc);
                 scheduled_refs.extend(meta.refs);
                 for (idx, op) in ops.into_iter().enumerate() {
@@ -5464,6 +8179,8 @@ impl Session {
                             let ops = self.held.remove(&w_row).unwrap_or_default();
                             let seqs = self.surface_held_seq.remove(&w_row).unwrap_or_default();
                             let meta = self.surface_held_refs.remove(&w_row).unwrap_or_default();
+                            self.held_component_ids.remove(&w_row);
+                            drained_rows.push((Instance(w_row), comp));
                             self.surface_unmounted_defs.remove(&w_row);
                             max_scheduled_alloc = max_scheduled_alloc.max(meta.max_alloc);
                             scheduled_refs.extend(meta.refs);
@@ -5544,6 +8261,11 @@ impl Session {
                         self.fail(FaultCode::EngineFailed);
                         return Err(Status::Faulted);
                     }
+                }
+            }
+            for (row, comp) in drained_rows {
+                if self.media_prune_pending.remove(&row.0) {
+                    self.prune_primary_media_ids(bottom, row, comp);
                 }
             }
             let scheduled_nonempty = !scheduled.is_empty();
@@ -6618,6 +9340,8 @@ impl Session {
                 self.halves.remove(&instance);
                 self.steps.remove(&instance);
                 self.created_video_ids.remove(&instance);
+                self.created_image_ids.remove(&instance);
+                self.media_prune_pending.remove(&instance);
                 self.video_timeupdate_at.retain(|(inst, _, _), _| *inst != instance);
                 self.begun.remove(&instance);
                 self.surface_carried_in.remove(&instance);
@@ -6836,6 +9560,7 @@ impl Session {
             Ok(operations) => {
                 let count = operations.len();
                 self.held.entry(instance).or_default().extend(operations);
+                self.record_held_component_ids_for_writes(instance, &back);
                 let seqs = self.surface_held_seq.entry(instance).or_default();
                 for _ in 0..count {
                     self.surface_seq = self.surface_seq.saturating_add(1);
@@ -19547,5 +22272,10062 @@ component DetailPage
         .unwrap();
         s.adopt(plan2, &[]).expect("adopt mid-scrub must cleanly force-cancel InteractiveBack and succeed");
         assert_eq!(s.interactive_back_active(), None);
+    }
+
+    #[test]
+    fn scene_screen_assets_includes_live_own_state_for_nested_component_queries() {
+        let compile_v = |card_init: &str, version: u32| -> primer_plan::Plan {
+            let src = format!(
+                r#"
+routes nav
+  home "/"
+  other "/other"
+
+event client app_opened()
+
+component App
+  on app_opened
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeScreen
+      if e.name == "other"
+        OtherScreen
+
+component HomeScreen
+  view
+    column width=390 height=844
+      image "assets/bg.png"
+      Card
+
+component OtherScreen
+  view
+    column width=390 height=844
+      image "assets/a.png"
+      image "assets/b.png"
+
+component Card
+  state pic = "{card_init}"
+  view
+    column
+      image pic width=40 height=40
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let assets = [
+                primer_compile::Asset {
+                    path: "assets/bg.png",
+                    kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                    bytes: 16,
+                },
+                primer_compile::Asset {
+                    path: "assets/a.png",
+                    kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                    bytes: 16,
+                },
+                primer_compile::Asset {
+                    path: "assets/b.png",
+                    kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                    bytes: 16,
+                },
+            ];
+            let (plan, _, _) = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header { app: "app", experience: "live_nested", version },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            plan
+        };
+
+        let plan1 = compile_v("assets/a.png", 1);
+        let bytes1 = primer_plan::encode_plan(plan1.tables()).expect("encode v1");
+        let (mut session, _) = Session::open(&bytes1).expect("open v1");
+        session.delivery().unwrap().start("app_opened", 100).unwrap();
+        let home = session.presented(0).unwrap().presentation;
+        session.round(home, true, &[], &mut |_| true).unwrap();
+
+        let plan2 = compile_v("assets/b.png", 2);
+        let mut pairs = Vec::new();
+        {
+            let old_t = plan1.tables();
+            let new_t = plan2.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) = new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey { component: old_comp, element: u32::try_from(idx).unwrap() },
+                        ElementKey { component: new_comp, element: u32::try_from(idx).unwrap() },
+                    ));
+                }
+            }
+        }
+        session.adopt(plan2, &pairs).expect("adopt v2");
+
+        let names_for = |query: &str| -> std::collections::BTreeSet<String> {
+            let ords = session.scene_screen_assets(query).expect("screen assets");
+            let assets = session.assets();
+            ords.into_iter()
+                .map(|ord| assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        assert_eq!(
+            names_for("home"),
+            std::collections::BTreeSet::from([
+                "assets/bg.png".to_owned(),
+                "assets/a.png".to_owned(),
+                "assets/b.png".to_owned(),
+            ])
+        );
+        assert_eq!(
+            names_for("Card"),
+            std::collections::BTreeSet::from([
+                "assets/a.png".to_owned(),
+                "assets/b.png".to_owned(),
+            ]),
+            "direct nested component query must include retained live own-slot state (`a.png`) alongside static initializer (`b.png`) and exclude parent `bg.png`"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_preserves_live_slot_supplier_state_for_component_queries() {
+        let compile_v = |supplier_init: &str, version: u32| -> primer_plan::Plan {
+            let src = format!(
+                r#"
+routes nav
+  home "/"
+  other "/other"
+
+event client app_opened()
+
+component App
+  on app_opened
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeScreen
+      if e.name == "other"
+        OtherScreen
+
+component HomeScreen
+  state pic = "{supplier_init}"
+  view
+    column width=390 height=844
+      image "assets/bg.png"
+      SlotCard
+        image pic width=40 height=40
+
+component OtherScreen
+  view
+    column width=390 height=844
+      image "assets/a.png"
+      image "assets/b.png"
+
+component SlotCard
+  slot
+  view
+    column
+      children
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let assets = [
+                primer_compile::Asset {
+                    path: "assets/bg.png",
+                    kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                    bytes: 16,
+                },
+                primer_compile::Asset {
+                    path: "assets/a.png",
+                    kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                    bytes: 16,
+                },
+                primer_compile::Asset {
+                    path: "assets/b.png",
+                    kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                    bytes: 16,
+                },
+            ];
+            let (plan, _, _) = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header { app: "app", experience: "live_slot_supplier", version },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            plan
+        };
+
+        let plan1 = compile_v("assets/a.png", 1);
+        let bytes1 = primer_plan::encode_plan(plan1.tables()).expect("encode v1");
+        let (mut session, _) = Session::open(&bytes1).expect("open v1");
+        session.delivery().unwrap().start("app_opened", 100).unwrap();
+        let home = session.presented(0).unwrap().presentation;
+        session.round(home, true, &[], &mut |_| true).unwrap();
+
+        let plan2 = compile_v("assets/b.png", 2);
+        let mut pairs = Vec::new();
+        {
+            let old_t = plan1.tables();
+            let new_t = plan2.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) = new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey { component: old_comp, element: u32::try_from(idx).unwrap() },
+                        ElementKey { component: new_comp, element: u32::try_from(idx).unwrap() },
+                    ));
+                }
+            }
+        }
+        session.adopt(plan2, &pairs).expect("adopt v2");
+
+        let names_for = |query: &str| -> std::collections::BTreeSet<String> {
+            let ords = session.scene_screen_assets(query).expect("screen assets");
+            let assets = session.assets();
+            ords.into_iter()
+                .map(|ord| assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        assert_eq!(
+            names_for("SlotCard"),
+            std::collections::BTreeSet::from([
+                "assets/a.png".to_owned(),
+                "assets/b.png".to_owned(),
+            ]),
+            "direct query on slot receiver SlotCard must include its live supplier's retained own-slot state (`a.png`) alongside static initializer (`b.png`) while excluding unrelated parent `bg.png`"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_handles_slot_forwarding_unmounted_live_suppliers_root_action_literals_and_unused_slots() {
+        let compile_v = |supplier_init: &str, version: u32| -> primer_plan::Plan {
+            let src = format!(
+                r#"
+routes nav
+  home "/"
+  action_home "/action"
+  unused_slot "/unused"
+  other "/other"
+
+event client app_opened()
+
+component App
+  state chosen = "assets/root_a.png"
+  on app_opened
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  action pick(value: string)
+    chosen = value
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeScreen
+      if e.name == "action_home"
+        ActionHome chosen=chosen pick=pick
+      if e.name == "unused_slot"
+        UnusedSlotScreen
+      if e.name == "other"
+        OtherScreen
+
+component HomeScreen
+  state pic = "{supplier_init}"
+  state show_hidden = false
+  view
+    column width=390 height=844
+      image "assets/bg.png"
+      Frame
+        image "assets/slot_deep.png" width=40 height=40
+      if show_hidden
+        HiddenChild pic=pic
+
+component Frame
+  slot
+  view
+    column
+      More
+        Deep
+          children
+
+component More
+  slot
+  view
+    column
+      children
+
+component Deep
+  slot
+  view
+    column
+      children
+
+component HiddenChild
+  props
+    pic: string
+  view
+    column
+      image pic width=40 height=40
+
+component ActionHome
+  props
+    chosen: string
+    pick: action(string)
+  view
+    column width=390 height=844
+      image chosen width=40 height=40
+      button id="choose_b" press=pick("assets/root_b.png")
+        text "Pick B"
+
+component UnusedSlotScreen
+  view
+    column width=390 height=844
+      UnusedSlotCard
+        image "assets/unused_slot.png" width=40 height=40
+
+component UnusedSlotCard
+  slot
+  view
+    column
+      image "assets/card_own.png" width=40 height=40
+
+component OtherScreen
+  view
+    column width=390 height=844
+      image "assets/retained.png"
+      image "assets/root_b.png"
+      image "assets/other_c.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let asset_paths = [
+                "assets/bg.png",
+                "assets/slot_deep.png",
+                "assets/retained.png",
+                "assets/init.png",
+                "assets/root_a.png",
+                "assets/root_b.png",
+                "assets/other_c.png",
+                "assets/card_own.png",
+                "assets/unused_slot.png",
+            ];
+            let assets: Vec<_> = asset_paths
+                .iter()
+                .map(|&path| primer_compile::Asset {
+                    path,
+                    kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                    bytes: 16,
+                })
+                .collect();
+            let (plan, _, _) = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header { app: "app", experience: "r8_fixes", version },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            plan
+        };
+
+        let plan1 = compile_v("assets/retained.png", 1);
+        let bytes1 = primer_plan::encode_plan(plan1.tables()).expect("encode v1");
+        let (mut session, _) = Session::open(&bytes1).expect("open v1");
+        session.delivery().unwrap().start("app_opened", 100).unwrap();
+        let home = session.presented(0).unwrap().presentation;
+        session.round(home, true, &[], &mut |_| true).unwrap();
+
+        let plan2 = compile_v("assets/init.png", 2);
+        let plan_names = |plan: &primer_plan::Plan, query: &str| -> std::collections::BTreeSet<String> {
+            let ords = plan.screen_assets(query).expect("plan screen assets");
+            let assets = &plan.tables().assets;
+            ords.into_iter()
+                .map(|ord| assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // 1. Nested slot forwarding (`Frame` passes `Deep { children }` into `More`):
+        //    querying `Deep` must follow slot-fill edges and find `assets/slot_deep.png`.
+        assert_eq!(
+            plan_names(&plan2, "Deep"),
+            std::collections::BTreeSet::from(["assets/slot_deep.png".to_owned()]),
+            "plan query on Deep must follow forwarded children through slot-fill component"
+        );
+
+        // 4. Root action literal argument through `Does::Prop`:
+        //    `ActionHome` only invokes `pick("assets/root_b.png")`, so `other_c.png`
+        //    from `OtherScreen` must NOT leak into `ActionHome`.
+        assert_eq!(
+            plan_names(&plan2, "action_home"),
+            std::collections::BTreeSet::from([
+                "System".to_owned(),
+                "assets/root_a.png".to_owned(),
+                "assets/root_b.png".to_owned(),
+            ]),
+            "root action invoked with literal via Does::Prop must include root_b.png and exclude other_c.png"
+        );
+
+        // 6. Unused slot exclusion: `UnusedSlotCard` declares `slot` without
+        //    rendering `children`, so `UnusedSlotScreen` excludes `unused_slot.png`.
+        assert_eq!(
+            plan_names(&plan2, "unused_slot"),
+            std::collections::BTreeSet::from(["assets/card_own.png".to_owned()]),
+            "unused slot fill must be excluded when receiver never renders children"
+        );
+
+        let mut pairs = Vec::new();
+        {
+            let old_t = plan1.tables();
+            let new_t = plan2.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) = new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey { component: old_comp, element: u32::try_from(idx).unwrap() },
+                        ElementKey { component: new_comp, element: u32::try_from(idx).unwrap() },
+                    ));
+                }
+            }
+        }
+        session.adopt(plan2, &pairs).expect("adopt v2");
+
+        let session_names = |query: &str| -> std::collections::BTreeSet<String> {
+            let ords = session.scene_screen_assets(query).expect("session screen assets");
+            let assets = session.assets();
+            ords.into_iter()
+                .map(|ord| assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        assert_eq!(
+            session_names("Deep"),
+            std::collections::BTreeSet::from(["assets/slot_deep.png".to_owned()]),
+            "live session query on Deep must also include forwarded slot_deep.png"
+        );
+
+        // 2. Live supplier state for conditionally unmounted component (`HiddenChild`
+        //    is behind `if show_hidden` where `show_hidden == false`):
+        //    must still include HomeScreen's retained `assets/retained.png`!
+        assert_eq!(
+            session_names("HiddenChild"),
+            std::collections::BTreeSet::from([
+                "assets/retained.png".to_owned(),
+                "assets/init.png".to_owned(),
+            ]),
+            "querying conditionally unmounted HiddenChild must still observe live parent's retained own-slot state"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_handles_callprop_cross_route_root_args_and_detached_transferable_slots() {
+        let src = r#"
+routes nav
+  r1 "/r1"
+  r2 "/r2"
+  hero_a "/hero_a"
+  hero_b "/hero_b"
+  unrelated "/unrelated"
+
+event client app_opened()
+
+component App
+  state chosen = "assets/init.png"
+  on app_opened
+    open_r1
+  action open_r1
+    nav = push(nav, path("r1"))
+  action pick(value: string)
+    chosen = value
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "r1"
+        SharedPicker chosen=chosen option="assets/from_r1.png" via_action="assets/via_callprop.png" pick=pick
+      if e.name == "r2"
+        SharedPicker chosen=chosen option="assets/from_r2.png" via_action="assets/via_callprop.png" pick=pick
+      if e.name == "hero_a"
+        HeroRouteA
+      if e.name == "hero_b"
+        HeroRouteB
+      if e.name == "unrelated"
+        UnrelatedScreen
+
+component SharedPicker
+  props
+    chosen: string
+    option: string
+    via_action: string
+    pick: action(string)
+  action run_callprop
+    pick(via_action)
+  view
+    column width=390 height=844
+      image chosen width=40 height=40
+      button id="direct_btn" press=pick(option)
+        text "Direct"
+      button id="indirect_btn" press=run_callprop
+        text "Indirect"
+
+component HeroRouteA
+  view
+    column width=390 height=844
+      Hero shared-element="hero"
+        SlotCardA
+
+component HeroRouteB
+  view
+    column width=390 height=844
+      Hero shared-element="hero"
+        SlotCardB
+
+component Hero transferable
+  slot
+  state badge = "assets/hero_badge.png"
+  view
+    column
+      image badge width=24 height=24
+      children
+
+component SlotCardA
+  state pic = "assets/hero_a.png"
+  view
+    column
+      image pic width=40 height=40
+
+component SlotCardB
+  state pic = "assets/hero_b.png"
+  view
+    column
+      image pic width=40 height=40
+
+component UnrelatedScreen
+  view
+    column width=390 height=844
+      image "assets/from_r1.png"
+      image "assets/from_r2.png"
+      image "assets/via_callprop.png"
+      image "assets/unrelated.png"
+"#;
+        let files = [("main.pr", src)];
+        let asset_paths = [
+            "assets/init.png",
+            "assets/from_r1.png",
+            "assets/from_r2.png",
+            "assets/via_callprop.png",
+            "assets/hero_badge.png",
+            "assets/hero_a.png",
+            "assets/hero_b.png",
+            "assets/unrelated.png",
+        ];
+        let assets: Vec<_> = asset_paths
+            .iter()
+            .map(|&path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                bytes: 16,
+            })
+            .collect();
+        let (plan, _, _) = primer_compile::compile_with_scene_in(
+            &files,
+            &assets,
+            &[],
+            "main",
+            &primer_compile::Header { app: "app", experience: "r9_fixes", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+
+        let plan_names = |query: &str| -> std::collections::BTreeSet<String> {
+            let ords = plan.screen_assets(query).expect("plan screen assets");
+            let assets = &plan.tables().assets;
+            ords.into_iter()
+                .map(|ord| assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // 1 & 2: Querying `r2` must include:
+        // - `init.png` (root slot initializer),
+        // - `from_r1.png` (passed to `pick(option)` from `r1`, resolved in global calling context),
+        // - `from_r2.png` (passed from `r2`),
+        // - `via_callprop.png` (propagated through component action `run_callprop` -> `Instr::CallProp`),
+        // while excluding `unrelated.png`, `hero_badge.png`, `hero_a.png`, and `hero_b.png`!
+        assert_eq!(
+            plan_names("r2"),
+            std::collections::BTreeSet::from([
+                "System".to_owned(),
+                "assets/init.png".to_owned(),
+                "assets/from_r1.png".to_owned(),
+                "assets/from_r2.png".to_owned(),
+                "assets/via_callprop.png".to_owned(),
+            ]),
+            "r2 must resolve both CallProp arguments and cross-route root action arguments without leaking unrelated media"
+        );
+
+        // 4: Detached transferable slot fills (`HeroRouteA` vs `HeroRouteB`
+        // supply distinct slot components `SlotCardA` vs `SlotCardB` to
+        // transferable `Hero`) must include `Hero`'s own `hero_badge.png`
+        // while NOT leaking each other's detached slot-fill images!
+        assert_eq!(
+            plan_names("hero_a"),
+            std::collections::BTreeSet::from([
+                "assets/hero_badge.png".to_owned(),
+                "assets/hero_a.png".to_owned(),
+            ]),
+            "hero_a must include Hero's own asset and exclude detached slot fill hero_b.png"
+        );
+        assert_eq!(
+            plan_names("hero_b"),
+            std::collections::BTreeSet::from([
+                "assets/hero_badge.png".to_owned(),
+                "assets/hero_b.png".to_owned(),
+            ]),
+            "hero_b must include Hero's own asset and exclude detached slot fill hero_a.png"
+        );
+
+        // Live session check: even with `r1` mounted live, `scene_screen_assets("hero_b")`
+        // must still exclude detached slot fill `hero_a.png` and unrelated media.
+        let bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut session, _) = Session::open(&bytes).expect("open session");
+        session.delivery().unwrap().start("app_opened", 100).unwrap();
+        let live_names = |session: &Session, query: &str| -> std::collections::BTreeSet<String> {
+            let ords = session.scene_screen_assets(query).expect("session screen assets");
+            let assets = &plan.tables().assets;
+            ords.into_iter()
+                .map(|ord| assets[ord as usize].name().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            live_names(&session, "hero_b"),
+            std::collections::BTreeSet::from([
+                "assets/hero_badge.png".to_owned(),
+                "assets/hero_b.png".to_owned(),
+            ]),
+            "live session query for hero_b must exclude hero_a.png"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_round10_sibling_caller_scoped_root_actions_and_adopt_carry_ancestor() {
+        // Part 1: Sibling component action caller + scoped root action route fills.
+        let src = r#"
+routes nav
+  parent_route "/parent"
+  other_parent_route "/other_parent"
+  route_a "/route_a"
+  route_b "/route_b"
+  declared "/declared"
+
+event client app_opened()
+
+component App
+  state slot_a = "assets/init_a.png"
+  state slot_b = "assets/init_b.png"
+  on app_opened
+    open_a
+  action open_a
+    nav = push(nav, path("route_a"))
+  action pick_a(v: string)
+    slot_a = v
+  action pick_b(v: string)
+    slot_b = v
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "parent_route"
+        Parent
+      if e.name == "other_parent_route"
+        OtherParent
+      if e.name == "route_a"
+        RoutePicker shown=slot_a option="assets/route_a.png" pick=pick_a
+      if e.name == "route_b"
+        RoutePicker shown=slot_b option="assets/route_b.png" pick=pick_b
+      if e.name == "declared"
+        DeclaredAll
+
+component Parent
+  state chosen = "assets/parent_init.png"
+  action pick(v: string)
+    chosen = v
+  view
+    column width=390 height=844
+      Display chosen=chosen pick=pick
+      Picker option="assets/sibling.png" pick=pick
+
+component OtherParent
+  state chosen = "assets/other_init.png"
+  action other_pick(v: string)
+    chosen = v
+  view
+    column width=390 height=844
+      Picker option="assets/other_parent.png" pick=other_pick
+
+component Display
+  props
+    chosen: string
+    pick: action(string)
+  view
+    column
+      image chosen width=40 height=40
+      Picker option="assets/inside.png" pick=pick
+
+component Picker
+  props
+    option: string
+    pick: action(string)
+  view
+    button id="pick_btn" press=pick(option)
+      text "Pick"
+
+component RoutePicker
+  props
+    shown: string
+    option: string
+    pick: action(string)
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+      button id="route_pick_btn" press=pick(option)
+        text "Pick"
+
+component DeclaredAll
+  view
+    column width=390 height=844
+      image "assets/sibling.png"
+      image "assets/inside.png"
+      image "assets/other_parent.png"
+      image "assets/route_a.png"
+      image "assets/route_b.png"
+"#;
+        let files = [("main.pr", src)];
+        let asset_paths = [
+            "assets/init_a.png",
+            "assets/init_b.png",
+            "assets/parent_init.png",
+            "assets/other_init.png",
+            "assets/sibling.png",
+            "assets/inside.png",
+            "assets/other_parent.png",
+            "assets/route_a.png",
+            "assets/route_b.png",
+        ];
+        let assets: Vec<_> = asset_paths
+            .iter()
+            .map(|&path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                bytes: 16,
+            })
+            .collect();
+        let (plan, _, _) = primer_compile::compile_with_scene_in(
+            &files,
+            &assets,
+            &[],
+            "main",
+            &primer_compile::Header { app: "app", experience: "r10_scoped", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+
+        let plan_names = |query: &str| -> std::collections::BTreeSet<String> {
+            let ords = plan.screen_assets(query).expect("plan screen assets");
+            let assets = &plan.tables().assets;
+            ords.into_iter()
+                .map(|ord| assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Finding #1: Querying `Display` must include its parent's initial state,
+        // the inner Picker's image, AND the sibling Picker's image calling
+        // `Parent.pick`, while excluding `OtherParent`'s unrelated Picker.
+        assert_eq!(
+            plan_names("Display"),
+            std::collections::BTreeSet::from([
+                "System".to_owned(),
+                "assets/parent_init.png".to_owned(),
+                "assets/inside.png".to_owned(),
+                "assets/sibling.png".to_owned(),
+            ]),
+            "Display query must include sibling action arguments without leaking OtherParent"
+        );
+
+        // Finding #4: `route_a` and `route_b` share `RoutePicker` but bind
+        // independent root actions (`pick_a` vs `pick_b`), so each route must
+        // stay scoped to its own option image!
+        assert_eq!(
+            plan_names("route_a"),
+            std::collections::BTreeSet::from([
+                "System".to_owned(),
+                "assets/init_a.png".to_owned(),
+                "assets/route_a.png".to_owned(),
+            ]),
+            "route_a must not leak route_b's option image across independent root actions"
+        );
+        assert_eq!(
+            plan_names("route_b"),
+            std::collections::BTreeSet::from([
+                "System".to_owned(),
+                "assets/init_b.png".to_owned(),
+                "assets/route_b.png".to_owned(),
+            ]),
+            "route_b must not leak route_a's option image across independent root actions"
+        );
+
+        // Part 2 (Finding #2): Live source ancestor own state retained across
+        // `Session::adopt` flowing into a transferable child's action before move.
+        let make_carry_plan = |source_init: &str, version: u32| {
+            let carry_src = format!(
+                r#"
+routes nav
+  src_screen "/src"
+  dst_screen "/dst"
+  other "/other"
+
+event client app_opened()
+
+component App
+  on app_opened
+    open_src
+  action open_src
+    nav = push(nav, path("src_screen"))
+  action go_dst
+    nav = push(nav, path("dst_screen"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "src_screen"
+        SourceScreen go_dst=go_dst
+      if e.name == "dst_screen"
+        DestScreen presentation="custom"
+      if e.name == "other"
+        OtherScreen
+
+component SourceScreen
+  props
+    go_dst: action
+  state retained = "{source_init}"
+  view
+    column width=390 height=844
+      Hero incoming=retained go_dst=go_dst shared-element="hero"
+
+component DestScreen
+  view
+    column width=390 height=844
+      Hero incoming="assets/dst_default.png" go_dst=noop shared-element="hero"
+  action noop
+    go_noop = 1
+  state go_noop = 0
+
+component Hero transferable
+  props
+    incoming: string
+    go_dst: action
+  state carried = "assets/hero_init.png"
+  action latch_and_go
+    carried = incoming
+    go_dst()
+  view
+    column
+      image carried width=40 height=40
+      button id="move_btn" press=latch_and_go
+        text "Go"
+
+component OtherScreen
+  view
+    column width=390 height=844
+      image "assets/v1_retained.png"
+      image "assets/v2_fresh.png"
+      image "assets/dst_default.png"
+"#
+            );
+            let carry_files = [("main.pr", carry_src.as_str())];
+            let carry_assets: Vec<_> = [
+                "assets/v1_retained.png",
+                "assets/v2_fresh.png",
+                "assets/dst_default.png",
+                "assets/hero_init.png",
+            ]
+            .iter()
+            .map(|&path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                bytes: 16,
+            })
+            .collect();
+            let (p, _, _) = primer_compile::compile_with_scene_in(
+                &carry_files,
+                &carry_assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r10_carry_adopt",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&carry_files)));
+            p
+        };
+
+        let plan_v1 = make_carry_plan("assets/v1_retained.png", 1);
+        let plan_v2 = make_carry_plan("assets/v2_fresh.png", 2);
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let plan_v2_arc = Arc::new(plan_v2);
+
+        let (mut session, _) = Session::open(&bytes_v1).expect("open v1");
+        session.delivery().unwrap().start("app_opened", 100).unwrap();
+        // Adopt v2: `SourceScreen.retained` keeps live `"assets/v1_retained.png"`
+        // from v1 even though v2 initializes it to `"assets/v2_fresh.png"`.
+        session.adopt(Arc::clone(&plan_v2_arc), &[]).expect("adopt v2");
+
+        let dst_ords = session
+            .scene_screen_assets("dst_screen")
+            .expect("dst_screen assets after adopt");
+        let dst_names: std::collections::BTreeSet<String> = dst_ords
+            .into_iter()
+            .map(|ord| plan_v2_arc.tables().assets[ord as usize].name().to_owned())
+            .collect();
+        assert!(
+            dst_names.contains("assets/v1_retained.png"),
+            "carry-mode analysis must seed live retained source ancestor state after Session::adopt; got {dst_names:?}"
+        );
+
+        // Finding #3 (Round 11): `Session::load_plan_app` plans must NOT open
+        // cloud-synced sessions via `Session::open_plan`.
+        let app_admitted = Session::load_plan_app(&bytes_v1).expect("load_plan_app");
+        assert!(
+            matches!(
+                Session::open_plan(&app_admitted),
+                Err(Refused::AppPlanRequiresStandalone)
+            ),
+            "cloud Session::open_plan must refuse app-limit AdmittedPlan"
+        );
+        Session::open_plan_standalone(&app_admitted)
+            .expect("standalone open_plan_standalone must accept app-limit AdmittedPlan");
+    }
+
+    #[test]
+    fn scene_screen_assets_round11_action_prop_scoping_transferable_arg_and_nested_carry_ancestor() {
+        let make_plan = |src_init: &str, priv_init: &str, version: u32| {
+            let src = format!(
+                r#"
+routes nav
+  route_a "/a"
+  route_b "/b"
+  carry_src "/carry_src"
+  carry_dst "/carry_dst"
+  declared "/declared"
+
+event client app_opened()
+
+component App
+  state slot_a = "assets/init_a.png"
+  state slot_b = "assets/init_b.png"
+  state dst_shown = "assets/dst_init.png"
+  on app_opened
+    open_carry_src
+  action open_carry_src
+    nav = push(nav, path("carry_src"))
+  action go_carry_dst
+    nav = push(nav, path("carry_dst"))
+  action pick_a(v: string)
+    slot_a = v
+  action pick_b(v: string)
+    slot_b = v
+  action noop(v: string)
+    slot_b = slot_b
+  action report_hero(v: string)
+    dst_shown = v
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "route_a"
+        DualPicker shown=slot_a option="assets/a_opt.png" pick=pick_a reset=noop
+      if e.name == "route_b"
+        DualPicker shown=slot_b option="assets/b_opt.png" pick=pick_b reset=pick_a
+      if e.name == "carry_src"
+        CarrySrcWrapper go_dst=go_carry_dst report=report_hero
+      if e.name == "carry_dst"
+        CarryDst shown=dst_shown go_dst=go_carry_dst report=report_hero presentation="custom"
+      if e.name == "declared"
+        DeclaredMedia
+
+component DualPicker
+  props
+    shown: string
+    option: string
+    pick: action(string)
+    reset: action(string)
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+      button id="pick_btn" press=pick(option)
+        text "Pick"
+      button id="reset_btn" press=reset("assets/reset_lit.png")
+        text "Reset"
+
+component CarrySrcWrapper
+  props
+    go_dst: action
+    report: action(string)
+  view
+    column width=390 height=844
+      CarrySrc go_dst=go_dst report=report
+
+component CarrySrc
+  props
+    go_dst: action
+    report: action(string)
+  state retained = "{src_init}"
+  state show_hero = false
+  view
+    column
+      PrivateHero initial="{priv_init}" shared-element="private"
+      if show_hero
+        Hero incoming=retained go_dst=go_dst report=report shared-element="hero"
+
+component PrivateHero transferable
+  props
+    initial: string
+  state secret = initial
+  view
+    column
+      image secret width=20 height=20
+
+component CarryDst
+  props
+    shown: string
+    go_dst: action
+    report: action(string)
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+      Hero incoming="assets/dst_hero_default.png" go_dst=go_dst report=report shared-element="hero"
+
+component Hero transferable
+  props
+    incoming: string
+    go_dst: action
+    report: action(string)
+  state carried = "assets/hero_init.png"
+  action latch_and_go
+    carried = incoming
+    go_dst()
+  view
+    column
+      button id="latch_btn" press=latch_and_go
+        text "Latch"
+      button id="report_btn" press=report(carried)
+        text "Report"
+
+component DeclaredMedia
+  view
+    column width=390 height=844
+      image "assets/a_opt.png"
+      image "assets/b_opt.png"
+      image "assets/reset_lit.png"
+      image "assets/src_v1.png"
+      image "assets/src_v2.png"
+      image "assets/private_v1.png"
+      image "assets/private_v2.png"
+      image "assets/dst_hero_default.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let assets: Vec<_> = [
+                "assets/init_a.png",
+                "assets/init_b.png",
+                "assets/dst_init.png",
+                "assets/a_opt.png",
+                "assets/b_opt.png",
+                "assets/reset_lit.png",
+                "assets/src_v1.png",
+                "assets/src_v2.png",
+                "assets/private_v1.png",
+                "assets/private_v2.png",
+                "assets/dst_hero_default.png",
+                "assets/hero_init.png",
+            ]
+            .iter()
+            .map(|&path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                bytes: 16,
+            })
+            .collect();
+            let (p, _, _) = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r11_fixes",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            p
+        };
+
+        let plan_v1 = make_plan("assets/src_v1.png", "assets/private_v1.png", 1);
+        let plan_v2 = make_plan("assets/src_v2.png", "assets/private_v2.png", 2);
+
+        // 1. Action-prop scoping: `route_a` must include `a_opt.png` and
+        //    `reset_lit.png` while EXCLUDING `b_opt.png`.
+        let route_a_names: std::collections::BTreeSet<String> = plan_v1
+            .screen_assets("route_a")
+            .expect("route_a assets")
+            .into_iter()
+            .map(|ord| plan_v1.tables().assets[ord as usize].name().to_owned())
+            .collect();
+        assert_eq!(
+            route_a_names,
+            std::collections::BTreeSet::from([
+                "System".to_owned(),
+                "assets/init_a.png".to_owned(),
+                "assets/a_opt.png".to_owned(),
+                "assets/reset_lit.png".to_owned(),
+            ]),
+            "route_a must scope DualPicker option prop to `pick` and exclude route_b's b_opt.png"
+        );
+
+        // 2. Transferable state through action argument (`report(carried)`).
+        let static_dst_names: std::collections::BTreeSet<String> = plan_v1
+            .screen_assets("carry_dst")
+            .expect("static carry_dst")
+            .into_iter()
+            .map(|ord| plan_v1.tables().assets[ord as usize].name().to_owned())
+            .collect();
+        assert!(
+            static_dst_names.contains("assets/src_v1.png"),
+            "transferable Hero.carried must flow through report(carried) into carry_dst; got {static_dst_names:?}"
+        );
+        assert!(
+            !static_dst_names.contains("assets/private_v1.png"),
+            "incompatible PrivateHero asset must not leak into carry_dst; got {static_dst_names:?}"
+        );
+
+        // 3. Wrapped 0-value-prop carry-source ancestor + incompatible
+        //    `PrivateHero` filtering across `Session::adopt` (preserving nested
+        //    elements so BOTH `CarrySrc.retained = src_v1.png` and
+        //    `PrivateHero.secret = private_v1.png` stay live after adopt!).
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let plan_v2_arc = Arc::new(plan_v2);
+        let mut pairs = Vec::new();
+        {
+            let old_t = plan_v1.tables();
+            let new_t = plan_v2_arc.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) =
+                    new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey { component: old_comp, element: u32::try_from(idx).unwrap() },
+                        ElementKey { component: new_comp, element: u32::try_from(idx).unwrap() },
+                    ));
+                }
+            }
+        }
+        let (mut session, _) = Session::open(&bytes_v1).expect("open v1");
+        session.delivery().unwrap().start("app_opened", 100).unwrap();
+        session.adopt(Arc::clone(&plan_v2_arc), &pairs).expect("adopt v2");
+
+        let live_dst_names: std::collections::BTreeSet<String> = session
+            .scene_screen_assets("carry_dst")
+            .expect("live carry_dst after adopt")
+            .into_iter()
+            .map(|ord| plan_v2_arc.tables().assets[ord as usize].name().to_owned())
+            .collect();
+        assert!(
+            live_dst_names.contains("assets/src_v1.png"),
+            "wrapped 0-value-prop CarrySrcWrapper -> CarrySrc retained live state must seed carry_dst after adopt; got {live_dst_names:?}"
+        );
+        assert!(
+            !live_dst_names.contains("assets/private_v1.png"),
+            "live mounted incompatible PrivateHero state must not leak into carry_dst; got {live_dst_names:?}"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_round12_forwarded_transferable_slot_chains_and_cross_screen_action_carry() {
+        let make_plan = |v_tag: &str, version: u32| {
+            let src = format!(
+                r#"
+routes nav
+  slot_src "/slot_src"
+  slot_dst "/slot_dst"
+  slot_other "/slot_other"
+  chain_a "/chain_a"
+  chain_b "/chain_b"
+  chain_c "/chain_c"
+  chain_unrelated "/chain_unrelated"
+  declared "/declared"
+
+event client open_slot_src()
+event client open_chain_a()
+
+component App
+  state c_shown = "assets/c_init.png"
+  on open_slot_src
+    go_slot_src
+  on open_chain_a
+    go_chain_a
+  action go_slot_src
+    nav = push(nav, path("slot_src"))
+  action go_chain_a
+    nav = push(nav, path("chain_a"))
+  action set_c(v: string)
+    c_shown = v
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "slot_src"
+        SharedSlotPage pic="assets/slot_src_{v_tag}.png"
+      if e.name == "slot_dst"
+        SharedSlotPage pic="assets/slot_dst.png" presentation="custom"
+      if e.name == "slot_other"
+        SlotOther
+      if e.name == "chain_a"
+        ChainA
+      if e.name == "chain_b"
+        ChainB report=set_c presentation="custom"
+      if e.name == "chain_c"
+        ChainC shown=c_shown
+      if e.name == "chain_unrelated"
+        ChainUnrelated
+      if e.name == "declared"
+        DeclaredMedia
+
+component Frame
+  slot
+  view
+    column
+      children
+
+component SlotHero transferable
+  slot
+  view
+    column
+      children
+
+component Wrapper
+  slot
+  view
+    column
+      SlotHero shared-element="slot-hero"
+        Frame
+          children
+
+component Photo
+  props
+    initial: string
+  state current = initial
+  view
+    column
+      image current width=40 height=40
+
+component OtherPhoto
+  props
+    initial: string
+  state current = initial
+  view
+    column
+      image current width=40 height=40
+
+component SharedSlotPage
+  props
+    pic: string
+  view
+    column width=390 height=844
+      Wrapper
+        Photo initial=pic
+
+component SlotOther
+  view
+    column width=390 height=844
+      Wrapper
+        OtherPhoto initial="assets/slot_other.png"
+
+component ChainHero transferable
+  props
+    initial: string
+    report: action(string)
+  state carried = initial
+  view
+    column
+      button id="report_btn" press=report(carried)
+        text "Report"
+
+component ChainHeroNoAction transferable
+  props
+    initial: string
+  state carried = initial
+  view
+    column
+      image carried width=20 height=20
+
+component ChainA
+  state ignored = ""
+  action unused_report(v: string)
+    ignored = v
+  view
+    column width=390 height=844
+      ChainHero initial="assets/chain_a_{v_tag}.png" report=unused_report shared-element="chain-key"
+
+component ChainB
+  props
+    report: action(string)
+  view
+    column width=390 height=844
+      ChainHero initial="assets/chain_b.png" report=report shared-element="chain-key"
+
+component ChainC
+  props
+    shown: string
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+
+component ChainUnrelated
+  state ignored = ""
+  action unused_report(v: string)
+    ignored = v
+  view
+    column width=390 height=844
+      ChainHero initial="assets/chain_unrelated.png" report=unused_report shared-element="other-key"
+
+component DeclaredMedia
+  view
+    column width=390 height=844
+      image "assets/slot_src_v1.png"
+      image "assets/slot_src_v2.png"
+      image "assets/slot_dst.png"
+      image "assets/slot_other.png"
+      image "assets/chain_a_v1.png"
+      image "assets/chain_a_v2.png"
+      image "assets/chain_b.png"
+      image "assets/chain_unrelated.png"
+      image "assets/c_init.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let assets: Vec<_> = [
+                "assets/slot_src_v1.png",
+                "assets/slot_src_v2.png",
+                "assets/slot_dst.png",
+                "assets/slot_other.png",
+                "assets/chain_a_v1.png",
+                "assets/chain_a_v2.png",
+                "assets/chain_b.png",
+                "assets/chain_unrelated.png",
+                "assets/c_init.png",
+            ]
+            .iter()
+            .map(|&path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                bytes: 16,
+            })
+            .collect();
+            let (p, _, _) = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r12_fixes",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            p
+        };
+
+        let plan_v1 = make_plan("v1", 1);
+        let plan_v2 = make_plan("v2", 2);
+        let make_pairs = |old_p: &primer_plan::Plan, new_p: &primer_plan::Plan| {
+            let mut pairs = Vec::new();
+            let old_t = old_p.tables();
+            let new_t = new_p.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) =
+                    new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey { component: old_comp, element: u32::try_from(idx).unwrap() },
+                        ElementKey { component: new_comp, element: u32::try_from(idx).unwrap() },
+                    ));
+                }
+            }
+            pairs
+        };
+
+        // 1. Static Finding #1: Forwarded slot chain `Wrapper { Photo } -> SlotHero { Frame { children } }`
+        //    must carry `slot_src_v1.png` into `slot_dst`, while excluding incompatible `slot_other.png`.
+        let slot_dst_static: std::collections::BTreeSet<String> = plan_v1
+            .screen_assets("slot_dst")
+            .expect("slot_dst static")
+            .into_iter()
+            .map(|ord| plan_v1.tables().assets[ord as usize].name().to_owned())
+            .collect();
+        assert!(
+            slot_dst_static.contains("assets/slot_src_v1.png"),
+            "forwarded slot chain must carry SlotSrc's Photo state into SlotDst; got {slot_dst_static:?}"
+        );
+        assert!(
+            slot_dst_static.contains("assets/slot_dst.png"),
+            "slot_dst must include its own Photo asset; got {slot_dst_static:?}"
+        );
+        assert!(
+            !slot_dst_static.contains("assets/slot_other.png"),
+            "incompatible OtherPhoto slot must not leak into SlotDst; got {slot_dst_static:?}"
+        );
+
+        // 2. Live Finding #1: Retained live Photo state inside `Wrapper { Photo }`
+        //    across `Session::adopt` must seed `slot_dst` (via updated `next_ext`).
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let plan_v2_arc = Arc::new(plan_v2);
+        let pairs = make_pairs(&plan_v1, &plan_v2_arc);
+        let (mut session_slot, _) = Session::open(&bytes_v1).expect("open slot v1");
+        session_slot.delivery().unwrap().start("open_slot_src", 100).unwrap();
+        session_slot.adopt(Arc::clone(&plan_v2_arc), &pairs).expect("adopt slot v2");
+        let slot_dst_live: std::collections::BTreeSet<String> = session_slot
+            .scene_screen_assets("slot_dst")
+            .expect("slot_dst live")
+            .into_iter()
+            .map(|ord| plan_v2_arc.tables().assets[ord as usize].name().to_owned())
+            .collect();
+        assert!(
+            slot_dst_live.contains("assets/slot_src_v1.png"),
+            "live retained Photo own state inside forwarded Wrapper->SlotHero->Frame->Photo must seed slot_dst after adopt; got {slot_dst_live:?}"
+        );
+        assert!(
+            !slot_dst_live.contains("assets/slot_other.png"),
+            "live slot_dst must exclude incompatible slot_other.png; got {slot_dst_live:?}"
+        );
+
+        // 3. Static Finding #2: Cross-screen transferable state A -> B -> C through root action
+        //    (`ChainA` carries `ChainHero` to `ChainB`, `ChainB` reports to `set_c`, `ChainC` reads `c_shown`).
+        let chain_c_static: std::collections::BTreeSet<String> = plan_v1
+            .screen_assets("chain_c")
+            .expect("chain_c static")
+            .into_iter()
+            .map(|ord| plan_v1.tables().assets[ord as usize].name().to_owned())
+            .collect();
+        assert!(
+            chain_c_static.contains("assets/chain_a_v1.png"),
+            "cross-screen transferable carry A->B->C must propagate ChainA asset into ChainC; got {chain_c_static:?}"
+        );
+        assert!(
+            chain_c_static.contains("assets/chain_b.png"),
+            "ChainB's own asset must propagate into ChainC; got {chain_c_static:?}"
+        );
+        assert!(
+            !chain_c_static.contains("assets/chain_unrelated.png"),
+            "unrelated shared-element key on ChainUnrelated must not leak into ChainC; got {chain_c_static:?}"
+        );
+
+        // 4. Live Finding #2: Retained live ChainHero state on ChainA across `Session::adopt`
+        //    must flow through ChainB's `set_c` into `chain_c`.
+        let (mut session_chain, _) = Session::open(&bytes_v1).expect("open chain v1");
+        session_chain.delivery().unwrap().start("open_chain_a", 100).unwrap();
+        session_chain.adopt(Arc::clone(&plan_v2_arc), &pairs).expect("adopt chain v2");
+        let chain_c_live: std::collections::BTreeSet<String> = session_chain
+            .scene_screen_assets("chain_c")
+            .expect("chain_c live")
+            .into_iter()
+            .map(|ord| plan_v2_arc.tables().assets[ord as usize].name().to_owned())
+            .collect();
+        assert!(
+            chain_c_live.contains("assets/chain_a_v1.png"),
+            "live retained ChainHero state on ChainA must propagate through ChainB's action into ChainC after adopt; got {chain_c_live:?}"
+        );
+        assert!(
+            !chain_c_live.contains("assets/chain_unrelated.png"),
+            "live ChainC must exclude unrelated shared-element key; got {chain_c_live:?}"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_round13_nested_transferable_ancestor_and_instance_scoped_live_action() {
+        let make_plan = |outer_init: &str, version: u32| {
+            let src = format!(
+                r#"
+routes nav
+  nested_src "/nested_src"
+  nested_dst "/nested_dst"
+  two_pickers "/two_pickers"
+  picker_dst "/picker_dst"
+  declared "/declared"
+
+event client open_nested_src()
+event client open_two_pickers()
+
+component App
+  state picked_dst = "assets/dst_init.png"
+  state picked_other = "assets/other_init.png"
+  on open_nested_src
+    go_nested_src
+  on open_two_pickers
+    go_two_pickers
+  action go_nested_src
+    nav = push(nav, path("nested_src"))
+  action go_two_pickers
+    nav = push(nav, path("two_pickers"))
+  action set_dst(v: string)
+    picked_dst = v
+  action set_other(v: string)
+    picked_other = v
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "nested_src"
+        NestedSrc
+      if e.name == "nested_dst"
+        NestedDst presentation="custom"
+      if e.name == "two_pickers"
+        TwoPickers set_a=set_dst set_b=set_other
+      if e.name == "picker_dst"
+        PickerDst shown=picked_dst
+      if e.name == "declared"
+        DeclaredMedia
+
+component OuterTransferable transferable
+  state outer_img = "{outer_init}"
+  view
+    column
+      InnerHero incoming=outer_img shared-element="inner-hero"
+
+component InnerHero transferable
+  props
+    incoming: string
+  state carried = incoming
+  view
+    column
+      image carried width=40 height=40
+
+component NestedSrc
+  view
+    column width=390 height=844
+      OuterTransferable shared-element="outer-only"
+
+component NestedDst
+  view
+    column width=390 height=844
+      InnerHero incoming="assets/dst_hero.png" shared-element="inner-hero"
+
+component LivePicker
+  props
+    initial: string
+    pick: action(string)
+  state value = initial
+  view
+    column
+      button id="pick_btn" press=pick(value)
+        text "Pick"
+
+component PassiveForwardee
+  props
+    choose: action
+  view
+    column
+      text "Passive"
+
+component TwoPickers
+  props
+    set_a: action(string)
+    set_b: action(string)
+  view
+    column width=390 height=844
+      LivePicker initial="assets/picker_a.png" pick=set_a
+      LivePicker initial="assets/picker_b.png" pick=set_b
+      PassiveForwardee choose=set_a("assets/unused_fwd.png")
+
+component PickerDst
+  props
+    shown: string
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+
+component DeclaredMedia
+  view
+    column width=390 height=844
+      image "assets/outer_v1.png"
+      image "assets/outer_v2.png"
+      image "assets/dst_hero.png"
+      image "assets/dst_init.png"
+      image "assets/other_init.png"
+      image "assets/picker_a.png"
+      image "assets/picker_b.png"
+      image "assets/unused_fwd.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let assets: Vec<_> = [
+                "assets/outer_v1.png",
+                "assets/outer_v2.png",
+                "assets/dst_hero.png",
+                "assets/dst_init.png",
+                "assets/other_init.png",
+                "assets/picker_a.png",
+                "assets/picker_b.png",
+                "assets/unused_fwd.png",
+            ]
+            .iter()
+            .map(|&path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                bytes: 16,
+            })
+            .collect();
+            let (p, _, _) = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r13_fixes",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            p
+        };
+
+        let plan_v1 = make_plan("assets/outer_v1.png", 1);
+        let plan_v2 = make_plan("assets/outer_v2.png", 2);
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let plan_v2_arc = Arc::new(plan_v2);
+        let mut pairs = Vec::new();
+        {
+            let old_t = plan_v1.tables();
+            let new_t = plan_v2_arc.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) =
+                    new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey { component: old_comp, element: u32::try_from(idx).unwrap() },
+                        ElementKey { component: new_comp, element: u32::try_from(idx).unwrap() },
+                    ));
+                }
+            }
+        }
+
+        // Finding #1 (Round 12): Nested transferable `OuterTransferable` -> `InnerHero`
+        // preserves `OuterTransferable`'s retained live state across `Session::adopt` even
+        // though `OuterTransferable`'s own arm is not compatible with `nested_dst`.
+        let (mut session_nested, _) = Session::open(&bytes_v1).expect("open nested v1");
+        session_nested
+            .delivery()
+            .unwrap()
+            .start("open_nested_src", 100)
+            .unwrap();
+        session_nested
+            .adopt(Arc::clone(&plan_v2_arc), &pairs)
+            .expect("adopt nested v2");
+        let nested_dst_names: std::collections::BTreeSet<String> = session_nested
+            .scene_screen_assets("nested_dst")
+            .expect("nested_dst live")
+            .into_iter()
+            .map(|ord| plan_v2_arc.tables().assets[ord as usize].name().to_owned())
+            .collect();
+        assert!(
+            nested_dst_names.contains("assets/outer_v1.png"),
+            "nested transferable ancestor live state must seed carry-mode prop evaluation after adopt; got {nested_dst_names:?}"
+        );
+
+        // Findings #2 & #3 (Round 12): Two live `LivePicker` instances mounted in the
+        // same view with different callbacks (`set_dst` vs `set_other`), plus an unused
+        // forwarded `PassiveForwardee`: `picker_dst` must include `picker_a.png` while
+        // EXCLUDING both `picker_b.png` (wrong mounted instance!) and `unused_fwd.png`!
+        let (mut session_pickers, _) = Session::open(&bytes_v1).expect("open pickers v1");
+        session_pickers
+            .delivery()
+            .unwrap()
+            .start("open_two_pickers", 100)
+            .unwrap();
+        let picker_dst_names: std::collections::BTreeSet<String> = session_pickers
+            .scene_screen_assets("picker_dst")
+            .expect("picker_dst live")
+            .into_iter()
+            .map(|ord| plan_v1.tables().assets[ord as usize].name().to_owned())
+            .collect();
+        assert!(
+            picker_dst_names.contains("assets/picker_a.png"),
+            "live mounted LivePicker bound to set_dst must seed picker_dst; got {picker_dst_names:?}"
+        );
+        assert!(
+            !picker_dst_names.contains("assets/picker_b.png"),
+            "sibling LivePicker mounted on a different arm bound to set_other must NOT leak into picker_dst; got {picker_dst_names:?}"
+        );
+        assert!(
+            !picker_dst_names.contains("assets/unused_fwd.png"),
+            "unused forwarded action prop on PassiveForwardee must NOT leak into picker_dst; got {picker_dst_names:?}"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_round14_forwarded_slot_carry_key_isolation_and_unkeyed_exclusions() {
+        let src = r#"
+routes nav
+  slot_a "/slot_a"
+  slot_b "/slot_b"
+  slot_c "/slot_c"
+  iso_a "/iso_a"
+  iso_b "/iso_b"
+  iso_c "/iso_c"
+  unkeyed_a "/unkeyed_a"
+  unkeyed_b "/unkeyed_b"
+  unkeyed_c "/unkeyed_c"
+  dyn_a "/dyn_a"
+  dyn_b "/dyn_b"
+  dyn_c "/dyn_c"
+  declared "/declared"
+
+event client open_slot_a()
+event client go_slot_b()
+
+component App
+  state slot_chosen = "assets/slot_c_init.png"
+  state iso_chosen = "assets/iso_c_init.png"
+  state unkeyed_chosen = "assets/unkeyed_c_init.png"
+  state dyn_chosen = "assets/dyn_c_init.png"
+  state dyn_key = "dyn-k"
+  on open_slot_a
+    go_slot_a
+  on go_slot_b
+    go_slot_b_act
+  action go_slot_a
+    nav = push(nav, path("slot_a"))
+  action go_slot_b_act
+    nav = push(nav, path("slot_b"))
+  action set_slot_chosen(v: string)
+    slot_chosen = v
+  action set_iso_chosen(v: string)
+    iso_chosen = v
+  action set_unkeyed_chosen(v: string)
+    unkeyed_chosen = v
+  action set_dyn_chosen(v: string)
+    dyn_chosen = v
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "slot_a"
+        SlotPage initial="assets/slot_a.png" report=set_slot_chosen
+      if e.name == "slot_b"
+        SlotPage initial="assets/slot_b.png" report=set_slot_chosen presentation="custom"
+      if e.name == "slot_c"
+        DisplayRoute img=slot_chosen
+      if e.name == "iso_a"
+        IsoSrcA
+      if e.name == "iso_b"
+        IsoSrcB report=set_iso_chosen
+      if e.name == "iso_c"
+        IsoDstC chosen=iso_chosen
+      if e.name == "unkeyed_a"
+        UnkeyedSrcA
+      if e.name == "unkeyed_b"
+        UnkeyedMidB report=set_unkeyed_chosen
+      if e.name == "unkeyed_c"
+        DisplayRoute img=unkeyed_chosen
+      if e.name == "dyn_a"
+        DynSrcA k=dyn_key
+      if e.name == "dyn_b"
+        DynMidB report=set_dyn_chosen
+      if e.name == "dyn_c"
+        DisplayRoute img=dyn_chosen
+      if e.name == "declared"
+        DeclaredR14
+
+component Frame
+  slot
+  view
+    column
+      children
+
+component SlotHero transferable
+  slot
+  view
+    column
+      children
+
+component ForwardWrapper
+  slot
+  view
+    Frame
+      SlotHero shared-element="slot-hero"
+        children
+
+component SlotPhoto
+  props
+    initial: string
+    report: action(string)
+  state current = initial
+  view
+    column
+      button id="report_slot" press=report(current)
+        text "Report"
+
+component SlotPage
+  props
+    initial: string
+    report: action(string)
+  view
+    column width=390 height=844
+      ForwardWrapper
+        SlotPhoto initial=initial report=report
+
+component DualPhoto transferable
+  props
+    display_init: string
+    pick_init: string
+    on_pick: action(string)
+  state current = display_init
+  state picked = pick_init
+  view
+    column
+      image current width=40 height=40
+      button id="pick_dual" press=on_pick(picked)
+        text "Pick"
+
+component NoopSink
+  props
+    on_pick: action(string)
+  view
+    column
+      text "noop"
+
+component IsoSrcA
+  view
+    column width=390 height=844
+      DualPhoto display_init="assets/iso_disp_src.png" pick_init="assets/iso_disp_unreported.png" on_pick=noop_local shared-element="disp-key"
+      DualPhoto display_init="assets/iso_act_src_disp.png" pick_init="assets/iso_act_src_pick.png" on_pick=noop_local shared-element="act-key"
+  action noop_local(v: string)
+    text_sink = v
+  state text_sink = ""
+
+component IsoSrcB
+  props
+    report: action(string)
+  view
+    column width=390 height=844
+      DualPhoto display_init="assets/iso_act_b_disp.png" pick_init="assets/iso_act_b_pick.png" on_pick=report shared-element="act-key"
+
+component IsoDstC
+  props
+    chosen: string
+  state sink = ""
+  action noop_c(v: string)
+    sink = v
+  view
+    column width=390 height=844
+      DualPhoto display_init="assets/iso_disp_c.png" pick_init="assets/iso_disp_c_unreported.png" on_pick=noop_c shared-element="disp-key"
+      image chosen width=40 height=40
+
+component KeyedOrNot transferable
+  props
+    init: string
+    report: action(string)
+  state img = init
+  view
+    column
+      button id="send_k" press=report(img)
+        text "Send"
+
+component UnkeyedSrcA
+  state sink = ""
+  action noop(v: string)
+    sink = v
+  view
+    column width=390 height=844
+      KeyedOrNot init="assets/unkeyed_src_k1.png" report=noop shared-element="uk-1"
+      KeyedOrNot init="assets/unkeyed_src_k2.png" report=noop shared-element="uk-2"
+
+component UnkeyedMidB
+  props
+    report: action(string)
+  view
+    column width=390 height=844
+      KeyedOrNot init="assets/unkeyed_b_local.png" report=report
+
+component DropChildren
+  slot
+  view
+    column
+      text "discards children"
+
+component DynHero transferable
+  props
+    init: string
+    report: action(string)
+  state img = init
+  view
+    column
+      button id="send_d" press=report(img)
+        text "Send"
+
+component DynSrcA
+  props
+    k: string
+  state sink = ""
+  action noop(v: string)
+    sink = v
+  view
+    column width=390 height=844
+      DynHero init="assets/dyn_match.png" report=noop shared-element="k-match"
+      DynHero init="assets/dyn_other.png" report=noop shared-element="k-other"
+      DropChildren
+        DynHero init="assets/dyn_dead.png" report=noop shared-element=k
+
+component DynMidB
+  props
+    report: action(string)
+  view
+    column width=390 height=844
+      DynHero init="assets/dyn_b_local.png" report=report shared-element="k-match"
+
+component DisplayRoute
+  props
+    img: string
+  view
+    column width=390 height=844
+      image img width=40 height=40
+
+component DeclaredR14
+  view
+    column width=390 height=844
+      image "assets/slot_a.png"
+      image "assets/slot_b.png"
+      image "assets/slot_c_init.png"
+      image "assets/iso_c_init.png"
+      image "assets/iso_disp_src.png"
+      image "assets/iso_disp_unreported.png"
+      image "assets/iso_act_src_disp.png"
+      image "assets/iso_act_src_pick.png"
+      image "assets/iso_act_b_disp.png"
+      image "assets/iso_act_b_pick.png"
+      image "assets/iso_disp_c.png"
+      image "assets/iso_disp_c_unreported.png"
+      image "assets/unkeyed_c_init.png"
+      image "assets/unkeyed_src_k1.png"
+      image "assets/unkeyed_src_k2.png"
+      image "assets/unkeyed_b_local.png"
+      image "assets/dyn_c_init.png"
+      image "assets/dyn_match.png"
+      image "assets/dyn_other.png"
+      image "assets/dyn_dead.png"
+      image "assets/dyn_b_local.png"
+"#;
+        let files = [("main.pr", src)];
+        let asset_paths = [
+            "assets/slot_a.png",
+            "assets/slot_b.png",
+            "assets/slot_c_init.png",
+            "assets/iso_c_init.png",
+            "assets/iso_disp_src.png",
+            "assets/iso_disp_unreported.png",
+            "assets/iso_act_src_disp.png",
+            "assets/iso_act_src_pick.png",
+            "assets/iso_act_b_disp.png",
+            "assets/iso_act_b_pick.png",
+            "assets/iso_disp_c.png",
+            "assets/iso_disp_c_unreported.png",
+            "assets/unkeyed_c_init.png",
+            "assets/unkeyed_src_k1.png",
+            "assets/unkeyed_src_k2.png",
+            "assets/unkeyed_b_local.png",
+            "assets/dyn_c_init.png",
+            "assets/dyn_match.png",
+            "assets/dyn_other.png",
+            "assets/dyn_dead.png",
+            "assets/dyn_b_local.png",
+        ];
+        let assets: Vec<_> = asset_paths
+            .iter()
+            .map(|&path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                bytes: 16,
+            })
+            .collect();
+        let (plan, _, _) = primer_compile::compile_with_scene_in(
+            &files,
+            &assets,
+            &[],
+            "main",
+            &primer_compile::Header {
+                app: "app",
+                experience: "r14_fixes",
+                version: 1,
+            },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let bytes = primer_plan::encode_plan(plan.tables()).expect("encode r14");
+        let names_of = |ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| plan.tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Finding #1 (P1): Forwarded slot fill `Frame { SlotHero shared-element="slot-hero" { children } }`
+        // must carry `slot_a.png` into `slot_c` in BOTH static and live queries!
+        let slot_c_static = names_of(plan.screen_assets("slot_c").expect("slot_c static"));
+        assert!(
+            slot_c_static.contains("assets/slot_a.png")
+                && slot_c_static.contains("assets/slot_b.png")
+                && slot_c_static.contains("assets/slot_c_init.png"),
+            "Finding #1 static: slot_c must include carried slot_a.png through Frame -> SlotHero; got {slot_c_static:?}"
+        );
+        let (mut session, _) = Session::open(&bytes).expect("open r14");
+        session.delivery().unwrap().start("open_slot_a", 100).unwrap();
+        let slot_c_live_before = names_of(session.scene_screen_assets("slot_c").expect("slot_c live before"));
+        assert!(
+            slot_c_live_before.contains("assets/slot_a.png"),
+            "Finding #1 live: slot_c must include carried slot_a.png through Frame -> SlotHero; got {slot_c_live_before:?}"
+        );
+
+        // Finding #2 (P2): `iso_c` displays `DualPhoto` under "disp-key" (`current`) AND reads
+        // root slot `iso_chosen` updated by `DualPhoto` under "act-key" (`picked`).
+        // Must NOT merge the two keys or leak unreported candidates!
+        let iso_c = names_of(plan.screen_assets("iso_c").expect("iso_c"));
+        assert!(
+            iso_c.contains("assets/iso_disp_c.png")
+                && iso_c.contains("assets/iso_disp_src.png")
+                && iso_c.contains("assets/iso_act_b_pick.png")
+                && iso_c.contains("assets/iso_act_src_pick.png")
+                && iso_c.contains("assets/iso_c_init.png"),
+            "Finding #2: iso_c must include display-key current and action-key picked sources; got {iso_c:?}"
+        );
+        assert!(
+            !iso_c.contains("assets/iso_act_src_disp.png")
+                && !iso_c.contains("assets/iso_act_b_disp.png")
+                && !iso_c.contains("assets/iso_disp_unreported.png")
+                && !iso_c.contains("assets/iso_disp_c_unreported.png"),
+            "Finding #2: iso_c must isolate display-key and action-key carry domains; got {iso_c:?}"
+        );
+
+        // Finding #3 (P2): Unkeyed `KeyedOrNot` on `unkeyed_b` must NOT receive keyed carry
+        // sources from `unkeyed_a`!
+        let unkeyed_c = names_of(plan.screen_assets("unkeyed_c").expect("unkeyed_c"));
+        assert!(
+            unkeyed_c.contains("assets/unkeyed_b_local.png")
+                && unkeyed_c.contains("assets/unkeyed_c_init.png"),
+            "Finding #3: unkeyed_c must keep local and init images; got {unkeyed_c:?}"
+        );
+        assert!(
+            !unkeyed_c.contains("assets/unkeyed_src_k1.png")
+                && !unkeyed_c.contains("assets/unkeyed_src_k2.png"),
+            "Finding #3: unkeyed action caller must exclude keyed carry sources; got {unkeyed_c:?}"
+        );
+
+        // Finding #4 (P2): Unreachable dynamically-keyed `DynHero` inside `DropChildren` (which
+        // never renders `children`) must NOT cause `dyn_c` to merge unrelated key "k-other"!
+        let dyn_c = names_of(plan.screen_assets("dyn_c").expect("dyn_c"));
+        assert!(
+            dyn_c.contains("assets/dyn_match.png")
+                && dyn_c.contains("assets/dyn_b_local.png")
+                && dyn_c.contains("assets/dyn_c_init.png"),
+            "Finding #4: dyn_c must include matching static key k-match; got {dyn_c:?}"
+        );
+        assert!(
+            !dyn_c.contains("assets/dyn_other.png") && !dyn_c.contains("assets/dyn_dead.png"),
+            "Finding #4: unreachable dynamic key inside DropChildren must not merge unrelated static keys; got {dyn_c:?}"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_round15_comp_action_context_caller_mount_scope_and_dead_roots() {
+        let src = r#"
+routes nav
+  view_a "/view_a"
+  view_b "/view_b"
+  page_a "/page_a"
+  page_b "/page_b"
+  wrap_home "/wrap_home"
+  wrap_other "/wrap_other"
+  wrap_src "/wrap_src"
+  dead_live "/dead_live"
+  declared "/declared"
+
+event client start_r15()
+
+component App
+  state slot_a = "assets/init_a.png"
+  state slot_b = "assets/init_b.png"
+
+  on start_r15
+    open_home
+
+  action open_home
+    nav = push(nav, path("view_a"))
+  action set_a(v: string)
+    slot_a = v
+  action set_b(v: string)
+    slot_b = v
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "view_a"
+        ShowImg img=slot_a
+      if e.name == "view_b"
+        ShowImg img=slot_b
+      if e.name == "page_a"
+        SharedPage img="assets/from_a.png" report=set_a
+      if e.name == "page_b"
+        SharedPage img="assets/from_b.png" report=set_b
+      if e.name == "wrap_home"
+        WrapHome
+      if e.name == "wrap_other"
+        WrapOther
+      if e.name == "wrap_src"
+        WrapSrc
+      if e.name == "dead_live"
+        LiveDeadCheck
+      if e.name == "declared"
+        DeclaredR15
+
+component ShowImg
+  props
+    img: string
+  view
+    column width=390 height=844
+      image img width=40 height=40
+
+component Picker
+  props
+    img: string
+    pick: action(string)
+  view
+    column
+      button id="pick_btn" press=pick(img)
+        text "Pick"
+
+component SharedPage
+  props
+    img: string
+    report: action(string)
+  state picked = "assets/page_init.png"
+  action choose(v: string)
+    picked = v
+  view
+    column width=390 height=844
+      image picked width=40 height=40
+      Picker img=img pick=choose
+      button id="report_btn" press=report(picked)
+        text "Report"
+
+component CarryLeaf transferable
+  props
+    init: string
+    report: action(string)
+  state img = init
+  view
+    column
+      button id="send_leaf" press=report(img)
+        text "Send"
+
+component WrapHost transferable
+  props
+    leaf_img: string
+  state shown = "assets/wrap_init.png"
+  action accept(v: string)
+    shown = v
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+      CarryLeaf init=leaf_img report=accept
+
+component WrapHome
+  view
+    column width=390 height=844
+      WrapHost leaf_img="assets/home_leaf.png"
+
+component WrapOther
+  view
+    column width=390 height=844
+      WrapHost leaf_img="assets/other_leaf.png" shared-element="wrap-key"
+
+component WrapSrc
+  view
+    column width=390 height=844
+      WrapHost leaf_img="assets/src_leaf.png" shared-element="wrap-key"
+
+component DeadCard transferable
+  props
+    init: string
+  state img = init
+  view
+    column
+      image img width=40 height=40
+
+component LiveDeadCheck
+  view
+    column width=390 height=844
+      DeadCard init="assets/live_card.png" shared-element="dead-key"
+
+component UnreferencedDeadRoot
+  view
+    column width=390 height=844
+      DeadCard init="assets/dead_only.png" shared-element="dead-key"
+
+component DeclaredR15
+  view
+    column width=390 height=844
+      image "assets/init_a.png"
+      image "assets/init_b.png"
+      image "assets/page_init.png"
+      image "assets/from_a.png"
+      image "assets/from_b.png"
+      image "assets/wrap_init.png"
+      image "assets/home_leaf.png"
+      image "assets/other_leaf.png"
+      image "assets/src_leaf.png"
+      image "assets/live_card.png"
+      image "assets/dead_only.png"
+"#;
+        let files = [("main.pr", src)];
+        let asset_paths = [
+            "assets/init_a.png",
+            "assets/init_b.png",
+            "assets/page_init.png",
+            "assets/from_a.png",
+            "assets/from_b.png",
+            "assets/wrap_init.png",
+            "assets/home_leaf.png",
+            "assets/other_leaf.png",
+            "assets/src_leaf.png",
+            "assets/live_card.png",
+            "assets/dead_only.png",
+        ];
+        let assets: Vec<_> = asset_paths
+            .iter()
+            .map(|&path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                bytes: 16,
+            })
+            .collect();
+        let (plan, _, _) = primer_compile::compile_with_scene_in(
+            &files,
+            &assets,
+            &[],
+            "main",
+            &primer_compile::Header {
+                app: "app",
+                experience: "r15_fixes",
+                version: 1,
+            },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let names_of = |ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| plan.tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Finding #1 (P2): SharedPage passes `choose` to Picker and reports `picked` to
+        // distinct root actions (`set_a` on `page_a`, `set_b` on `page_b`). Caller context
+        // must be preserved across component action arguments with zero cross-route leakage!
+        let view_a = names_of(plan.screen_assets("view_a").expect("view_a"));
+        assert!(
+            view_a.contains("assets/init_a.png")
+                && view_a.contains("assets/page_init.png")
+                && view_a.contains("assets/from_a.png"),
+            "Finding #1: view_a must include init_a, page_init, and from_a; got {view_a:?}"
+        );
+        assert!(
+            !view_a.contains("assets/from_b.png") && !view_a.contains("assets/init_b.png"),
+            "Finding #1: view_a must not leak route B's Picker image through SharedPage.choose; got {view_a:?}"
+        );
+
+        let view_b = names_of(plan.screen_assets("view_b").expect("view_b"));
+        assert!(
+            view_b.contains("assets/init_b.png")
+                && view_b.contains("assets/page_init.png")
+                && view_b.contains("assets/from_b.png"),
+            "Finding #1: view_b must include init_b, page_init, and from_b; got {view_b:?}"
+        );
+        assert!(
+            !view_b.contains("assets/from_a.png") && !view_b.contains("assets/init_a.png"),
+            "Finding #1: view_b must not leak route A's Picker image through SharedPage.choose; got {view_b:?}"
+        );
+
+        let page_a = names_of(plan.screen_assets("page_a").expect("page_a"));
+        assert!(
+            page_a.contains("assets/page_init.png") && page_a.contains("assets/from_a.png"),
+            "Finding #1: page_a must include page_init and from_a; got {page_a:?}"
+        );
+        assert!(
+            !page_a.contains("assets/from_b.png"),
+            "Finding #1: page_a must exclude page_b's Picker image; got {page_a:?}"
+        );
+
+        // Finding #2 (P2): Unkeyed WrapHost on `wrap_home` calls WrapHost.accept from
+        // CarryLeaf. Enclosing shared-element search must restrict upward climb to
+        // `wrap_home`'s own mounts and NOT pull keyed mounts from `wrap_other` / `wrap_src`!
+        let wrap_home = names_of(plan.screen_assets("wrap_home").expect("wrap_home"));
+        assert!(
+            wrap_home.contains("assets/wrap_init.png") && wrap_home.contains("assets/home_leaf.png"),
+            "Finding #2: wrap_home must include wrap_init and home_leaf; got {wrap_home:?}"
+        );
+        assert!(
+            !wrap_home.contains("assets/other_leaf.png") && !wrap_home.contains("assets/src_leaf.png"),
+            "Finding #2: unkeyed wrap_home must not pull keyed wrap_other/wrap_src carry images; got {wrap_home:?}"
+        );
+
+        let wrap_other = names_of(plan.screen_assets("wrap_other").expect("wrap_other"));
+        assert!(
+            wrap_other.contains("assets/wrap_init.png")
+                && wrap_other.contains("assets/other_leaf.png")
+                && wrap_other.contains("assets/src_leaf.png"),
+            "Finding #2: keyed wrap_other must still include carried src_leaf; got {wrap_other:?}"
+        );
+        assert!(
+            !wrap_other.contains("assets/home_leaf.png"),
+            "Finding #2: keyed wrap_other must exclude unkeyed wrap_home's home_leaf; got {wrap_other:?}"
+        );
+
+        // Finding #3 (P2): UnreferencedDeadRoot is not a route and not mounted anywhere in
+        // this routed plan, so its matching shared-element="dead-key" mount must be excluded!
+        let dead_live = names_of(plan.screen_assets("dead_live").expect("dead_live"));
+        assert!(
+            dead_live.contains("assets/live_card.png"),
+            "Finding #3: dead_live must include live_card; got {dead_live:?}"
+        );
+        assert!(
+            !dead_live.contains("assets/dead_only.png"),
+            "Finding #3: unreferenced dead component root must not leak into route carry analysis; got {dead_live:?}"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_round16_component_query_carry_and_live_action_isolation() {
+        let src = r#"
+routes nav
+  carry_a "/carry_a"
+  carry_b "/carry_b"
+  carry_c "/carry_c"
+  live_a "/live_a"
+  live_b "/live_b"
+  declared "/declared"
+
+event client open_live_a()
+
+component App
+  on open_live_a
+    go_live_a
+
+  action go_live_a
+    nav = push(nav, path("live_a"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "carry_a"
+        CarryPageA
+      if e.name == "carry_b"
+        CarryPageB
+      if e.name == "carry_c"
+        CarryPageC
+      if e.name == "live_a"
+        LivePageA
+      if e.name == "live_b"
+        LivePageB
+      if e.name == "declared"
+        DeclaredR16
+
+component CarryPicker transferable
+  props
+    init: string
+    pick: action(string)
+  state img = init
+  view
+    column
+      button id="cp_btn" press=pick(img)
+        text "Pick"
+
+component CarryParent transferable
+  props
+    leaf_img: string
+  state shown = "assets/cp_init.png"
+  action accept(v: string)
+    shown = v
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+      CarryPicker init=leaf_img pick=accept
+
+component CarryPageA
+  view
+    column width=390 height=844
+      CarryParent leaf_img="assets/cp_a.png" shared-element="cp-key"
+
+component CarryPageB
+  view
+    column width=390 height=844
+      CarryParent leaf_img="assets/cp_b.png"
+
+component CarryPageC
+  view
+    column width=390 height=844
+      CarryParent leaf_img="assets/cp_c.png" shared-element="cp-key"
+
+component LivePicker
+  props
+    init: string
+    pick: action(string)
+  state img = init
+  view
+    column
+      button id="lp_btn" press=pick(img)
+        text "Pick"
+
+component LiveParent
+  props
+    leaf_img: string
+  state shown = "assets/lp_init.png"
+  action accept(v: string)
+    shown = v
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+      LivePicker init=leaf_img pick=accept
+
+component LivePageA
+  view
+    column width=390 height=844
+      LiveParent leaf_img="assets/lp_a.png"
+
+component LivePageB
+  view
+    column width=390 height=844
+      LiveParent leaf_img="assets/lp_b.png"
+
+component DeclaredR16
+  view
+    column width=390 height=844
+      image "assets/cp_init.png"
+      image "assets/cp_a.png"
+      image "assets/cp_b.png"
+      image "assets/cp_c.png"
+      image "assets/lp_init.png"
+      image "assets/lp_a.png"
+      image "assets/lp_b.png"
+"#;
+        let files = [("main.pr", src)];
+        let asset_paths = [
+            "assets/cp_init.png",
+            "assets/cp_a.png",
+            "assets/cp_b.png",
+            "assets/cp_c.png",
+            "assets/lp_init.png",
+            "assets/lp_a.png",
+            "assets/lp_b.png",
+        ];
+        let assets: Vec<_> = asset_paths
+            .iter()
+            .map(|&path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture { width: 10, height: 10 },
+                bytes: 16,
+            })
+            .collect();
+        let (plan, _, _) = primer_compile::compile_with_scene_in(
+            &files,
+            &assets,
+            &[],
+            "main",
+            &primer_compile::Header {
+                app: "app",
+                experience: "r16_fixes",
+                version: 1,
+            },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let bytes = primer_plan::encode_plan(plan.tables()).expect("encode r16");
+        let names_of = |ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| plan.tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Finding #2 (P2): Component query `CarryPageB` (which mounts CarryParent unkeyed)
+        // must NOT pull in keyed CarryPageA / CarryPageC carry sources, matching route `carry_b`.
+        let route_b = names_of(plan.screen_assets("carry_b").expect("carry_b"));
+        let comp_b = names_of(plan.screen_assets("CarryPageB").expect("CarryPageB"));
+        assert_eq!(comp_b, route_b);
+        assert!(
+            comp_b.contains("assets/cp_init.png") && comp_b.contains("assets/cp_b.png"),
+            "Finding #2: CarryPageB must include cp_init and cp_b; got {comp_b:?}"
+        );
+        assert!(
+            !comp_b.contains("assets/cp_a.png") && !comp_b.contains("assets/cp_c.png"),
+            "Finding #2: component query CarryPageB must exclude unrelated keyed CarryPageA/CarryPageC; got {comp_b:?}"
+        );
+
+        // Sanity: querying keyed `CarryPageA` still carries `cp_c.png` (and excludes unkeyed `cp_b.png`).
+        let comp_a = names_of(plan.screen_assets("CarryPageA").expect("CarryPageA"));
+        assert!(
+            comp_a.contains("assets/cp_a.png") && comp_a.contains("assets/cp_c.png"),
+            "CarryPageA must still include carried cp_c; got {comp_a:?}"
+        );
+        assert!(
+            !comp_a.contains("assets/cp_b.png"),
+            "CarryPageA must exclude unkeyed CarryPageB; got {comp_a:?}"
+        );
+
+        // Finding #3 (P2): With `live_a` live on screen (so LivePageA -> LiveParent -> LivePicker
+        // is mounted), component query `session.scene_screen_assets("LivePageB")` must NOT pull
+        // in LivePageA's live picker image (`assets/lp_a.png`), matching route `live_b`!
+        let (mut session, _) = Session::open(&bytes).expect("open r16");
+        session.delivery().unwrap().start("open_live_a", 100).unwrap();
+
+        let live_route_b = names_of(session.scene_screen_assets("live_b").expect("live_b"));
+        let live_comp_b = names_of(session.scene_screen_assets("LivePageB").expect("LivePageB"));
+        assert_eq!(live_comp_b, live_route_b);
+        assert!(
+            live_comp_b.contains("assets/lp_init.png") && live_comp_b.contains("assets/lp_b.png"),
+            "Finding #3: LivePageB must include lp_init and lp_b; got {live_comp_b:?}"
+        );
+        assert!(
+            !live_comp_b.contains("assets/lp_a.png"),
+            "Finding #3: live component query LivePageB must not leak LivePageA's live picker state; got {live_comp_b:?}"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_round17_unmounted_action_callers_and_physical_slot_ancestry() {
+        let make_plan = |picker_init: &str, version: u32| {
+            let src = format!(
+                r#"
+routes nav
+  unmounted_host "/unmounted_host"
+  slot_host "/slot_host"
+  declared "/declared"
+
+event client open_unmounted()
+event client open_slot()
+
+component App
+  on open_unmounted
+    go_unmounted
+  on open_slot
+    go_slot
+
+  action go_unmounted
+    nav = push(nav, path("unmounted_host"))
+
+  action go_slot
+    nav = push(nav, path("slot_host"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "unmounted_host"
+        UnmountedHost
+      if e.name == "slot_host"
+        SlotHost
+      if e.name == "declared"
+        DeclaredR17
+
+component ChoicePicker
+  props
+    pick: action(string)
+  state img = "{picker_init}"
+  view
+    column
+      button id="choose_btn" press=pick(img)
+        text "Choose"
+
+component ConditionalCard
+  props
+    img: string
+  view
+    column width=390 height=844
+      image img width=40 height=40
+
+component UnmountedHost
+  state show_card = false
+  state selected = "assets/b.png"
+  action choose(v: string)
+    selected = v
+    show_card = true
+  view
+    column width=390 height=844
+      ChoicePicker pick=choose
+      if show_card
+        ConditionalCard img=selected
+
+component Frame
+  slot
+  view
+    column width=390 height=844
+      children
+
+component OtherBox
+  slot
+  view
+    column width=390 height=844
+      children
+
+component Inner
+  state shown = "assets/b.png"
+  action accept(v: string)
+    shown = v
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+      ChoicePicker pick=accept
+
+component SlotHost
+  view
+    column width=390 height=844
+      Frame
+        Inner
+      OtherBox
+        Inner
+
+component DeclaredR17
+  view
+    column width=390 height=844
+      image "assets/a.png"
+      image "assets/b.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let assets = [
+                primer_compile::Asset {
+                    path: "assets/a.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 10,
+                        height: 10,
+                    },
+                    bytes: 16,
+                },
+                primer_compile::Asset {
+                    path: "assets/b.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 10,
+                        height: 10,
+                    },
+                    bytes: 16,
+                },
+            ];
+            let (plan, _, _) = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r17_fixes",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            plan
+        };
+
+        let plan_v1 = make_plan("assets/a.png", 1);
+        let plan_v2 = Arc::new(make_plan("assets/b.png", 2));
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let mut pairs = Vec::new();
+        {
+            let old_t = plan_v1.tables();
+            let new_t = plan_v2.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) =
+                    new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey {
+                            component: old_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                        ElementKey {
+                            component: new_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                    ));
+                }
+            }
+        }
+        let names_of = |ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| plan_v2.tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Finding #2 (P2): `UnmountedHost` mounts `ChoicePicker` (retaining
+        // `assets/a.png` across adoption to v2 whose initializer is `assets/b.png`)
+        // and conditionally mounts `ConditionalCard` (currently UNMOUNTED).
+        // Querying `ConditionalCard` must include `assets/a.png`.
+        {
+            let (mut session, _) = Session::open(&bytes_v1).expect("open v1 unmounted");
+            session
+                .delivery()
+                .unwrap()
+                .start("open_unmounted", 100)
+                .unwrap();
+            session
+                .adopt(Arc::clone(&plan_v2), &pairs)
+                .expect("adopt v2");
+            let card_assets = names_of(
+                session
+                    .scene_screen_assets("ConditionalCard")
+                    .expect("ConditionalCard"),
+            );
+            assert!(
+                card_assets.contains("assets/a.png"),
+                "Finding #2: unmounted component query ConditionalCard must include live ancestor action caller's retained assets/a.png; got {card_assets:?}"
+            );
+        }
+
+        // Finding #3 (P2): `SlotHost` mounts `Frame { Inner }` where `Inner`
+        // renders an image selected through a nested `ChoicePicker` action.
+        // After adopting v2 (retaining `assets/a.png` in live `ChoicePicker`s),
+        // querying `Frame` must include `assets/a.png` via physical slot
+        // descendants.
+        {
+            let (mut session, _) = Session::open(&bytes_v1).expect("open v1 slot");
+            session.delivery().unwrap().start("open_slot", 100).unwrap();
+            session
+                .adopt(Arc::clone(&plan_v2), &pairs)
+                .expect("adopt v2");
+            let frame_assets = names_of(session.scene_screen_assets("Frame").expect("Frame"));
+            let inner_assets = names_of(session.scene_screen_assets("Inner").expect("Inner"));
+            assert!(
+                inner_assets.contains("assets/a.png"),
+                "Inner must include retained assets/a.png; got {inner_assets:?}"
+            );
+            assert!(
+                frame_assets.contains("assets/a.png"),
+                "Finding #3: Frame must include slotted Inner's nested ChoicePicker retained assets/a.png via physical containment; got {frame_assets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scene_screen_assets_round18_descendant_ancestor_carry_filter_and_domain_isolation() {
+        let make_plan = |picker_init: &str, unkeyed_picker_init: &str, version: u32| {
+            let src = format!(
+                r#"
+routes nav
+  slot_overlap "/slot_overlap"
+  carry_src "/carry_src"
+  carry_dst "/carry_dst"
+  iso_src1 "/iso_src1"
+  iso_src2 "/iso_src2"
+  iso_dst1 "/iso_dst1"
+  iso_dst2 "/iso_dst2"
+  declared "/declared"
+
+event client open_slot_overlap()
+event client open_carry_src()
+event client open_iso_src1()
+event client open_iso_src2()
+
+component App
+  state slot_a = "assets/init_a.png"
+  state slot_b = "assets/init_b.png"
+
+  on open_slot_overlap
+    go_slot_overlap
+  on open_carry_src
+    go_carry_src
+  on open_iso_src1
+    go_iso_src1
+  on open_iso_src2
+    go_iso_src2
+
+  action go_slot_overlap
+    nav = push(nav, path("slot_overlap"))
+
+  action go_carry_src
+    nav = push(nav, path("carry_src"))
+
+  action go_iso_src1
+    nav = push(push(nav, path("iso_src1")), path("iso_src2"))
+
+  action go_iso_src2
+    nav = push(nav, path("iso_src2"))
+
+  action set_slot_a(v: string)
+    slot_a = v
+
+  action set_slot_b(v: string)
+    slot_b = v
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "slot_overlap"
+        SlotOverlapHost
+      if e.name == "carry_src"
+        CarrySiblingSource
+      if e.name == "carry_dst"
+        CarrySiblingDest
+      if e.name == "iso_src1"
+        IsoSource1
+      if e.name == "iso_src2"
+        IsoSource2
+      if e.name == "iso_dst1"
+        IsoDest1 img=slot_a on_send=set_slot_a
+      if e.name == "iso_dst2"
+        IsoDest2 img=slot_b on_send=set_slot_b
+      if e.name == "declared"
+        DeclaredR18
+
+component R18Picker
+  props
+    pick: action(string)
+  state img = "{picker_init}"
+  view
+    column
+      button id="r18_pick" press=pick(img)
+        text "Pick"
+
+component R18LeakPicker
+  props
+    pick: action(string)
+  state img = "{unkeyed_picker_init}"
+  view
+    column
+      button id="r18_leak_pick" press=pick(img)
+        text "LeakPick"
+
+// --- Finding #1: Inner is BOTH a potential ancestor of Frame (mounts nested Frame
+// behind `show_nested`) AND a physical descendant of an outer Frame! ---
+component R18Frame
+  slot
+  view
+    column width=390 height=844
+      children
+
+component R18Parent
+  state shown = "assets/b.png"
+  action accept(v: string)
+    shown = v
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+      R18Picker pick=accept
+
+component R18Inner
+  state show_nested = false
+  view
+    column width=390 height=844
+      R18Parent
+      if show_nested
+        R18Frame
+          text "nested"
+
+component SlotOverlapHost
+  view
+    column width=390 height=844
+      R18Frame
+        R18Inner
+
+// --- Finding #2: Source screen mounts BOTH a keyed Wrapper (shared-element="k")
+// AND an unkeyed sibling Wrapper. Dest only mounts the keyed Wrapper! ---
+component CarryWrapper transferable
+  props
+    is_keyed: boolean
+  state shown = "assets/b.png"
+  action choose(v: string)
+    shown = v
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+      if is_keyed
+        R18Picker pick=choose
+      if not is_keyed
+        R18LeakPicker pick=choose
+
+component CarrySiblingSource
+  view
+    column width=390 height=844
+      CarryWrapper is_keyed=true shared-element="k"
+      CarryWrapper is_keyed=false
+
+component CarrySiblingDest
+  view
+    column width=390 height=844
+      CarryWrapper is_keyed=true shared-element="k"
+
+// --- Finding #3: Two differently keyed transferable wrappers ("iso_k1" and "iso_k2")
+// each host a nested component action (`IsoBox.forward`) wired to a Picker whose
+// `own` slot is carried, feeding separate root actions (`set_slot_a` vs `set_slot_b`). ---
+component IsoPicker
+  props
+    pick: action(string)
+    seed: string
+  state img = seed
+  view
+    column
+      button id="iso_pick" press=pick(img)
+        text "IsoPick"
+
+component IsoBox transferable
+  props
+    on_send: action(string)
+    seed: string
+  state chosen = "assets/b.png"
+  action set_and_send(v: string)
+    chosen = v
+  view
+    column width=390 height=844
+      IsoPicker pick=set_and_send seed=seed
+      button id="iso_send" press=on_send(chosen)
+        text "Send"
+
+component IsoSource1
+  state sink = ""
+  action noop(v: string)
+    sink = v
+  view
+    column width=390 height=844
+      IsoBox on_send=noop seed="assets/k1.png" shared-element="iso_k1"
+
+component IsoSource2
+  state sink = ""
+  action noop(v: string)
+    sink = v
+  view
+    column width=390 height=844
+      IsoBox on_send=noop seed="assets/k2.png" shared-element="iso_k2"
+
+component IsoDest1
+  props
+    img: string
+    on_send: action(string)
+  view
+    column width=390 height=844
+      image img width=40 height=40
+      IsoBox on_send=on_send seed="assets/init_a.png" shared-element="iso_k1"
+
+component IsoDest2
+  props
+    img: string
+    on_send: action(string)
+  view
+    column width=390 height=844
+      image img width=40 height=40
+      IsoBox on_send=on_send seed="assets/init_b.png" shared-element="iso_k2"
+
+component DeclaredR18
+  view
+    column width=390 height=844
+      image "assets/a.png"
+      image "assets/b.png"
+      image "assets/leak.png"
+      image "assets/k1.png"
+      image "assets/k2.png"
+      image "assets/init_a.png"
+      image "assets/init_b.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let assets = [
+                "assets/a.png",
+                "assets/b.png",
+                "assets/leak.png",
+                "assets/k1.png",
+                "assets/k2.png",
+                "assets/init_a.png",
+                "assets/init_b.png",
+            ]
+            .map(|path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture {
+                    width: 10,
+                    height: 10,
+                },
+                bytes: 16,
+            });
+            let (plan, _, _) = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r18_fixes",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            plan
+        };
+
+        let plan_v1 = make_plan("assets/a.png", "assets/leak.png", 1);
+        let plan_v2 = Arc::new(make_plan("assets/b.png", "assets/b.png", 2));
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let mut pairs = Vec::new();
+        {
+            let old_t = plan_v1.tables();
+            let new_t = plan_v2.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) =
+                    new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey {
+                            component: old_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                        ElementKey {
+                            component: new_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                    ));
+                }
+            }
+        }
+        let names_of = |ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| plan_v2.tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Finding #1 (P2): `R18Frame` contains `R18Inner`, which is BOTH a potential
+        // ancestor of `R18Frame` AND a physical descendant of `R18Frame`.
+        // Querying `R18Frame` must still traverse downward through `R18Inner` to
+        // `R18Parent -> R18Picker` and include retained `assets/a.png`!
+        {
+            let (mut session, _) = Session::open(&bytes_v1).expect("open r18 overlap");
+            session
+                .delivery()
+                .unwrap()
+                .start("open_slot_overlap", 100)
+                .unwrap();
+            session
+                .adopt(Arc::clone(&plan_v2), &pairs)
+                .expect("adopt r18 v2");
+            let frame_assets = names_of(session.scene_screen_assets("R18Frame").expect("R18Frame"));
+            assert!(
+                frame_assets.contains("assets/a.png"),
+                "Finding #1: R18Frame must traverse physical descendant R18Inner even when R18Inner is also a potential ancestor; got {frame_assets:?}"
+            );
+        }
+
+        // Finding #2 (P2): `CarrySiblingSource` mounts BOTH a keyed `CarryWrapper`
+        // (retaining `assets/a.png` in `R18Picker`) AND an unkeyed sibling
+        // `CarryWrapper` (retaining `assets/leak.png` in `R18LeakPicker`).
+        // Querying `carry_dst` must include `assets/a.png` and exclude `assets/leak.png`!
+        {
+            let (mut session, _) = Session::open(&bytes_v1).expect("open r18 carry");
+            session
+                .delivery()
+                .unwrap()
+                .start("open_carry_src", 100)
+                .unwrap();
+            session
+                .adopt(Arc::clone(&plan_v2), &pairs)
+                .expect("adopt r18 carry v2");
+            let dst_assets = names_of(session.scene_screen_assets("carry_dst").expect("carry_dst"));
+            assert!(
+                dst_assets.contains("assets/a.png"),
+                "Finding #2: carry_dst must retain keyed CarryWrapper's picker image assets/a.png; got {dst_assets:?}"
+            );
+            assert!(
+                !dst_assets.contains("assets/leak.png"),
+                "Finding #2: carry_dst must NOT leak unkeyed sibling CarryWrapper's live picker image assets/leak.png; got {dst_assets:?}"
+            );
+        }
+
+        // Finding #3 (P2): `iso_dst1` only uses `iso_k1` (`assets/k1.png`) through
+        // nested component action `IsoBox.set_and_send`, while `iso_dst2` uses
+        // `iso_k2` (`assets/k2.png`) through the same `IsoBox.set_and_send` component
+        // action. Querying `iso_dst1` (even when `iso_src1` and `iso_src2` are live!)
+        // must include `assets/k1.png` and MUST NOT leak `assets/k2.png`!
+        {
+            let bytes_v2 = primer_plan::encode_plan(plan_v2.tables()).expect("encode v2");
+            let (mut session, _) = Session::open(&bytes_v2).expect("open r18 iso");
+            session
+                .delivery()
+                .unwrap()
+                .start("open_iso_src1", 100)
+                .unwrap();
+            let dst1_static = names_of(plan_v2.tables().screen_assets("iso_dst1").expect("iso_dst1 static"));
+            assert!(
+                dst1_static.contains("assets/k1.png") && !dst1_static.contains("assets/k2.png"),
+                "Finding #3 static: iso_dst1 must isolate CarryDomain::Action across nested IsoBox component actions; got {dst1_static:?}"
+            );
+            let dst1_assets = names_of(session.scene_screen_assets("iso_dst1").expect("iso_dst1"));
+            assert!(
+                dst1_assets.contains("assets/k1.png"),
+                "Finding #3: iso_dst1 must include carried iso_k1 asset assets/k1.png; got {dst1_assets:?}"
+            );
+            assert!(
+                !dst1_assets.contains("assets/k2.png"),
+                "Finding #3: iso_dst1 must keep CarryDomain::Action isolated across nested IsoBox component actions and not leak assets/k2.png; got {dst1_assets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scene_screen_assets_round19_nested_comp_callbacks_and_supplier_vs_descendant_isolation() {
+        let make_plan = |supplier_own_init: &str, version: u32| {
+            let src = format!(
+                r#"
+routes nav
+  cb_page "/cb_page"
+  supplier_screen "/supplier_screen"
+  descendant_screen "/descendant_screen"
+  declared "/declared"
+
+event client open_supplier()
+
+component App
+  on open_supplier
+    go_supplier
+
+  action go_supplier
+    nav = push(nav, path("supplier_screen"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "cb_page"
+        CallbackPage
+      if e.name == "supplier_screen"
+        SupplierScreen
+      if e.name == "descendant_screen"
+        DescendantScreen
+      if e.name == "declared"
+        DeclaredR19
+
+// --- Finding #1: Nested component callbacks forwarding to distinct parent
+// component actions `set_first` and `set_second` must stay isolated. ---
+component NestedInnerPicker
+  props
+    seed: string
+    pick: action(string)
+  view
+    column
+      button id="pick_nested" press=pick(seed)
+        text "Pick"
+
+component PickerWrapper
+  props
+    seed: string
+    on_pick: action(string)
+  state last = ""
+  action forward(v: string)
+    last = v
+    on_pick(v)
+  view
+    column
+      NestedInnerPicker seed=seed pick=forward
+
+component CallbackPage
+  state first = "assets/init_first.png"
+  state second = ""
+  action set_first(v: string)
+    first = v
+  action set_second(v: string)
+    second = v
+  view
+    column width=390 height=844
+      PickerWrapper seed="assets/first.png" on_pick=set_first
+      PickerWrapper seed="assets/second.png" on_pick=set_second
+      image (second == "" ? first : "assets/z.png") width=40 height=40
+
+// --- Finding #2: `DualParent` acts as BOTH an outer slot supplier to `DualFrame`
+// (on `SupplierScreen`, displaying `assets/b.png` and supplying ONLY text) AND a
+// rendered descendant inside `DualFrame` (on `DescendantScreen`, displaying `assets/e.png`). ---
+component DualFrame
+  slot
+  view
+    column width=390 height=844
+      children
+
+component DualParent
+  props
+    img: string
+    wrap_frame: boolean
+  state shown = img
+  state own_img = "{supplier_own_init}"
+  view
+    column width=390 height=844
+      image shown width=40 height=40
+      image own_img width=40 height=40
+      if wrap_frame
+        DualFrame
+          text "plain text only"
+
+component SupplierScreen
+  view
+    column width=390 height=844
+      DualParent img="assets/b.png" wrap_frame=true
+
+component DescendantScreen
+  view
+    column width=390 height=844
+      DualFrame
+        DualParent img="assets/e.png" wrap_frame=false
+
+component DeclaredR19
+  view
+    column width=390 height=844
+      image "assets/init_first.png"
+      image "assets/first.png"
+      image "assets/second.png"
+      image "assets/z.png"
+      image "assets/b.png"
+      image "assets/e.png"
+      image "assets/live_supplier.png"
+      image "assets/init_own.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let assets = [
+                "assets/init_first.png",
+                "assets/first.png",
+                "assets/second.png",
+                "assets/z.png",
+                "assets/b.png",
+                "assets/e.png",
+                "assets/live_supplier.png",
+                "assets/init_own.png",
+            ]
+            .map(|path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture {
+                    width: 10,
+                    height: 10,
+                },
+                bytes: 16,
+            });
+            let (plan, _, _) = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r19_fixes",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            plan
+        };
+
+        let plan_v1 = make_plan("assets/live_supplier.png", 1);
+        let plan_v2 = Arc::new(make_plan("assets/init_own.png", 2));
+        let names_of = |ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| plan_v2.tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Finding #1 (P2): `CallbackPage` image binding uses `second` only in
+        // the condition (`if second == "" then first else "assets/z.png"`).
+        // `PickerWrapper`'s nested callback forwarding to `set_first` vs
+        // `set_second` must stay isolated so `assets/second.png` is NOT pulled in.
+        let cb_assets = names_of(plan_v2.tables().screen_assets("cb_page").expect("cb_page"));
+        assert!(
+            cb_assets.contains("assets/init_first.png")
+                && cb_assets.contains("assets/first.png")
+                && cb_assets.contains("assets/z.png"),
+            "Finding #1: cb_page must include init_first, first, and z; got {cb_assets:?}"
+        );
+        assert!(
+            !cb_assets.contains("assets/second.png"),
+            "Finding #1: cb_page must preserve receiving component action across nested PickerWrapper callbacks and exclude second.png; got {cb_assets:?}"
+        );
+
+        // Finding #2 (P2) static: querying `DualFrame` must include `assets/e.png`
+        // (from `DescendantScreen`'s rendered `DualParent` inside `DualFrame`) and
+        // MUST NOT include `assets/b.png` (from `SupplierScreen`'s outer `DualParent`
+        // that only supplies text to `DualFrame`).
+        let frame_static = names_of(
+            plan_v2
+                .tables()
+                .screen_assets("DualFrame")
+                .expect("DualFrame static"),
+        );
+        assert!(
+            frame_static.contains("assets/e.png") && frame_static.contains("assets/init_own.png"),
+            "Finding #2 static: DualFrame must include descendant DualParent's e.png and init_own.png; got {frame_static:?}"
+        );
+        assert!(
+            !frame_static.contains("assets/b.png"),
+            "Finding #2 static: DualFrame must not merge outer supplier DualParent's b.png into rendered DualParent; got {frame_static:?}"
+        );
+
+        // Finding #2 (P2) live: with `SupplierScreen` live (outer `DualParent`
+        // retaining `assets/live_supplier.png` in its own slot across adoption
+        // to v2), querying `DualFrame` must STILL exclude BOTH `assets/b.png`
+        // AND `assets/live_supplier.png`!
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let mut pairs = Vec::new();
+        {
+            let old_t = plan_v1.tables();
+            let new_t = plan_v2.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) =
+                    new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey {
+                            component: old_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                        ElementKey {
+                            component: new_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                    ));
+                }
+            }
+        }
+        let (mut session, _) = Session::open(&bytes_v1).expect("open r19");
+        session
+            .delivery()
+            .unwrap()
+            .start("open_supplier", 100)
+            .unwrap();
+        session
+            .adopt(Arc::clone(&plan_v2), &pairs)
+            .expect("adopt r19 v2");
+        let frame_live = names_of(
+            session
+                .scene_screen_assets("DualFrame")
+                .expect("DualFrame live"),
+        );
+        assert!(
+            frame_live.contains("assets/e.png") && frame_live.contains("assets/init_own.png"),
+            "Finding #2 live: DualFrame must include e.png and init_own.png; got {frame_live:?}"
+        );
+        assert!(
+            !frame_live.contains("assets/b.png") && !frame_live.contains("assets/live_supplier.png"),
+            "Finding #2 live: DualFrame must not leak outer supplier DualParent's static b.png or live own slot live_supplier.png; got {frame_live:?}"
+        );
+    }
+
+    #[test]
+    fn screen_assets_round20_leaving_snapshots_forwarded_carry_slots_and_root_action_sibling_callbacks()
+    {
+        let make_plan = |fade_init: &str, version: u32| {
+            let src = format!(
+                r#"routes nav
+  home "/home"
+  fade_page "/fade_page"
+  other "/other"
+  detail "/detail"
+  dest "/dest"
+  root_cb "/root_cb"
+  declared "/declared"
+
+event client open_home()
+
+component App
+  on open_home
+    go_home
+
+  state step = 0
+  state chosen = "assets/init_chosen.png"
+
+  task auto_pop when step == 1
+    after(100ms, go_pop)
+
+  task auto_push when step == 2 and here
+    after(100ms, go_other)
+
+  action go_home
+    nav = push(push(nav, path("home")), path("fade_page"))
+    step = 1
+
+  action go_pop
+    nav = back(nav)
+    step = 2
+
+  action go_other
+    nav = push(nav, path("other"))
+    step = 3
+
+  action save_chosen(v: string)
+    chosen = v
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeScreen presentation="cover"
+      if e.name == "fade_page"
+        FadeScreen presentation="fade"
+      if e.name == "other"
+        OtherScreen presentation="fade"
+      if e.name == "detail"
+        DetailScreen
+      if e.name == "dest"
+        DestScreen img=chosen
+      if e.name == "root_cb"
+        RootCallbackHost on_save=save_chosen
+      if e.name == "declared"
+        DeclaredR20
+
+// --- Finding #1 (P2): Departing fade row retains its own image slot across
+// subsequent navigations until removed from `self.leaving`. ---
+component FadeScreen
+  state img = "{fade_init}"
+  view
+    column width=390 height=844
+      image img width=40 height=40
+
+component OtherScreen
+  view
+    column width=390 height=844
+      image "assets/other.png" width=40 height=40
+
+// --- Finding #2 (P2): Component-name query `DetailScreen` must scope forwarded
+// carry slots (`CarryWrapper {{ photo }} -> HeroBox {{ children }}`) to visited
+// owners / incoming slot suppliers of `DetailScreen`, excluding `HomeScreen`. ---
+component HeroBox transferable
+  slot
+  view
+    column width=100 height=100
+      children
+
+component CarryWrapper
+  slot
+  view
+    column width=100 height=100
+      HeroBox shared-element="hero"
+        children
+
+component HomeScreen
+  view
+    column width=390 height=844
+      CarryWrapper
+        image "assets/home_hero.png" width=40 height=40
+
+component DetailScreen
+  view
+    column width=390 height=844
+      CarryWrapper
+        image "assets/detail_hero.png" width=40 height=40
+
+// --- Finding #3 (P2): Sibling nested callbacks under a root action (`on_save`)
+// must preserve their intermediate receiving component action (`set_first` vs
+// `set_second`) so `assets/second.png` is not pulled into `DestScreen`. ---
+component DeepPicker
+  props
+    seed: string
+    pick: action(string)
+  view
+    column
+      button id="deep_pick" press=pick(seed)
+        text "Pick"
+
+component RootPickerWrapper
+  props
+    seed: string
+    on_pick: action(string)
+  state last = ""
+  action forward(v: string)
+    last = v
+    on_pick(v)
+  view
+    column
+      DeepPicker seed=seed pick=forward
+
+component RootCallbackHost
+  props
+    on_save: action(string)
+  state first = "assets/init_first.png"
+  state second = ""
+  action set_first(v: string)
+    first = v
+    on_save(second == "" ? v : "assets/z.png")
+  action set_second(v: string)
+    second = v
+    on_save(v == "" ? first : "assets/z.png")
+  view
+    column width=390 height=844
+      RootPickerWrapper seed="assets/first.png" on_pick=set_first
+      RootPickerWrapper seed="assets/second.png" on_pick=set_second
+
+component DestScreen
+  props
+    img: string
+  view
+    column width=390 height=844
+      image img width=40 height=40
+
+component DeclaredR20
+  view
+    column width=390 height=844
+      image "assets/old_fade.png"
+      image "assets/new_fade.png"
+      image "assets/other.png"
+      image "assets/home_hero.png"
+      image "assets/detail_hero.png"
+      image "assets/init_chosen.png"
+      image "assets/init_first.png"
+      image "assets/first.png"
+      image "assets/second.png"
+      image "assets/z.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let assets = [
+                "assets/old_fade.png",
+                "assets/new_fade.png",
+                "assets/other.png",
+                "assets/home_hero.png",
+                "assets/detail_hero.png",
+                "assets/init_chosen.png",
+                "assets/init_first.png",
+                "assets/first.png",
+                "assets/second.png",
+                "assets/z.png",
+            ]
+            .map(|path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture {
+                    width: 10,
+                    height: 10,
+                },
+                bytes: 16,
+            });
+            let (plan, _, _) = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r20_fixes",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            plan
+        };
+
+        let plan_v1 = make_plan("assets/old_fade.png", 1);
+        let plan_v2 = Arc::new(make_plan("assets/new_fade.png", 2));
+        let names_of = |ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| plan_v2.tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // --- Finding #2 (P2): Component-name query `DetailScreen` matches route
+        // `detail` and excludes `assets/home_hero.png`, while `CarryWrapper`
+        // (slot-accepting component) includes both incoming slot suppliers. ---
+        let detail_by_route = names_of(plan_v2.tables().screen_assets("detail").expect("detail"));
+        let detail_by_comp =
+            names_of(plan_v2.tables().screen_assets("DetailScreen").expect("DetailScreen"));
+        assert_eq!(
+            detail_by_comp, detail_by_route,
+            "Finding #2: component-name query DetailScreen must match route query detail"
+        );
+        assert!(
+            detail_by_comp.contains("assets/detail_hero.png")
+                && !detail_by_comp.contains("assets/home_hero.png"),
+            "Finding #2: DetailScreen must include detail_hero.png and exclude home_hero.png; got {detail_by_comp:?}"
+        );
+        let wrapper_assets =
+            names_of(plan_v2.tables().screen_assets("CarryWrapper").expect("CarryWrapper"));
+        assert!(
+            wrapper_assets.contains("assets/detail_hero.png")
+                && wrapper_assets.contains("assets/home_hero.png"),
+            "Finding #2: CarryWrapper itself accepts children from both HomeScreen and DetailScreen; got {wrapper_assets:?}"
+        );
+
+        // --- Finding #3 (P2): Sibling nested callbacks under a root action ---
+        let dest_assets = names_of(plan_v2.tables().screen_assets("dest").expect("dest"));
+        assert!(
+            dest_assets.contains("assets/init_chosen.png")
+                && dest_assets.contains("assets/init_first.png")
+                && dest_assets.contains("assets/first.png")
+                && dest_assets.contains("assets/z.png"),
+            "Finding #3: dest must include init_chosen, init_first, first, and z; got {dest_assets:?}"
+        );
+        assert!(
+            !dest_assets.contains("assets/second.png"),
+            "Finding #3: sibling nested callbacks under root action save_pair must stay isolated and exclude second.png; got {dest_assets:?}"
+        );
+
+        // --- Finding #1 (P2): Departing fade row kept in `self.leaving` across
+        // a subsequent navigation retains its live image ordinal until removed. ---
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let mut pairs = Vec::new();
+        {
+            let old_t = plan_v1.tables();
+            let new_t = plan_v2.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) =
+                    new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey {
+                            component: old_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                        ElementKey {
+                            component: new_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                    ));
+                }
+            }
+        }
+        let (mut session, _) = Session::open(&bytes_v1).expect("open r20");
+        session.delivery().unwrap().start("open_home", 100).unwrap();
+        assert_eq!(session.presented_count(), 2);
+        let page = session.presented(0).expect("home page").presentation;
+        let fade_row = session.presented(1).expect("fade row").presentation;
+        assert_eq!(session.native_page(fade_row).unwrap(), page);
+        session.write_phase(fade_row, Phase::Entering).unwrap();
+        session.round(page, true, &[], &mut |_| true).unwrap();
+        session.write_phase(fade_row, Phase::Idle).unwrap();
+        session.round(page, true, &[], &mut |_| true).unwrap();
+
+        // Adopt v2 (changing FadeScreen's static initializer to new_fade.png
+        // while the live mounted row still holds old_fade.png).
+        session
+            .adopt(Arc::clone(&plan_v2), &pairs)
+            .expect("adopt r20 v2");
+        // Pop fade_page via timer wake -> enters `self.leaving` while its fade plays.
+        let due_pop = session
+            .device()
+            .alive
+            .copy
+            .as_ref()
+            .expect("open record")
+            .wake()
+            .expect("auto_pop wake due")
+            .0;
+        session.delivery().unwrap().wake(due_pop).unwrap();
+        assert!(session.leaving.contains_key(&fade_row.instance));
+        // Push another route BEFORE fade_page finishes leaving -> `view.left`
+        // no longer contains fade_page, while `self.leaving` still serves it.
+        let due_push = session
+            .device()
+            .alive
+            .copy
+            .as_ref()
+            .expect("open record")
+            .wake()
+            .expect("auto_push wake due")
+            .0;
+        session.delivery().unwrap().wake(due_push).unwrap();
+        assert!(
+            session.device.alive.view.left.is_empty(),
+            "push_other clears view.left while fade_row remains in self.leaving"
+        );
+        assert!(
+            session.leaving.contains_key(&fade_row.instance),
+            "fade_row must remain in self.leaving until removed"
+        );
+
+        let fade_route_assets =
+            names_of(session.scene_screen_assets("fade_page").expect("fade_page live"));
+        let fade_comp_assets =
+            names_of(session.scene_screen_assets("FadeScreen").expect("FadeScreen live"));
+        assert!(
+            fade_route_assets.contains("assets/old_fade.png"),
+            "Finding #1: departing fade_page row must retain old_fade.png after another navigation; got {fade_route_assets:?}"
+        );
+        assert!(
+            fade_comp_assets.contains("assets/old_fade.png"),
+            "Finding #1: departing FadeScreen row must retain old_fade.png after another navigation; got {fade_comp_assets:?}"
+        );
+
+        // Once the departing row finishes leaving and is removed, old_fade.png
+        // is no longer reported.
+        session.left(fade_row).expect("mark fade left");
+        session.round(page, true, &[], &mut |_| true).unwrap();
+        assert!(!session.leaving.contains_key(&fade_row.instance));
+        let fade_after_removal = names_of(
+            session
+                .scene_screen_assets("fade_page")
+                .expect("fade_page after removal"),
+        );
+        assert!(
+            !fade_after_removal.contains("assets/old_fade.png"),
+            "Finding #1: removed fade_page row must drop old_fade.png; got {fade_after_removal:?}"
+        );
+    }
+
+    #[test]
+    fn screen_assets_round21_departing_written_prop_media_and_deep_nested_callbacks() {
+        let make_plan = |fade_init: &str, version: u32| {
+            let src = format!(
+                r#"routes nav
+  home "/home"
+  fade_page "/fade_page"
+  dest "/dest"
+  relay_cb "/relay_cb"
+  declared "/declared"
+
+event client open_home()
+
+component App
+  on open_home
+    go_home
+
+  state step = 0
+  state fade_img = "{fade_init}"
+  state chosen = "assets/init_chosen.png"
+
+  task auto_pop when step == 1
+    after(100ms, go_pop)
+
+  action go_home
+    nav = push(push(nav, path("home")), path("fade_page"))
+    step = 1
+
+  action go_pop
+    fade_img = "assets/new_fade.png"
+    nav = back(nav)
+    step = 2
+
+  action save_chosen(v: string)
+    chosen = v
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeR21 presentation="cover"
+      if e.name == "fade_page"
+        FadePropScreen img=fade_img presentation="fade"
+      if e.name == "dest"
+        DestR21 img=chosen
+      if e.name == "relay_cb"
+        OuterRelayHost on_save=save_chosen
+      if e.name == "declared"
+        DeclaredR21
+
+// --- Finding #1 (P2): Departing fade screen displays a prop-driven image
+// whose root slot updates to `new_fade.png` on pop while the departing
+// snapshot's retained `written` binding still shows `old_fade.png`. ---
+component HomeR21
+  view
+    column width=390 height=844
+      text "Home"
+
+component FadePropScreen
+  props
+    img: string
+  view
+    column width=390 height=844
+      image img width=40 height=40
+
+// --- Finding #2 (P2): Extra intermediate component action (`OuterRelayHost.relay`)
+// above sibling callbacks (`set_first` vs `set_second`) forwarding through
+// nested wrappers (`WrapperR21.forward` -> `DeepPickerR21`) must preserve
+// intermediate action targets so `assets/second.png` never leaks into `DestR21`. ---
+component DeepPickerR21
+  props
+    seed: string
+    pick: action(string)
+  view
+    column
+      button id="deep_r21" press=pick(seed)
+        text "Pick"
+
+component WrapperR21
+  props
+    seed: string
+    on_pick: action(string)
+  state last = ""
+  action forward(v: string)
+    last = v
+    on_pick(v)
+  view
+    column
+      DeepPickerR21 seed=seed pick=forward
+
+component MiddleCallbackHostR21
+  props
+    on_save: action(string)
+  state first = "assets/init_first.png"
+  state second = ""
+  action set_first(v: string)
+    first = v
+    on_save(second == "" ? v : "assets/z.png")
+  action set_second(v: string)
+    second = v
+    on_save(v == "" ? first : "assets/z.png")
+  view
+    column width=390 height=844
+      WrapperR21 seed="assets/first.png" on_pick=set_first
+      WrapperR21 seed="assets/second.png" on_pick=set_second
+
+component OuterRelayHost
+  props
+    on_save: action(string)
+  state relayed = ""
+  action relay(v: string)
+    relayed = v
+    on_save(v)
+  view
+    column width=390 height=844
+      MiddleCallbackHostR21 on_save=relay
+
+component DestR21
+  props
+    img: string
+  view
+    column width=390 height=844
+      image img width=40 height=40
+
+component DeclaredR21
+  view
+    column width=390 height=844
+      image "assets/old_fade.png"
+      image "assets/new_fade.png"
+      image "assets/init_chosen.png"
+      image "assets/init_first.png"
+      image "assets/first.png"
+      image "assets/second.png"
+      image "assets/z.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let assets = [
+                "assets/old_fade.png",
+                "assets/new_fade.png",
+                "assets/init_chosen.png",
+                "assets/init_first.png",
+                "assets/first.png",
+                "assets/second.png",
+                "assets/z.png",
+            ]
+            .map(|path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture {
+                    width: 10,
+                    height: 10,
+                },
+                bytes: 16,
+            });
+            let (plan, _, _) = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r21_fixes",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            plan
+        };
+
+        let plan_v1 = make_plan("assets/old_fade.png", 1);
+        let plan_v2 = Arc::new(make_plan("assets/new_fade.png", 2));
+        let names_of = |ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| plan_v2.tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Finding #2 (P2): multi-level nested callback chain through
+        // `OuterRelayHost.relay -> MiddleCallbackHostR21.(set_first | set_second) -> WrapperR21.forward`
+        // keeps `set_first` and `set_second` isolated!
+        let dest_assets = names_of(plan_v2.tables().screen_assets("dest").expect("dest"));
+        assert!(
+            dest_assets.contains("assets/init_chosen.png")
+                && dest_assets.contains("assets/init_first.png")
+                && dest_assets.contains("assets/first.png")
+                && dest_assets.contains("assets/z.png"),
+            "Finding #2: dest must include init_chosen, init_first, first, z; got {dest_assets:?}"
+        );
+        assert!(
+            !dest_assets.contains("assets/second.png"),
+            "Finding #2: deep nested callback chain must keep set_first/set_second isolated and exclude second.png; got {dest_assets:?}"
+        );
+
+        // Finding #1 (P2): departing FadePropScreen retains `old_fade.png` in
+        // its `written` media binding even after `fade_img` root slot updates
+        // to `new_fade.png` on pop!
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let mut pairs = Vec::new();
+        {
+            let old_t = plan_v1.tables();
+            let new_t = plan_v2.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) =
+                    new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey {
+                            component: old_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                        ElementKey {
+                            component: new_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                    ));
+                }
+            }
+        }
+        let (mut session, _) = Session::open(&bytes_v1).expect("open r21");
+        session.delivery().unwrap().start("open_home", 100).unwrap();
+        let page = session.presented(0).expect("home page").presentation;
+        let fade_row = session.presented(1).expect("fade row").presentation;
+        session.write_phase(fade_row, Phase::Entering).unwrap();
+        session.round(page, true, &[], &mut |_| true).unwrap();
+        session.write_phase(fade_row, Phase::Idle).unwrap();
+        session.round(page, true, &[], &mut |_| true).unwrap();
+
+        session
+            .adopt(Arc::clone(&plan_v2), &pairs)
+            .expect("adopt r21 v2");
+        let due_pop = session
+            .device()
+            .alive
+            .copy
+            .as_ref()
+            .expect("open record")
+            .wake()
+            .expect("auto_pop wake due")
+            .0;
+        session.delivery().unwrap().wake(due_pop).unwrap();
+        assert!(session.leaving.contains_key(&fade_row.instance));
+
+        let fade_route_assets =
+            names_of(session.scene_screen_assets("fade_page").expect("fade_page"));
+        let fade_comp_assets =
+            names_of(session.scene_screen_assets("FadePropScreen").expect("FadePropScreen"));
+        assert!(
+            fade_route_assets.contains("assets/old_fade.png"),
+            "Finding #1: departing fade_page must retain old_fade.png from its written media binding; got {fade_route_assets:?}"
+        );
+        assert!(
+            fade_comp_assets.contains("assets/old_fade.png"),
+            "Finding #1: departing FadePropScreen must retain old_fade.png from its written media binding; got {fade_comp_assets:?}"
+        );
+
+        session.left(fade_row).expect("mark fade left");
+        session.round(page, true, &[], &mut |_| true).unwrap();
+        assert!(!session.leaving.contains_key(&fade_row.instance));
+        let after_removal =
+            names_of(session.scene_screen_assets("fade_page").expect("fade_page after removal"));
+        assert!(
+            !after_removal.contains("assets/old_fade.png"),
+            "Finding #1: after leaving row removal, old_fade.png must no longer be reported; got {after_removal:?}"
+        );
+    }
+
+    #[test]
+    fn screen_assets_round22_carry_ancestor_isolation_and_action_prop_pos() {
+        let src = r#"routes nav
+  screen_a "/screen_a"
+  screen_b "/screen_b"
+  pass_a "/pass_a"
+  pass_b "/pass_b"
+  cb_host "/cb_host"
+  dest "/dest"
+  declared "/declared"
+
+event client start()
+
+component App
+  on start
+    go_start
+
+  state saved = "assets/init.png"
+
+  action go_start
+    nav = push(nav, path("screen_a"))
+
+  action save(val: string)
+    saved = val
+
+  action noop(val: string)
+    saved = saved
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "screen_a"
+        ScreenA
+      if e.name == "screen_b"
+        ScreenB
+      if e.name == "pass_a"
+        ScreenPassA
+      if e.name == "pass_b"
+        ScreenPassB
+      if e.name == "cb_host"
+        CallbackHostR22 on_save=save on_noop=noop
+      if e.name == "dest"
+        DestR22 img=saved
+      if e.name == "declared"
+        DeclaredR22
+
+component InnerR22 transferable
+  props
+    pic: string
+  state kept = pic
+  view
+    column width=40 height=40
+      image kept width=40 height=40
+
+component OuterR22 transferable
+  props
+    img: string
+  state own_img = img
+  view
+    column width=390 height=844
+      image own_img width=40 height=40
+      InnerR22 pic="assets/inner.png" shared-element="shared-inner"
+
+component OuterPassR22 transferable
+  props
+    img: string
+  view
+    column width=390 height=844
+      InnerR22 pic=img shared-element="shared-pass"
+
+component ScreenA
+  view
+    column width=390 height=844
+      OuterR22 img="assets/a.png" shared-element="outer-a"
+
+component ScreenB
+  view
+    column width=390 height=844
+      OuterR22 img="assets/b.png" shared-element="outer-b"
+
+component ScreenPassA
+  view
+    column width=390 height=844
+      OuterPassR22 img="assets/pass_a.png" shared-element="outer-pass-a"
+
+component ScreenPassB
+  view
+    column width=390 height=844
+      OuterPassR22 img="assets/pass_b.png" shared-element="outer-pass-b"
+
+component PickerR22
+  props
+    seed: string
+    on_pick: action(string)
+  view
+    column
+      button id="pick" press=on_pick(seed)
+        text "Pick"
+
+component DualPropWrapperR22
+  props
+    seed: string
+    on_a: action(string)
+    on_b: action(string)
+  state last = ""
+  action remember(val: string)
+    last = val
+  view
+    column
+      PickerR22 seed=seed on_pick=remember
+      button id="btn_a" press=on_a(last)
+        text "A"
+      button id="btn_b" press=on_b(last == "" ? "assets/d.png" : "assets/e.png")
+        text "B"
+
+component CallbackHostR22
+  props
+    on_save: action(string)
+    on_noop: action(string)
+  view
+    column width=390 height=844
+      DualPropWrapperR22 seed="assets/p1.png" on_a=on_save on_b=on_noop
+      DualPropWrapperR22 seed="assets/p2.png" on_a=on_noop on_b=on_save
+
+component DestR22
+  props
+    img: string
+  view
+    column width=390 height=844
+      image img width=40 height=40
+
+component DeclaredR22
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+      image "assets/inner.png"
+      image "assets/pass_a.png"
+      image "assets/pass_b.png"
+      image "assets/p1.png"
+      image "assets/p2.png"
+      image "assets/d.png"
+      image "assets/e.png"
+      image "assets/init.png"
+"#;
+        let files = [("main.pr", src)];
+        let assets = [
+            "assets/a.png",
+            "assets/b.png",
+            "assets/inner.png",
+            "assets/pass_a.png",
+            "assets/pass_b.png",
+            "assets/p1.png",
+            "assets/p2.png",
+            "assets/d.png",
+            "assets/e.png",
+            "assets/init.png",
+        ]
+        .map(|path| primer_compile::Asset {
+            path,
+            kind: primer_compile::AssetKind::Picture {
+                width: 10,
+                height: 10,
+            },
+            bytes: 16,
+        });
+        let (plan, _, _) = primer_compile::compile_with_scene_in(
+            &files,
+            &assets,
+            &[],
+            "main",
+            &primer_compile::Header {
+                app: "app",
+                experience: "r22_fixes",
+                version: 1,
+            },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+
+        let names_of = |ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| plan.tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Finding #1 (P2): OuterR22 under distinct keys ("outer-a" vs "outer-b")
+        // stays isolated even though it mounts InnerR22 under a shared key!
+        let screen_a = names_of(plan.tables().screen_assets("screen_a").expect("screen_a"));
+        assert!(
+            screen_a.contains("assets/a.png") && screen_a.contains("assets/inner.png"),
+            "screen_a must contain a.png and inner.png; got {screen_a:?}"
+        );
+        assert!(
+            !screen_a.contains("assets/b.png"),
+            "Finding #1: carry-source ancestor props for InnerR22 must not leak b.png into OuterR22 on screen_a; got {screen_a:?}"
+        );
+        let screen_b = names_of(plan.tables().screen_assets("screen_b").expect("screen_b"));
+        assert!(
+            screen_b.contains("assets/b.png") && screen_b.contains("assets/inner.png"),
+            "screen_b must contain b.png and inner.png; got {screen_b:?}"
+        );
+        assert!(
+            !screen_b.contains("assets/a.png"),
+            "Finding #1: carry-source ancestor props for InnerR22 must not leak a.png into OuterR22 on screen_b; got {screen_b:?}"
+        );
+
+        // Soundness check: when InnerR22 DOES depend on OuterPassR22's prop
+        // `img`, both screens MUST include both pass_a.png and pass_b.png!
+        let pass_a = names_of(plan.tables().screen_assets("pass_a").expect("pass_a"));
+        assert!(
+            pass_a.contains("assets/pass_a.png") && pass_a.contains("assets/pass_b.png"),
+            "Finding #1 soundness: InnerR22 carrying OuterPassR22's prop must still see both pass_a.png and pass_b.png; got {pass_a:?}"
+        );
+
+        // Finding #2 (P2): preserving action-prop position across nested
+        // callback contexts keeps `on_a` (instance 1 -> p1.png) isolated from
+        // `on_b` (instance 2 -> predicate-only read of p2.png -> d.png/e.png).
+        let dest = names_of(plan.tables().screen_assets("dest").expect("dest"));
+        assert!(
+            dest.contains("assets/init.png")
+                && dest.contains("assets/p1.png")
+                && dest.contains("assets/d.png")
+                && dest.contains("assets/e.png"),
+            "Finding #2: dest must include init.png, p1.png, d.png, e.png; got {dest:?}"
+        );
+        assert!(
+            !dest.contains("assets/p2.png"),
+            "Finding #2: preserving action-prop position must exclude instance 2's p2.png; got {dest:?}"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_round23_includes_pending_held_declared_media_until_round_drains() {
+        let assets = ["assets/a.png", "assets/b.png"].map(|path| primer_compile::Asset {
+            path,
+            kind: primer_compile::AssetKind::Picture {
+                width: 10,
+                height: 10,
+            },
+            bytes: 16,
+        });
+        let make_plan = |hero_init: &str, version: u32| {
+            let src = format!(
+                r#"routes nav
+  home "/home"
+  detail "/detail"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    go_home
+
+  state step = 0
+  state hero_img = "{hero_init}"
+
+  task open_detail when step == 1 and here
+    after(100ms, push_detail)
+
+  task swap_to_b when step == 2 and here
+    after(10ms, do_swap)
+
+  action go_home
+    nav = push(nav, path("home"))
+    step = 1
+
+  action push_detail
+    nav = push(nav, path("detail"))
+    step = 2
+
+  action do_swap
+    hero_img = "assets/b.png"
+    step = 3
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeR23 presentation="cover"
+      if e.name == "detail"
+        DetailR23 img=hero_img presentation="cover"
+      if e.name == "declared"
+        DeclaredR23
+
+component HomeR23
+  view
+    column width=390 height=844
+      text "home"
+
+component DetailR23
+  props
+    img: string
+  view
+    column width=390 height=844
+      image img width=40 height=40
+
+component DeclaredR23
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r23_held",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0
+        };
+        let plan_v1 = make_plan("assets/a.png", 1);
+        let plan_v2 = make_plan("assets/b.png", 2);
+
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let plan_v2 = Arc::new(plan_v2);
+
+        let (mut session, _) = Session::open(&bytes_v1).expect("open v1");
+        session.delivery().unwrap().start("go", 100).expect("go v1");
+        let page = session.presented(0).expect("home page").presentation;
+        session
+            .round(page, true, &[], &mut |_| true)
+            .expect("drain v1");
+
+        // Build matching element pairs for shared HomeR23 component.
+        let mut pairs = Vec::new();
+        {
+            let old_t = session.plan().tables();
+            let new_t = plan_v2.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) =
+                    new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey {
+                            component: old_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                        ElementKey {
+                            component: new_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                    ));
+                }
+            }
+        }
+        session
+            .adopt(Arc::clone(&plan_v2), &pairs)
+            .expect("adopt v2 retaining hero_img = a.png");
+        assert_eq!(session.slot("hero_img"), Ok(SlotValue::Text("assets/a.png")));
+
+        // Fire `open_detail` (at +10ms) pushing `detail` while `hero_img == "assets/a.png"`,
+        // queuing an NXCB `SetId` referencing `"assets/a.png"` in `self.held`, then fire
+        // `swap_to_b` (at +20ms) updating `hero_img = "assets/b.png"` BEFORE `round()`!
+        let due_push = session
+            .device()
+            .alive
+            .copy
+            .as_ref()
+            .expect("open record")
+            .wake()
+            .expect("open_detail wake due")
+            .0;
+        session
+            .delivery()
+            .unwrap()
+            .wake(due_push)
+            .expect("push detail");
+        let due_swap = session
+            .device()
+            .alive
+            .copy
+            .as_ref()
+            .expect("open record")
+            .wake()
+            .expect("swap_to_b wake due")
+            .0;
+        session
+            .delivery()
+            .unwrap()
+            .wake(due_swap)
+            .expect("swap hero_img to b.png");
+        assert_eq!(session.slot("hero_img"), Ok(SlotValue::Text("assets/b.png")));
+
+        let names_of = |s: &Session, ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| s.plan().tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Before `round()` drains `self.held`, `detail`'s held commands still reference
+        // `"assets/a.png"`, so `scene_screen_assets("detail")` must report BOTH assets.
+        let before_round = names_of(
+            &session,
+            session
+                .scene_screen_assets("detail")
+                .expect("detail before round"),
+        );
+        assert!(
+            before_round.contains("assets/a.png") && before_round.contains("assets/b.png"),
+            "Finding #1: before round() drains self.held, scene_screen_assets must include BOTH pending held a.png and current b.png; got {before_round:?}"
+        );
+
+        let detail_page = session.presented(1).expect("detail page").presentation;
+        let mut emitted = 0usize;
+        session
+            .round(detail_page, true, &[], &mut |_| {
+                emitted += 1;
+                true
+            })
+            .expect("drain v2");
+        assert!(emitted > 0, "round() must emit the held operations");
+
+        // After `round()` drains `self.held`, `detail` only needs `"assets/b.png"`.
+        let after_round = names_of(
+            &session,
+            session
+                .scene_screen_assets("detail")
+                .expect("detail after round"),
+        );
+        assert_eq!(
+            after_round,
+            std::collections::BTreeSet::from(["assets/b.png".to_owned()]),
+            "Finding #1: after round() drains self.held, scene_screen_assets must only require current b.png; got {after_round:?}"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_round24_retains_pending_media_for_unmounted_nested_component() {
+        let assets = ["assets/a.png", "assets/b.png"].map(|path| primer_compile::Asset {
+            path,
+            kind: primer_compile::AssetKind::Picture {
+                width: 10,
+                height: 10,
+            },
+            bytes: 16,
+        });
+        let make_plan = |hero_init: &str, version: u32| {
+            let src = format!(
+                r#"routes nav
+  home "/home"
+  detail "/detail"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    go_home
+
+  state step = 0
+  state show_photo = true
+  state hero_img = "{hero_init}"
+
+  task open_detail when step == 1 and here
+    after(100ms, push_detail)
+
+  task hide_and_swap when step == 2 and here
+    after(10ms, do_hide_and_swap)
+
+  action go_home
+    nav = push(nav, path("home"))
+    step = 1
+
+  action push_detail
+    nav = push(nav, path("detail"))
+    step = 2
+
+  action do_hide_and_swap
+    show_photo = false
+    hero_img = "assets/b.png"
+    step = 3
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeR24 presentation="cover"
+      if e.name == "detail"
+        DetailR24 img=hero_img show_photo=show_photo presentation="cover"
+      if e.name == "declared"
+        DeclaredR24
+
+component HomeR24
+  view
+    column width=390 height=844
+      text "home"
+
+component DetailR24
+  props
+    img: string
+    show_photo: boolean
+  view
+    column width=390 height=844
+      if show_photo
+        PhotoR24 img=img
+
+component PhotoR24
+  props
+    img: string
+  view
+    column width=40 height=40
+      image img width=40 height=40
+
+component DeclaredR24
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r24_unmounted_nested",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0
+        };
+        let plan_v1 = make_plan("assets/a.png", 1);
+        let plan_v2 = make_plan("assets/b.png", 2);
+
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let plan_v2 = Arc::new(plan_v2);
+
+        let (mut session, _) = Session::open(&bytes_v1).expect("open v1");
+        session.delivery().unwrap().start("go", 100).expect("go v1");
+        let page = session.presented(0).expect("home page").presentation;
+        session
+            .round(page, true, &[], &mut |_| true)
+            .expect("drain v1");
+
+        let mut pairs = Vec::new();
+        {
+            let old_t = session.plan().tables();
+            let new_t = plan_v2.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) =
+                    new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey {
+                            component: old_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                        ElementKey {
+                            component: new_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                    ));
+                }
+            }
+        }
+        session
+            .adopt(Arc::clone(&plan_v2), &pairs)
+            .expect("adopt v2 retaining hero_img = a.png");
+        assert_eq!(session.slot("hero_img"), Ok(SlotValue::Text("assets/a.png")));
+
+        // 1. Mount DetailR24 with PhotoR24(img = "assets/a.png") queued in `self.held`.
+        let due_push = session
+            .device()
+            .alive
+            .copy
+            .as_ref()
+            .expect("open record")
+            .wake()
+            .expect("open_detail wake due")
+            .0;
+        session
+            .delivery()
+            .unwrap()
+            .wake(due_push)
+            .expect("push detail");
+
+        // 2. Unmount PhotoR24 and switch hero_img to "assets/b.png" BEFORE `round()`.
+        let due_hide = session
+            .device()
+            .alive
+            .copy
+            .as_ref()
+            .expect("open record")
+            .wake()
+            .expect("hide_and_swap wake due")
+            .0;
+        session
+            .delivery()
+            .unwrap()
+            .wake(due_hide)
+            .expect("hide photo and swap hero_img");
+        assert_eq!(session.slot("hero_img"), Ok(SlotValue::Text("assets/b.png")));
+
+        let names_of = |s: &Session, ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| s.plan().tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Before `round()`, querying the now-unmounted nested component `PhotoR24` must STILL
+        // include `"assets/a.png"` from its preserved held object IDs alongside `"assets/b.png"`.
+        let before_round = names_of(
+            &session,
+            session
+                .scene_screen_assets("PhotoR24")
+                .expect("PhotoR24 before round"),
+        );
+        assert!(
+            before_round.contains("assets/a.png") && before_round.contains("assets/b.png"),
+            "Finding #1: unmounted nested component PhotoR24 must retain pending held a.png before round(); got {before_round:?}"
+        );
+
+        let detail_page = session.presented(1).expect("detail page").presentation;
+        let mut emitted = 0usize;
+        session
+            .round(detail_page, true, &[], &mut |_| {
+                emitted += 1;
+                true
+            })
+            .expect("drain detail");
+        assert!(emitted > 0, "round() must emit the held operations");
+
+        // After `round()` drains `self.held`, `PhotoR24` only needs `"assets/b.png"`.
+        let after_round = names_of(
+            &session,
+            session
+                .scene_screen_assets("PhotoR24")
+                .expect("PhotoR24 after round"),
+        );
+        assert_eq!(
+            after_round,
+            std::collections::BTreeSet::from(["assets/b.png".to_owned()]),
+            "Finding #1: after round() drains self.held, PhotoR24 must only require b.png; got {after_round:?}"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_round25_moved_video_classification_and_non_media_write_skip() {
+        let assets = ["assets/a.mp4", "assets/b.mp4"].map(|path| primer_compile::Asset {
+            path,
+            kind: primer_compile::AssetKind::Video {
+                width: 16,
+                height: 16,
+            },
+            bytes: 32,
+        });
+        let make_plan = |vid_init: &str, version: u32| {
+            let src = format!(
+                r#"routes nav
+  source "/source"
+  dest "/dest"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    go_source
+
+  state step = 0
+  state clip = "{vid_init}"
+
+  task open_dest when step == 1 and here
+    after(100ms, push_dest)
+
+  task swap_clip when step == 2 and here
+    after(10ms, do_swap)
+
+  action go_source
+    nav = push(nav, path("source"))
+    step = 1
+
+  action push_dest
+    nav = push(nav, path("dest"))
+    step = 2
+
+  action do_swap
+    clip = "assets/b.mp4"
+    step = 3
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "source"
+        SourceR25 clip="assets/b.mp4" presentation="cover"
+      if e.name == "dest"
+        DestR25 clip=clip presentation="custom"
+      if e.name == "declared"
+        DeclaredR25
+
+component SourceR25
+  props
+    clip: string
+  view
+    column width=390 height=844
+      HeroVidR25 clip=clip shared-element="hero"
+
+component DestR25
+  props
+    clip: string
+  view
+    column width=390 height=844
+      HeroVidR25 clip=clip shared-element="hero"
+
+component HeroVidR25 transferable
+  props
+    clip: string
+  view
+    video clip width=100 height=100
+
+component DeclaredR25
+  view
+    column
+      video "assets/a.mp4"
+      video "assets/b.mp4"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r25_moved_video",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0
+        };
+        let plan_v1 = make_plan("assets/a.mp4", 1);
+        let plan_v2 = make_plan("assets/b.mp4", 2);
+
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+        let plan_v2 = Arc::new(plan_v2);
+
+        let (mut session, _) = Session::open(&bytes_v1).expect("open v1");
+        session.delivery().unwrap().start("go", 100).expect("go v1");
+        let page = session.presented(0).expect("source page").presentation;
+        session
+            .round(page, true, &[], &mut |_| true)
+            .expect("drain source");
+
+        // Finding #4: queuing a non-media write (e.g. scroll offset / opacity)
+        // must NOT populate `held_component_ids`.
+        assert!(session.held_component_ids.is_empty());
+        session
+            .queue_instance_writes(
+                page.instance,
+                &[nux_machine::Write::SetId {
+                    at: Vec::new(),
+                    id: 1,
+                    property: 18, // opacity (non-asset property)
+                    value: nux_machine::CommandValue::Number(0.5),
+                }],
+            )
+            .expect("queue non-media write");
+        assert!(
+            session.held_component_ids.is_empty(),
+            "Finding #4: non-media write must not index nested component IDs"
+        );
+        session
+            .round(page, true, &[], &mut |_| true)
+            .expect("drain non-media write");
+
+        let mut pairs = Vec::new();
+        {
+            let old_t = session.plan().tables();
+            let new_t = plan_v2.tables();
+            for (oi, oc) in old_t.components.iter().enumerate() {
+                let Some(name) = old_t.string(oc.name) else {
+                    continue;
+                };
+                let Some(ni) =
+                    new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                else {
+                    continue;
+                };
+                let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                for idx in 0..len {
+                    pairs.push((
+                        ElementKey {
+                            component: old_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                        ElementKey {
+                            component: new_comp,
+                            element: u32::try_from(idx).unwrap(),
+                        },
+                    ));
+                }
+            }
+        }
+        session
+            .adopt(Arc::clone(&plan_v2), &pairs)
+            .expect("adopt v2 retaining clip = a.mp4");
+        assert_eq!(session.slot("clip"), Ok(SlotValue::Text("assets/a.mp4")));
+
+        // Push `dest` (presentation="custom") and call `row_begun` to move
+        // transferable `HeroVidR25` (retaining its video engine ID without a
+        // new `Create` on `dest`) while `clip == "assets/a.mp4"`, then swap
+        // `clip = "assets/b.mp4"` BEFORE `round()` drains `dest`'s held ops!
+        let due_push = session
+            .device()
+            .alive
+            .copy
+            .as_ref()
+            .expect("open record")
+            .wake()
+            .expect("open_dest wake")
+            .0;
+        session
+            .delivery()
+            .unwrap()
+            .wake(due_push)
+            .expect("push dest");
+        let dest = session.presented(1).expect("dest presentation").presentation;
+        session
+            .write_phase(dest, Phase::Entering)
+            .expect("dest entering");
+        session
+            .round(page, true, &[], &mut |_| true)
+            .expect("round prepares carry");
+        session
+            .delivery()
+            .unwrap()
+            .row_begun(dest, due_push + 1)
+            .expect("row_begun moves transferable HeroVidR25 into dest");
+        let due_swap = session
+            .device()
+            .alive
+            .copy
+            .as_ref()
+            .expect("open record")
+            .wake()
+            .expect("swap_clip wake")
+            .0;
+        session
+            .delivery()
+            .unwrap()
+            .wake(due_swap)
+            .expect("swap clip to b.mp4");
+        assert_eq!(session.slot("clip"), Ok(SlotValue::Text("assets/b.mp4")));
+
+        let names_of = |s: &Session, ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| s.plan().tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // Finding #2: before `round()`, `dest` owns the moved video ID `moved_video_id`
+        // (originally created on `source`, NOT in `dest`'s `created_video_ids`),
+        // yet its held property-206 write referencing `"assets/a.mp4"` must still
+        // be classified as a Video so `dest` reports BOTH `a.mp4` and `b.mp4`!
+        let moved_video_id = session
+            .device()
+            .alive
+            .view
+            .of(Instance(dest.instance))
+            .expect("dest view")
+            .nested
+            .first()
+            .and_then(|n| n.state.made_with)
+            .expect("moved HeroVidR25 made_with");
+        let moved_engine_id = session.to_engine_id(dest.instance, moved_video_id);
+        assert!(
+            !session
+                .created_video_ids
+                .get(&dest.instance)
+                .is_some_and(|ids| ids.contains(&moved_engine_id)),
+            "moved transferable video id {moved_engine_id} must not be in dest created_video_ids ({:?})",
+            session.created_video_ids.get(&dest.instance)
+        );
+        let before_round = names_of(
+            &session,
+            session
+                .scene_screen_assets("dest")
+                .expect("dest before round"),
+        );
+        assert!(
+            before_round.contains("assets/a.mp4") && before_round.contains("assets/b.mp4"),
+            "Finding #2: moved transferable video must preserve video classification before round(); got {before_round:?}"
+        );
+
+        let mut p_idx = 0usize;
+        while let Some(p) = session.presented(p_idx) {
+            let pres = p.presentation;
+            session
+                .round(pres, true, &[], &mut |_| true)
+                .expect("drain presented page");
+            p_idx += 1;
+        }
+        assert!(session.held.is_empty(), "all held ops must drain after round()");
+        let after_round = names_of(
+            &session,
+            session
+                .scene_screen_assets("dest")
+                .expect("dest after round"),
+        );
+        assert_eq!(
+            after_round,
+            std::collections::BTreeSet::from(["assets/b.mp4".to_owned()]),
+            "Finding #2: after round() drains held ops, dest only requires b.mp4; got {after_round:?}"
+        );
+    }
+
+    #[test]
+    fn scene_screen_assets_round27_peer_held_and_departing_parent_site_binding() {
+        let assets = ["assets/a.png", "assets/b.png"].map(|path| primer_compile::Asset {
+            path,
+            kind: primer_compile::AssetKind::Picture {
+                width: 16,
+                height: 16,
+            },
+            bytes: 32,
+        });
+        let make_plan = |init_img: &str, version: u32| {
+            let src = format!(
+                r#"routes nav
+  home "/home"
+  detail "/detail"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    open_detail
+
+  state step = 0
+  state img = "{init_img}"
+
+  task step_one when step == 1 and here
+    after(50ms, swap_and_pop)
+
+  action open_detail
+    nav = push(push(nav, path("home")), path("detail"))
+    step = 1
+
+  action swap_and_pop
+    img = "assets/b.png"
+    nav = back(nav)
+    step = 2
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeR27 presentation="cover"
+      if e.name == "detail"
+        DetailR27 img=img presentation="fade"
+      if e.name == "declared"
+        DeclaredR27
+
+component HomeR27
+  view
+    column width=390 height=844
+      text "home"
+
+component DetailR27
+  props
+    img: string
+  view
+    column width=390 height=844
+      ChildCardR27
+      text img
+
+component ChildCardR27
+  view
+    image "assets/b.png" width=80 height=80
+
+component DeclaredR27
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let compiled = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r27_peer_and_departing",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            // Attach a parent `site_targets` ImageAsset binding on `DetailR27`'s `img`
+            // binding targeting placed child `ChildCardR27`'s root Image (prop 206),
+            // then round-trip through `encode_plan` + `admit_plan` to ensure a valid admitted plan.
+            let mut t = compiled.tables().clone();
+            let detail_comp = ComponentId(
+                u32::try_from(
+                    t.components
+                        .iter()
+                        .position(|c| t.string(c.name) == Some("DetailR27"))
+                        .expect("DetailR27"),
+                )
+                .unwrap(),
+            );
+            let child_comp = ComponentId(
+                u32::try_from(
+                    t.components
+                        .iter()
+                        .position(|c| t.string(c.name) == Some("ChildCardR27"))
+                        .expect("ChildCardR27"),
+                )
+                .unwrap(),
+            );
+            let child_arm = t
+                .regions_of(detail_comp)
+                .expect("detail regions")
+                .iter()
+                .flat_map(|r| r.arms.iter())
+                .find(|&arm_id| {
+                    t.arms.get(arm_id.index()).is_some_and(|arm| {
+                        arm.is_placed()
+                            && matches!(arm.shows, primer_plan::Shows::Component { component, .. } if component == child_comp)
+                    })
+                })
+                .expect("placed ChildCardR27 arm");
+            let child_el = t
+                .elements_of(child_comp)
+                .expect("child elements")
+                .first()
+                .expect("child root element");
+            let img_pos = u32::try_from(
+                child_el
+                    .objects
+                    .iter()
+                    .position(|oid| t.element_objects.get(oid.index()).is_some_and(|o| o.kind == 100))
+                    .expect("Image object on ChildCardR27 root"),
+            )
+            .unwrap();
+            let detail_root_obj = t
+                .elements_of(detail_comp)
+                .expect("detail elements")
+                .iter()
+                .flat_map(|el| el.objects.iter())
+                .find_map(|oid| t.element_objects.get(oid.index()).and_then(|o| o.object))
+                .expect("detail named element object");
+            let detail_binding = t.components[detail_comp.index()]
+                .bindings
+                .iter()
+                .find(|&bid| {
+                    t.bindings
+                        .get(bid.index())
+                        .and_then(|b| t.body(b.value))
+                        .is_some_and(|ins| ins.contains(&primer_plan::Instr::Prop(0)))
+                })
+                .expect("DetailR27 binding reading img");
+            t.bindings[detail_binding.index()].object = detail_root_obj;
+            t.bindings[detail_binding.index()].when = primer_plan::When::Changes;
+            t.binding_targets.retain(|row| row.binding != detail_binding);
+            t.site_targets.push(primer_plan::SiteTargetRow {
+                binding: detail_binding,
+                arm: child_arm,
+                root: 0,
+                position: img_pos,
+                property: nux_scene_driver::IMAGE_ASSET_ID_PROPERTY,
+                kind: primer_plan::property::ValueKind::ImageAsset,
+            });
+            t.site_targets.sort_by_key(|r| r.binding);
+            let bytes = primer_plan::encode_plan(&t).expect("encode modified plan");
+            let decoded = primer_plan::decode_plan(&bytes).expect("decode modified plan");
+            nux_machine::load_plan(decoded, &Provides::nothing()).expect("admit plan")
+        };
+        let plan_v1 = make_plan("assets/a.png", 1);
+        let plan_v2 = Arc::new(make_plan("assets/b.png", 2));
+        let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+
+        let names_of = |s: &Session, ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| s.plan().tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // --- Part 1 (Finding #1): live screen on primary + peer, mutate `a.png -> b.png`,
+        // drain ONLY primary -> `scene_screen_assets("detail")` STILL reports both `a.png` and `b.png`
+        // until `peer_round` drains (or peer detaches).
+        {
+            let make_live_plan = |init_img: &str, version: u32| {
+                let src = format!(
+                    r#"routes nav
+  detail "/detail"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    open_detail
+
+  state step = 0
+  state img = "{init_img}"
+
+  task swap_task when step == 1 and here
+    after(50ms, do_swap)
+
+  action open_detail
+    nav = push(nav, path("detail"))
+    step = 1
+
+  action do_swap
+    img = "assets/b.png"
+    step = 2
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "detail"
+        DetailLiveR27 img=img
+      if e.name == "declared"
+        DeclaredLiveR27
+
+component DetailLiveR27
+  props
+    img: string
+  view
+    column width=390 height=844
+      image img width=80 height=80
+
+component DeclaredLiveR27
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+"#
+                );
+                let files = [("main.pr", src.as_str())];
+                primer_compile::compile_with_scene_in(
+                    &files,
+                    &assets,
+                    &[],
+                    "main",
+                    &primer_compile::Header {
+                        app: "app",
+                        experience: "r27_peer_live",
+                        version,
+                    },
+                )
+                .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+                .0
+            };
+            let pv1 = make_live_plan("assets/a.png", 1);
+            let pv2 = Arc::new(make_live_plan("assets/b.png", 2));
+            let b1 = primer_plan::encode_plan(pv1.tables()).expect("encode live v1");
+            let (mut session, _) = Session::open(&b1).expect("open live v1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let detail_p = session.presented(0).expect("detail").presentation;
+            session.round(detail_p, true, &[], &mut |_| true).expect("drain v1");
+            session.adopt(Arc::clone(&pv2), &[]).expect("adopt live v2");
+            assert_eq!(session.slot("img"), Ok(SlotValue::Text("assets/a.png")));
+
+            let peer_id = session
+                .attach_peer_display(crate::PeerDisplayConfig::new(nux_machine::Place::default()))
+                .expect("attach peer");
+
+            let due = session
+                .device()
+                .alive
+                .copy
+                .as_ref()
+                .unwrap()
+                .wake()
+                .expect("swap wake")
+                .0;
+            session.delivery().unwrap().wake(due).expect("swap to b.png");
+            // Drain ONLY primary display!
+            session
+                .round(detail_p, true, &[], &mut |_| true)
+                .expect("drain primary only");
+
+            let before_peer_round = names_of(
+                &session,
+                session.scene_screen_assets("detail").expect("detail before peer_round"),
+            );
+            assert_eq!(
+                before_peer_round,
+                std::collections::BTreeSet::from([
+                    "assets/a.png".to_owned(),
+                    "assets/b.png".to_owned(),
+                ]),
+                "Finding #1: pending peer.held ops must retain a.png until peer drains; got {before_peer_round:?}"
+            );
+
+            // Drain peer display -> a.png drops cleanly!
+            let mut peer_ops = 0usize;
+            session
+                .peer_round(peer_id, detail_p, true, &[], &mut |_| {
+                    peer_ops += 1;
+                    true
+                })
+                .expect("peer_round");
+            assert!(peer_ops > 0);
+            let after_peer_round = names_of(
+                &session,
+                session.scene_screen_assets("detail").expect("detail after peer_round"),
+            );
+            assert_eq!(
+                after_peer_round,
+                std::collections::BTreeSet::from(["assets/b.png".to_owned()]),
+                "Finding #1: after peer_round drains, detail must only require b.png; got {after_peer_round:?}"
+            );
+        }
+
+        // --- Part 2 (Finding #2): Departing fade parent (`DetailR27`) has a parent
+        // `site_targets` binding writing `a.png` onto placed child `ChildCardR27`.
+        // When `swap_and_pop` changes `img` to `b.png` and pops `detail` (entering
+        // `self.leaving`), querying `"ChildCardR27"` MUST still include `a.png`!
+        {
+            let mut pairs = Vec::new();
+            {
+                let old_t = plan_v1.tables();
+                let new_t = plan_v2.tables();
+                for (oi, oc) in old_t.components.iter().enumerate() {
+                    let Some(name) = old_t.string(oc.name) else {
+                        continue;
+                    };
+                    let Some(ni) =
+                        new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                    else {
+                        continue;
+                    };
+                    let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                    let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                    let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                    for idx in 0..len {
+                        pairs.push((
+                            ElementKey {
+                                component: old_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                            ElementKey {
+                                component: new_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                        ));
+                    }
+                }
+            }
+            let (mut session, _) = Session::open(&bytes_v1).expect("open v1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let home_p = session.presented(0).expect("home").presentation;
+            let detail_row = session.presented(1).expect("detail").presentation;
+            assert_eq!(session.native_page(detail_row).unwrap(), home_p);
+            session.write_phase(detail_row, Phase::Entering).unwrap();
+            session.round(home_p, true, &[], &mut |_| true).unwrap();
+            session.write_phase(detail_row, Phase::Idle).unwrap();
+            session.round(home_p, true, &[], &mut |_| true).unwrap();
+            session.adopt(Arc::clone(&plan_v2), &pairs).expect("adopt v2");
+            assert_eq!(session.slot("img"), Ok(SlotValue::Text("assets/a.png")));
+
+            let due = session
+                .device()
+                .alive
+                .copy
+                .as_ref()
+                .unwrap()
+                .wake()
+                .expect("swap_and_pop wake")
+                .0;
+            session
+                .delivery()
+                .unwrap()
+                .wake(due)
+                .expect("swap and pop detail into leaving");
+            assert!(
+                session.leaving.contains_key(&detail_row.instance),
+                "detail fade presentation must be in session.leaving"
+            );
+            // Drain any remaining held ops so ONLY `leaving`'s `last_view` written site binding retains `a.png`!
+            session.round(home_p, true, &[], &mut |_| true).expect("drain home");
+
+            let child_assets = names_of(
+                &session,
+                session
+                    .scene_screen_assets("ChildCardR27")
+                    .expect("ChildCardR27 while parent departing"),
+            );
+            assert!(
+                child_assets.contains("assets/a.png") && child_assets.contains("assets/b.png"),
+                "Finding #2: departing parent site-target binding must retain a.png for ChildCardR27; got {child_assets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scene_screen_assets_round28_peer_only_live_video_retirement_and_masked_departing() {
+        let place_w = |w: f64| nux_machine::Place {
+            inset_top: primer_plan::Number::ZERO,
+            inset_right: primer_plan::Number::ZERO,
+            inset_bottom: primer_plan::Number::ZERO,
+            inset_left: primer_plan::Number::ZERO,
+            width: primer_plan::Number::new(w).unwrap(),
+            height: primer_plan::Number::new(844.0).unwrap(),
+            on_top: true,
+        };
+        let names_of = |s: &Session, ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| s.plan().tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // --- Part 1 (Finding #1 P1): Live peer-only mounted component after
+        // BOTH primary and peer drain their ops MUST still seed live own slots! ---
+        {
+            let assets = ["assets/a.png", "assets/b.png"].map(|path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture {
+                    width: 64,
+                    height: 64,
+                },
+                bytes: 32,
+            });
+            let make_peer_plan = |init_img: &str, version: u32| -> Plan {
+                let src = format!(
+                    r#"
+routes nav
+  home "/"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeR28
+      if e.name == "declared"
+        DeclaredR28
+
+component HomeR28
+  view
+    column width=390 height=844
+      if env(width) < 600
+        CardR28
+      else
+        text "wide"
+
+component CardR28
+  state img = "{init_img}"
+  view
+    image img width=64 height=64
+
+component DeclaredR28
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+"#
+                );
+                let files = [("main.pr", src.as_str())];
+                primer_compile::compile_with_scene_in(
+                    &files,
+                    &assets,
+                    &[],
+                    "main",
+                    &primer_compile::Header {
+                        app: "app",
+                        experience: "r28_peer_live_only",
+                        version,
+                    },
+                )
+                .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+                .0
+            };
+            let pv1 = make_peer_plan("assets/a.png", 1);
+            let pv2 = Arc::new(make_peer_plan("assets/b.png", 2));
+            let mut pairs = Vec::new();
+            {
+                let old_t = pv1.tables();
+                let new_t = pv2.tables();
+                for (oi, oc) in old_t.components.iter().enumerate() {
+                    let Some(name) = old_t.string(oc.name) else {
+                        continue;
+                    };
+                    let Some(ni) =
+                        new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                    else {
+                        continue;
+                    };
+                    let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                    let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                    let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                    for idx in 0..len {
+                        pairs.push((
+                            ElementKey {
+                                component: old_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                            ElementKey {
+                                component: new_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                        ));
+                    }
+                }
+            }
+            let bytes_v1 = primer_plan::encode_plan(pv1.tables()).expect("encode v1");
+            let (mut session, _) = Session::open(&bytes_v1).expect("open v1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let home_p = session.presented(0).expect("home").presentation;
+            // Start narrow on primary so CardR28 mounts with own slot = "assets/a.png".
+            session
+                .delivery()
+                .unwrap()
+                .place(home_p.instance, place_w(390.0), 110)
+                .expect("narrow primary");
+            session.round(home_p, true, &[], &mut |_| true).expect("drain v1");
+            // Adopt v2 (changing CardR28 static init to "assets/b.png").
+            session.adopt(Arc::clone(&pv2), &pairs).expect("adopt v2");
+            // Attach narrow peer so peer mounts CardR28 with synced own slot = "assets/a.png".
+            let peer_id = session
+                .attach_peer_display(crate::PeerDisplayConfig::new(place_w(390.0)))
+                .expect("attach narrow peer");
+            session
+                .peer_round(peer_id, home_p, true, &[], &mut |_| true)
+                .expect("drain peer initial");
+            // Now widen primary so ONLY peer mounts CardR28, and drain BOTH displays!
+            session
+                .delivery()
+                .unwrap()
+                .place(home_p.instance, place_w(900.0), 120)
+                .expect("widen primary");
+            session
+                .round(home_p, true, &[], &mut |_| true)
+                .expect("drain wide primary");
+            session
+                .peer_round(peer_id, home_p, true, &[], &mut |_| true)
+                .expect("drain narrow peer");
+            assert!(
+                session
+                    .peers
+                    .get(&peer_id)
+                    .unwrap()
+                    .held
+                    .values()
+                    .all(Vec::is_empty),
+                "peer held queue must be completely drained"
+            );
+
+            let home_assets =
+                names_of(&session, session.scene_screen_assets("home").expect("home"));
+            let card_assets =
+                names_of(&session, session.scene_screen_assets("CardR28").expect("CardR28"));
+            assert!(
+                home_assets.contains("assets/a.png") && card_assets.contains("assets/a.png"),
+                "Finding #1: live peer-only CardR28 must retain a.png after both displays drain; home={home_assets:?}, card={card_assets:?}"
+            );
+        }
+
+        // --- Part 2 (Finding #6 P2): Mounting & unmounting videos repeatedly on
+        // a peer display must retire dropped video IDs from `peer.created_video_ids`. ---
+        {
+            let assets = [primer_compile::Asset {
+                path: "assets/clip.mp4",
+                kind: primer_compile::AssetKind::Video {
+                    width: 128,
+                    height: 72,
+                },
+                bytes: 64,
+            }];
+            let src = r#"
+routes nav
+  home "/"
+
+event client go()
+
+component App
+  state step = 0
+  state show_vid = false persist
+  on go
+    open_home
+  task auto_mount when step > 0 and step <= 20 and not show_vid
+    after(10ms, flip)
+  task auto_unmount when step > 0 and step <= 20 and show_vid
+    after(10ms, flip)
+  action open_home
+    nav = push(nav, path("home"))
+    step = 1
+  action flip
+    show_vid = not show_vid
+    step = step + 1
+  view
+    for e in stack(nav) key=e.id
+      HomeVid show_vid=show_vid
+
+component HomeVid
+  props
+    show_vid: boolean
+  view
+    column width=390 height=844
+      if show_vid
+        video "assets/clip.mp4" width=128 height=72
+      else
+        text "off"
+"#;
+            let files = [("main.pr", src)];
+            let plan = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r28_peer_video_retire",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            let bytes = primer_plan::encode_plan(plan.tables()).expect("encode vid plan");
+            let (mut session, _) = Session::open(&bytes).expect("open vid");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let home_p = session.presented(0).expect("home").presentation;
+            let peer_id = session
+                .attach_peer_display(crate::PeerDisplayConfig::new(place_w(390.0)))
+                .expect("attach peer");
+            session.round(home_p, true, &[], &mut |_| true).expect("round");
+            session
+                .peer_round(peer_id, home_p, true, &[], &mut |_| true)
+                .expect("peer round");
+
+            for _ in 0..10 {
+                // Mount video
+                let due = session
+                    .device()
+                    .alive
+                    .copy
+                    .as_ref()
+                    .unwrap()
+                    .wake()
+                    .expect("mount wake")
+                    .0;
+                session.delivery().unwrap().wake(due).expect("mount");
+                session.round(home_p, true, &[], &mut |_| true).expect("round on");
+                session
+                    .peer_round(peer_id, home_p, true, &[], &mut |_| true)
+                    .expect("peer round on");
+                let mounted_cnt: usize = session
+                    .peers
+                    .get(&peer_id)
+                    .unwrap()
+                    .created_video_ids
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum();
+                assert_eq!(mounted_cnt, 1, "one live video ID while mounted");
+
+                // Unmount video
+                let due = session
+                    .device()
+                    .alive
+                    .copy
+                    .as_ref()
+                    .unwrap()
+                    .wake()
+                    .expect("unmount wake")
+                    .0;
+                session.delivery().unwrap().wake(due).expect("unmount");
+                session.round(home_p, true, &[], &mut |_| true).expect("round off");
+                session
+                    .peer_round(peer_id, home_p, true, &[], &mut |_| true)
+                    .expect("peer round off");
+                let unmounted_cnt: usize = session
+                    .peers
+                    .get(&peer_id)
+                    .unwrap()
+                    .created_video_ids
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum();
+                assert_eq!(
+                    unmounted_cnt, 0,
+                    "Finding #6: dropped peer video ID must be retired immediately after peer_round"
+                );
+            }
+        }
+
+        // --- Part 3 (Finding #8 P3): Departing child component whose own image
+        // binding (`c.png`) is masked by parent `site_targets` (`a.png`) MUST
+        // exclude `c.png` even while departing in `session.leaving`! ---
+        {
+            let assets = ["assets/a.png", "assets/b.png", "assets/c.png"].map(|path| {
+                primer_compile::Asset {
+                    path,
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 64,
+                        height: 64,
+                    },
+                    bytes: 32,
+                }
+            });
+            let make_masked_plan = |init_img: &str, version: u32| -> Plan {
+                let src = format!(
+                    r#"
+routes nav
+  home "/"
+  detail "/detail"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    open_detail
+  state step = 0
+  state img = "{init_img}"
+  task auto_swap when step == 1
+    after(50ms, swap_and_pop)
+  action open_detail
+    nav = push(push(nav, path("home")), path("detail"))
+    step = 1
+  action swap_and_pop
+    img = "assets/b.png"
+    nav = back(nav)
+    step = 2
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeMaskR28 presentation="cover"
+      if e.name == "detail"
+        DetailMaskR28 img=img presentation="fade"
+      if e.name == "declared"
+        DeclaredMaskR28
+
+component HomeMaskR28
+  view
+    column width=390 height=844
+      text "home"
+
+component DetailMaskR28
+  props
+    img: string
+  view
+    column width=390 height=844
+      ChildMaskR28
+      text img
+
+component ChildMaskR28
+  state masked_img = "assets/c.png"
+  view
+    image masked_img width=64 height=64
+
+component DeclaredMaskR28
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+      image "assets/c.png"
+"#
+                );
+                let files = [("main.pr", src.as_str())];
+                let compiled = primer_compile::compile_with_scene_in(
+                    &files,
+                    &assets,
+                    &[],
+                    "main",
+                    &primer_compile::Header {
+                        app: "app",
+                        experience: "r28_masked_departing",
+                        version,
+                    },
+                )
+                .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+                .0;
+                let mut t = compiled.tables().clone();
+                let detail_comp = ComponentId(
+                    u32::try_from(
+                        t.components
+                            .iter()
+                            .position(|c| t.string(c.name) == Some("DetailMaskR28"))
+                            .expect("DetailMaskR28"),
+                    )
+                    .unwrap(),
+                );
+                let child_comp = ComponentId(
+                    u32::try_from(
+                        t.components
+                            .iter()
+                            .position(|c| t.string(c.name) == Some("ChildMaskR28"))
+                            .expect("ChildMaskR28"),
+                    )
+                    .unwrap(),
+                );
+                let child_arm = t
+                    .regions_of(detail_comp)
+                    .expect("detail regions")
+                    .iter()
+                    .flat_map(|r| r.arms.iter())
+                    .find(|&arm_id| {
+                        t.arms.get(arm_id.index()).is_some_and(|arm| {
+                            arm.is_placed()
+                                && matches!(arm.shows, primer_plan::Shows::Component { component, .. } if component == child_comp)
+                        })
+                    })
+                    .expect("placed ChildMaskR28 arm");
+                let child_el = t
+                    .elements_of(child_comp)
+                    .expect("child elements")
+                    .first()
+                    .expect("child root");
+                let img_pos = u32::try_from(
+                    child_el
+                        .objects
+                        .iter()
+                        .position(|oid| t.element_objects.get(oid.index()).is_some_and(|o| o.kind == 100))
+                        .expect("Image on ChildMaskR28"),
+                )
+                .unwrap();
+                let detail_root_obj = t
+                    .elements_of(detail_comp)
+                    .expect("detail elements")
+                    .iter()
+                    .flat_map(|el| el.objects.iter())
+                    .find_map(|oid| t.element_objects.get(oid.index()).and_then(|o| o.object))
+                    .expect("detail named object");
+                let detail_binding = t.components[detail_comp.index()]
+                    .bindings
+                    .iter()
+                    .find(|&bid| {
+                        t.bindings
+                            .get(bid.index())
+                            .and_then(|b| t.body(b.value))
+                            .is_some_and(|ins| ins.contains(&primer_plan::Instr::Prop(0)))
+                    })
+                    .expect("DetailMaskR28 img binding");
+                t.bindings[detail_binding.index()].object = detail_root_obj;
+                t.bindings[detail_binding.index()].when = primer_plan::When::Changes;
+                t.binding_targets.retain(|row| row.binding != detail_binding);
+                t.site_targets.push(primer_plan::SiteTargetRow {
+                    binding: detail_binding,
+                    arm: child_arm,
+                    root: 0,
+                    position: img_pos,
+                    property: nux_scene_driver::IMAGE_ASSET_ID_PROPERTY,
+                    kind: primer_plan::property::ValueKind::ImageAsset,
+                });
+                t.site_targets.sort_by_key(|r| r.binding);
+                let bytes = primer_plan::encode_plan(&t).expect("encode masked plan");
+                let decoded = primer_plan::decode_plan(&bytes).expect("decode masked plan");
+                nux_machine::load_plan(decoded, &Provides::nothing()).expect("admit masked plan")
+            };
+            let pv1 = make_masked_plan("assets/a.png", 1);
+            let pv2 = Arc::new(make_masked_plan("assets/b.png", 2));
+            let bytes_v1 = primer_plan::encode_plan(pv1.tables()).expect("encode v1");
+            let mut pairs = Vec::new();
+            {
+                let old_t = pv1.tables();
+                let new_t = pv2.tables();
+                for (oi, oc) in old_t.components.iter().enumerate() {
+                    let Some(name) = old_t.string(oc.name) else {
+                        continue;
+                    };
+                    let Some(ni) =
+                        new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                    else {
+                        continue;
+                    };
+                    let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                    let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                    let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                    for idx in 0..len {
+                        pairs.push((
+                            ElementKey {
+                                component: old_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                            ElementKey {
+                                component: new_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                        ));
+                    }
+                }
+            }
+            let (mut session, _) = Session::open(&bytes_v1).expect("open masked v1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let home_p = session.presented(0).expect("home").presentation;
+            let detail_row = session.presented(1).expect("detail").presentation;
+            session.write_phase(detail_row, Phase::Entering).unwrap();
+            session.round(home_p, true, &[], &mut |_| true).unwrap();
+            session.write_phase(detail_row, Phase::Idle).unwrap();
+            session.round(home_p, true, &[], &mut |_| true).unwrap();
+            session.adopt(Arc::clone(&pv2), &pairs).expect("adopt masked v2");
+
+            let due = session
+                .device()
+                .alive
+                .copy
+                .as_ref()
+                .unwrap()
+                .wake()
+                .expect("wake")
+                .0;
+            session.delivery().unwrap().wake(due).expect("pop detail");
+            assert!(session.leaving.contains_key(&detail_row.instance));
+            session.round(home_p, true, &[], &mut |_| true).expect("drain home");
+
+            let child_assets = names_of(
+                &session,
+                session
+                    .scene_screen_assets("ChildMaskR28")
+                    .expect("ChildMaskR28 while departing"),
+            );
+            assert!(
+                child_assets.contains("assets/a.png") && !child_assets.contains("assets/c.png"),
+                "Finding #8: departing child must include parent override a.png and exclude masked child binding c.png; got {child_assets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round29_slot_content_independent_of_receiver_override_and_peer_video_prune() {
+        use std::sync::Arc;
+        use primer_plan::ComponentId;
+
+        let names_of = |session: &Session, ordinals: Vec<u32>| -> std::collections::BTreeSet<String> {
+            let assets = &session.plan().tables().assets;
+            ordinals
+                .into_iter()
+                .filter_map(|ord| assets.get(ord as usize).map(|a| a.name().to_owned()))
+                .collect()
+        };
+
+        // --- 1. Finding #1: Slot content (`RegionKind::Children`) must remain
+        // independent of receiver site overrides when collecting departing written media. ---
+        {
+            let assets = ["assets/a.png", "assets/b.png", "assets/c.png"].map(|path| {
+                primer_compile::Asset {
+                    path,
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 64,
+                        height: 64,
+                    },
+                    bytes: 32,
+                }
+            });
+            let make_slot_plan = |init_img: &str, version: u32| -> Plan {
+                let src = format!(
+                    r##"
+routes nav
+  home "/"
+  detail "/detail"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    open_detail
+  state step = 0
+  state img = "{init_img}"
+  task auto_swap when step == 1
+    after(50ms, swap_and_pop)
+  action open_detail
+    nav = push(push(nav, path("home")), path("detail"))
+    step = 1
+  action swap_and_pop
+    img = "assets/b.png"
+    nav = back(nav)
+    step = 2
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeSlotR29 presentation="cover"
+      if e.name == "detail"
+        DetailSlotR29 img=img presentation="fade"
+      if e.name == "declared"
+        DeclaredSlotR29
+
+component HomeSlotR29
+  view
+    column width=390 height=844
+      text "home"
+
+component SlotReceiverR29
+  slot
+  view
+    box width=64 height=64 background-color="#112233" border-color="#445566" border-width=1
+      image "assets/c.png" width=64 height=64
+      children
+
+component SlotBodyR29
+  props
+    src: string
+  view
+    image src width=64 height=64
+
+component DetailSlotR29
+  props
+    img: string
+  view
+    column width=390 height=844
+      SlotReceiverR29
+        SlotBodyR29 src=img
+
+component DeclaredSlotR29
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+      image "assets/c.png"
+"##
+                );
+                let files = [("main.pr", src.as_str())];
+                let compiled = primer_compile::compile_with_scene_in(
+                    &files,
+                    &assets,
+                    &[],
+                    "main",
+                    &primer_compile::Header {
+                        app: "app",
+                        experience: "r29_slot_mask",
+                        version,
+                    },
+                )
+                .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+                .0;
+                let mut t = compiled.tables().clone();
+                let detail_comp = ComponentId(
+                    u32::try_from(
+                        t.components
+                            .iter()
+                            .position(|c| t.string(c.name) == Some("DetailSlotR29"))
+                            .expect("DetailSlotR29"),
+                    )
+                    .unwrap(),
+                );
+                let receiver_comp = ComponentId(
+                    u32::try_from(
+                        t.components
+                            .iter()
+                            .position(|c| t.string(c.name) == Some("SlotReceiverR29"))
+                            .expect("SlotReceiverR29"),
+                    )
+                    .unwrap(),
+                );
+                let slot_body_comp = ComponentId(
+                    u32::try_from(
+                        t.components
+                            .iter()
+                            .position(|c| t.string(c.name) == Some("SlotBodyR29"))
+                            .expect("SlotBodyR29"),
+                    )
+                    .unwrap(),
+                );
+                // Find the Image position in SlotBodyR29's root element and attach a
+                // matching site override on DetailSlotR29's placement of SlotReceiverR29.
+                let slot_img_pos = {
+                    let els = t.elements_of(slot_body_comp).expect("slot body els");
+                    let el0 = &els[0];
+                    (0..el0.objects.len)
+                        .find(|&pos| {
+                            el0.objects
+                                .nth(pos)
+                                .and_then(|oid| t.element_objects.get(oid.index()))
+                                .is_some_and(|o| o.kind == 100)
+                        })
+                        .expect("slot body image pos")
+                };
+                let s_c = t
+                    .strings
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, _)| {
+                        let id = primer_plan::StrId(u32::try_from(i).unwrap());
+                        (t.string(id) == Some("assets/c.png")).then_some(id)
+                    })
+                    .expect("s_c");
+                let receiver_arm = t
+                    .regions_of(detail_comp)
+                    .expect("detail regions")
+                    .iter()
+                    .flat_map(|r| r.arms.iter())
+                    .find(|&arm_id| {
+                        t.arms.get(arm_id.index()).is_some_and(|arm| {
+                            arm.is_placed()
+                                && matches!(arm.shows, primer_plan::Shows::Component { component, .. } if component == receiver_comp)
+                        })
+                    })
+                    .expect("placed SlotReceiverR29 arm");
+                let sc_start = u32::try_from(t.site_constants.len()).unwrap();
+                t.site_constants.push(primer_plan::SiteConstantRow {
+                    root: 0,
+                    position: slot_img_pos,
+                    property: nux_scene_driver::IMAGE_ASSET_ID_PROPERTY,
+                    value: primer_plan::EngineValue::Asset(s_c),
+                });
+                t.arms[receiver_arm.index()].site = primer_plan::Rows::new(sc_start, 1);
+
+                let bytes = primer_plan::encode_plan(&t).expect("encode slot plan");
+                let decoded = primer_plan::decode_plan(&bytes).expect("decode slot plan");
+                nux_machine::load_plan(decoded, &Provides::nothing()).expect("admit slot plan")
+            };
+
+            let pv1 = make_slot_plan("assets/a.png", 1);
+            let pv2 = Arc::new(make_slot_plan("assets/b.png", 2));
+            let bytes_v1 = primer_plan::encode_plan(pv1.tables()).expect("encode v1");
+            let mut pairs = Vec::new();
+            {
+                let old_t = pv1.tables();
+                let new_t = pv2.tables();
+                for (oi, oc) in old_t.components.iter().enumerate() {
+                    let Some(name) = old_t.string(oc.name) else {
+                        continue;
+                    };
+                    let Some(ni) =
+                        new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                    else {
+                        continue;
+                    };
+                    let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                    let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                    let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                    for idx in 0..len {
+                        pairs.push((
+                            ElementKey {
+                                component: old_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                            ElementKey {
+                                component: new_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                        ));
+                    }
+                }
+            }
+            let (mut session, _) = Session::open(&bytes_v1).expect("open slot v1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let home_p = session.presented(0).expect("home").presentation;
+            let detail_row = session.presented(1).expect("detail").presentation;
+            session.write_phase(detail_row, Phase::Entering).unwrap();
+            session.round(home_p, true, &[], &mut |_| true).unwrap();
+            session.write_phase(detail_row, Phase::Idle).unwrap();
+            session.round(home_p, true, &[], &mut |_| true).unwrap();
+            session.adopt(Arc::clone(&pv2), &pairs).expect("adopt slot v2");
+
+            let due = session
+                .device()
+                .alive
+                .copy
+                .as_ref()
+                .unwrap()
+                .wake()
+                .expect("wake")
+                .0;
+            session.delivery().unwrap().wake(due).expect("pop detail");
+            assert!(session.leaving.contains_key(&detail_row.instance));
+            session.round(home_p, true, &[], &mut |_| true).expect("drain home");
+
+            let slot_assets = names_of(
+                &session,
+                session
+                    .scene_screen_assets("SlotBodyR29")
+                    .expect("SlotBodyR29 while departing"),
+            );
+            assert!(
+                slot_assets.contains("assets/a.png"),
+                "Finding #1: departing slot content must keep still-displayed assets/a.png independent of receiver site override; got {slot_assets:?}"
+            );
+        }
+
+        // --- 2. Finding #4: Peer display video pruning stays fast with many video rows
+        // and only prunes when teardowns happen. ---
+        {
+            let vid_assets = [primer_compile::Asset {
+                path: "assets/clip.mp4",
+                kind: primer_compile::AssetKind::Video {
+                    width: 16,
+                    height: 16,
+                },
+                bytes: 64,
+            }];
+            let src = r#"
+routes nav
+  home "/"
+
+event client go()
+
+component App
+  on go
+    show_main
+  state show_rows = true
+  task auto_hide when show_rows
+    after(50ms, hide_rows)
+  action show_main
+    nav = push(nav, path("home"))
+    show_rows = true
+  action hide_rows
+    show_rows = false
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeVidR29 show_rows=show_rows
+
+component VideoRowR29
+  props
+    src: string
+  view
+    video src width=16 height=16
+
+component HomeVidR29
+  props
+    show_rows: boolean
+  state items = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20"]
+  view
+    column width=390 height=844
+      if show_rows
+        column
+          for item in items key=item
+            VideoRowR29 src="assets/clip.mp4"
+"#;
+            let files = [("main.pr", src)];
+            let compiled = primer_compile::compile_with_scene_in(
+                &files,
+                &vid_assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r29_peer_video_prune",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            let bytes = primer_plan::encode_plan(compiled.tables()).expect("encode peer video list");
+            let (mut session, _) = Session::open(&bytes).expect("open peer video list");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let main_p = session.presented(0).expect("main").presentation;
+            session.round(main_p, true, &[], &mut |_| true).unwrap();
+
+            let peer_id = session
+                .attach_peer_display(crate::peer::PeerDisplayConfig::new(Place::default()))
+                .expect("attach peer");
+            session
+                .peer_round(peer_id, main_p, true, &[], &mut |_| true)
+                .expect("initial peer_round");
+            assert_eq!(
+                session
+                    .peers
+                    .get(&peer_id)
+                    .and_then(|p| p.created_video_ids.get(&main_p.instance))
+                    .map_or(0, |s| s.len()),
+                20,
+                "peer should track all 20 created video IDs"
+            );
+            assert!(
+                session
+                    .peers
+                    .get(&peer_id)
+                    .is_some_and(|p| p.video_prune_pending.is_empty()),
+                "no video prune should be pending when no teardown occurred"
+            );
+            // Repeated idle rounds do not schedule pruning.
+            for _ in 0..10 {
+                session
+                    .peer_round(peer_id, main_p, true, &[], &mut |_| true)
+                    .expect("idle peer_round");
+            }
+            assert!(
+                session
+                    .peers
+                    .get(&peer_id)
+                    .is_some_and(|p| p.video_prune_pending.is_empty()),
+                "idle peer rounds must leave video_prune_pending empty"
+            );
+
+            // Hiding the rows marks video_prune_pending until peer drains, then prunes to 0.
+            session
+                .delivery()
+                .unwrap()
+                .wake(200)
+                .expect("wake auto_hide");
+            assert!(
+                session
+                    .peers
+                    .get(&peer_id)
+                    .is_some_and(|p| p.video_prune_pending.contains(&main_p.instance)),
+                "teardown should mark video_prune_pending before peer drains"
+            );
+            session
+                .peer_round(peer_id, main_p, true, &[], &mut |_| true)
+                .expect("drain teardown peer_round");
+            assert!(
+                session
+                    .peers
+                    .get(&peer_id)
+                    .is_some_and(|p| !p.created_video_ids.contains_key(&main_p.instance)
+                        && p.video_prune_pending.is_empty()),
+                "peer video IDs should be pruned cleanly once teardown drains"
+            );
+        }
+    }
+
+    #[test]
+    fn round30_adopt_remaps_peer_held_component_ids() {
+        let assets = ["assets/a.png", "assets/b.png", "assets/other.png"].map(|path| {
+            primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture {
+                    width: 32,
+                    height: 32,
+                },
+                bytes: 32,
+            }
+        });
+        let make_plan = |include_other_before_child: bool, img: &str, version: u32| -> Plan {
+            let other_route = if include_other_before_child {
+                "  other \"/other\"\n"
+            } else {
+                ""
+            };
+            let other_branch = if include_other_before_child {
+                "      if e.name == \"other\"\n        OtherR30\n"
+            } else {
+                ""
+            };
+            let other_comp = if include_other_before_child {
+                "component OtherR30\n  view\n    image \"assets/other.png\" width=32 height=32\n\n"
+            } else {
+                ""
+            };
+            let src = format!(
+                r#"
+routes nav
+  home "/"
+{other_route}  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeR30
+{other_branch}      if e.name == "declared"
+        DeclaredR30
+
+{other_comp}component ChildR30
+  view
+    image "{img}" width=32 height=32
+
+component HomeR30
+  view
+    column width=390 height=844
+      ChildR30
+
+component DeclaredR30
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+      image "assets/other.png"
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r30_peer_adopt_remap",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0
+        };
+
+        let p1 = make_plan(false, "assets/a.png", 1);
+        let p2 = make_plan(true, "assets/b.png", 2);
+        let bytes1 = primer_plan::encode_plan(p1.tables()).expect("encode p1");
+        let (mut session, _) = Session::open(&bytes1).expect("open p1");
+        session.delivery().unwrap().start("go", 100).expect("go");
+        let home_p = session.presented(0).expect("home").presentation;
+        session.round(home_p, true, &[], &mut |_| true).unwrap();
+
+        let peer_id = session
+            .attach_peer_display(crate::peer::PeerDisplayConfig::new(Place::default()))
+            .expect("attach peer");
+        // Leave peer undrained so peer.held contains ChildR30's initial a.png op
+        // tagged under p1's ChildR30 ComponentId!
+        let old_child_id = p1
+            .tables()
+            .components
+            .iter()
+            .position(|c| p1.tables().string(c.name) == Some("ChildR30"))
+            .expect("old ChildR30");
+        let new_child_id = p2
+            .tables()
+            .components
+            .iter()
+            .position(|c| p2.tables().string(c.name) == Some("ChildR30"))
+            .expect("new ChildR30");
+        assert_ne!(
+            old_child_id, new_child_id,
+            "inserting OtherR30 before ChildR30 must shift ChildR30's ComponentId"
+        );
+
+        session.adopt(Arc::new(p2.clone()), &[]).expect("adopt p2");
+        // Drain ONLY the primary display; the peer display still holds the
+        // pre-adopt a.png op under remapped ChildR30.
+        session.round(home_p, true, &[], &mut |_| true).unwrap();
+
+        let ord_of = |name: &str| -> u32 {
+            u32::try_from(
+                p2.tables()
+                    .assets
+                    .iter()
+                    .position(|a| a.name() == name)
+                    .expect(name),
+            )
+            .unwrap()
+        };
+        let ord_a = ord_of("assets/a.png");
+        let ord_b = ord_of("assets/b.png");
+        let ord_other = ord_of("assets/other.png");
+
+        let child_assets = session
+            .scene_screen_assets("ChildR30")
+            .expect("ChildR30 assets");
+        assert!(
+            child_assets.contains(&ord_a) && child_assets.contains(&ord_b),
+            "Finding #1: ChildR30 must retain peer's remapped queued a.png({ord_a}) alongside new b.png({ord_b}), got {child_assets:?}"
+        );
+        let other_assets = session
+            .scene_screen_assets("OtherR30")
+            .expect("OtherR30 assets");
+        assert_eq!(
+            other_assets,
+            vec![ord_other],
+            "Finding #1: OtherR30 at old ChildR30 ordinal must NOT inherit ChildR30's queued a.png, got {other_assets:?}"
+        );
+
+        // Once the peer drains, ChildR30 drops old a.png and returns only b.png.
+        session
+            .peer_round(peer_id, home_p, true, &[], &mut |_| true)
+            .expect("drain peer");
+        assert_eq!(
+            session.scene_screen_assets("ChildR30"),
+            Ok(vec![ord_b]),
+            "after peer drains, ChildR30 should require only b.png"
+        );
+    }
+
+    #[test]
+    fn round33_queued_numeric_asset_writes_filtered_by_destination_kind_and_transferable_override() {
+        // --- 1. Finding #4: Admitted Image object whose prop 206 has a Script
+        // ordinal in pending queued NXCB commands MUST return `[]` BOTH before
+        // and after the first round drains. ---
+        {
+            let assets = [primer_compile::Asset {
+                path: "assets/placeholder.png",
+                kind: primer_compile::AssetKind::Picture {
+                    width: 16,
+                    height: 16,
+                },
+                bytes: 16,
+            }];
+            let src = r#"
+routes nav
+  home "/"
+
+event client go()
+
+component App
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        NumericMismatchScreen
+
+component NumericMismatchScreen
+  view
+    image "assets/placeholder.png" width=16 height=16
+"#;
+            let files = [("main.pr", src)];
+            let compiled = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r33_numeric_kind",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            let mut t = compiled.tables().clone();
+            // Replace asset 0 with a Script and add an unrelated Shader at 1,
+            // and rewrite the Image element's prop 206 constant to Unsigned(0).
+            t.assets = vec![
+                primer_plan::SceneAsset::Script {
+                    path: "canvas.luau".to_owned(),
+                },
+                primer_plan::SceneAsset::Shader {
+                    path: "glow.wgsl".to_owned(),
+                },
+            ];
+            let mut rewrote = false;
+            for c in &mut t.constants {
+                if c.property == nux_scene_driver::IMAGE_ASSET_ID_PROPERTY {
+                    c.value = primer_plan::EngineValue::Unsigned(0);
+                    rewrote = true;
+                }
+            }
+            assert!(rewrote, "expected Image assetId constant on NumericMismatchScreen");
+            let bytes = primer_plan::encode_plan(&t).expect("encode r33 numeric plan");
+            let decoded = primer_plan::decode_plan(&bytes).expect("decode r33 numeric plan");
+            let admitted =
+                nux_machine::load_plan(decoded, &Provides::nothing()).expect("admit r33 plan");
+            assert_eq!(admitted.tables().screen_assets("home"), Some(Vec::new()));
+
+            let (mut session, _) = Session::open(&bytes).expect("open r33 session");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            // BEFORE draining queued commands: pending NXCB Set(prop=206, Unsigned(0))
+            // on Image MUST be filtered by destination kind and NOT return Script 0!
+            assert_eq!(
+                session.scene_screen_assets("home"),
+                Ok(Vec::new()),
+                "Finding #4: queued unsigned prop 206 on Image must not include Script ordinal 0 before drain"
+            );
+            assert_eq!(
+                session.scene_screen_assets("NumericMismatchScreen"),
+                Ok(Vec::new()),
+                "Finding #4: direct component query must not include Script ordinal 0 before drain"
+            );
+            let home_p = session.presented(0).expect("home").presentation;
+            session.round(home_p, true, &[], &mut |_| true).unwrap();
+            assert_eq!(
+                session.scene_screen_assets("home"),
+                Ok(Vec::new()),
+                "after drain, NumericMismatchScreen must still return []"
+            );
+        }
+
+        // --- 2. Finding #1: Placed transferable Card defaulting to a.png with caller
+        // overriding prop 206 to b.png MUST report BOTH [ord_a, ord_b] on
+        // `session.scene_screen_assets("CardR33")` both before and after draining. ---
+        {
+            let assets = ["assets/a.png", "assets/b.png"].map(|path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture {
+                    width: 16,
+                    height: 16,
+                },
+                bytes: 16,
+            });
+            let src = r#"
+routes nav
+  main "/"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        MainR33
+      if e.name == "declared"
+        DeclaredR33
+
+component CardR33
+  view
+    image "assets/a.png" width=16 height=16
+
+component MainR33
+  view
+    column width=390 height=844
+      CardR33
+
+component DeclaredR33
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+"#;
+            let files = [("main.pr", src)];
+            let compiled = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r33_transferable_override",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            let mut t = compiled.tables().clone();
+            let card_comp = t
+                .components
+                .iter()
+                .position(|c| t.string(c.name) == Some("CardR33"))
+                .map(|i| primer_plan::ComponentId(u32::try_from(i).unwrap()))
+                .expect("CardR33");
+            let main_comp = t
+                .components
+                .iter()
+                .position(|c| t.string(c.name) == Some("MainR33"))
+                .map(|i| primer_plan::ComponentId(u32::try_from(i).unwrap()))
+                .expect("MainR33");
+            let card_img_pos = t
+                .elements
+                .iter()
+                .find(|el| el.component == card_comp)
+                .and_then(|el| {
+                    el.objects.iter().enumerate().find_map(|(pos, oid)| {
+                        (t.element_objects.get(oid.index())?.kind == 100)
+                            .then_some(u32::try_from(pos).unwrap())
+                    })
+                })
+                .expect("CardR33 Image object");
+            let card_arm = t
+                .regions_of(main_comp)
+                .expect("MainR33 regions")
+                .iter()
+                .flat_map(|r| r.arms.iter())
+                .find(|&arm_id| {
+                    t.arms.get(arm_id.index()).is_some_and(|arm| {
+                        arm.is_placed()
+                            && matches!(arm.shows, primer_plan::Shows::Component { component, .. } if component == card_comp)
+                    })
+                })
+                .expect("placed CardR33 arm");
+            let s_b = t
+                .strings
+                .iter()
+                .enumerate()
+                .find_map(|(i, _)| {
+                    let id = primer_plan::StrId(u32::try_from(i).unwrap());
+                    (t.string(id) == Some("assets/b.png")).then_some(id)
+                })
+                .expect("s_b");
+            let sc_start = u32::try_from(t.site_constants.len()).unwrap();
+            t.site_constants.push(primer_plan::SiteConstantRow {
+                root: 0,
+                position: card_img_pos,
+                property: nux_scene_driver::IMAGE_ASSET_ID_PROPERTY,
+                value: primer_plan::EngineValue::Asset(s_b),
+            });
+            t.arms[card_arm.index()].site = primer_plan::Rows::new(sc_start, 1);
+            // Attach a transferable shared-element row to the placed CardR33 arm.
+            let s_hero = primer_plan::StrId(u32::try_from(t.strings.len()).unwrap());
+            t.strings.push("hero".to_owned());
+            t.shared_elements.push(primer_plan::SharedElementRow {
+                component: main_comp,
+                target: primer_plan::SharedElementTarget::Use(card_arm),
+                key: primer_plan::SharedElementKey::Static(s_hero),
+                size_mode: primer_plan::FlightSizeMode::Layout,
+                solid: true,
+                plain_corners: None,
+                rest_pose: None,
+                transferable: Some(card_comp),
+            });
+
+            let ord_of = |name: &str| -> u32 {
+                u32::try_from(
+                    t.assets
+                        .iter()
+                        .position(|a| a.name() == name)
+                        .expect(name),
+                )
+                .unwrap()
+            };
+            let mut expected = vec![ord_of("assets/a.png"), ord_of("assets/b.png")];
+            expected.sort_unstable();
+
+            let bytes = primer_plan::encode_plan(&t).expect("encode r33 transferable plan");
+            let (mut session, _) = Session::open(&bytes).expect("open r33 transferable session");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let main_p = session.presented(0).expect("main").presentation;
+            assert_eq!(session.scene_screen_assets("main"), Ok(expected.clone()));
+            assert_eq!(session.scene_screen_assets("CardR33"), Ok(expected.clone()));
+            session.round(main_p, true, &[], &mut |_| true).unwrap();
+            assert_eq!(
+                session.scene_screen_assets("CardR33"),
+                Ok(expected),
+                "Finding #1: after draining, direct CardR33 query must still include both a.png and transferable override b.png"
+            );
+        }
+
+        // --- 3. Finding #3 (compiled Primer): `pic: option<string> = some("assets/b.png")`
+        // matched `some(x) => x, none => "assets/c.png"` reports `[ord_b, ord_c]`
+        // (NOT `[ord_a, ord_b, ord_c]`). ---
+        {
+            let assets = ["assets/a.png", "assets/b.png", "assets/c.png"].map(|path| {
+                primer_compile::Asset {
+                    path,
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 32,
+                        height: 32,
+                    },
+                    bytes: 32,
+                }
+            });
+            let src = r#"
+routes nav
+  home "/"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        OptScreenR33
+      if e.name == "declared"
+        DeclaredR33
+
+component OptScreenR33
+  state pic: option<string> = some("assets/b.png")
+  view
+    image (match pic { case some(x) => x, case none => "assets/c.png" }) width=32 height=32
+
+component DeclaredR33
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+      image "assets/c.png"
+"#;
+            let files = [("main.pr", src)];
+            let plan = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r33_opt_match",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            let ord_of = |name: &str| -> u32 {
+                u32::try_from(
+                    plan.tables()
+                        .assets
+                        .iter()
+                        .position(|a| a.name() == name)
+                        .expect(name),
+                )
+                .unwrap()
+            };
+            let ord_a = ord_of("assets/a.png");
+            let ord_b = ord_of("assets/b.png");
+            let ord_c = ord_of("assets/c.png");
+            assert_eq!(
+                ord_a, 0,
+                "assets={:?}",
+                plan.tables()
+                    .assets
+                    .iter()
+                    .map(|a| a.name())
+                    .collect::<Vec<_>>()
+            );
+            let mut expected = vec![ord_b, ord_c];
+            expected.sort_unstable();
+            assert_eq!(
+                plan.tables().screen_assets("OptScreenR33"),
+                Some(expected.clone()),
+                "Finding #3: compiled optional some(\"assets/b.png\") match must NOT gate on unrelated picture 0"
+            );
+            assert_eq!(
+                plan.tables().screen_assets("home"),
+                Some(expected),
+                "Finding #3: route query for compiled optional match must NOT gate on unrelated picture 0"
+            );
+        }
+    }
+
+    #[test]
+    fn round35_pending_named_font_does_not_match_same_named_script() {
+        let src = r#"
+routes nav
+  home "/"
+
+event client go()
+
+component App
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        TextOnlyScreenR35
+
+component TextOnlyScreenR35
+  view
+    text "hello"
+"#;
+        let files = [("main.pr", src)];
+        let plan = primer_compile::compile_with_scene_in(
+            &files,
+            &[],
+            &[],
+            "main",
+            &primer_compile::Header {
+                app: "app",
+                experience: "r35_pending_font",
+                version: 1,
+            },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+        .0;
+        let mut tables = plan.tables().clone();
+        let font_ord = u32::try_from(
+            tables
+                .assets
+                .iter()
+                .position(|a| matches!(a, SceneAsset::PlatformFont { .. } | SceneAsset::Font { .. }))
+                .expect("compiled font asset"),
+        )
+        .unwrap();
+        let font_name = tables.assets[font_ord as usize].name().to_owned();
+        // Append an unrelated Script asset sharing the exact same name as the font.
+        tables.assets.push(SceneAsset::Script { path: font_name });
+        let bytes = primer_plan::encode_plan(&tables).expect("encode r35 plan");
+        let (mut session, _) = Session::open(&bytes).expect("open r35 session");
+        session.delivery().unwrap().start("go", 100).expect("go");
+        let home_p = session.presented(0).expect("home").presentation;
+        assert_eq!(
+            session.scene_screen_assets("home").expect("pending screen assets"),
+            vec![font_ord],
+            "Finding #6: pending named font write must not match same-named unrelated Script asset"
+        );
+        session.round(home_p, true, &[], &mut |_| true).unwrap();
+        assert_eq!(
+            session.scene_screen_assets("home").expect("drained screen assets"),
+            vec![font_ord],
+            "drained screen assets must match pending screen assets"
+        );
+    }
+
+    #[test]
+    fn round36_transferred_video_text_and_departing_site_video_kind_on_image() {
+        let names_of = |s: &Session, ords: Vec<u32>| -> std::collections::BTreeSet<String> {
+            ords.into_iter()
+                .map(|ord| s.plan().tables().assets[ord as usize].name().to_owned())
+                .collect()
+        };
+
+        // --- Part 1 (Finding #1): Transferred video receiving a pending ValueKind::Text
+        // write on property 206 (without a `Create` in dest's held ops) must retain a.mp4. ---
+        {
+            let assets = ["assets/a.mp4", "assets/b.mp4"].map(|path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Video {
+                    width: 16,
+                    height: 16,
+                },
+                bytes: 32,
+            });
+            let make_plan = |vid_init: &str, version: u32| {
+                let src = format!(
+                    r#"routes nav
+  source "/source"
+  dest "/dest"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    go_source
+
+  state step = 0
+  state clip = "{vid_init}"
+
+  task open_dest when step == 1 and here
+    after(100ms, push_dest)
+
+  task swap_clip when step == 2 and here
+    after(10ms, do_swap)
+
+  action go_source
+    nav = push(nav, path("source"))
+    step = 1
+
+  action push_dest
+    nav = push(nav, path("dest"))
+    step = 2
+
+  action do_swap
+    clip = "assets/b.mp4"
+    step = 3
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "source"
+        SourceR36 clip="assets/b.mp4" presentation="cover"
+      if e.name == "dest"
+        DestR36 clip=clip presentation="custom"
+      if e.name == "declared"
+        DeclaredR36
+
+component SourceR36
+  props
+    clip: string
+  view
+    column width=390 height=844
+      HeroVidR36 clip=clip shared-element="hero"
+
+component DestR36
+  props
+    clip: string
+  view
+    column width=390 height=844
+      HeroVidR36 clip=clip shared-element="hero"
+
+component HeroVidR36 transferable
+  props
+    clip: string
+  view
+    video clip width=100 height=100
+
+component DeclaredR36
+  view
+    column
+      video "assets/a.mp4"
+      video "assets/b.mp4"
+"#
+                );
+                let files = [("main.pr", src.as_str())];
+                let compiled = primer_compile::compile_with_scene_in(
+                    &files,
+                    &assets,
+                    &[],
+                    "main",
+                    &primer_compile::Header {
+                        app: "app",
+                        experience: "r36_moved_video_text",
+                        version,
+                    },
+                )
+                .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+                .0;
+                // Rewrite HeroVidR36's prop-206 binding target to `ValueKind::Text`
+                // and round-trip through `load_plan` so it is a valid admitted plan.
+                let mut t = compiled.tables().clone();
+                let mut changed = false;
+                for row in &mut t.binding_targets {
+                    if row.property == nux_scene_driver::IMAGE_ASSET_ID_PROPERTY
+                        && row.kind == primer_plan::property::ValueKind::VideoAsset
+                    {
+                        row.kind = primer_plan::property::ValueKind::Text;
+                        changed = true;
+                    }
+                }
+                assert!(changed, "expected HeroVidR36 VideoAsset target on prop 206");
+                let bytes = primer_plan::encode_plan(&t).expect("encode r36 text video plan");
+                let decoded = primer_plan::decode_plan(&bytes).expect("decode r36 text video plan");
+                nux_machine::load_plan(decoded, &Provides::nothing()).expect("admit r36 plan")
+            };
+            let plan_v1 = make_plan("assets/a.mp4", 1);
+            let plan_v2 = Arc::new(make_plan("assets/b.mp4", 2));
+            let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+            let (mut session, _) = Session::open(&bytes_v1).expect("open v1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let page = session.presented(0).expect("source").presentation;
+            session.round(page, true, &[], &mut |_| true).expect("drain source");
+
+            let mut pairs = Vec::new();
+            {
+                let old_t = session.plan().tables();
+                let new_t = plan_v2.tables();
+                for (oi, oc) in old_t.components.iter().enumerate() {
+                    let Some(name) = old_t.string(oc.name) else {
+                        continue;
+                    };
+                    let Some(ni) =
+                        new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                    else {
+                        continue;
+                    };
+                    let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                    let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                    let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                    for idx in 0..len {
+                        pairs.push((
+                            ElementKey {
+                                component: old_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                            ElementKey {
+                                component: new_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                        ));
+                    }
+                }
+            }
+            session.adopt(Arc::clone(&plan_v2), &pairs).expect("adopt v2");
+            let due_push = session
+                .device()
+                .alive
+                .copy
+                .as_ref()
+                .unwrap()
+                .wake()
+                .expect("push wake")
+                .0;
+            session.delivery().unwrap().wake(due_push).expect("push dest");
+            let dest = session.presented(1).expect("dest").presentation;
+            session.write_phase(dest, Phase::Entering).unwrap();
+            session.round(page, true, &[], &mut |_| true).unwrap();
+            session
+                .delivery()
+                .unwrap()
+                .row_begun(dest, due_push + 1)
+                .expect("row_begun");
+            let due_swap = session
+                .device()
+                .alive
+                .copy
+                .as_ref()
+                .unwrap()
+                .wake()
+                .expect("swap wake")
+                .0;
+            session.delivery().unwrap().wake(due_swap).expect("swap");
+
+            let pending = names_of(
+                &session,
+                session.scene_screen_assets("dest").expect("dest pending"),
+            );
+            assert!(
+                pending.contains("assets/a.mp4") && pending.contains("assets/b.mp4"),
+                "Finding #1: pending Text write on transferred video must retain a.mp4; got {pending:?}"
+            );
+        }
+
+        // --- Part 2 (Finding #2): Departing parent site binding with `ValueKind::VideoAsset`
+        // targeting a placed child's `Image` (kind 100) must resolve destination kind and retain a.png. ---
+        {
+            let assets = ["assets/a.png", "assets/b.png"].map(|path| primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture {
+                    width: 16,
+                    height: 16,
+                },
+                bytes: 32,
+            });
+            let make_plan = |img_init: &str, version: u32| {
+                let src = format!(
+                    r#"routes nav
+  home "/"
+  detail "/detail"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    open_both
+
+  state step = 0
+  state img = "{img_init}"
+
+  task swap_and_pop when step == 1 and here
+    after(50ms, do_swap_and_pop)
+
+  action open_both
+    nav = push(push(nav, path("home")), path("detail"))
+    step = 1
+
+  action do_swap_and_pop
+    img = "assets/b.png"
+    nav = back(nav)
+    step = 2
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeR36 presentation="cover"
+      if e.name == "detail"
+        DetailR36 img=img presentation="fade"
+      if e.name == "declared"
+        DeclaredR36
+
+component HomeR36
+  view
+    column width=390 height=844
+      text "home"
+
+component DetailR36
+  props
+    img: string
+  view
+    column width=390 height=844
+      image img width=100 height=100
+      ChildCardR36
+
+component ChildCardR36
+  view
+    image "assets/b.png" width=100 height=100
+
+component DeclaredR36
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+"#
+                );
+                let files = [("main.pr", src.as_str())];
+                let compiled = primer_compile::compile_with_scene_in(
+                    &files,
+                    &assets,
+                    &[],
+                    "main",
+                    &primer_compile::Header {
+                        app: "app",
+                        experience: "r36_departing_site_kind",
+                        version,
+                    },
+                )
+                .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+                .0;
+                let mut t = compiled.tables().clone();
+                let detail_comp = ComponentId(
+                    u32::try_from(
+                        t.components
+                            .iter()
+                            .position(|c| t.string(c.name) == Some("DetailR36"))
+                            .expect("DetailR36"),
+                    )
+                    .unwrap(),
+                );
+                let child_comp = ComponentId(
+                    u32::try_from(
+                        t.components
+                            .iter()
+                            .position(|c| t.string(c.name) == Some("ChildCardR36"))
+                            .expect("ChildCardR36"),
+                    )
+                    .unwrap(),
+                );
+                let child_arm = t
+                    .regions_of(detail_comp)
+                    .expect("detail regions")
+                    .iter()
+                    .flat_map(|r| r.arms.iter())
+                    .find(|&arm_id| {
+                        t.arms.get(arm_id.index()).is_some_and(|arm| {
+                            arm.is_placed()
+                                && matches!(arm.shows, primer_plan::Shows::Component { component, .. } if component == child_comp)
+                        })
+                    })
+                    .expect("placed ChildCardR36 arm");
+                let child_el = t
+                    .elements_of(child_comp)
+                    .expect("child elements")
+                    .first()
+                    .expect("child root element");
+                let img_pos = u32::try_from(
+                    child_el
+                        .objects
+                        .iter()
+                        .position(|oid| {
+                            t.element_objects.get(oid.index()).is_some_and(|o| o.kind == 100)
+                        })
+                        .expect("Image object on ChildCardR36"),
+                )
+                .unwrap();
+                let detail_root_obj = t
+                    .elements_of(detail_comp)
+                    .expect("detail elements")
+                    .iter()
+                    .flat_map(|el| el.objects.iter())
+                    .find_map(|oid| t.element_objects.get(oid.index()).and_then(|o| o.object))
+                    .expect("detail root obj");
+                let detail_binding = t.components[detail_comp.index()]
+                    .bindings
+                    .iter()
+                    .find(|&bid| {
+                        t.bindings
+                            .get(bid.index())
+                            .and_then(|b| t.body(b.value))
+                            .is_some_and(|ins| ins.contains(&primer_plan::Instr::Prop(0)))
+                    })
+                    .expect("DetailR36 binding reading img");
+                t.bindings[detail_binding.index()].object = detail_root_obj;
+                t.bindings[detail_binding.index()].when = primer_plan::When::Changes;
+                t.binding_targets.retain(|row| row.binding != detail_binding);
+                t.site_targets.push(primer_plan::SiteTargetRow {
+                    binding: detail_binding,
+                    arm: child_arm,
+                    root: 0,
+                    position: img_pos,
+                    property: nux_scene_driver::IMAGE_ASSET_ID_PROPERTY,
+                    kind: primer_plan::property::ValueKind::VideoAsset,
+                });
+                t.site_targets.sort_by_key(|r| r.binding);
+                let bytes = primer_plan::encode_plan(&t).expect("encode r36 site plan");
+                let decoded = primer_plan::decode_plan(&bytes).expect("decode r36 site plan");
+                nux_machine::load_plan(decoded, &Provides::nothing()).expect("admit r36 site plan")
+            };
+            let plan_v1 = make_plan("assets/a.png", 1);
+            let plan_v2 = Arc::new(make_plan("assets/b.png", 2));
+            let bytes_v1 = primer_plan::encode_plan(plan_v1.tables()).expect("encode v1");
+
+            let mut pairs = Vec::new();
+            {
+                let old_t = plan_v1.tables();
+                let new_t = plan_v2.tables();
+                for (oi, oc) in old_t.components.iter().enumerate() {
+                    let Some(name) = old_t.string(oc.name) else {
+                        continue;
+                    };
+                    let Some(ni) =
+                        new_t.components.iter().position(|c| new_t.string(c.name) == Some(name))
+                    else {
+                        continue;
+                    };
+                    let old_comp = ComponentId(u32::try_from(oi).unwrap());
+                    let new_comp = ComponentId(u32::try_from(ni).unwrap());
+                    let len = old_t.elements_of(old_comp).map_or(0, <[ _ ]>::len);
+                    for idx in 0..len {
+                        pairs.push((
+                            ElementKey {
+                                component: old_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                            ElementKey {
+                                component: new_comp,
+                                element: u32::try_from(idx).unwrap(),
+                            },
+                        ));
+                    }
+                }
+            }
+            let (mut session, _) = Session::open(&bytes_v1).expect("open v1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let home_p = session.presented(0).expect("home").presentation;
+            let detail_row = session.presented(1).expect("detail").presentation;
+            session.write_phase(detail_row, Phase::Entering).unwrap();
+            session.round(home_p, true, &[], &mut |_| true).unwrap();
+            session.write_phase(detail_row, Phase::Idle).unwrap();
+            session.round(home_p, true, &[], &mut |_| true).unwrap();
+            session.adopt(Arc::clone(&plan_v2), &pairs).expect("adopt v2");
+            let due = session
+                .device()
+                .alive
+                .copy
+                .as_ref()
+                .unwrap()
+                .wake()
+                .expect("swap wake")
+                .0;
+            session.delivery().unwrap().wake(due).expect("swap and pop");
+            session.round(home_p, true, &[], &mut |_| true).expect("drain home");
+
+            let child_assets = names_of(
+                &session,
+                session
+                    .scene_screen_assets("ChildCardR36")
+                    .expect("ChildCardR36 while parent departing"),
+            );
+            assert!(
+                child_assets.contains("assets/a.png") && child_assets.contains("assets/b.png"),
+                "Finding #2: departing site VideoAsset binding targeting Image must retain a.png; got {child_assets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round37_state_in_list_for_loop_does_not_gate_on_picture_zero() {
+        let assets = ["assets/a.png", "assets/b.png"].map(|path| primer_compile::Asset {
+            path,
+            kind: primer_compile::AssetKind::Picture {
+                width: 16,
+                height: 16,
+            },
+            bytes: 32,
+        });
+        let src = r#"
+routes nav
+  home "/"
+  declared "/declared"
+
+event client go()
+
+component App
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        ListForScreenR37
+      if e.name == "declared"
+        DeclaredR37
+
+component ListForScreenR37
+  state pic = "assets/b.png"
+  view
+    column
+      for i in [pic] key=i
+        image i width=40 height=40
+
+component DeclaredR37
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+"#;
+        let files = [("main.pr", src)];
+        let plan = primer_compile::compile_with_scene_in(
+            &files,
+            &assets,
+            &[],
+            "main",
+            &primer_compile::Header {
+                app: "app",
+                experience: "r37_list_for_pic",
+                version: 1,
+            },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+        .0;
+        let ord_a = u32::try_from(
+            plan.tables()
+                .assets
+                .iter()
+                .position(|a| a.name() == "assets/a.png")
+                .expect("a.png"),
+        )
+        .unwrap();
+        let ord_b = u32::try_from(
+            plan.tables()
+                .assets
+                .iter()
+                .position(|a| a.name() == "assets/b.png")
+                .expect("b.png"),
+        )
+        .unwrap();
+        assert_eq!(ord_a, 0);
+        assert_eq!(
+            plan.tables().screen_assets("ListForScreenR37"),
+            Some(vec![ord_b]),
+            "Finding #1: plan query for `for i in [pic]` must return ONLY [ord_b], NOT [0, ord_b]"
+        );
+        assert_eq!(
+            plan.tables().screen_assets("home"),
+            Some(vec![ord_b]),
+            "Finding #1: route query for `for i in [pic]` must return ONLY [ord_b], NOT [0, ord_b]"
+        );
+        let bytes = primer_plan::encode_plan(plan.tables()).expect("encode");
+        let (mut session, _) = Session::open(&bytes).expect("open");
+        session.delivery().unwrap().start("go", 100).expect("go");
+        assert_eq!(
+            session.scene_screen_assets("home").expect("session home"),
+            vec![ord_b],
+            "started session must agree with plan query"
+        );
+    }
+
+    #[test]
+    fn round38_optional_none_match_live_image_video_path_and_empty_loop() {
+        // Part 1 (Finding #1): `match maybe { some(x) => image x, none => image "assets/b.png" }`
+        // where `maybe: option<string> = none` and an action sets `some("assets/c.png")`
+        // must return `[ord_b, ord_c]` (NOT `[0, ord_b, ord_c]`) in both plan and live session.
+        // Part 3 (Finding #5): `state pics: string[] = []` with `for i in pics key=i { image i }`
+        // must return `[]` (NOT `[0]`) in both plan and live session.
+        {
+            let assets = ["assets/a.png", "assets/b.png", "assets/c.png"].map(|path| {
+                primer_compile::Asset {
+                    path,
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 32,
+                }
+            });
+            let src = r#"
+routes nav
+  opt "/opt"
+  empty "/empty"
+  declared "/declared"
+
+event client go_opt()
+event client go_empty()
+
+component App
+  on go_opt
+    open_opt
+  on go_empty
+    open_empty
+  action open_opt
+    nav = push(nav, path("opt"))
+  action open_empty
+    nav = push(nav, path("empty"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "declared"
+        DeclaredR38
+      if e.name == "opt"
+        OptMatchR38
+      if e.name == "empty"
+        EmptyLoopR38
+
+component DeclaredR38
+  view
+    column
+      image "assets/a.png"
+      image "assets/b.png"
+      image "assets/c.png"
+
+component OptMatchR38
+  state maybe: option<string> = none
+  action set_c
+    maybe = some("assets/c.png")
+  view
+    column
+      button label="set" press=set_c
+        box width=10 height=10
+      match maybe
+        case some(x) => image x width=40 height=40
+        case none => image "assets/b.png" width=40 height=40
+
+component EmptyLoopR38
+  state pics: string[] = []
+  view
+    column
+      for i in pics key=i
+        image i width=40 height=40
+"#;
+            let files = [("main.pr", src)];
+            let plan = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r38_opt_and_empty_loop",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            let ord = |name: &str| {
+                u32::try_from(
+                    plan.tables()
+                        .assets
+                        .iter()
+                        .position(|a| a.name() == name)
+                        .unwrap_or_else(|| panic!("missing {name}")),
+                )
+                .unwrap()
+            };
+            let ord_a = ord("assets/a.png");
+            let ord_b = ord("assets/b.png");
+            let ord_c = ord("assets/c.png");
+            assert_eq!(
+                ord_a, 0,
+                "assets={:?}",
+                plan.tables()
+                    .assets
+                    .iter()
+                    .map(|a| a.name())
+                    .collect::<Vec<_>>()
+            );
+            let mut expected_opt = vec![ord_b, ord_c];
+            expected_opt.sort_unstable();
+            assert_eq!(
+                plan.tables().screen_assets("OptMatchR38"),
+                Some(expected_opt.clone()),
+                "Finding #1: plan query for optional match must NOT include picture 0"
+            );
+            assert_eq!(
+                plan.tables().screen_assets("EmptyLoopR38"),
+                Some(vec![]),
+                "Finding #5: plan query for provably empty loop must NOT include picture 0"
+            );
+            let bytes = primer_plan::encode_plan(plan.tables()).expect("encode");
+            let (mut session, _) = Session::open(&bytes).expect("open");
+            session.delivery().unwrap().start("go_opt", 100).expect("go_opt");
+            assert_eq!(
+                session.scene_screen_assets("opt").expect("session opt"),
+                expected_opt,
+                "Finding #1: started session with maybe == none must NOT include picture 0"
+            );
+            let (mut session_empty, _) = Session::open(&bytes).expect("open empty");
+            session_empty
+                .delivery()
+                .unwrap()
+                .start("go_empty", 100)
+                .expect("go_empty");
+            assert_eq!(
+                session_empty.scene_screen_assets("empty").expect("session empty"),
+                Vec::<u32>::new(),
+                "Finding #5: started session for provably empty loop must NOT include picture 0"
+            );
+        }
+
+        // Part 2 (Finding #2): After an Image's initial `Create` batch drains on both
+        // primary and an attached peer display, a pending property-206 write carrying
+        // another screen's video path must NOT pull that video into the Image screen's
+        // asset set (MediaTable::set_image_property cannot resolve videos).
+        {
+            let assets = [
+                primer_compile::Asset {
+                    path: "assets/pic.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 32,
+                },
+                primer_compile::Asset {
+                    path: "assets/other.mp4",
+                    kind: primer_compile::AssetKind::Video {
+                        width: 320,
+                        height: 180,
+                    },
+                    bytes: 64,
+                },
+            ];
+            let src = r#"
+routes nav
+  home "/"
+  other "/other"
+
+event client go()
+
+component App
+  state step = 0
+  state src = "assets/pic.png"
+  on go
+    open_home
+  task swap when step == 1
+    after(10ms, set_video_path)
+  action open_home
+    nav = push(nav, path("home"))
+    step = 1
+  action set_video_path
+    src = "assets/other.mp4"
+    step = 2
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        ImageScreenR38 src=src
+      if e.name == "other"
+        OtherVideoScreenR38
+
+component ImageScreenR38
+  props
+    src: string
+  view
+    column
+      image src width=40 height=40
+
+component OtherVideoScreenR38
+  view
+    column
+      video "assets/other.mp4" width=40 height=40
+"#;
+            let files = [("main.pr", src)];
+            let plan = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r38_live_image_video_path",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            let ord_pic = u32::try_from(
+                plan.tables()
+                    .assets
+                    .iter()
+                    .position(|a| a.name() == "assets/pic.png")
+                    .expect("pic"),
+            )
+            .unwrap();
+            let ord_vid = u32::try_from(
+                plan.tables()
+                    .assets
+                    .iter()
+                    .position(|a| a.name() == "assets/other.mp4")
+                    .expect("vid"),
+            )
+            .unwrap();
+            let bytes = primer_plan::encode_plan(plan.tables()).expect("encode");
+            let (mut session, _) = Session::open(&bytes).expect("open");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let pres = session.presented(0).expect("home").presentation;
+            let peer = session
+                .attach_peer_display(crate::PeerDisplayConfig::new(nux_machine::Place {
+                    inset_top: primer_plan::Number::ZERO,
+                    inset_right: primer_plan::Number::ZERO,
+                    inset_bottom: primer_plan::Number::ZERO,
+                    inset_left: primer_plan::Number::ZERO,
+                    width: primer_plan::Number::new(390.0).unwrap(),
+                    height: primer_plan::Number::new(844.0).unwrap(),
+                    on_top: true,
+                }))
+                .expect("attach peer");
+            // Drain initial `Create` batch on both primary and peer.
+            let mut primary_count = 0usize;
+            session
+                .round(pres, true, &[], &mut |_| {
+                    primary_count += 1;
+                    true
+                })
+                .expect("primary round 1");
+            assert!(primary_count > 0);
+            let mut peer_count = 0usize;
+            session
+                .peer_round(peer, pres, true, &[], &mut |_| {
+                    peer_count += 1;
+                    true
+                })
+                .expect("peer round 1");
+            assert!(peer_count > 0);
+            assert!(
+                session
+                    .created_image_ids
+                    .get(&pres.instance)
+                    .is_some_and(|s| !s.is_empty()),
+                "live image id must be tracked on primary"
+            );
+            assert!(
+                session
+                    .peers
+                    .get(&peer)
+                    .and_then(|p| p.created_image_ids.get(&pres.instance))
+                    .is_some_and(|s| !s.is_empty()),
+                "live image id must be tracked on peer"
+            );
+
+            // Wake the scheduled task so `set_video_path` mutates `src` to another
+            // screen's video path, leaving the resulting property-206 `Set` op pending
+            // in primary `held` and `peer.held`.
+            let due = session
+                .device()
+                .alive
+                .copy
+                .as_ref()
+                .unwrap()
+                .wake()
+                .expect("swap wake")
+                .0;
+            session.delivery().unwrap().wake(due).expect("wake to set_video_path");
+            assert!(
+                session.held.get(&pres.instance).is_some_and(|ops| !ops.is_empty()),
+                "property-206 update must be pending on primary"
+            );
+            let assets_with_both_pending =
+                session.scene_screen_assets("home").expect("home assets");
+            assert!(
+                assets_with_both_pending.contains(&ord_pic)
+                    && !assets_with_both_pending.contains(&ord_vid),
+                "Finding #2: pending property-206 write on live Image must NOT pull in video {ord_vid}; got {assets_with_both_pending:?}"
+            );
+            // Drain primary while leaving peer pending and re-check.
+            session
+                .round(pres, true, &[], &mut |_| true)
+                .expect("primary round 2");
+            assert!(
+                session
+                    .peers
+                    .get(&peer)
+                    .and_then(|p| p.held.get(&pres.instance))
+                    .is_some_and(|ops| !ops.is_empty()),
+                "property-206 update must still be pending on peer"
+            );
+            let assets_with_peer_pending =
+                session.scene_screen_assets("home").expect("home assets peer");
+            assert!(
+                assets_with_peer_pending.contains(&ord_pic)
+                    && !assets_with_peer_pending.contains(&ord_vid),
+                "Finding #2: pending peer property-206 write on live Image must NOT pull in video {ord_vid}; got {assets_with_peer_pending:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round39_primary_image_prune_flattened_projection_and_non_media_container_seed() {
+        // Part 1 (Finding #1): Repeatedly mounting and unmounting a container with
+        // a descendant `image` on primary display must prune dropped descendant
+        // image IDs from `created_image_ids` once `round()` drains.
+        {
+            let assets = [primer_compile::Asset {
+                path: "assets/pic.png",
+                kind: primer_compile::AssetKind::Picture {
+                    width: 16,
+                    height: 16,
+                },
+                bytes: 32,
+            }];
+            let src = r#"
+routes nav
+  home "/"
+
+event client go()
+
+component App
+  state step = 0
+  state show_img = false persist
+  on go
+    open_home
+  task auto_mount when step > 0 and step <= 20 and not show_img
+    after(10ms, flip)
+  task auto_unmount when step > 0 and step <= 20 and show_img
+    after(10ms, flip)
+  action open_home
+    nav = push(nav, path("home"))
+    step = 1
+  action flip
+    show_img = not show_img
+    step = step + 1
+  view
+    for e in stack(nav) key=e.id
+      HomeImgR39 show_img=show_img
+
+component HomeImgR39
+  props
+    show_img: boolean
+  view
+    column width=390 height=844
+      if show_img
+        column
+          image "assets/pic.png" width=40 height=40
+      else
+        box width=40 height=40
+"#;
+            let files = [("main.pr", src)];
+            let plan = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r39_primary_image_prune",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            let bytes = primer_plan::encode_plan(plan.tables()).expect("encode");
+            let (mut session, _) = Session::open(&bytes).expect("open");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let home_p = session.presented(0).expect("home").presentation;
+            session.round(home_p, true, &[], &mut |_| true).expect("round 0");
+            assert_eq!(
+                session
+                    .created_image_ids
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum::<usize>(),
+                0,
+                "no live image initially"
+            );
+            for _ in 0..8 {
+                let due = session
+                    .device()
+                    .alive
+                    .copy
+                    .as_ref()
+                    .unwrap()
+                    .wake()
+                    .expect("mount wake")
+                    .0;
+                session.delivery().unwrap().wake(due).expect("mount");
+                session.round(home_p, true, &[], &mut |_| true).expect("round on");
+                let mounted_cnt: usize = session
+                    .created_image_ids
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum();
+                assert_eq!(
+                    mounted_cnt, 1,
+                    "Finding #1: exactly 1 live primary image ID while mounted"
+                );
+
+                let due = session
+                    .device()
+                    .alive
+                    .copy
+                    .as_ref()
+                    .unwrap()
+                    .wake()
+                    .expect("unmount wake")
+                    .0;
+                session.delivery().unwrap().wake(due).expect("unmount");
+                session.round(home_p, true, &[], &mut |_| true).expect("round off");
+                let unmounted_cnt: usize = session
+                    .created_image_ids
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum();
+                assert_eq!(
+                    unmounted_cnt, 0,
+                    "Finding #1: dropped descendant image ID must prune after round() drains"
+                );
+            }
+        }
+
+        // Part 2 (Finding #2): Flattened 63-boolean-field shape + `option<string>`
+        // holding an undeclared image address must preserve `flattened` across
+        // field -> optional projections so BOTH plan and session return `[0]`.
+        // Part 3 (Finding #3): Non-media `option<enum<"https://foo", "unknown">>`
+        // initialized to `some("https://foo")` matched into an image through a
+        // string-returning helper must return `[0]` in BOTH plan and session.
+        {
+            let assets = [primer_compile::Asset {
+                path: "assets/a.png",
+                kind: primer_compile::AssetKind::Picture {
+                    width: 16,
+                    height: 16,
+                },
+                bytes: 32,
+            }];
+            let mut fields = String::new();
+            let mut inits = String::new();
+            for i in 0..63 {
+                fields.push_str(&format!("  f{i}: boolean\n"));
+                inits.push_str(&format!("    f{i} = false,\n"));
+            }
+            let src = format!(
+                r#"
+shape BigShapeR39
+{fields}  pic: option<string>
+
+routes nav
+  declared "/declared"
+  flat "/flat"
+  nonmedia "/nonmedia"
+
+event client go_flat()
+event client go_nonmedia()
+
+component App
+  on go_flat
+    open_flat
+  on go_nonmedia
+    open_nonmedia
+  action open_flat
+    nav = push(nav, path("flat"))
+  action open_nonmedia
+    nav = push(nav, path("nonmedia"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "declared"
+        DeclaredR39
+      if e.name == "flat"
+        FlatShapeScreenR39
+      if e.name == "nonmedia"
+        NonMediaOptScreenR39
+
+component DeclaredR39
+  view
+    column
+      image "assets/a.png" width=40 height=40
+
+component FlatShapeScreenR39
+  state rec: BigShapeR39 = BigShapeR39(
+{inits}    pic = some("https://foo")
+  )
+  view
+    column
+      match rec.pic
+        case some(x) => image x width=40 height=40
+        case none => box width=40 height=40
+
+component StrImgR39
+  props
+    s: string
+  view
+    image s width=40 height=40
+
+component NonMediaOptScreenR39
+  state maybe: option<enum<"https://foo", "unknown">> = some("https://foo")
+  view
+    column
+      match maybe
+        case some(x) => StrImgR39 s=x
+        case none => box width=40 height=40
+"#
+            );
+            let files = [("main.pr", src.as_str())];
+            let plan = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r39_flat_and_nonmedia_opt",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            assert_eq!(plan.tables().assets[0].name(), "assets/a.png");
+
+            assert_eq!(
+                plan.tables().screen_assets("FlatShapeScreenR39"),
+                Some(vec![0]),
+                "Finding #2: flattened 64-field shape -> option projection must preserve default picture 0"
+            );
+            assert_eq!(
+                plan.tables().screen_assets("NonMediaOptScreenR39"),
+                Some(vec![0]),
+                "Finding #3: non-media option<enum> must preserve default picture 0 through match unwrap"
+            );
+
+            let bytes = primer_plan::encode_plan(plan.tables()).expect("encode");
+            let (mut s_flat, _) = Session::open(&bytes).expect("open flat");
+            s_flat.delivery().unwrap().start("go_flat", 100).expect("go_flat");
+            assert_eq!(
+                s_flat.scene_screen_assets("flat").expect("session flat"),
+                vec![0],
+                "Finding #2: started session must preserve default picture 0 for flattened shape"
+            );
+            let (mut s_nm, _) = Session::open(&bytes).expect("open nm");
+            s_nm.delivery()
+                .unwrap()
+                .start("go_nonmedia", 100)
+                .expect("go_nonmedia");
+            assert_eq!(
+                s_nm.scene_screen_assets("nonmedia").expect("session nonmedia"),
+                vec![0],
+                "Finding #3: started session must preserve default picture 0 for non-media option<enum>"
+            );
+        }
+    }
+
+    #[test]
+    fn round40_reverse_transfer_preserves_video_id_across_source_teardown() {
+        let assets = [primer_compile::Asset {
+            path: "assets/initial.mp4",
+            kind: primer_compile::AssetKind::Video {
+                width: 16,
+                height: 16,
+            },
+            bytes: 32,
+        }];
+        let src = r#"routes nav
+  source "/source"
+  dest "/dest"
+
+event client go()
+
+component App
+  on go
+    open_source
+
+  state step = 0
+  state show_sibling = true persist
+  state clip = "assets/initial.mp4" persist
+
+  task t1 when step == 1 and here
+    after(10ms, push_dest)
+  task t2 when step == 2 and here
+    after(10ms, hide_sibling)
+  task t3 when step == 3 and here
+    after(10ms, pop_dest)
+  task t4 when step == 4 and here
+    after(10ms, update_clip)
+
+  action open_source
+    nav = push(nav, path("source"))
+    step = 1
+  action push_dest
+    nav = push(nav, path("dest"))
+    step = 2
+  action hide_sibling
+    show_sibling = false
+    step = 3
+  action pop_dest
+    nav = back(nav)
+    step = 4
+  action update_clip
+    clip = "https://cdn.example/after.mp4"
+    step = 5
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "source"
+        SourceR40 clip=clip show_sibling=show_sibling presentation="cover"
+      if e.name == "dest"
+        DestR40 clip=clip presentation="custom"
+
+component SourceR40
+  props
+    clip: string
+    show_sibling: boolean
+  view
+    column width=390 height=844
+      HeroVidR40 clip=clip shared-element="hero"
+      if show_sibling
+        box width=20 height=20
+
+component DestR40
+  props
+    clip: string
+  view
+    column width=390 height=844
+      HeroVidR40 clip=clip shared-element="hero"
+
+component HeroVidR40 transferable
+  props
+    clip: string
+  view
+    video clip width=100 height=100
+"#;
+        let files = [("main.pr", src)];
+        let plan = primer_compile::compile_with_scene_in(
+            &files,
+            &assets,
+            &[],
+            "main",
+            &primer_compile::Header {
+                app: "app",
+                experience: "r40_reverse_transfer_video",
+                version: 1,
+            },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+        .0;
+        let bytes = primer_plan::encode_plan(plan.tables()).expect("encode");
+        let (mut session, _) = Session::open(&bytes).expect("open");
+        session.delivery().unwrap().start("go", 100).expect("go");
+        let page = session.presented(0).expect("source page").presentation;
+        session.round(page, true, &[], &mut |_| true).expect("drain source");
+
+        // Step 1: push `dest` (transfers video to `dest`), drain.
+        let due1 = session.device().alive.copy.as_ref().unwrap().wake().expect("t1").0;
+        session.delivery().unwrap().wake(due1).expect("push_dest");
+        session.round(page, true, &[], &mut |_| true).expect("drain dest");
+
+        // Step 2: remove unrelated conditional sibling on `source` while video
+        // is temporarily carried on `dest`, then drain so primary media prune runs.
+        let due2 = session.device().alive.copy.as_ref().unwrap().wake().expect("t2").0;
+        session.delivery().unwrap().wake(due2).expect("hide_sibling");
+        session.round(page, true, &[], &mut |_| true).expect("drain hide_sibling");
+        assert!(
+            session
+                .created_video_ids
+                .get(&page.instance)
+                .is_some_and(|ids| !ids.is_empty()),
+            "Finding #1 (P1): carried video ID on dest must remain in source created_video_ids after unrelated teardown"
+        );
+
+        // Step 3: pop `dest` (returns video to `source` with original engine ID), drain.
+        let due3 = session.device().alive.copy.as_ref().unwrap().wake().expect("t3").0;
+        session.delivery().unwrap().wake(due3).expect("pop_dest");
+        session.round(page, true, &[], &mut |_| true).expect("drain pop_dest");
+
+        // Step 4: change video URL to a runtime URL; it MUST classify as video, not image!
+        let due4 = session.device().alive.copy.as_ref().unwrap().wake().expect("t4").0;
+        session.delivery().unwrap().wake(due4).expect("update_clip");
+        session.round(page, true, &[], &mut |_| true).expect("drain update_clip");
+
+        assert!(
+            session
+                .runtime_video_assets()
+                .iter()
+                .any(|u| u == "https://cdn.example/after.mp4"),
+            "Finding #1 (P1): updated returned video URL must appear in runtime_video_assets; videos={:?}, images={:?}",
+            session.runtime_video_assets(),
+            session.runtime_image_assets()
+        );
+        assert!(
+            !session
+                .runtime_image_assets()
+                .iter()
+                .any(|u| u == "https://cdn.example/after.mp4"),
+            "Finding #1 (P1): updated returned video URL must NOT appear in runtime_image_assets; images={:?}",
+            session.runtime_image_assets()
+        );
+    }
+
+    #[test]
+    fn round41_adopt_preserves_queued_numeric_asset_identities_across_reorder() {
+        let assets = ["assets/a.png", "assets/b.png", "assets/c.png"].map(|path| {
+            primer_compile::Asset {
+                path,
+                kind: primer_compile::AssetKind::Picture {
+                    width: 10,
+                    height: 10,
+                },
+                bytes: 10,
+            }
+        });
+        // Plan 1: assets ordered [a.png (0), c.png (1), b.png (2)]; main shows a.png.
+        let src1 = r#"
+routes nav
+  main "/"
+  dummy_c "/c"
+  dummy_b "/b"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        MainR41
+      if e.name == "dummy_c"
+        DummyCR41
+      if e.name == "dummy_b"
+        DummyBR41
+
+component MainR41
+  view
+    column width=390 height=844
+      image "assets/a.png" width=10 height=10
+
+component DummyCR41
+  view
+    image "assets/c.png" width=10 height=10
+
+component DummyBR41
+  view
+    image "assets/b.png" width=10 height=10
+"#;
+        // Plan 2: assets reordered [c.png (0), a.png (1), b.png (2)]; main switched to b.png.
+        let src2 = r#"
+routes nav
+  dummy_c "/c"
+  dummy_a "/a"
+  main "/"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "dummy_c"
+        DummyCR41
+      if e.name == "dummy_a"
+        DummyAR41
+      if e.name == "main"
+        MainR41
+
+component DummyCR41
+  view
+    image "assets/c.png" width=10 height=10
+
+component DummyAR41
+  view
+    image "assets/a.png" width=10 height=10
+
+component MainR41
+  view
+    column width=390 height=844
+      image "assets/b.png" width=10 height=10
+"#;
+        // Plan 3: assets reordered again [c.png (0), b.png (1), a.png (2)]; main still b.png.
+        let src3 = r#"
+routes nav
+  dummy_c "/c"
+  main "/"
+  dummy_a "/a"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "dummy_c"
+        DummyCR41
+      if e.name == "main"
+        MainR41
+      if e.name == "dummy_a"
+        DummyAR41
+
+component DummyCR41
+  view
+    image "assets/c.png" width=10 height=10
+
+component MainR41
+  view
+    column width=390 height=844
+      image "assets/b.png" width=10 height=10
+
+component DummyAR41
+  view
+    image "assets/a.png" width=10 height=10
+"#;
+
+        let compile = |src: &str, version: u32| -> Plan {
+            let files = [("main.pr", src)];
+            primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r41_adopt_numeric_assets",
+                    version,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0
+        };
+        let plan1 = compile(src1, 1);
+        let plan2 = compile(src2, 2);
+        let plan3 = compile(src3, 3);
+        let bytes1 = primer_plan::encode_plan(plan1.tables()).expect("encode plan1");
+
+        let ord = |plan: &Plan, path: &str| -> u32 {
+            u32::try_from(
+                plan.tables()
+                    .assets
+                    .iter()
+                    .position(|a| a.name() == path)
+                    .expect("asset exists"),
+            )
+            .unwrap()
+        };
+        assert_eq!(ord(&plan1, "assets/a.png"), 0);
+        assert_eq!(ord(&plan2, "assets/c.png"), 0);
+        assert_eq!(ord(&plan2, "assets/a.png"), 1);
+        assert_eq!(ord(&plan2, "assets/b.png"), 2);
+        assert_eq!(ord(&plan3, "assets/c.png"), 0);
+        assert_eq!(ord(&plan3, "assets/b.png"), 1);
+        assert_eq!(ord(&plan3, "assets/a.png"), 2);
+
+        let (mut session, _) = Session::open(&bytes1).expect("open plan1");
+        session.delivery().unwrap().start("go", 100).expect("go");
+        let page = session.presented(0).expect("main page").presentation;
+        let peer_id = session
+            .attach_peer_display(crate::peer::PeerDisplayConfig::new(Place::default()))
+            .expect("attach peer");
+
+        // Adopt plan2 BEFORE draining the first round() or peer_round()!
+        // Primary and peer still hold queued numeric asset write for a.png (was 0, now 1),
+        // and plan2 switched MainR41 to b.png (now 2). Unrelated c.png (now 0) MUST NOT appear!
+        session.adopt(Arc::new(plan2), &[]).expect("adopt plan2");
+        assert_eq!(
+            session
+                .scene_screen_assets("main")
+                .expect("query after adopt plan2"),
+            vec![1, 2],
+            "Finding #1: queued pre-adopt write to a.png must resolve to new ordinal 1 (not unrelated c.png at 0)"
+        );
+
+        // Adopt plan3 STILL before draining! Pre-adopt queued write to a.png must
+        // survive a second reorder (1 -> 2) alongside b.png (2 -> 1).
+        session.adopt(Arc::new(plan3), &[]).expect("adopt plan3");
+        assert_eq!(
+            session
+                .scene_screen_assets("main")
+                .expect("query after adopt plan3"),
+            vec![1, 2],
+            "Finding #1: double-adopt before draining must resolve a.png -> 2 and b.png -> 1"
+        );
+
+        // Drain primary round() while peer still holds pre-adopt op for a.png (2).
+        session
+            .round(page, true, &[], &mut |_| true)
+            .expect("drain primary");
+        assert_eq!(
+            session
+                .scene_screen_assets("main")
+                .expect("query after primary drain"),
+            vec![1, 2],
+            "Finding #1: undrained peer.held must keep a.png (ordinal 2) until peer_round drains"
+        );
+
+        // Drain peer_round(): now ONLY b.png (ordinal 1) remains!
+        session
+            .peer_round(peer_id, page, true, &[], &mut |_| true)
+            .expect("drain peer");
+        assert_eq!(
+            session
+                .scene_screen_assets("main")
+                .expect("query after peer drain"),
+            vec![1],
+            "Finding #1: after both primary and peer drain, only b.png (ordinal 1) remains"
+        );
+    }
+
+    #[test]
+    fn round42_adopt_remaps_unsigned_commands_artboards_and_queued_script_indirect_deps() {
+        // --- Part 1 (Finding #1 & #4): Actual `EngineValue::Unsigned` asset
+        // constants in queued primary & peer commands are remapped in place on
+        // `adopt` so BOTH `scene_screen_assets` and emitted `round()` /
+        // `peer_round()` commands report and write `[1, 2]` (never stale `0`). ---
+        {
+            let assets = ["assets/a.png", "assets/b.png", "assets/c.png"].map(|path| {
+                primer_compile::Asset {
+                    path,
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 10,
+                        height: 10,
+                    },
+                    bytes: 10,
+                }
+            });
+            let src1 = r#"
+routes nav
+  main "/"
+  dummy_c "/c"
+  dummy_b "/b"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        MainU42
+      if e.name == "dummy_c"
+        DummyCU42
+      if e.name == "dummy_b"
+        DummyBU42
+
+component MainU42
+  view
+    column width=390 height=844
+      image "assets/a.png" width=10 height=10
+
+component DummyCU42
+  view
+    image "assets/c.png" width=10 height=10
+
+component DummyBU42
+  view
+    image "assets/b.png" width=10 height=10
+"#;
+            let src2 = r#"
+routes nav
+  dummy_c "/c"
+  dummy_a "/a"
+  main "/"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "dummy_c"
+        DummyCU42
+      if e.name == "dummy_a"
+        DummyAU42
+      if e.name == "main"
+        MainU42
+
+component DummyCU42
+  view
+    image "assets/c.png" width=10 height=10
+
+component DummyAU42
+  view
+    image "assets/a.png" width=10 height=10
+
+component MainU42
+  view
+    column width=390 height=844
+      image "assets/b.png" width=10 height=10
+"#;
+            let compile_unsigned = |src: &str, version: u32| -> Plan {
+                let files = [("main.pr", src)];
+                let plan = primer_compile::compile_with_scene_in(
+                    &files,
+                    &assets,
+                    &[],
+                    "main",
+                    &primer_compile::Header {
+                        app: "app",
+                        experience: "r42_unsigned_remap",
+                        version,
+                    },
+                )
+                .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+                .0;
+                let mut tables = plan.tables().clone();
+                // Rewrite `EngineValue::Asset(path)` constants on prop 206 into
+                // actual `EngineValue::Unsigned(ord)` so `held` emits numeric
+                // `VALUE_KIND_UNSIGNED` commands.
+                for constant in &mut tables.constants {
+                    if constant.property == nux_scene_driver::IMAGE_ASSET_ID_PROPERTY
+                        && let primer_plan::EngineValue::Asset(str_id) = constant.value
+                        && let Some(name) = tables.strings.get(str_id.index())
+                        && let Some(idx) =
+                            tables.assets.iter().position(|a| a.name() == name.as_str())
+                    {
+                        constant.value =
+                            primer_plan::EngineValue::Unsigned(u32::try_from(idx).unwrap());
+                    }
+                }
+                let bytes = primer_plan::encode_plan(&tables).expect("encode unsigned");
+                nux_machine::load_plan(
+                    primer_plan::decode_plan(&bytes).expect("decode unsigned"),
+                    &primer_plan::Provides::nothing(),
+                )
+                .expect("admit unsigned")
+            };
+
+            let plan1 = compile_unsigned(src1, 1);
+            let plan2 = compile_unsigned(src2, 2);
+            let bytes1 = primer_plan::encode_plan(plan1.tables()).expect("encode p1");
+
+            let (mut session, _) = Session::open(&bytes1).expect("open unsigned p1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let page = session.presented(0).expect("main page").presentation;
+            let peer_id = session
+                .attach_peer_display(crate::peer::PeerDisplayConfig::new(Place::default()))
+                .expect("attach peer");
+
+            // Adopt plan2 ([c=0, a=1, b=2], main -> b=2) before draining round()!
+            session.adopt(Arc::new(plan2), &[]).expect("adopt plan2");
+            assert_eq!(
+                session
+                    .scene_screen_assets("main")
+                    .expect("query unsigned after adopt"),
+                vec![1, 2],
+                "Finding #1: discovery must report [1, 2] (a.png=1, b.png=2)"
+            );
+
+            let collect_emitted_img_ords = |ops: &[Operation]| -> Vec<u32> {
+                let mut out = Vec::new();
+                for op in ops {
+                    if let Operation::Commands { buffer, .. } = op {
+                        for_each_nxcb_record(buffer, |tag, rec| {
+                            if tag == NXCB_TAG_SET
+                                && rec.len() >= NXCB_SET_PREFIX_LEN
+                                && rec.get(20..22)
+                                    == Some(
+                                        &nux_scene_driver::IMAGE_ASSET_ID_PROPERTY.to_le_bytes()[..],
+                                    )
+                                && rec.get(22).copied() == Some(NXCB_VALUE_KIND_UNSIGNED)
+                                && let Some(ord) = rec
+                                    .get(24..28)
+                                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                                    .map(u32::from_le_bytes)
+                            {
+                                out.push(ord);
+                            }
+                        });
+                    }
+                }
+                out.sort_unstable();
+                out.dedup();
+                out
+            };
+
+            let mut primary_ops = Vec::new();
+            session
+                .round(page, true, &[], &mut |op| {
+                    primary_ops.push(op.clone());
+                    true
+                })
+                .expect("drain primary");
+            assert_eq!(
+                collect_emitted_img_ords(&primary_ops),
+                vec![1, 2],
+                "Finding #1: emitted primary commands must match discovery [1, 2], not stale [0, 2]"
+            );
+
+            let mut peer_ops = Vec::new();
+            session
+                .peer_round(peer_id, page, true, &[], &mut |op| {
+                    peer_ops.push(op.clone());
+                    true
+                })
+                .expect("drain peer");
+            assert_eq!(
+                collect_emitted_img_ords(&peer_ops),
+                vec![1, 2],
+                "Finding #1: emitted peer commands must match discovery [1, 2], not stale [0, 2]"
+            );
+        }
+
+        // --- Part 2 (Finding #2): Queued `"nux:component:<id>"` artboard refs
+        // are remapped across component reordering (including 1-digit -> 2-digit
+        // NXCB record growth!) so unrelated components never leak into discovery
+        // and emitted commands carry the new component index. ---
+        {
+            let stage_script = r#"
+type Inputs = {
+  card: Input<Component>,
+}
+local function draw(self: Inputs, renderer: Renderer) end
+return function(): Node<Inputs>
+  return { draw = draw }
+end
+"#;
+            let assets = [
+                primer_compile::Asset {
+                    path: "assets/badge.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 16,
+                },
+                primer_compile::Asset {
+                    path: "assets/unrelated.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 16,
+                },
+            ];
+            let src1 = r#"
+use canvas from "nux/graphics"
+
+routes nav
+  main "/"
+  other "/other"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        MainArtR42
+      if e.name == "other"
+        UnrelatedR42
+
+component MainArtR42
+  view
+    column width=390 height=844
+      canvas "scripts/stage.luau" width=100 height=100 card=BadgeR42
+
+component BadgeR42
+  view
+    image "assets/badge.png" width=16 height=16
+
+component UnrelatedR42
+  view
+    image "assets/unrelated.png" width=16 height=16
+"#;
+            // Reorder UnrelatedR42 + 8 spacer components BEFORE BadgeR42 so
+            // BadgeR42 moves from a single-digit index to a double-digit index!
+            let src2 = r#"
+use canvas from "nux/graphics"
+
+routes nav
+  other "/other"
+  main "/"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "other"
+        UnrelatedR42
+      if e.name == "main"
+        MainArtR42
+
+component UnrelatedR42
+  view
+    column
+      image "assets/unrelated.png" width=16 height=16
+      Spacer1R42
+      Spacer2R42
+      Spacer3R42
+      Spacer4R42
+      Spacer5R42
+      Spacer6R42
+      Spacer7R42
+      Spacer8R42
+      Spacer9R42
+
+component Spacer1R42
+  view
+    box width=1 height=1
+component Spacer2R42
+  view
+    box width=1 height=1
+component Spacer3R42
+  view
+    box width=1 height=1
+component Spacer4R42
+  view
+    box width=1 height=1
+component Spacer5R42
+  view
+    box width=1 height=1
+component Spacer6R42
+  view
+    box width=1 height=1
+component Spacer7R42
+  view
+    box width=1 height=1
+component Spacer8R42
+  view
+    box width=1 height=1
+component Spacer9R42
+  view
+    box width=1 height=1
+
+component MainArtR42
+  view
+    column width=390 height=844
+      canvas "scripts/stage.luau" width=100 height=100 card=BadgeR42
+
+component BadgeR42
+  view
+    image "assets/badge.png" width=16 height=16
+"#;
+            let compile_art = |src: &str, version: u32| -> Plan {
+                let files = [("main.pr", src), ("scripts/stage.luau", stage_script)];
+                primer_compile::compile_with_scene_in(
+                    &files,
+                    &assets,
+                    &[],
+                    "main",
+                    &primer_compile::Header {
+                        app: "app",
+                        experience: "r42_artboard_remap",
+                        version,
+                    },
+                )
+                .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+                .0
+            };
+            let plan1 = compile_art(src1, 1);
+            let plan2 = compile_art(src2, 2);
+            let badge1 = plan1
+                .tables()
+                .components
+                .iter()
+                .position(|c| plan1.tables().string(c.name) == Some("BadgeR42"))
+                .expect("Badge1");
+            let badge2 = plan2
+                .tables()
+                .components
+                .iter()
+                .position(|c| plan2.tables().string(c.name) == Some("BadgeR42"))
+                .expect("Badge2");
+            assert!(badge1 < 10 && badge2 >= 10, "expected 1-digit -> 2-digit shift: {badge1} -> {badge2}");
+
+            let bytes1 = primer_plan::encode_plan(plan1.tables()).expect("encode art1");
+            let (mut session, _) = Session::open(&bytes1).expect("open art1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let page = session.presented(0).expect("main page").presentation;
+
+            session.adopt(Arc::new(plan2), &[]).expect("adopt art2");
+            let names: Vec<String> = session
+                .scene_screen_assets("main")
+                .expect("query art after adopt")
+                .into_iter()
+                .map(|ord| {
+                    session
+                        .plan
+                        .tables()
+                        .assets
+                        .get(ord as usize)
+                        .expect("ord")
+                        .name()
+                        .to_owned()
+                })
+                .collect();
+            assert!(
+                names.iter().any(|n| n == "assets/badge.png"),
+                "Finding #2: Badge's picture must remain discovered: {names:?}"
+            );
+            assert!(
+                !names.iter().any(|n| n == "assets/unrelated.png"),
+                "Finding #2: Unrelated's picture must NOT leak via stale component index: {names:?}"
+            );
+
+            let mut emitted_artboards = Vec::new();
+            session
+                .round(page, true, &[], &mut |op| {
+                    if let Operation::Commands { buffer, .. } = op {
+                        for_each_nxcb_record(buffer, |tag, rec| {
+                            if tag == NXCB_TAG_SET
+                                && rec.len() >= NXCB_SET_PREFIX_LEN
+                                && rec.get(20..22)
+                                    == Some(
+                                        &nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY
+                                            .to_le_bytes()[..],
+                                    )
+                                && rec.get(22).copied() == Some(NXCB_VALUE_KIND_ASSET)
+                                && let Some(name_len) = rec
+                                    .get(24..28)
+                                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                                    .map(|b| u32::from_le_bytes(b) as usize)
+                                && let Some(name) = rec
+                                    .get(NXCB_SET_PREFIX_LEN..NXCB_SET_PREFIX_LEN + name_len)
+                                    .and_then(|b| core::str::from_utf8(b).ok())
+                            {
+                                emitted_artboards.push(name.to_owned());
+                            }
+                        });
+                    }
+                    true
+                })
+                .expect("drain art2");
+            let expected_ref = format!("nux:component:{badge2}");
+            assert!(
+                !emitted_artboards.is_empty()
+                    && emitted_artboards.iter().all(|s| s == &expected_ref),
+                "Finding #2: every emitted artboard ref must be remapped to {expected_ref}, got {emitted_artboards:?}"
+            );
+        }
+
+        // --- Part 3 (Finding #3): Queued canvas script retains indirect shader
+        // dependencies across plan adoption until the queue drains. ---
+        {
+            let glow_script = r#"
+local function draw(self: {}, renderer: Renderer) end
+return function(): Node<{}>
+  return { draw = draw }
+end
+"#;
+            let glow_shader = r#"
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+            let assets = [
+                primer_compile::Asset {
+                    path: "assets/b.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 16,
+                },
+                primer_compile::Asset {
+                    path: "shaders/glow.wgsl",
+                    kind: primer_compile::AssetKind::Shader,
+                    bytes: u64::try_from(glow_shader.len()).unwrap(),
+                },
+            ];
+            let src1 = r#"
+use canvas from "nux/graphics"
+
+routes nav
+  main "/"
+  other "/other"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        MainGlowR42
+      if e.name == "other"
+        OtherGlowR42
+
+component MainGlowR42
+  view
+    column width=390 height=844
+      canvas "scripts/glow.luau" width=100 height=100
+
+component OtherGlowR42
+  view
+    image "assets/b.png" width=16 height=16
+"#;
+            let src2 = r#"
+use canvas from "nux/graphics"
+
+routes nav
+  main "/"
+  other "/other"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        MainGlowR42
+      if e.name == "other"
+        OtherGlowR42
+
+component MainGlowR42
+  view
+    column width=390 height=844
+      image "assets/b.png" width=16 height=16
+
+component OtherGlowR42
+  view
+    canvas "scripts/glow.luau" width=100 height=100
+"#;
+            let compile_glow = |src: &str, version: u32| -> Plan {
+                let files = [
+                    ("main.pr", src),
+                    ("scripts/glow.luau", glow_script),
+                    ("shaders/glow.wgsl", glow_shader),
+                ];
+                let plan = primer_compile::compile_with_scene_in(
+                    &files,
+                    &assets,
+                    &[],
+                    "main",
+                    &primer_compile::Header {
+                        app: "app",
+                        experience: "r42_queued_script_shader",
+                        version,
+                    },
+                )
+                .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+                .0;
+                // Ensure the shader asset is present in the plan's asset table
+                // (mirroring `context:shader("shaders/glow.wgsl")` declarations).
+                let mut tables = plan.tables().clone();
+                if !tables
+                    .assets
+                    .iter()
+                    .any(|a| a.name() == "shaders/glow.wgsl")
+                {
+                    tables.assets.push(primer_plan::SceneAsset::Shader {
+                        path: "shaders/glow.wgsl".to_owned(),
+                    });
+                }
+                let bytes = primer_plan::encode_plan(&tables).expect("encode glow");
+                nux_machine::load_plan(
+                    primer_plan::decode_plan(&bytes).expect("decode glow"),
+                    &primer_plan::Provides::nothing(),
+                )
+                .expect("admit glow")
+            };
+            let plan1 = compile_glow(src1, 1);
+            let plan2 = compile_glow(src2, 2);
+            let bytes1 = primer_plan::encode_plan(plan1.tables()).expect("encode glow1");
+
+            let (mut session, _) = Session::open(&bytes1).expect("open glow1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let page = session.presented(0).expect("main page").presentation;
+
+            // Adopt plan2 before draining first round: main switched to b.png,
+            // canvas moved to /other, while held still queues glow.luau!
+            session.adopt(Arc::new(plan2), &[]).expect("adopt glow2");
+            let before_drain: Vec<String> = session
+                .scene_screen_assets("main")
+                .expect("query glow before drain")
+                .into_iter()
+                .map(|ord| {
+                    session
+                        .plan
+                        .tables()
+                        .assets
+                        .get(ord as usize)
+                        .expect("ord")
+                        .name()
+                        .to_owned()
+                })
+                .collect();
+            assert!(
+                before_drain.iter().any(|n| n == "scripts/glow.luau"),
+                "queued canvas script must be included: {before_drain:?}"
+            );
+            assert!(
+                before_drain.iter().any(|n| n == "shaders/glow.wgsl"),
+                "Finding #3: indirect shader dependency of queued canvas script must be included: {before_drain:?}"
+            );
+            assert!(
+                before_drain.iter().any(|n| n == "assets/b.png"),
+                "replacement picture must be included: {before_drain:?}"
+            );
+
+            // Once round() drains, queued canvas is gone so only b.png remains!
+            session
+                .round(page, true, &[], &mut |_| true)
+                .expect("drain glow");
+            let after_drain: Vec<String> = session
+                .scene_screen_assets("main")
+                .expect("query glow after drain")
+                .into_iter()
+                .map(|ord| {
+                    session
+                        .plan
+                        .tables()
+                        .assets
+                        .get(ord as usize)
+                        .expect("ord")
+                        .name()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(
+                after_drain,
+                vec!["assets/b.png".to_owned()],
+                "Finding #3: after queue drains, indirect shader must drop and only b.png remain"
+            );
+        }
+    }
+
+    #[test]
+    fn round43_adopt_preserves_renamed_artboards_same_named_components_and_duplicate_asset_ordinals() {
+        let script = r#"
+type Props = { art: Input<Component> }
+local function draw(self: Props, renderer: Renderer) end
+return function(): Node<Props>
+  return { art = late(), draw = draw }
+end
+"#;
+
+        // Helper extracting final `(id, value)` for `SCRIPT_INPUT_ARTBOARD_ID_PROPERTY`
+        // across drained NXCB buffers.
+        let extract_final_artboards = |ops_bufs: &[Vec<u8>]| -> BTreeMap<u64, String> {
+            let mut out = BTreeMap::new();
+            for buffer in ops_bufs {
+                for_each_nxcb_record(buffer, |tag, rec| {
+                    if tag == NXCB_TAG_SET
+                        && rec.len() >= NXCB_SET_PREFIX_LEN
+                        && rec.get(8).copied() == Some(NXCB_REF_ID)
+                        && let Some(id) = rec
+                            .get(12..20)
+                            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                            .map(u64::from_le_bytes)
+                        && rec.get(20..22)
+                            == Some(
+                                &nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY.to_le_bytes()[..],
+                            )
+                        && matches!(
+                            rec.get(22).copied(),
+                            Some(NXCB_VALUE_KIND_ASSET | NXCB_VALUE_KIND_TEXT)
+                        )
+                        && let Some(name_len) = rec
+                            .get(24..28)
+                            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                            .map(|b| u32::from_le_bytes(b) as usize)
+                        && let Some(name) = rec
+                            .get(NXCB_SET_PREFIX_LEN..NXCB_SET_PREFIX_LEN.saturating_add(name_len))
+                            .and_then(|b| core::str::from_utf8(b).ok())
+                    {
+                        out.insert(id, name.to_owned());
+                    }
+                });
+            }
+            out
+        };
+
+        // --- Part 1 (Finding #1a): Canvas whose input artboard component was
+        // renamed while keeping index 0, paired across adopt before first round().
+        {
+            let assets = [
+                primer_compile::Asset {
+                    path: "assets/old.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 16,
+                },
+                primer_compile::Asset {
+                    path: "assets/new.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 16,
+                },
+            ];
+            let src1 = r#"
+use canvas from "nux/graphics"
+
+routes nav
+  main "/"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        Main
+
+component OldArtboard
+  view
+    image "assets/old.png" width=16 height=16
+
+component Main
+  view
+    column width=390 height=844
+      canvas "scripts/art.luau" width=100 height=100 art=OldArtboard
+"#;
+            let src2 = r#"
+use canvas from "nux/graphics"
+
+routes nav
+  main "/"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        Main
+
+component NewArtboard
+  view
+    image "assets/new.png" width=16 height=16
+
+component Main
+  view
+    column width=390 height=844
+      canvas "scripts/art.luau" width=100 height=100 art=NewArtboard
+"#;
+            let compile_pair = |src: &str, version: u32| -> Plan {
+                let files = [("main.pr", src), ("scripts/art.luau", script)];
+                primer_compile::compile_with_scene_in(
+                    &files,
+                    &assets,
+                    &[],
+                    "main",
+                    &primer_compile::Header {
+                        app: "app",
+                        experience: "r43_p1",
+                        version,
+                    },
+                )
+                .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+                .0
+            };
+            let plan1 = compile_pair(src1, 1);
+            let plan2 = compile_pair(src2, 2);
+            let old_idx = plan1
+                .tables()
+                .components
+                .iter()
+                .position(|c| plan1.tables().string(c.name) == Some("OldArtboard"))
+                .expect("OldArtboard");
+            let new_idx = plan2
+                .tables()
+                .components
+                .iter()
+                .position(|c| plan2.tables().string(c.name) == Some("NewArtboard"))
+                .expect("NewArtboard");
+            assert_eq!(old_idx, new_idx, "renamed artboard must retain the same index");
+
+            let main1 = ComponentId(
+                u32::try_from(
+                    plan1
+                        .tables()
+                        .components
+                        .iter()
+                        .position(|c| plan1.tables().string(c.name) == Some("Main"))
+                        .expect("Main1"),
+                )
+                .expect("u32"),
+            );
+            let main2 = ComponentId(
+                u32::try_from(
+                    plan2
+                        .tables()
+                        .components
+                        .iter()
+                        .position(|c| plan2.tables().string(c.name) == Some("Main"))
+                        .expect("Main2"),
+                )
+                .expect("u32"),
+            );
+            let main1_el_count = plan1
+                .tables()
+                .elements
+                .iter()
+                .filter(|e| e.component == main1)
+                .count();
+            let pairs: Vec<(ElementKey, ElementKey)> = (0..main1_el_count)
+                .map(|el| {
+                    let el_u32 = u32::try_from(el).expect("u32");
+                    (
+                        ElementKey {
+                            component: main1,
+                            element: el_u32,
+                        },
+                        ElementKey {
+                            component: main2,
+                            element: el_u32,
+                        },
+                    )
+                })
+                .collect();
+
+            let bytes1 = primer_plan::encode_plan(plan1.tables()).expect("encode p1");
+            let (mut session, _) = Session::open(&bytes1).expect("open p1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let page = session.presented(0).expect("main page").presentation;
+
+            session.adopt(Arc::new(plan2), &pairs).expect("adopt p2");
+            let mut bufs = Vec::new();
+            session
+                .round(page, true, &[], &mut |op| {
+                    if let Operation::Commands { buffer, .. } = op {
+                        bufs.push(buffer.to_vec());
+                    }
+                    true
+                })
+                .expect("drain p2");
+            let finals = extract_final_artboards(&bufs);
+            let expected = format!("nux:component:{new_idx}");
+            assert!(
+                !finals.is_empty() && finals.values().all(|v| v == &expected),
+                "Finding #1a: paired renamed artboard at unchanged index must end with {expected}, got {finals:?}"
+            );
+            let screen_names: Vec<String> = session
+                .scene_screen_assets("main")
+                .expect("screen assets")
+                .into_iter()
+                .filter_map(|ord| {
+                    session
+                        .plan
+                        .tables()
+                        .assets
+                        .get(ord as usize)
+                        .map(|a| a.name().to_owned())
+                })
+                .collect();
+            assert!(
+                screen_names.iter().any(|n| n == "assets/new.png"),
+                "Finding #1a: renamed artboard's new asset must be reported: {screen_names:?}"
+            );
+        }
+
+        // --- Part 2 (Finding #1b): Paired element with a numeric asset ordinal
+        // whose asset identity changes at an unchanged ordinal before drain.
+        {
+            let assets1 = [primer_compile::Asset {
+                path: "assets/old.png",
+                kind: primer_compile::AssetKind::Picture {
+                    width: 16,
+                    height: 16,
+                },
+                bytes: 16,
+            }];
+            let assets2 = [primer_compile::Asset {
+                path: "assets/new.png",
+                kind: primer_compile::AssetKind::Picture {
+                    width: 16,
+                    height: 16,
+                },
+                bytes: 16,
+            }];
+            let src1 = r#"
+routes nav
+  main "/"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        Main
+
+component Main
+  view
+    column width=390 height=844
+      image "assets/old.png" width=16 height=16
+"#;
+            let src2 = r#"
+routes nav
+  main "/"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        Main
+
+component Main
+  view
+    column width=390 height=844
+      image "assets/new.png" width=16 height=16
+"#;
+            let make_numeric_plan = |src: &str, assets: &[primer_compile::Asset<'_>], version: u32| {
+                let files = [("main.pr", src)];
+                let plan = primer_compile::compile_with_scene_in(
+                    &files,
+                    assets,
+                    &[],
+                    "main",
+                    &primer_compile::Header {
+                        app: "app",
+                        experience: "r43_num",
+                        version,
+                    },
+                )
+                .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+                .0;
+                let mut tables = plan.tables().clone();
+                let img_ord = u32::try_from(
+                    tables
+                        .assets
+                        .iter()
+                        .position(|a| matches!(a, primer_plan::SceneAsset::Picture { .. }))
+                        .expect("picture asset"),
+                )
+                .expect("u32");
+                for c in &mut tables.constants {
+                    if c.property == 206 {
+                        c.value = primer_plan::EngineValue::Unsigned(img_ord);
+                    }
+                }
+                let encoded = primer_plan::encode_plan(&tables).expect("encode");
+                let admitted = nux_machine::load_plan(
+                    primer_plan::decode_plan(&encoded).expect("decode"),
+                    &primer_plan::Provides::nothing(),
+                )
+                .expect("admit");
+                (admitted, img_ord)
+            };
+            let (plan1, ord1) = make_numeric_plan(src1, &assets1, 1);
+            let (plan2, ord2) = make_numeric_plan(src2, &assets2, 2);
+            assert_eq!(ord1, ord2);
+
+            let main_comp1 = ComponentId(
+                u32::try_from(
+                    plan1
+                        .tables()
+                        .components
+                        .iter()
+                        .position(|c| plan1.tables().string(c.name) == Some("Main"))
+                        .expect("Main1"),
+                )
+                .expect("u32"),
+            );
+            let main_comp2 = ComponentId(
+                u32::try_from(
+                    plan2
+                        .tables()
+                        .components
+                        .iter()
+                        .position(|c| plan2.tables().string(c.name) == Some("Main"))
+                        .expect("Main2"),
+                )
+                .expect("u32"),
+            );
+            let el_count = plan1
+                .tables()
+                .elements
+                .iter()
+                .filter(|e| e.component == main_comp1)
+                .count();
+            let pairs: Vec<(ElementKey, ElementKey)> = (0..el_count)
+                .map(|el| {
+                    let el_u32 = u32::try_from(el).expect("u32");
+                    (
+                        ElementKey {
+                            component: main_comp1,
+                            element: el_u32,
+                        },
+                        ElementKey {
+                            component: main_comp2,
+                            element: el_u32,
+                        },
+                    )
+                })
+                .collect();
+
+            let bytes1 = primer_plan::encode_plan(plan1.tables()).expect("encode");
+            let (mut session, _) = Session::open(&bytes1).expect("open");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let page = session.presented(0).expect("main page").presentation;
+
+            session.adopt(Arc::new(plan2), &pairs).expect("adopt num2");
+            let mut final_ords: BTreeMap<u64, u32> = BTreeMap::new();
+            session
+                .round(page, true, &[], &mut |op| {
+                    if let Operation::Commands { buffer, .. } = op {
+                        for_each_nxcb_record(buffer, |tag, rec| {
+                            if tag == NXCB_TAG_SET
+                                && rec.len() >= NXCB_SET_PREFIX_LEN
+                                && rec.get(8).copied() == Some(NXCB_REF_ID)
+                                && let Some(id) = rec
+                                    .get(12..20)
+                                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                                    .map(u64::from_le_bytes)
+                                && rec.get(20..22) == Some(&206u16.to_le_bytes()[..])
+                                && rec.get(22).copied() == Some(NXCB_VALUE_KIND_UNSIGNED)
+                                && let Some(ord) = rec
+                                    .get(24..28)
+                                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                                    .map(u32::from_le_bytes)
+                            {
+                                final_ords.insert(id, ord);
+                            }
+                        });
+                    }
+                    true
+                })
+                .expect("drain num2");
+            assert!(
+                !final_ords.is_empty() && final_ords.values().all(|&o| o == ord2),
+                "Finding #1b: paired replaced numeric asset at unchanged ordinal must end with {ord2}, got {final_ords:?}"
+            );
+        }
+
+        // --- Part 3 (Finding #2): Identity adoption with two same-named private
+        // components across files (only index 0 is registered as an artboard).
+        {
+            let assets = [
+                primer_compile::Asset {
+                    path: "assets/badge.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 16,
+                },
+                primer_compile::Asset {
+                    path: "assets/other.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 16,
+                },
+            ];
+            let file_a = r#"
+use canvas from "nux/graphics"
+
+component Badge
+  view
+    image "assets/badge.png" width=16 height=16
+
+component HostA
+  view
+    column width=390 height=844
+      canvas "scripts/art.luau" width=100 height=100 art=Badge
+"#;
+            let file_b = r#"
+component Badge
+  view
+    image "assets/other.png" width=16 height=16
+
+component HostB
+  view
+    Badge
+"#;
+            let file_main = r#"
+use HostA from "a"
+use HostB from "b"
+
+routes nav
+  main "/"
+  other "/other"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        Main
+      if e.name == "other"
+        HostB
+
+component Main
+  view
+    HostA
+"#;
+            let files = [
+                ("a.pr", file_a),
+                ("b.pr", file_b),
+                ("main.pr", file_main),
+                ("scripts/art.luau", script),
+            ];
+            let plan = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r43_same_name",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            let badge_indices: Vec<usize> = plan
+                .tables()
+                .components
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| (plan.tables().string(c.name) == Some("Badge")).then_some(i))
+                .collect();
+            assert!(
+                badge_indices.len() >= 2,
+                "expected >= 2 same-named Badge components across files, got {badge_indices:?}"
+            );
+            // Identify which Badge index is actually referenced by HostA's canvas artboard input.
+            let expected_artboard = plan
+                .tables()
+                .constants
+                .iter()
+                .find_map(|c| {
+                    if c.property == nux_scene_driver::SCRIPT_INPUT_ARTBOARD_ID_PROPERTY
+                        && let primer_plan::EngineValue::Asset(sid) | primer_plan::EngineValue::Text(sid) = c.value
+                    {
+                        plan.tables().string(sid).map(str::to_owned)
+                    } else {
+                        None
+                    }
+                })
+                .expect("expected artboard ref");
+
+            let encoded = primer_plan::encode_plan(plan.tables()).expect("encode same-name");
+            let plan_clone = nux_machine::load_plan(
+                primer_plan::decode_plan(&encoded).expect("decode same-name"),
+                &primer_plan::Provides::nothing(),
+            )
+            .expect("admit same-name");
+            let (mut session, _) = Session::open(&encoded).expect("open same-name");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let page = session.presented(0).expect("main page").presentation;
+
+            // Identity adoption before first round() must preserve the exact artboard component index!
+            session.adopt(Arc::new(plan_clone), &[]).expect("identity adopt");
+            let mut bufs = Vec::new();
+            session
+                .round(page, true, &[], &mut |op| {
+                    if let Operation::Commands { buffer, .. } = op {
+                        bufs.push(buffer.to_vec());
+                    }
+                    true
+                })
+                .expect("drain same-name");
+            let finals = extract_final_artboards(&bufs);
+            assert!(
+                !finals.is_empty() && finals.values().all(|v| v == &expected_artboard),
+                "Finding #2: identity adoption must preserve {expected_artboard}, got {finals:?}"
+            );
+        }
+
+        // --- Part 4 (Finding #3): Duplicate asset names with distinct descriptors
+        // (`a.png` 10x10 at ordinal 0 and `a.png` 640x360 at ordinal 2): identity
+        // adoption preserves ordinal 2 and reordered adoption maps 1-to-1 by descriptor.
+        {
+            let src = r#"
+routes nav
+  main "/"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        Main
+
+component Main
+  view
+    column width=390 height=844
+      image "assets/a.png" width=640 height=360
+"#;
+            let files = [("main.pr", src)];
+            let assets = [primer_compile::Asset {
+                path: "assets/a.png",
+                kind: primer_compile::AssetKind::Picture {
+                    width: 640,
+                    height: 360,
+                },
+                bytes: 64,
+            }];
+            let base = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r43_dup",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+            let mut tables1 = base.tables().clone();
+            tables1.assets = vec![
+                primer_plan::SceneAsset::Picture {
+                    path: "assets/a.png".to_owned(),
+                    width: 10,
+                    height: 10,
+                },
+                primer_plan::SceneAsset::Picture {
+                    path: "assets/filler.png".to_owned(),
+                    width: 32,
+                    height: 32,
+                },
+                primer_plan::SceneAsset::Picture {
+                    path: "assets/a.png".to_owned(),
+                    width: 640,
+                    height: 360,
+                },
+            ];
+            for c in &mut tables1.constants {
+                if c.property == 206 {
+                    c.value = primer_plan::EngineValue::Unsigned(2);
+                }
+            }
+            let bytes1 = primer_plan::encode_plan(&tables1).expect("encode dup1");
+            let plan1_dup = nux_machine::load_plan(
+                primer_plan::decode_plan(&bytes1).expect("decode dup1"),
+                &primer_plan::Provides::nothing(),
+            )
+            .expect("admit dup1");
+
+            // (a) Identity adoption before drain must preserve ordinal 2 (not collapse to 0).
+            let (mut session, _) = Session::open(&bytes1).expect("open dup1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let page = session.presented(0).expect("main page").presentation;
+            session.adopt(Arc::new(plan1_dup), &[]).expect("identity adopt dup");
+
+            let mut emitted = Vec::new();
+            session
+                .round(page, true, &[], &mut |op| {
+                    if let Operation::Commands { buffer, .. } = op {
+                        for_each_nxcb_record(buffer, |tag, rec| {
+                            if tag == NXCB_TAG_SET
+                                && rec.len() >= NXCB_SET_PREFIX_LEN
+                                && rec.get(20..22) == Some(&206u16.to_le_bytes()[..])
+                                && rec.get(22).copied() == Some(NXCB_VALUE_KIND_UNSIGNED)
+                                && let Some(ord) = rec
+                                    .get(24..28)
+                                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                                    .map(u32::from_le_bytes)
+                            {
+                                emitted.push(ord);
+                            }
+                        });
+                    }
+                    true
+                })
+                .expect("drain dup1");
+            assert!(
+                !emitted.is_empty() && emitted.iter().all(|&o| o == 2),
+                "Finding #3a: identity adoption must preserve ordinal 2, got {emitted:?}"
+            );
+            assert_eq!(
+                session.scene_screen_assets("main").expect("screen dup1"),
+                vec![2],
+                "Finding #3a: scene_screen_assets must agree with emitted ordinal 2"
+            );
+
+            // (b) Reordered adoption swapping 640x360 to ordinal 1 and 10x10 to ordinal 2:
+            // queued ordinal 2 (640x360) must remap to ordinal 1 (not 2!).
+            let mut tables2 = tables1.clone();
+            tables2.assets = vec![
+                primer_plan::SceneAsset::Picture {
+                    path: "assets/filler.png".to_owned(),
+                    width: 32,
+                    height: 32,
+                },
+                primer_plan::SceneAsset::Picture {
+                    path: "assets/a.png".to_owned(),
+                    width: 640,
+                    height: 360,
+                },
+                primer_plan::SceneAsset::Picture {
+                    path: "assets/a.png".to_owned(),
+                    width: 10,
+                    height: 10,
+                },
+            ];
+            for c in &mut tables2.constants {
+                if c.property == 206 {
+                    c.value = primer_plan::EngineValue::Unsigned(1);
+                }
+            }
+            let bytes2 = primer_plan::encode_plan(&tables2).expect("encode dup2");
+            let plan2_dup = nux_machine::load_plan(
+                primer_plan::decode_plan(&bytes2).expect("decode dup2"),
+                &primer_plan::Provides::nothing(),
+            )
+            .expect("admit dup2");
+
+            let (mut session2, _) = Session::open(&bytes1).expect("open dup2");
+            session2.delivery().unwrap().start("go", 100).expect("go");
+            let page2 = session2.presented(0).expect("main page 2").presentation;
+            session2.adopt(Arc::new(plan2_dup), &[]).expect("reorder adopt dup");
+
+            let mut emitted2 = Vec::new();
+            session2
+                .round(page2, true, &[], &mut |op| {
+                    if let Operation::Commands { buffer, .. } = op {
+                        for_each_nxcb_record(buffer, |tag, rec| {
+                            if tag == NXCB_TAG_SET
+                                && rec.len() >= NXCB_SET_PREFIX_LEN
+                                && rec.get(20..22) == Some(&206u16.to_le_bytes()[..])
+                                && rec.get(22).copied() == Some(NXCB_VALUE_KIND_UNSIGNED)
+                                && let Some(ord) = rec
+                                    .get(24..28)
+                                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                                    .map(u32::from_le_bytes)
+                            {
+                                emitted2.push(ord);
+                            }
+                        });
+                    }
+                    true
+                })
+                .expect("drain dup2");
+            assert!(
+                !emitted2.is_empty() && emitted2.iter().all(|&o| o == 1),
+                "Finding #3b: reordered 640x360 duplicate must remap 2 -> 1, got {emitted2:?}"
+            );
+            assert_eq!(
+                session2.scene_screen_assets("main").expect("screen dup2"),
+                vec![1],
+                "Finding #3b: scene_screen_assets must agree with remapped ordinal 1"
+            );
+        }
+    }
+
+    #[test]
+    fn round44_adopt_invalidates_clamped_unsigned_binding_and_reorders_same_named_artboards() {
+        // --- Part 1 (Finding #1): Binding returning fractional `0.75` for
+        // `ValueKind::Unsigned` (which writes ordinal 0) on a paired image
+        // element when adopt swaps `[a.png, b.png]` -> `[b.png, a.png]` before
+        // first round(). Must invalidate cached `written` and re-emit ordinal 0!
+        {
+            let src = r#"
+routes nav
+  main "/"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        Main
+
+component Main
+  state x = 0.75
+  view
+    column width=390 height=844
+      image "assets/a.png" width=16 height=16 opacity=x
+"#;
+            let assets = [
+                primer_compile::Asset {
+                    path: "assets/a.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 16,
+                },
+                primer_compile::Asset {
+                    path: "assets/b.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 16,
+                },
+            ];
+            let files = [("main.pr", src)];
+            let base = primer_compile::compile_with_scene_in(
+                &files,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r44_clamp",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)))
+            .0;
+
+            let build_bound_plan = |swap: bool| -> Plan {
+                let mut tables = base.tables().clone();
+                tables.assets = if !swap {
+                    vec![
+                        primer_plan::SceneAsset::Picture {
+                            path: "assets/a.png".to_owned(),
+                            width: 16,
+                            height: 16,
+                        },
+                        primer_plan::SceneAsset::Picture {
+                            path: "assets/b.png".to_owned(),
+                            width: 16,
+                            height: 16,
+                        },
+                    ]
+                } else {
+                    vec![
+                        primer_plan::SceneAsset::Picture {
+                            path: "assets/b.png".to_owned(),
+                            width: 16,
+                            height: 16,
+                        },
+                        primer_plan::SceneAsset::Picture {
+                            path: "assets/a.png".to_owned(),
+                            width: 16,
+                            height: 16,
+                        },
+                    ]
+                };
+                // Retarget the `opacity=x` (0.75) binding onto property 206 (`ValueKind::Unsigned`)
+                // so the binding writes `Written::Unsigned(0)` from raw `Value::Number(0.75)`.
+                for bt in &mut tables.binding_targets {
+                    bt.property = 206;
+                    bt.kind = primer_plan::property::ValueKind::Unsigned;
+                }
+                let encoded = primer_plan::encode_plan(&tables).expect("encode");
+                nux_machine::load_plan(
+                    primer_plan::decode_plan(&encoded).expect("decode"),
+                    &primer_plan::Provides::nothing(),
+                )
+                .expect("admit")
+            };
+
+            let plan1 = build_bound_plan(false);
+            let plan2 = build_bound_plan(true);
+            let main_comp = ComponentId(
+                u32::try_from(
+                    plan1
+                        .tables()
+                        .components
+                        .iter()
+                        .position(|c| plan1.tables().string(c.name) == Some("Main"))
+                        .expect("Main"),
+                )
+                .expect("u32"),
+            );
+            let el_count = plan1
+                .tables()
+                .elements
+                .iter()
+                .filter(|e| e.component == main_comp)
+                .count();
+            let pairs: Vec<(ElementKey, ElementKey)> = (0..el_count)
+                .map(|el| {
+                    let el_u32 = u32::try_from(el).expect("u32");
+                    (
+                        ElementKey {
+                            component: main_comp,
+                            element: el_u32,
+                        },
+                        ElementKey {
+                            component: main_comp,
+                            element: el_u32,
+                        },
+                    )
+                })
+                .collect();
+
+            let bytes1 = primer_plan::encode_plan(plan1.tables()).expect("encode p1");
+            let (mut session, _) = Session::open(&bytes1).expect("open p1");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let page = session.presented(0).expect("main page").presentation;
+
+            session.adopt(Arc::new(plan2), &pairs).expect("adopt p2");
+            let mut final_ords: BTreeMap<u64, u32> = BTreeMap::new();
+            session
+                .round(page, true, &[], &mut |op| {
+                    if let Operation::Commands { buffer, .. } = op {
+                        for_each_nxcb_record(buffer, |tag, rec| {
+                            if tag == NXCB_TAG_SET
+                                && rec.len() >= NXCB_SET_PREFIX_LEN
+                                && rec.get(8).copied() == Some(NXCB_REF_ID)
+                                && let Some(id) = rec
+                                    .get(12..20)
+                                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                                    .map(u64::from_le_bytes)
+                                && rec.get(20..22) == Some(&206u16.to_le_bytes()[..])
+                                && rec.get(22).copied() == Some(NXCB_VALUE_KIND_UNSIGNED)
+                                && let Some(ord) = rec
+                                    .get(24..28)
+                                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                                    .map(u32::from_le_bytes)
+                            {
+                                final_ords.insert(id, ord);
+                            }
+                        });
+                    }
+                    true
+                })
+                .expect("drain p2");
+            assert!(
+                !final_ords.is_empty() && final_ords.values().all(|&o| o == 0),
+                "Finding #1: clamped 0.75 Unsigned binding must invalidate cache and re-emit ordinal 0, got {final_ords:?}"
+            );
+        }
+
+        // --- Part 2 (Finding #2): Two private `Badge` artboards in separate files
+        // with distinct structure (`image` vs `column { image }`) whose file order
+        // reverses before first round(). Exact structural signature must win over
+        // same-index role-only matching!
+        {
+            let script = r#"
+type Props = { art: Input<Component> }
+local function draw(self: Props, renderer: Renderer) end
+return function(): Node<Props>
+  return { art = late(), draw = draw }
+end
+"#;
+            let assets = [
+                primer_compile::Asset {
+                    path: "assets/badge_a.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 16,
+                },
+                primer_compile::Asset {
+                    path: "assets/badge_b.png",
+                    kind: primer_compile::AssetKind::Picture {
+                        width: 16,
+                        height: 16,
+                    },
+                    bytes: 16,
+                },
+            ];
+            let file_a = r#"
+use canvas from "nux/graphics"
+
+component Badge
+  view
+    image "assets/badge_a.png" width=16 height=16
+
+component HostA
+  view
+    column width=390 height=844
+      canvas "scripts/art.luau" width=100 height=100 art=Badge
+"#;
+            let file_b = r#"
+use canvas from "nux/graphics"
+
+component Badge
+  view
+    column width=16 height=16
+      image "assets/badge_b.png" width=16 height=16
+
+component HostB
+  view
+    column width=390 height=844
+      canvas "scripts/art.luau" width=100 height=100 art=Badge
+"#;
+            let file_main_ab = r#"
+use HostA from "a"
+use HostB from "b"
+
+routes nav
+  main "/"
+  other "/other"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        HostA
+      if e.name == "other"
+        HostB
+"#;
+            let file_main_ba = r#"
+use HostB from "b"
+use HostA from "a"
+
+routes nav
+  main "/"
+  other "/other"
+
+event client go()
+
+component App
+  on go
+    open_main
+  action open_main
+    nav = push(nav, path("main"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "main"
+        HostA
+      if e.name == "other"
+        HostB
+"#;
+            let files1 = [
+                ("a.pr", file_a),
+                ("b.pr", file_b),
+                ("main.pr", file_main_ab),
+                ("scripts/art.luau", script),
+            ];
+            let files2 = [
+                ("b.pr", file_b),
+                ("a.pr", file_a),
+                ("main.pr", file_main_ba),
+                ("scripts/art.luau", script),
+            ];
+            let plan1 = primer_compile::compile_with_scene_in(
+                &files1,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r44_reorder_artboards",
+                    version: 1,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files1)))
+            .0;
+            let plan2 = primer_compile::compile_with_scene_in(
+                &files2,
+                &assets,
+                &[],
+                "main",
+                &primer_compile::Header {
+                    app: "app",
+                    experience: "r44_reorder_artboards",
+                    version: 2,
+                },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files2)))
+            .0;
+
+            let bytes1 = primer_plan::encode_plan(plan1.tables()).expect("encode ab");
+            let (mut session, _) = Session::open(&bytes1).expect("open ab");
+            session.delivery().unwrap().start("go", 100).expect("go");
+            let page = session.presented(0).expect("main page").presentation;
+
+            session.adopt(Arc::new(plan2), &[]).expect("adopt ba");
+            let names_before: Vec<String> = session
+                .scene_screen_assets("main")
+                .expect("before drain")
+                .into_iter()
+                .filter_map(|ord| {
+                    session
+                        .plan
+                        .tables()
+                        .assets
+                        .get(ord as usize)
+                        .map(|a| a.name().to_owned())
+                })
+                .collect();
+            assert!(
+                names_before.iter().any(|n| n == "assets/badge_a.png"),
+                "Finding #2: badge_a.png must remain discovered: {names_before:?}"
+            );
+            assert!(
+                !names_before.iter().any(|n| n == "assets/badge_b.png"),
+                "Finding #2: reversed same-named artboard must NOT leak badge_b.png before drain: {names_before:?}"
+            );
+
+            session
+                .round(page, true, &[], &mut |_| true)
+                .expect("drain ba");
+            let names_after: Vec<String> = session
+                .scene_screen_assets("main")
+                .expect("after drain")
+                .into_iter()
+                .filter_map(|ord| {
+                    session
+                        .plan
+                        .tables()
+                        .assets
+                        .get(ord as usize)
+                        .map(|a| a.name().to_owned())
+                })
+                .collect();
+            assert_eq!(names_before, names_after);
+        }
     }
 }
