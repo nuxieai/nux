@@ -1,0 +1,498 @@
+//! The checked-in vectors in `tests/vectors/`: each decodes to the value
+//! this file builds by hand, and that value encodes to the same bytes. The
+//! SDKs and the server share them: an encoder in another language is right
+//! when it makes these bytes for these values.
+//!
+//! With `NUXIE_WIRE_WRITE_VECTORS=1` the test prints every vector, made
+//! again from the values here, as a line `vector <name> <hex>`, and writes
+//! it into the folder it runs beside before checking as usual. Write them
+//! again whenever `WIRE_VERSION` moves; `tests/vectors/README.md` has the
+//! commands, which turn the printed lines into the files when the build
+//! pool ran the test on another machine.
+
+use std::path::PathBuf;
+
+use nux_machine::{
+    Cause, Counts, Ending, EntryCounts, FactKnown, Failure, FailureCode, FaultCode, Folded, FoldedAt, HeldExposure, Id, Instance, Item,
+    Known, Marks, Moment, MutationRecord, Out, Owed, OwedEntry, Presented, ReadRecord, RecordId, ResourceKnown,
+    ResourceState, Saved, Sent, Tally, TaskRecord, TaskState, Told, Track, Waiting,
+};
+use primer_plan::{EntryId, ExternId, Number, PlanName, ReadId, RouteId, TaskId, Value};
+use nux_wire::{
+    HEADER_LEN, WireError, decode_counts, decode_known, decode_marks, decode_saved, decode_tally, decode_value,
+    encode_counts, encode_known, encode_marks, encode_saved, encode_tally, encode_value,
+};
+
+/// What a vector holds.
+enum Held {
+    Record(Saved),
+    Counts(Counts),
+    Marks(Marks),
+    Known(Known),
+    Value(Value),
+    Tally(Tally),
+}
+
+impl Held {
+    fn encode(&self) -> Result<Vec<u8>, WireError> {
+        match self {
+            Held::Record(saved) => encode_saved(saved),
+            Held::Counts(counts) => encode_counts(counts),
+            Held::Marks(marks) => encode_marks(marks),
+            Held::Known(known) => encode_known(known),
+            Held::Value(value) => encode_value(value),
+            Held::Tally(tally) => encode_tally(tally),
+        }
+    }
+
+    /// Whether `bytes` decode to what is held.
+    fn decodes_from(&self, bytes: &[u8]) -> Result<bool, WireError> {
+        Ok(match self {
+            Held::Record(saved) => decode_saved(bytes)? == *saved,
+            Held::Counts(counts) => decode_counts(bytes)? == *counts,
+            Held::Marks(marks) => decode_marks(bytes)? == *marks,
+            Held::Known(known) => decode_known(bytes)? == *known,
+            Held::Value(value) => decode_value(bytes)? == *value,
+            Held::Tally(tally) => decode_tally(bytes)? == *tally,
+        })
+    }
+}
+
+const PLAN: PlanName = PlanName(0x0123_4567_89ab_cdef);
+const RECORD: RecordId = RecordId(42);
+const START: i64 = 1_767_225_600_000; // 2026-01-01T00:00:00Z
+
+fn at(seconds: i64) -> Moment {
+    Moment(START + seconds * 1000)
+}
+
+fn number(value: f64) -> Value {
+    Value::number(value).unwrap_or(Value::None)
+}
+
+fn fact(value: Value) -> FactKnown {
+    FactKnown {
+        value,
+        changed: None,
+        became_true: None,
+    }
+}
+
+/// What a new record knows: one resource loading, one fact at its start,
+/// `here` and `clear` false and never changed.
+fn known_new() -> Known {
+    Known {
+        resources: vec![ResourceKnown {
+            state: ResourceState::Loading,
+            changed: None,
+        }],
+        facts: vec![fact(Value::Bool(false))],
+        here: fact(Value::Bool(false)),
+        clear: fact(Value::Bool(false)),
+    }
+}
+
+/// A record not started: no entry, no step run, every slot at its start.
+fn not_started() -> Saved {
+    Saved {
+        plan: PLAN,
+        version: 3,
+        id: RECORD,
+        generation: 0,
+        counter: 1,
+        entry: None,
+        slots: vec![number(0.0), Value::text(""), Value::List(Vec::new())],
+        presented: Vec::new(),
+        first_shown: None,
+        ended: None,
+        sends: Vec::new(),
+        mutations: vec![MutationRecord::default()],
+        reads: vec![ReadRecord::default()],
+        now: None,
+        known: known_new(),
+        stamps: vec![None],
+        tasks: vec![TaskRecord::default()],
+        owed: Owed::default(),
+        open: false,
+        given: false,
+        unsaid: false,
+        held_exposures: Vec::new(),
+        web_wait: None,
+    }
+}
+
+fn id(counter: u64) -> Id {
+    Id {
+        record: RECORD,
+        generation: 1,
+        counter,
+    }
+}
+
+/// A record started from entry 0 with a component up (route 1, instance 4,
+/// shown at 2 seconds), a told send waiting delivery (made by task 0's
+/// firing), a send into mutation 0 out and another waiting its turn, a read
+/// answered and asked again, task 0 armed, and the entry's `do` owed.
+fn shown_and_sending() -> Saved {
+    Saved {
+        plan: PLAN,
+        version: 3,
+        id: RECORD,
+        generation: 1,
+        counter: 9,
+        entry: Some(EntryId(0)),
+        slots: vec![number(2.5), Value::text("Ada"), Value::List(vec![Value::text("a"), Value::text("b")])],
+        presented: vec![Presented {
+            route: RouteId(1),
+            instance: Instance(4),
+        }],
+        first_shown: Some(at(2)),
+        ended: None,
+        sends: vec![Sent {
+            id: id(6),
+            send: ExternId(2),
+            fields: vec![Value::text("welcome"), number(1.0)],
+            cause: Some(Cause {
+                task: TaskId(0),
+                armed: at(1),
+                due: at(61),
+                index: 0,
+            }),
+        }],
+        mutations: vec![MutationRecord {
+            value: Some(Value::Record(vec![Value::Bool(true)])),
+            failure: None,
+            out: vec![Out {
+                id: id(7),
+                ext: ExternId(1),
+            }],
+            waiting: vec![Waiting {
+                ext: ExternId(1),
+                arguments: vec![Value::text("next")],
+            }],
+        }],
+        reads: vec![ReadRecord {
+            value: Some(Value::Record(vec![number(12.0)])),
+            answers: Some(Value::Record(vec![Value::text("us")])),
+            failure: None,
+            failed_for: None,
+            out: Some(id(8)),
+            out_for: Some(Value::Record(vec![Value::text("us")])),
+            refresh: true,
+        }],
+        now: Some(at(3)),
+        known: Known {
+            resources: vec![ResourceKnown {
+                state: ResourceState::Ready(Value::Record(vec![Value::Bool(true)])),
+                changed: Some(at(1)),
+            }],
+            facts: vec![FactKnown {
+                value: Value::Bool(true),
+                changed: Some(at(1)),
+                became_true: Some(at(1)),
+            }],
+            here: FactKnown {
+                value: Value::Bool(true),
+                changed: Some(at(0)),
+                became_true: Some(at(0)),
+            },
+            clear: fact(Value::Bool(false)),
+        },
+        stamps: vec![Some(at(1))],
+        tasks: vec![TaskRecord {
+            state: TaskState::Armed {
+                at: at(1),
+                due: None,
+            },
+            fired: None,
+            key: Some(Value::text("ada")),
+        }],
+        owed: Owed {
+            entry: Some(OwedEntry {
+                args: vec![Value::text("push")],
+                from: at(0),
+            }),
+        },
+        open: true,
+        given: false,
+        unsaid: false,
+        held_exposures: vec![HeldExposure {
+            read: ReadId(0),
+            send: ExternId(2),
+            fields: vec![Value::text("headline")],
+            cause: None,
+        }],
+        web_wait: None,
+    }
+}
+
+/// The record above, ended: nothing presented, sent, out or owed.
+fn ended(ending: Ending) -> Saved {
+    let mut saved = shown_and_sending();
+    saved.ended = Some(ending);
+    saved.counter = 11;
+    saved.now = Some(at(9));
+    saved.presented = Vec::new();
+    saved.sends = Vec::new();
+    saved.mutations = vec![MutationRecord::default()];
+    saved.reads = vec![ReadRecord::default()];
+    saved.tasks = vec![TaskRecord {
+        state: TaskState::Spent,
+        fired: Some(at(61)),
+        key: None,
+    }];
+    saved.owed = Owed::default();
+    saved.open = false;
+    saved.held_exposures = Vec::new();
+    saved
+}
+
+/// A device's tally: told 2 for `count("offer_shown")` through its item
+/// 4, and 0 for `count("offer_closed", within=7d)` through 4, both at 5
+/// seconds; a closing
+/// tracked at 10 seconds and said as item 6, and one at 20 seconds waiting
+/// to be said; and `offer_shown`, which no row counts with a span, folded:
+/// one track said as item 5 and one waiting.
+fn tally() -> Tally {
+    let closed = |at| Track {
+        name: "offer_closed".to_owned(),
+        at,
+        item: Item::Numbered(6),
+    };
+    Tally {
+        told: vec![
+            Told {
+                event: "offer_shown".to_owned(),
+                within: None,
+                number: 2,
+                through: 4,
+                at: at(5),
+            },
+            Told {
+                event: "offer_closed".to_owned(),
+                within: Some(7 * 24 * 60 * 60 * 1000),
+                number: 0,
+                through: 4,
+                at: at(5),
+            },
+        ],
+        own: vec![
+            closed(at(10)),
+            Track {
+                item: Item::Waiting(id(9)),
+                ..closed(at(20))
+            },
+        ],
+        folded: vec![Folded {
+            name: "offer_shown".to_owned(),
+            numbered: vec![FoldedAt { number: 5, tracks: 1 }],
+            waiting: vec![id(8)],
+        }],
+    }
+}
+
+fn vectors() -> Vec<(&'static str, Held)> {
+    vec![
+        ("record-not-started", Held::Record(not_started())),
+        ("record-shown-and-sending", Held::Record(shown_and_sending())),
+        ("record-ended-finished", Held::Record(ended(Ending::Finished))),
+        ("record-ended-exited", Held::Record(ended(Ending::Exited))),
+        ("record-ended-fault", Held::Record(ended(Ending::Fault(FaultCode::RecordFull)))),
+        (
+            "record-ended-answered",
+            Held::Record(ended(Ending::Answered(vec![Value::text("ok"), number(3.0)]))),
+        ),
+        (
+            "record-ended-failed",
+            Held::Record(ended(Ending::Failed(Failure {
+                code: FailureCode::Timeout,
+                reason: "slow".to_owned(),
+                message: "It took too long.".to_owned(),
+            }))),
+        ),
+        ("record-ended-unstarted", Held::Record(ended(Ending::Unstarted))),
+        (
+            "counts-open-window",
+            Held::Counts(Counts {
+                plan: PLAN,
+                now: Some(at(5)),
+                entries: vec![
+                    EntryCounts {
+                        starts: 2,
+                        last_start: Some(at(0)),
+                        first_shown: Some(at(2)),
+                        open: true,
+                        said: true,
+                    },
+                    EntryCounts::default(),
+                ],
+            }),
+        ),
+        (
+            "marks",
+            Held::Marks(Marks {
+                held: vec![true, false, true],
+            }),
+        ),
+        ("known", Held::Known(shown_and_sending().known)),
+        ("tally", Held::Tally(tally())),
+        ("value-number", Held::Value(number(-2.5))),
+        ("value-bool", Held::Value(Value::Bool(true))),
+        ("value-text", Held::Value(Value::text("héllo"))),
+        ("value-none", Held::Value(Value::None)),
+        ("value-some", Held::Value(Value::some(number(1.0)))),
+        (
+            "value-record",
+            Held::Value(Value::Record(vec![Value::text("Ada"), number(36.0), Value::Bool(false)])),
+        ),
+        (
+            "value-list",
+            Held::Value(Value::List(vec![Value::Moment(START), Value::Moment(START + 1)])),
+        ),
+        ("value-duration", Held::Value(Value::Duration(-1500))),
+        ("value-moment", Held::Value(Value::Moment(START))),
+    ]
+}
+
+fn folder() -> PathBuf {
+    PathBuf::from(option_env!("BAZEL_CARGO_MANIFEST_DIR").unwrap_or(env!("CARGO_MANIFEST_DIR"))).join("tests/vectors")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn the_vectors_decode_to_their_values_and_encode_to_their_bytes() {
+    let folder = folder();
+    let write = std::env::var("NUXIE_WIRE_WRITE_VECTORS").as_deref() == Ok("1");
+    // Every line before any check: a test the build pool runs elsewhere
+    // may not write into the checkout, and the lines are what come back.
+    if write {
+        for (name, held) in vectors() {
+            let encoded = held.encode().unwrap_or_else(|error| panic!("{name}: {error}"));
+            println!("vector {name} {}", hex(&encoded));
+            let _ = std::fs::write(folder.join(format!("{name}.bin")), &encoded);
+        }
+    }
+    for (name, held) in vectors() {
+        let path = folder.join(format!("{name}.bin"));
+        let encoded = held.encode().unwrap_or_else(|error| panic!("{name}: {error}"));
+        let kept = std::fs::read(&path).unwrap_or_else(|error| {
+            panic!("{}: {error}; write the vectors with NUXIE_WIRE_WRITE_VECTORS=1", path.display())
+        });
+        assert_eq!(held.decodes_from(&kept), Ok(true), "{name}: the kept bytes decode to the value");
+        assert!(kept == encoded, "{name}: the value encodes to the kept bytes\nkept    {}\nencoded {}", hex(&kept), hex(&encoded));
+    }
+}
+
+/// Every file in the folder is a vector this test names, so none is left
+/// behind when one is renamed.
+#[test]
+fn every_kept_vector_is_named_here() {
+    let names: Vec<String> = vectors().into_iter().map(|(name, _)| format!("{name}.bin")).collect();
+    let entries = std::fs::read_dir(folder()).unwrap_or_else(|error| panic!("{error}"));
+    for entry in entries {
+        let file = entry.unwrap_or_else(|error| panic!("{error}")).file_name();
+        let file = file.to_string_lossy();
+        if file.ends_with(".bin") {
+            assert!(names.iter().any(|name| *name == file), "{file} is not a vector this test names");
+        }
+    }
+}
+
+fn body(value: &Value) -> Vec<u8> {
+    let bytes = encode_value(value).unwrap_or_else(|error| panic!("{error}"));
+    bytes.get(HEADER_LEN..).unwrap_or_default().to_vec()
+}
+
+/// A few values' bytes, written out by hand from the form in the crate's
+/// doc, independent of the encoder.
+#[test]
+fn values_are_written_as_the_form_says() {
+    assert_eq!(
+        encode_value(&number(1.0)),
+        Ok(vec![0x50, 0x52, 0x4d, 0x57, 0x05, 0x06, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f])
+    );
+    assert_eq!(body(&Value::Bool(false)), [0x02, 0x00]);
+    assert_eq!(body(&Value::text("hi")), [0x03, 2, 0, 0, 0, b'h', b'i']);
+    assert_eq!(body(&Value::None), [0x04]);
+    assert_eq!(body(&Value::some(Value::None)), [0x05, 0x04]);
+    assert_eq!(body(&Value::Record(vec![Value::None])), [0x06, 1, 0, 0, 0, 0x04]);
+    assert_eq!(body(&Value::List(Vec::new())), [0x07, 0, 0, 0, 0]);
+    assert_eq!(body(&Value::Duration(-1)), [0x09, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    assert_eq!(body(&Value::Moment(256)), [0x0a, 0, 1, 0, 0, 0, 0, 0, 0]);
+}
+
+/// A tally's bytes, written out by hand from the form in the crate's doc:
+/// told once, one track waiting with its id, nothing folded.
+#[test]
+fn a_tally_is_written_as_the_form_says() {
+    let tally = Tally {
+        told: vec![Told {
+            event: "a".to_owned(),
+            within: Some(1),
+            number: 2,
+            through: 3,
+            at: Moment(1),
+        }],
+        own: vec![Track {
+            name: "a".to_owned(),
+            at: Moment(256),
+            item: Item::Waiting(Id {
+                record: RecordId(1),
+                generation: 2,
+                counter: 3,
+            }),
+        }],
+        folded: Vec::new(),
+    };
+    let mut expected = vec![0x50, 0x52, 0x4d, 0x57, 0x06, 0x06, 0x00];
+    expected.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0, b'a', 1, 1, 0, 0, 0, 0, 0, 0, 0]);
+    expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    expected.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0, b'a', 0, 1, 0, 0, 0, 0, 0, 0, 2]);
+    expected.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+    expected.extend_from_slice(&[0, 0, 0, 0]);
+    assert_eq!(encode_tally(&tally), Ok(expected.clone()));
+    assert_eq!(decode_tally(&expected), Ok(tally));
+}
+
+/// A number is written by its bits: `-0.0` stays `-0.0` (which equality
+/// alone would not show, since `-0.0 == 0.0`), and the largest, the
+/// smallest and the smallest above zero come back exactly.
+#[test]
+fn numbers_are_written_by_their_bits() {
+    for value in [-0.0, 0.0, f64::MAX, f64::MIN, f64::MIN_POSITIVE, 5e-324, -5e-324] {
+        let Some(held) = Number::new(value) else {
+            panic!("{value} is finite");
+        };
+        let bytes = body(&Value::Number(held));
+        let mut expected = vec![0x01];
+        expected.extend_from_slice(&value.to_bits().to_le_bytes());
+        assert_eq!(bytes, expected, "{value:e}");
+        let back = decode_value(&encode_value(&Value::Number(held)).unwrap_or_default());
+        let Ok(Value::Number(back)) = back else {
+            panic!("{value:e}: {back:?}");
+        };
+        assert_eq!(back.get().to_bits(), value.to_bits(), "{value:e}");
+    }
+}
+
+/// A saved record encoded at wire version 3 (before `held_exposures` was added)
+/// is refused cleanly with `UnknownVersion`.
+#[test]
+fn a_v3_saved_record_is_refused_with_unknown_version() {
+    let saved = not_started();
+    let v4 = encode_saved(&saved).unwrap_or_default();
+    assert_eq!(v4.get(v4.len() - 5..), Some(&[0u8, 0, 0, 0, 0][..]));
+    let mut v3 = v4[..v4.len() - 5].to_vec();
+    v3[5] = 3;
+    v3[6] = 0;
+    assert_eq!(
+        decode_saved(&v3),
+        Err(WireError::UnknownVersion {
+            found: 3,
+            known: nux_wire::WIRE_VERSION,
+        })
+    );
+}

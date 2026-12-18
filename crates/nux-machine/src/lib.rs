@@ -1,0 +1,91 @@
+//! The Nux machine: runs a checked plan.
+//!
+//! It holds the evaluator over the plan's instructions, root state (slots
+//! and derives), an action run as one transaction, the record, events,
+//! effects, sends (told, and into mutations with their replies), what is
+//! known, time, tasks, what is owed and handing the record over, a
+//! record's copies and endings, and [`step`]; and
+//! beside any record, one person's [`Counts`], [`begin`], which decides
+//! whether a trigger starts a record, and [`goal`], which watches goal
+//! windows (section 6); [`Tally`], what one host has counted of the
+//! person's `track`s for the `count` facts it hands in; the view (`view`): components' own slots,
+//! props and bindings, and the `scene` event and effect; and an opened
+//! link's address, matched against the router's table ([`matched`],
+//! [`takes`]) and handed to the root ([`navigate`]). Beside the step,
+//! [`page`] says which native page an entry on the stack is in, and
+//! [`swipe_would`] what a swipe a host lets a person make does.
+//! See `specs/experience-machine.md` and `plans/nux-machine-build-plan.md`.
+//!
+//! The machine reads no clock, performs nothing and cannot panic: every
+//! failed check is a [`Trip`], and a trip inside an action is a [`Fault`].
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented
+)]
+
+mod address;
+mod arith;
+mod begin;
+mod counts;
+mod effect;
+mod eval;
+mod event;
+mod events;
+mod fault;
+mod known;
+mod made;
+mod move_version;
+pub mod page;
+mod record;
+mod router;
+mod state;
+mod step;
+mod swipe;
+mod tally;
+mod tasks;
+mod time;
+mod transaction;
+mod view;
+
+pub use address::{matched, navigate, readable, takes};
+pub use begin::{Begun, Declined, Offered, Trigger, begin, begin_at_rest, begin_on_platform, entry_facts_change, is_native_platform, rested};
+pub use counts::{Counts, EntryCounts, Marks, noted, unstarted};
+pub use effect::{CallId, CommandValue, DropExit, Effect, Ending, Id, NoteId, NoteKind, ObjectRef, SentId, Write};
+pub use eval::{Request, Trip, TripKind, TripSentence};
+pub use event::{Event, EventKind, Failure, FailureCode, GivenValue, Heard, Instance, Key, Moment, ReadAnswer, Reply, Side, Step, WebReturnMode};
+pub use events::{
+    ASSIGNED, CUSTOMER_UPDATED, EXPERIMENTS, EXPOSED, HOLDOUT_VARIANT_ID, PlanExperiment, PlanExperimentVariant, Prop, SET, Tracked, UNSET,
+    UNSET_CUSTOMER, UPDATE_CUSTOMER, assigned_read_for, customer_unset, customer_unset_names, customer_update, customer_written, exposed_name,
+    moment_text, parse_moment_text, plan_experiments, prop_json, props_json, reserved, tracked_event,
+};
+pub use fault::{Body, Fault, FaultCode};
+pub use known::{FactKnown, Known, KnownFact, KnownItem, ResourceKnown, ResourceState, holders_items, holders_own, news_of};
+pub use move_version::{
+    MoveOutcome, SetAsideEntry, SetAsideKind, adapt_known_item, adapt_saved_slots, adapt_sent, adapt_start_fields,
+    can_move, move_record, move_record_unsettled, preview_move, remap_entry, remap_entry_unambiguous, remap_known,
+};
+pub use record::{
+    Cause, HeldExposure, OnStack, Owed, OwedEntry, Presented, Record, RecordId, Saved, Sent, Shown, Taken, WebRollbackSlot, WebSurfaceWait, admission_work, ends, load_plan,
+    load_plan_app, load_plan_with_limits, offers, reset_unsaved, take_ending,
+};
+pub use state::{Held, HeldAnswer, MutationRecord, Out, ReadRecord, ReadStatus, State, Waiting, constant_arguments, held_verdict, true_at_start, value_at_start};
+pub use swipe::{Gesture, SwipeDoes, swipe_would};
+pub use step::{DeadlineIs, Reach, Situation, Source, StepResult, Verdict, accepts, carried_taken, could_be_given, scene_reach, step, step_local_restore, verdict, view_trips};
+pub use made::{CARRY_EASE_CURVE, CARRY_EASE_DURATION_MS};
+pub use view::{
+    CarryDefKey, CarryDefs, CarryEasing, CarryTrack, CarryTrackKey, CarryValue, ComponentView, Environment, InstanceView, Left, LiveMotion, Nested, Place,
+    RowItem, SilencedTransition, View, component_view, initial_view, initial_writes, settle, settle_work,
+};
+pub use tally::{COUNT, Folded, FoldedAt, Item, PERSON, TRACK, Tally, Told, Track, count_of, plan_counts, raw_tracked_name, tracked_name};
+pub use transaction::{Outcome, run_action};
+pub use tasks::{TaskRecord, TaskState, next_due};
+
+#[cfg(test)]
+mod tests;

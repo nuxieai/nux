@@ -1,0 +1,5 @@
+name = "nux_machine"
+defaultTargets = ["NuxMachine"]
+
+[[lean_lib]]
+name = "NuxMachine"

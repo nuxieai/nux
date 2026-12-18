@@ -1,0 +1,105 @@
+# The formats a rule holds a text to, each judged against this list by
+# primer-plan's `rules::format_holds` (tests/rules.rs) and by the Lean model's
+# `Rules.holds` (nux-machine/lean/difftest.sh). One row is a format, a tab,
+# the text, a tab, and `yes` when the text is of that form or `no` when it
+# is not. In the text `\\` is a backslash and `\u{hex}` the character of
+# that number. Each `no` row breaks one clause of the form and keeps the
+# others; the comment above a group names the clause.
+#
+# email: no whitespace and no control character; exactly one `@`; something
+# before it; after it at least one `.`, every part between dots not empty.
+email	ada@example.com	yes
+email	x@y.z	yes
+email	A@B.C	yes
+email	a.b+c@sub.example.co	yes
+email	a.@b.c	yes
+email	"a"@b.c	yes
+email	é@ü.de	yes
+email	😀@b.c	yes
+email	a@1.2	yes
+# whitespace
+email	a b@c.d	no
+email	a@b.c\u{9}	no
+email	a\u{a0}b@c.d	no
+email	a@b.c\u{3000}	no
+email	a@b\u{2028}.c	no
+email	a@b.c\u{feff}	no
+email	\u{feff}a@b.c	no
+# a control character
+email	a\u{7}b@c.d	no
+email	a@b.c\u{7f}	no
+email	a\u{9f}@b.c	no
+email	a@b.c\u{85}	no
+# exactly one `@`
+email	ab.c	no
+email	a@@b.c	no
+email	a@b@c.d	no
+# something before it
+email	@b.c	no
+# a `.` after it
+email	a@b	no
+# every part between dots not empty
+email	a@b..c	no
+email	a@.b	no
+email	a@b.	no
+#
+# url: no whitespace and no control character; `http://` or `https://` in
+# any letter case; then, up to the first `/`, `?` or `#` or the end,
+# something.
+url	https://nuxie.ai	yes
+url	http://a	yes
+url	http://a/	yes
+url	HTTP://X	yes
+url	HtTpS://x	yes
+url	https://a?b	yes
+url	https://a#b	yes
+url	https://user@host:8080/p?q#f	yes
+url	http://é.fr/ü	yes
+# whitespace
+url	https://a b	no
+url	https://a.b/\u{9}	no
+url	https://a.b\u{a0}	no
+url	https://a.b\u{feff}	no
+# a control character
+url	https://a\u{0}b	no
+url	http://a\u{9f}	no
+url	https://a\u{85}b	no
+# the scheme
+url	ftp://x	no
+url	nuxie.ai	no
+url	http:/x	no
+url	https:x	no
+url	httpss://x	no
+url		no
+# something before the first `/`, `?` or `#`
+url	https://	no
+url	https:///x	no
+url	http://?q	no
+url	http://#f	no
+#
+# tel: an optional leading `+`, then only digits, spaces, `.`, `-`, `(` and
+# `)`, with 7 to 15 digits in all.
+tel	+15550109999	yes
+tel	15550109999	yes
+tel	+1 (555) 010-9999	yes
+tel	555.010.9999	yes
+tel	+ 1 2 3 4 5 6 7	yes
+tel	(((1234567)))	yes
+tel	1234567	yes
+tel	123456789012345	yes
+tel	 1234567 	yes
+# the `+` only leading, and only one
+tel	1+5550109999	no
+tel	++15550109	no
+# only digits, spaces, `.`, `-`, `(` and `)`
+tel	555-010-99x9	no
+tel	555/010/9999	no
+tel	５５５０１０９９９９	no
+tel	555\u{9}0109999	no
+tel	5550109999 ext	no
+# 7 to 15 digits
+tel	123456	no
+tel	1234567890123456	no
+tel	+	no
+tel	-------	no
+tel		no

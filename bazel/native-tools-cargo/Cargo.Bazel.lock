@@ -1,5 +1,5 @@
 {
-  "checksum": "40456dd4ccdc9d4a75c79b19b4c9151676ee423aca55191e545653eb761a74ef",
+  "checksum": "d23a6552786daddb7c072ede00bb862b02b9156878bcd887a55bf798f6e58081",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -2131,6 +2131,7 @@
         "crate_features": [
           "alloc",
           "digest",
+          "precomputed-tables",
           "zeroize"
         ],
         "deps": {
@@ -2413,6 +2414,8 @@
       "common_attrs": {
         "crate_features": [
           "alloc",
+          "default",
+          "fast",
           "std",
           "zeroize"
         ],
@@ -4857,6 +4860,52 @@
       ],
       "version": "0.11.0"
     },
+    "nux-bundle-verify 0.11.0": {
+      "common_attrs": {
+        "crate_features": [
+          "default"
+        ],
+        "deps": [
+          {
+            "id": "base64 0.22.1",
+            "target": "base64"
+          },
+          {
+            "id": "crc32fast 1.5.0",
+            "target": "crc32fast"
+          },
+          {
+            "id": "ed25519-dalek 2.2.0",
+            "target": "ed25519_dalek"
+          },
+          {
+            "id": "flate2 1.1.9",
+            "target": "flate2"
+          },
+          {
+            "id": "serde_json 1.0.150",
+            "target": "serde_json"
+          },
+          {
+            "id": "sha2 0.10.9",
+            "target": "sha2"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "nux_bundle_verify",
+      "name": "nux-bundle-verify",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_bundle_verify",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.11.0"
+    },
     "nux-capi 0.11.0": {
       "build_script_attrs": {
         "deps": [
@@ -5015,6 +5064,23 @@
       ],
       "version": "0.11.0"
     },
+    "nux-client-host 0.11.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "nux_client_host",
+      "name": "nux-client-host",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_client_host",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.11.0"
+    },
     "nux-codegen 0.11.0": {
       "common_attrs": {
         "deps": [
@@ -5040,6 +5106,23 @@
         {
           "Library": {
             "crate_name": "nux_codegen",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.11.0"
+    },
+    "nux-conversation 0.11.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "nux_conversation",
+      "name": "nux-conversation",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_conversation",
             "crate_root": "lib.rs"
           }
         }
@@ -5272,6 +5355,23 @@
         {
           "Library": {
             "crate_name": "nux_luau_vm",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.11.0"
+    },
+    "nux-machine 0.11.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "nux_machine",
+      "name": "nux-machine",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_machine",
             "crate_root": "lib.rs"
           }
         }
@@ -6062,6 +6162,23 @@
       ],
       "version": "0.11.0"
     },
+    "nux-wire 0.11.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "nux_wire",
+      "name": "nux-wire",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_wire",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.11.0"
+    },
     "nuxie-scene-compiler 0.1.0": {
       "common_attrs": {
         "deps": [
@@ -6773,6 +6890,23 @@
         }
       ],
       "version": "0.2.37"
+    },
+    "primer-plan 0.11.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "primer_plan",
+      "name": "primer-plan",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "primer_plan",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.11.0"
     },
     "proc-macro2 1.0.106": {
       "build_script_attrs": {},
@@ -11347,7 +11481,10 @@
     "bytemuck 1.25.0",
     "cbindgen 0.29.2",
     "cc 1.2.65",
+    "crc32fast 1.5.0",
     "dispatch2 0.3.1",
+    "ed25519-dalek 2.2.0",
+    "flate2 1.1.9",
     "harfrust 0.12.0",
     "image-webp 0.2.4",
     "jni 0.21.1",
@@ -11386,7 +11523,6 @@
     "windows-sys 0.52.0"
   ],
   "direct_dev_deps": [
-    "ed25519-dalek 2.2.0",
     "libhydrogen 0.4.6"
   ],
   "workspace_members": {
@@ -11397,8 +11533,11 @@
     "nux 0.11.0": "bazel/native-tools-cargo/nux",
     "nux-apple-product-extension 0.11.0": "bazel/native-tools-cargo/nux-apple-product-extension",
     "nux-binary 0.11.0": "bazel/native-tools-cargo/nux-binary",
+    "nux-bundle-verify 0.11.0": "bazel/native-tools-cargo/nux-bundle-verify",
     "nux-capi 0.11.0": "bazel/native-tools-cargo/nux-capi",
+    "nux-client-host 0.11.0": "bazel/native-tools-cargo/nux-client-host",
     "nux-codegen 0.11.0": "bazel/native-tools-cargo/nux-codegen",
+    "nux-conversation 0.11.0": "bazel/native-tools-cargo/nux-conversation",
     "nux-engine 0.11.0": "bazel/native-tools-cargo/nux-engine",
     "nux-image-codec 0.11.0": "bazel/native-tools-cargo/nux-image-codec",
     "nux-kernels 0.11.0": "bazel/native-tools-cargo/nux-kernels",
@@ -11407,6 +11546,7 @@
     "nux-luau-common 0.11.0": "bazel/native-tools-cargo/nux-luau-common",
     "nux-luau-compiler 0.11.0": "bazel/native-tools-cargo/nux-luau-compiler",
     "nux-luau-vm 0.11.0": "bazel/native-tools-cargo/nux-luau-vm",
+    "nux-machine 0.11.0": "bazel/native-tools-cargo/nux-machine",
     "nux-model3d 0.11.0": "bazel/native-tools-cargo/nux-model3d",
     "nux-ore-metal 0.11.0": "bazel/native-tools-cargo/nux-ore-metal",
     "nux-project-data 0.11.0": "bazel/native-tools-cargo/nux-project-data",
@@ -11422,9 +11562,11 @@
     "nux-scripting 0.11.0": "bazel/native-tools-cargo/nux-scripting",
     "nux-sriv 0.11.0": "bazel/native-tools-cargo/nux-sriv",
     "nux-video-host 0.11.0": "bazel/native-tools-cargo/nux-video-host",
+    "nux-wire 0.11.0": "bazel/native-tools-cargo/nux-wire",
     "nuxie-scene-compiler 0.1.0": "bazel/native-tools-cargo/nuxie-scene-compiler",
     "perf-compare 0.11.0": "bazel/native-tools-cargo/perf-compare",
     "pixel-compare 0.11.0": "bazel/native-tools-cargo/pixel-compare",
+    "primer-plan 0.11.0": "bazel/native-tools-cargo/primer-plan",
     "renderer-replay 0.11.0": "bazel/native-tools-cargo/renderer-replay",
     "rive-compiler-core 0.1.0": "bazel/native-tools-cargo/rive-compiler-core",
     "rive-compiler-svg 0.1.0": "bazel/native-tools-cargo/rive-compiler-svg",

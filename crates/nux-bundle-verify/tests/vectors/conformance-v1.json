@@ -1,0 +1,87 @@
+{
+  "schema": "nux.ed25519-conformance-vectors.v1",
+  "seedHex": "4242424242424242424242424242424242424242424242424242424242424242",
+  "publicKeyNuxpub": "nuxpub1:IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=",
+  "publicKeyHex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+  "manifestUtf8": "{\"assets\":[],\"bundleId\":\"com.nuxie.golden\",\"mode\":\"standalone\",\"program\":{\"contentType\":\"application/octet-stream\",\"key\":\"plan.bin\",\"sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"sizeBytes\":0},\"schema\":\"nux.bundle.v2\",\"version\":1}\n",
+  "manifestSha256": "f8618c8c3dddea24e1374c994874bfaafaa5b808ae3bfdbd34764fb5f45d4992",
+  "validSignatureBase64": "U8gblBy98SIHabKIWRlsLHBjtlPhtfE6Fu6+x9BdgdKN/4Jk4j2+0V+nuY6ueujkrrAnvl6CbdPBY5HvoyOeAw==",
+  "smallOrderPointsHex": [
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
+  ],
+  "nonCanonicalYGePHex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "malleableSGeLSignatureBase64": "U8gblBy98SIHabKIWRlsLHBjtlPhtfE6Fu6+x9BdgdJ603jB/KDQKTZEsTGNdMf5rrAnvl6CbdPBY5HvoyOeEw==",
+  "nonCanonicalRSignatureBase64": "8P///////////////////////////////////////3+N/4Jk4j2+0V+nuY6ueujkrrAnvl6CbdPBY5HvoyOeAw==",
+  "cofactoredOnlyMixedOrderRSignatureBase64": "s2D4g3tBqUx+k2pZf/P3+GryMWQ1gJI4IwHeviblkOYBcks/yf//Q8xm0cZvfvQ/4UtXcu74+0y6Wq7KnC19BA==",
+  "mixedOrderPublicKeyHex": "70800703461b8dcbf9a4a6661ef74b8f946a38ccda26da8f3a8a8f5fcd945766",
+  "cofactoredOnlyMixedOrderPublicKeySignatureBase64": "U8gblBy98SIHabKIWRlsLHBjtlPhtfE6Fu6+x9BdgdLud2OqN9sCCQbIyO5OOruywmn+WpfhY94+07qfBhYYAA==",
+  "nonCanonicalBase64Signatures": [
+    {
+      "name": "whitespace_prefix",
+      "value": " U8gblBy98SIHabKIWRlsLHBjtlPhtfE6Fu6+x9BdgdKN/4Jk4j2+0V+nuY6ueujkrrAnvl6CbdPBY5HvoyOeAw=="
+    },
+    {
+      "name": "whitespace_inner",
+      "value": "U8gblBy98SIHabKIWRlsLHBjtlPhtfE6Fu6+x9BdgdKN\n/4Jk4j2+0V+nuY6ueujkrrAnvl6CbdPBY5HvoyOeAw=="
+    },
+    {
+      "name": "unpadded",
+      "value": "U8gblBy98SIHabKIWRlsLHBjtlPhtfE6Fu6+x9BdgdKN/4Jk4j2+0V+nuY6ueujkrrAnvl6CbdPBY5HvoyOeAw"
+    },
+    {
+      "name": "base64url",
+      "value": "U8gblBy98SIHabKIWRlsLHBjtlPhtfE6Fu6-x9BdgdKN_4Jk4j2-0V-nuY6ueujkrrAnvl6CbdPBY5HvoyOeAw=="
+    },
+    {
+      "name": "non_zero_pad_bits",
+      "value": "U8gblBy98SIHabKIWRlsLHBjtlPhtfE6Fu6+x9BdgdKN/4Jk4j2+0V+nuY6ueujkrrAnvl6CbdPBY5HvoyOeAx=="
+    }
+  ],
+  "timestampCases": {
+    "validCanonicalUtc": [
+      {
+        "value": "2026-12-14T00:00:00Z",
+        "expectedUnixSecs": 1797206400
+      },
+      {
+        "value": "2024-02-29T23:59:59Z",
+        "expectedUnixSecs": 1709251199
+      }
+    ],
+    "rejectedNonCanonical": [
+      "2026-12-14t00:00:00Z",
+      "2026-12-14T00:00:00z",
+      "2026-12-14T00:00:00.000Z",
+      "2026-12-14T00:00:00+00:00",
+      "2026-12-14T00:00:00-08:00",
+      "2025-02-29T00:00:00Z",
+      "+026-12-14T00:00:00Z"
+    ]
+  },
+  "versionTokenCases": {
+    "accepted": [
+      "1",
+      "42",
+      "9007199254740991"
+    ],
+    "rejected": [
+      "0",
+      "01",
+      "-1",
+      "1.0",
+      "1e2",
+      "1E2",
+      "9007199254740992",
+      "\"1\"",
+      "true",
+      "null"
+    ]
+  }
+}

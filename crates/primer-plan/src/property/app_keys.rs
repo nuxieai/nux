@@ -1,0 +1,71 @@
+//! Reserved object type and property keys (`64000..=64099`) used by
+//! `profile = "app"` targets (`primer-compile` and `primer-web-dom`).
+//!
+//! These keys sit outside the engine's published schema range and carry
+//! zero changes to `PLAN_FORMAT_VERSION` (`30`) or customer `experience`
+//! plans.
+
+/// Child object marking a registered host module tag (e.g. `<nuxie-canvas>`)
+/// attached under its root `LayoutComponent`.
+pub const TYPE_HOST_MODULE: u16 = 64000;
+/// String constant naming the registered host module tag (e.g. `"nuxie-canvas"`).
+pub const PROP_HOST_MODULE_TAG: u16 = 64001;
+
+/// Escape hatch identifier on `LayoutCssStyle` (`hatch="selection-bar"`).
+pub const PROP_HATCH_NAME: u16 = 64010;
+/// Native HTML popover mode on `LayoutCssStyle` (`"auto"` or `"manual"`).
+pub const PROP_POPOVER_MODE: u16 = 64011;
+/// Native HTML `popovertarget` element id on `LayoutCssStyle`.
+pub const PROP_POPOVER_TARGET: u16 = 64012;
+/// Native HTML Invoker Commands `commandfor` element id on `LayoutCssStyle`.
+pub const PROP_COMMAND_FOR: u16 = 64013;
+/// Native HTML Invoker Commands `command` name on `LayoutCssStyle`.
+pub const PROP_COMMAND_NAME: u16 = 64014;
+
+/// CSS `cursor` keyword on `LayoutCssStyle`.
+pub const PROP_CURSOR_STYLE: u16 = 64020;
+/// CSS `backdrop-filter: blur(<n>px)` radius in points on `LayoutCssStyle`.
+pub const PROP_BACKDROP_BLUR: u16 = 64021;
+/// CSS `font-variant-numeric` keyword (`"normal"` | `"tabular-nums"`) on `LayoutCssStyle`.
+pub const PROP_FONT_VARIANT_NUMERIC: u16 = 64022;
+/// Boolean marker on `BoxShadow` indicating an `inset` box-shadow.
+pub const PROP_BOX_SHADOW_INSET: u16 = 64023;
+/// CSS `flex-wrap` keyword (`"nowrap"` | `"wrap"` | `"wrap-reverse"`) on `LayoutCssStyle`.
+pub const PROP_FLEX_WRAP: u16 = 64024;
+/// CSS `align-content` keyword on `LayoutCssStyle` (isolated from `profile = "experience"` `Keywords::Justify`).
+pub const PROP_ALIGN_CONTENT: u16 = 64025;
+/// CSS `overflow-x` keyword on `LayoutCssStyle` (isolated from `profile = "experience"` `Keywords::Overflow`).
+pub const PROP_OVERFLOW_X: u16 = 64026;
+/// CSS `overflow-y` keyword on `LayoutCssStyle` (isolated from `profile = "experience"` `Keywords::Overflow`).
+pub const PROP_OVERFLOW_Y: u16 = 64027;
+/// CSS `z-index` (`"auto"` or integer text) on `LayoutCssStyle` so conditional styles restore `auto`.
+pub const PROP_Z_INDEX: u16 = 64028;
+
+/// `:hover` `background-color` (ARGB `Color`) on `LayoutCssStyle`.
+pub const PROP_HOVER_BACKGROUND_COLOR: u16 = 64030;
+/// `:hover` `opacity` (`f32` in `0.0..=1.0`, `-1.0` when unset) on `LayoutCssStyle`.
+pub const PROP_HOVER_OPACITY: u16 = 64031;
+/// `:hover` text `color` (ARGB `Color`) on `LayoutCssStyle`.
+pub const PROP_HOVER_COLOR: u16 = 64032;
+/// `:hover` `border-color` (ARGB `Color`) on `LayoutCssStyle`.
+pub const PROP_HOVER_BORDER_COLOR: u16 = 64033;
+
+/// `:focus-visible` ring color (ARGB `Color`) on `LayoutCssStyle`.
+pub const PROP_FOCUS_RING_COLOR: u16 = 64035;
+
+/// Child object holding one static or reactive `data-*` attribute or host
+/// module custom property under its element's root `LayoutComponent`.
+pub const TYPE_DATA_ATTR: u16 = 64040;
+/// String constant naming the `data-*` attribute or host module prop.
+pub const PROP_DATA_ATTR_NAME: u16 = 64041;
+/// Static constant or reactive `BindingTargetRow` holding the attribute/prop value.
+pub const PROP_DATA_ATTR_VALUE: u16 = 64042;
+/// Optional unsigned type tag on [`TYPE_DATA_ATTR`] (`0` string, `1` number, `2` boolean).
+/// Numbers are stored as full-precision text via `ValueKind::Text` so `f64` integers
+/// never lose precision through `f32` engine constants.
+pub const PROP_DATA_ATTR_KIND: u16 = 64043;
+
+/// Type tag values for [`PROP_DATA_ATTR_KIND`].
+pub const DATA_ATTR_KIND_STRING: u32 = 0;
+pub const DATA_ATTR_KIND_NUMBER: u32 = 1;
+pub const DATA_ATTR_KIND_BOOL: u32 = 2;

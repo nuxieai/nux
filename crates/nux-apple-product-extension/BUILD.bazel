@@ -5,7 +5,7 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_lint_con
 load("//bazel:source-path.bzl", "source_path", "provenance_env_file")
 package(default_visibility = ["//visibility:public"])
 _source_dir = source_path()
-_package_inputs = glob(["**"], exclude = ["**/BUILD.bazel", "target/**", "__pycache__/**", "dist/**"], allow_empty = True)
+_package_inputs = glob(["**"], exclude = ["**/BUILD.bazel", "target/**", "__pycache__/**", "dist/**", "lean/**"], allow_empty = True)
 exports_files(_package_inputs)
 _sources = glob(["src/**/*.rs"], allow_empty = True)
 _compile_data = _package_inputs + ["//:fixtures"]
