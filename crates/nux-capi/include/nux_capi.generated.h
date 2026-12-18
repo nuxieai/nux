@@ -4148,6 +4148,14 @@ NuxStatus nux_player_set_keyed_row_collapsed(struct NuxPlayer *player,
 NuxStatus nux_player_set_reduce_motion(struct NuxPlayer *player, uint8_t on);
 
 /**
+ * Tell the player whether the host has reduced transparency enabled
+ * (`UIAccessibility.isReduceTransparencyEnabled` / `prefers-reduced-transparency`).
+ * When enabled, `backdrop-filter` passes are skipped with zero offscreen `SceneTex`
+ * allocation. `on` is 0 or 1; another value returns INVALID_ARGUMENT.
+ */
+NuxStatus nux_player_set_reduce_transparency(struct NuxPlayer *player, uint8_t on);
+
+/**
  * Collapse or wake one mounted row of a named non-virtual list. collapsed is
  * 0 or 1. Retains playback, view models, video and native field identities.
  * Unknown lists, rows and virtualised lists return INVALID_ARGUMENT.

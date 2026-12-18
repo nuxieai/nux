@@ -41,7 +41,10 @@ pub mod transform;
 pub mod tree;
 pub mod video;
 
-pub use draw_order::{ClipEntry, DrawOp, DrawOrder, DrawStats, InterleavedDrawOp};
+pub use draw_order::{
+    ClipEntry, DrawOp, DrawOrder, DrawStats, InterleavedDrawOp, MAX_BACKDROP_NESTING_DEPTH,
+    MAX_BACKDROP_SPLITS_PER_FRAME,
+};
 pub use filter::{
     BoxFilterEntry, FilterTable, PROP_BACKDROP_BLUR, PROP_BACKDROP_BRIGHTNESS,
     PROP_BACKDROP_CONTRAST, PROP_BACKDROP_SATURATE, PROP_FILTER_BLUR, PROP_FILTER_BRIGHTNESS,

@@ -4932,6 +4932,34 @@ pub unsafe extern "C" fn nux_player_set_reduce_motion(player: *mut NuxPlayer, on
     })
 }
 
+/// Tell the player whether the host has reduced transparency enabled
+/// (`UIAccessibility.isReduceTransparencyEnabled` / `prefers-reduced-transparency`).
+/// When enabled, `backdrop-filter` passes are skipped with zero offscreen `SceneTex`
+/// allocation. `on` is 0 or 1; another value returns INVALID_ARGUMENT.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_set_reduce_transparency(
+    player: *mut NuxPlayer,
+    on: u8,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _call = enter_status_handle!(player, HandleKind::Player);
+        let player = unsafe { &*player };
+        let on = match on {
+            0 => false,
+            1 => true,
+            _ => return NuxStatus::InvalidArgument,
+        };
+        if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            let Ok(mut engine) = engine_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            engine.player.set_reduce_transparency(on);
+            return NuxStatus::Ok;
+        }
+        NuxStatus::RuntimeError
+    })
+}
+
 /// Set the distance in points a pointer must travel before a press on a
 /// `DragSource` element becomes a drag. Shorter moves stay a tap. When
 /// never set, a player defaults to 4 points (used on the web and in Play).

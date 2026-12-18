@@ -1665,6 +1665,23 @@ impl Scene {
         self.draw_order.is_dirty(ctx)
     }
 
+    /// Toggle host reduced-transparency preference (`prefers-reduced-transparency` /
+    /// `nux_player_set_reduce_transparency`). When enabled, all `backdrop-filter:`
+    /// passes are skipped with zero offscreen `SceneTex` allocation.
+    pub fn set_reduce_transparency(&mut self, reduced: bool) -> bool {
+        if self.filters.set_reduce_transparency(reduced) {
+            self.revision = self.revision.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn reduce_transparency(&self) -> bool {
+        self.filters.reduce_transparency()
+    }
+
     /// Toggle host reduced-motion preference (`nux_player_set_reduce_motion`).
     pub fn set_reduce_motion(&mut self, reduced: bool) {
         self.reduce_motion = reduced;

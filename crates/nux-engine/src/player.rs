@@ -1268,6 +1268,15 @@ impl EnginePlayer {
         self.scene.reduce_motion()
     }
 
+    pub fn set_reduce_transparency(&mut self, on: bool) {
+        self.scene.set_reduce_transparency(on);
+    }
+
+    #[inline]
+    pub fn reduce_transparency(&self) -> bool {
+        self.scene.reduce_transparency()
+    }
+
     pub fn set_drag_start_distance(&mut self, points: f32) {
         if points.is_finite() && points >= 0.0 {
             self.drag_start_distance = points;
