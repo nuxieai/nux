@@ -1238,6 +1238,8 @@ struct ActiveOffscreenCapture {
     renderer: Option<Box<dyn Renderer>>,
     width: f32,
     height: f32,
+    /// Effective device-pixel scale (`target_px / logical_pt`) of this capture.
+    capture_scale: f32,
     world: Mat2D,
     /// Inherited render opacity of the capture owner (applied once at composite time).
     opacity: f32,
@@ -3388,6 +3390,7 @@ impl DrawOrder {
                         media,
                         videos,
                         shaders,
+                        filters,
                         node,
                         base_w,
                         base_h,
@@ -3472,6 +3475,7 @@ impl DrawOrder {
                         renderer: captured_renderer,
                         width: w,
                         height: h,
+                        capture_scale: self.pixel_ratio.max(1.0),
                         world,
                         opacity: composite_opacity,
                         world_opacity,
@@ -3616,6 +3620,7 @@ impl DrawOrder {
                         media,
                         videos,
                         shaders,
+                        filters,
                         node,
                         base_w,
                         base_h,
@@ -3684,6 +3689,7 @@ impl DrawOrder {
                     renderer: captured_renderer,
                     width: w,
                     height: h,
+                    capture_scale: self.pixel_ratio.max(1.0),
                     world,
                     opacity: composite_opacity,
                     world_opacity,
@@ -3762,10 +3768,18 @@ impl DrawOrder {
                 let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
                 let mut w = base_w;
                 let mut h = base_h;
+                let mut capture_scale = self.pixel_ratio.max(1.0);
                 let mut world = transforms.world(node);
                 let allow_capture = !interleaved || factory.ore().is_some();
                 let inside_active_capture = effect_stack.iter().any(|c| c.canvas.is_some());
+                // Before Phase 2 interleaved ORE replay lands, DeferredReplayer executes
+                // all canvas content segments before `open_screen_and_ore`. Bypass capture
+                // when nested inside another active capture or when any descendant relies on
+                // ORE outputs so we never sample unexecuted ORE textures.
+                let can_capture_without_interleaved_ore = !inside_active_capture
+                    && !subtree_has_active_ore_dependency(tree, shaders, filters, node);
                 if allow_capture
+                    && can_capture_without_interleaved_ore
                     && composite_opacity > 0.0
                     && let Some(entry) = filters.entry(filter_id)
                     && let Some(host) = factory.canvas_content_host()
@@ -3782,18 +3796,15 @@ impl DrawOrder {
                         media,
                         videos,
                         shaders,
+                        filters,
                         node,
                         base_w,
                         base_h,
                         owner_clip_axes,
                     )
                     .map(|(x0, y0, x1, y1)| (x0 - pad_l, y0 - pad_t, x1 + pad_r, y1 + pad_b));
-                    let final_bounds = if inside_active_capture {
-                        raw_bounds
-                    } else {
-                        raw_bounds
-                            .and_then(|b| clamp_bounds_to_viewport(transforms, node, b, max_pad))
-                    };
+                    let final_bounds = raw_bounds
+                        .and_then(|b| clamp_bounds_to_viewport(transforms, node, b, max_pad));
                     if let Some((min_x, min_y, max_x, max_y)) = final_bounds {
                         w = (max_x - min_x).max(0.0);
                         h = (max_y - min_y).max(0.0);
@@ -3825,6 +3836,7 @@ impl DrawOrder {
                             if let Some((canvas, mut cap_renderer)) = cap_pair {
                                 let sx = target_w as f32 / w;
                                 let sy = target_h as f32 / h;
+                                capture_scale = (sx + sy) * 0.5;
                                 let inv_world = RenderMat2D(*world.values())
                                     .invert()
                                     .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
@@ -3852,6 +3864,7 @@ impl DrawOrder {
                     renderer: captured_renderer,
                     width: w,
                     height: h,
+                    capture_scale,
                     world,
                     opacity: composite_opacity,
                     world_opacity,
@@ -3885,6 +3898,7 @@ impl DrawOrder {
                     if let Some(filtered_canvas) = filters.execute_element_filter(
                         filter_id,
                         source_canvas,
+                        capture.capture_scale,
                         flight_blur,
                         factory,
                     ) {
@@ -6235,6 +6249,7 @@ fn compute_subtree_local_painted_bounds(
     media: &MediaTable,
     videos: &VideoTable,
     shaders: &ShaderTable,
+    filters: &FilterTable,
     owner: NodeIdx,
     base_w: f32,
     base_h: f32,
@@ -6272,6 +6287,7 @@ fn compute_subtree_local_painted_bounds(
         media: &MediaTable,
         videos: &VideoTable,
         shaders: &ShaderTable,
+        filters: &FilterTable,
         inv_owner: Mat2D,
         node: NodeIdx,
         clip_x: Option<(f32, f32)>,
@@ -6353,8 +6369,8 @@ fn compute_subtree_local_painted_bounds(
             let mut ch = tree.first_child(node);
             while ch.is_some() {
                 if !visit(
-                    tree, layout, transforms, shapes, texts, media, videos, shaders, inv_owner, ch,
-                    clip_x, clip_y, bounds,
+                    tree, layout, transforms, shapes, texts, media, videos, shaders, filters,
+                    inv_owner, ch, clip_x, clip_y, bounds,
                 ) {
                     return false;
                 }
@@ -6453,8 +6469,17 @@ fn compute_subtree_local_painted_bounds(
         let rel = inv_owner * transforms.world(node);
         let m = rel.values();
         if cw > 0.0 && ch > 0.0 && tree.node_is_css_visible(node) {
-            let (lx0, ly0, lx1, ly1) =
+            let (mut lx0, mut ly0, mut lx1, mut ly1) =
                 box_local_paint_bounds_with_shadows(tree, layout, shapes, node, cw, ch);
+            if let Some(fid) = filters.active_element_filter_for(node, tree, None)
+                && let Some(entry) = filters.entry(fid)
+            {
+                let (pl, pt, pr, pb) = entry.element_halo_outset_pt(None);
+                lx0 -= pl;
+                ly0 -= pt;
+                lx1 += pr;
+                ly1 += pb;
+            }
             let mut nmin_x = f32::INFINITY;
             let mut nmin_y = f32::INFINITY;
             let mut nmax_x = f32::NEG_INFINITY;
@@ -6520,6 +6545,7 @@ fn compute_subtree_local_painted_bounds(
                 media,
                 videos,
                 shaders,
+                filters,
                 inv_owner,
                 child,
                 next_clip_x,
@@ -6543,6 +6569,7 @@ fn compute_subtree_local_painted_bounds(
             media,
             videos,
             shaders,
+            filters,
             inv_owner,
             child,
             initial_clip_x,
@@ -6723,8 +6750,7 @@ fn clamp_bounds_to_viewport(
     let mut vmin_y = f32::INFINITY;
     let mut vmax_x = f32::NEG_INFINITY;
     let mut vmax_y = f32::NEG_INFINITY;
-    let p = pad.max(0.0);
-    for (vx, vy) in [(-p, -p), (vw + p, -p), (-p, vh + p), (vw + p, vh + p)] {
+    for (vx, vy) in [(0.0, 0.0), (vw, 0.0), (0.0, vh), (vw, vh)] {
         let lx = m[0] * vx + m[2] * vy + m[4];
         let ly = m[1] * vx + m[3] * vy + m[5];
         if lx.is_finite() && ly.is_finite() {
@@ -6737,6 +6763,13 @@ fn clamp_bounds_to_viewport(
     if vmin_x > vmax_x || vmin_y > vmax_y {
         return Some(local_bounds);
     }
+    // Apply halo padding in owner-local space after inverse-transforming viewport corners
+    // so scaled owners keep the full local halo outside the screen edge.
+    let p = pad.max(0.0);
+    vmin_x -= p;
+    vmin_y -= p;
+    vmax_x += p;
+    vmax_y += p;
     let cx0 = local_bounds.0.max(vmin_x);
     let cy0 = local_bounds.1.max(vmin_y);
     let cx1 = local_bounds.2.min(vmax_x);
@@ -6746,6 +6779,61 @@ fn clamp_bounds_to_viewport(
     } else {
         None
     }
+}
+
+/// Returns `true` when `owner` or any awake descendant requires ORE execution
+/// (other than `owner`'s own `BoxFilter`), used to bypass nested/ORE-dependent
+/// offscreen captures before Phase 2 interleaved ORE replay lands.
+fn subtree_has_active_ore_dependency(
+    tree: &TreeTable,
+    shaders: &ShaderTable,
+    filters: &FilterTable,
+    owner: NodeIdx,
+) -> bool {
+    if shaders.owner_paint_awake(owner, tree).is_some()
+        || !collect_direct_shader_effects(tree, shaders, owner).is_empty()
+    {
+        return true;
+    }
+    let mut stack = Vec::new();
+    let mut ch = tree.first_child(owner);
+    while ch.is_some() {
+        stack.push(ch);
+        ch = tree.next_sibling(ch);
+    }
+    while let Some(node) = stack.pop() {
+        let flags = tree.flags(node);
+        if flags.intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0)) {
+            continue;
+        }
+        let kind = tree.kind(node);
+        match kind {
+            NodeKind::ShaderDrawable
+            | NodeKind::ShaderPaint
+            | NodeKind::Model3d
+            | NodeKind::Scene3d => return true,
+            NodeKind::ShaderEffect => {
+                if shaders.is_effect_active(ShaderId(tree.payload(node))) {
+                    return true;
+                }
+            }
+            NodeKind::Box => {
+                if shaders.owner_paint_awake(node, tree).is_some()
+                    || !collect_direct_shader_effects(tree, shaders, node).is_empty()
+                    || filters.owner_has_any_active_filter(node, tree)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut child = tree.first_child(node);
+        while child.is_some() {
+            stack.push(child);
+            child = tree.next_sibling(child);
+        }
+    }
+    false
 }
 
 /// Returns `true` when any descendant inside `owner`'s captured subtree hosts a

@@ -155,7 +155,11 @@ impl BoxFilterEntry {
         dpi: f32,
         flight_blur_override: Option<f32>,
     ) -> Option<CssFilterSpec> {
-        let scale = if dpi.is_finite() { dpi.max(1.0) } else { 1.0 };
+        let scale = if dpi.is_finite() && dpi > 0.0 {
+            dpi.max(0.01)
+        } else {
+            1.0
+        };
         let blur_pt = clamp_blur_pt(flight_blur_override.unwrap_or(self.filter_blur));
         let drop_shadow = if ((self.drop_shadow_color >> 24) & 0xFF) != 0 {
             let ds_blur_pt = clamp_blur_pt(self.drop_shadow_blur);
@@ -190,10 +194,12 @@ impl BoxFilterEntry {
             let dx = finite_or_zero(self.drop_shadow_offset_x);
             let dy = finite_or_zero(self.drop_shadow_offset_y);
             let ds_pad = (clamp_blur_pt(self.drop_shadow_blur) * 3.0).ceil();
-            l = l.max((-dx + ds_pad).max(0.0));
-            r = r.max((dx + ds_pad).max(0.0));
-            t = t.max((-dy + ds_pad).max(0.0));
-            b = b.max((dy + ds_pad).max(0.0));
+            // Reserve `ds_pad` on all four sides because the shadow pass blurs
+            // the unshifted alpha mask before translating by `(dx, dy)`.
+            l = l.max(ds_pad).max((-dx + ds_pad).max(0.0));
+            r = r.max(ds_pad).max((dx + ds_pad).max(0.0));
+            t = t.max(ds_pad).max((-dy + ds_pad).max(0.0));
+            b = b.max(ds_pad).max((dy + ds_pad).max(0.0));
         }
         (l + blur_pad, t + blur_pad, r + blur_pad, b + blur_pad)
     }
@@ -483,12 +489,17 @@ impl FilterTable {
         &mut self,
         id: FilterId,
         source_canvas: &RenderCanvasHandle,
+        capture_scale: f32,
         flight_blur_override: Option<f32>,
         factory: &mut dyn Factory,
     ) -> Option<RenderCanvasHandle> {
-        let dpi = self.pixel_ratio;
+        let scale = if capture_scale.is_finite() && capture_scale > 0.0 {
+            capture_scale
+        } else {
+            self.pixel_ratio
+        };
         let entry = self.entries.get_mut(id.as_usize()).filter(|e| e.alive)?;
-        let spec = entry.build_element_spec(dpi, flight_blur_override)?;
+        let spec = entry.build_element_spec(scale, flight_blur_override)?;
         match self.gpu_cache.execute_element_filter(
             factory,
             &mut entry.element_surface,
@@ -529,20 +540,16 @@ impl FilterTable {
         }
     }
 
-    /// Releases retained GPU filter surfaces for sleeping or collapsed `BoxFilter` nodes.
+    /// Releases retained GPU filter surfaces for sleeping or collapsed `BoxFilter` nodes
+    /// (including nodes asleep via any ancestor).
     pub fn release_asleep_targets(&mut self, tree: &TreeTable) {
         for entry in &mut self.entries {
             if !entry.alive {
                 continue;
             }
-            let node_asleep = tree
-                .flags(entry.node)
-                .intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0));
-            let owner_asleep = entry.owner_node.is_some()
-                && tree
-                    .flags(entry.owner_node)
-                    .intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0));
-            if node_asleep || owner_asleep {
+            if !tree.node_is_awake_in_tree(entry.node)
+                || (entry.owner_node.is_some() && !tree.node_is_awake_in_tree(entry.owner_node))
+            {
                 entry.element_surface.clear();
                 entry.backdrop_surface.clear();
             }

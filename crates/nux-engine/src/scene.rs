@@ -2172,6 +2172,13 @@ impl Scene {
                 .unwrap_or_else(|| self.tree.parent(idx));
             self.sync_text_shader_separate_glyphs(owner);
         }
+        if self.tree.kind(idx) == NodeKind::BoxFilter
+            && parent.is_some()
+            && parent != NodeIdx::ROOT
+            && self.tree.kind(parent) == NodeKind::Box
+        {
+            self.sync_box_stacking_ctx(parent, BoxId(self.tree.payload(parent)));
+        }
         self.dirty_node_and_parent_ctx(idx);
         true
     }
@@ -6596,6 +6603,27 @@ impl Scene {
                             reason: "Scene3dEventSlot requires a Scene3d or script parent",
                         }));
                     }
+                    if node_kind == NodeKind::BoxFilter {
+                        if !parent_kind.is_layout_box() && parent_existing != Some(NodeIdx::ROOT) {
+                            return Err(err(BatchProblem::RefusedKind {
+                                kind,
+                                reason: "BoxFilter requires a LayoutComponent or Artboard parent",
+                            }));
+                        }
+                        let existing_filter_alive = parent_existing
+                            .and_then(|p| self.filters.owner_filter(p))
+                            .and_then(|fid| self.filters.entry(fid))
+                            .is_some_and(|e| is_dropped(e.node, &dropped_roots).is_none());
+                        let batch_dup_filter = batch_created
+                            .iter()
+                            .any(|&(_, _, bk, bp)| bk == NodeKind::BoxFilter && bp == parent_ref);
+                        if existing_filter_alive || batch_dup_filter {
+                            return Err(err(BatchProblem::RefusedKind {
+                                kind,
+                                reason: "owner already has a BoxFilter",
+                            }));
+                        }
+                    }
                     if node_kind.is_layout_box() {
                         if !parent_kind.is_layout_box() {
                             return Err(err(BatchProblem::ParentNotLayoutBox(parent_ref)));
@@ -6613,6 +6641,7 @@ impl Scene {
                                 | NodeKind::ScriptedInterpolator
                                 | NodeKind::ShaderEffect
                                 | NodeKind::ShaderPaint
+                                | NodeKind::BoxFilter
                         )
                         && !(parent_existing == Some(NodeIdx::ROOT)
                             && matches!(
@@ -6742,6 +6771,7 @@ impl Scene {
                                 | NodeKind::LiveStepUnit
                                 | NodeKind::ShaderEffect
                                 | NodeKind::ShaderPaint
+                                | NodeKind::BoxFilter
                         );
                     if !kind.is_layout_box() && !droppable_record {
                         return Err(err(BatchProblem::DropNotLayoutBox(element)));
@@ -7935,6 +7965,16 @@ impl Scene {
                             if parent.is_some() && self.tree.kind(parent).is_layout_box() {
                                 self.layout
                                     .mark_children_dirty(BoxId(self.tree.payload(parent)));
+                            }
+                            if self.tree.kind(idx) == NodeKind::BoxFilter
+                                && parent.is_some()
+                                && parent != NodeIdx::ROOT
+                                && self.tree.kind(parent) == NodeKind::Box
+                            {
+                                self.sync_box_stacking_ctx(
+                                    parent,
+                                    BoxId(self.tree.payload(parent)),
+                                );
                             }
                             receipt.written = receipt.written.saturating_add(1);
                         }
@@ -25315,8 +25355,11 @@ mod tests {
             .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
             .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
             .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 80.0)
-            .set_number(ObjectRef::Id(1), PROP_NODE_X, 50.0)
-            .set_number(ObjectRef::Id(1), PROP_NODE_Y, 50.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::INSET_TOP_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::INSET_TOP_KIND + 9, 1)
+            .set_number(ObjectRef::Id(2), css_keys::INSET_TOP_KIND + 10, 50.0)
             .create(3, TYPE_FILL, Some(ObjectRef::Id(1)), None)
             .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
             .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFFFF_FFFF)
@@ -25405,5 +25448,60 @@ mod tests {
             PROP_LIVE_FLIGHT_FILTER_BLUR,
             BorrowedValue::Number(8.0),
         ));
+
+        // Duplicate BoxFilter on the same existing owner must be rejected by validate_stream.
+        let mut b_dup = NxcbBuilder::new();
+        b_dup.create(30, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None);
+        assert!(
+            scene.apply_command_buffer(&b_dup.finish()).is_err(),
+            "duplicate BoxFilter under same owner must be rejected"
+        );
+
+        // Sleep/wake BoxFilter must resync owner stacking context.
+        assert!(scene.set_sleep(ObjectRef::Id(5), true));
+        assert!(
+            !scene
+                .tree
+                .flags(box_idx)
+                .contains(NodeFlags::IS_STACKING_CTX),
+            "sleeping BoxFilter must clear filter-only stacking context on owner"
+        );
+        assert!(scene.set_sleep(ObjectRef::Id(5), false));
+        assert!(
+            scene
+                .tree
+                .flags(box_idx)
+                .contains(NodeFlags::IS_STACKING_CTX),
+            "waking BoxFilter must restore stacking context on owner"
+        );
+
+        // Standalone BoxFilter drop must be accepted, resync owner stacking ctx,
+        // and permit attaching a fresh BoxFilter to the existing box afterward.
+        let mut b_drop = NxcbBuilder::new();
+        b_drop.drop_element(ObjectRef::Id(5));
+        scene
+            .apply_command_buffer(&b_drop.finish())
+            .expect("standalone BoxFilter drop");
+        assert!(
+            !scene
+                .tree
+                .flags(box_idx)
+                .contains(NodeFlags::IS_STACKING_CTX),
+            "dropping BoxFilter must clear filter-only stacking context on owner"
+        );
+        let mut b_readd = NxcbBuilder::new();
+        b_readd
+            .create(31, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(31), PROP_FILTER_BLUR, 6.0);
+        scene
+            .apply_command_buffer(&b_readd.finish())
+            .expect("adding BoxFilter onto existing box");
+        assert!(
+            scene
+                .tree
+                .flags(box_idx)
+                .contains(NodeFlags::IS_STACKING_CTX),
+            "attaching BoxFilter onto existing box must sync stacking context"
+        );
     }
 }

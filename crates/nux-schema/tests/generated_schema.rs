@@ -14,8 +14,8 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // Reconciled upstream through cdeabe75; forward overlays remain. Since
     // then: AngularGradient, DataConverterStringTemplate, StringTemplateArgument
     // with its Number and String kinds, and TextStyleDecoration. CSS layout
-    // adds LayoutCssStyle, BoxBorder, BoxGradient, BoxShadow and BoxPaint
-    // (61000 to 61005, including TextStyleCssText, docs/CSS_LAYOUT.md).
+    // adds LayoutCssStyle, BoxBorder, BoxGradient, BoxShadow, BoxPaint, and
+    // BoxFilter (61000 to 61006, including TextStyleCssText, docs/CSS_LAYOUT.md).
     // Live-move records add LiveStep, LiveStepUnit and LiveFlight
     // (62001–62003). Keyed lists add KeyedRowArtboard (60003), and spring
     // easings SpringInterpolator (60004), transitions PropertyTransition
@@ -24,7 +24,7 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // 3D models add ShaderDrawable..Model3d (63000–63014), and procedural Luau
     // 3D scenes add Scene3d (63100), Scene3dEventSlot (63101),
     // ScriptInputModel3d (63102), and ScriptInputMaterial3d (63103).
-    assert_eq!(DEFINITIONS.len(), 401);
+    assert_eq!(DEFINITIONS.len(), 402);
     assert!(definition_by_name("Folder").is_none());
     assert!(definition_by_type_key(102).is_none());
     assert_eq!(
@@ -73,10 +73,11 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // TextValueRun's pressable (60050) is a Nuxie augmentation.
     // PropertyTransition's endEvent (60051) and StateMachineLayer's
     // blendMode, mixValue, and mixInputId (60052 to 60054) add four more.
-    // Declarative GPU shaders and Model3d (63000–63073) add 59, and Scene3d,
+    // Declarative GPU shaders and Model3d (63000–63073) add 59, Scene3d,
     // Scene3dEventSlot, ScriptInputModel3d, and ScriptInputMaterial3d
-    // (63100–63112) add 12 more.
-    assert_eq!(runtime_property_count, 939);
+    // (63100–63112) add 12, and BoxFilter (61120–61135) + LiveFlight
+    // filterBlur/backdropBlur (62048–62049) add 18 more.
+    assert_eq!(runtime_property_count, 957);
 
     let animatable_property_count = DEFINITIONS
         .iter()
@@ -88,10 +89,11 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // layout's, 71 animate: LayoutCssStyle's 57 (its numbers and its
     // visibility, which holds), BoxGradient's 9, BoxPaint's 4 and BoxShadow's
     // spread.
-    // LiveFlight's progress, pathX, pathY, fade, four corners and seven shadow
-    // controls add 15; text limits do not animate. Declarative GPU shaders and
-    // Model3d add 33, and Scene3d's paused, timeScale, and exposure add 3.
-    assert_eq!(animatable_property_count, 364);
+    // LiveFlight's progress, pathX, pathY, fade, four corners, seven shadow
+    // controls, and filterBlur/backdropBlur add 17; text limits do not animate.
+    // Declarative GPU shaders and Model3d add 33, Scene3d's paused, timeScale,
+    // and exposure add 3, and BoxFilter's 16 properties animate.
+    assert_eq!(animatable_property_count, 382);
 
     let grouped_property_count = DEFINITIONS
         .iter()
@@ -129,10 +131,10 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // ScriptInputImage and ScriptInputVideo's two (60048, 60049), and
     // TextValueRun's pressable (60050), PropertyTransition's endEvent (60051),
     // and StateMachineLayer's blendMode, mixValue, and mixInputId (60052 to 60054).
-    // Declarative GPU shaders and Model3d add 40 described properties, and
-    // Scene3d, Scene3dEventSlot, ScriptInputModel3d, and ScriptInputMaterial3d
-    // add 12 more.
-    assert_eq!(described_property_count, 676);
+    // Declarative GPU shaders and Model3d add 40 described properties, Scene3d,
+    // Scene3dEventSlot, ScriptInputModel3d, and ScriptInputMaterial3d add 12,
+    // and BoxFilter (16) + LiveFlight filterBlur/backdropBlur (2) add 18 more.
+    assert_eq!(described_property_count, 694);
 }
 
 #[test]
