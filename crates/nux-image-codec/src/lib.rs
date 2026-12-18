@@ -508,13 +508,13 @@ fn decode_image_rgba_internal(
     }
     #[cfg(target_vendor = "apple")]
     {
-        if !is_complete_apple_image_container(data) {
-            return None;
-        }
         let expected = preflight_encoded_image_with_limit(data, max_decoded_bytes)?;
         if let Some(policy) = policy
             && !policy.admits_dimensions(expected)
         {
+            return None;
+        }
+        if !is_complete_apple_image_container(data) {
             return None;
         }
         let (width, height, pixels) = decode_apple_image_rgba(data, max_decoded_bytes, true)?;
@@ -705,6 +705,7 @@ struct CoreGraphicsRect {
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
+    fn CFDataGetLength(the_data: *const c_void) -> isize;
     fn CFRelease(cf: *const c_void);
     fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *const c_void;
     fn CGImageSourceGetStatus(source: *const c_void) -> i32;
@@ -717,6 +718,10 @@ unsafe extern "C" {
     fn CGImageGetAlphaInfo(image: *const c_void) -> u32;
     fn CGImageGetWidth(image: *const c_void) -> usize;
     fn CGImageGetHeight(image: *const c_void) -> usize;
+    fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
+    fn CGImageGetBitsPerPixel(image: *const c_void) -> usize;
+    fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
+    fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
     fn CGColorSpaceCreateDeviceRGB() -> *const c_void;
     fn CGColorSpaceRelease(space: *const c_void);
     fn CGBitmapContextCreate(
@@ -731,6 +736,45 @@ unsafe extern "C" {
     fn CGContextSetBlendMode(context: *mut c_void, mode: i32);
     fn CGContextDrawImage(context: *mut c_void, rect: CoreGraphicsRect, image: *const c_void);
     fn CGContextRelease(context: *mut c_void);
+}
+
+#[cfg(target_vendor = "apple")]
+const PNG_CRC32_NIBBLE_TABLE: [u32; 16] = [
+    0x0000_0000,
+    0x1db7_1064,
+    0x3b6e_20c8,
+    0x26d9_30ac,
+    0x76dc_4190,
+    0x6b6b_51f4,
+    0x4db2_6158,
+    0x5005_713c,
+    0xedb8_8320,
+    0xf00f_9344,
+    0xd6d6_a3e8,
+    0xcb61_b38c,
+    0x9b64_c2b0,
+    0x86d3_d2d4,
+    0xa00a_e278,
+    0xbdbd_f21c,
+];
+
+#[cfg(target_vendor = "apple")]
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        let lo = PNG_CRC32_NIBBLE_TABLE
+            .get(usize::from((crc & 0x0f) as u8))
+            .copied()
+            .unwrap_or(0);
+        crc = (crc >> 4) ^ lo;
+        let hi = PNG_CRC32_NIBBLE_TABLE
+            .get(usize::from((crc & 0x0f) as u8))
+            .copied()
+            .unwrap_or(0);
+        crc = (crc >> 4) ^ hi;
+    }
+    !crc
 }
 
 #[cfg(target_vendor = "apple")]
@@ -750,6 +794,9 @@ fn is_complete_png_container(data: &[u8]) -> bool {
         let Ok(chunk_len) = usize::try_from(u32::from_be_bytes([l0, l1, l2, l3])) else {
             return false;
         };
+        let Some(type_start) = offset.checked_add(4) else {
+            return false;
+        };
         let Some(payload_start) = offset.checked_add(8) else {
             return false;
         };
@@ -759,9 +806,18 @@ fn is_complete_png_container(data: &[u8]) -> bool {
         let Some(crc_end) = payload_end.checked_add(4) else {
             return false;
         };
+        let Some(crc_input) = data.get(type_start..payload_end) else {
+            return false;
+        };
         let Some(crc_bytes) = data.get(payload_end..crc_end) else {
             return false;
         };
+        let Ok(crc_array): Result<&[u8; 4], _> = crc_bytes.try_into() else {
+            return false;
+        };
+        if png_crc32(crc_input) != u32::from_be_bytes(*crc_array) {
+            return false;
+        }
         let chunk_type = [t0, t1, t2, t3];
         if chunk_index == 0 && (chunk_type != *b"IHDR" || chunk_len != 13) {
             return false;
@@ -961,7 +1017,7 @@ fn is_complete_webp_container(data: &[u8]) -> bool {
                 seen_image_chunk = true;
             }
             [b'V', b'P', b'8', b'L'] => {
-                if payload.len() < 5 || payload.first() != Some(&0x2f) {
+                if payload.len() <= 5 || payload.first() != Some(&0x2f) {
                     return false;
                 }
                 seen_image_chunk = true;
@@ -1059,6 +1115,51 @@ fn decode_apple_image_rgba(
     if byte_count != expected_byte_count {
         unsafe { CFRelease(image) };
         return None;
+    }
+    if require_complete {
+        // `CGImageSourceCreateImageAtIndex` decodes pixels lazily and `CGContextDrawImage`
+        // does not report decode errors. Force compressed-payload decoding through the
+        // image's data provider after dimension bounds are verified; ImageIO caches the
+        // decoded backing store on `image` so the subsequent draw reuses it without a
+        // second decode.
+        let provider = unsafe { CGImageGetDataProvider(image) };
+        if provider.is_null() {
+            unsafe { CFRelease(image) };
+            return None;
+        }
+        let decoded_data = unsafe { CGDataProviderCopyData(provider) };
+        if decoded_data.is_null() {
+            unsafe { CFRelease(image) };
+            return None;
+        }
+        let decoded_len = unsafe { CFDataGetLength(decoded_data) };
+        let provider_row_bytes = unsafe { CGImageGetBytesPerRow(image) };
+        let bits_per_pixel = unsafe { CGImageGetBitsPerPixel(image) };
+        unsafe { CFRelease(decoded_data) };
+        let Ok(decoded_len) = usize::try_from(decoded_len) else {
+            unsafe { CFRelease(image) };
+            return None;
+        };
+        let Some(last_row_bytes) = image_width
+            .checked_mul(bits_per_pixel)
+            .and_then(|bits| bits.checked_add(7))
+            .map(|bits| bits >> 3)
+        else {
+            unsafe { CFRelease(image) };
+            return None;
+        };
+        let Some(min_provider_bytes) = image_height
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(provider_row_bytes))
+            .and_then(|prefix| prefix.checked_add(last_row_bytes))
+        else {
+            unsafe { CFRelease(image) };
+            return None;
+        };
+        if last_row_bytes == 0 || decoded_len < min_provider_bytes {
+            unsafe { CFRelease(image) };
+            return None;
+        }
     }
 
     let alpha_info = unsafe { CGImageGetAlphaInfo(image) };
@@ -1744,7 +1845,20 @@ mod tests {
     #[test]
     fn rejects_truncated_png_jpeg_and_webp_that_pass_header_preflight() {
         // 1. Truncated PNG that has complete IHDR + partial IDAT (passes header preflight, lacks IEND).
-        let png_fixture = include_bytes!("../../nux-capi/tests/fixtures/external-image.png");
+        let mut png_fixture = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_fixture, 4, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("PNG header")
+                .write_image_data(&[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 255, 0, 255,
+                    255, 0, 255, 255, 255, 128, 64, 32, 200, 10, 20, 30, 255,
+                ])
+                .expect("PNG data");
+        }
         let truncated_png = &png_fixture[..55];
         assert!(preflight_encoded_image(truncated_png).is_some());
         assert_eq!(decode_image_rgba(truncated_png), None);
@@ -1789,6 +1903,99 @@ mod tests {
         assert_eq!(decode_image_rgba(truncated_webp), None);
         assert_eq!(decode_image_rgba_unbounded(truncated_webp), None);
         assert_eq!(validate_encoded_image(truncated_webp), None);
+    }
+
+    #[test]
+    fn rejects_corrupt_payload_inside_complete_container() {
+        let mut png_fixture = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_fixture, 4, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("PNG header")
+                .write_image_data(&[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 255, 0, 255,
+                    255, 0, 255, 255, 255, 128, 64, 32, 200, 10, 20, 30, 255,
+                ])
+                .expect("PNG data");
+        }
+        assert!(decode_image_rgba(&png_fixture).is_some());
+
+        let idat_type_pos = png_fixture
+            .windows(4)
+            .position(|window| window == b"IDAT")
+            .expect("IDAT chunk");
+        let idat_len = u32::from_be_bytes(
+            png_fixture[idat_type_pos - 4..idat_type_pos]
+                .try_into()
+                .expect("IDAT length"),
+        ) as usize;
+        let idat_payload_start = idat_type_pos + 4;
+        let idat_crc_start = idat_payload_start + idat_len;
+
+        // 1. Corrupt first IDAT zlib header byte without fixing CRC.
+        let mut corrupt_header_bad_crc = png_fixture.clone();
+        corrupt_header_bad_crc[idat_payload_start] ^= 0x01;
+        assert!(preflight_encoded_image(&corrupt_header_bad_crc).is_some());
+        assert_eq!(decode_image_rgba(&corrupt_header_bad_crc), None);
+        assert_eq!(validate_encoded_image(&corrupt_header_bad_crc), None);
+
+        // 2. Corrupt first IDAT zlib header byte AND recompute a valid chunk CRC so
+        //    only compressed-payload decoding catches the corruption.
+        let mut corrupt_header_valid_crc = corrupt_header_bad_crc;
+        let recomputed_crc = test_png_crc32(&corrupt_header_valid_crc[idat_type_pos..idat_crc_start]);
+        corrupt_header_valid_crc[idat_crc_start..idat_crc_start + 4]
+            .copy_from_slice(&recomputed_crc.to_be_bytes());
+        assert!(preflight_encoded_image(&corrupt_header_valid_crc).is_some());
+        assert_eq!(decode_image_rgba(&corrupt_header_valid_crc), None);
+        assert_eq!(validate_encoded_image(&corrupt_header_valid_crc), None);
+
+        // 3. Corrupt a mid-IDAT deflate byte without fixing CRC.
+        let mut corrupt_body_bad_crc = png_fixture.clone();
+        corrupt_body_bad_crc[idat_payload_start + idat_len / 2] ^= 0x01;
+        assert_eq!(decode_image_rgba(&corrupt_body_bad_crc), None);
+        assert_eq!(validate_encoded_image(&corrupt_body_bad_crc), None);
+
+        // 4. Corrupt deflate block type (reserved BTYPE=11) with valid chunk CRC.
+        let mut corrupt_btype_valid_crc = png_fixture;
+        corrupt_btype_valid_crc[idat_payload_start + 2] |= 0x06;
+        let recomputed_btype_crc =
+            test_png_crc32(&corrupt_btype_valid_crc[idat_type_pos..idat_crc_start]);
+        corrupt_btype_valid_crc[idat_crc_start..idat_crc_start + 4]
+            .copy_from_slice(&recomputed_btype_crc.to_be_bytes());
+        assert_eq!(decode_image_rgba(&corrupt_btype_valid_crc), None);
+        assert_eq!(validate_encoded_image(&corrupt_btype_valid_crc), None);
+
+        // 5. Header-only VP8L WebP container (valid 5-byte VP8L header, zero bitstream bytes).
+        let vp8l_header_only = [0x2f, 0x00, 0x00, 0x00, 0x10];
+        let mut empty_vp8l = Vec::new();
+        empty_vp8l.extend_from_slice(b"RIFF");
+        empty_vp8l.extend_from_slice(&(4u32 + 8 + 6).to_le_bytes());
+        empty_vp8l.extend_from_slice(b"WEBP");
+        empty_vp8l.extend_from_slice(b"VP8L");
+        empty_vp8l.extend_from_slice(&(vp8l_header_only.len() as u32).to_le_bytes());
+        empty_vp8l.extend_from_slice(&vp8l_header_only);
+        empty_vp8l.push(0);
+        assert!(preflight_encoded_image(&empty_vp8l).is_some());
+        assert_eq!(decode_image_rgba(&empty_vp8l), None);
+        assert_eq!(validate_encoded_image(&empty_vp8l), None);
+    }
+
+    fn test_png_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
     }
 
     #[test]
