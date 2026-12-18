@@ -21778,8 +21778,16 @@ mod tests {
             .into_iter()
             .map(|(slot, _)| slot)
             .collect();
+        let z_pos = all
+            .iter()
+            .position(|&s| s == z_child.0)
+            .expect("z_child in bounds hits");
+        let later_pos = all
+            .iter()
+            .position(|&s| s == later.0)
+            .expect("later in bounds hits");
         assert!(
-            all.iter().position(|&s| s == z_child.0) < all.iter().position(|&s| s == later.0),
+            z_pos < later_pos,
             "hit_test_nodes_with_bounds must rank z=10 ahead of later sibling: {all:?}"
         );
     }
@@ -22054,9 +22062,16 @@ mod tests {
             .into_iter()
             .map(|(slot, _)| slot)
             .collect();
+        let above_idx = bounds_hits
+            .iter()
+            .position(|&s| s == above.0)
+            .expect("above in bounds hits");
+        let footer_idx = bounds_hits
+            .iter()
+            .position(|&s| s == footer.0)
+            .expect("footer in bounds hits");
         assert!(
-            bounds_hits.iter().position(|&s| s == above.0)
-                < bounds_hits.iter().position(|&s| s == footer.0),
+            above_idx < footer_idx,
             "hit_test_nodes_with_bounds must rank fadeOutside==3 ahead of Footer: {bounds_hits:?}"
         );
 
@@ -22294,6 +22309,252 @@ mod tests {
             (DEPTH as usize) * 3,
             "deeply nested relative boxes must emit strictly O(N) interleaved ops"
         );
+    }
+
+    #[test]
+    fn univ_8753_container_shape_clip_marker_effect_scroll_clip_and_fractional_position() {
+        use crate::draw_order::{
+            DrawOp, InterleavedDrawOp, PROP_CLIP_SOURCE_ID, TYPE_CLIPPING_SHAPE,
+        };
+        use crate::scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT};
+        use crate::shader::{
+            PROP_SHADER_EFFECT_ASSET_ID, PROP_SHADER_EFFECT_ENABLED, TYPE_SHADER_EFFECT,
+        };
+        use crate::shape::{
+            PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_RECTANGLE, TYPE_SHAPE, TYPE_SOLID_COLOR,
+        };
+        use nux_render_api::RecordingFactory;
+
+        // 1. Container-backed ClippingShape keeps positioned z:auto child inside PushShapeClip/PopClip.
+        let mut s_cclip = Scene::with_size(200.0, 200.0);
+        let mut b1 = NxcbBuilder::new();
+        b1.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_SHAPE, Some(ObjectRef::Id(2)), None)
+            .create(4, TYPE_RECTANGLE, Some(ObjectRef::Id(3)), None)
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(2)),
+            )
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(12, TYPE_CLIPPING_SHAPE, Some(ObjectRef::Id(10)), None)
+            .set_id(ObjectRef::Id(12), PROP_CLIP_SOURCE_ID, ObjectRef::Id(2))
+            .create(14, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                15,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(14)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(15), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(15), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(16, TYPE_FILL, Some(ObjectRef::Id(14)), None)
+            .create(17, TYPE_SOLID_COLOR, Some(ObjectRef::Id(16)), None)
+            .set_color(ObjectRef::Id(17), PROP_SOLID_COLOR_VALUE, 0xff00_ff00);
+        s_cclip
+            .apply_command_buffer(&b1.finish())
+            .expect("container clip");
+        s_cclip.advance(0.0);
+        let clipped_abs = s_cclip.resolve_ref(ObjectRef::Id(14)).expect("clipped_abs");
+        let mut f1 = RecordingFactory::new();
+        let ops1 = s_cclip.prepare_interleaved_draw_ops(&[], &mut f1);
+        let push_pos = ops1
+            .iter()
+            .position(|op| matches!(op, InterleavedDrawOp::Op(DrawOp::PushShapeClip { .. })))
+            .expect("push shape clip");
+        let paint_pos = ops1
+            .iter()
+            .position(|op| matches!(op, InterleavedDrawOp::Op(DrawOp::BoxPaint { node, .. }) if *node == clipped_abs))
+            .expect("clipped_abs paint");
+        let pop_pos = ops1
+            .iter()
+            .position(|op| matches!(op, InterleavedDrawOp::Op(DrawOp::PopClip)))
+            .expect("pop shape clip");
+        assert!(
+            push_pos < paint_pos && paint_pos < pop_pos,
+            "container-backed ClippingShape must keep positioned z:auto inside PushShapeClip..PopClip"
+        );
+
+        // 2. Active ShaderEffect keeps stacking isolation even when interleaved markers bypass capture,
+        //    and blocks fadeOutside==3 hits outside its overflow clip.
+        let mut s_fx = Scene::with_size(200.0, 200.0);
+        s_fx.register_shader_asset(
+            102,
+            "shaders/fx.wgsl",
+            build_minimal_rstb_with_nxif(1, false, false, true),
+        )
+        .expect("fx asset");
+        let mut b2 = NxcbBuilder::new();
+        b2.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_Y, 2)
+            .create(12, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_SHADER_EFFECT_ASSET_ID, 102)
+            .set_bool(ObjectRef::Id(12), PROP_SHADER_EFFECT_ENABLED, true)
+            .create(14, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                15,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(14)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(15), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(15), css_keys::INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::INSET_TOP_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::HEIGHT_KIND + 1, 60.0)
+            .set_number(ObjectRef::Id(15), css_keys::FADE_OUTSIDE, 3.0)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(22, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_SOLID_COLOR, Some(ObjectRef::Id(22)), None)
+            .set_color(ObjectRef::Id(23), PROP_SOLID_COLOR_VALUE, 0xff00_00ff);
+        s_fx.apply_command_buffer(&b2.finish()).expect("fx clip");
+        s_fx.advance(0.0);
+        let fx_above = s_fx.resolve_ref(ObjectRef::Id(14)).expect("fx_above");
+        let fx_later = s_fx.resolve_ref(ObjectRef::Id(20)).expect("fx_later");
+        assert_eq!(
+            s_fx.hit_test(100.0, 150.0),
+            Some(fx_later),
+            "active ShaderEffect + overflow clip must block fadeOutside==3 hits outside clip"
+        );
+        let mut f2 = RecordingFactory::new();
+        let ops2 = s_fx.prepare_interleaved_draw_ops(&[fx_above], &mut f2);
+        let marker_pos = ops2
+            .iter()
+            .position(|op| *op == InterleavedDrawOp::Marker(fx_above))
+            .expect("marker");
+        let later_pos = ops2
+            .iter()
+            .position(|op| matches!(op, InterleavedDrawOp::Op(DrawOp::BoxPaint { node, .. }) if *node == fx_later))
+            .expect("fx_later paint");
+        assert!(
+            marker_pos < later_pos,
+            "interleaved marker inside active ShaderEffect must retain stacking isolation"
+        );
+
+        // 3. Visible-overflow HAS_SCROLL box still enforces geometric scroll containment for hoisted children.
+        let mut s_scr = Scene::with_size(200.0, 200.0);
+        let mut b3 = NxcbBuilder::new();
+        b3.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(12, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_DRAG_DIRECTION, 1)
+            .create(14, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                15,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(14)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(15), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(15), css_keys::INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::INSET_TOP_KIND + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::HEIGHT_KIND + 1, 200.0);
+        s_scr
+            .apply_command_buffer(&b3.finish())
+            .expect("scroll clip");
+        s_scr.advance(0.0);
+        let scr_abs = s_scr.resolve_ref(ObjectRef::Id(14)).expect("scr_abs");
+        assert_eq!(s_scr.hit_test(100.0, 50.0), Some(scr_abs));
+        assert_eq!(
+            s_scr.hit_test(100.0, 150.0),
+            None,
+            "hoisted absolute child outside HAS_SCROLL bounds must not receive hits"
+        );
+        assert!(
+            !s_scr
+                .hit_test_nodes_with_bounds(100.0, 150.0)
+                .iter()
+                .any(|(slot, _)| *slot == scr_abs.0),
+            "hit_test_nodes_with_bounds must honor HAS_SCROLL geometric bounds"
+        );
+
+        // 4. Fractional runtime POSITION writes decode identically to CssValues::choice.
+        let mut s_pos = Scene::with_size(200.0, 200.0);
+        let mut b4 = NxcbBuilder::new();
+        b4.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            );
+        s_pos
+            .apply_command_buffer(&b4.finish())
+            .expect("pos decode");
+        let n_rel = s_pos.resolve_ref(ObjectRef::Id(10)).expect("n_rel");
+        let n_vp = s_pos.resolve_ref(ObjectRef::Id(20)).expect("n_vp");
+        s_pos.set_driver_number(ObjectRef::Id(11), css_keys::POSITION, 0.75);
+        s_pos.set_driver_number(ObjectRef::Id(21), css_keys::POSITION, 2.75);
+        let b_rel = crate::id::BoxId(s_pos.tree.payload(n_rel));
+        let b_vp = crate::id::BoxId(s_pos.tree.payload(n_vp));
+        assert!(s_pos.layout.is_positioned(b_rel) && !s_pos.layout.is_viewport(b_rel));
+        assert!(!s_pos.layout.is_positioned(b_vp) && s_pos.layout.is_viewport(b_vp));
     }
 
     #[test]

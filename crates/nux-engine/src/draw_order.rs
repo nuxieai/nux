@@ -524,6 +524,24 @@ fn is_clipping_box_flags(tree: &TreeTable, node: NodeIdx) -> bool {
 }
 
 #[inline]
+fn resolve_clip_shape_node(tree: &TreeTable, src: NodeIdx) -> Option<NodeIdx> {
+    if !tree.is_idx_alive(src) {
+        return None;
+    }
+    if tree.kind(src) == NodeKind::Shape {
+        return Some(src);
+    }
+    let mut sub = tree.first_child(src);
+    while sub.is_some() {
+        if tree.kind(sub) == NodeKind::Shape {
+            return Some(sub);
+        }
+        sub = tree.next_sibling(sub);
+    }
+    None
+}
+
+#[inline]
 fn has_active_shape_clip(
     owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
@@ -542,7 +560,7 @@ fn has_active_shape_clip(
                 && clip.is_visible
                 && clip
                     .source_node
-                    .is_some_and(|src| tree.is_idx_alive(src) && tree.kind(src) == NodeKind::Shape)
+                    .is_some_and(|src| resolve_clip_shape_node(tree, src).is_some())
         })
     })
 }
@@ -591,12 +609,9 @@ fn node_isolation_kind(
     shaders: &ShaderTable,
     owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
-    marker_ancestors: Option<&HashSet<NodeIdx>>,
     node: NodeIdx,
 ) -> NodeIsolation {
-    let has_effect = !marker_ancestors.is_some_and(|ma| ma.contains(&node))
-        && has_active_direct_shader_effect(tree, shaders, node);
-    if has_effect || is_viewport_box(tree, layout, node) {
+    if has_active_direct_shader_effect(tree, shaders, node) || is_viewport_box(tree, layout, node) {
         return NodeIsolation::Full;
     }
     if is_clipping_box_flags(tree, node) || has_active_shape_clip(owner_to_clips, clips, tree, node)
@@ -793,8 +808,7 @@ fn hoist_rank_escaped(
                     }
                 }
             } else {
-                match node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, None, child)
-                {
+                match node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, child) {
                     NodeIsolation::Full => {}
                     NodeIsolation::ClipAllowsAbove => {
                         if above_out.is_some() {
@@ -910,15 +924,7 @@ fn assign_css_paint_ranks_inner(
                     }
                 } else if is_positioned_box(tree, layout, child) {
                     pos_z0.push(RankZ0::PositionedAuto(child));
-                    match node_isolation_kind(
-                        tree,
-                        layout,
-                        shaders,
-                        owner_to_clips,
-                        clips,
-                        None,
-                        child,
-                    ) {
+                    match node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, child) {
                         NodeIsolation::Full => {}
                         NodeIsolation::ClipAllowsAbove => {
                             if above_out.is_some() {
@@ -954,15 +960,8 @@ fn assign_css_paint_ranks_inner(
                         }
                     }
                 } else {
-                    let iso = node_isolation_kind(
-                        tree,
-                        layout,
-                        shaders,
-                        owner_to_clips,
-                        clips,
-                        None,
-                        child,
-                    );
+                    let iso =
+                        node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, child);
                     if iso != NodeIsolation::None {
                         flow_nodes.push(RankFlow::Isolated(child, iso));
                         if iso == NodeIsolation::ClipAllowsAbove && above_out.is_some() {
@@ -1084,15 +1083,8 @@ fn assign_css_paint_ranks_inner(
                 );
             }
             RankZ0::PositionedAuto(child_pos) => {
-                let iso = node_isolation_kind(
-                    tree,
-                    layout,
-                    shaders,
-                    owner_to_clips,
-                    clips,
-                    None,
-                    child_pos,
-                );
+                let iso =
+                    node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, child_pos);
                 assign_css_paint_ranks_inner(
                     tree,
                     layout,
@@ -1310,7 +1302,6 @@ impl DrawOrder {
             shaders,
             &self.owner_to_clips,
             &self.clips,
-            None,
             node,
         )
     }
@@ -1586,7 +1577,15 @@ impl DrawOrder {
 
             // If this stacking context is a non-root Box, emit its own BoxPaint / clip first.
             let mut pushed_owner_clip = false;
-            let owner_is_viewport = owner != NodeIdx::ROOT && is_viewport_box(tree, layout, owner);
+            let owner_is_full = owner != NodeIdx::ROOT
+                && node_isolation_kind(
+                    tree,
+                    layout,
+                    shaders,
+                    &self.owner_to_clips,
+                    &self.clips,
+                    owner,
+                ) == NodeIsolation::Full;
             if owner != NodeIdx::ROOT && tree.kind(owner) == NodeKind::Box {
                 let box_id = BoxId(tree.payload(owner));
                 let flags = tree.flags(owner);
@@ -1662,7 +1661,7 @@ impl DrawOrder {
                 self.scratch_above
                     .sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
             }
-            if owner_is_viewport {
+            if owner_is_full {
                 for &(_, _, _, cid) in &self.scratch_above {
                     items.push(DrawOp::ChildCtx(cid));
                 }
@@ -1681,7 +1680,7 @@ impl DrawOrder {
                     items.push(DrawOp::ChildCtx(cid));
                 }
             } else {
-                if !owner_is_viewport {
+                if !owner_is_full {
                     for &(_, _, _, cid) in &self.scratch_above {
                         items.push(DrawOp::ChildCtx(cid));
                     }
@@ -1915,7 +1914,15 @@ impl DrawOrder {
         let mut pos_above: Vec<(i32, f32, usize, StackingCtxId)> = Vec::new();
 
         let is_non_root_box = owner != NodeIdx::ROOT && tree.kind(owner) == NodeKind::Box;
-        let owner_is_viewport = owner != NodeIdx::ROOT && is_viewport_box(tree, layout, owner);
+        let owner_is_full = owner != NodeIdx::ROOT
+            && node_isolation_kind(
+                tree,
+                layout,
+                shaders,
+                &self.owner_to_clips,
+                &self.clips,
+                owner,
+            ) == NodeIsolation::Full;
 
         for &el in before_flights {
             out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
@@ -1937,7 +1944,7 @@ impl DrawOrder {
 
         // CSS stacking-context order: negative z-index -> owner paint/clip -> in-flow
         // -> z-level 0 (positioned z:auto + z:0 / opacity<1 in tree order)
-        // -> positive z-index -> pop clips (for non-viewport) -> above-list / end_flights.
+        // -> positive z-index -> pop clips (for non-full isolators) -> above-list / end_flights.
         hoist_escaped_ctxs(
             tree,
             layout,
@@ -1947,7 +1954,6 @@ impl DrawOrder {
             &self.owner_to_clips,
             &self.clips,
             plan,
-            Some(marker_ancestors),
             owner,
             ctx_id,
             Some(&mut neg_ctxs),
@@ -2074,7 +2080,7 @@ impl DrawOrder {
         if !pos_above.is_empty() {
             pos_above.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
         }
-        if owner_is_viewport {
+        if owner_is_full {
             for &(_, _, _, cid) in &pos_above {
                 self.collect_interleaved_ctx(
                     cid,
@@ -2113,7 +2119,7 @@ impl DrawOrder {
                 );
             }
         } else {
-            if !owner_is_viewport {
+            if !owner_is_full {
                 for &(_, _, _, cid) in &pos_above {
                     self.collect_interleaved_ctx(
                         cid,
@@ -2282,7 +2288,6 @@ impl DrawOrder {
                     shaders,
                     &self.owner_to_clips,
                     &self.clips,
-                    Some(marker_ancestors),
                     child,
                 );
                 if iso != NodeIsolation::None {
@@ -2299,7 +2304,6 @@ impl DrawOrder {
                         &self.owner_to_clips,
                         &self.clips,
                         plan,
-                        Some(marker_ancestors),
                         child,
                         current_ctx,
                         Some(&mut local_neg),
@@ -2592,7 +2596,6 @@ impl DrawOrder {
                             shaders,
                             &self.owner_to_clips,
                             &self.clips,
-                            Some(marker_ancestors),
                             child,
                         ) {
                             NodeIsolation::Full => {}
@@ -2607,7 +2610,6 @@ impl DrawOrder {
                                         &self.owner_to_clips,
                                         &self.clips,
                                         plan,
-                                        Some(marker_ancestors),
                                         child,
                                         current_ctx,
                                         None,
@@ -2627,7 +2629,6 @@ impl DrawOrder {
                                         &self.owner_to_clips,
                                         &self.clips,
                                         plan,
-                                        Some(marker_ancestors),
                                         child,
                                         current_ctx,
                                         neg_ctxs.as_deref_mut(),
@@ -4426,29 +4427,12 @@ fn push_node_shape_clips(
         let Some(src) = c.source_node else {
             continue;
         };
-        if !tree.is_idx_alive(src) {
-            continue;
-        }
-        // Source may be a Shape directly, or a container whose first Shape child supplies the path.
-        if tree.kind(src) == NodeKind::Shape {
+        if let Some(shape_node) = resolve_clip_shape_node(tree, src) {
             out.push(DrawOp::PushShapeClip {
-                source_node: src,
-                source_shape_id: ShapeId(tree.payload(src)),
+                source_node: shape_node,
+                source_shape_id: ShapeId(tree.payload(shape_node)),
             });
             pushed = pushed.saturating_add(1);
-        } else {
-            let mut sub = tree.first_child(src);
-            while sub.is_some() {
-                if tree.kind(sub) == NodeKind::Shape {
-                    out.push(DrawOp::PushShapeClip {
-                        source_node: sub,
-                        source_shape_id: ShapeId(tree.payload(sub)),
-                    });
-                    pushed = pushed.saturating_add(1);
-                    break;
-                }
-                sub = tree.next_sibling(sub);
-            }
         }
     }
     pushed
@@ -4468,7 +4452,6 @@ fn hoist_escaped_ctxs(
     owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
     plan: &LiftedFlightPlan,
-    marker_ancestors: Option<&HashSet<NodeIdx>>,
     parent: NodeIdx,
     current_ctx: StackingCtxId,
     mut neg_out: Option<&mut Vec<(i32, usize, StackingCtxId)>>,
@@ -4503,15 +4486,7 @@ fn hoist_escaped_ctxs(
                     }
                 }
             } else if !child_lifted && !is_leaf_draw_kind(tree.kind(child)) {
-                match node_isolation_kind(
-                    tree,
-                    layout,
-                    shaders,
-                    owner_to_clips,
-                    clips,
-                    marker_ancestors,
-                    child,
-                ) {
+                match node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, child) {
                     NodeIsolation::Full => {}
                     NodeIsolation::ClipAllowsAbove => {
                         if above_out.is_some() {
@@ -4524,7 +4499,6 @@ fn hoist_escaped_ctxs(
                                 owner_to_clips,
                                 clips,
                                 plan,
-                                marker_ancestors,
                                 child,
                                 current_ctx,
                                 None,
@@ -4543,7 +4517,6 @@ fn hoist_escaped_ctxs(
                             owner_to_clips,
                             clips,
                             plan,
-                            marker_ancestors,
                             child,
                             current_ctx,
                             neg_out.as_deref_mut(),
@@ -4669,8 +4642,7 @@ fn emit_node_ops(
         }
         // Skip leaf/metadata subtrees whose children don't emit independent draw ops.
         if !is_leaf_draw_kind(kind) {
-            let iso =
-                node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, None, child);
+            let iso = node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, child);
             if iso != NodeIsolation::None {
                 // Keep descendants inside active ShaderEffect captures, viewport
                 // boxes, and clips while emitting directly into `out` in O(N).
@@ -4687,7 +4659,6 @@ fn emit_node_ops(
                     owner_to_clips,
                     clips,
                     plan,
-                    None,
                     child,
                     current_ctx,
                     Some(&mut local_neg),
@@ -4919,15 +4890,7 @@ fn collect_subtree_ops(
                     pos_z0.push(Z0Entry::PositionedAuto(child));
                 }
                 if !child_lifted && !is_leaf_draw_kind(tree.kind(child)) {
-                    match node_isolation_kind(
-                        tree,
-                        layout,
-                        shaders,
-                        owner_to_clips,
-                        clips,
-                        None,
-                        child,
-                    ) {
+                    match node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, child) {
                         NodeIsolation::Full => {}
                         NodeIsolation::ClipAllowsAbove => {
                             if pos_above.is_some() {
@@ -4940,7 +4903,6 @@ fn collect_subtree_ops(
                                     owner_to_clips,
                                     clips,
                                     plan,
-                                    None,
                                     child,
                                     current_ctx,
                                     None,
@@ -4960,7 +4922,6 @@ fn collect_subtree_ops(
                                     owner_to_clips,
                                     clips,
                                     plan,
-                                    None,
                                     child,
                                     current_ctx,
                                     neg_ctxs.as_deref_mut(),
@@ -5160,7 +5121,8 @@ fn collect_lifted_node_ops(
         _ => {}
     }
     let mut pos_above = Vec::new();
-    let owner_is_viewport = is_viewport_box(tree, layout, node);
+    let owner_is_full = node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, node)
+        == NodeIsolation::Full;
     if !is_leaf_draw_kind(kind) {
         let mut neg_ctxs = Vec::new();
         let mut pos_z0 = Vec::new();
@@ -5176,7 +5138,6 @@ fn collect_lifted_node_ops(
             owner_to_clips,
             clips,
             &empty_plan,
-            None,
             node,
             current_ctx,
             Some(&mut neg_ctxs),
@@ -5232,7 +5193,7 @@ fn collect_lifted_node_ops(
         }
         if !pos_above.is_empty() {
             pos_above.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
-            if owner_is_viewport {
+            if owner_is_full {
                 for &(_, _, _, cid) in &pos_above {
                     out.push(DrawOp::ChildCtx(cid));
                 }
@@ -5245,7 +5206,7 @@ fn collect_lifted_node_ops(
     if pushed_clip {
         out.push(DrawOp::PopClip);
     }
-    if !owner_is_viewport {
+    if !owner_is_full {
         for &(_, _, _, cid) in &pos_above {
             out.push(DrawOp::ChildCtx(cid));
         }
