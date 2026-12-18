@@ -3593,7 +3593,9 @@ impl Scene {
             }
             None => {
                 self.script_cursor_owner = None;
-                self.active_cursor = self.layout.effective_cursor(&self.tree, self.last_hover_hit);
+                self.active_cursor = self
+                    .layout
+                    .effective_cursor(&self.tree, self.last_hover_hit);
             }
         }
     }
@@ -4028,8 +4030,9 @@ impl Scene {
                 None => {
                     self.script_cursor_owner = None;
                     self.script_cursor_override = None;
-                    self.active_cursor =
-                        self.layout.effective_cursor(&self.tree, self.last_hover_hit);
+                    self.active_cursor = self
+                        .layout
+                        .effective_cursor(&self.tree, self.last_hover_hit);
                 }
             }
         }
@@ -7941,8 +7944,9 @@ impl Scene {
                     if self.script_cursor_owner == Some(r_idx) {
                         self.script_cursor_owner = None;
                         self.script_cursor_override = None;
-                        self.active_cursor =
-                            self.layout.effective_cursor(&self.tree, self.last_hover_hit);
+                        self.active_cursor = self
+                            .layout
+                            .effective_cursor(&self.tree, self.last_hover_hit);
                     }
                     if self.pending_script_event_count > 0 {
                         let before = self.pending_ordered_reports.len();
@@ -8287,6 +8291,19 @@ impl Scene {
                             && let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize())
                         {
                             flags.set(NodeFlags::PRESSABLE, self.layout.is_pressable(owner_box));
+                        }
+                    }
+                    if property == css_keys::POSITION {
+                        let owner_node = self.tree.parent(idx);
+                        if owner_node.is_some() && owner_node != NodeIdx::ROOT {
+                            let parent = self.tree.parent(owner_node);
+                            let parent_ctx = if parent.is_some() {
+                                self.tree.stacking_ctx(parent)
+                            } else {
+                                StackingCtxId::ROOT
+                            };
+                            self.mark_stacking_ctx_dirty(parent_ctx);
+                            self.mark_stacking_ctx_dirty(self.tree.stacking_ctx(owner_node));
                         }
                     }
                     if matches!(
@@ -20979,6 +20996,549 @@ mod tests {
             scene2.hit_test(160.0, 160.0),
             Some(sibling_b),
             "outside hoisted Overlay, later SiblingB must still win over Wrapper"
+        );
+    }
+
+    #[test]
+    fn univ_8753_translucent_background_in_stack_preserves_paint_and_hit_order() {
+        use crate::draw_order::{DrawOp, InterleavedDrawOp};
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use nux_render_api::RecordingFactory;
+
+        let mut scene = Scene::with_size(300.0, 300.0);
+        let mut b = NxcbBuilder::new();
+        // Relative `<stack>` root containing:
+        //  - Bg0: absolute, opacity 1.0 (red)
+        //  - Bg1: absolute, opacity 0.0 -> 0.5 -> 1.0 (green)
+        //  - FgCol: absolute, opacity 1.0 (blue) holding static Button (white)
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 300.0)
+            // Bg0 (red)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 300.0)
+            .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+            .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+            .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xffff_0000)
+            // Bg1 (green, initially opacity=0.0 -> translucent stacking ctx at z=0)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .set_number(ObjectRef::Id(20), PROP_OPACITY, 0.0)
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(21), css_keys::INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::INSET_TOP_KIND + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::INSET_TOP_KIND + 9, 1)
+            .set_number(ObjectRef::Id(21), css_keys::INSET_TOP_KIND + 10, 0.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 300.0)
+            .create(22, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_SOLID_COLOR, Some(ObjectRef::Id(22)), None)
+            .set_color(ObjectRef::Id(23), PROP_SOLID_COLOR_VALUE, 0xff00_ff00)
+            // FgCol (blue, later positioned z:auto sibling) holding static Button (white)
+            .create(
+                30,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(20)),
+            )
+            .create(
+                31,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(30)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(31), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 300.0)
+            .create(32, TYPE_FILL, Some(ObjectRef::Id(30)), None)
+            .create(33, TYPE_SOLID_COLOR, Some(ObjectRef::Id(32)), None)
+            .set_color(ObjectRef::Id(33), PROP_SOLID_COLOR_VALUE, 0xff00_00ff)
+            .create(40, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
+            .create(
+                41,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(40)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(41), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(41), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(41), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(41), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(41), css_keys::PRESSABLE, 1)
+            .create(42, TYPE_FILL, Some(ObjectRef::Id(40)), None)
+            .create(43, TYPE_SOLID_COLOR, Some(ObjectRef::Id(42)), None)
+            .set_color(ObjectRef::Id(43), PROP_SOLID_COLOR_VALUE, 0xffff_ffff);
+
+        scene
+            .apply_command_buffer(&b.finish())
+            .expect("apply stack");
+        scene.advance(0.0);
+
+        let bg1 = scene.resolve_ref(ObjectRef::Id(20)).expect("bg1");
+        let fg_col = scene.resolve_ref(ObjectRef::Id(30)).expect("fg_col");
+        let button = scene.resolve_ref(ObjectRef::Id(40)).expect("button");
+
+        for opacity in [0.0f32, 0.5, 1.0] {
+            let mut ub = NxcbBuilder::new();
+            ub.set_number(ObjectRef::Id(20), PROP_OPACITY, opacity);
+            scene
+                .apply_command_buffer(&ub.finish())
+                .expect("set opacity");
+            scene.advance(0.0);
+
+            assert_eq!(
+                scene.hit_test(100.0, 100.0),
+                Some(button),
+                "Bg1 at opacity={opacity} must not steal hits from later foreground Button"
+            );
+
+            let mut factory = RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let pos_red = rec.find("color=0xffff0000").expect("bg0 red");
+            let pos_blue = rec.find("color=0xff0000ff").expect("fg blue");
+            let pos_white = rec.find("color=0xffffffff").expect("button white");
+            assert!(
+                pos_red < pos_blue && pos_blue < pos_white,
+                "opacity={opacity}: expected Bg0 < FgCol < Button:\n{rec}"
+            );
+            if opacity > 0.0 {
+                let green_hex = if opacity < 1.0 {
+                    "color=0x8000ff00"
+                } else {
+                    "color=0xff00ff00"
+                };
+                let pos_green = rec.find(green_hex).expect("bg1 green");
+                assert!(
+                    pos_red < pos_green && pos_green < pos_blue,
+                    "opacity={opacity}: Bg1 must paint between Bg0 and FgCol:\n{rec}"
+                );
+            }
+
+            let ops = scene.prepare_interleaved_draw_ops(&[fg_col], &mut factory);
+            let bg1_pos = ops
+                .iter()
+                .position(|op| matches!(op, InterleavedDrawOp::Op(DrawOp::BoxPaint { node, .. }) if *node == bg1))
+                .expect("interleaved bg1");
+            let fg_pos = ops
+                .iter()
+                .position(|op| *op == InterleavedDrawOp::Marker(fg_col))
+                .expect("interleaved fg marker");
+            assert!(
+                bg1_pos < fg_pos,
+                "opacity={opacity}: interleaved Bg1 must precede FgCol"
+            );
+        }
+    }
+
+    #[test]
+    fn univ_8753_unpinned_translucent_base_orders_behind_floating_sibling_and_above_static_sibling()
+    {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use nux_render_api::RecordingFactory;
+
+        // 1. Inside a `<stack>`: unpinned translucent base (position: static, opacity=0.5)
+        //    followed by floating sibling (position: absolute, opacity=1.0).
+        //    Both share CSS Step 8 (z-level 0), so later floating sibling paints and hits on top.
+        let mut s_stack = Scene::with_size(200.0, 200.0);
+        let mut b1 = NxcbBuilder::new();
+        b1.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(10), PROP_OPACITY, 0.5)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+            .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+            .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xffff_0000)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(21), css_keys::INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::INSET_TOP_KIND + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::INSET_TOP_KIND + 9, 1)
+            .set_number(ObjectRef::Id(21), css_keys::INSET_TOP_KIND + 10, 0.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(22, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_SOLID_COLOR, Some(ObjectRef::Id(22)), None)
+            .set_color(ObjectRef::Id(23), PROP_SOLID_COLOR_VALUE, 0xff00_00ff);
+        s_stack.apply_command_buffer(&b1.finish()).expect("stack");
+        s_stack.advance(0.0);
+
+        let floating = s_stack.resolve_ref(ObjectRef::Id(20)).expect("floating");
+        assert_eq!(
+            s_stack.hit_test(50.0, 50.0),
+            Some(floating),
+            "floating positioned sibling must beat earlier unpinned translucent base"
+        );
+        let mut f1 = RecordingFactory::new();
+        let mut r1 = f1.make_renderer();
+        let _ = s_stack.draw(&mut r1, &mut f1);
+        let rec1 = f1.canonical_recording().stream().to_owned();
+        let pos_aura = rec1.find("color=0x80ff0000").expect("aura");
+        let pos_float = rec1.find("color=0xff0000ff").expect("floating");
+        assert!(
+            pos_aura < pos_float,
+            "unpinned translucent base must paint before floating positioned sibling:\n{rec1}"
+        );
+
+        // 2. Non-positioned static siblings: earlier translucent (opacity=0.5) still paints
+        //    and hits AFTER later opaque static sibling (CSS 2.1 Appendix E Step 8 vs Step 3).
+        let mut s_static = Scene::with_size(200.0, 200.0);
+        let mut b2 = NxcbBuilder::new();
+        b2.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(10), PROP_OPACITY, 0.5)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+            .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+            .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xffff_0000)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::MARGIN_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::MARGIN_TOP_KIND + 1, -100.0)
+            .create(22, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_SOLID_COLOR, Some(ObjectRef::Id(22)), None)
+            .set_color(ObjectRef::Id(23), PROP_SOLID_COLOR_VALUE, 0xff00_00ff);
+        s_static.apply_command_buffer(&b2.finish()).expect("static");
+        s_static.advance(0.0);
+
+        let translucent_static = s_static.resolve_ref(ObjectRef::Id(10)).expect("t");
+        assert_eq!(
+            s_static.hit_test(50.0, 50.0),
+            Some(translucent_static),
+            "translucent box must still beat overlapping non-positioned static sibling"
+        );
+        let mut f2 = RecordingFactory::new();
+        let mut r2 = f2.make_renderer();
+        let _ = s_static.draw(&mut r2, &mut f2);
+        let rec2 = f2.canonical_recording().stream().to_owned();
+        let pos_t = rec2.find("color=0x80ff0000").expect("translucent");
+        let pos_s = rec2.find("color=0xff0000ff").expect("static");
+        assert!(
+            pos_s < pos_t,
+            "translucent box must paint after non-positioned static sibling:\n{rec2}"
+        );
+    }
+
+    #[test]
+    fn univ_8753_clipping_container_isolates_positioned_and_translucent_descendants() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use nux_render_api::RecordingFactory;
+
+        // Static overflow-hidden container (height=100) holds a positioned `<stack>`
+        // (height=200 overflowing past y=100) with a translucent child (opacity=0.5) and
+        // an opaque positioned child, followed by a static Footer (y=100..200).
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            // Clipping static viewport (y=0..100)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_Y, 2)
+            // Positioned `<stack>` overflowing to height=200
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                13,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(12)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(13), css_keys::POSITION, 1)
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 200.0)
+            // Translucent absolute child (green)
+            .create(14, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(12)), None)
+            .set_number(ObjectRef::Id(14), PROP_OPACITY, 0.5)
+            .create(
+                15,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(14)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(15), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(15), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(16, TYPE_FILL, Some(ObjectRef::Id(14)), None)
+            .create(17, TYPE_SOLID_COLOR, Some(ObjectRef::Id(16)), None)
+            .set_color(ObjectRef::Id(17), PROP_SOLID_COLOR_VALUE, 0xff00_ff00)
+            // Foreground absolute label (blue)
+            .create(
+                18,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(12)),
+                Some(ObjectRef::Id(14)),
+            )
+            .create(
+                19,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(18)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(19), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(19), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(19), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(19), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(19), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(20, TYPE_FILL, Some(ObjectRef::Id(18)), None)
+            .create(21, TYPE_SOLID_COLOR, Some(ObjectRef::Id(20)), None)
+            .set_color(ObjectRef::Id(21), PROP_SOLID_COLOR_VALUE, 0xff00_00ff)
+            // Footer (y=100..200, red)
+            .create(
+                30,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                31,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(30)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(32, TYPE_FILL, Some(ObjectRef::Id(30)), None)
+            .create(33, TYPE_SOLID_COLOR, Some(ObjectRef::Id(32)), None)
+            .set_color(ObjectRef::Id(33), PROP_SOLID_COLOR_VALUE, 0xffff_0000);
+
+        scene.apply_command_buffer(&b.finish()).expect("clip test");
+        scene.advance(0.0);
+
+        let label = scene.resolve_ref(ObjectRef::Id(18)).expect("label");
+        let footer = scene.resolve_ref(ObjectRef::Id(30)).expect("footer");
+
+        assert_eq!(
+            scene.hit_test(100.0, 50.0),
+            Some(label),
+            "inside clip viewport, foreground label must beat translucent child"
+        );
+        assert_eq!(
+            scene.hit_test(100.0, 150.0),
+            Some(footer),
+            "outside clip viewport, overflowing positioned/translucent children must not steal Footer hits"
+        );
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = scene.draw(&mut renderer, &mut factory);
+        let rec = factory.canonical_recording().stream().to_owned();
+        let clip_start = rec.find("clipPath").expect("clip pushed");
+        let pos_green = rec.find("color=0x8000ff00").expect("translucent child");
+        let pos_blue = rec.find("color=0xff0000ff").expect("label child");
+        let pos_red = rec.find("color=0xffff0000").expect("footer");
+        assert!(
+            clip_start < pos_green && pos_green < pos_blue && pos_blue < pos_red,
+            "clipped positioned & translucent children must stay inside clip before Footer:\n{rec}"
+        );
+    }
+
+    #[test]
+    fn univ_8753_positioned_auto_wrapper_hoists_nonzero_z_index_for_paint_and_hits() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use nux_render_api::RecordingFactory;
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        // WrapperA (position: absolute, z: auto, red) holds NegChild (z=-1, yellow)
+        // and PosChild (z=10, green), followed by SiblingB (position: absolute, z: auto, blue).
+        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+            .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+            .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xffff_0000)
+            // NegChild (z=-1, yellow)
+            .create(14, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                15,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(14)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(15), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(15), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::Z_INDEX, -1.0)
+            .create(16, TYPE_FILL, Some(ObjectRef::Id(14)), None)
+            .create(17, TYPE_SOLID_COLOR, Some(ObjectRef::Id(16)), None)
+            .set_color(ObjectRef::Id(17), PROP_SOLID_COLOR_VALUE, 0xffff_ff00)
+            // PosChild (z=10, green, 100x100)
+            .create(
+                18,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(10)),
+                Some(ObjectRef::Id(14)),
+            )
+            .create(
+                19,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(18)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(19), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(19), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(19), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(19), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(19), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(19), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(19), css_keys::Z_INDEX, 10.0)
+            .create(20, TYPE_FILL, Some(ObjectRef::Id(18)), None)
+            .create(21, TYPE_SOLID_COLOR, Some(ObjectRef::Id(20)), None)
+            .set_color(ObjectRef::Id(21), PROP_SOLID_COLOR_VALUE, 0xff00_ff00)
+            // SiblingB (position: absolute, z: auto, blue)
+            .create(
+                30,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                31,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(30)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(31), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(32, TYPE_FILL, Some(ObjectRef::Id(30)), None)
+            .create(33, TYPE_SOLID_COLOR, Some(ObjectRef::Id(32)), None)
+            .set_color(ObjectRef::Id(33), PROP_SOLID_COLOR_VALUE, 0xff00_00ff);
+
+        scene.apply_command_buffer(&b.finish()).expect("hoist test");
+        scene.advance(0.0);
+
+        let pos_child = scene.resolve_ref(ObjectRef::Id(18)).expect("pos_child");
+        let sibling_b = scene.resolve_ref(ObjectRef::Id(30)).expect("sibling_b");
+        assert_eq!(scene.hit_test(50.0, 50.0), Some(pos_child));
+        assert_eq!(scene.hit_test(150.0, 150.0), Some(sibling_b));
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = scene.draw(&mut renderer, &mut factory);
+        let rec = factory.canonical_recording().stream().to_owned();
+        let pos_yellow = rec.find("color=0xffffff00").expect("z=-1 yellow");
+        let pos_red = rec.find("color=0xffff0000").expect("wrapper red");
+        let pos_blue = rec.find("color=0xff0000ff").expect("sibling blue");
+        let pos_green = rec.find("color=0xff00ff00").expect("z=10 green");
+        assert!(
+            pos_yellow < pos_red && pos_red < pos_blue && pos_blue < pos_green,
+            "expected z=-1 < WrapperA < SiblingB < z=10:\n{rec}"
         );
     }
 
