@@ -1099,6 +1099,37 @@
       ]
     },
     {
+      "name": "NuxPlayerPresentationDrag",
+      "size": 40,
+      "alignment": 8,
+      "fields": [
+        {
+          "name": "struct_size",
+          "offset": 0
+        },
+        {
+          "name": "phase",
+          "offset": 4
+        },
+        {
+          "name": "object",
+          "offset": 8
+        },
+        {
+          "name": "progress",
+          "offset": 24
+        },
+        {
+          "name": "velocity",
+          "offset": 28
+        },
+        {
+          "name": "commit",
+          "offset": 32
+        }
+      ]
+    },
+    {
       "name": "NuxPlayerPress",
       "size": 88,
       "alignment": 8,
@@ -1260,7 +1291,7 @@
     },
     {
       "name": "NuxPlayerStepInfo",
-      "size": 88,
+      "size": 96,
       "alignment": 8,
       "fields": [
         {
@@ -1310,6 +1341,10 @@
         {
           "name": "press_count",
           "offset": 80
+        },
+        {
+          "name": "presentation_drag_count",
+          "offset": 88
         }
       ]
     },
