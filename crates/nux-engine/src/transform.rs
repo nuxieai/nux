@@ -218,6 +218,19 @@ impl TransformTable {
         self.child_transforms.get(&parent).copied()
     }
 
+    /// Returns `true` when `idx` carries a non-identity authored transform
+    /// (`translate`, `rotate`, or `scale`) distinct from layout placement.
+    #[inline]
+    pub fn has_non_identity_transform(&self, idx: NodeIdx) -> bool {
+        let i = idx.as_usize();
+        let x = self.x.get(i).copied().unwrap_or(0.0);
+        let y = self.y.get(i).copied().unwrap_or(0.0);
+        let r = self.rotation.get(i).copied().unwrap_or(0.0);
+        let sx = self.scale_x.get(i).copied().unwrap_or(1.0);
+        let sy = self.scale_y.get(i).copied().unwrap_or(1.0);
+        x != 0.0 || y != 0.0 || r != 0.0 || sx != 1.0 || sy != 1.0
+    }
+
     /// Update only dirty, awake, non-collapsed subtrees using `stack` as scratch
     /// memory (zero per-frame heap allocation).
     ///

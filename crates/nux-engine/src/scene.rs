@@ -1109,7 +1109,9 @@ impl Scene {
         self.scrolls.set_pixel_scale(pixel_ratio);
         let scene3d_changed = self.scene3d.set_pixel_ratio(pixel_ratio);
         let scripts_changed = self.scripts.set_pixel_ratio(pixel_ratio);
-        if scene3d_changed || scripts_changed {
+        let shaders_changed = self.shaders.set_pixel_ratio(pixel_ratio);
+        let draw_order_changed = self.draw_order.set_pixel_ratio(pixel_ratio);
+        if scene3d_changed || scripts_changed || shaders_changed || draw_order_changed {
             self.revision = self.revision.saturating_add(1);
             true
         } else {
@@ -5842,6 +5844,7 @@ impl Scene {
         let _ = self.texts.rebuild_dirty(factory);
         self.draw_order.collect_interleaved_ops(
             &self.tree,
+            &self.transforms,
             &self.layout,
             &self.flights,
             &self.shaders,
@@ -7037,6 +7040,12 @@ impl Scene {
                                 let owner_box = BoxId(self.tree.payload(parent_idx));
                                 self.layout.attach_css_style(owner_box);
                                 self.tree.set_payload(node_id.idx, owner_box.0);
+                                if parent_idx != NodeIdx::ROOT
+                                    && self.tree.kind(parent_idx) == NodeKind::Box
+                                    && self.transforms.has_non_identity_transform(parent_idx)
+                                {
+                                    self.sync_box_stacking_ctx(parent_idx, owner_box);
+                                }
                                 let mut ch = self.tree.first_child(parent_idx);
                                 while ch.is_some() {
                                     if self.tree.kind(ch) == NodeKind::Text {
@@ -7875,6 +7884,7 @@ impl Scene {
                     }
                     if any_node_slept {
                         self.shaders.release_asleep_targets(&self.tree);
+                        self.draw_order.clear_target_pool();
                         if self.scene3d.release_sleeping_targets(&self.tree) {
                             self.drain_scene3d_events_ordered();
                             self.revision = self.revision.saturating_add(1);
@@ -8254,7 +8264,8 @@ impl Scene {
     }
 
     /// Ensure `owner_node` owns a dedicated `StackingCtxId` when CSS `z-index`,
-    /// `fadeOutside`, or `opacity < 1` requires a stacking context, and update its sort key.
+    /// `fadeOutside`, `opacity < 1`, or a non-identity CSS transform requires a
+    /// stacking context, and update its sort key.
     fn sync_box_stacking_ctx(&mut self, owner_node: NodeIdx, owner_box: BoxId) {
         let z_opt = self.layout.z_index(owner_box);
         let fade_outside = self.layout.fade_outside(owner_box);
@@ -8266,7 +8277,9 @@ impl Scene {
             .copied()
             .unwrap_or(1.0)
             < 1.0;
-        let needs_ctx = z_opt.is_some() || fade_outside > 0 || is_translucent;
+        let has_transform = self.layout.has_css_style(owner_box)
+            && self.transforms.has_non_identity_transform(owner_node);
+        let needs_ctx = z_opt.is_some() || fade_outside > 0 || is_translucent || has_transform;
         let z_index = z_opt.unwrap_or(0);
 
         let parent = self.tree.parent(owner_node);
@@ -9072,55 +9085,90 @@ impl Scene {
         let i = idx.as_usize();
         let changed = match (property, value) {
             (PROP_NODE_X | PROP_NODE_X_ALT, BorrowedValue::Number(v)) => {
+                let was_transformed = self.transforms.has_non_identity_transform(idx);
                 if let Some(slot) = self.transforms.x.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                    if self.tree.kind(idx) == NodeKind::Box
+                        && idx != NodeIdx::ROOT
+                        && was_transformed != self.transforms.has_non_identity_transform(idx)
+                    {
+                        self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
+                    }
                     true
                 } else {
                     false
                 }
             }
             (PROP_NODE_Y | PROP_NODE_Y_ALT, BorrowedValue::Number(v)) => {
+                let was_transformed = self.transforms.has_non_identity_transform(idx);
                 if let Some(slot) = self.transforms.y.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                    if self.tree.kind(idx) == NodeKind::Box
+                        && idx != NodeIdx::ROOT
+                        && was_transformed != self.transforms.has_non_identity_transform(idx)
+                    {
+                        self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
+                    }
                     true
                 } else {
                     false
                 }
             }
             (PROP_ROTATION, BorrowedValue::Number(v)) => {
+                let was_transformed = self.transforms.has_non_identity_transform(idx);
                 if let Some(slot) = self.transforms.rotation.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                    if self.tree.kind(idx) == NodeKind::Box
+                        && idx != NodeIdx::ROOT
+                        && was_transformed != self.transforms.has_non_identity_transform(idx)
+                    {
+                        self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
+                    }
                     true
                 } else {
                     false
                 }
             }
             (PROP_SCALE_X, BorrowedValue::Number(v)) => {
+                let was_transformed = self.transforms.has_non_identity_transform(idx);
                 if let Some(slot) = self.transforms.scale_x.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                    if self.tree.kind(idx) == NodeKind::Box
+                        && idx != NodeIdx::ROOT
+                        && was_transformed != self.transforms.has_non_identity_transform(idx)
+                    {
+                        self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
+                    }
                     true
                 } else {
                     false
                 }
             }
             (PROP_SCALE_Y, BorrowedValue::Number(v)) => {
+                let was_transformed = self.transforms.has_non_identity_transform(idx);
                 if let Some(slot) = self.transforms.scale_y.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
+                    if self.tree.kind(idx) == NodeKind::Box
+                        && idx != NodeIdx::ROOT
+                        && was_transformed != self.transforms.has_non_identity_transform(idx)
+                    {
+                        self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
+                    }
                     true
                 } else {
                     false
@@ -16906,6 +16954,7 @@ mod tests {
         let sibling = scene.resolve_ref(ObjectRef::Id(6)).unwrap();
         let ops = scene.draw_order.collect_interleaved_ops(
             &scene.tree,
+            &scene.transforms,
             &scene.layout,
             &scene.flights,
             &scene.shaders,
@@ -19540,12 +19589,43 @@ mod tests {
                 Err(nux_render_api::RenderCanvasError::unsupported())
             }
         }
+        struct SeedHost;
+        impl nux_render_api::DeferredCanvasHost for SeedHost {
+            fn make_content_canvas(
+                &mut self,
+                _width: u32,
+                _height: u32,
+            ) -> Option<nux_render_api::RenderCanvasHandle> {
+                Some(std::rc::Rc::new(std::cell::RefCell::new(Box::new(
+                    DummyCanvas,
+                )
+                    as Box<dyn nux_render_api::RenderCanvas>)))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &nux_render_api::RenderCanvasHandle,
+            ) -> Option<std::rc::Rc<dyn nux_render_api::RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _canvas: nux_render_api::RenderCanvasHandle,
+                _clear_color: nux_render_api::ColorInt,
+            ) -> Option<Box<dyn nux_render_api::Renderer>> {
+                None
+            }
+            fn end_canvas_content(&mut self, _canvas: &nux_render_api::RenderCanvasHandle) {}
+        }
         {
+            let mut seed_host = SeedHost;
+            assert!(
+                scene
+                    .draw_order
+                    .target_pool_mut()
+                    .acquire(&mut seed_host, 32, 32)
+                    .is_some()
+            );
             let fx_entry = scene.shaders.shader_mut(fx_sid).unwrap();
-            fx_entry.effect_canvas = Some(std::rc::Rc::new(std::cell::RefCell::new(Box::new(
-                DummyCanvas,
-            )
-                as Box<dyn nux_render_api::RenderCanvas>)));
             fx_entry
                 .pass_states
                 .insert(0, nux_render_api::ShaderHookSurfaceState::default());
@@ -19554,14 +19634,7 @@ mod tests {
                 .push(nux_render_api::ShaderHookSurfaceState::default());
             fx_entry.dirty = false;
         }
-        assert!(
-            scene
-                .shaders
-                .shader(fx_sid)
-                .unwrap()
-                .effect_canvas
-                .is_some()
-        );
+        assert_eq!(scene.draw_order.target_pool().retained_count(), 1);
         assert!(!scene.shaders.shader(fx_sid).unwrap().pass_states.is_empty());
         assert!(
             !scene
@@ -19578,9 +19651,10 @@ mod tests {
             .apply_command_buffer(&sleep_cmd.finish())
             .expect("sleep box 1");
         let fx_after = scene.shaders.shader(fx_sid).unwrap();
-        assert!(
-            fx_after.effect_canvas.is_none(),
-            "Sleep must release cached effect_canvas GPU targets"
+        assert_eq!(
+            scene.draw_order.target_pool().retained_count(),
+            0,
+            "Sleep must release pooled offscreen GPU targets"
         );
         assert!(
             fx_after.pass_states.is_empty(),
@@ -24241,5 +24315,429 @@ mod tests {
                 .has_active_android_edge()
         );
         assert!(android.scrolls.scroll(a_sid).unwrap().is_moving());
+    }
+
+    #[test]
+    fn phase0_group_opacity_isolation_pools_targets_scales_dpi_and_skips_single_leaf() {
+        use nux_render_api::{
+            DeferredCanvasHost, DeferredCanvasHostHandle, RecordingFactory, RenderCanvas,
+            RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode, RenderImage,
+            RenderImageSizeState,
+        };
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct StubImg(u32, u32, RenderImageSizeState);
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.2
+            }
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(StubImg(self.0, self.1, RenderImageSizeState::default()))
+            }
+            fn image_identity(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+        }
+
+        struct StubCanvas(u32, u32);
+        impl RenderCanvas for StubCanvas {
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(StubImg(self.0, self.1, RenderImageSizeState::default()))
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _clear_color: nux_render_api::ColorInt,
+                _mode: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+
+        struct PoolSpyHost {
+            allocs: Rc<Cell<usize>>,
+            last_dims: Rc<Cell<(u32, u32)>>,
+            inner: RecordingFactory,
+        }
+        impl DeferredCanvasHost for PoolSpyHost {
+            fn make_content_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Option<nux_render_api::RenderCanvasHandle> {
+                self.allocs.set(self.allocs.get() + 1);
+                self.last_dims.set((width, height));
+                Some(Rc::new(RefCell::new(
+                    Box::new(StubCanvas(width, height)) as Box<dyn RenderCanvas>,
+                )))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &nux_render_api::RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _canvas: nux_render_api::RenderCanvasHandle,
+                _clear_color: nux_render_api::ColorInt,
+            ) -> Option<Box<dyn nux_render_api::Renderer>> {
+                Some(Box::new(self.inner.make_renderer()))
+            }
+            fn end_canvas_content(&mut self, _canvas: &nux_render_api::RenderCanvasHandle) {}
+        }
+
+        struct HostFactory {
+            inner: RecordingFactory,
+            host: DeferredCanvasHostHandle,
+        }
+        impl nux_render_api::Factory for HostFactory {
+            fn make_render_buffer(
+                &mut self,
+                ty: nux_render_api::RenderBufferType,
+                flags: nux_render_api::RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn nux_render_api::RenderBuffer> {
+                self.inner.make_render_buffer(ty, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[nux_render_api::ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[nux_render_api::ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                p: nux_render_api::RawPath,
+                fr: nux_render_api::FillRule,
+            ) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+            fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+                Some(Rc::clone(&self.host))
+            }
+        }
+
+        // 1. Single-leaf translucent box must skip offscreen isolation (0 allocs).
+        let mut scene = Scene::with_size(400.0, 400.0);
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_OPACITY, 0.5)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 50.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let allocs = Rc::new(Cell::new(0usize));
+        let last_dims = Rc::new(Cell::new((0u32, 0u32)));
+        let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(PoolSpyHost {
+            allocs: Rc::clone(&allocs),
+            last_dims: Rc::clone(&last_dims),
+            inner: RecordingFactory::new(),
+        }));
+        let mut factory = HostFactory {
+            inner: RecordingFactory::new(),
+            host,
+        };
+        let mut renderer = factory.inner.make_renderer();
+        let stats1 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(stats1.draw.isolations_applied, 0);
+        assert_eq!(allocs.get(), 0, "single-leaf translucent box must skip capture");
+
+        // 2. Adding a child painted box triggers group-opacity isolation, DPI scaling (3x),
+        // and reuses the pooled canvas on frame 2 with zero extra allocations.
+        let mut b2 = NxcbBuilder::new();
+        b2.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 60.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 30.0)
+            .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+            .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+            .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xFF00_FF00);
+        scene.apply_command_buffer(&b2.finish()).expect("apply child");
+        scene.set_pixel_ratio(3.0);
+        scene.advance(0.0);
+
+        let stats2 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(stats2.draw.isolations_applied, 1);
+        assert_eq!(allocs.get(), 1);
+        assert_eq!(last_dims.get(), (300, 150), "isolation capture must scale by 3x DPR");
+
+        let stats3 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(stats3.draw.isolations_applied, 1);
+        assert_eq!(allocs.get(), 1, "frame 2 must reuse pooled canvas without reallocating");
+    }
+
+    #[test]
+    fn phase0_transform_creates_and_retires_stacking_context_univ_8770() {
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        let n1 = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        assert!(!scene.tree.flags(n1).contains(NodeFlags::IS_STACKING_CTX));
+
+        // Non-zero rotation creates a stacking context.
+        let mut b_rot = NxcbBuilder::new();
+        b_rot.set_number(ObjectRef::Id(1), PROP_ROTATION, 0.25);
+        scene.apply_command_buffer(&b_rot.finish()).expect("rotate");
+        assert!(scene.tree.flags(n1).contains(NodeFlags::IS_STACKING_CTX));
+
+        // Returning to identity retires the stacking context.
+        let mut b_id = NxcbBuilder::new();
+        b_id.set_number(ObjectRef::Id(1), PROP_ROTATION, 0.0);
+        scene.apply_command_buffer(&b_id.finish()).expect("reset");
+        assert!(!scene.tree.flags(n1).contains(NodeFlags::IS_STACKING_CTX));
+    }
+
+    #[test]
+    fn phase0_unclipped_shape_inside_translucent_box_computes_bounds_and_isolates() {
+        use nux_render_api::{
+            DeferredCanvasHost, DeferredCanvasHostHandle, RecordingFactory, RenderCanvas,
+            RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode, RenderImage,
+            RenderImageSizeState,
+        };
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct StubImg(u32, u32, RenderImageSizeState);
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.2
+            }
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(StubImg(self.0, self.1, RenderImageSizeState::default()))
+            }
+            fn image_identity(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+        }
+        struct StubCanvas(u32, u32);
+        impl RenderCanvas for StubCanvas {
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(StubImg(self.0, self.1, RenderImageSizeState::default()))
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _clear_color: nux_render_api::ColorInt,
+                _mode: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+        struct SpyHost {
+            last_dims: Rc<Cell<(u32, u32)>>,
+            inner: RecordingFactory,
+        }
+        impl DeferredCanvasHost for SpyHost {
+            fn make_content_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Option<nux_render_api::RenderCanvasHandle> {
+                self.last_dims.set((width, height));
+                Some(Rc::new(RefCell::new(
+                    Box::new(StubCanvas(width, height)) as Box<dyn RenderCanvas>,
+                )))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &nux_render_api::RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _canvas: nux_render_api::RenderCanvasHandle,
+                _clear_color: nux_render_api::ColorInt,
+            ) -> Option<Box<dyn nux_render_api::Renderer>> {
+                Some(Box::new(self.inner.make_renderer()))
+            }
+            fn end_canvas_content(&mut self, _canvas: &nux_render_api::RenderCanvasHandle) {}
+        }
+        struct SpyFactory {
+            inner: RecordingFactory,
+            host: DeferredCanvasHostHandle,
+        }
+        impl nux_render_api::Factory for SpyFactory {
+            fn make_render_buffer(
+                &mut self,
+                ty: nux_render_api::RenderBufferType,
+                flags: nux_render_api::RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn nux_render_api::RenderBuffer> {
+                self.inner.make_render_buffer(ty, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[nux_render_api::ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[nux_render_api::ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                p: nux_render_api::RawPath,
+                fr: nux_render_api::FillRule,
+            ) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+            fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+                Some(Rc::clone(&self.host))
+            }
+        }
+
+        // Translucent box (80x60) containing own fill + unclipped vector Rectangle (120x90 centered at 60,45 -> 0..120 x 0..90).
+        use crate::shape::{
+            PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_RECTANGLE,
+            TYPE_SHAPE, TYPE_SOLID_COLOR,
+        };
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_OPACITY, 0.5)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 60.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            .create(10, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(10), PROP_NODE_X, 60.0)
+            .set_number(ObjectRef::Id(10), PROP_NODE_Y, 45.0)
+            .create(11, TYPE_RECTANGLE, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(11), PROP_PATH_WIDTH, 120.0)
+            .set_number(ObjectRef::Id(11), PROP_PATH_HEIGHT, 90.0)
+            .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+            .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+            .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xFF00_00FF);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let last_dims = Rc::new(Cell::new((0u32, 0u32)));
+        let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(SpyHost {
+            last_dims: Rc::clone(&last_dims),
+            inner: RecordingFactory::new(),
+        }));
+        let mut factory = SpyFactory {
+            inner: RecordingFactory::new(),
+            host,
+        };
+        let mut renderer = factory.inner.make_renderer();
+        let stats = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(
+            stats.draw.isolations_applied, 1,
+            "unclipped NodeKind::Shape must no longer silently bypass isolation capture"
+        );
+        assert_eq!(
+            last_dims.get(),
+            (120, 90),
+            "capture bounds must expand to include unclipped Shape geometry"
+        );
     }
 }
