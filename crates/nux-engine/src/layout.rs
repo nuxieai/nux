@@ -1055,7 +1055,10 @@ impl LayoutTable {
         }
     }
 
-    /// Retire a `Text` or `Image` Taffy leaf node.
+    /// Retire a `Text`, `Image`, `Video`, or `ScriptedLayout` Taffy leaf node
+    /// and clear its cached solved rect so a later recycled `NodeIdx` (e.g.
+    /// `ScriptedDrawable`, `ShaderDrawable`, `Model3d`, `Scene3d`) never inherits
+    /// stale leaf dimensions.
     pub fn retire_leaf(&mut self, node: NodeIdx) {
         let ni = node.as_usize();
         if let Some(slot) = self.leaf_taffy.get_mut(ni)
@@ -1063,6 +1066,9 @@ impl LayoutTable {
         {
             let _ = self.taffy.remove(tid);
             self.layout_dirty = true;
+        }
+        if let Some(rect) = self.leaf_solved_rect.get_mut(ni) {
+            *rect = LayoutRect::default();
         }
     }
 
