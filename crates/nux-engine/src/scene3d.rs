@@ -36,7 +36,7 @@ use nux_render_api::{
     SCENE3D_SHADOW_UBO_BYTE_SIZE, SCENE3D_UBO_BYTE_SIZE, Scene3dAssetUpload, Scene3dGeometryRef,
     Scene3dBlendMode, Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw, Scene3dPassParams,
     Scene3dSurfaceState, ShaderHookKind, ShaderHookTextureBinding, ShaderUniformValue,
-    SharedModel3dAssetCache, estimate_scene3d_target_bytes,
+    SharedModel3dAssetCache, estimate_scene3d_target_bytes_with_samples,
     material3d_artifact_supports_instancing,
 };
 
@@ -966,13 +966,15 @@ impl Scene3dWorld {
     pub fn material_renderable_with_gpu(
         &self,
         h: Material3dHandle,
-        gpu: Option<&Scene3dGpuCache>,
+        gpu: Option<(&Scene3dGpuCache, u32)>,
     ) -> bool {
         if !self.material_renderable(h) {
             return false;
         }
         let m = &self.materials[h.slot as usize];
-        gpu.is_none_or(|g| !g.is_custom_material_failed(m.shader_asset_id))
+        gpu.is_none_or(|(g, samples)| {
+            !g.is_custom_material_failed_for_samples(m.shader_asset_id, samples)
+        })
     }
 
     /// Returns `true` iff `h` is renderable for an instanced batch (`InstanceBatch3D`),
@@ -982,15 +984,16 @@ impl Scene3dWorld {
     pub fn material_renderable_instanced_with_gpu(
         &self,
         h: Material3dHandle,
-        gpu: Option<&Scene3dGpuCache>,
+        gpu: Option<(&Scene3dGpuCache, u32)>,
     ) -> bool {
         if !self.material_renderable_with_gpu(h, gpu) {
             return false;
         }
         let m = &self.materials[h.slot as usize];
         m.supports_instancing
-            && gpu.is_none_or(|g| {
-                g.custom_material_supports_instancing(m.shader_asset_id) != Some(false)
+            && gpu.is_none_or(|(g, samples)| {
+                g.custom_material_supports_instancing_for_samples(m.shader_asset_id, samples)
+                    != Some(false)
             })
     }
 
@@ -2793,7 +2796,7 @@ impl Scene3dWorld {
 
     pub(crate) fn has_time_dependent_material_with_gpu(
         &self,
-        gpu: Option<&Scene3dGpuCache>,
+        gpu: Option<(&Scene3dGpuCache, u32)>,
     ) -> bool {
         if !self.materials.iter().any(|m| m.alive && m.uses_time) {
             return false;
@@ -6284,8 +6287,12 @@ impl Scene3dTable {
 
                 if !failed_this_tick && time_scale > 0.0 {
                     let w = self.entries[i].world.borrow();
+                    let surface_gpu = self.entries[i]
+                        .surface
+                        .last_sample_count()
+                        .map(|s| (&self.gpu, s));
                     if w.has_playing_clips()
-                        || w.has_time_dependent_material_with_gpu(Some(&self.gpu))
+                        || w.has_time_dependent_material_with_gpu(surface_gpu)
                     {
                         wants_time = true;
                         drop(w);
@@ -6340,8 +6347,9 @@ impl Scene3dTable {
         }
         if e.time_scale > 0.0 {
             let w = e.world.borrow();
+            let surface_gpu = e.surface.last_sample_count().map(|s| (&self.gpu, s));
             return w.has_playing_clips()
-                || w.has_time_dependent_material_with_gpu(Some(&self.gpu));
+                || w.has_time_dependent_material_with_gpu(surface_gpu);
         }
         false
     }
@@ -6404,6 +6412,10 @@ impl Scene3dTable {
         // Reuse cached offscreen frame when clean, dimensions match, AND no
         // rendered video texture delivered a new decoded frame (checked by both
         // image identity and monotonic frame revision for recycled texture rings)!
+        let msaa_capabilities_changed = e
+            .surface
+            .last_confirmed_max_samples()
+            .is_some_and(|prev| prev != self.gpu.confirmed_max_samples(factory));
         {
             let w = e.world.borrow();
             let video_frame_changed =
@@ -6418,6 +6430,7 @@ impl Scene3dTable {
                     });
             if !w.dirty_render
                 && !video_frame_changed
+                && !msaa_capabilities_changed
                 && let Some(canvas) = e.surface.current_canvas()
             {
                 let img = canvas.borrow().render_image();
@@ -6442,13 +6455,70 @@ impl Scene3dTable {
         let world_rc = Rc::clone(&self.entries[id.as_usize()].world);
         world_rc.borrow_mut().update_world_transforms();
 
-        // Pre-compile any referenced custom Material3D shaders on the active GPU
-        // backend BEFORE preparing draw packets so compilation failures and missing
-        // `vs_main_instanced` entry points fall back to PBR prior to computing
-        // alpha mode, culling, UBOs, and directional shadow eligibility.
-        {
+        // Reserve 2 MiB headroom for draw UBOs, contact shadows, and dynamic streams
+        // when deciding whether 4x MSAA fits inside the 64 MiB per-scene GPU budget.
+        const SCENE3D_MSAA_DYNAMIC_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
+
+        // Compute static scene buffer footprint (referenced procedural meshes + active
+        // batch instance buffers) and choose the frame's MSAA sample count ONCE BEFORE
+        // compiling custom Material3D shaders or assembling draw packets.
+        let (procedural_mesh_bytes, active_instance_bytes, sample_count) = {
             let reg = self.registry.borrow();
             let w = world_rc.borrow();
+            let mut proc_mesh_seen = vec![false; w.meshes.len()];
+            let mut procedural_mesh_bytes: u64 = 0;
+            for i in 0..w.alive.len() {
+                if w.alive[i]
+                    && w.visible[i]
+                    && let EntityGeometrySource::Mesh(mh) = w.source[i]
+                    && w.mesh_alive(mh)
+                {
+                    let slot = mh.slot as usize;
+                    if !proc_mesh_seen[slot] {
+                        proc_mesh_seen[slot] = true;
+                        let m = &w.meshes[slot];
+                        procedural_mesh_bytes = procedural_mesh_bytes
+                            .saturating_add(m.vertex_bytes.len() as u64)
+                            .saturating_add(m.index_bytes.len() as u64);
+                    }
+                }
+            }
+            for b in &w.batches {
+                if b.alive
+                    && b.visible
+                    && b.active_count > 0
+                    && let EntityGeometrySource::Mesh(mh) = b.source
+                    && w.mesh_alive(mh)
+                {
+                    let slot = mh.slot as usize;
+                    if !proc_mesh_seen[slot] {
+                        proc_mesh_seen[slot] = true;
+                        let m = &w.meshes[slot];
+                        procedural_mesh_bytes = procedural_mesh_bytes
+                            .saturating_add(m.vertex_bytes.len() as u64)
+                            .saturating_add(m.index_bytes.len() as u64);
+                    }
+                }
+            }
+            let active_instance_bytes: u64 = w
+                .batches
+                .iter()
+                .filter(|b| b.alive && b.visible && b.active_count > 0)
+                .fold(0u64, |acc, b| {
+                    acc.saturating_add(
+                        (b.active_count as u64) * u64::from(SCENE3D_INSTANCE_STRIDE),
+                    )
+                });
+            let reserved_bytes = procedural_mesh_bytes
+                .saturating_add(active_instance_bytes)
+                .saturating_add(SCENE3D_MSAA_DYNAMIC_HEADROOM_BYTES);
+            let sample_count = self.gpu.select_sample_count(
+                factory,
+                pixel_w,
+                pixel_h,
+                w.shadow_mode == Scene3dShadowMode::Directional,
+                reserved_bytes,
+            );
             let mut mat_ids: Vec<u32> = Vec::new();
             let mut mat_specs: Vec<(
                 u32,
@@ -6470,9 +6540,14 @@ impl Scene3dTable {
                 }
             }
             if !mat_specs.is_empty() {
-                self.gpu.prepare_custom_materials(factory, &mat_specs);
+                self.gpu.prepare_custom_materials_for_samples(
+                    factory,
+                    &mat_specs,
+                    sample_count,
+                );
             }
-        }
+            (procedural_mesh_bytes, active_instance_bytes, sample_count)
+        };
 
         // Build draw packet snapshot cleanly.
         let reg = self.registry.borrow();
@@ -6591,49 +6666,12 @@ impl Scene3dTable {
         // referenced procedural mesh buffers, and base active instance buffers so deformed
         // glTF streams, sorted/split instance buffers, and contact-shadow streams stay
         // strictly inside 64 MiB.
-        let target_bytes = estimate_scene3d_target_bytes(pixel_w, pixel_h, use_directional_shadow);
-        let mut proc_mesh_seen = vec![false; w.meshes.len()];
-        let mut procedural_mesh_bytes: u64 = 0;
-        for i in 0..w.alive.len() {
-            if w.alive[i]
-                && w.visible[i]
-                && let EntityGeometrySource::Mesh(mh) = w.source[i]
-                && w.mesh_alive(mh)
-            {
-                let slot = mh.slot as usize;
-                if !proc_mesh_seen[slot] {
-                    proc_mesh_seen[slot] = true;
-                    let m = &w.meshes[slot];
-                    procedural_mesh_bytes = procedural_mesh_bytes
-                        .saturating_add(m.vertex_bytes.len() as u64)
-                        .saturating_add(m.index_bytes.len() as u64);
-                }
-            }
-        }
-        for b in &w.batches {
-            if b.alive
-                && b.visible
-                && b.active_count > 0
-                && let EntityGeometrySource::Mesh(mh) = b.source
-                && w.mesh_alive(mh)
-            {
-                let slot = mh.slot as usize;
-                if !proc_mesh_seen[slot] {
-                    proc_mesh_seen[slot] = true;
-                    let m = &w.meshes[slot];
-                    procedural_mesh_bytes = procedural_mesh_bytes
-                        .saturating_add(m.vertex_bytes.len() as u64)
-                        .saturating_add(m.index_bytes.len() as u64);
-                }
-            }
-        }
-        let active_instance_bytes: u64 = w
-            .batches
-            .iter()
-            .filter(|b| b.alive && b.visible && b.active_count > 0)
-            .fold(0u64, |acc, b| {
-                acc.saturating_add((b.active_count as u64) * u64::from(SCENE3D_INSTANCE_STRIDE))
-            });
+        let target_bytes = estimate_scene3d_target_bytes_with_samples(
+            pixel_w,
+            pixel_h,
+            use_directional_shadow,
+            sample_count,
+        );
         let mut remaining_extra_bytes = MAX_SCENE3D_AGGREGATE_GPU_BYTES
             .saturating_sub(target_bytes)
             .saturating_sub(procedural_mesh_bytes)
@@ -6718,7 +6756,7 @@ impl Scene3dTable {
                 EntityGeometrySource::Mesh(mh) if w.mesh_alive(mh) => {
                     let mesh_slot = mh.slot as usize;
                     let mat_slot = w.default_material[i]
-                        .filter(|&m| w.material_renderable_with_gpu(m, Some(&self.gpu)))
+                        .filter(|&m| w.material_renderable_with_gpu(m, Some((&self.gpu, sample_count))))
                         .map(|m| m.slot as usize);
                     let (alpha_mode, double_sided, alpha_cutoff) =
                         resolve_material_flags(&w, mat_slot, 0, false, 0.5);
@@ -6886,10 +6924,10 @@ impl Scene3dTable {
                             .or_else(|| asset.model.materials.is_empty().then_some(0));
                         let mat_slot = effective_slot_idx
                             .and_then(|mi| w.slot_materials[i].get(&mi).copied())
-                            .filter(|&m| w.material_renderable_with_gpu(m, Some(&self.gpu)))
+                            .filter(|&m| w.material_renderable_with_gpu(m, Some((&self.gpu, sample_count))))
                             .or_else(|| {
                                 w.default_material[i]
-                                    .filter(|&m| w.material_renderable_with_gpu(m, Some(&self.gpu)))
+                                    .filter(|&m| w.material_renderable_with_gpu(m, Some((&self.gpu, sample_count))))
                             })
                             .map(|m| m.slot as usize);
                         let (alpha_mode, double_sided, alpha_cutoff) = resolve_material_flags(
@@ -7439,7 +7477,7 @@ impl Scene3dTable {
             // pipeline `Scene3dGpuCache::execute_pass` actually executes.
             let mat_slot = b
                 .material
-                .filter(|&m| w.material_renderable_instanced_with_gpu(m, Some(&self.gpu)))
+                .filter(|&m| w.material_renderable_instanced_with_gpu(m, Some((&self.gpu, sample_count))))
                 .map(|m| m.slot as usize);
             let (lmin, lmax) = batch_source_local_bounds(&w, &reg, b.source);
             let batch_center = [
@@ -8337,6 +8375,7 @@ impl Scene3dTable {
             clear_color,
             directional_shadow: use_directional_shadow,
             contact_shadow_image,
+            sample_count,
         };
 
         let (rendered, err) = match self.gpu.execute_pass(

@@ -32,6 +32,11 @@ use sha2::{Digest, Sha256};
 
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
 use crate::model3d_runner::{
+    ore_confirmed_max_samples,
+    ensure_msaa_color_target,
+    ensure_depth_target_msaa,
+    RetainedMsaaColorTarget,
+    MODEL3D_MSAA_SAMPLES,
     MAX_SHARED_MODEL3D_GPU_CACHE_BYTES, Model3dAddressMode, Model3dFilterMode, Model3dImageData,
     Model3dMeshPrimitiveData, Model3dSamplerSpec, Model3dTextureData, RetainedDepthTarget,
     SharedModel3dAssetCache, UploadedModelAsset, UploadedModelTexture, UploadedPrimitive,
@@ -208,6 +213,9 @@ pub struct Scene3dPassParams<'a> {
     pub clear_color: [f32; 4],
     pub directional_shadow: bool,
     pub contact_shadow_image: Option<Model3dImageData<'a>>,
+    /// Requested hardware MSAA sample count (`1` or `4`), clamped to the device's
+    /// confirmed `maxSamples` capability.
+    pub sample_count: u32,
 }
 
 /// Returns `true` if `artifact_bytes` decodes as a valid shader artifact that
@@ -237,17 +245,64 @@ pub fn material3d_artifact_supports_instancing(
 }
 
 /// Estimates aggregate render-target GPU bytes for a `<scene3d>` surface.
+/// Preferred hardware MSAA sample count for `<scene3d>` main passes when
+/// supported by the active ORE device and within the 64 MiB per-scene GPU budget.
+pub const SCENE3D_MSAA_SAMPLES: u32 = MODEL3D_MSAA_SAMPLES;
+
 pub fn estimate_scene3d_target_bytes(width: u32, height: u32, directional_shadow: bool) -> u64 {
-    let w = u64::from(width);
-    let h = u64::from(height);
-    let color_and_depth = w.saturating_mul(h).saturating_mul(8);
-    let shadow = if directional_shadow {
-        let s = u64::from(SCENE3D_SHADOW_MAP_SIZE);
-        s.saturating_mul(s).saturating_mul(8)
+    estimate_scene3d_target_bytes_with_samples(width, height, directional_shadow, 1)
+}
+
+pub fn estimate_scene3d_target_bytes_with_samples(
+    width: u32,
+    height: u32,
+    directional_shadow: bool,
+    sample_count: u32,
+) -> u64 {
+    let samples = u64::from(sample_count.max(1));
+    let px = u64::from(width.min(MAX_SCENE3D_TARGET_DIMENSION))
+        .saturating_mul(u64::from(height.min(MAX_SCENE3D_TARGET_DIMENSION)));
+    // Single-sample resolved RGBA8 color (4 bytes/px) + optional MSAA RGBA8 color
+    // (4*samples bytes/px when samples > 1) + D32F depth (4*samples bytes/px).
+    let color_bytes = if samples > 1 {
+        px.saturating_mul(4u64.saturating_mul(samples.saturating_add(1)))
+    } else {
+        px.saturating_mul(4)
+    };
+    let depth_bytes = px.saturating_mul(4u64.saturating_mul(samples));
+    let main_bytes = color_bytes.saturating_add(depth_bytes);
+    let shadow_bytes = if directional_shadow {
+        let spx =
+            u64::from(SCENE3D_SHADOW_MAP_SIZE).saturating_mul(u64::from(SCENE3D_SHADOW_MAP_SIZE));
+        // Shadow RGBA8 depth-pack color (4 bytes) + D32F depth (4 bytes) = 8 bytes/px.
+        spx.saturating_mul(8)
     } else {
         0
     };
-    color_and_depth.saturating_add(shadow)
+    main_bytes.saturating_add(shadow_bytes)
+}
+
+fn select_scene3d_sample_count(
+    max_samples: u32,
+    width: u32,
+    height: u32,
+    directional_shadow: bool,
+    reserved_non_target_bytes: u64,
+) -> u32 {
+    if max_samples >= SCENE3D_MSAA_SAMPLES {
+        let target_bytes_msaa = estimate_scene3d_target_bytes_with_samples(
+            width,
+            height,
+            directional_shadow,
+            SCENE3D_MSAA_SAMPLES,
+        );
+        if target_bytes_msaa.saturating_add(reserved_non_target_bytes)
+            <= MAX_SCENE3D_AGGREGATE_GPU_BYTES
+        {
+            return SCENE3D_MSAA_SAMPLES;
+        }
+    }
+    1
 }
 
 struct UploadedProceduralMesh {
@@ -267,6 +322,7 @@ struct PipelineVariantSet {
     fs_mod: AnyResourceHandle,
     fs_entry: String,
     format: TextureFormat,
+    sample_count: u32,
     instanced: bool,
     label: String,
     opaque_ccw: AnyResourceHandle,
@@ -313,6 +369,7 @@ impl PipelineVariantSet {
             &self.group0_layout,
             self.group1_layout.as_ref(),
             self.format,
+            self.sample_count,
             self.instanced,
             &self.label,
             Scene3dBlendMode::Additive,
@@ -419,6 +476,7 @@ struct RetainedShadowColorTarget {
 #[derive(Default)]
 pub struct Scene3dSurfaceState {
     color: Option<RetainedTarget>,
+    msaa_color: Option<RetainedMsaaColorTarget>,
     depth: Option<RetainedDepthTarget>,
     shadow_color: Option<RetainedShadowColorTarget>,
     shadow_depth: Option<RetainedDepthTarget>,
@@ -429,11 +487,25 @@ pub struct Scene3dSurfaceState {
     dynamic_vbs: Vec<Option<(AnyResourceHandle, u32)>>,
     instance_vbs: Vec<Option<(AnyResourceHandle, u32)>>,
     cached_instance_vbs: HashMap<u64, (AnyResourceHandle, u32, u64)>,
+    last_sample_count: Option<u32>,
+    last_confirmed_max_samples: Option<u32>,
 }
 
 impl Scene3dSurfaceState {
     pub fn current_canvas(&self) -> Option<&RenderCanvasHandle> {
         self.color.as_ref().map(|t| &t.canvas)
+    }
+
+    /// Returns the MSAA sample count used by the most recent completed GPU pass
+    /// on this surface, or `None` before the first render / after `release_targets()`.
+    pub fn last_sample_count(&self) -> Option<u32> {
+        self.last_sample_count
+    }
+
+    /// Returns the ORE device's confirmed `maxSamples` capability observed when the
+    /// most recent GPU pass completed on this surface.
+    pub fn last_confirmed_max_samples(&self) -> Option<u32> {
+        self.last_confirmed_max_samples
     }
 
     /// Evicts a single retained procedural mesh buffer pair from this surface.
@@ -457,6 +529,7 @@ impl Scene3dSurfaceState {
     /// Releases all GPU render targets and dynamic scratch buffers (e.g. on `Sleep`).
     pub fn release_targets(&mut self) {
         self.color = None;
+        self.msaa_color = None;
         self.depth = None;
         self.shadow_color = None;
         self.shadow_depth = None;
@@ -467,6 +540,8 @@ impl Scene3dSurfaceState {
         self.dynamic_vbs.clear();
         self.instance_vbs.clear();
         self.cached_instance_vbs.clear();
+        self.last_sample_count = None;
+        self.last_confirmed_max_samples = None;
     }
 }
 
@@ -474,10 +549,10 @@ impl Scene3dSurfaceState {
 /// for all `<scene3d>` instances owned by a scene.
 #[derive(Default)]
 pub struct Scene3dGpuCache {
-    pbr_pipelines: Option<CompiledScene3dPipelines>,
+    pbr_pipelines: HashMap<u32, CompiledScene3dPipelines>,
     shadow_pipelines: Option<CompiledShadowPipelines>,
-    custom_materials: HashMap<u32, CompiledScene3dPipelines>,
-    failed_custom_materials: HashSet<u32>,
+    custom_materials: HashMap<(u32, u32), CompiledScene3dPipelines>,
+    failed_custom_materials: HashSet<(u32, u32)>,
     uploaded_assets: SharedModel3dAssetCache,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
@@ -518,34 +593,64 @@ impl Scene3dGpuCache {
     }
 
     pub fn invalidate_shader_asset(&mut self, asset_id: u32) {
-        self.custom_materials.remove(&asset_id);
-        self.failed_custom_materials.remove(&asset_id);
+        self.custom_materials.retain(|&(id, _), _| id != asset_id);
+        self.failed_custom_materials.retain(|&(id, _)| id != asset_id);
+    }
+
+    /// Returns the active ORE device's confirmed maximum MSAA sample count (`1` when
+    /// running headless or before a deferred context binds to a device).
+    pub fn confirmed_max_samples(&self, factory: &mut dyn Factory) -> u32 {
+        let Some(ore) = factory.ore() else {
+            return 1;
+        };
+        ore_confirmed_max_samples(&*ore.borrow())
+    }
+
+    /// Selects the MSAA sample count (`4` or `1`) for `(width, height, directional_shadow)`
+    /// given `reserved_non_target_bytes`, respecting both confirmed device capabilities
+    /// and the 64 MiB per-scene GPU budget.
+    pub fn select_sample_count(
+        &self,
+        factory: &mut dyn Factory,
+        width: u32,
+        height: u32,
+        directional_shadow: bool,
+        reserved_non_target_bytes: u64,
+    ) -> u32 {
+        let max_samples = self.confirmed_max_samples(factory);
+        let w = width.min(MAX_SCENE3D_TARGET_DIMENSION);
+        let h = height.min(MAX_SCENE3D_TARGET_DIMENSION);
+        select_scene3d_sample_count(max_samples, w, h, directional_shadow, reserved_non_target_bytes)
     }
 
     /// Returns `true` if custom material `asset_id` permanently failed GPU
-    /// pipeline compilation and fell back to the static built-in PBR pipeline.
-    pub fn is_custom_material_failed(&self, asset_id: u32) -> bool {
-        self.failed_custom_materials.contains(&asset_id)
+    /// pipeline compilation for `sample_count`.
+    pub fn is_custom_material_failed_for_samples(&self, asset_id: u32, sample_count: u32) -> bool {
+        self.failed_custom_materials
+            .contains(&(asset_id, sample_count.max(1)))
     }
 
     /// Returns whether compiled custom material `asset_id` has an instanced
     /// pipeline (`Some(true)`), lacks one and falls back to static PBR (`Some(false)`),
-    /// or has not yet been compiled on GPU (`None`).
-    pub fn custom_material_supports_instancing(&self, asset_id: u32) -> Option<bool> {
+    /// or has not yet been compiled on GPU (`None`) for `sample_count`.
+    pub fn custom_material_supports_instancing_for_samples(
+        &self,
+        asset_id: u32,
+        sample_count: u32,
+    ) -> Option<bool> {
         self.custom_materials
-            .get(&asset_id)
+            .get(&(asset_id, sample_count.max(1)))
             .map(|p| p.instanced.is_some())
     }
 
     /// Pre-compile any uncompiled custom `Material3d` shaders referenced by the
-    /// upcoming frame on the active ORE backend BEFORE `Scene3dTable::draw_scene3d`
-    /// prepares draw packets so compilation failures and missing `vs_main_instanced`
-    /// entry points fall back to PBR prior to computing alpha mode, culling, UBOs,
-    /// and directional shadow eligibility.
-    pub fn prepare_custom_materials(
+    /// upcoming frame for `sample_count` on the active ORE backend BEFORE
+    /// `Scene3dTable::draw_scene3d` prepares draw packets.
+    pub fn prepare_custom_materials_for_samples(
         &mut self,
         factory: &mut dyn Factory,
         materials: &[(u32, &[u8], Option<&GpuCanvasShaderProvenance>)],
+        sample_count: u32,
     ) {
         if materials.is_empty() {
             return;
@@ -553,16 +658,23 @@ impl Scene3dGpuCache {
         let Some(ore) = factory.ore() else {
             return;
         };
-        let (profile, target_format) = {
+        let (profile, target_format, max_samples) = {
             let ctx = ore.borrow();
             (
                 profile_for_target(ctx.shaderTarget()),
                 ctx.canvasTargetFormat(),
+                ore_confirmed_max_samples(&*ctx),
             )
         };
+        let samples = if sample_count >= SCENE3D_MSAA_SAMPLES && max_samples >= SCENE3D_MSAA_SAMPLES {
+            SCENE3D_MSAA_SAMPLES
+        } else {
+            1
+        };
         for &(asset_id, artifact_bytes, provenance) in materials {
-            if !self.custom_materials.contains_key(&asset_id)
-                && !self.failed_custom_materials.contains(&asset_id)
+            let key = (asset_id, samples);
+            if !self.custom_materials.contains_key(&key)
+                && !self.failed_custom_materials.contains(&key)
             {
                 match compile_custom_material_pipelines(
                     &ore,
@@ -571,12 +683,13 @@ impl Scene3dGpuCache {
                     provenance.cloned(),
                     profile,
                     target_format,
+                    samples,
                 ) {
                     Ok(compiled) => {
-                        self.custom_materials.insert(asset_id, compiled);
+                        self.custom_materials.insert(key, compiled);
                     }
                     Err(_) => {
-                        self.failed_custom_materials.insert(asset_id);
+                        self.failed_custom_materials.insert(key);
                     }
                 }
             }
@@ -584,7 +697,7 @@ impl Scene3dGpuCache {
     }
 
     pub fn clear(&mut self) {
-        self.pbr_pipelines = None;
+        self.pbr_pipelines.clear();
         self.shadow_pipelines = None;
         self.custom_materials.clear();
         self.failed_custom_materials.clear();
@@ -632,7 +745,16 @@ impl Scene3dGpuCache {
             state.shadow_ubos.clear();
         }
 
-        let target_bytes = estimate_scene3d_target_bytes(width, height, want_shadow);
+        let confirmed_max_samples = ore_confirmed_max_samples(&*ore.borrow());
+        let sample_count = if params.sample_count >= SCENE3D_MSAA_SAMPLES
+            && confirmed_max_samples >= SCENE3D_MSAA_SAMPLES
+        {
+            SCENE3D_MSAA_SAMPLES
+        } else {
+            1
+        };
+        let target_bytes =
+            estimate_scene3d_target_bytes_with_samples(width, height, want_shadow, sample_count);
         if target_bytes > MAX_SCENE3D_AGGREGATE_GPU_BYTES {
             return Err(format!(
                 "scene3d render targets ({target_bytes} bytes) exceed 64 MiB GPU budget"
@@ -977,13 +1099,15 @@ impl Scene3dGpuCache {
             )
         };
 
-        if self.pbr_pipelines.is_none() {
-            self.pbr_pipelines = Some(compile_scene3d_pbr_pipelines(
+        if !self.pbr_pipelines.contains_key(&sample_count) {
+            let compiled = compile_scene3d_pbr_pipelines(
                 &ore,
                 params.pbr_shader_rstb,
                 profile,
                 target_format,
-            )?);
+                sample_count,
+            )?;
+            self.pbr_pipelines.insert(sample_count, compiled);
         }
 
         if want_shadow && self.shadow_pipelines.is_none() {
@@ -997,23 +1121,26 @@ impl Scene3dGpuCache {
         // Compile any referenced custom Material3D shaders (gracefully falling
         // back to built-in PBR if an untrusted/corrupted artifact fails).
         for draw in params.draws {
-            if let Some(ref mat) = draw.custom_material
-                && !self.custom_materials.contains_key(&mat.asset_id)
-                && !self.failed_custom_materials.contains(&mat.asset_id)
-            {
-                match compile_custom_material_pipelines(
-                    &ore,
-                    mat.asset_id,
-                    mat.artifact_bytes,
-                    mat.provenance.clone(),
-                    profile,
-                    target_format,
-                ) {
-                    Ok(compiled) => {
-                        self.custom_materials.insert(mat.asset_id, compiled);
-                    }
-                    Err(_) => {
-                        self.failed_custom_materials.insert(mat.asset_id);
+            if let Some(ref mat) = draw.custom_material {
+                let key = (mat.asset_id, sample_count);
+                if !self.custom_materials.contains_key(&key)
+                    && !self.failed_custom_materials.contains(&key)
+                {
+                    match compile_custom_material_pipelines(
+                        &ore,
+                        mat.asset_id,
+                        mat.artifact_bytes,
+                        mat.provenance.clone(),
+                        profile,
+                        target_format,
+                        sample_count,
+                    ) {
+                        Ok(compiled) => {
+                            self.custom_materials.insert(key, compiled);
+                        }
+                        Err(_) => {
+                            self.failed_custom_materials.insert(key);
+                        }
                     }
                 }
             }
@@ -1024,7 +1151,20 @@ impl Scene3dGpuCache {
         // Upload any not-yet-uploaded glTF assets and update changed procedural meshes.
         {
             let mut ctx = ore.borrow_mut();
-            ensure_depth_target(&mut *ctx, &mut state.depth, width, height)?;
+            ensure_depth_target_msaa(&mut *ctx, &mut state.depth, width, height, sample_count)?;
+            if sample_count > 1 {
+                ensure_msaa_color_target(
+                    &mut *ctx,
+                    &mut state.msaa_color,
+                    width,
+                    height,
+                    target_format,
+                    sample_count,
+                    "nux.scene3d.msaa_color",
+                )?;
+            } else {
+                state.msaa_color = None;
+            }
             if want_shadow {
                 ensure_shadow_targets(&mut *ctx, &mut state.shadow_color, &mut state.shadow_depth)?;
             }
@@ -1430,15 +1570,15 @@ impl Scene3dGpuCache {
                     .custom_material
                     .as_ref()
                     .map(|m| m.asset_id)
-                    .filter(|aid| {
+                    .filter(|&aid| {
                         self.custom_materials
-                            .get(aid)
+                            .get(&(aid, sample_count))
                             .is_some_and(|p| !wants_inst || p.instanced.is_some())
                     });
                 let target_pipes = if let Some(aid) = custom_mat_id {
-                    self.custom_materials.get_mut(&aid)
+                    self.custom_materials.get_mut(&(aid, sample_count))
                 } else {
-                    self.pbr_pipelines.as_mut()
+                    self.pbr_pipelines.get_mut(&sample_count)
                 };
                 if let Some(pipes) = target_pipes {
                     let use_inst = wants_inst && pipes.instanced.is_some();
@@ -1451,7 +1591,7 @@ impl Scene3dGpuCache {
             }
         }
 
-        let Some(pbr_pipes) = self.pbr_pipelines.as_ref() else {
+        let Some(pbr_pipes) = self.pbr_pipelines.get(&sample_count) else {
             return Ok(None);
         };
 
@@ -1511,13 +1651,13 @@ impl Scene3dGpuCache {
                     draw.custom_material
                         .as_ref()
                         .map(|m| m.asset_id)
-                        .filter(|aid| {
+                        .filter(|&aid| {
                             self.custom_materials
-                                .get(aid)
+                                .get(&(aid, sample_count))
                                 .is_some_and(|p| !wants_inst || p.instanced.is_some())
                         });
                 let pipes = custom_mat_id
-                    .and_then(|aid| self.custom_materials.get(&aid))
+                    .and_then(|aid| self.custom_materials.get(&(aid, sample_count)))
                     .unwrap_or(pbr_pipes);
                 let use_inst = wants_inst && pipes.instanced.is_some();
                 let variant_set = pipes.variants(use_inst);
@@ -1724,11 +1864,16 @@ impl Scene3dGpuCache {
             label: Some(SCENE3D_LABEL),
             ..RenderPassDesc::default()
         };
+        let msaa_view = state.msaa_color.as_ref().map(|m| &m.view);
         pass_desc.colorAttachments[0] = ColorAttachment {
-            view: Some(&color_target.view),
-            resolveTarget: None,
+            view: Some(msaa_view.unwrap_or(&color_target.view)),
+            resolveTarget: msaa_view.map(|_| &color_target.view),
             loadOp: LoadOp::clear,
-            storeOp: StoreOp::store,
+            storeOp: if msaa_view.is_some() {
+                StoreOp::discard
+            } else {
+                StoreOp::store
+            },
             clearColor: ClearColor {
                 r: clear[0],
                 g: clear[1],
@@ -1754,7 +1899,7 @@ impl Scene3dGpuCache {
                 };
                 let (ref bg0, ref bg1, custom_mat_id, use_inst) = draw_bind_groups[slot_idx];
                 let pipes = custom_mat_id
-                    .and_then(|aid| self.custom_materials.get(&aid))
+                    .and_then(|aid| self.custom_materials.get(&(aid, sample_count)))
                     .unwrap_or(pbr_pipes);
                 let variant_set = pipes.variants(use_inst);
                 let pipeline =
@@ -1785,6 +1930,8 @@ impl Scene3dGpuCache {
         }
         drop(uploaded_assets);
 
+        state.last_sample_count = Some(sample_count);
+        state.last_confirmed_max_samples = Some(confirmed_max_samples);
         let canvas = state.color.as_ref().map(|t| t.canvas.clone());
         factory.scrub_state_after_ore();
         Ok(canvas)
@@ -2351,6 +2498,7 @@ fn instance_vertex_attributes() -> [VertexAttribute; 5] {
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_color_variant_set(
     ctx: &mut dyn ContextApi,
     vs_mod: &AnyResourceHandle,
@@ -2358,6 +2506,7 @@ fn build_color_variant_set(
     fs_mod: &AnyResourceHandle,
     fs_entry: &str,
     format: TextureFormat,
+    sample_count: u32,
     instanced: bool,
     label: &str,
 ) -> Result<PipelineVariantSet, String> {
@@ -2398,6 +2547,7 @@ fn build_color_variant_set(
             &group0_layout,
             group1_layout.as_ref(),
             format,
+            sample_count,
             instanced,
             label,
             blend_mode,
@@ -2428,6 +2578,7 @@ fn build_color_variant_set(
         fs_mod: fs_mod.clone(),
         fs_entry: fs_entry.to_owned(),
         format,
+        sample_count: sample_count.max(1),
         instanced,
         label: label.to_owned(),
         opaque_ccw,
@@ -2455,6 +2606,7 @@ fn build_single_color_pipeline(
     group0_layout: &AnyResourceHandle,
     group1_layout: Option<&AnyResourceHandle>,
     format: TextureFormat,
+    sample_count: u32,
     instanced: bool,
     label: &str,
     blend_mode: Scene3dBlendMode,
@@ -2521,7 +2673,7 @@ fn build_single_color_pipeline(
             depthWriteEnabled: !transparent,
             ..DepthStencilState::default()
         },
-        sampleCount: 1,
+        sampleCount: sample_count.max(1),
         bindGroupLayouts: Some(layout_slice),
         bindGroupLayoutCount: layout_count,
         label: Some(label),
@@ -2543,6 +2695,7 @@ fn compile_scene3d_color_shader(
     artifact: &GpuCanvasShaderArtifact,
     profile: GpuCanvasShaderProfile,
     format: TextureFormat,
+    sample_count: u32,
     label: &str,
 ) -> Result<CompiledScene3dPipelines, String> {
     let shader = {
@@ -2566,11 +2719,11 @@ fn compile_scene3d_color_shader(
 
     let mut ctx = ore.borrow_mut();
     let non_instanced = build_color_variant_set(
-        &mut *ctx, &vs_mod, &vs_entry, &fs_mod, &fs_entry, format, false, label,
+        &mut *ctx, &vs_mod, &vs_entry, &fs_mod, &fs_entry, format, sample_count, false, label,
     )?;
     let instanced = if let Some((vs_im, vs_ie)) = vs_inst {
         Some(build_color_variant_set(
-            &mut *ctx, &vs_im, &vs_ie, &fs_mod, &fs_entry, format, true, label,
+            &mut *ctx, &vs_im, &vs_ie, &fs_mod, &fs_entry, format, sample_count, true, label,
         )?)
     } else {
         None
@@ -2588,9 +2741,10 @@ fn compile_scene3d_pbr_pipelines(
     rstb_bytes: &[u8],
     profile: GpuCanvasShaderProfile,
     format: TextureFormat,
+    sample_count: u32,
 ) -> Result<CompiledScene3dPipelines, String> {
     let artifact = decode_builtin_scene3d_pbr_artifact(rstb_bytes, profile)?;
-    compile_scene3d_color_shader(ore, &artifact, profile, format, SCENE3D_LABEL)
+    compile_scene3d_color_shader(ore, &artifact, profile, format, sample_count, SCENE3D_LABEL)
 }
 
 fn compile_custom_material_pipelines(
@@ -2600,9 +2754,17 @@ fn compile_custom_material_pipelines(
     provenance: Option<GpuCanvasShaderProvenance>,
     profile: GpuCanvasShaderProfile,
     format: TextureFormat,
+    sample_count: u32,
 ) -> Result<CompiledScene3dPipelines, String> {
     let artifact = decode_hook_artifact(asset_id, artifact_bytes, provenance, profile)?;
-    compile_scene3d_color_shader(ore, &artifact, profile, format, "nuxie.scene3d.material")
+    compile_scene3d_color_shader(
+        ore,
+        &artifact,
+        profile,
+        format,
+        sample_count,
+        "nuxie.scene3d.material",
+    )
 }
 
 fn build_shadow_variant_set(
@@ -3251,6 +3413,7 @@ mod tests {
             pbr_shader_rstb: &[],
             shadow_shader_rstb: &[],
             contact_shadow_image: None,
+            sample_count: 1,
             assets: &[],
             draws: std::slice::from_ref(&draw),
         };
@@ -3304,5 +3467,35 @@ mod tests {
         assert_eq!(add_blend.srcAlpha, BlendFactor::zero);
         assert_eq!(add_blend.dstAlpha, BlendFactor::one);
         assert_eq!(add_blend.alphaOp, BlendOp::add);
+    }
+
+    #[test]
+    fn retina_msaa_budget_and_sample_selection_contract() {
+        let retina_msaa = estimate_scene3d_target_bytes_with_samples(
+            786,
+            1704,
+            true,
+            SCENE3D_MSAA_SAMPLES,
+        );
+        assert!(retina_msaa <= MAX_SCENE3D_AGGREGATE_GPU_BYTES);
+        // Device maxSamples < 4 must fall back cleanly to 1x; 4x allowed when supported and in budget.
+        assert_eq!(select_scene3d_sample_count(1, 786, 1704, true, 0), 1);
+        assert_eq!(select_scene3d_sample_count(2, 786, 1704, true, 0), 1);
+        assert_eq!(select_scene3d_sample_count(4, 786, 1704, true, 2 * 1024 * 1024), 4);
+        // Large procedural/instance footprint pushes 4x over 64 MiB -> cleanly selects 1x pre-assembly.
+        assert_eq!(
+            select_scene3d_sample_count(4, 786, 1704, true, 16 * 1024 * 1024),
+            1
+        );
+        assert_eq!(
+            select_scene3d_sample_count(
+                4,
+                MAX_SCENE3D_TARGET_DIMENSION,
+                MAX_SCENE3D_TARGET_DIMENSION,
+                true,
+                0,
+            ),
+            1
+        );
     }
 }
