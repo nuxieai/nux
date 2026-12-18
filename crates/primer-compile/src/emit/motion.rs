@@ -51,7 +51,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use primer_plan::{ArmId, ComponentId, ObjectId, Value};
-use primer_plan::property::{ShadowPart, ValueKind};
+use primer_plan::property::{FilterPart, ShadowPart, ValueKind};
 use crate::emit::scene_addresses::{ObjectAddress, Target};
 use rive_compiler_core::{RuntimeObjectRecord, RuntimePropertyValue as V};
 use rive_compiler_svg::stored_f32 as stored;
@@ -1398,12 +1398,13 @@ impl<'p> Emit<'p> {
                     };
                     let mut values = Vec::new();
                     let mut shadow_none = Vec::new();
-                    let shadow_color = kind == ValueKind::Shadow(ShadowPart::Color);
+                    let shadow_color = matches!(kind, ValueKind::Shadow(ShadowPart::Color) | ValueKind::Filter(FilterPart::DropShadowColor));
                     for (at, value, curve) in meter.each(&landed) {
                         let (held_value, is_none) = match (value, &resting) {
                             (Some(value), _) => {
-                                let none = shadow_color && matches!(value, Value::Text(text) if text.trim() == words::NONE);
-                                (self.held(viewed, animation.span, name, kind, value)?, none)
+                                let held_v = self.held(viewed, animation.span, name, kind, value)?;
+                                let none = shadow_color && (matches!(value, Value::Text(text) if text.trim() == words::NONE) || matches!(held_v, V::Color(0)));
+                                (held_v, none)
                             }
                             (None, Some(resting)) => (resting.clone(), shadow_color && matches!(resting, V::Color(0))),
                             (None, None) => return Err(self.fault("a frame left to a resting value not read")),
@@ -4577,12 +4578,13 @@ impl<'p> Emit<'p> {
                     };
                     let mut values = Vec::new();
                     let mut shadow_none = Vec::new();
-                    let shadow_color = kind == ValueKind::Shadow(ShadowPart::Color);
+                    let shadow_color = matches!(kind, ValueKind::Shadow(ShadowPart::Color) | ValueKind::Filter(FilterPart::DropShadowColor));
                     for (at, value, curve) in meter.each(&landed) {
                         let (held_value, is_none) = match (value, &resting) {
                             (Some(value), _) => {
-                                let none = shadow_color && matches!(value, Value::Text(text) if text.trim() == words::NONE);
-                                (self.held(viewed, animation.span, name, kind, value)?, none)
+                                let held_v = self.held(viewed, animation.span, name, kind, value)?;
+                                let none = shadow_color && (matches!(value, Value::Text(text) if text.trim() == words::NONE) || matches!(held_v, V::Color(0)));
+                                (held_v, none)
                             }
                             (None, Some(resting)) => (resting.clone(), shadow_color && matches!(resting, V::Color(0))),
                             (None, None) => return Err(self.fault("a frame left to a resting value not read")),

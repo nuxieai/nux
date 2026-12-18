@@ -61,7 +61,7 @@ use std::sync::OnceLock;
 use primer_plan::{Number, Value};
 
 pub(super) use primer_plan::property::look::{DISPLAY_BLOCK, DISPLAY_FLEX, INSET_LENGTH, LIMIT_POINTS, SIZE_PERCENT, SIZE_POINTS};
-use primer_plan::property::{Keywords, Measure, ShadowPart, ValueKind, app_keys};
+use primer_plan::property::{FilterPart, Keywords, Measure, ShadowPart, ValueKind, app_keys};
 use crate::check::meter::Meter;
 use crate::checked::{AttributeDecl, Content, ElementDecl, Environed, Expr, ExprKind, KeyframesDecl, Part, Scheme, Shown, TokenDecl, Ty, ViewNode};
 use crate::words;
@@ -200,6 +200,8 @@ pub(crate) enum Record {
     ShadowFeather,
     /// The `BoxShadow` record under its shadow's feather (spread and CSS clipping).
     ShadowBox,
+    /// The `BoxFilter` (`61006`) record under a box for CSS `filter` and `backdrop-filter`.
+    BoxFilter,
     /// The color of the paint of its border, which a `BoxBorder` draws
     /// over the border's ring.
     BorderColor,
@@ -373,7 +375,7 @@ const fn pin(name: &'static str, aims: &'static [Aim]) -> Property {
 }
 
 use Record::{
-    Background, BorderBottomColor, BorderBottomStyle, BorderColor, BorderLeftColor, BorderLeftStyle, BorderRightColor, BorderRightStyle, BorderStyle, BorderTopColor, BorderTopStyle, Element,
+    Background, BorderBottomColor, BorderBottomStyle, BorderColor, BorderLeftColor, BorderLeftStyle, BorderRightColor, BorderRightStyle, BorderStyle, BorderTopColor, BorderTopStyle, BoxFilter, Element,
     Field, HintColor, Layout, Optical, ShadowBox, ShadowColor, ShadowFeather, Style, Text, TextColor, TextCss, TextDecoration, TextStyle, Weight,
 };
 
@@ -718,6 +720,34 @@ pub(super) const PROPERTIES: &[Property] = &[
         ],
         Initial::Overflow,
     ),
+    look(
+        words::FILTER,
+        &[
+            aim(BoxFilter, "BoxFilterBase::filterBlurPropertyKey", ValueKind::Filter(FilterPart::Blur)),
+            aim(BoxFilter, "BoxFilterBase::filterBrightnessPropertyKey", ValueKind::Filter(FilterPart::Brightness)),
+            aim(BoxFilter, "BoxFilterBase::filterContrastPropertyKey", ValueKind::Filter(FilterPart::Contrast)),
+            aim(BoxFilter, "BoxFilterBase::filterSaturatePropertyKey", ValueKind::Filter(FilterPart::Saturate)),
+            aim(BoxFilter, "BoxFilterBase::filterGrayscalePropertyKey", ValueKind::Filter(FilterPart::Grayscale)),
+            aim(BoxFilter, "BoxFilterBase::filterHueRotatePropertyKey", ValueKind::Filter(FilterPart::HueRotate)),
+            aim(BoxFilter, "BoxFilterBase::filterSepiaPropertyKey", ValueKind::Filter(FilterPart::Sepia)),
+            aim(BoxFilter, "BoxFilterBase::filterInvertPropertyKey", ValueKind::Filter(FilterPart::Invert)),
+            aim(BoxFilter, "BoxFilterBase::filterDropShadowOffsetXPropertyKey", ValueKind::Filter(FilterPart::DropShadowOffsetX)),
+            aim(BoxFilter, "BoxFilterBase::filterDropShadowOffsetYPropertyKey", ValueKind::Filter(FilterPart::DropShadowOffsetY)),
+            aim(BoxFilter, "BoxFilterBase::filterDropShadowBlurPropertyKey", ValueKind::Filter(FilterPart::DropShadowBlur)),
+            aim(BoxFilter, "BoxFilterBase::filterDropShadowColorPropertyKey", ValueKind::Filter(FilterPart::DropShadowColor)),
+        ],
+        Initial::Word("none"),
+    ),
+    look(
+        words::BACKDROP_FILTER,
+        &[
+            aim(BoxFilter, "BoxFilterBase::backdropBlurPropertyKey", ValueKind::Filter(FilterPart::BackdropBlur)),
+            aim(BoxFilter, "BoxFilterBase::backdropBrightnessPropertyKey", ValueKind::Filter(FilterPart::BackdropBrightness)),
+            aim(BoxFilter, "BoxFilterBase::backdropContrastPropertyKey", ValueKind::Filter(FilterPart::BackdropContrast)),
+            aim(BoxFilter, "BoxFilterBase::backdropSaturatePropertyKey", ValueKind::Filter(FilterPart::BackdropSaturate)),
+        ],
+        Initial::Word("none"),
+    ),
 ];
 
 /// The layout record's `visibility` ([`words::VISIBILITY`]).
@@ -788,11 +818,6 @@ pub(super) const APP_PROPERTIES: &[Property] = &[
         Initial::Word("default"),
     ),
     look(
-        "backdrop-blur",
-        &[aim(Layout, "App::backdropBlur", ValueKind::Size)],
-        Initial::Number(0.0),
-    ),
-    look(
         words::app::HOVER_BACKGROUND_COLOR,
         &[aim(Layout, "App::hoverBackgroundColor", ValueKind::Color)],
         Initial::Word("#00000000"),
@@ -823,7 +848,6 @@ pub(super) const APP_PROPERTIES: &[Property] = &[
 const APP_KEY_ENTRIES: &[(&str, u16)] = &[
     ("App::zIndex", app_keys::PROP_Z_INDEX),
     ("App::cursorStyle", app_keys::PROP_CURSOR_STYLE),
-    ("App::backdropBlur", app_keys::PROP_BACKDROP_BLUR),
     ("App::fontVariantNumeric", app_keys::PROP_FONT_VARIANT_NUMERIC),
     ("App::flexWrap", app_keys::PROP_FLEX_WRAP),
     ("App::alignContent", app_keys::PROP_ALIGN_CONTENT),
@@ -1151,7 +1175,9 @@ pub(super) fn written_out(meter: &Meter, tokens: &[TokenDecl], property: &Proper
         }
         // A value the environment decides is the machine's where it reads
         // the environment as the view runs, and else its one constant.
-        Shown::Color(_) | Shown::Gradient(_) | Shown::Shadow(_) | Shown::InsetShadow(_) | Shown::Token(_) | Shown::Length(_) => fixed(meter, shown.environed(tokens)?, inherits.scheme),
+        Shown::Color(_) | Shown::Gradient(_) | Shown::Shadow(_) | Shown::InsetShadow(_) | Shown::Filter(_) | Shown::BackdropFilter(_) | Shown::Token(_) | Shown::Length(_) => {
+            fixed(meter, shown.environed(tokens)?, inherits.scheme)
+        }
         // Never held past the checker, which places each side of a
         // `padding` or `margin` on its own longhand.
         Shown::Sides(_) | Shown::Apart(_) => None,
@@ -1704,7 +1730,18 @@ pub(super) fn numeric(meter: &Meter, property: &Property, shown: &Shown) -> bool
         Shown::Chosen { then, otherwise, .. } => numeric(meter, property, then) && numeric(meter, property, otherwise),
         // A length the machine works out from the insets is a number.
         Shown::Length(_) => true,
-        Shown::Percent(_) | Shown::Color(_) | Shown::Gradient(_) | Shown::Shadow(_) | Shown::InsetShadow(_) | Shown::Keyword(_) | Shown::Token(_) | Shown::Sides(_) | Shown::Apart(_) | Shown::Transition(_) => false,
+        Shown::Percent(_)
+        | Shown::Color(_)
+        | Shown::Gradient(_)
+        | Shown::Shadow(_)
+        | Shown::InsetShadow(_)
+        | Shown::Filter(_)
+        | Shown::BackdropFilter(_)
+        | Shown::Keyword(_)
+        | Shown::Token(_)
+        | Shown::Sides(_)
+        | Shown::Apart(_)
+        | Shown::Transition(_) => false,
     }
 }
 
@@ -1854,6 +1891,7 @@ const NAMES: &[&str] = &[
     "FeatherBase",
     "FeatherBase::spaceValuePropertyKey",
     "BoxShadowBase",
+    "BoxFilterBase",
     "ComponentOriginBase::originXPropertyKey",
     "ComponentOriginBase::originYPropertyKey",
     "ComponentBase::namePropertyKey",
@@ -2068,6 +2106,8 @@ const NAMES: &[&str] = &[
     "LiveFlightBase::cornerTopRightPropertyKey",
     "LiveFlightBase::cornerBottomRightPropertyKey",
     "LiveFlightBase::cornerBottomLeftPropertyKey",
+    "LiveFlightBase::filterBlurPropertyKey",
+    "LiveFlightBase::backdropBlurPropertyKey",
     "LiveStepBase::namePropertyKey",
     "LiveStepBase::fromArtboardPropertyKey",
     "LiveStepBase::toArtboardPropertyKey",
@@ -2277,7 +2317,7 @@ mod tests {
             .filter(|name| *name != words::PLACEHOLDER_COLOR && !words::ACTIVE_KEYS.contains(name))
             .collect();
         assert_eq!(taken, drawn);
-        assert_eq!(drawn.len(), 67);
+        assert_eq!(drawn.len(), 69);
         for name in face {
             assert!(property(name).is_none(), "`{name}` has no records of its own");
         }

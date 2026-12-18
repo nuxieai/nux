@@ -196,6 +196,10 @@ fn every_value_kind() -> Vec<ValueKind> {
         ValueKind::Shadow(primer_plan::property::ShadowPart::OffsetY),
         ValueKind::Shadow(primer_plan::property::ShadowPart::Blur),
         ValueKind::Shadow(primer_plan::property::ShadowPart::Spread),
+        ValueKind::Filter(primer_plan::property::FilterPart::Blur),
+        ValueKind::Filter(primer_plan::property::FilterPart::DropShadowColor),
+        ValueKind::Filter(primer_plan::property::FilterPart::BackdropBlur),
+        ValueKind::Filter(primer_plan::property::FilterPart::BackdropSaturate),
     ]
 }
 

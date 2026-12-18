@@ -72,7 +72,7 @@ style PillBase
   border-style="solid"
   border-color="border"
   cursor="pointer"
-  backdrop-blur=12
+  backdrop-filter="blur(12px)"
   font-variant-numeric="tabular-nums"
   box-shadow="inset 0 1 2 #ffffff20"
   :hover
@@ -102,7 +102,7 @@ component Screen
     assert_eq!(constant_text(tables, app_keys::PROP_FLEX_WRAP), Some("wrap"));
     assert_eq!(constant_text(tables, app_keys::PROP_FONT_VARIANT_NUMERIC), Some("tabular-nums"));
     assert_eq!(constant_text(tables, app_keys::PROP_CURSOR_STYLE), Some("pointer"));
-    assert_eq!(find_constant(tables, app_keys::PROP_BACKDROP_BLUR), Some(&EngineValue::Number(12.0)));
+    assert_eq!(find_constant(tables, 61132), Some(&EngineValue::Number(12.0)));
     assert_eq!(find_constant(tables, app_keys::PROP_BOX_SHADOW_INSET), Some(&EngineValue::Bool(true)));
     assert_eq!(find_constant(tables, app_keys::PROP_HOVER_BACKGROUND_COLOR), Some(&EngineValue::Color(0xFF27_272A)));
     assert_eq!(find_constant(tables, app_keys::PROP_HOVER_OPACITY), Some(&EngineValue::Number(0.95)));
@@ -369,7 +369,6 @@ fn experience_profile_refuses_every_app_profile_construct() {
         ("overflow-y", "component Screen\n  view\n    box overflow-y=\"auto\"\n"),
         ("font-variant-numeric", "component Screen\n  view\n    text \"123\" font-variant-numeric=\"tabular-nums\"\n"),
         ("cursor", "component Screen\n  view\n    box cursor=\"pointer\"\n"),
-        ("backdrop-blur", "component Screen\n  view\n    box backdrop-blur=12\n"),
         ("inset shadow", "component Screen\n  view\n    box box-shadow=\"inset 0 1 2 #00000040\"\n"),
         (":hover part", "style S\n  :hover\n    opacity=0.8\ncomponent Screen\n  view\n    box class=S\n"),
         (":focus-visible part", "style S\n  :focus-visible\n    outline-color=#6366f1\ncomponent Screen\n  view\n    box class=S\n"),

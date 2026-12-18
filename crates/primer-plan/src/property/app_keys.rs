@@ -24,8 +24,6 @@ pub const PROP_COMMAND_NAME: u16 = 64014;
 
 /// CSS `cursor` keyword on `LayoutCssStyle`.
 pub const PROP_CURSOR_STYLE: u16 = 64020;
-/// CSS `backdrop-filter: blur(<n>px)` radius in points on `LayoutCssStyle`.
-pub const PROP_BACKDROP_BLUR: u16 = 64021;
 /// CSS `font-variant-numeric` keyword (`"normal"` | `"tabular-nums"`) on `LayoutCssStyle`.
 pub const PROP_FONT_VARIANT_NUMERIC: u16 = 64022;
 /// Boolean marker on `BoxShadow` indicating an `inset` box-shadow.

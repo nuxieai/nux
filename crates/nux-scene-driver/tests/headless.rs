@@ -2554,6 +2554,8 @@ fn sample(takes: Takes) -> String {
         Takes::Gradient => "\"linear-gradient(#123456, #654321)\"".to_owned(),
         Takes::Transition => "\"opacity 200ms\"".to_owned(),
         Takes::Shadow => "\"0 4 12 #12345680\"".to_owned(),
+        Takes::Filter => "\"blur(8px) brightness(1.2)\"".to_owned(),
+        Takes::BackdropFilter => "\"blur(12px) saturate(1.5)\"".to_owned(),
     }
 }
 
@@ -2655,6 +2657,18 @@ fn a_property_left_out_holds_one_value_whether_fixed_or_chosen() {
                 // and spread; for `text-transform`, 0 = `none`).
                 let clear = matches!(chosen, (_, _, Some(color)) if color >> 24 == 0)
                     || (*name == "box-shadow" && matches!(chosen, (Some(number), None, None) if number == 0.0))
+                    || (*name == "filter"
+                        && matches!(
+                            (target.property, chosen),
+                            (61121 | 61122 | 61123, (Some(n), None, None)) if n == 1.0
+                        )
+                        || *name == "filter" && matches!(chosen, (Some(n), None, None) if n == 0.0))
+                    || (*name == "backdrop-filter"
+                        && matches!(
+                            (target.property, chosen),
+                            (61133 | 61134 | 61135, (Some(n), None, None)) if n == 1.0
+                        )
+                        || *name == "backdrop-filter" && matches!(chosen, (Some(n), None, None) if n == 0.0))
                     || (*name == "text-decoration" && matches!(chosen, (None, Some(0), None)))
                     || (*name == "text-transform" && matches!(chosen, (None, Some(0), None)));
                 if !clear {

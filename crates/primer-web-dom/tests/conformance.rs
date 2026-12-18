@@ -1233,7 +1233,7 @@ style PillBase
   border-style="solid"
   border-color="border"
   cursor="pointer"
-  backdrop-blur=12
+  backdrop-filter="blur(12px)"
   font-variant-numeric="tabular-nums"
   box-shadow="inset 0 1 2 #ffffff20"
   :hover
@@ -2118,4 +2118,99 @@ component Card
     )
     .expect_err("malformed asset digest must fail closed");
     assert!(matches!(err, primer_web_dom::WebDomError::Emit(_)));
+}
+
+#[test]
+fn emits_css_filter_backdrop_filter_transitions_and_reduced_transparency() {
+    let source = r#"
+keyframes shimmer
+  0% filter="blur(0px) brightness(100%)" backdrop-filter="blur(0px)"
+  100% filter="blur(12px) brightness(120%)" backdrop-filter="blur(16px) saturate(150%)"
+
+routes nav
+  home "/"
+  anim "/anim"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Screen()
+      if e.name == "anim"
+        AnimatedScreen()
+
+component Screen
+  state active = false
+  state text_val = ""
+  action toggle
+    active = not active
+  action edit(next: string)
+    text_val = next
+  view
+    column
+      box filter="blur(8px) brightness(110%) drop-shadow(0 6px 12px #00000040)" backdrop-filter="blur(20px) saturate(180%)"
+      box filter=(active ? "blur(4px)" : "none") backdrop-filter=(active ? "blur(12px)" : "none") transition="filter 200ms ease, backdrop-filter 250ms ease"
+      box backdrop-filter=(active ? "blur(10px)" : "none")
+      input value=text_val label="Search" change=edit filter=(active ? "blur(3px)" : "none")
+
+component AnimatedScreen
+  view
+    column
+      box animation="shimmer 300ms ease"
+"#;
+    let plan = compile_source(&[("main.pr", source)], "main.pr");
+    let bundle = compile_plan(&plan).expect("compile filter plan to web dom");
+    assert!(
+        bundle.styles_css.contains("filter: blur(8px) brightness(1.1) drop-shadow(0px 6px 12px rgba(0, 0, 0, 0.251));")
+            || bundle.styles_css.contains("filter: blur(8px) brightness(1.1) drop-shadow(0px 6px 12px "),
+        "missing static CSS filter in:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.styles_css.contains("backdrop-filter: blur(20px) saturate(1.8); -webkit-backdrop-filter: blur(20px) saturate(1.8);"),
+        "missing static CSS backdrop-filter in:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        !bundle.styles_css.contains("1.100000"),
+        "static f32 filter constant leaked float noise:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.styles_css.matches("@media (prefers-reduced-transparency: reduce)").count() >= 3,
+        "expected reduced-transparency media override for static and reactive backdrop-filter elements:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.styles_css.contains("filter: blur(12px) brightness(1.2);"),
+        "expected aggregated filter keyframe in:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.styles_css.contains("backdrop-filter: blur(16px) saturate(1.5); -webkit-backdrop-filter: blur(16px) saturate(1.5);"),
+        "expected aggregated backdrop-filter keyframe in:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        !bundle.styles_css.contains("filter: 12px;"),
+        "unexpected per-channel px keyframe in:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.styles_css.contains("filter 200ms") && bundle.styles_css.contains("backdrop-filter 250ms"),
+        "missing CSS filter transitions in:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.module_js.matches("filter: () => String(").count() >= 2,
+        "expected reactive filter binding on both box and specialized input element:\n{}",
+        bundle.module_js
+    );
+    assert!(bundle.module_js.contains("\"-webkit-backdrop-filter\": () => String("));
 }

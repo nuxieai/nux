@@ -758,7 +758,7 @@ fn placed_plan() -> (Tables, ComponentId, ComponentId, ObjectId) {
 
 #[test]
 fn a_placed_use_and_component_arm_load_dump_and_round_trip_at_format_19() {
-    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 31);
+    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 32);
     let (t, badge, _, _) = placed_plan();
     let bytes = primer_plan::encode_plan(&t).unwrap();
     assert_eq!(primer_plan::decode_plan(&bytes).unwrap(), t);
@@ -767,7 +767,7 @@ fn a_placed_use_and_component_arm_load_dump_and_round_trip_at_format_19() {
     old[4..6].copy_from_slice(&21u16.to_le_bytes());
     assert_eq!(
         primer_plan::decode_plan(&old),
-        Err(primer_plan::BytesError::UnknownVersion { found: 21, known: 31 })
+        Err(primer_plan::BytesError::UnknownVersion { found: 21, known: 32 })
     );
     let plan = Plan::load(t.clone(), &Provides::nothing()).expect("placed use and if arm load");
     let dump = plan.tables().dump();
@@ -1040,7 +1040,7 @@ fn site_plan() -> (Tables, ArmId, ArmId, ArmId, ArmId, ComponentId) {
 
 #[test]
 fn site_constants_and_site_targets_round_trip_dump_and_expose_overrides() {
-    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 31);
+    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 32);
     let (t, arm0, arm1, arm_file, inline_arm, card) = site_plan();
     let bytes = primer_plan::encode_plan(&t).unwrap();
     assert_eq!(primer_plan::decode_plan(&bytes).unwrap(), t);
@@ -1049,7 +1049,7 @@ fn site_constants_and_site_targets_round_trip_dump_and_expose_overrides() {
     old[4..6].copy_from_slice(&21u16.to_le_bytes());
     assert_eq!(
         primer_plan::decode_plan(&old),
-        Err(primer_plan::BytesError::UnknownVersion { found: 21, known: 31 })
+        Err(primer_plan::BytesError::UnknownVersion { found: 21, known: 32 })
     );
     let plan = Plan::load(t.clone(), &Provides::nothing()).expect("site_constants and site_targets load");
     assert_eq!(plan.instance_roots(card).len(), 2);

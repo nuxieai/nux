@@ -577,7 +577,16 @@ enum Eases {
 pub(super) fn eases_kind(kind: ValueKind) -> bool {
     matches!(
         kind,
-        ValueKind::Number | ValueKind::Size | ValueKind::Fraction | ValueKind::Color | ValueKind::Faded | ValueKind::Share | ValueKind::LineHeight | ValueKind::Points(_) | ValueKind::Percent(_)
+        ValueKind::Number
+            | ValueKind::Size
+            | ValueKind::Fraction
+            | ValueKind::Color
+            | ValueKind::Faded
+            | ValueKind::Share
+            | ValueKind::LineHeight
+            | ValueKind::Points(_)
+            | ValueKind::Percent(_)
+            | ValueKind::Filter(_)
     )
 }
 
@@ -630,7 +639,16 @@ fn values_ease(meter: &Meter, property: &Property, value: &Shown, disabled: Opti
                     kinds.keyword = true;
                 }
             }
-            Shown::Color(_) | Shown::Gradient(_) | Shown::Shadow(_) | Shown::InsetShadow(_) | Shown::Token(_) | Shown::Sides(_) | Shown::Apart(_) | Shown::Transition(_) => {}
+            Shown::Color(_)
+            | Shown::Gradient(_)
+            | Shown::Shadow(_)
+            | Shown::InsetShadow(_)
+            | Shown::Filter(_)
+            | Shown::BackdropFilter(_)
+            | Shown::Token(_)
+            | Shown::Sides(_)
+            | Shown::Apart(_)
+            | Shown::Transition(_) => {}
         }
     }
     let mut kinds = Kinds::default();
@@ -863,6 +881,8 @@ struct Flown {
     local_id: u32,
     fade: Option<(f32, f32)>,
     corners: Option<[[f32; 4]; 2]>,
+    filter_blur: Option<[f32; 2]>,
+    backdrop_blur: Option<[f32; 2]>,
 }
 
 impl Play {
@@ -907,6 +927,8 @@ struct Drawn {
     background: Option<u32>,
     /// Its outer shadow's color, feather and `BoxShadow` records.
     shadow: Option<(u32, u32, u32)>,
+    /// Its `BoxFilter` (`61006`) record, when CSS `filter` or `backdrop-filter` is active.
+    box_filter: Option<u32>,
     border: DrawnBorder,
     text: Option<Texted>,
     /// A paragraph's `TextBase`, whose runs draw its styles and words.
@@ -1026,6 +1048,7 @@ impl Drawn {
             layout,
             background: None,
             shadow: None,
+            box_filter: None,
             border: DrawnBorder::None,
             text: None,
             paragraph: None,
@@ -1065,6 +1088,7 @@ impl Drawn {
             Record::ShadowColor => self.shadow.map(|(color, _, _)| color),
             Record::ShadowFeather => self.shadow.map(|(_, feather, _)| feather),
             Record::ShadowBox => self.shadow.map(|(_, _, box_shadow)| box_shadow),
+            Record::BoxFilter => self.box_filter,
             Record::BorderColor => match self.border {
                 DrawnBorder::Uniform { color, .. } => Some(color),
                 _ => None,
@@ -4186,7 +4210,7 @@ impl<'p> Emit<'p> {
                     if let Some([lower_use, upper_use]) = pair.carried {
                         if !self.use_placed(over.beneath, lower_use) && !self.use_placed(upper.component, upper_use) {
                             let (carrier, carrier_at) = flight(board, if going { pair.upper } else { pair.lower });
-                            let flown = Flown { local_id: carrier_at, fade: None, corners: None };
+                            let flown = Flown { local_id: carrier_at, fade: None, corners: None, filter_blur: None, backdrop_blur: None };
                             if going {
                                 onward.push(([low, top, carrier, carrier], true));
                                 entering.push(flown);
@@ -4200,12 +4224,12 @@ impl<'p> Emit<'p> {
                         let (own_flight, own_at) = flight(board, pair.upper);
                         if going {
                             onward.push(([low, top, lower, own_flight], false));
-                            entering.push(Flown { local_id: lower_at, fade: Some((0.0, 0.0)), corners: None });
-                            entering.push(Flown { local_id: own_at, fade: None, corners: None });
+                            entering.push(Flown { local_id: lower_at, fade: Some((0.0, 0.0)), corners: None, filter_blur: None, backdrop_blur: None });
+                            entering.push(Flown { local_id: own_at, fade: None, corners: None, filter_blur: None, backdrop_blur: None });
                         } else {
                             backward.push(([top, low, own_flight, lower], false));
-                            exiting.push(Flown { local_id: lower_at, fade: None, corners: None });
-                            exiting.push(Flown { local_id: own_at, fade: Some((0.0, 0.0)), corners: None });
+                            exiting.push(Flown { local_id: lower_at, fade: None, corners: None, filter_blur: None, backdrop_blur: None });
+                            exiting.push(Flown { local_id: own_at, fade: Some((0.0, 0.0)), corners: None, filter_blur: None, backdrop_blur: None });
                         }
                         continue;
                     }
@@ -4213,16 +4237,18 @@ impl<'p> Emit<'p> {
                     let (own_flight, own_at) = flight(board, pair.upper);
                     // Both copies of a pair that shares an outline draw it,
                     // from the copy left to the copy landed on.
-                    let flown = |local_id, fade, corners| Flown { local_id, fade: Some(fade), corners };
+                    let flown = |local_id, fade, corners, filter_blur, backdrop_blur| Flown { local_id, fade: Some(fade), corners, filter_blur, backdrop_blur };
                     if going {
                         onward.push(([low, top, lower, own_flight], false));
-                        entering.push(flown(lower_at, if pair.holds { (1.0, 1.0) } else { (1.0, 0.0) }, pair.outline));
-                        entering.push(flown(own_at, (0.0, 1.0), pair.outline));
+                        entering.push(flown(lower_at, if pair.holds { (1.0, 1.0) } else { (1.0, 0.0) }, pair.outline, pair.filter_blur, pair.backdrop_blur));
+                        entering.push(flown(own_at, (0.0, 1.0), pair.outline, pair.filter_blur, pair.backdrop_blur));
                     } else {
                         let outline = pair.outline.map(|[beneath, own]| [own, beneath]);
+                        let filter_blur = pair.filter_blur.map(|[beneath, own]| [own, beneath]);
+                        let backdrop_blur = pair.backdrop_blur.map(|[beneath, own]| [own, beneath]);
                         backward.push(([top, low, own_flight, lower], false));
-                        exiting.push(flown(lower_at, if pair.holds { (1.0, 1.0) } else { (0.0, 1.0) }, outline));
-                        exiting.push(flown(own_at, (1.0, 0.0), outline));
+                        exiting.push(flown(lower_at, if pair.holds { (1.0, 1.0) } else { (0.0, 1.0) }, outline, filter_blur, backdrop_blur));
+                        exiting.push(flown(own_at, (1.0, 0.0), outline, filter_blur, backdrop_blur));
                     }
                 }
             }
@@ -4331,6 +4357,10 @@ impl<'p> Emit<'p> {
         };
         let (progress_key, fade_key) = (keys.get("LiveFlightBase::progressPropertyKey"), keys.get("LiveFlightBase::fadePropertyKey"));
         let corner_keys = ["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map(|corner| keys.get(&format!("LiveFlightBase::corner{corner}PropertyKey")));
+        let (filter_blur_key, backdrop_blur_key) = (
+            keys.get("LiveFlightBase::filterBlurPropertyKey"),
+            keys.get("LiveFlightBase::backdropBlurPropertyKey"),
+        );
         // Each flight record of a half, flown from its start to its end and
         // faded as the half says, and when it shares an outline, each of its
         // corners run along the same curve as its progress, so a corner at
@@ -4350,6 +4380,12 @@ impl<'p> Emit<'p> {
                         for (corner, key) in corner_keys.iter().enumerate() { // unmetered: four corners
                             keyed.push(eased(format!("{name}.{object}.corner{corner}"), *key, from[corner], to[corner]));
                         }
+                    }
+                    if let Some([from, to]) = one.filter_blur {
+                        keyed.push(eased(format!("{name}.{object}.filterBlur"), filter_blur_key, from, to));
+                    }
+                    if let Some([from, to]) = one.backdrop_blur {
+                        keyed.push(eased(format!("{name}.{object}.backdropBlur"), backdrop_blur_key, from, to));
                     }
                     KeyedObject { id: format!("{name}.{object}"), object_key: object.clone(), keyed_properties: keyed }
                 })
@@ -5321,7 +5357,7 @@ impl<'p> Emit<'p> {
             }
         }
         self.hidden_host(board, keys, viewed, used, one.object, host)?;
-        let drawn = Drawn { at: host, layout: item, background: None, shadow: None, border: DrawnBorder::None, text: None, paragraph: None, run: false, field: false, hint: None, hint_colored: false, marks: None, paints: None };
+        let drawn = Drawn { at: host, layout: item, background: None, shadow: None, box_filter: None, border: DrawnBorder::None, text: None, paragraph: None, run: false, field: false, hint: None, hint_colored: false, marks: None, paints: None };
         let program = self.program;
         board.host_display.insert(host, if drawing.root.is_some() { DISPLAY_FLEX } else { DISPLAY_BLOCK });
         // Where its root element is placed is the host's ([`Fit`]): each
@@ -6134,6 +6170,16 @@ impl<'p> Emit<'p> {
             }
             let box_shadow = writing.push(keys.get("BoxShadowBase"), box_shadow_props);
             (color, feather, box_shadow)
+        });
+        let filter_drawn = has(words::FILTER).keyed
+            || has(words::BACKDROP_FILTER).keyed
+            || looks.iter().any(|(attribute, _, writer)| { // unmetered: an element's attributes, each read once
+                (attribute.name.text == words::FILTER || attribute.name.text == words::BACKDROP_FILTER)
+                    && !matches!(writer, Writer::Unmeant)
+                    && !matches!(writer, Writer::Records(Value::Text(text)) if text == primer_plan::property::filter::NONE)
+            });
+        let box_filter = filter_drawn.then(|| {
+            writing.push(keys.get("BoxFilterBase"), vec![property(parent_id, V::Uint(at))])
         });
         let background = has("background-color").any().then(|| {
             let fill = writing.push(keys.get("FillBase"), vec![property(parent_id, V::Uint(at))]);
@@ -7210,6 +7256,7 @@ impl<'p> Emit<'p> {
             layout,
             background,
             shadow,
+            box_filter,
             border,
             text: texted,
             paragraph: paragraph_text,
@@ -8292,6 +8339,7 @@ impl<'p> Emit<'p> {
             layout: run_id,
             background: None,
             shadow: None,
+            box_filter: None,
             border: DrawnBorder::None,
             text: Some(texted),
             paragraph: None,

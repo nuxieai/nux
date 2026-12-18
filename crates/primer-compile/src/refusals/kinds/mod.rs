@@ -373,6 +373,7 @@ mod steps_let;
 mod steps_place;
 mod steps_reach;
 mod steps_unused;
+mod style_filter;
 mod style_from_itself;
 mod style_gradient;
 mod style_part;
@@ -889,6 +890,7 @@ pub mod public {
     pub use super::steps_place::STEPS_PLACE;
     pub use super::steps_reach::STEPS_REACH;
     pub use super::steps_unused::STEPS_UNUSED;
+    pub use super::style_filter::STYLE_FILTER;
     pub use super::style_from_itself::STYLE_FROM_ITSELF;
     pub use super::style_gradient::STYLE_GRADIENT;
     pub use super::style_part::STYLE_PART;
@@ -1406,6 +1408,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(steps_place::ORDER), steps_place::STEPS_PLACE),
     (Some(steps_reach::ORDER), steps_reach::STEPS_REACH),
     (Some(steps_unused::ORDER), steps_unused::STEPS_UNUSED),
+    (Some(style_filter::ORDER), style_filter::STYLE_FILTER),
     (Some(style_from_itself::ORDER), style_from_itself::STYLE_FROM_ITSELF),
     (Some(style_gradient::ORDER), style_gradient::STYLE_GRADIENT),
     (Some(style_part::ORDER), style_part::STYLE_PART),
@@ -2008,6 +2011,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/steps_place.rs", steps_place::STEPS_PLACE),
     ("src/refusals/kinds/steps_reach.rs", steps_reach::STEPS_REACH),
     ("src/refusals/kinds/steps_unused.rs", steps_unused::STEPS_UNUSED),
+    ("src/refusals/kinds/style_filter.rs", style_filter::STYLE_FILTER),
     ("src/refusals/kinds/style_from_itself.rs", style_from_itself::STYLE_FROM_ITSELF),
     ("src/refusals/kinds/style_gradient.rs", style_gradient::STYLE_GRADIENT),
     ("src/refusals/kinds/style_part.rs", style_part::STYLE_PART),
@@ -3031,6 +3035,7 @@ const _: () = {
     let _: u32 = steps_place::ORDER;
     let _: u32 = steps_reach::ORDER;
     let _: u32 = steps_unused::ORDER;
+    let _: u32 = style_filter::ORDER;
     let _: u32 = style_from_itself::ORDER;
     let _: u32 = style_gradient::ORDER;
     let _: u32 = style_part::ORDER;

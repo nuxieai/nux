@@ -5,6 +5,7 @@ use super::Takes;
 mod background;
 mod border;
 mod box_layout;
+mod filter;
 mod flex;
 mod motion;
 mod opacity;
@@ -94,6 +95,8 @@ pub(crate) mod internal {
     pub(crate) use super::border::BORDER_STYLES;
     pub(crate) use super::border::BORDER_STYLE_SIDES;
     pub(crate) use super::border::BORDER_WIDTH_SIDES;
+    pub(crate) use super::filter::BACKDROP_FILTER;
+    pub(crate) use super::filter::FILTER;
     pub(crate) use super::motion::MILLISECONDS;
     pub(crate) use super::motion::NORMAL_DIRECTION;
     pub(crate) use super::motion::SECONDS;
@@ -126,6 +129,7 @@ pub(crate) const LOOK_ENTRIES: &[(Option<u32>, &[(&str, Takes)])] = &[
     (Some(background::ORDER), background::LOOK),
     (Some(border::ORDER), border::LOOK),
     (Some(box_layout::ORDER), box_layout::LOOK),
+    (Some(filter::ORDER), filter::LOOK),
     (Some(flex::ORDER), flex::LOOK),
     (Some(motion::ORDER), motion::LOOK),
     (Some(opacity::ORDER), opacity::LOOK),
@@ -152,6 +156,7 @@ pub(crate) const LOOK_FILES: &[(&str, &[(&str, Takes)])] = &[
     ("src/words/looks/background.rs", background::LOOK),
     ("src/words/looks/border.rs", border::LOOK),
     ("src/words/looks/box_layout.rs", box_layout::LOOK),
+    ("src/words/looks/filter.rs", filter::LOOK),
     ("src/words/looks/flex.rs", flex::LOOK),
     ("src/words/looks/motion.rs", motion::LOOK),
     ("src/words/looks/opacity.rs", opacity::LOOK),
@@ -166,6 +171,7 @@ const _: () = {
     let _: u32 = background::ORDER;
     let _: u32 = border::ORDER;
     let _: u32 = box_layout::ORDER;
+    let _: u32 = filter::ORDER;
     let _: u32 = flex::ORDER;
     let _: u32 = motion::ORDER;
     let _: u32 = opacity::ORDER;

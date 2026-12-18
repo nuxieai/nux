@@ -1375,7 +1375,7 @@ mod tests {
     use super::*;
 
     /// The checker's sources, each by its file's name.
-    const CHECK: [(&str, &str); 27] = [
+    const CHECK: [(&str, &str); 28] = [
         ("animator.rs", include_str!("animator.rs")),
         ("expected.rs", include_str!("expected.rs")),
         ("expr.rs", include_str!("expr.rs")),
@@ -1383,6 +1383,7 @@ mod tests {
         ("gradient.rs", include_str!("gradient.rs")),
         ("graph.rs", include_str!("graph.rs")),
         ("headings.rs", include_str!("headings.rs")),
+        ("filter.rs", include_str!("filter.rs")),
         ("lacks.rs", include_str!("lacks.rs")),
         ("look.rs", include_str!("look.rs")),
         ("media.rs", include_str!("media.rs")),

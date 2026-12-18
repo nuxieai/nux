@@ -69,6 +69,7 @@ pub const TYPE_BOX_BORDER: u16 = 61001;
 pub const TYPE_BOX_GRADIENT: u16 = 61002;
 pub const TYPE_BOX_SHADOW: u16 = 61003;
 pub const TYPE_TEXT_STYLE_CSS_TEXT: u16 = 61005;
+pub const TYPE_BOX_FILTER: u16 = 61006;
 pub const TYPE_SHADER_DRAWABLE: u16 = 63000;
 pub const TYPE_SHADER_EFFECT: u16 = 63001;
 pub const TYPE_SHADER_PAINT: u16 = 63002;
@@ -317,6 +318,24 @@ pub const PROP_SHADER_INPUT_INT_VALUE: u16 = 63042;
 pub const PROP_SHADER_INPUT_IMAGE_ASSET_ID: u16 = 63043;
 pub const PROP_SHADER_INPUT_VIDEO_ASSET_ID: u16 = 63044;
 
+// CSS `filter` and `backdrop-filter` (`defs/nuxie/box_filter.json`, type 61006).
+pub const PROP_FILTER_BLUR: u16 = 61120;
+pub const PROP_FILTER_BRIGHTNESS: u16 = 61121;
+pub const PROP_FILTER_CONTRAST: u16 = 61122;
+pub const PROP_FILTER_SATURATE: u16 = 61123;
+pub const PROP_FILTER_GRAYSCALE: u16 = 61124;
+pub const PROP_FILTER_HUE_ROTATE: u16 = 61125;
+pub const PROP_FILTER_SEPIA: u16 = 61126;
+pub const PROP_FILTER_INVERT: u16 = 61127;
+pub const PROP_FILTER_DROP_SHADOW_OFFSET_X: u16 = 61128;
+pub const PROP_FILTER_DROP_SHADOW_OFFSET_Y: u16 = 61129;
+pub const PROP_FILTER_DROP_SHADOW_BLUR: u16 = 61130;
+pub const PROP_FILTER_DROP_SHADOW_COLOR: u16 = 61131;
+pub const PROP_BACKDROP_BLUR: u16 = 61132;
+pub const PROP_BACKDROP_BRIGHTNESS: u16 = 61133;
+pub const PROP_BACKDROP_CONTRAST: u16 = 61134;
+pub const PROP_BACKDROP_SATURATE: u16 = 61135;
+
 // Native 3D model (`defs/nuxie/model3d.json`).
 pub const PROP_MODEL3D_ASSET_ID: u16 = 63060;
 pub const PROP_MODEL3D_YAW: u16 = 63061;
@@ -370,6 +389,8 @@ pub fn css_property_for_key(key: u16) -> Option<&'static str> {
         }
         PROP_TEXT_STYLE_FONT_SIZE => Some("font-size"),
         PROP_CSS_ROW_GAP | PROP_CSS_COLUMN_GAP => Some("gap"),
+        PROP_FILTER_BLUR..=PROP_FILTER_DROP_SHADOW_COLOR => Some("filter"),
+        PROP_BACKDROP_BLUR..=PROP_BACKDROP_SATURATE => Some("backdrop-filter"),
         _ => None,
     }
 }

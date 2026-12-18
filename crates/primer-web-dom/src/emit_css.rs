@@ -44,7 +44,7 @@ pub fn packaged_font_family(path: &str, asset_sha256: Option<&str>) -> String {
 /// Collects deduplicated static classes and `@keyframes` rules for a plan.
 #[derive(Default)]
 pub struct CssEmitter {
-    class_map: BTreeMap<(String, String, String, String, Option<&'static str>), String>,
+    class_map: BTreeMap<(String, String, String, String, Option<&'static str>, bool), String>,
     rules: Vec<String>,
     keyframes: Vec<String>,
     asset_digests: BTreeMap<String, String>,
@@ -97,13 +97,14 @@ impl CssEmitter {
         } else {
             None
         };
-        let (base_decls, hover_decls, active_decls, focus_decls, has_packaged_font) =
+        let (base_decls, hover_decls, active_decls, focus_decls, has_packaged_font, has_backdrop_filter) =
             extract_element_css(tables, objects, bindings, app_profile, &self.asset_digests);
         if base_decls.is_empty()
             && hover_decls.is_empty()
             && active_decls.is_empty()
             && focus_decls.is_empty()
             && overlay_hide.is_none()
+            && !has_backdrop_filter
         {
             return None;
         }
@@ -113,6 +114,7 @@ impl CssEmitter {
             active_decls.clone(),
             focus_decls.clone(),
             overlay_hide,
+            has_backdrop_filter,
         );
         if let Some(existing) = self.class_map.get(&key) {
             return Some(existing.clone());
@@ -134,6 +136,7 @@ impl CssEmitter {
                 focus_decls.as_bytes(),
                 &[0u8],
                 overlay_hide.unwrap_or("").as_bytes(),
+                &[u8::from(has_backdrop_filter)],
             ] {
                 for byte in part {
                     hash ^= u64::from(*byte);
@@ -167,6 +170,12 @@ impl CssEmitter {
         }
         if !focus_decls.is_empty() {
             let _ = writeln!(rule, "{selector}:focus-visible {{ {focus_decls} }}");
+        }
+        if has_backdrop_filter {
+            let _ = writeln!(
+                rule,
+                "@media (prefers-reduced-transparency: reduce) {{ {selector} {{ backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }} }}"
+            );
         }
         self.rules.push(rule);
         self.class_map.insert(key, class_name.clone());
@@ -329,13 +338,20 @@ fn has_binding_named(tables: &Tables, bindings: &[BindingId], wanted: &str) -> b
     })
 }
 
+fn f32_to_clean_f64(v: f32) -> f64 {
+    if v == 0.0 {
+        return 0.0;
+    }
+    v.to_string().parse::<f64>().unwrap_or(f64::from(v))
+}
+
 fn extract_element_css(
     tables: &Tables,
     objects: &[ElementObjectRow],
     bindings: &[BindingId],
     app_profile: bool,
     asset_digests: &BTreeMap<String, String>,
-) -> (String, String, String, String, bool) {
+) -> (String, String, String, String, bool, bool) {
     let mut base: Vec<String> = Vec::new();
     let mut hover: Vec<String> = Vec::new();
     let mut active: Vec<String> = Vec::new();
@@ -349,6 +365,8 @@ fn extract_element_css(
     let reactive_color = app_profile && has_binding_named(tables, bindings, "color");
     let reactive_border_color = app_profile && has_binding_named(tables, bindings, "border-color");
     let reactive_box_shadow = app_profile && has_binding_named(tables, bindings, "box-shadow");
+    let reactive_filter = has_binding_named(tables, bindings, "filter");
+    let reactive_backdrop_filter = has_binding_named(tables, bindings, "backdrop-filter");
     let reactive_hover_bg = app_profile && has_binding_named(tables, bindings, "hover-background-color");
     let reactive_hover_opacity = app_profile && has_binding_named(tables, bindings, "hover-opacity");
     let reactive_hover_color = app_profile && has_binding_named(tables, bindings, "hover-color");
@@ -438,6 +456,43 @@ fn extract_element_css(
                         _ => "solid",
                     };
                     base.push(format!("border-style: {word};"));
+                }
+            }
+            keys::TYPE_BOX_FILTER => {
+                if !reactive_filter {
+                    let drop_color = find_color(consts, keys::PROP_FILTER_DROP_SHADOW_COLOR).unwrap_or(0);
+                    let drop_shadow = ((drop_color >> 24) > 0).then(|| primer_plan::property::filter::DropShadow {
+                        offset_x: f32_to_clean_f64(find_number(consts, keys::PROP_FILTER_DROP_SHADOW_OFFSET_X).unwrap_or(0.0)),
+                        offset_y: f32_to_clean_f64(find_number(consts, keys::PROP_FILTER_DROP_SHADOW_OFFSET_Y).unwrap_or(0.0)),
+                        blur: f32_to_clean_f64(find_number(consts, keys::PROP_FILTER_DROP_SHADOW_BLUR).unwrap_or(0.0)),
+                        color: css_color(drop_color),
+                    });
+                    let ef = primer_plan::property::filter::ElementFilter {
+                        blur: f32_to_clean_f64(find_number(consts, keys::PROP_FILTER_BLUR).unwrap_or(0.0)),
+                        brightness: f32_to_clean_f64(find_number(consts, keys::PROP_FILTER_BRIGHTNESS).unwrap_or(1.0)),
+                        contrast: f32_to_clean_f64(find_number(consts, keys::PROP_FILTER_CONTRAST).unwrap_or(1.0)),
+                        saturate: f32_to_clean_f64(find_number(consts, keys::PROP_FILTER_SATURATE).unwrap_or(1.0)),
+                        grayscale: f32_to_clean_f64(find_number(consts, keys::PROP_FILTER_GRAYSCALE).unwrap_or(0.0)),
+                        hue_rotate: f32_to_clean_f64(find_number(consts, keys::PROP_FILTER_HUE_ROTATE).unwrap_or(0.0)),
+                        sepia: f32_to_clean_f64(find_number(consts, keys::PROP_FILTER_SEPIA).unwrap_or(0.0)),
+                        invert: f32_to_clean_f64(find_number(consts, keys::PROP_FILTER_INVERT).unwrap_or(0.0)),
+                        drop_shadow,
+                    };
+                    if !ef.is_identity() {
+                        base.push(format!("filter: {};", primer_plan::property::filter::text_filter(&ef)));
+                    }
+                }
+                if !reactive_backdrop_filter {
+                    let bf = primer_plan::property::filter::BackdropFilter {
+                        blur: f32_to_clean_f64(find_number(consts, keys::PROP_BACKDROP_BLUR).unwrap_or(0.0)),
+                        brightness: f32_to_clean_f64(find_number(consts, keys::PROP_BACKDROP_BRIGHTNESS).unwrap_or(1.0)),
+                        contrast: f32_to_clean_f64(find_number(consts, keys::PROP_BACKDROP_CONTRAST).unwrap_or(1.0)),
+                        saturate: f32_to_clean_f64(find_number(consts, keys::PROP_BACKDROP_SATURATE).unwrap_or(1.0)),
+                    };
+                    if !bf.is_identity() {
+                        let css = primer_plan::property::filter::text_backdrop_filter(&bf);
+                        base.push(format!("backdrop-filter: {css}; -webkit-backdrop-filter: {css};"));
+                    }
                 }
             }
             keys::TYPE_FEATHER => {
@@ -563,7 +618,9 @@ fn extract_element_css(
                 }
             }
             keys::TYPE_PROPERTY_TRANSITION => {
-                if let Some(tr) = extract_transition(tables, objects, consts) {
+                if let Some(tr) = extract_transition(tables, objects, consts)
+                    && !transitions.contains(&tr)
+                {
                     transitions.push(tr);
                 }
             }
@@ -575,7 +632,16 @@ fn extract_element_css(
         base.push(format!("transition: {};", transitions.join(", ")));
     }
 
-    (base.join(" "), hover.join(" "), active.join(" "), focus_visible.join(" "), has_packaged_font)
+    let has_backdrop_filter = reactive_backdrop_filter || base.iter().any(|d| d.contains("backdrop-filter:"));
+
+    (
+        base.join(" "),
+        hover.join(" "),
+        active.join(" "),
+        focus_visible.join(" "),
+        has_packaged_font,
+        has_backdrop_filter,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -839,14 +905,6 @@ fn extract_layout_css(
     if let Some(cur) = get_t(keys::PROP_CURSOR_STYLE) {
         if !cur.is_empty() && cur != "auto" {
             base.push(format!("cursor: {cur};"));
-        }
-    }
-    if let Some(blur) = get_f(keys::PROP_BACKDROP_BLUR) {
-        if blur > 0.0 {
-            let px = css_f32(blur);
-            base.push(format!(
-                "backdrop-filter: blur({px}px); -webkit-backdrop-filter: blur({px}px);"
-            ));
         }
     }
 
@@ -1225,7 +1283,17 @@ fn build_keyframes<'a>(
     let collected: Vec<(u16, &'a [ConstantRow])> = parts.collect();
     let mut duration_frames = 60.0f64;
     let mut current_prop: Option<&'static str> = None;
+    let mut current_prop_key: Option<u16> = None;
     let mut frames: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut filter_frames: BTreeMap<u32, primer_plan::property::filter::ElementFilter<String>> = BTreeMap::new();
+    let mut backdrop_frames: BTreeMap<u32, primer_plan::property::filter::BackdropFilter> = BTreeMap::new();
+
+    let empty_drop_shadow = || primer_plan::property::filter::DropShadow {
+        offset_x: 0.0,
+        offset_y: 0.0,
+        blur: 0.0,
+        color: String::new(),
+    };
 
     for &(kind, consts) in &collected {
         match kind {
@@ -1237,42 +1305,96 @@ fn build_keyframes<'a>(
                 }
             }
             keys::TYPE_KEYED_PROPERTY => {
-                current_prop = find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY)
-                    .and_then(|k| keys::css_property_for_key(k as u16));
+                current_prop_key = find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY).map(|k| k as u16);
+                current_prop = current_prop_key.and_then(keys::css_property_for_key);
             }
             keys::TYPE_KEYFRAME_DOUBLE => {
-                if let (Some(prop), Some(frame), Some(val)) = (
+                if let (Some(prop), Some(prop_key), Some(frame), Some(val)) = (
                     current_prop,
+                    current_prop_key,
                     find_uint(consts, keys::PROP_KEYFRAME_FRAME),
                     find_number(consts, keys::PROP_KEYFRAME_DOUBLE_VALUE),
                 ) {
                     let pct = ((f64::from(frame) / duration_frames) * 100.0)
                         .clamp(0.0, 100.0)
                         .round() as u32;
-                    let decl = if prop == "opacity" {
-                        format!("opacity: {};", js_number(f64::from(val)))
-                    } else if prop == "transform" {
-                        format!("transform: translateY({}px);", js_number(f64::from(val)))
-                    } else {
-                        format!("{prop}: {}px;", js_number(f64::from(val)))
-                    };
-                    frames.entry(pct).or_default().push(decl);
+                    let v = f32_to_clean_f64(val);
+                    match prop_key {
+                        keys::PROP_FILTER_BLUR => filter_frames.entry(pct).or_default().blur = v,
+                        keys::PROP_FILTER_BRIGHTNESS => filter_frames.entry(pct).or_default().brightness = v,
+                        keys::PROP_FILTER_CONTRAST => filter_frames.entry(pct).or_default().contrast = v,
+                        keys::PROP_FILTER_SATURATE => filter_frames.entry(pct).or_default().saturate = v,
+                        keys::PROP_FILTER_GRAYSCALE => filter_frames.entry(pct).or_default().grayscale = v,
+                        keys::PROP_FILTER_HUE_ROTATE => filter_frames.entry(pct).or_default().hue_rotate = v,
+                        keys::PROP_FILTER_SEPIA => filter_frames.entry(pct).or_default().sepia = v,
+                        keys::PROP_FILTER_INVERT => filter_frames.entry(pct).or_default().invert = v,
+                        keys::PROP_FILTER_DROP_SHADOW_OFFSET_X => {
+                            filter_frames.entry(pct).or_default().drop_shadow.get_or_insert_with(empty_drop_shadow).offset_x = v;
+                        }
+                        keys::PROP_FILTER_DROP_SHADOW_OFFSET_Y => {
+                            filter_frames.entry(pct).or_default().drop_shadow.get_or_insert_with(empty_drop_shadow).offset_y = v;
+                        }
+                        keys::PROP_FILTER_DROP_SHADOW_BLUR => {
+                            filter_frames.entry(pct).or_default().drop_shadow.get_or_insert_with(empty_drop_shadow).blur = v;
+                        }
+                        keys::PROP_BACKDROP_BLUR => backdrop_frames.entry(pct).or_default().blur = v,
+                        keys::PROP_BACKDROP_BRIGHTNESS => backdrop_frames.entry(pct).or_default().brightness = v,
+                        keys::PROP_BACKDROP_CONTRAST => backdrop_frames.entry(pct).or_default().contrast = v,
+                        keys::PROP_BACKDROP_SATURATE => backdrop_frames.entry(pct).or_default().saturate = v,
+                        _ => {
+                            let decl = if prop == "opacity" {
+                                format!("opacity: {};", js_number(f64::from(val)))
+                            } else if prop == "transform" {
+                                format!("transform: translateY({}px);", js_number(f64::from(val)))
+                            } else {
+                                format!("{prop}: {}px;", js_number(f64::from(val)))
+                            };
+                            frames.entry(pct).or_default().push(decl);
+                        }
+                    }
                 }
             }
             keys::TYPE_KEYFRAME_COLOR => {
-                if let (Some(prop), Some(frame), Some(col)) = (
+                if let (Some(prop), Some(prop_key), Some(frame), Some(col)) = (
                     current_prop,
+                    current_prop_key,
                     find_uint(consts, keys::PROP_KEYFRAME_FRAME),
                     find_color(consts, keys::PROP_KEYFRAME_COLOR_VALUE),
                 ) {
                     let pct = ((f64::from(frame) / duration_frames) * 100.0)
                         .clamp(0.0, 100.0)
                         .round() as u32;
-                    frames.entry(pct).or_default().push(format!("{prop}: {};", css_color(col)));
+                    if prop_key == keys::PROP_FILTER_DROP_SHADOW_COLOR {
+                        let entry = filter_frames.entry(pct).or_default();
+                        if (col >> 24) > 0 {
+                            entry.drop_shadow.get_or_insert_with(empty_drop_shadow).color = css_color(col);
+                        } else if let Some(ds) = entry.drop_shadow.as_mut() {
+                            ds.color.clear();
+                        }
+                    } else {
+                        frames.entry(pct).or_default().push(format!("{prop}: {};", css_color(col)));
+                    }
                 }
             }
             _ => {}
         }
+    }
+
+    for (pct, mut ef) in filter_frames {
+        if ef.drop_shadow.as_ref().is_some_and(|ds| ds.color.is_empty()) {
+            ef.drop_shadow = None;
+        }
+        frames
+            .entry(pct)
+            .or_default()
+            .push(format!("filter: {};", primer_plan::property::filter::text_filter(&ef)));
+    }
+    for (pct, bf) in backdrop_frames {
+        let css = primer_plan::property::filter::text_backdrop_filter(&bf);
+        frames
+            .entry(pct)
+            .or_default()
+            .push(format!("backdrop-filter: {css}; -webkit-backdrop-filter: {css};"));
     }
 
     if frames.is_empty() {

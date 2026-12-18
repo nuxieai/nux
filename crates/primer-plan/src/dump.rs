@@ -1190,6 +1190,27 @@ fn value_kind_text(kind: ValueKind) -> String {
                 crate::property::ShadowPart::Spread => "spread",
             }
         ),
+        ValueKind::Filter(part) => format!(
+            "filter {}",
+            match part {
+                crate::property::FilterPart::Blur => "blur",
+                crate::property::FilterPart::Brightness => "brightness",
+                crate::property::FilterPart::Contrast => "contrast",
+                crate::property::FilterPart::Saturate => "saturate",
+                crate::property::FilterPart::Grayscale => "grayscale",
+                crate::property::FilterPart::HueRotate => "hue_rotate",
+                crate::property::FilterPart::Sepia => "sepia",
+                crate::property::FilterPart::Invert => "invert",
+                crate::property::FilterPart::DropShadowOffsetX => "drop_shadow_offset_x",
+                crate::property::FilterPart::DropShadowOffsetY => "drop_shadow_offset_y",
+                crate::property::FilterPart::DropShadowBlur => "drop_shadow_blur",
+                crate::property::FilterPart::DropShadowColor => "drop_shadow_color",
+                crate::property::FilterPart::BackdropBlur => "backdrop_blur",
+                crate::property::FilterPart::BackdropBrightness => "backdrop_brightness",
+                crate::property::FilterPart::BackdropContrast => "backdrop_contrast",
+                crate::property::FilterPart::BackdropSaturate => "backdrop_saturate",
+            }
+        ),
         ValueKind::ImageAsset => "image_asset".to_owned(),
         ValueKind::VideoAsset => "video_asset".to_owned(),
         ValueKind::PlaybackRate => "playback_rate".to_owned(),

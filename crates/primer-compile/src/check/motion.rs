@@ -945,7 +945,7 @@ impl<'a> Checker<'a> {
             syn::ExprKind::Name(word) => self.word_value(takes, word).is_some(),
             syn::ExprKind::Call { .. } => syn::is_light_dark(value),
             syn::ExprKind::Number(_) | syn::ExprKind::Percent(_) | syn::ExprKind::Color(_) | syn::ExprKind::Text(_) => true,
-            syn::ExprKind::None if takes == words::Takes::Shadow => true,
+            syn::ExprKind::None if matches!(takes, words::Takes::Shadow | words::Takes::Filter | words::Takes::BackdropFilter) => true,
             // A number written out with its sign is written out; any other
             // negation, as of a call, is worked out.
             syn::ExprKind::Negative(inner) => matches!(inner.kind, syn::ExprKind::Number(_) | syn::ExprKind::Percent(_)),
@@ -1004,7 +1004,7 @@ impl<'a> Checker<'a> {
             if expr.ty == out::Ty::Refused {
                 return None;
             }
-            let want = if matches!(takes, words::Takes::Color | words::Takes::BorderColors | words::Takes::Shadow) { out::Ty::Text } else { out::Ty::Number };
+            let want = if matches!(takes, words::Takes::Color | words::Takes::BorderColors | words::Takes::Shadow | words::Takes::Filter | words::Takes::BackdropFilter) { out::Ty::Text } else { out::Ty::Number };
             if expr.ty != want {
                 let shown = self.show(&expr.ty);
                 let got = format!("{} `{shown}`", super::article(&shown));
@@ -1038,7 +1038,9 @@ impl<'a> Checker<'a> {
     /// that is one color in light and another in dark. `None` when it is.
     pub(super) fn varies(&self, shown: &Shown) -> Option<&'static str> {
         let two = match shown {
-            Shown::Color(colors) | Shown::Shadow(colors) | Shown::InsetShadow(colors) => colors.dark.as_ref().is_some_and(|dark| *dark != colors.light),
+            Shown::Color(colors) | Shown::Shadow(colors) | Shown::InsetShadow(colors) | Shown::Filter(colors) | Shown::BackdropFilter(colors) => {
+                colors.dark.as_ref().is_some_and(|dark| *dark != colors.light)
+            }
             Shown::Token(token) => self.tokens.get(token.0).is_some_and(|token| token.syntax.dark.as_ref().is_some_and(|dark| dark.text != token.syntax.light.text)),
             Shown::Length(_) => return Some("follows the person's text size as the view runs"),
             Shown::Apart(parts) => return self.meter.each(parts).find_map(|part| self.varies(part)),

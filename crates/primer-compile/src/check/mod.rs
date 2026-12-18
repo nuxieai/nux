@@ -109,6 +109,7 @@ mod recording;
 mod router;
 mod rules;
 mod scope;
+mod filter;
 mod shadow;
 mod steps;
 mod svg;

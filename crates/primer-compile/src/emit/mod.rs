@@ -4021,7 +4021,13 @@ impl<'p> Emit<'p> {
                     let aims = look::property(property).map_or(&[][..], |property| property.aims);
                     if self.meter.each(aims).any(|aim| aim.kind.written(&value).is_none()) {
                         let primer_plan::Value::Text(text) = &value else { continue };
-                        let kind = if *property == words::BOX_SHADOW { "shadow" } else { "color" };
+                        let kind = if *property == words::BOX_SHADOW {
+                            "shadow"
+                        } else if *property == words::FILTER || *property == words::BACKDROP_FILTER {
+                            "filter"
+                        } else {
+                            "color"
+                        };
                         let message = format!("this value of `{property}` is worked out as `{text}`, which is not a {kind}");
                         self.meter.charge(message.len());
                         let _ = self.refuse_here(ids::KEYFRAMES_VALUE, message, ids::KEYFRAMES_VALUE.remedy());
@@ -4675,6 +4681,8 @@ fn covered_element(element: &ElementDecl) {
         | Shown::Gradient(_)
         | Shown::Shadow(_)
         | Shown::InsetShadow(_)
+        | Shown::Filter(_)
+        | Shown::BackdropFilter(_)
         | Shown::Keyword(_)
         | Shown::Token(_)
         | Shown::Length(_)

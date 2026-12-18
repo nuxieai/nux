@@ -263,6 +263,8 @@ fn shown_may_be_word(program: &Checked, component: &ComponentDecl, shown: &Shown
         | Shown::Gradient(_)
         | Shown::Shadow(_)
         | Shown::InsetShadow(_)
+        | Shown::Filter(_)
+        | Shown::BackdropFilter(_)
         | Shown::Length(_)
         | Shown::Token(_)
         | Shown::Sides(_)
