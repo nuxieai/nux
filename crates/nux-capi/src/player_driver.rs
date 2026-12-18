@@ -826,7 +826,7 @@ pub const NUX_SCENE_COMMAND_BUFFER_REVISION: u16 = 1;
 pub const NUX_SCENE_COMMAND_BUFFER_HEADER_SIZE: usize = 24;
 /// The schema digest this runtime reads command buffers by. A buffer that
 /// carries another is refused whole.
-pub const NUX_SCENE_COMMAND_SCHEMA_DIGEST: u64 = 0x3152e17731312f81;
+pub const NUX_SCENE_COMMAND_SCHEMA_DIGEST: u64 = 0xa5f7bdc09b255ab5;
 /// Command record tags. A `Create` whose parent is
 /// `NUX_SCENE_COMMAND_OBJECT_NONE` makes a part of a motion's definition; a
 /// `Drop` record longer than its element carries an exit, as a `Play`
