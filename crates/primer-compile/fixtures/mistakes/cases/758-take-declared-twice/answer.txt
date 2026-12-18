@@ -1,0 +1,13 @@
+== 758 take-declared-twice (main.pr)
+
+main.pr:168:6 name.declared_twice
+  168 | take departure
+      |      ^^^^^^^^^
+  a take is named `departure` already
+  fix: Give each take a name of its own.
+  main.pr:164:6 the first take of this name
+
+name.declared_twice: A name is declared once where it lives: each member of a component, each declaration at the top of a file with those it brings in, and each test has a name of its own.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain name.declared_twice` shows a program refused with that id and the same program corrected.

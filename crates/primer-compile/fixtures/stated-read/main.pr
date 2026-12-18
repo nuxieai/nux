@@ -1,0 +1,44 @@
+use variant_of from "app"
+
+routes nav
+  offer "/"
+
+event client evening_opened()
+
+component Evening
+  resource headline: enum<"calm", "sleep"> = variant_of(name="headline")
+  derive headline_text = headline == "calm" ? "Ten quiet minutes, every day." : "Fall asleep in ten minutes."
+  derive problem = failed(headline)
+
+  on evening_opened
+    begin
+
+  action begin
+    nav = push(nav, path("offer"))
+
+  action done
+    exit
+
+  action again
+    refresh headline
+
+  view
+    for e in stack(nav) key=e.id
+      Offer(headline=headline_text, problem=problem, again=again, done=done)  presentation="cover"
+
+component Offer
+  props
+    headline: string
+    problem: boolean
+    again: action
+    done: action
+
+  view
+    column
+      text headline id="headline"
+      if problem
+        text "We could not choose tonight's words." id="problem"
+      button id="again" press=again
+        text "Choose again"
+      button id="done" press=done
+        text "Done"

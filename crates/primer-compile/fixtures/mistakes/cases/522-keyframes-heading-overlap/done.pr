@@ -1,0 +1,18 @@
+keyframes arrive
+  "welcome"
+    0ms opacity=0
+    300ms opacity=1
+
+keyframes glow
+  0ms opacity=1
+  800ms opacity=0.7
+
+component Done
+  props
+    close: action
+
+  view
+    column animation="arrive"
+      text "Welcome to Stillwater Pro." id="welcome" animation="glow infinite alternate"
+      button id="close" press=close
+        text "Start listening"

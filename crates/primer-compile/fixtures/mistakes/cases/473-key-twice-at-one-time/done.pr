@@ -1,0 +1,14 @@
+keyframes breathe
+  from opacity=1
+  50% opacity=0.4
+  0% opacity=0.9
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro." animation="breathe 1.6s ease-in-out infinite"
+      button id="close" press=close
+        text "Start listening"

@@ -1,0 +1,12 @@
+== 741 media-loose-setting (main.pr)
+
+main.pr:40:86 call.arguments
+  40 |   resource hero = picture(model="xai/grok-imagine-image-2.0", prompt="a quiet lake", aspect_ratio="16:9")
+     |                                                                                      ^^^^^^^^^^^^
+  `picture` has no `aspect_ratio`. Put the model's settings in a shape and hand that: `shape Tall` with `aspect_ratio: string`, then `settings=Tall(aspect_ratio="16:9")`.
+  fix: Put the values `picture` does not declare in a shape, and hand it to `settings`.
+
+call.arguments: A call, and a row of the stack, hand over exactly what is declared: values in order, then each other by its name, each once, with none that is needed left out.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain call.arguments` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+402	price-as-a-signature	host	TypeScript, Swift	The price of a code, which the server answers, declared in a file of its own as a signature with no body, as a TypeScript declaration file declares a function the runtime provides.	refused	fn.no_body	1:1	1:3

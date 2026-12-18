@@ -1,0 +1,1 @@
+918	recording-time-no-curve	launch	CSS	Keys `time` on a `recording-device` without writing `animation-timing-function="linear"`, so the key would silently ease.	refused	recording.time_curve	16:8	16:15

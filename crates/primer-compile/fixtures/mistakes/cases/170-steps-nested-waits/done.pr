@@ -1,0 +1,147 @@
+shape Track
+  id: string
+
+send server find_track(n: number): Track
+send server log_track(n: number)
+
+send server grow_library(n: number)
+  if n > 0
+    let found_0 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 1
+    let found_1 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 2
+    let found_2 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 3
+    let found_3 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 4
+    let found_4 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 5
+    let found_5 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 6
+    let found_6 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 7
+    let found_7 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 8
+    let found_8 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 9
+    let found_9 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 10
+    let found_10 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 11
+    let found_11 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  if n > 12
+    let found_12 = find_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+  log_track(n=n)
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

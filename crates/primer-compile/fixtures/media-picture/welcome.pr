@@ -1,0 +1,8 @@
+component Welcome
+  props
+    hero: string
+
+  view
+    column gap=12
+      image hero id="hero" width=320 height=180 fit="cover"
+      text "Welcome" id="title"

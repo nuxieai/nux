@@ -1,0 +1,1 @@
+290	swipe-down-test	main+main.test	XCTest, Detox	A test swipes the paywall down, in a program where every sheet says swipe=none.	refused	test.swipe_no_sheet	149:3	149:8

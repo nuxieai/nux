@@ -1,0 +1,13 @@
+== 873 customer-unset-many-names (main.pr)
+
+main.pr:97:20 call.arguments
+  97 |     unset_customer("plan", "goal")
+     |                    ^^^^^^^^^^^^^^
+  `unset_customer` takes one list of property names (`string[]`), not 2 separate arguments
+  write: unset_customer(["plan", "goal"])
+  fix: Put the names in one list: `unset_customer(["plan", "goal"])`.
+
+call.arguments: A call, and a row of the stack, hand over exactly what is declared: values in order, then each other by its name, each once, with none that is needed left out.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain call.arguments` shows a program refused with that id and the same program corrected.

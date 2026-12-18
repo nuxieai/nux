@@ -1,0 +1,12 @@
+== 185 picture-by-a-name (paywall.pr)
+
+paywall.pr:69:17 image.source
+  69 |           image mark width=40 height=40
+     |                 ^^^^
+  an `image` names its file in quoted text, and this is a value
+  fix: Name a file in the folder in quotes, or pass the `.address` of a picture a model made. To show one of several pictures, write an `image` for each under an `if`.
+
+image.source: An `image` shows a file in the Experience's folder named in quotes by its path (`image "assets/hero.jpg"`), or the address of a picture a model made (`image lake.address`).
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain image.source` shows a program refused with that id and the same program corrected.

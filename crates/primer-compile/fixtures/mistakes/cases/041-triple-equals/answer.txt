@@ -1,0 +1,12 @@
+== 041 triple-equals (main.pr)
+
+main.pr:50:38 foreign.strict_equals
+  50 |     if (who.plan == none or who.plan === some("free")) and not pro
+     |                                      ^^^
+  Nux has no `===`; `==` compares two values of one type
+  write: if (who.plan == none or who.plan == some("free")) and not pro
+
+foreign.strict_equals: `==` compares two values of one type by their contents: numbers by value, text by its characters, lists item by item in order, and shapes and maps part by part; an optional equals `none` only when it holds none. An action is compared only with `none`, and comparing values of two types is refused, so Nux has one equality.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.strict_equals` shows a program refused with that id and the same program corrected.

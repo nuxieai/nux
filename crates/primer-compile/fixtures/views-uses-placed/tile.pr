@@ -1,0 +1,3 @@
+component Tile
+  view
+    column background-color="#9fcdb9" id="face"

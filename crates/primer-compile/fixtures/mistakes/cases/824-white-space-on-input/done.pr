@@ -1,0 +1,15 @@
+component Done
+  props
+    close: action
+
+  state note = ""
+
+  action set_note(value: string)
+    note = value
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      text "Welcome to Stillwater Pro."
+      input id="note" value=note change=set_note label="Note" height=44 white-space="nowrap"
+      button id="close" press=close
+        text "Start listening"

@@ -1,0 +1,1 @@
+579	visibility-worked-out	done	CSS, React	The close button keeps its place and shows once setup is finished, its `visibility` worked out from a state, as a React style object switches `visibility` on a flag.	refused	visibility.worked	15:26	15:67

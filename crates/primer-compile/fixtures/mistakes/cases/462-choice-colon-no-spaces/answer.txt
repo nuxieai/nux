@@ -1,0 +1,13 @@
+== 462 choice-colon-no-spaces (paywall.pr)
+
+paywall.pr:75:63 choice.colon_spaces
+  75 |             column role="radiogroup" label="Plan" gap=(busy ? 16:12)
+     |                                                               ^^^^^
+  `16:12` reads as a time of day, and a choice's `:` takes a space on each side
+  write: column role="radiogroup" label="Plan" gap=(busy ? 16 : 12)
+  fix: Write `busy ? 16 : 12`.
+
+choice.colon_spaces: A choice's `:` takes a space on each side: `on ? 10 : 20`. Digits, `:` and digits written with no space between them are one time of day, `18:00`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain choice.colon_spaces` shows a program refused with that id and the same program corrected.

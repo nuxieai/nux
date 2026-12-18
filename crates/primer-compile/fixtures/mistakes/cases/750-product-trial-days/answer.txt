@@ -1,0 +1,13 @@
+== 750 product-trial-days (screens.pr)
+
+screens.pr:14:21 shape.unknown_field
+  14 |       match product.trial_days
+     |                     ^^^^^^^^^^
+  `Product` has no field `trial_days`; the fields of `Product` are `id`, `title`, `price`, `period`, `per_month`, `owned`, `offer`, `offer_price`, `offer_period`, `offer_units`, `offer_periods` and `offer_eligible`
+  fix: Read a free trial from the product's introductory offer with `offer == some("free_trial")`. Its length is `offer_periods` periods, each `offer_units` of `offer_period` (`"day"`, `"week"`, `"month"` or `"year"`), so one week free is `"week"`, `1`, `1`, and `offer_eligible == some(true)` says this person can take it.
+  nux/store.pr:1:7 `Product` is declared here
+
+shape.unknown_field: A shape has only the fields it declares, whether its value is written out, `Plan(name="Pro")`, or read, `plan.name`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain shape.unknown_field` shows a program refused with that id and the same program corrected.

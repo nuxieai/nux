@@ -1,0 +1,1 @@
+304	type-into-a-text	done+main.test	Testing Library	A test types her email into the "Email" words above the field, as `getByText` finds an element by what it shows.	refused	test.type_target	151:8	151:21

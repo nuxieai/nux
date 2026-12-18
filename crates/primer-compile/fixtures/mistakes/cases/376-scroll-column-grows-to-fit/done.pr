@@ -1,0 +1,13 @@
+component Done
+  props
+    close: action
+
+  view
+    column height="100%"
+      column flex=1
+        text "Welcome to Stillwater Pro."
+        scroll flex=1
+          column padding=24 gap=16
+            text "Every session, every sleep story, and every course is open to you now. Download any of them to listen offline."
+            button id="close" press=close
+              text "Start listening"

@@ -1,0 +1,14 @@
+== 872 customer-unset-bare-string (main.pr)
+
+main.pr:97:20 type.mismatch
+  97 |     unset_customer("plan")
+     |                    ^^^^^^
+  `unset_customer` takes `names` as a `string[]`, and this is a `string`
+  write: unset_customer(["plan"])
+  fix: Put the name in a list: `unset_customer(["plan"])`.
+  nuxie/person.pr:10:28 `names` is declared here
+
+type.mismatch: Every value has one type, and stands only where that type is taken: a `T` where a `T` is wanted; where an `option<T>` is wanted, write `some(…)` or `none`. Numbers, text, booleans, enum values, shapes and actions never stand for one another, and nothing turns one into another on its own: an element's content is a `string`, and a number shows in a template, `` `${count}` ``.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain type.mismatch` shows a program refused with that id and the same program corrected.

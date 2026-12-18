@@ -1,0 +1,1 @@
+224	test-in-component	main	Rust, Swift, Elixir	The test kept in the component it tests, as a Rust module keeps its tests beside its code.	refused	test.file	143:3	143:46

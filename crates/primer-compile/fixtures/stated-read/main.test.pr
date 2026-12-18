@@ -1,0 +1,27 @@
+test "the first headline before the answer"
+  event evening_opened
+  expect text "headline" == "Ten quiet minutes, every day."
+  expect missing "problem"
+
+test "the headline the answer names"
+  event evening_opened
+  variant_of answers "sleep"
+  expect text "headline" == "Fall asleep in ten minutes."
+  expect missing "problem"
+
+test "an answer that is no headline keeps the first and fails"
+  event evening_opened
+  variant_of answers "dusk"
+  expect text "headline" == "Ten quiet minutes, every day."
+  expect state failed(headline)
+  expect text "problem" == "We could not choose tonight's words."
+
+test "an answer that is no headline after one that is shows the first"
+  event evening_opened
+  variant_of answers "sleep"
+  expect text "headline" == "Fall asleep in ten minutes."
+  tap "again"
+  variant_of answers "dusk"
+  expect text "headline" == "Ten quiet minutes, every day."
+  expect state failed(headline)
+  expect text "problem" == "We could not choose tonight's words."

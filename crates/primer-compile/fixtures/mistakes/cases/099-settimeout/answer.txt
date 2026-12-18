@@ -1,0 +1,12 @@
+== 099 settimeout (main.pr)
+
+main.pr:88:5 foreign.set_timeout
+  88 |     setTimeout(show_offer, 6h)
+     |     ^^^^^^^^^^
+  Nux has no `setTimeout`; an action that runs later is run by a task in the root
+  fix: Declare a task in the root: `task later  when due` with `after(6h, show_offer)` beneath it.
+
+foreign.set_timeout: No line of an action waits: an action that runs later is run by a task in the root.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.set_timeout` shows a program refused with that id and the same program corrected.

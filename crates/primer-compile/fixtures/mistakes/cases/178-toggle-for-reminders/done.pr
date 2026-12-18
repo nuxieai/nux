@@ -1,0 +1,10 @@
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      toggle id="reminders"
+      button id="close" press=close
+        text "Start listening"

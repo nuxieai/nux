@@ -1,0 +1,1 @@
+625	permission-ios-status-word	main	iOS	Comparing `PermissionStatus.state` to `"authorized"`, iOS's name, instead of `"granted"`.	refused	enum.not_member	41:46	41:58

@@ -1,0 +1,12 @@
+== 273 stack-key-name (main.pr)
+
+main.pr:141:29 stack.key
+  141 |     for e in stack(nav) key=e.name
+      |                             ^^^^^^
+  A row of the stack is kept by its entry's `id`, which no other entry ever has.
+  fix: Write `key=e.id`.
+
+stack.key: A row of the stack is kept by its entry's `id`, which no other entry ever has.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain stack.key` shows a program refused with that id and the same program corrected.

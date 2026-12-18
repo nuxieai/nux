@@ -1,0 +1,19 @@
+== 167 top-test-call-by-another-name (main.pr, main.test.pr)
+
+main.test.pr:81:8 test.call
+  81 |   call finish_signup address="ana@example.com"
+     |        ^^^^^^^^^^^^^
+  `call finish_signup` gives every parameter `finish_signup` takes that is not optional, and not `email`
+  fix: Give `email` and each other parameter missing, by its name: `email=value`.
+
+main.test.pr:81:22 test.call
+  81 |   call finish_signup address="ana@example.com"
+     |                      ^^^^^^^
+  `finish_signup` has no parameter `address`; the one parameter of `finish_signup` is `email`
+  fix: Give only the parameters `finish_signup` declares, by their names.
+  main.pr:19:13 `finish_signup` is declared here
+
+test.call: `call` names a send with steps beneath it and gives each parameter it takes that is not optional, by its name and once, with a value written out: `call book_call email="ana@example.com"`.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain test.call` shows a program refused with that id and the same program corrected.

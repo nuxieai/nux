@@ -1,0 +1,12 @@
+== 506 svg-fill-on-column (done.pr)
+
+done.pr:10:22 svg.part_property
+  10 |     column animation="glow 1s infinite alternate"
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `glow` keys `fill` on this `column`, and `fill` paints a part of a drawing; a box takes `background-color`
+  fix: Key the property the element takes, in a block of its own if another element plays this one; the refusal names it.
+
+svg.part_property: A part of an `svg` is keyed by SVG's names, as `opacity`, `fill`, `stroke-width`, `stroke-dashoffset`, `rotate` and a `path`'s `d`; a box of the view by the look's. A part's paint is `fill`, `stroke` and `stroke-width`, and a box's is `background-color`, `border-color` and `border-width`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain svg.part_property` shows a program refused with that id and the same program corrected.

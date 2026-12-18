@@ -1,0 +1,13 @@
+== 321 server-event-shows-a-page (main.pr)
+
+main.pr:52:5 event.away
+  52 |     start
+     |     ^^^^^
+  `gift_received` is an `event server`, which can arrive while she is away, and what `on gift_received` runs shows a component or needs her device
+  fix: Set a state in the action, and show the component from a task that waits for her: `task show when asked and here` with `change(open)`.
+  main.pr:54:10 `start` needs the person here
+
+event.away: An event the server receives can arrive while she is away, so its action shows no component.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain event.away` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+870	customer-write-list-bare	main	JavaScript, Python	Saving the person's interests as a bare list passed directly to `update_customer(["calm", "sleep"])` without a shape.	refused	call.shape_needed	97:21	97:38

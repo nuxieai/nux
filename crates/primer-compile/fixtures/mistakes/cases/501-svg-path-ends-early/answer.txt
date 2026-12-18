@@ -1,0 +1,12 @@
+== 501 svg-path-ends-early (done.pr)
+
+done.pr:9:16 svg.path_data
+  9 |         path d="M10 10 L" fill="none" stroke="currentColor" stroke-width=2
+    |                ^^^^^^^^^^
+  this `d` ends after `L` without its numbers
+  fix: Write the commands from the place the refusal names as SVG reads them, as `d="M4 12 L20 12"`.
+
+svg.path_data: A `path`'s `d` is SVG's path data in quotes: each command letter, `M`, `L`, `H`, `V`, `C`, `S`, `Q`, `T`, `A` or `Z`, followed by its numbers, upper case for a point of the drawing and lower case for one from the last point.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain svg.path_data` shows a program refused with that id and the same program corrected.

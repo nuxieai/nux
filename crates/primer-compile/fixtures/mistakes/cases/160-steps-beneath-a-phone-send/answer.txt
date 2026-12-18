@@ -1,0 +1,12 @@
+== 160 steps-beneath-a-phone-send (done.pr)
+
+done.pr:2:3 steps.place
+  2 |   log_finish(plan=plan)
+    |   ^^^^^^^^^^^^^^^^^^^^^
+  `track_finish` runs on the phone, and steps run on the server: they are written beneath a `send server` line, or beneath a `source server` line whose steps make pictures from `nuxie/media`
+  fix: Write the send as `send server`, keep a `source server` line's steps to making pictures with `nuxie/media`, or remove the lines beneath it.
+
+steps.place: Steps are written beneath a `send server` line at the top of a file: the work the server does when the send is made, or beneath a `source server` line whose steps make pictures with `nuxie/media`. A `send client` runs on the phone, and any other `source` answers without changing anything, so neither takes steps.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain steps.place` shows a program refused with that id and the same program corrected.

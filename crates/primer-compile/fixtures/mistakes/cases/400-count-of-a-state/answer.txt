@@ -1,0 +1,12 @@
+== 400 count-of-a-state (main.pr)
+
+main.pr:38:26 fact.history_args
+  38 |   resource shown = count(counted_event)
+     |                          ^^^^^^^^^^^^^
+  what is counted is fixed when the plan is made, so her device can count it with no connection, and this reads something that changes
+  fix: Write the name itself, `count("offer_shown")`; for two names, read two counts and choose between them.
+
+fact.history_args: What a host is asked about the person's history is fixed when the plan is made: its values are literals and enum values. To vary the question, write one call for each case and choose between them.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain fact.history_args` shows a program refused with that id and the same program corrected.

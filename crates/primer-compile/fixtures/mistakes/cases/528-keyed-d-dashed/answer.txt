@@ -1,0 +1,12 @@
+== 528 keyed-d-dashed (done.pr)
+
+done.pr:13:111 keyframes.d_dashed
+  13 |         path d="M2 12 Q12 4 22 12" fill="none" stroke=#16a34a stroke-width=2 stroke-dasharray="2 2" animation="ripple 1.2s ease-in-out infinite alternate"
+     |                                                                                                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `ripple` keys `d` on this `path`, whose stroke is dashed, by `stroke-dasharray` or by keys of its dashes: its dashes are measured along the resting `d` when the file compiles
+  fix: Key the `path`'s `d` or its dashes, not both: remove `stroke-dasharray` and any keyed `stroke-dashoffset` from the `path`, or draw the dashes as a second `path` whose `d` is not keyed.
+
+keyframes.d_dashed: A `path` keys its `d` or its dashes, not both, and a `path` whose `d` is keyed draws its stroke whole: a dashed stroke's dashes, written by `stroke-dasharray` or keyed, are measured along the resting `d` when the file compiles, so they would not fit the path as it changes shape.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.d_dashed` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 143 test-tap-unknown-id (main.test.pr)
+
+main.test.pr:7:7 test.unknown_id
+  7 |   tap "dismiss"
+    |       ^^^^^^^^^
+  no component a route of the root presents has an element with `id="dismiss"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="dismiss"`.
+
+test.unknown_id: A test's `tap`, `expect text`, `expect has` and `expect missing` name an `id` given to an element of a component a row of the stack shows.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.unknown_id` shows a program refused with that id and the same program corrected.

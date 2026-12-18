@@ -1,0 +1,12 @@
+== 607 animation-range-no-timeline (paywall.pr)
+
+paywall.pr:73:55 animation-range.value
+  73 |           box class=Mark animation="shrink 1s linear" animation-range="0 120"
+     |                                                       ^^^^^^^^^^^^^^^
+  `animation-range=` sets where a scroll or drag timeline runs its animation, and this element has no `animation-timeline=`
+  fix: Write `"normal"`, two different lengths in points such as `animation-range="0 120"`, or two different percents such as `animation-range="0% 50%"`, beside `animation-timeline=`.
+
+animation-range.value: `animation-range=` goes beside `animation-timeline=` and takes quoted text with `normal`, two different lengths in points (`"0 120"` or `"0px 120px"`) or two different percents (`"0% 50%"`).
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animation-range.value` shows a program refused with that id and the same program corrected.

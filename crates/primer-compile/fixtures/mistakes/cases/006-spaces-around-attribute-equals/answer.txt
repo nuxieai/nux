@@ -1,0 +1,3 @@
+== 006 spaces-around-attribute-equals (paywall.pr)
+
+compiles

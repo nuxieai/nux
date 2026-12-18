@@ -1,0 +1,78 @@
+test "the app is open at 18:00"
+  clock to 09:00
+  event onboarding_completed
+  tap "close"
+  clock to 18:00
+  expect route offer
+
+test "the offer waits for her to come back"
+  clock to 09:00
+  event onboarding_completed
+  tap "close"
+  app closes
+  clock to 18:00
+  expect route none
+  expect held server
+  clock to 20:00
+  app opens
+  expect route offer
+
+test "closed across 18:00 and opened in time, the offer shows at the opening"
+  clock to 09:00
+  event onboarding_completed
+  tap "close"
+  app closes
+  clock to 23:00
+  expect route none
+  app opens
+  expect route offer
+  expect held client
+
+test "away past midnight, there is no offer"
+  clock to 09:00
+  event onboarding_completed
+  tap "close"
+  app closes
+  clock to 01:00
+  app opens
+  expect route none
+  expect ended
+
+test "opened the next day, there is no offer"
+  clock to 09:00
+  event onboarding_completed
+  tap "close"
+  app closes
+  clock +1d
+  app opens
+  expect route none
+  expect ended
+
+test "it works in airplane mode"
+  offline
+  clock to 09:00
+  event onboarding_completed
+  tap "close"
+  clock to 18:00
+  expect route offer
+  expect held client
+
+test "the offer shows on her phone and on her iPad, and the first close counts"
+  on phone
+  app opens
+  clock to 09:00
+  event onboarding_completed
+  tap "close"
+  clock to 18:00
+  expect route offer
+  on ipad
+  app opens
+  expect route offer
+  tap "close"
+  expect route none
+  on phone
+  expect route offer
+  app closes
+  app opens
+  expect route none
+  expect ended

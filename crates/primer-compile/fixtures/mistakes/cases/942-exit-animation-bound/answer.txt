@@ -1,0 +1,12 @@
+== 942 exit-animation-bound (paywall.pr)
+
+paywall.pr:97:163 exit-animation.bound
+  97 |                 text "Billed through the store after the trial. Cancel any time." class=Note color="faint" font-size="0.76rem" id="terms" -primer-exit-animation=(failed ? "fade_out 150ms" : "fade_out 300ms")
+     |                                                                                                                                                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `-primer-exit-animation=` is given a value worked out as the view runs: it is quoted text written out
+  fix: Write `-primer-exit-animation=` as quoted text; to pick between exits, put each one on its own side of an `if` or `match`.
+
+exit-animation.bound: `-primer-exit-animation=` is quoted text written out: the one-shot animation an element plays as it leaves.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain exit-animation.bound` shows a program refused with that id and the same program corrected.

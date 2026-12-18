@@ -1,0 +1,1489 @@
+//! Refusal checks for the `views` family.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+mod support;
+
+#[allow(unused_imports)]
+use primer_compile::checked::{FaceDecl, ImageFit, Picture, ViewNode};
+#[allow(unused_imports)]
+use primer_compile::refusals::{self, Refusal};
+#[allow(unused_imports)]
+use primer_compile::syntax::{Pos, Span};
+#[allow(unused_imports)]
+use primer_compile::{Asset, AssetKind, Drawing, Header, check, check_in, emit};
+#[allow(unused_imports)]
+use support::refusals::*;
+#[test]
+fn a_view_checks_clean() {
+    clean(&[("main.pr", &with_view("\
+column
+  text \"Hello\" id=\"title\" color=#1d1d1f width=\"50%\"
+  text `${expanded ? \"open\" : \"shut\"}`
+  button id=\"close\" press=close
+    text \"Close\"
+  button press=expand disabled=(not expanded) label=\"Expand\"
+  if expanded
+    text \"Open\"
+  else
+    box
+      text \"Shut\""))]);
+}
+
+/// A tag takes `id`, `class`, `press`, `text`, `label`, `role`, the look's
+/// properties, `disabled` on a control and `checked` on a radio: any other
+/// attribute is refused where its name is written, and what it is given is
+/// not read.
+#[test]
+fn an_attribute_a_tag_does_not_take() {
+    for (view, needle) in [
+        ("text \"a\" visible=expanded", "visible"),
+        ("text \"a\" hidden=true", "hidden"),
+        ("button press=expand busy=expanded\n  text \"Go\"", "busy"),
+        ("box selected=expanded", "selected"),
+        ("text \"a\" price=\"$1\"", "price"),
+        ("text \"a\" lines=2", "lines"),
+        ("text \"a\" visible=nothing", "visible"),
+    ] {
+        refused(&with_view(view), "view.unknown_attribute", needle);
+    }
+    // A name near one the tag takes is offered as an edit.
+    let found = refusals_of(&[("main.pr", &with_view("text \"a\" colr=#1d1d1f"))]);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].id, "view.unknown_attribute");
+    assert_eq!(found[0].write.as_ref().map(|edit| edit.text.as_str()), Some("color"), "{found:#?}");
+    // A style property the look is not written with is refused by name,
+    // on a tag as in a style.
+    refused(&with_view("box z-index=1"), "style.property", "z-index");
+    // `label` on a `text` and a `button`, `disabled` on a control.
+    clean(&[("main.pr", &with_view("column\n  text \"a\" label=\"A\"\n  button press=expand disabled=expanded label=\"Go\""))]);
+    // `label` on any other tag too: with no role it changes nothing read.
+    clean(&[("main.pr", &with_view("column label=\"Plans\"\n  box label=\"Plans\"\n  row label=\"A lake\""))]);
+}
+
+/// `progress` requires `value=` and `label=`, rejects `max <= 0`, and rejects
+/// children or words after its tag.
+#[test]
+fn progress_tag_checks_value_max_label_and_children() {
+    clean(&[("main.pr", &with_view("column\n  progress value=40 max=100 label=\"Loading\""))]);
+    clean(&[("main.pr", &with_view("column\n  progress value=40 label=\"Loading\""))]);
+    refused(&with_view("column\n  progress value=40"), "control.no_label", "progress");
+    refused(&with_view("column\n  progress label=\"Loading\""), "control.value", "progress");
+    refused(&with_view("column\n  progress value=40 max=0 label=\"Loading\""), "control.value", "0");
+    refused(&with_view("column\n  progress value=40 label=\"Loading\"\n    text \"Inside\""), "control.children", "text");
+}
+
+/// `role=` says what a container is to a screen reader, and `"radio"` what
+/// a `button` is: written out in quotes, or worked out as the view runs as
+/// one of the roles. A role written bare, a word that is no role and a
+/// value of another type are refused where they are written; a role on a
+/// tag that does not take it, or that may be one that it does not, is
+/// refused; a container with `role="button"` needs a press and a name, and
+/// takes `disabled=`. `checked=` goes on a `button role="radio"` alone. A
+/// role refused is refused once: its `checked=` and `disabled=` are not
+/// refused again.
+#[test]
+fn a_role_and_checked() {
+    clean(&[(
+        "main.pr",
+        &with_view(
+            "\
+column
+  box role=\"image\" label=\"A lake\"
+    text \"Lake\"
+  stack role=\"image\" label=\"A lake\"
+    box height=80 background-color=#2f4f3f
+  box role=\"image\"
+    text \"Decoration\"
+  column role=\"group\" label=\"Plans\"
+    text \"Yearly\"
+  column role=\"group\"
+    text \"Monthly\"
+  row role=\"radiogroup\" label=\"Plan\"
+    button role=\"radio\" checked=expanded press=expand
+      text \"Yearly\"
+    button role=\"radio\" checked=(not expanded) press=expand disabled=expanded
+      text \"Monthly\"
+  button role=\"radio\" checked=true press=expand
+    text \"Alone\"
+  box role=\"button\" press=expand label=\"Open\" disabled=expanded
+  box role=\"button\" press=expand
+    text \"Open\"
+  box role=(expanded ? \"image\" : \"group\") label=\"Swap\"",
+        ),
+    )]);
+    // A role written bare is quoted by the edit; a word that is no role
+    // is none of them, with the one role spelled near it as the edit.
+    let edit_of = |view: &str| {
+        let found = refusals_of(&[("main.pr", &with_view(view))]);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        (found[0].id, found[0].write.as_ref().map(|edit| edit.text.clone()))
+    };
+    assert_eq!(edit_of("column role=group"), ("value.unquoted", Some("\"group\"".to_string())));
+    assert_eq!(edit_of("column role=grop"), ("enum.not_member", Some("\"group\"".to_string())));
+    assert_eq!(edit_of("column role=\"grop\""), ("enum.not_member", Some("\"group\"".to_string())));
+    assert_eq!(edit_of("column role=section"), ("enum.not_member", None));
+    clean(&[("main.pr", &with_view("column role=\"group\""))]);
+    refused_nth(&with_view("column role=expanded"), "type.mismatch", "expanded", 3);
+    refused(&with_view("text \"a\" role=\"group\""), "role.tag", "\"group\"");
+    refused(&with_view("spacer role=\"group\""), "role.tag", "\"group\"");
+    refused(&with_view("text \"a\" role=\"image\""), "role.tag", "\"image\"");
+    refused(&with_view("box role=\"radio\""), "role.tag", "\"radio\"");
+    refused(&with_view("button role=\"group\" press=expand checked=expanded\n  text \"Go\""), "role.tag", "\"group\"");
+    refused(&with_view("box role=(expanded ? \"image\" : \"radio\")"), "role.tag", "expanded ?");
+    // A role worked out is told what to write: a role written out, or one
+    // chosen between the roles the tag takes.
+    let found = refusals_of(&[("main.pr", &with_view("box role=(expanded ? \"image\" : \"radio\")"))]);
+    let says = "write a role out, such as `role=\"image\"`, or choose it with `if` between the roles `box` takes, `\"image\"`, `\"group\"`, `\"radiogroup\"` or `\"button\"`";
+    assert!(found.first().is_some_and(|refusal| refusal.message.ends_with(says)), "{found:#?}");
+    refused(&with_view("box role=\"button\" label=\"Open\""), "role.press", "\"button\" label");
+    refused(&with_view("box role=\"button\" press=expand"), "button.unnamed", "box");
+    refused(&with_view("button checked=expanded press=expand\n  text \"Go\""), "checked.not_radio", "checked");
+    refused(&with_view("box checked=expanded"), "checked.not_radio", "checked");
+    refused(&with_view("row role=\"radiogroup\" label=\"Plan\" checked=expanded"), "checked.not_radio", "checked");
+    refused(&with_view("button role=\"radio\" checked=1 press=expand\n  text \"Go\""), "type.mismatch", "1");
+    refused(&with_view("column role=\"group\" disabled=expanded"), "disabled.not_control", "disabled");
+}
+
+/// A role is quoted text wherever it is written: the value of a `role=`, a
+/// branch of an `if` it is, what an action is handed beneath it and what
+/// a call inside it is handed. An enum written in place with the same
+/// values, in the same order, is the same type as the roles. A role
+/// written bare that names a value in reach is that value, and the fix
+/// says to quote it.
+#[test]
+fn a_role_is_quoted_wherever_it_is_written() {
+    let roles = "enum<\"image\", \"group\", \"radiogroup\", \"button\", \"radio\">";
+    let program = |view: &str| {
+        with_view(view)
+            .replacen("  action expand\n", &format!("  action choose(r: {roles})\n    expanded = r == \"group\"\n  action expand\n"), 1)
+            .replace("event client started()\n", &format!("event client started()\n\nfn pick(r: {roles}): {roles} = r\n"))
+    };
+    let pressed = "button press=choose(group)\n  text \"Go\"";
+    refused(&program(pressed), "value.unquoted", "group)");
+    let beneath = format!("column role=\"group\"\n  {}", pressed.replace('\n', "\n  "));
+    refused(&program(&beneath), "value.unquoted", "group)");
+    refused(&program("box role=(expanded ? image : \"group\")"), "value.unquoted", "image :");
+    refused(&program("box role=(pick(group) == \"image\" ? \"image\" : \"group\")"), "value.unquoted", "group)");
+    clean(&[("main.pr", &program(&beneath.replace("choose(group)", "choose(\"group\")")))]);
+    clean(&[("main.pr", &program("box role=(pick(\"group\") == \"image\" ? \"image\" : \"group\")"))]);
+    // A role written bare that names a state is the state.
+    let named = with_view("column role=group").replacen("  action expand\n", "  state group = true\n  action expand\n", 1);
+    let found = refusals_of(&[("main.pr", &named)]);
+    assert_eq!(found.iter().map(|refusal| (refusal.id, refusal.write.is_some())).collect::<Vec<_>>(), [("type.mismatch", false)], "{found:#?}");
+    assert!(found[0].fix.ends_with("To give the word, quote it: `role=\"group\"`."), "{found:#?}");
+}
+
+/// A misspelled `press` is refused once, as an attribute the tag does not
+/// take, where its name is written, with `press` offered as the edit; what
+/// it is given is not read, so the action it names is not refused too.
+#[test]
+fn a_misspelled_press_is_offered_press() {
+    let source = with_view("button pres=close\n  text \"Close\"");
+    refused(&source, "view.unknown_attribute", "pres=");
+    let found = refusals_of(&[("main.pr", &source)]);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].write.as_ref().map(|edit| edit.text.as_str()), Some("press"), "{found:#?}");
+}
+
+#[test]
+fn id_twice() {
+    // Across the two sides of an `if` too: each side is an object of its
+    // own, and a scene name denotes one object. PROVISIONAL UNIV-6445: the
+    // card allows one `id` on both sides of an `if` / `else`.
+    refused_nth(&with_view("if expanded\n  text \"a\" id=\"same\"\nelse\n  text \"b\" id=\"same\""), "id.twice", "\"same\"", 1);
+}
+
+/// An `id` takes no name an object has without an author writing it:
+/// `root`, the root object of every component, and empty text, the name
+/// of an object with no `id`.
+#[test]
+fn an_id_is_no_name_an_object_takes_on_its_own() {
+    refused(&with_view("button id=\"root\" press=expand label=\"Expand\""), "name.reserved", "\"root\"");
+    refused(&with_view("column\n  text \"a\" id=\"\""), "name.reserved", "\"\"");
+    // A name only like one is any other name.
+    clean(&[("main.pr", &with_view("column\n  text \"a\" id=\"Root\"\n  text \"b\" id=\"root2\""))]);
+}
+
+#[test]
+fn view_if_one_element() {
+    refused(&with_view("if expanded\n  text \"a\"\nelse\n  text \"b\"\n  text \"c\""), "view.if_one_element", "else");
+}
+
+/// Each side of an `if` in a view shows one element: a side of an
+/// `else if` holding two is refused there, as an `else` side is.
+#[test]
+fn view_else_if_one_element() {
+    refused(&with_view("if expanded\n  text \"a\"\nelse if not expanded\n  text \"b\"\n  text \"c\"\nelse\n  text \"d\""), "view.if_one_element", "else if not expanded");
+}
+
+/// An `if` in a view with its `else if` lines shows one side of at most
+/// [`primer_plan::limits::MAX_ARMS`]: one side more is refused at the `if`,
+/// and as many as that checks clean.
+#[test]
+fn a_view_chain_of_more_sides_than_a_view_shows_is_refused() {
+    let chain = |sides: usize| {
+        let mut view = String::from("if expanded\n  text \"0\"\n");
+        for side in 1..sides - 1 {
+            view.push_str(&format!("else if expanded\n  text \"{side}\"\n"));
+        }
+        view.push_str("else\n  text \"last\"");
+        with_view(&view)
+    };
+    let most = primer_plan::limits::MAX_ARMS as usize;
+    clean(&[("main.pr", &chain(most))]);
+    refused(&chain(most + 1), "limit.plan", "if expanded");
+}
+
+#[test]
+fn attribute_twice() {
+    // Content is the `text` attribute given straight after the tag, so
+    // `text=` beside content is a second value for the object's `text`.
+    refused(&with_view("column\n  text \"a\" text=\"b\""), "attribute.twice", "text=");
+    refused(&with_view("column\n  text \"a\"\n    text=\"b\""), "attribute.twice", "text=");
+}
+
+/// `press=` names an action of the component or an action prop, with
+/// every value it takes; a request is the root's alone; and a view reads
+/// what its component reads, its `if` a boolean.
+#[test]
+fn press_and_reads_in_a_view() {
+    refused(&with_view("button press=exit label=\"Home\""), "flow.outside_root", "exit label");
+    refused_nth(&with_view("button press=expanded label=\"Open\""), "name.wrong_role", "expanded", 3);
+    refused(&with_view("button press=nothing label=\"Open\""), "name.unknown", "nothing");
+    refused(&with_view("button press=expand(1) label=\"Open\""), "call.arguments", "expand(1)");
+    refused(&with_view("if 1\n  text \"a\""), "type.mismatch", "1");
+    refused(&with_view("text missing"), "name.unknown", "missing");
+    refused(&with_view("text \"a\" id=3"), "id.not_text", "3");
+}
+
+/// A `button` is named only by what can hold words. Words written out
+/// that are empty or only spaces name nothing, on every side of an `if`;
+/// a value read as the view runs, or a template with a value in it, may
+/// hold words, so it names the button. A `label` is text. A `button`
+/// inside another is named on its own, and its words do not name the one
+/// around it; the words of any element shown inside name it. An image
+/// inside names it by its own label alone, as the engine takes an image's
+/// label when no words are read, and nothing the image holds is read; one
+/// that may be a group names it by what it holds too.
+#[test]
+fn a_button_is_named_only_by_words() {
+    let unnamed = |view: &str| refused(&with_view(view), "button.unnamed", "button");
+    unnamed("button press=expand\n  text \"\"");
+    unnamed("button press=expand\n  text \"  \"");
+    unnamed("button press=expand\n  text ``");
+    unnamed("button press=expand\n  text");
+    unnamed("button press=expand\n  text id=\"words\"");
+    unnamed("button press=expand\n  text (expanded ? \"\" : \" \")");
+    unnamed("button press=expand\n  if expanded\n    text \"\"\n  else\n    box\n      text \" \"");
+    unnamed("button press=expand label=\"\"");
+    unnamed("button press=expand label=\" \"");
+    unnamed("button press=expand text=\"\"");
+    unnamed("button \"\" press=expand");
+    unnamed("button press=expand\n  button press=expand label=\"Info\"");
+    unnamed("button press=expand\n  button press=expand\n    text \"Info\"");
+    // An image is read by its label alone: nothing it holds names a button.
+    unnamed("button press=expand\n  box role=\"image\"\n    text \"Lake\"");
+    unnamed("button press=expand\n  box role=\"image\" label=\"\"\n    text \"Lake\"");
+    refused(&with_view("box role=\"button\" press=expand\n  box role=\"image\"\n    text \"Lake\""), "button.unnamed", "box");
+    // A label names a record only on a `text` or on an element with a
+    // role: on a box with no role it is not read, and names nothing.
+    unnamed("button press=expand\n  box \"\" label=\"Ignored\"");
+    refused(&with_view("button press=expand label=true"), "type.mismatch", "true");
+    let named = with_view(
+        "\
+column
+  button press=expand
+    text name
+  button press=expand
+    text `${name}`
+  button press=expand
+    text (expanded ? \"Open\" : \"\")
+  button press=expand
+    if expanded
+      text \"Open\"
+  button press=expand label=name
+  button press=expand text=name
+  button press=expand
+    box \"Open\"
+  button press=expand label=\"Plans\"
+    button press=expand
+      text \"Yearly\"
+  button press=expand
+    text \"Save\"
+    button press=expand label=\"Info\"
+  button press=expand
+    box role=\"image\" label=\"A lake\"
+      text \"Lake\"
+  button press=expand
+    box role=(expanded ? \"image\" : \"group\")
+      text \"Lake\"
+  button press=expand
+    box role=(expanded ? \"button\" : \"group\") press=expand
+      text \"Lake\"",
+    )
+    .replace("  state expanded = false\n", "  state expanded = false\n  state name = \"\"\n");
+    clean(&[("main.pr", &named)]);
+}
+
+/// What a button named only by one value gets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Naming {
+    /// It compiles: the value may show words.
+    Named,
+    /// `button.unnamed`, alone: the value shows no words.
+    Unnamed,
+    /// Refused for the value itself, and not again as `button.unnamed`.
+    Refused,
+}
+
+/// A program whose one `button` is named only by `beneath` (the lines
+/// under it) or `on` (written on its line), with a value of each kind in
+/// reach.
+fn named_by(on: &str, beneath: &str) -> String {
+    let beneath: String = beneath.lines().map(|line| format!("        {line}\n")).collect();
+    format!(
+        "\
+shape Price
+  amount: number
+fn shout(x: string): string = x
+fn yes(): boolean = true
+fn twice(x: number): number = x * 2
+
+theme
+  ink = #111111
+
+{BASE}  state flag = false
+  state name = \"Ann\"
+  state count = 0
+  state maybe: option<string> = none
+  state guess: option<number> = none
+  state names: string[] = [\"a\"]
+  state plan: enum<\"annual\", \"monthly\"> = \"annual\"
+  state price: Price = Price(amount=1)
+  derive mixed = plan == \"annual\" ? \"\" : \"Monthly\"
+  derive blank = plan == \"annual\" ? \"\" : \" \"
+  derive score = plan == \"annual\" ? 1 : 2
+  view
+    column
+      button press=close{on}
+{beneath}"
+    )
+}
+
+fn naming_of(source: &str) -> Naming {
+    match check(&[("main.pr", source)], "main") {
+        Ok(_) => Naming::Named,
+        Err(refused) => {
+            let ids: Vec<&str> = refused.refusals.iter().map(|refusal| refusal.id).collect();
+            if ids == ["button.unnamed"] {
+                Naming::Unnamed
+            } else if ids.contains(&"button.unnamed") {
+                panic!("refused twice for one mistake: {ids:?}\n{source}")
+            } else {
+                Naming::Refused
+            }
+        }
+    }
+}
+
+/// Whether a value names a button is decided from the value as checked,
+/// its kind and its type: one answer for every kind, as a `text`'s
+/// content beneath the button and as its `label`. Both take a `string`
+/// alone, so any other value is refused where it is written and names
+/// nothing more. A `string` shows words, unless written out empty; a
+/// template does when it has words or a value; a read, a call or a
+/// worked-out value may. An `if` or a `match` names it when a side may.
+#[test]
+fn a_button_is_named_by_the_value_as_checked() {
+    use Naming::{Named, Refused, Unnamed};
+    let rows: &[(&str, Naming, Naming)] = &[
+        // (value, as a `text` beneath, as `label=`)
+        ("\"Buy\"", Named, Named),
+        ("\"\"", Unnamed, Unnamed),
+        ("\"   \"", Unnamed, Unnamed),
+        ("`${name}`", Named, Named),
+        ("`Hi ${count}`", Named, Named),
+        ("``", Unnamed, Unnamed),
+        ("5", Refused, Refused),
+        ("true", Refused, Refused),
+        ("#ff0000", Refused, Refused),
+        ("50%", Refused, Refused),
+        ("ink", Refused, Refused),
+        ("[\"a\"]", Refused, Refused),
+        ("Price(amount=1)", Refused, Refused),
+        ("name", Named, Named),
+        ("count", Refused, Refused),
+        ("flag", Refused, Refused),
+        ("maybe", Refused, Refused),
+        ("names", Refused, Refused),
+        ("plan", Named, Named),
+        ("price", Refused, Refused),
+        ("(match maybe { case some(maybe) => maybe, case none => \"\" })", Named, Named),
+        ("(flag ? \"On\" : \"\")", Named, Named),
+        ("(flag ? \"\" : \" \")", Unnamed, Unnamed),
+        ("(flag ? 1 : 2)", Refused, Refused),
+        ("(flag ? true : false)", Refused, Refused),
+        ("mixed", Named, Named),
+        ("blank", Named, Named),
+        ("shout(name)", Named, Named),
+        ("shout(\"\")", Named, Named),
+        ("yes()", Refused, Refused),
+    ];
+    let mut wrong = Vec::new();
+    for &(value, as_text, as_label) in rows {
+        let text = naming_of(&named_by("", &format!("text {value}")));
+        if text != as_text {
+            wrong.push(format!("text {value}: wanted {as_text:?}, got {text:?}"));
+        }
+        let label = naming_of(&named_by(&format!(" label={value}"), ""));
+        if label != as_label {
+            wrong.push(format!("label={value}: wanted {as_label:?}, got {label:?}"));
+        }
+    }
+    // A view `if` beneath names it when a side may; a `text` with no
+    // content shows no words.
+    for (beneath, wanted) in [
+        ("if flag\n  text \"\"\nelse\n  text \"Off\"", Named),
+        ("if flag\n  text true\nelse\n  text #ff0000", Refused),
+        ("if flag\n  text 50%\nelse\n  text \"\"", Refused),
+        ("if flag\n  text \"\"\nelse\n  text \" \"", Unnamed),
+        ("text", Unnamed),
+        ("text text=\"Buy\"", Named),
+        ("text text=\"\"", Unnamed),
+    ] {
+        let got = naming_of(&named_by("", beneath));
+        if got != wanted {
+            wrong.push(format!("{beneath:?}: wanted {wanted:?}, got {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} values name the button wrongly:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// What a value given as an element's content gets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Taken {
+    /// It compiles.
+    Shows,
+    /// Refused where it is written, with this id: once for each value
+    /// written that is not a `string`.
+    Refused(&'static str),
+    /// A number: one `type.mismatch`, at the whole value, whose fix names
+    /// the template that shows the whole value as written, brackets left
+    /// out, and whose edit writes that template in place of the value.
+    /// Where the value cannot be written inside a template as it is, the
+    /// fix names `${…}` and there is no edit.
+    Number(&'static str),
+}
+
+/// Each content of [`an_element_s_content_is_a_string`] and
+/// [`each_edit_of_a_content_compiles`], beneath a button its `label` names,
+/// and what it gets.
+const CONTENT_ROWS: &[(&str, Taken)] = &[
+    ("text \"Buy\"", Taken::Shows),
+    ("text \"\"", Taken::Shows),
+    ("text `${name}`", Taken::Shows),
+    ("text `${count} left`", Taken::Shows),
+    ("text `${price.amount}`", Taken::Shows),
+    ("text name", Taken::Shows),
+    ("text (match maybe { case some(maybe) => maybe, case none => \"\" })", Taken::Shows),
+    ("text (flag ? \"On\" : \"Off\")", Taken::Shows),
+    ("text (flag ? name : \"Off\")", Taken::Shows),
+    ("text mixed", Taken::Shows),
+    ("text shout(name)", Taken::Shows),
+    ("text text=name", Taken::Shows),
+    ("text 5", Taken::Number("`${5}`")),
+    ("text 2.5", Taken::Number("`${2.5}`")),
+    ("text count", Taken::Number("`${count}`")),
+    ("text (count)", Taken::Number("`${count}`")),
+    ("text ((count))", Taken::Number("`${count}`")),
+    ("text price.amount", Taken::Number("`${price.amount}`")),
+    ("text (count + 1)", Taken::Number("`${count + 1}`")),
+    ("text (count * 2 - 1)", Taken::Number("`${count * 2 - 1}`")),
+    ("text -5", Taken::Number("`${-5}`")),
+    ("text twice(count)", Taken::Number("`${twice(count)}`")),
+    ("text (match guess { case some(g) => g, case none => 5 })", Taken::Number("`${match guess { case some(g) => g, case none => 5 }}`")),
+    ("text (flag ? 1 : 2)", Taken::Number("`${flag ? 1 : 2}`")),
+    ("text (flag ? count : 2)", Taken::Number("`${flag ? count : 2}`")),
+    ("text score", Taken::Number("`${score}`")),
+    ("text text=count", Taken::Number("`${count}`")),
+    ("text text=(count + 1)", Taken::Number("`${count + 1}`")),
+    ("text (flag ? 1 : \"Off\")", Taken::Refused("type.mismatch")),
+    ("text (flag ? \"On\" : count)", Taken::Refused("type.mismatch")),
+    ("text (match maybe { case some(maybe) => maybe, case none => 5 })", Taken::Refused("type.mismatch")),
+    ("text (match guess { case some(guess) => guess, case none => \"none\" })", Taken::Refused("type.mismatch")),
+    ("text true", Taken::Refused("type.mismatch")),
+    ("text flag", Taken::Refused("type.mismatch")),
+    ("text yes()", Taken::Refused("type.mismatch")),
+    ("text (flag ? true : false)", Taken::Refused("type.mismatch")),
+    // An enum's value shows as its text.
+    ("text plan", Taken::Shows),
+    ("text \"annual\"", Taken::Shows),
+    ("text #ff0000", Taken::Refused("type.mismatch")),
+    ("text 50%", Taken::Refused("type.mismatch")),
+    ("text text=#ff0000", Taken::Refused("type.mismatch")),
+    ("text [\"a\"]", Taken::Refused("type.mismatch")),
+    ("text names", Taken::Refused("type.mismatch")),
+    ("text Price(amount=1)", Taken::Refused("type.mismatch")),
+    ("text price", Taken::Refused("type.mismatch")),
+    ("text 2s", Taken::Refused("type.mismatch")),
+    ("text guess", Taken::Refused("type.mismatch")),
+    ("text maybe", Taken::Refused("optional.unguarded")),
+    ("text text=maybe", Taken::Refused("optional.unguarded")),
+];
+
+/// An element's content is a `string`, or an enum's value shown as its
+/// text, given after its tag or as `text=`, on a `text` and on every
+/// other tag. Any other value is refused where it
+/// is written, once, as a whole: a number with the template that shows
+/// the whole value as the author wrote it.
+#[test]
+fn an_element_s_content_is_a_string() {
+    use Taken::{Number, Refused, Shows};
+    let mut wrong = Vec::new();
+    for &(line, wanted) in CONTENT_ROWS {
+        // The button is named by its `label`, so only the content can be
+        // refused.
+        let source = named_by(" label=\"Buy\"", line);
+        let got = match check(&[("main.pr", source.as_str())], "main") {
+            Ok(_) => Ok(()),
+            Err(refused) => Err(refused.refusals),
+        };
+        let fault = match (wanted, &got) {
+            (Shows, Ok(())) => None,
+            (Refused(id), Err(refusals)) if refusals.iter().all(|refusal| refusal.id == id) => None,
+            (Number(template), Err(refusals)) => match refusals.as_slice() {
+                [refusal] if refusal.id == "type.mismatch" && refusal.fix.contains(template) => {
+                    let edit = refusal.write.as_ref().map(|edit| edit.text.as_str());
+                    let wanted_edit = (template != "`${…}`").then_some(template);
+                    (edit != wanted_edit).then(|| format!("its edit writes {edit:?}, not {wanted_edit:?}"))
+                }
+                _ => Some(String::new()),
+            },
+            _ => Some(String::new()),
+        };
+        if let Some(fault) = fault {
+            let answered = match &got {
+                Ok(()) => "it compiles".to_string(),
+                Err(refusals) => refusals.iter().map(|refusal| format!("{}: {} Fix: {}", refusal.id, refusal.message, refusal.fix)).collect::<Vec<_>>().join("; "),
+            };
+            wrong.push(format!("{line}: wanted {wanted:?}, got {answered} {fault}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} contents are taken wrongly:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// What each edit a refusal of [`CONTENT_ROWS`] offers makes of the
+/// program: every edit applied, the program compiles. So no fix for a
+/// content, or for a `label`, which takes the same `string`, leads to
+/// another refusal: none is written at a part of the value that the
+/// whole would refuse again. Each content is tried as written and, when
+/// it is a value after `text`, as the button's `label`.
+#[test]
+fn each_edit_of_a_content_compiles() {
+    let mut wrong = Vec::new();
+    let mut edited = 0;
+    for &(line, _) in CONTENT_ROWS {
+        let mut sources = vec![named_by(" label=\"Buy\"", line)];
+        if let Some(value) = line.strip_prefix("text ").filter(|value| !value.starts_with("text=")) {
+            sources.push(named_by(&format!(" label={value}"), ""));
+        }
+        for source in sources {
+            let Err(refused) = check(&[("main.pr", source.as_str())], "main") else { continue };
+            let mut edits: Vec<_> = refused.refusals.iter().filter_map(|refusal| refusal.write.as_ref()).collect();
+            if edits.is_empty() {
+                continue;
+            }
+            edited += 1;
+            // Last first, so each place is still where it was written.
+            edits.sort_by_key(|edit| std::cmp::Reverse((edit.at.start, edit.at.end)));
+            let fixed = edits.iter().fold(source.clone(), |fixed, edit| applied(&fixed, &edit.at, &edit.text));
+            if let Err(again) = check(&[("main.pr", fixed.as_str())], "main") {
+                let said: Vec<String> = again.refusals.iter().map(|refusal| format!("{}: {} Fix: {}", refusal.id, refusal.message, refusal.fix)).collect();
+                wrong.push(format!("{line}: the edits give a program refused with {}", said.join("; ")));
+            }
+        }
+    }
+    assert!(edited > 0, "no content is refused with an edit");
+    assert!(wrong.is_empty(), "{} edits do not compile:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The same `id` on two elements of one Screen is refused where it is
+/// written the second time, as it was before a test could read it.
+#[test]
+fn an_id_twice_on_one_screen() {
+    let mut twice = with_element_step("expect has \"title\"");
+    twice.main = twice.main.replace("      text note id=\"note\"\n", "      text note id=\"title\"\n");
+    let found = refusals_of(&twice.files());
+    assert!(found.iter().all(|refusal| refusal.id == "id.twice"), "{found:#?}");
+    assert_eq!(found.len(), 1, "{found:#?}");
+}
+
+/// A Screen, `Home`, that uses `Card` in its view, handing it a prop of
+/// its own, a state, a derive, its own action with a value and its own
+/// action prop.
+const USES: &str = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave, label=\"Hello\")
+
+component Home
+  props
+    close: action
+    label: string
+  state chosen = 0
+  derive doubled = chosen * 2
+  action pick(n: number)
+    chosen = n
+  view
+    column
+      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close) id=\"first\"
+
+component Card
+  props
+    title: string
+    count: number
+    total: number
+    choose: action
+    done: action
+  view
+    column
+      text title
+      button id=\"go\" press=choose
+        text \"Go\"
+      button id=\"end\" press=done
+        text \"End\"
+";
+
+/// The use as `USES` writes it.
+const USE_LINE: &str = "      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close) id=\"first\"\n";
+
+/// `USES` with its use written as `line`.
+fn using(line: &str) -> String {
+    assert_eq!(USES.matches(USE_LINE).count(), 1);
+    USES.replace(USE_LINE, line)
+}
+
+#[test]
+fn a_use_checks_clean_in_every_spelling() {
+    clean(&[("main.pr", USES)]);
+    // Attributes after the name.
+    clean(&[("main.pr", &using("      Card title=label count=chosen total=doubled choose=pick(1) done=close id=\"first\"\n"))]);
+    // Props on lines beneath it.
+    clean(&[("main.pr", &using("      Card id=\"first\"\n        title=label count=chosen\n        total=doubled\n        choose=pick(1) done=close\n"))]);
+    // Brackets and attributes together, in any order.
+    clean(&[("main.pr", &using("      Card(done=close, title=label) id=\"first\" count=chosen\n        choose=pick(1) total=doubled\n"))]);
+    // Where it is placed.
+    clean(&[("main.pr", &using("      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close) width=120 height=(chosen > 0 ? 80 : 40) margin-top=8 flex=1\n"))]);
+    // Under an `if`, on either side.
+    clean(&[("main.pr", &using("      if chosen > 0\n        Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close)\n      else\n        text \"None\"\n"))]);
+    // Twice, each its own instance.
+    clean(&[(
+        "main.pr",
+        &using("      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close) id=\"first\"\n      Card(title=\"Two\", count=2, total=4, choose=pick(2), done=close) id=\"second\"\n"),
+    )]);
+}
+
+#[test]
+fn a_use_hands_each_prop_in_the_order_declared() {
+    let program = support::clean(&[("main.pr", &using("      Card(done=close, choose=pick(1), total=doubled, count=chosen, title=label) id=\"first\" width=120\n"))], "main");
+    let home = program.components.iter().find(|component| component.name.text == "Home").expect("Home");
+    let Some(ViewNode::Element(column)) = home.view.first() else { panic!("a column") };
+    let [ViewNode::Use(used)] = column.children.as_slice() else { panic!("one use: {:#?}", column.children) };
+    assert_eq!(program.components[used.component.0].name.text, "Card");
+    assert_eq!(used.id.as_ref().map(|id| id.text.as_str()), Some("first"));
+    let shown: Vec<String> = used.fills.iter().map(|fill| support::show_fill(&program, home, fill)).collect();
+    assert_eq!(shown, ["prop:label", "state:chosen", "derive:doubled", "action:pick(1)", "prop:close"]);
+    let placed: Vec<&str> = used.attributes.iter().map(|attribute| attribute.name.text.as_str()).collect();
+    assert_eq!(placed, ["width"]);
+    assert!(!used.server);
+}
+
+#[test]
+fn a_use_under_an_if_is_its_side() {
+    let program = support::clean(&[("main.pr", &using("      if chosen > 0\n        Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close)\n"))], "main");
+    let home = program.components.iter().find(|component| component.name.text == "Home").expect("Home");
+    let Some(ViewNode::Element(column)) = home.view.first() else { panic!("a column") };
+    let [ViewNode::If { then, otherwise: None, .. }] = column.children.as_slice() else { panic!("one `if`: {:#?}", column.children) };
+    assert!(matches!(**then, ViewNode::Use(_)), "{then:#?}");
+}
+
+#[test]
+fn a_use_handing_down_what_the_server_works_out_needs_it() {
+    let source = format!(
+        "resource server tier: string\n\n{}",
+        using("      Card(title=named, count=chosen, total=doubled, choose=pick(1), done=close)\n").replace("  derive doubled = chosen * 2\n", "  derive doubled = chosen * 2\n  derive named = tier\n")
+    );
+    let program = support::clean(&[("main.pr", &source)], "main");
+    let home = program.components.iter().find(|component| component.name.text == "Home").expect("Home");
+    let named = home.derives.iter().find(|derive| derive.name.text == "named").expect("named");
+    assert!(named.server, "the derive needs the server");
+    let Some(ViewNode::Element(column)) = home.view.first() else { panic!("a column") };
+    let [ViewNode::Use(used)] = column.children.as_slice() else { panic!("one use") };
+    assert!(used.server, "the need reaches the use");
+}
+
+/// A button whose only words are inside a component it holds has no words
+/// of its own: the component's words are its own instance's, read where it
+/// is drawn, and never name the button. It is refused with one way, a
+/// `label`; a `text` beneath it names it as it names any button.
+#[test]
+fn a_button_holding_only_a_use_is_named_by_a_label() {
+    let card = "Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close)";
+    let source = using(&format!("      button press=pick(2)\n        {card}\n"));
+    refused(&source, "button.unnamed", "button");
+    let refusals = refusals_of(&[("main.pr", &source)]);
+    let [refusal] = refusals.as_slice() else { panic!("{refusals:#?}") };
+    assert_eq!(refusal.ways, 1, "{refusal:#?}");
+    assert!(refusal.fix.contains("label="), "{refusal:#?}");
+    assert!(refusal.message.contains("`Card`"), "{refusal:#?}");
+    clean(&[("main.pr", &using(&format!("      button press=pick(2) label=\"Pick\"\n        {card}\n")))]);
+    clean(&[("main.pr", &using(&format!("      button press=pick(2)\n        text \"Pick\"\n        {card}\n")))]);
+}
+
+#[test]
+fn a_use_leaving_out_a_prop() {
+    refused(&using("      Card(title=label, count=chosen, total=doubled, choose=pick(1))\n"), "props.missing", "Card(");
+    refused(&using("      Card\n"), "props.missing", "Card\n");
+    assert_eq!(refusals_of(&[("main.pr", &using("      Card\n"))]).len(), 1);
+}
+
+#[test]
+fn a_use_naming_a_prop_twice_or_one_it_lacks() {
+    refused(&using("      Card(title=label, title=label, count=chosen, total=doubled, choose=pick(1), done=close)\n"), "props.twice", "title=label, count");
+    refused(&using("      Card(titel=label, count=chosen, total=doubled, choose=pick(1), done=close)\n"), "props.unknown", "titel");
+    refused(&using("      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close, shade=1)\n"), "props.unknown", "shade");
+    refused(&using("      Card(label, title=label, count=chosen, total=doubled, choose=pick(1), done=close)\n"), "call.arguments", "label, title");
+}
+
+#[test]
+fn a_use_given_a_value_of_the_wrong_type() {
+    refused(&using("      Card(title=chosen, count=chosen, total=doubled, choose=pick(1), done=close)\n"), "type.mismatch", "chosen, count");
+    // The parent's action, with fewer values than it takes.
+    refused(&using("      Card(title=label, count=chosen, total=doubled, choose=pick, done=close)\n"), "type.mismatch", "pick,");
+}
+
+#[test]
+fn an_action_prop_of_a_use_takes_an_action_of_the_component_or_its_action_prop() {
+    // A value prop of the parent.
+    refused(&using("      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=label)\n"), "name.wrong_role", "label)");
+    // A state.
+    refused(&using("      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=chosen)\n"), "name.wrong_role", "chosen)");
+    // A request is the root's.
+    refused_nth(&using("      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=exit)\n"), "flow.outside_root", "exit", 1);
+}
+
+#[test]
+fn a_use_takes_its_props_id_and_where_it_is_placed() {
+    let line = |extra: &str| using(&format!("      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close){extra}\n"));
+    refused(&line(" font-size=20"), "view.use_attribute", "font-size");
+    refused(&line(" label=\"Card\""), "view.use_attribute", "label=\"Card\"");
+    refused(&line(" press=pick(2)"), "view.use_attribute", "press");
+    refused(&line(" class=Card"), "view.use_attribute", "class");
+    // Each place the look is written with, and a pin only in a `stack`.
+    clean(&[("main.pr", &line(" min-width=40 max-width=200 min-height=10 max-height=90 flex-grow=1 flex-shrink=0 flex-basis=10 align-self=\"center\" aspect-ratio=2"))]);
+    refused(&line(" top=8"), "pin.outside_stack", "top");
+    let stacked = |extra: &str| line(extra).replace("  view\n    column\n      Card(", "  view\n    stack\n      Card(");
+    clean(&[("main.pr", &stacked(" top=8 right=0 bottom=\"10%\" left=-4"))]);
+    refused(&line(" id=\"a\" id=\"b\""), "attribute.twice", "id=\"b\"");
+    refused(&line(" width=10 width=20"), "attribute.twice", "width=20");
+    // Its `id` is one of the view's.
+    refused_nth(&using("      text \"Hi\" id=\"first\"\n      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close) id=\"first\"\n"), "id.twice", "\"first\"", 1);
+    // A prop of that name is the prop: given as an attribute, and left
+    // out.
+    let with_width = |source: String| source.replace("    done: action\n  view", "    done: action\n    width: number\n  view");
+    clean(&[("main.pr", &with_width(line(" width=120")))]);
+    refused(&with_width(line("")), "props.missing", "Card(");
+}
+
+/// A pin places a child of a `stack`: on an element anywhere else,
+/// written on it or given by the style it chooses, it is refused
+/// (`pin.outside_stack`), once for the style, at its `class=`; on a child
+/// of a `stack`, under an `if` there too, it is not.
+#[test]
+fn a_pin_places_only_a_child_of_a_stack() {
+    let view = |lines: &str| format!("{BASE}  state shown = true\n  view\n{lines}");
+    let corner = |lines: &str| format!("style Corner\n  top=8 right=8\n\n{}", view(lines));
+    refused(&view("    column\n      text \"New\" top=8\n"), "pin.outside_stack", "top");
+    refused(&view("    stack\n      column\n        text \"New\" left=8\n"), "pin.outside_stack", "left");
+    refused(&view("    text \"New\" bottom=0\n"), "pin.outside_stack", "bottom");
+    let styled = corner("    column\n      text \"New\" class=Corner\n");
+    refused(&styled, "pin.outside_stack", "class");
+    assert_eq!(refusals_of(&[("main.pr", &styled)]).len(), 1, "once for the style");
+    clean(&[("main.pr", &view("    stack\n      text \"Under\"\n      text \"New\" top=8 right=8\n"))]);
+    clean(&[("main.pr", &view("    stack\n      text \"Under\"\n      if shown\n        text \"New\" bottom=0\n"))]);
+    clean(&[("main.pr", &corner("    stack\n      text \"Under\"\n      text \"New\" class=Corner\n"))]);
+}
+
+#[test]
+fn a_use_takes_no_content() {
+    let line = "      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close)";
+    refused(&using(&format!("{line}\n        text \"Inside\"\n")), "view.use_content", "text \"Inside\"");
+    refused(&using(&format!("{line} \"Inside\"\n")), "view.use_content", "\"Inside\"");
+}
+
+/// A use names a component in reach, as a route's row does: one of another
+/// file is brought in by a `use` line, and a misspelled name is offered the
+/// component's.
+#[test]
+fn a_use_names_a_component_in_reach() {
+    let (main, card) = USES.split_once("\ncomponent Card\n").expect("Card");
+    let card = format!("component Card\n{card}");
+    let files = [("main.pr", main), ("parts.pr", card.as_str())];
+    refused_at(&files, "use.missing", "main", "Card(", 0);
+    let refusals = refusals_of(&files);
+    let lines: Vec<&str> = refusals.iter().filter_map(|refusal| refusal.write.as_ref()).flat_map(|edit| edit.text.lines()).collect();
+    assert_eq!(refusals.len(), 1, "{refusals:#?}");
+    assert!(lines.contains(&"use Card from \"parts\""), "{refusals:#?}");
+    let brought = format!("use Card from \"parts\"\n\n{main}");
+    clean(&[("main.pr", &brought), ("parts.pr", &card)]);
+    // Misspelled, it is offered the component's name.
+    let misspelled = using(&USE_LINE.replace("Card(", "Cardd("));
+    refused(&misspelled, "view.unknown_tag", "Cardd");
+    let refusals = refusals_of(&[("main.pr", &misspelled)]);
+    assert_eq!(refusals[0].write.as_ref().map(|edit| edit.text.as_str()), Some("Card"), "{refusals:#?}");
+}
+
+/// `files` checked on a thread of its own: the refusals, or a failure when
+/// the checker has not returned in a generous time, so a checker that
+/// loops fails this test rather than hanging the suite.
+fn refusals_in_time(files: &[(&str, &str)]) -> Vec<Refusal> {
+    let owned: Vec<(String, String)> = files.iter().map(|(path, text)| ((*path).to_owned(), (*text).to_owned())).collect();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let files: Vec<(&str, &str)> = owned.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+        let _ = send.send(refusals_of(&files));
+    });
+    match receive.recv_timeout(std::time::Duration::from_secs(60)) {
+        Ok(refusals) => refusals,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("the checker did not return"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the checker's thread panicked: see above"),
+    }
+}
+
+/// A root whose test names, by its `id`, a use of `Again`, whose view
+/// starts with `top`; `more` is any component besides.
+fn naming_a_use_of_again(top: &str, more: &str) -> Tested {
+    let main = format!(
+        "routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  on started\n    show\n\n  action show\n    nav = push(nav, path(\"home\"))\n\n  view\n    for e in stack(nav) key=e.id\n      Home\n\ncomponent Home\n  view\n    column\n      Again id=\"loop\"\n\ncomponent Again\n  view\n    {top}\n{more}"
+    );
+    Tested::new(main, "test \"a step names a use\"\n  event started\n  expect has \"loop\"\n")
+}
+
+/// A test step that names a use of a component used inside itself, at the
+/// top of its view, straight or through another component: the checker
+/// returns at once with the cycle refused where it closes, and says
+/// nothing of the step, which follows the use into each view on the way
+/// and stops where the way comes back to a component it passed.
+#[test]
+fn a_step_naming_a_use_of_a_component_used_inside_itself_returns() {
+    let straight = naming_a_use_of_again("Again", "");
+    let refusals = refusals_in_time(&straight.files());
+    assert!(refusals.iter().all(|refusal| refusal.id == "view.uses_itself") && !refusals.is_empty(), "{refusals:#?}");
+    let through = naming_a_use_of_again("Other", "\ncomponent Other\n  view\n    Again\n");
+    let refusals = refusals_in_time(&through.files());
+    assert!(refusals.iter().all(|refusal| refusal.id == "view.uses_itself") && !refusals.is_empty(), "{refusals:#?}");
+    // Without the cycle, the step acts on the element at the top.
+    let clean_through = naming_a_use_of_again("Other", "\ncomponent Other\n  view\n    column\n      text \"Here\"\n");
+    clean(&clean_through.files());
+}
+
+/// A root whose test names, by its `id`, a use of `Card` in `Home`'s view:
+/// `home` is `Home`'s view, and `card` declares `Card`.
+fn naming_a_use_of_card(home: &str, card: &str) -> Tested {
+    let main = format!(
+        "routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  on started\n    show\n\n  action show\n    nav = push(nav, path(\"home\"))\n\n  view\n    for e in stack(nav) key=e.id\n      Home\n\ncomponent Home\n  view\n{home}{card}"
+    );
+    Tested::new(main, "test \"a step names a use\"\n  event started\n  expect has \"card\"\n  expect text \"card\" == \"Here\"\n")
+}
+
+const HOME_USES_CARD: &str = "    column\n      Card id=\"card\"\n";
+
+const CARD: &str = "\ncomponent Card\n  view\n    column\n      text \"Here\"\n";
+
+/// A step that names a use whose line is refused, or a use of a component
+/// a line of which the reader refused, says nothing of its own: the
+/// mistake is refused where it is. A use whose component is misspelled,
+/// or not brought in from its file, is refused there alone; a line of the
+/// used component's view written too shallow, with tabs, or at the top
+/// level is refused by the reader alone, wherever the top of that view
+/// then is.
+#[test]
+fn a_step_naming_a_refused_use_says_nothing_of_its_own() {
+    clean(&naming_a_use_of_card(HOME_USES_CARD, CARD).files());
+    let misspelled = naming_a_use_of_card(&HOME_USES_CARD.replace("Card id", "Cardd id"), CARD);
+    refused_at(&misspelled.files(), "view.unknown_tag", "main", "Cardd", 0);
+    assert_eq!(refusals_of(&misspelled.files()).len(), 1);
+    let elsewhere = naming_a_use_of_card(HOME_USES_CARD, "");
+    let files = [("main.pr", elsewhere.main.as_str()), ("main.test.pr", elsewhere.tests.as_str()), ("card.pr", CARD.trim_start())];
+    refused_at(&files, "use.missing", "main", "Card id", 0);
+    assert_eq!(refusals_of(&files).len(), 1);
+    for damaged in [
+        CARD.replace("      text", "     text"),
+        CARD.replace("      text", "\t\ttext"),
+        CARD.replace("    column\n      text", "column\n      text"),
+        CARD.replace("    column\n      text", "   column\n      text"),
+    ] {
+        let refusals = refusals_of(&naming_a_use_of_card(HOME_USES_CARD, &damaged).files());
+        assert!(!refusals.is_empty() && refusals.iter().all(|refusal| !refusal.id.starts_with("test.")), "{damaged:?}: {refusals:#?}");
+    }
+}
+
+#[test]
+fn a_component_used_inside_itself() {
+    // Straight.
+    let straight = USES.replace("      text title\n      button id=\"go\"", "      text title\n      Card(title=title, count=count, total=total, choose=choose, done=done)\n      button id=\"go\"");
+    refused_nth(&straight, "view.uses_itself", "Card(", 1);
+    assert_eq!(refusals_of(&[("main.pr", &straight)]).len(), 1);
+    // Through another, refused at the use that closes the loop.
+    let through = format!(
+        "{}\ncomponent Row\n  props\n    title: string\n    choose: action\n    done: action\n  view\n    Card(title=title, count=1, total=2, choose=choose, done=done)\n",
+        USES.replace("      text title\n      button id=\"go\"", "      text title\n      Row(title=title, choose=choose, done=done)\n      button id=\"go\"")
+    );
+    refused_nth(&through, "view.uses_itself", "Card(", 1);
+    assert_eq!(refusals_of(&[("main.pr", &through)]).len(), 1);
+    // The root, which draws the stack.
+    let root = using(&format!("{USE_LINE}      App\n"));
+    refused_nth(&root, "view.uses_itself", "App\n", 1);
+    let refusals = refusals_of(&[("main.pr", &root)]);
+    assert_eq!(refusals.len(), 1);
+    assert!(refusals[0].message.contains("`App` is the root, which draws the stack"), "{refusals:#?}");
+}
+
+#[test]
+fn a_for_checks_clean_in_every_spelling() {
+    clean(&[("main.pr", ROWS)]);
+    // No index, and a list written out.
+    clean(&[("main.pr", &rows("      for name in [\"Yearly\", \"Monthly\"] key=name\n        Row(title=name, place=0, choose=close)\n"))]);
+    // The key on a line beneath, with the row's `id`.
+    clean(&[("main.pr", &rows("      for plan in plans\n        key=plan.id\n        Row(title=plan.title, place=chosen, choose=pick(1)) id=\"row\"\n"))]);
+    // Keys of the kinds compared exactly, worked out from the item and values written out.
+    for key in ["plan.title", "`${plan.id}-${plan.title}`"] {
+        clean(&[("main.pr", &rows(&format!("      for plan in plans key={key}\n        Row(title=plan.title, place=0, choose=close)\n")))]);
+    }
+    for (list, key) in [("[1, 2]", "(n * 2)"), ("[true, false]", "n"), ("[1s, 2s]", "n"), ("[\"a\"]", "(n == \"a\")")] {
+        clean(&[("main.pr", &rows(&format!("      for n in {list} key={key}\n        Row(title=\"x\", place=0, choose=close)\n")))]);
+    }
+    // Beside an element and beneath an `if` inside one.
+    clean(&[("main.pr", &rows(&format!("      text \"Plans\"\n{FOR_LINES}      row\n        if chosen > 0\n          text \"Chosen\"\n")))]);
+}
+
+#[test]
+fn a_for_hands_its_item_and_index_as_the_first_two_values() {
+    let program = support::clean(&[("main.pr", ROWS)], "main");
+    let home = program.components.iter().find(|component| component.name.text == "Home").expect("Home");
+    let Some(ViewNode::Element(column)) = home.view.first() else { panic!("a column") };
+    let [ViewNode::For(row)] = column.children.as_slice() else { panic!("one `for`: {:#?}", column.children) };
+    assert_eq!((row.name.text.as_str(), row.index.as_ref().map(|index| index.text.as_str())), ("plan", Some("index")));
+    assert!(matches!(row.item, primer_compile::checked::Ty::Shape(_)), "{:?}", row.item);
+    assert_eq!(support::show(&program, home, &row.list), "prop:plans");
+    assert_eq!(support::show(&program, home, &row.key), "parameter:0.id");
+    assert_eq!(program.components[row.row.component.0].name.text, "Row");
+    let shown: Vec<String> = row.row.fills.iter().map(|fill| support::show_fill(&program, home, fill)).collect();
+    assert_eq!(shown, ["parameter:0.title", "parameter:1", "action:pick(parameter:1)"]);
+}
+
+#[test]
+fn a_for_has_one_key_and_nothing_else_on_its_line() {
+    refused(&rows("      for plan in plans\n        Row(title=plan.title, place=0, choose=close)\n"), "for.no_key", "for plan");
+    refused(&rows("      for plan in plans key=plan.id key=plan.title\n        Row(title=plan.title, place=0, choose=close)\n"), "attribute.twice", "key=plan.title");
+    refused(&rows("      for plan in plans key=plan.id gap=4\n        Row(title=plan.title, place=0, choose=close)\n"), "for.attribute", "gap");
+    refused(&rows("      for plan in plans key=plan.id\n        gap=4\n        Row(title=plan.title, place=0, choose=close)\n"), "for.attribute", "gap");
+}
+
+#[test]
+fn a_for_key_is_exact_and_reads_only_the_item() {
+    // The item itself, a shape.
+    refused(&rows("      for plan in plans key=plan\n        Row(title=plan.title, place=0, choose=close)\n"), "for.key_kind", "plan\n");
+    // A value that may be `none`.
+    let maybe = format!("fn maybe(x: string): option<string> = some(x)\n{}", rows("      for plan in plans key=maybe(plan.id)\n        Row(title=plan.title, place=0, choose=close)\n"));
+    refused(&maybe, "for.key_kind", "maybe(plan.id)");
+    // The index, the component's state, a prop.
+    refused(&rows("      for plan, index in plans key=index\n        Row(title=plan.title, place=index, choose=close)\n"), "for.key_reads", "index\n");
+    refused(&rows("      for plan in plans key=`${plan.id}${chosen}`\n        Row(title=plan.title, place=0, choose=close)\n"), "for.key_reads", "chosen}");
+    refused(&rows("      for plan in plans key=(match first(plans) { case some(p) => p.id, case none => \"\" })\n        Row(title=plan.title, place=0, choose=close)\n"), "for.key_reads", "plans) {");
+}
+
+#[test]
+fn a_for_accepts_inline_elements_fragments_choices_and_nested_for() {
+    for (label, body) in [
+        ("inline_text", "      for plan in plans key=plan.id\n        text plan.title\n"),
+        ("empty", "      for plan in plans key=plan.id\n"),
+        ("use_and_element", "      for plan in plans key=plan.id\n        Row(title=plan.title, place=0, choose=close)\n        text \"x\"\n"),
+        ("inline_if", "      for plan in plans key=plan.id\n        if chosen > 0\n          Row(title=plan.title, place=0, choose=close)\n"),
+        ("nested_for", "      for plan in plans key=plan.id\n        for name in [\"a\"] key=name\n          Row(title=name, place=0, choose=close)\n"),
+    ] {
+        let src = rows(body);
+        if let Err(err) = check(&[("main.pr", &src)], "main") {
+            panic!("[{label}] expected inline `for` body to check cleanly, got:\n{}", err.text(&[("main.pr", &src)]));
+        }
+    }
+}
+
+#[test]
+fn a_for_stands_inside_an_element() {
+    let top = ROWS.replace(&format!("    column\n{FOR_LINES}"), "    for plan, index in plans key=plan.id\n      Row(title=plan.title, place=index, choose=pick(index))\n");
+    refused(&top, "for.outside_element", "for plan");
+    // As a side of an `if`, refused for that alone.
+    refused(&rows("      if chosen > 0\n        for plan in plans key=plan.id\n          Row(title=plan.title, place=0, choose=close)\n"), "for.outside_element", "for plan");
+    // Beneath a use, as anything beneath a use is.
+    refused(&rows("      Row(title=\"x\", place=0, choose=close)\n        for plan in plans key=plan.id\n          Row(title=plan.title, place=0, choose=close)\n"), "view.use_content", "for plan");
+}
+
+#[test]
+fn a_for_is_not_held_by_a_stack() {
+    let stacked = ROWS.replace(&format!("    column\n{FOR_LINES}"), &format!("    stack\n{FOR_LINES}"));
+    refused(&stacked, "for.in_stack", "for plan");
+    // A side of an `if` in a `stack` is refused for standing outside an element alone.
+    let side = ROWS.replace(&format!("    column\n{FOR_LINES}"), "    stack\n      if chosen > 0\n        for plan in plans key=plan.id\n          Row(title=plan.title, place=0, choose=close)\n");
+    refused(&side, "for.outside_element", "for plan");
+    // In a `column` inside the `stack`, its rows follow one another there.
+    let inside = FOR_LINES.lines().map(|line| format!("  {line}\n")).collect::<String>();
+    clean(&[("main.pr", &ROWS.replace(&format!("    column\n{FOR_LINES}"), &format!("    stack\n      column\n{inside}")))]);
+}
+
+#[test]
+fn a_row_can_be_placed_at_the_for_site_and_still_rejects_pins_outside_stack() {
+    for placed in ["width=120", "margin-top=8", "flex=1"] {
+        let source = rows(&format!("      for plan in plans key=plan.id\n        Row(title=plan.title, place=0, choose=close) {placed}\n"));
+        clean(&[("main.pr", &source)]);
+    }
+    let pinned = rows("      for plan in plans key=plan.id\n        Row(title=plan.title, place=0, choose=close) top=4\n");
+    refused(&pinned, "pin.outside_stack", "top");
+}
+
+#[test]
+fn a_for_reads_a_list_and_names_its_values_anew() {
+    refused(&rows("      for plan in chosen key=plan\n        Row(title=\"x\", place=0, choose=close)\n"), "type.mismatch", "chosen key");
+    let maybe = rows("      for plan in plans key=plan.id\n        Row(title=plan.title, place=0, choose=close)\n")
+        .replace("    plans: Plan[]\n", "    plans: option<Plan[]>\n")
+        .replace("plans=[Plan(id=\"y\", title=\"Yearly\"), Plan(id=\"m\", title=\"Monthly\")]", "plans=none");
+    refused(&maybe, "optional.unguarded", "plans key");
+    refused(&rows("      for close in plans key=close.id\n        Row(title=close.title, place=0, choose=pick(1))\n"), "name.declared_twice", "close in");
+    refused(&rows("      for plan, plan in plans key=plan.id\n        Row(title=plan.title, place=0, choose=close)\n"), "name.declared_twice", "plan in");
+    refused(&rows("      for chosen in plans key=chosen.id\n        Row(title=chosen.title, place=0, choose=close)\n"), "name.declared_twice", "chosen in");
+}
+
+#[test]
+fn a_list_written_out_holds_at_most_the_rows_a_for_shows() {
+    let most = primer_compile::limits::MAX_ROWS;
+    let list = |count: usize| format!("[{}]", vec!["1"; count].join(", "));
+    clean(&[("main.pr", &rows(&format!("      for n in {} key=n\n        Row(title=\"x\", place=n, choose=close)\n", list(most))))]);
+    let past = rows(&format!("      for n in {}, 2] key=n\n        Row(title=\"x\", place=n, choose=close)\n", list(most).trim_end_matches(']')));
+    refused(&past, "limit.rows", "2]");
+}
+
+/// A `match` in a view checks clean when each case shows one element or
+/// one use, written after `=>` or beneath the case, and its cases cover
+/// `none` and a value; whether they do is the value `match`'s own rule.
+#[test]
+fn a_match_in_a_view_shows_one_element_for_each_case() {
+    let picked = |lines: &str| rows(lines).replace("  state chosen = 0\n", "  state chosen = 0\n  state picked: option<number> = none\n");
+    clean(&[("main.pr", &picked("      match picked\n        case none => text \"None yet\" id=\"none\"\n        case some(p) => Row(title=\"Many\", place=chosen, choose=close)\n"))]);
+    clean(&[("main.pr", &picked("      match picked\n        case none\n          row\n            text \"One\"\n        case some(p) => text \"Many\"\n"))]);
+    refused(&picked("      match picked\n        case none => text \"None yet\"\n"), "match.not_exhaustive", "match picked");
+    // A case of two elements, refused at the case.
+    refused(
+        &picked("      match picked\n        case none\n          text \"a\"\n          text \"b\"\n        case some(p) => text \"c\"\n"),
+        "view.if_one_element",
+        "case none\n          text \"a\"",
+    );
+    // A `for` as a case stands outside an element.
+    refused(
+        &picked(
+            "      match picked\n        case none => text \"None yet\"\n        case some(p)\n          for plan in plans key=plan.id\n            Row(title=plan.title, place=0, choose=close)\n",
+        ),
+        "for.outside_element",
+        "for plan",
+    );
+}
+
+/// The value a view's `match` matched stays an option in its cases, as
+/// it does on a side of a view `if`: an `option<string>` read as text in
+/// `case some(n)` is refused as it is on the side of `if name != none`.
+#[test]
+fn a_case_in_a_view_leaves_the_value_matched_an_option() {
+    let named = |lines: &str| rows(lines).replace("  state chosen = 0\n", "  state chosen = 0\n  state name: option<string> = none\n");
+    let ids = |source: &str| refusals_of(&[("main.pr", source)]).iter().map(|refusal| refusal.id).collect::<Vec<_>>();
+    let by_if = ids(&named("      if name != none\n        text name\n"));
+    let by_match = ids(&named("      match name\n        case none => text \"Hi\"\n        case some(n) => text name\n"));
+    assert!(!by_if.is_empty());
+    assert_eq!(by_match, by_if);
+}
+
+/// A `text` with no words of its own and `text` lines beneath it is a
+/// paragraph of styled runs: runs take `color`, `font-weight`,
+/// `font-style`, `font-family`, `press`, `id` and `class`; empty runs
+/// are allowed; the paragraph's text looks reach its runs; a paragraph
+/// names a `button` that holds it.
+#[test]
+fn styled_runs_in_a_paragraph_compile_and_refuse_misuse() {
+    let valid = "\
+theme
+  ink = \"light-dark(#111111, #eeeeee)\"
+  accent = \"light-dark(#2563eb, #60a5fa)\"
+
+style Body
+  font=\"body\"
+  color=\"ink\"
+  line-height=24
+
+style BoldAccent
+  color=\"accent\"
+  font-weight=700
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  state price = \"$4.99\"
+  state custom_label = \"\"
+  state tapped = false
+
+  action open_terms
+    tapped = true
+
+  view
+    column
+      text class=Body text-align=\"center\" id=\"offer\" label=custom_label
+        text \"Start your free week. Then \"
+        text price class=BoldAccent id=\"price\"
+        text \" a month. \"
+        text \"Terms\" color=\"accent\" font-style=\"italic\" press=open_terms id=\"terms\"
+        text
+      button press=open_terms
+        text text-decoration=\"underline\" text-overflow=\"ellipsis\" white-space=\"nowrap\" text-transform=\"uppercase\"
+          text \"Try \"
+          text \"Pro\" font-weight=700
+";
+    clean(&[("main.pr", valid)]);
+
+    // A paragraph holds only runs.
+    refused(&with_view("text\n  text \"Then \"\n  box"), "paragraph.holds", "box");
+    refused(&with_view("text\n  if expanded\n    text \"Then \""), "paragraph.holds", "if expanded");
+    refused(
+        &with_view("text\n  match picked\n    case some(v)\n      text v\n    case none\n      text \"none\"")
+            .replace("  state expanded = false\n", "  state expanded = false\n  state picked: option<string> = none\n"),
+        "paragraph.holds",
+        "match picked",
+    );
+    refused(
+        &with_view("text\n  text \"Hello\"\n  match picked\n    case some(v)\n    case none")
+            .replace("  state expanded = false\n", "  state expanded = false\n  state picked: option<string> = none\n"),
+        "paragraph.holds",
+        "match picked",
+    );
+    refused(
+        &rows("      text\n        for plan in plans key=plan.id\n          Row(title=plan.title, place=0, choose=close)\n"),
+        "paragraph.holds",
+        "for plan",
+    );
+    refused(
+        &rows("      text\n        Row(title=\"Annual\", place=0, choose=close)\n"),
+        "paragraph.holds",
+        "Row",
+    );
+    // Foreign and unknown tags in a paragraph keep their own single refusal.
+    refused(&with_view("text\n  span \"bold\""), "foreign.span_tag", "span");
+    refused(&with_view("text\n  strong \"bold\""), "view.unknown_tag", "strong");
+
+    // Nested runs are refused.
+    refused(&with_view("text\n  text \"Outer\"\n    text \"Inner\""), "run.holds", "text \"Inner\"");
+
+    // A `text` with both its own words and lines beneath it is refused.
+    refused(&with_view("text \"Then \"\n  text \"$4.99\" font-weight=700"), "text.words_and_runs", "text \"Then \"");
+    refused(&with_view("text text=\"Then \"\n  text \"$4.99\" font-weight=700"), "text.words_and_runs", "text text=");
+
+    // Box and paragraph properties are refused on a run, directly or via `class=`.
+    for bad in [
+        "font-size=20",
+        "line-height=24",
+        "letter-spacing=1",
+        "font=\"body\"",
+        "text-align=\"center\"",
+        "text-decoration=\"underline\"",
+        "text-overflow=\"ellipsis\"",
+        "white-space=\"nowrap\"",
+        "text-transform=\"uppercase\"",
+        "padding=8",
+        "background-color=#ff0000",
+        "label=\"Price\"",
+        "role=\"button\"",
+        "color-scheme=\"dark\"",
+    ] {
+        let name = bad.split('=').next().unwrap();
+        refused(&with_view(&format!("text\n  text \"$4.99\" {bad}")), "run.property", name);
+    }
+    let class_bad = format!(
+        "style Card\n  padding=8\n  color=#ff0000\n\n{}",
+        with_view("text\n  text \"$4.99\" class=Card")
+    );
+    refused(&class_bad, "run.property", "class=Card");
+
+    // Foreign, unwritten CSS and unknown attributes on a run keep their own refusals.
+    refused(&with_view("text\n  text \"Terms\" onClick=expand"), "foreign.on_click", "onClick");
+    refused(&with_view("text\n  text \"Old\" text-wrap=\"balance\""), "style.property", "text-wrap");
+    refused(&with_view("text\n  text \"Price\" colorr=#ff0000"), "view.unknown_attribute", "colorr");
+    // `disabled` and `checked` on a run use the control/radio refusals whose fixes compile.
+    refused(&with_view("text\n  text \"Price\" disabled=true"), "disabled.not_control", "disabled");
+    refused(&with_view("text\n  text \"Price\" checked=expanded"), "checked.not_radio", "checked");
+    // A changing `font-family` on a run gets `font.runs` with a fix naming the paragraph.
+    let run_font = format!(
+        "font \"Brand\" = \"assets/brand.ttf\"\nfont \"Display\" = \"assets/brand-bold.ttf\"\n\n{}",
+        with_view("text\n  text \"Then \"\n  text \"$4.99\" font-family=(expanded ? \"Brand\" : \"Display\")")
+    );
+    let run_font_refusals = check_in(&[("main.pr", run_font.as_str())], FONT_FOLDER, &[], "main").expect_err("refused").refusals;
+    assert_eq!(run_font_refusals.len(), 1, "{run_font_refusals:?}");
+    assert_eq!(run_font_refusals[0].id, "font.runs");
+    assert!(run_font_refusals[0].fix.contains("paragraph"), "fix names the paragraph: {}", run_font_refusals[0].fix);
+
+    // `lines=` and `line-clamp=` on a run keep `view.unknown_attribute` and tell the author
+    // to write `white-space="nowrap" text-overflow="ellipsis"` on the paragraph instead.
+    for attr in ["line-clamp", "lines"] {
+        let view = format!("text\n  text \"Then \"\n  text \"$4.99\" {attr}=2");
+        let found = refusals_of(&[("main.pr", &with_view(&view))]);
+        assert_eq!(found.len(), 1, "{attr}: {found:?}");
+        assert_eq!(found[0].id, "view.unknown_attribute", "{attr}: {found:?}");
+        assert_eq!(found[0].written, Some(refusals::Written::LineClampOnRun), "{attr}: {found:?}");
+        assert!(found[0].message.contains("paragraph"), "{attr} message: {}", found[0].message);
+        assert!(found[0].message.contains("white-space=\"nowrap\" text-overflow=\"ellipsis\""), "{attr} message: {}", found[0].message);
+        assert!(found[0].fix.contains("paragraph"), "{attr} fix: {}", found[0].fix);
+        assert!(found[0].fix.contains(&format!("{attr}=")), "{attr} fix: {}", found[0].fix);
+        assert!(found[0].fix.contains("white-space=\"nowrap\" text-overflow=\"ellipsis\""), "{attr} fix: {}", found[0].fix);
+    }
+
+    // A `keyframes` heading naming a run is refused.
+    let heading_run = format!(
+        "keyframes fade\n  \"price\"\n    0% opacity=0\n    100% opacity=1\n\n{}",
+        with_view("column animation=\"fade 300ms\"\n  text\n    text \"Then \"\n    text \"$4.99\" id=\"price\"")
+    );
+    refused(&heading_run, "run.property", "\"fade 300ms\"");
+}
+
+#[test]
+fn use_placement_id_and_transition_require_one_root_element() {
+    let app = |use_line: &str, child_view: &str| {
+        format!(
+            "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+
+component Home
+  props
+    close: action
+  state open = true
+  view
+    stack
+      column
+        {use_line}
+
+component Pair
+  props
+    open: boolean
+  view
+{child_view}
+
+component Leaf
+  view
+    text \"Leaf\"
+"
+        )
+    };
+
+    let two_roots = "    text \"First\"\n    text \"Second\"";
+    let if_root = "    if open\n      text \"Shown\"";
+    let use_two_roots = "    Two()";
+    let use_one_root = "    Leaf()";
+    let one_root = "    column\n      text \"First\"\n      text \"Second\"";
+
+    // Placement, `id=`, and `transition=` are refused when the component's view is not one root element.
+    refused(&app("Pair(open=open) width=120", two_roots), "view.use_one_root", "width");
+    refused(&app("Pair(open=open) margin=8", two_roots), "view.use_one_root", "margin");
+    refused(&app("Pair(open=open) flex=1", two_roots), "view.use_one_root", "flex");
+    refused_nth(&app("Pair(open=open) id=\"pair\"", two_roots), "view.use_one_root", "id", 1);
+    refused(&app("Pair(open=open) transition=\"width 200ms linear\"", two_roots), "view.use_one_root", "transition");
+    refused(&app("Pair(open=open) width=120", if_root), "view.use_one_root", "width");
+    refused_nth(&app("Pair(open=open) id=\"pair\"", if_root), "view.use_one_root", "id", 1);
+    let wrapper_two = format!("{}\ncomponent Two\n  view\n    text \"A\"\n    text \"B\"\n", app("Pair(open=open) width=120", use_two_roots));
+    refused(&wrapper_two, "view.use_one_root", "width");
+
+    // Pin in a `stack` is also refused on a several-root component.
+    let pinned_in_stack = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  view
+    stack
+      text \"Bg\"
+      Pair() top=8
+
+component Pair
+  view
+    text \"A\"
+    text \"B\"
+";
+    refused(pinned_in_stack, "view.use_one_root", "top");
+
+    // Plain use with no placement, `id=`, or `transition=` compiles for multi-root, `if`-root, and use-root components.
+    assert!(check(&[("main.pr", app("Pair(open=open)", two_roots).as_str())], "main").is_ok());
+    assert!(check(&[("main.pr", app("Pair(open=open)", if_root).as_str())], "main").is_ok());
+    assert!(check(&[("main.pr", app("Pair(open=open) width=120", use_one_root).as_str())], "main").is_ok());
+
+    // Wrapping in one root makes placement, `id=`, and `transition=` valid.
+    assert!(
+        check(
+            &[("main.pr", app("Pair(open=open) width=120 margin=8 id=\"pair\" transition=\"width 200ms linear\"", one_root).as_str())],
+            "main",
+        )
+        .is_ok()
+    );
+}
+
+/// `-primer-exit-animation=` takes the one-shot `animation` shorthand on an
+/// element that can leave (`if`, `match`, or the root of a used component):
+/// refuses `infinite` / `alternate` (`exit-animation.loops`), a value worked
+/// out as the view runs (`exit-animation.bound`), and placement on an element
+/// that can never leave (`exit-animation.place`).
+#[test]
+fn exit_animation_refusals_raised_and_accepted() {
+    let program = |home_view: &str, extra: &str| {
+        format!(
+            "\
+routes nav
+  home \"/\"
+
+event client started()
+
+keyframes fade_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+
+component Home
+  props
+    close: action
+  state shown = true
+  state choice: option<string> = some(\"a\")
+  state items = [\"a\", \"b\"]
+  view
+{home_view}
+{extra}"
+        )
+    };
+
+    // Raised: `infinite` and `alternate` (`exit-animation.loops`).
+    refused(
+        &program(
+            "    column\n      if shown\n        text \"Bye\" -primer-exit-animation=\"fade_out 300ms infinite\"\n      button press=close\n        text \"Close\"",
+            "",
+        ),
+        "exit-animation.loops",
+        "infinite",
+    );
+    refused(
+        &program(
+            "    column\n      if shown\n        text \"Bye\" -primer-exit-animation=\"fade_out 300ms alternate\"\n      button press=close\n        text \"Close\"",
+            "",
+        ),
+        "exit-animation.loops",
+        "alternate",
+    );
+
+    // Raised: bound value worked out as the view runs (`exit-animation.bound`).
+    refused(
+        &program(
+            "    column\n      if shown\n        text \"Bye\" -primer-exit-animation=(shown ? \"fade_out 300ms\" : \"fade_out 100ms\")\n      button press=close\n        text \"Close\"",
+            "",
+        ),
+        "exit-animation.bound",
+        "shown ? \"fade_out 300ms\" : \"fade_out 100ms\"",
+    );
+
+    // Raised: element that can never leave (`exit-animation.place`) — on a route screen
+    // outside any `if`/`match`, and on a non-root element of a used component.
+    refused(
+        &program(
+            "    column\n      text \"Always here\" -primer-exit-animation=\"fade_out 300ms\"\n      button press=close\n        text \"Close\"",
+            "",
+        ),
+        "exit-animation.place",
+        "\"fade_out 300ms\"",
+    );
+    refused(
+        &program(
+            "    column\n      if shown\n        Card()\n      button press=close\n        text \"Close\"",
+            "\ncomponent Card\n  view\n    column\n      text \"Inner\" -primer-exit-animation=\"fade_out 300ms\"\n",
+        ),
+        "exit-animation.place",
+        "\"fade_out 300ms\"",
+    );
+
+    // Accepted: inside `if`, inside `match`, on the root of a used component,
+    // and on the root of a `for` row component; with duration, easing, and delay.
+    clean(&[(
+        "main.pr",
+        &program(
+            "    column\n      if shown\n        text \"Bye\" -primer-exit-animation=\"fade_out 300ms ease-in 50ms\"\n      match choice\n        case some(label)\n          text label -primer-exit-animation=\"fade_out 200ms\"\n        case none\n          text \"None\"\n      if shown\n        Badge()\n      for item in items key=item\n        Row(label=item)\n      button press=close\n        text \"Close\"",
+            "\ncomponent Badge\n  view\n    box -primer-exit-animation=\"fade_out 250ms ease-out\"\n      text \"Badge\"\n\ncomponent Row\n  props\n    label: string\n  view\n    box -primer-exit-animation=\"fade_out 250ms\"\n      text label\n",
+        ),
+    )]);
+}
+
+

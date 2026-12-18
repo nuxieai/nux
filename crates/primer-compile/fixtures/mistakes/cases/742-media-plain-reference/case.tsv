@@ -1,0 +1,1 @@
+742	media-plain-reference	main	JavaScript, Swift	A plain string address passed to `picture(..., references=...)` instead of a declared shape holding the reference field.	refused	call.shape_needed	41:93	41:105

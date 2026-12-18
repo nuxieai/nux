@@ -1,0 +1,10 @@
+test "her numbers fill the cover"
+  event year_review_opened
+  year_in_review answers minutes=4210 sessions=212 streak=41
+  expect route summary
+  expect text "minutes" == "4210"
+
+test "no numbers, no cover"
+  offline
+  event year_review_opened
+  expect ended

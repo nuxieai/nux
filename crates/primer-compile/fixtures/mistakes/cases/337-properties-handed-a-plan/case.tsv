@@ -1,0 +1,1 @@
+337	properties-handed-a-plan	main	Segment, Mixpanel	The plan she picks sent to the analytics log as its properties, handed the plan itself as `track(event, properties)` takes any value.	refused	call.shape_needed	62:30	62:36

@@ -1,0 +1,12 @@
+== 177 image-for-the-mark (paywall.pr)
+
+paywall.pr:69:11 foreign.img_tag
+  69 |           img src="assets/mark.png" width=40 height=40
+     |           ^^^
+  Nux has no `img`; a picture is an `image`
+  fix: Write `image` with the file's path in the folder: `image "assets/hero.jpg"`.
+
+foreign.img_tag: A picture is shown by the `image` tag, with the path of its file in the Experience's folder quoted straight after it: `image "assets/hero.jpg"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.img_tag` shows a program refused with that id and the same program corrected.

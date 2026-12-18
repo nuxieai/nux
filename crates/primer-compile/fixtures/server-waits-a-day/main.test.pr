@@ -1,0 +1,17 @@
+test "it sends at once, and again a day later, then nothing more"
+  app closes
+  event go
+  expect sent push text="hello"
+  clock +1d
+  expect sent push text="again"
+  clock +1d
+  expect not sent push
+
+test "the event again after it ended sends at once again"
+  app closes
+  event go
+  expect sent push text="hello"
+  clock +1d
+  expect sent push text="again"
+  event go
+  expect sent push text="hello"

@@ -1,0 +1,12 @@
+== 575 transition-spring-with-length (plan-card.pr)
+
+plan-card.pr:4:28 transition.spring
+  4 |   transition="border-width 300ms -primer-spring(170, 26, 1)"
+    |                            ^^^^^
+  this spring runs until it comes to rest, so its time comes from its stiffness, damping and mass: it takes no duration or delay
+  fix: Write `scale 400ms -primer-spring(0.3)` (with a delay after the duration if you want one), or `scale -primer-spring(170, 26, 1)` with no duration or delay.
+
+transition.spring: `-primer-spring` takes one number, its bounce from -1 to 1, 0 with no overshoot, and fills the duration written; or three, its stiffness, damping and mass, each above 0, and runs until it rests, with no duration or delay.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain transition.spring` shows a program refused with that id and the same program corrected.

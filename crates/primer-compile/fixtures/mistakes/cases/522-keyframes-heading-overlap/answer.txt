@@ -1,0 +1,14 @@
+== 522 keyframes-heading-overlap (done.pr)
+
+done.pr:15:22 keyframes.heading_overlap
+  15 |     column animation="arrive"
+     |                      ^^^^^^^^
+  `opacity` of `"welcome"` is keyed twice: by its own animation `glow` and by the heading in `arrive`
+  fix: Key `opacity` in one of the two blocks, `glow` or `arrive`.
+  done.pr:2:3 `"welcome"` is named here
+  done.pr:16:64 its own animation is here
+
+keyframes.heading_overlap: An element's property is keyed by one block. Its own `animation=` and the headings that name it in other blocks may key different properties of it, never the same one.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.heading_overlap` shows a program refused with that id and the same program corrected.

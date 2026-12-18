@@ -1,0 +1,12 @@
+== 818 line-clamp-in-style (done.pr)
+
+done.pr:2:3 style.unknown_property
+  2 |   line-clamp=2
+    |   ^^^^^^^^^^
+  `line-clamp` is not a style property: cut a long line with `white-space="nowrap" text-overflow="ellipsis"`
+  fix: Cut a long line with `white-space="nowrap" text-overflow="ellipsis"`.
+
+style.unknown_property: A `style` holds a view's look in style properties spelled as in CSS, such as `padding` and `background-color`; an attribute of a tag, such as `label` or `press`, goes on the tag.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.unknown_property` shows a program refused with that id and the same program corrected.

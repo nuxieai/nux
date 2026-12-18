@@ -1,0 +1,12 @@
+== 539 animator-action-on-entry (done.pr)
+
+done.pr:22:13 animator.action_place
+  22 |       entry entered=counted
+     |             ^^^^^^^
+  `entry` plays nothing and starts nothing, so it runs no action: `entered=` goes on the line of the `state` that runs it
+  fix: Move the action to the line of the state that runs it.
+
+animator.action_place: A state's action runs each time the state starts. `entry` and `any` play nothing and start nothing, so they name no action.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animator.action_place` shows a program refused with that id and the same program corrected.

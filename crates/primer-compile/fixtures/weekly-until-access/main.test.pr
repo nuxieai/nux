@@ -1,0 +1,29 @@
+test "it shows"
+  given pro = false
+  given yearly.id = "app.pro.yearly"
+  event week_started
+  expect route welcome
+
+test "not again inside seven days, and again after them"
+  given pro = false
+  given yearly.id = "app.pro.yearly"
+  event week_started
+  expect route welcome
+  tap "close"
+  expect ended
+  clock +6d
+  event week_started
+  expect route none
+  clock +1d
+  event week_started
+  expect route welcome
+
+test "the Experience ends once they have access"
+  given pro = false
+  given yearly.id = "app.pro.yearly"
+  event week_started
+  expect route welcome
+  tap "buy"
+  purchase answers status="completed"
+  access answers true
+  expect ended

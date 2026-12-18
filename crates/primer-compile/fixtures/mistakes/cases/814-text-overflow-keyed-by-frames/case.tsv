@@ -1,0 +1,1 @@
+814	text-overflow-keyed-by-frames	done	CSS	Keying `text-overflow` inside a `keyframes` block on the done page's title, which is not keyable.	refused	keyframes.property	2:8	2:21

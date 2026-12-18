@@ -1,0 +1,12 @@
+== 343 min-above-max (done.pr)
+
+done.pr:2:44 shape.rule_value
+  2 |   email: string  required  format="email"  min=80  max=3
+    |                                            ^^^^^^^^^^^^^
+  `min=80  max=3`: no value is at least 80 and at most 3. Swap them.
+  fix: Write the value out.
+
+shape.rule_value: A rule's value is written out: a number for `min=` and `max=`, whole and at least 1 for a text's length or a list's count; one of `"email"`, `"url"` or `"tel"` for `format=`. A `min` is not above its `max`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain shape.rule_value` shows a program refused with that id and the same program corrected.

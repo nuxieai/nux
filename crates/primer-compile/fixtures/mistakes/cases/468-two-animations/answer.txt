@@ -1,0 +1,12 @@
+== 468 two-animations (done.pr)
+
+done.pr:14:85 animation.many
+  14 |       text "Welcome to Stillwater Pro." animation="breathe 1.6s ease-in-out infinite, rise 300ms ease-out"
+     |                                                                                     ^
+  `animation=` gives this element a second animation after the comma: an element plays one
+  fix: Key every property in one block, or put the second animation on an element around this one.
+
+animation.many: An element's `animation=` names one block.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animation.many` shows a program refused with that id and the same program corrected.

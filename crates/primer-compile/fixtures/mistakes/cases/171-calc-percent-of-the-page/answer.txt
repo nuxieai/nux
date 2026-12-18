@@ -1,0 +1,12 @@
+== 171 calc-percent-of-the-page (paywall.pr)
+
+paywall.pr:79:80 calc.percent
+  79 |     column width="100%" height="100%" padding="calc(env(safe-area-inset-top) + 8%) calc(env(safe-area-inset-right) + 24) calc(env(safe-area-inset-bottom) + 34) calc(env(safe-area-inset-left) + 24)" justify-content="space-between" background-color="night" id="page"
+     |                                                                                ^^
+  `calc()` adds lengths of points, and a percent is a share of the parent
+  fix: A share of the parent cannot be used inside `calc()`. Write the percentage on its own, or use points.
+
+calc.percent: `calc()` works out a length from numbers of points, lengths in `rem` and the insets `env()` gives, with `+` and `-` between lengths and `*` or `/` by a number. A percent is a share of the parent, known only as the view is laid out, so it is written on its own.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain calc.percent` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,18 @@
+== 779 animator-blend-state (done.pr)
+
+done.pr:23:13 animator.setting
+  23 |       blend shine animation="sparkle infinite"
+     |             ^^^^^
+  `blend shine` needs `by=<number>` to drive its 1D blend
+  fix: Write each setting once, on the line that takes it, with a value of its kind.
+
+done.pr:23:19 animator.setting
+  23 |       blend shine animation="sparkle infinite"
+     |                   ^^^^^^^^^
+  `animation` is not written on a `blend` line, which takes `by=`, `entered=`, `random=`, and `reset=`
+  fix: Write each setting once, on the line that takes it, with a value of its kind.
+
+animator.setting: A `state` line plays a block with `animation=`, with no delay, or with none plays nothing, and may name its action. A `to` line takes `when=`, a condition, `duration=`, a time, and `exit-time=`, a percent or a time, the last beneath a state that plays a block.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain animator.setting` shows a program refused with that id and the same program corrected.

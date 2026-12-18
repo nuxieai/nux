@@ -1,0 +1,13 @@
+== 769 list-index-with-authors-first (paywall.pr)
+
+paywall.pr:63:23 list.index
+  63 |   derive top_choice = plans[0]
+     |                       ^^^^^^^^
+  a list is read with `xs.at(i)`, an option, and brackets read a map
+  write: derive top_choice = plans.at(0)
+  fix: Write `plans.at(0)` in place of `plans[0]`.
+
+list.index: An item of a list may be missing, so it is read as an option: `first(plans)` is the first item, and `plans.at(i)` the item at `i`. Brackets read a map by its key.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain list.index` shows a program refused with that id and the same program corrected.

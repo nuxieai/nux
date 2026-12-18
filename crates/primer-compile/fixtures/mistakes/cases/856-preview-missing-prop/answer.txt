@@ -1,0 +1,12 @@
+== 856 preview-missing-prop (plan-card.pr)
+
+plan-card.pr:30:3 props.missing
+  30 |   PlanCard(name="Yearly", price="$59.99")
+     |   ^^^^^^^^
+  `PlanCard` needs `on`, and this `preview` does not give it
+  fix: Give `on` in this `preview`: `on=…`, in the brackets after `PlanCard`.
+
+props.missing: A use of a component in a view gives every prop of the component, by name: every prop is supplied exactly once and has no default.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain props.missing` shows a program refused with that id and the same program corrected.

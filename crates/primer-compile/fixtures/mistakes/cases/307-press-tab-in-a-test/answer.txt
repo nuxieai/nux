@@ -1,0 +1,12 @@
+== 307 press-tab-in-a-test (done.pr, main.test.pr)
+
+main.test.pr:152:20 test.key
+  152 |   type "email" key "Tab"
+      |                    ^^^^^
+  a `type` step presses `key "Enter"` alone, and this presses `Tab`
+  fix: Write `type "<id>" key "Enter"`, or type the text itself as `type "<id>" "<text>"`.
+
+test.key: A `type` step presses one key, `key "Enter"`: Return in the field, which runs its `submit=` action.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.key` shows a program refused with that id and the same program corrected.

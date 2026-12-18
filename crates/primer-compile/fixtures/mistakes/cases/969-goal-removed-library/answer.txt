@@ -1,0 +1,12 @@
+== 969 goal-removed-library (main.pr)
+
+main.pr:8:15 goal.removed
+  8 | use goal from "nuxie/goals"
+    |               ^^^^^^^^^^^^^
+  `nuxie/goals` was removed: an Experience's goal is one line at the top of the root file, `goal "$purchase_completed" within 14d`
+  fix: Remove `use goal from "nuxie/goals"` and any `goal(...)` calls, and write `goal "$purchase_completed" within 14d` at the top of the root file.
+
+goal.removed: `nuxie/goals` and `goal(...)` calls were removed; an Experience's goal is one line at the top of the root file.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain goal.removed` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 319 on-event-in-a-test (main.test.pr)
+
+main.test.pr:147:3 test.on_event
+  147 |   on onboarding_completed
+      |   ^^^^^^^^^^^^^^^^^^^^^^^
+  the root hears `onboarding_completed` on an `on` line, and in a test `on` names one of the person's devices: the event happens with `event onboarding_completed`
+  fix: Write `event onboarding_completed` as the step, with its values by name.
+
+test.on_event: In a test, `on` names one of the person's devices, `on ipad`. An event the root hears happens with a step of its own: `event` and the event's name, `event signed_up`, with its values by name.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.on_event` shows a program refused with that id and the same program corrected.

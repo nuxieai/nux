@@ -1,0 +1,12 @@
+== 288 root-header (main.pr)
+
+main.pr:141:5 root.draws
+  141 |     text "Stillwater"
+      |     ^^^^^^^^^^^^^^^^^
+  The root's view lists the stack. What a person sees is drawn by the components its rows show.
+  fix: Move this into the component a row shows.
+
+root.draws: The root's view lists the stack. What a person sees is drawn by the components its rows show.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain root.draws` shows a program refused with that id and the same program corrected.

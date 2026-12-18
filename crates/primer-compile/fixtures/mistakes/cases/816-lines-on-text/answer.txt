@@ -1,0 +1,12 @@
+== 816 lines-on-text (done.pr)
+
+done.pr:7:41 view.unknown_attribute
+  7 |       text "Welcome to Stillwater Pro." lines=2
+    |                                         ^^^^^
+  `text` takes no attribute `lines`: cut a long line with `white-space="nowrap" text-overflow="ellipsis"`
+  fix: Cut a long line with `white-space="nowrap" text-overflow="ellipsis"`.
+
+view.unknown_attribute: A tag takes `id`, `class`, `press`, `label`, `role`, `text`, look properties, `disabled`/`appearance` on controls, `fit` on `image`/`video`, `checked` on `toggle` or radio `button`, `min`/`max`/`step` on `slider`, playback attributes on `video`, and `value`, `change`, `submit`, `placeholder`, `maxlength`, `type` on controls.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain view.unknown_attribute` shows a program refused with that id and the same program corrected.

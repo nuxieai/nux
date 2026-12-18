@@ -1,0 +1,15 @@
+use Badge from "badge"
+
+component Card
+  props
+    title: string
+    count: number
+    on: boolean
+    choose: action
+
+  view
+    column gap=8 padding=8 width=(on ? 160 : 120) background-color=(on ? "#9fcdb9" : "#151c1f") id="card"
+      text (on ? "On" : "Off") id="state"
+      button press=choose disabled=on height=40 id="pick"
+        text title id="title"
+      Badge(count=count, tap=choose) id="badge"

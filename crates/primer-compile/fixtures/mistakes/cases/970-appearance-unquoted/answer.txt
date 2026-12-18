@@ -1,0 +1,13 @@
+== 970 appearance-unquoted (done.pr)
+
+done.pr:8:48 control.appearance
+  8 |       button id="close" press=close appearance=platform
+    |                                                ^^^^^^^^
+  `appearance` takes quoted text: write `appearance="platform"`
+  write: button id="close" press=close appearance="platform"
+  fix: Put quotes around `platform`: `appearance="platform"`.
+
+control.appearance: A control's `appearance` is fixed when the plan is made: `"platform"` or `"custom"`, written out in quotes.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain control.appearance` shows a program refused with that id and the same program corrected.

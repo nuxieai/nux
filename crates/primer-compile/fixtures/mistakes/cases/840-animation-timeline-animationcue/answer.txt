@@ -1,0 +1,12 @@
+== 840 animation-timeline-animationcue (paywall.pr)
+
+paywall.pr:74:81 animationcue.with_timeline
+  74 |           box class=Mark animation="shrink linear" animation-timeline="--plans" animationcue=toggle_details
+     |                                                                                 ^^^^^^^^^^^^
+  an animation driven by `animation-timeline=` follows scroll or drag position instead of time, and `animationcue=` needs an animation that plays on its own clock
+  fix: Drop `animation-timeline=` (and any `animation-range=`) and give `animation=` a duration so the animation plays on its own clock, or remove `animationcue=` and move the action elsewhere.
+
+animationcue.with_timeline: An animation driven by `animation-timeline=` follows scroll position instead of time, and `animationcue=` needs an animation that plays on its own clock.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animationcue.with_timeline` shows a program refused with that id and the same program corrected.

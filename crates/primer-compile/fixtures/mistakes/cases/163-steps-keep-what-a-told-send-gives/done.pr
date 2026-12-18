@@ -1,0 +1,14 @@
+send server welcome_email(email: string)
+
+send server finish_signup(email: string)
+  let sent = welcome_email(email=email)
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

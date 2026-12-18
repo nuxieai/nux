@@ -1,0 +1,19 @@
+== 301 label-inside-an-input (done.pr)
+
+done.pr:13:7 input.unnamed
+  13 |       input id="email" value=email change=keep
+     |       ^^^^^
+  this `input` has no `label=`: a screen reader has nothing to say for it
+  fix: Give it `label="…"`, the words a screen reader says, such as `label="Username"`.
+
+done.pr:14:9 input.holds
+  14 |         text "Email"
+     |         ^^^^
+  this `input` has `text` beneath it, and an `input` shows its `value`
+  fix: Write the words as `placeholder="…"` or `label="…"` on the `input`, and put any element beside it in the `column` or `row` that holds it.
+
+input.unnamed: A screen reader says an `input`'s `label`. The text in it is what the person typed and names nothing.
+input.holds: An `input` holds no elements and takes no words after its tag. It shows its `value`, and its `placeholder` while that is empty.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain input.unnamed` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

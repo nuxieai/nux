@@ -1,0 +1,12 @@
+== 544 text-range-beside-motion (done.pr)
+
+done.pr:11:7 tag.inside
+  11 |       text-range unit="word" modify-from=0.5
+     |       ^^^^^^^^^^
+  `text-range` stands directly beneath a `text-motion`, and this one is beneath a `column`
+  fix: Move this `text-range` beneath a `text-motion`.
+
+tag.inside: A tag a library brings in stands where its library says, directly beneath the tags it names, outside any `if` or `match`, and holds only the tags its library declares inside it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain tag.inside` shows a program refused with that id and the same program corrected.

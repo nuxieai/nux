@@ -1,0 +1,1 @@
+352	empty-asked	main	C++, PHP	The offer gives up and ends the Experience only when nothing is showing, asking with `empty`, as a stack's `empty()` asks in C++.	refused	stack.empty_asked	130:8	130:18

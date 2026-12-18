@@ -1,0 +1,12 @@
+== 163 steps-keep-what-a-told-send-gives (done.pr)
+
+done.pr:4:14 steps.let
+  4 |   let sent = welcome_email(email=email)
+    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `welcome_email` has no answer type, so a `let` of it holds nothing: write the call on a line of its own
+  fix: Write the call on a line of its own.
+
+steps.let: `let name = call(…)` holds what a send with an answer type answers; a send with none answers nothing, so it gives no value and is called on a line of its own.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain steps.let` shows a program refused with that id and the same program corrected.

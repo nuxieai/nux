@@ -1,0 +1,13 @@
+keyframes arrive
+  start opacity=0
+    scale=1
+
+component Done
+  props
+    close: action
+
+  view
+    column id="card" animation="arrive"
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

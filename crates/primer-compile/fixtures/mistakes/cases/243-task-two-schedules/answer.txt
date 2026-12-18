@@ -1,0 +1,12 @@
+== 243 task-two-schedules (main.pr)
+
+main.pr:117:5 task.schedule
+  117 |     after(6h, give_up)
+      |     ^^^^^^^^^^^^^^^^^^
+  a task has one schedule, and this one has a schedule above this line: write a second task for a second schedule
+  fix: Write one schedule line beneath the task. For two, write two tasks.
+
+task.schedule: A task has one schedule beneath it: `after(…)`, `every(…)` or `change(…)`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain task.schedule` shows a program refused with that id and the same program corrected.

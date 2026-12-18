@@ -1,0 +1,13 @@
+== 411 products-type (main.pr)
+
+main.pr:33:24 type.unknown
+  33 |   state picked: option<Products> = none
+     |                        ^^^^^^^^
+  `Products` is not a type; `Product`, spelled near it, is a shape from `"nux/store"`, and this file does not bring it in
+  fix: Write `Product` here, and add `use Product from "nux/store"` at the top of this file, after its other `use` lines.
+  nux/store.pr:1:7 `Product` is declared here
+
+type.unknown: A type is `number`, `boolean`, `string`, `duration` or `moment`, a `shape` in reach, a set of text values written in place, `enum<"low", "high">`, or one built from them with `T[]`, `option<T>` and `map(…)` keyed by an `enum<…>`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain type.unknown` shows a program refused with that id and the same program corrected.

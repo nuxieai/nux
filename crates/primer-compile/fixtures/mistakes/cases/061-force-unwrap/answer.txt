@@ -1,0 +1,12 @@
+== 061 force-unwrap (paywall.pr)
+
+paywall.pr:90:30 foreign.bang_after_value
+  90 |             text first(plans)!.product.price class=CardText text-align="right" id="annual_price"
+     |                              ^
+  Nux has no `!` after a value; a value that may be `none` is taken apart with `match`
+  fix: Take it apart with `match`: `match name { case some(written) => written, case none => "" }`.
+
+foreign.bang_after_value: A value that may be `none` is never forced: a `match` takes it apart, `case some(v)` for the value and `case none` for what to use then.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.bang_after_value` shows a program refused with that id and the same program corrected.

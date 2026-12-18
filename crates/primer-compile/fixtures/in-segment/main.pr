@@ -1,0 +1,50 @@
+use in_segment from "nuxie/segments"
+
+routes nav
+  welcome "/welcome"
+  new_welcome "/new-welcome"
+  vip "/vip"
+
+event client opened()
+
+component Beta
+  resource beta = in_segment("beta")
+  resource vip = in_segment("vip")
+
+  on opened
+    start
+
+  task welcome_vip  when vip and here
+    change(show_vip)
+
+  action start
+    if beta
+      nav = push(nav, path("new_welcome"))
+    else
+      nav = push(nav, path("welcome"))
+
+  action show_vip
+    nav = push(nav, path("vip"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "welcome"
+        Welcome(title="Welcome back.", close=close)  presentation="sheet" swipe="close"
+      if e.name == "new_welcome"
+        Welcome(title="Welcome to the new home.", close=close)  presentation="sheet" swipe="close"
+      if e.name == "vip"
+        Welcome(title="A seat by the window, saved for you.", close=close)  presentation="sheet" swipe="close"
+
+component Welcome
+  props
+    title: string
+    close: action
+
+  view
+    column
+      text title id="title"
+      button id="close" press=close
+        text "Close"

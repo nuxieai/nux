@@ -1,0 +1,1 @@
+840	animation-timeline-animationcue	paywall	CSS	Writes animationcue= on a scroll-driven animation that follows position instead of playing on its own clock.	refused	animationcue.with_timeline	74:81	74:93

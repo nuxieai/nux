@@ -1,0 +1,1 @@
+470	animationend-infinite	done	CSS	The close button appears once the welcome line's breathing ends, `animationend=reveal` on a line whose animation repeats forever with `infinite`.	refused	animationend.infinite	15:87	15:99

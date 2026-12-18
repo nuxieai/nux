@@ -1,0 +1,12 @@
+== 922 take-at-past (main.pr)
+
+main.pr:173:15 take.at_past
+  173 |   tap "close" at=1s
+      |               ^^^^^
+  `at=1s` is earlier than the take has reached by this step; the earliest moment it could be is `2s`
+  fix: Write `at=2s` or later, or remove `at=` so this step runs straight after the step before it.
+
+take.at_past: `at=` places a step at a moment on the take's own clock that is no earlier than the moment the previous steps have already reached.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain take.at_past` shows a program refused with that id and the same program corrected.

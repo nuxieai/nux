@@ -1,0 +1,1 @@
+252	persist-on-component-state	paywall	SwiftUI	The paywall keeps whether its details are open from one visit to the next, as `@AppStorage` keeps a view's own value.	refused	persist.root	60:31	60:38

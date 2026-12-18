@@ -1,0 +1,1 @@
+773	question-dot-plain-subject-optional-field	main	JavaScript, TypeScript	Optional chaining on a customer that is never `none` reading an optional field, `who?.plan`.	refused	option.question_dot	58:9	58:18

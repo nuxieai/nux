@@ -1,0 +1,12 @@
+== 361 submit-a-field (main.pr)
+
+main.pr:139:12 submit.value
+  139 |     submit(feedback.reason)
+      |            ^^^^^^^^^^^^^^^
+  `submit(feedback.reason)`: `feedback.reason` has the type `string`, and `submit` takes one value of a shape you declare. Hold the person's answers in a state of a shape, such as `state answers: Intake`, and write `submit(answers)`.
+  fix: Hand it the value by its name: `submit(answers)`. A shape written out goes in a `let` first: `let answers = Intake(…)`.
+
+submit.value: `submit` takes one value of a declared shape, written as a name or a path.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain submit.value` shows a program refused with that id and the same program corrected.

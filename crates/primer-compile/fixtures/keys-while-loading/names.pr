@@ -1,0 +1,15 @@
+component Names
+  props
+    names: string[]
+
+  view
+    column
+      for name in names key=name
+        Name(label=name)
+
+component Name
+  props
+    label: string
+
+  view
+    text label

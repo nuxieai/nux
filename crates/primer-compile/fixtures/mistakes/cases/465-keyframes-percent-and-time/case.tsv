@@ -1,0 +1,1 @@
+465	keyframes-percent-and-time	done	CSS	The welcome line rises into place, its first frame at `0%` and its last at `300ms`, mixing a share of the animation with a time, as a timeline is keyed by time.	refused	keyframes.mixed	3:3	3:8

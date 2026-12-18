@@ -1,0 +1,34 @@
+style Field
+  ::placeholder
+    color=#00ff00
+style Dim
+  color=#202020
+  :disabled
+    color=#808080
+
+component Page
+  props
+    close: action
+
+  state name = ""
+  state busy = false
+
+  action rename(text: string)
+    name = text
+
+  view
+    column color=#1d1d1f
+      input id="inherits" value=name change=rename label="A" placeholder="a"
+      input id="own" value=name change=rename label="B" placeholder="b" color=#336699
+      input id="given" value=name change=rename label="C" placeholder="c"
+        ::placeholder
+          color=#ff0000
+      input id="styled" value=name change=rename label="D" placeholder="d" class=Field
+      input id="wins" value=name change=rename label="E" placeholder="e" class=Field
+        ::placeholder
+          color=#0000ff
+      input id="bound" value=name change=rename label="F" placeholder="f" color=(busy ? "#aa0000" : "#0000aa")
+      input id="dimmed" value=name change=rename label="G" placeholder="g" class=Dim disabled=busy
+      input id="schemed" value=name change=rename label="H" placeholder="h"
+        ::placeholder
+          color="light-dark(#111111, #eeeeee)"

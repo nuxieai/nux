@@ -1,0 +1,12 @@
+== 538 animator-flat-block (done.pr)
+
+done.pr:22:29 animator.flat_block
+  22 |       state shine animation="sparkle infinite"
+     |                             ^^^^^^^^^^^^^^^^^^
+  `sparkle` has no headings, and a state moves the elements of the view its block names: each under its quoted `id`
+  fix: Put the block's frames under a heading that names the element they move, as `"mascot"`.
+
+animator.flat_block: A state's block moves elements of the component's view, each named by a heading, its quoted `id`, with that element's frames beneath it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animator.flat_block` shows a program refused with that id and the same program corrected.

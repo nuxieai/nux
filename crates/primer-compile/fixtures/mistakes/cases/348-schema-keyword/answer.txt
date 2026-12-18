@@ -1,0 +1,12 @@
+== 348 schema-keyword (done.pr)
+
+done.pr:1:1 foreign.schema_keyword
+  1 | schema Signup
+    | ^^^^^^
+  `schema` is not a word of Nux. A form is a `shape` with its rules after each field's type: `email: string  required  format="email"`.
+  fix: Write `shape Signup`, with a `name: type` field on each line beneath it and its rules after the type, such as `email: string  required`.
+
+foreign.schema_keyword: What the person fills in is a `shape`, declared at the top of a file with a `name: type` field on each line beneath it, and each field's rules after its type: `required`, `min=`, `max=` and `format=`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.schema_keyword` shows a program refused with that id and the same program corrected.

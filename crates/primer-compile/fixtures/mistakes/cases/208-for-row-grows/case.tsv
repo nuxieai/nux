@@ -1,0 +1,1 @@
+208	for-row-grows	paywall	CSS	`flex-grow=1` on the root of each perk's row, so it fills the list as a flex item fills its container.	compiles

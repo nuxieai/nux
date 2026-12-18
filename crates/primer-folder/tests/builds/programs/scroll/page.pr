@@ -1,0 +1,8 @@
+component Page
+  props
+    close: action
+
+  view
+    scroll id="page" width="100%" height="100%" padding=24 background-color=#0d1214
+      column id="content" min-height="100%"
+        text "Terms of use" id="terms"

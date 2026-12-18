@@ -1,0 +1,12 @@
+== 576 transition-negative-delay (plan-card.pr)
+
+plan-card.pr:4:43 transition.delay
+  4 |   transition="border-color 200ms ease-out -100ms"
+    |                                           ^^^^^^
+  a delay below 0 starts the transition partway through
+  fix: Write a delay of `0ms` or more, or leave it out.
+
+transition.delay: A transition's delay is the time from a change to the start of its easing, `0ms` or more: the second time it names.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain transition.delay` shows a program refused with that id and the same program corrected.

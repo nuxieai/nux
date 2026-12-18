@@ -1,0 +1,12 @@
+== 402 price-as-a-signature (host.pr)
+
+host.pr:1:1 fn.no_body
+  1 | fn price(code: string): number  from server
+    | ^^
+  `fn price` has no body, and a `fn` is worked out from its body: what a host answers is a `source`
+  fix: Give it a body, `fn price(code: string): number = …`, or write `source server price(code: string): number` (`source client` when the app answers it) and read it in the root: `resource price_now = price(code=…)`.
+
+fn.no_body: A `fn` is worked out from its body. What a host answers is a `source`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain fn.no_body` shows a program refused with that id and the same program corrected.

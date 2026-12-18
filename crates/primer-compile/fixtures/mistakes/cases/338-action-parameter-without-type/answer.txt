@@ -1,0 +1,12 @@
+== 338 action-parameter-without-type (main.pr)
+
+main.pr:58:17 parameter.type_missing
+  58 |   action choose(picked)
+     |                 ^^^^^^
+  `action choose(picked)`: write the type, `action choose(picked: number)`. Only a `source` or `send` with no steps beneath it leaves a type for the call to state.
+  fix: Write the type.
+
+parameter.type_missing: A parameter's type is left out only on a `source` or `send` line the host answers.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain parameter.type_missing` shows a program refused with that id and the same program corrected.

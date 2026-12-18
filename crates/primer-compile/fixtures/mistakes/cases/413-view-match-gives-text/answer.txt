@@ -1,0 +1,12 @@
+== 413 view-match-gives-text (paywall.pr)
+
+paywall.pr:80:23 match.subject
+  80 |                 match selected
+     |                       ^^^^^^^^
+  a `match` takes a value that may be `none`, and `selected` is an `enum<"annual", "monthly", "annual_offer">`
+  fix: Choose with `?` and `:`: `(selected == "annual_offer" ? "Claim the offer" : "Continue")`.
+
+match.subject: A `match` takes apart a value that may be missing: its subject is an `option<T>`, with `case some(v)` and `case none`. To choose by a value, compare it: `if plan == "annual"` and `else if` in an action or a view, `plan == "annual" ? annual_product : monthly_product` inside a value, and beneath the root's `for` over the stack, a line `if e.name == "paywall"` for each page.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain match.subject` shows a program refused with that id and the same program corrected.

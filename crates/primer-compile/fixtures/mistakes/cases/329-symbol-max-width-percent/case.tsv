@@ -1,0 +1,1 @@
+329	symbol-max-width-percent	done	CSS	A check mark above the welcome no wider than half the screen, limited with `max-width=50%` as CSS keeps an `<svg>` within its container.	refused	symbol.unknown	7:14	7:32

@@ -1,0 +1,1 @@
+638	assigned-holdout-not-option	main	Nux	A holdout written on `assigned` whose read type is plain `enum<"calm", "sleep">` instead of `option<enum<...>>`.	refused	assigned.holdout_option	37:22	37:43

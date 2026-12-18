@@ -1,0 +1,12 @@
+== 399 navigate-as-event (main.pr, main.test.pr)
+
+main.test.pr:200:9 test.navigate_event
+  200 |   event navigate to="/paywall"
+      |         ^^^^^^^^
+  A test hands an opened link's address with the `navigate` step, which matches it the way the app does.
+  fix: Write `navigate "/plans"`.
+
+test.navigate_event: A test hands an opened link's address with the `navigate` step, which matches it the way the app does.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.navigate_event` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+897	press-scale-on-button-tag	paywall	CSS	Writes `-primer-press-scale` directly on a `button` element instead of inside `:active`.	refused	view.unknown_attribute	78:30	78:49

@@ -1,0 +1,12 @@
+== 169 steps-await-each-item (done.pr)
+
+done.pr:6:13 limit.steps_lets
+  6 | send server sync_all()
+    |             ^^^^^^^^
+  the steps of every send wait for at most 64 answers together, and `sync_all`'s bring them to 65
+  fix: Wait for fewer answers: hold one answer that carries what several would, from a send that does more on the server.
+
+limit.steps_lets: The steps of every send together wait for at most 64 answers: each `let` of a send with an answer type is one.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain limit.steps_lets` shows a program refused with that id and the same program corrected.

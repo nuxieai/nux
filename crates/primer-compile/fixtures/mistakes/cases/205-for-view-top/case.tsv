@@ -1,0 +1,1 @@
+205	for-view-top	paywall	React, SwiftUI	A component whose view is the `for` itself, as a component returns its list of items.	refused	for.outside_element	107:5	107:8

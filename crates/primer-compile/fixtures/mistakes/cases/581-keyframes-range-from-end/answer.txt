@@ -1,0 +1,12 @@
+== 581 keyframes-range-from-end (done.pr)
+
+done.pr:5:16 keyframes.range
+  5 |   "close" from=100%
+    |                ^^^^
+  `from` is at this block's end: `"close"` is drawn from `from` until the end
+  fix: Write `from=` and `to=` on the element's heading, within the block and as its frames are, `from` first, and key `visibility` only between them.
+
+keyframes.range: A heading's `from=` and `to=` give the stretch of the block its element is drawn in; outside it the element keeps its place and is not drawn or tapped. Each is written as the block's frames are, within the block, `from` before `to`, and a frame keys `visibility` only inside it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.range` shows a program refused with that id and the same program corrected.

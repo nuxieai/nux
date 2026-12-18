@@ -1,0 +1,13 @@
+== 852 preview-other-file (paywall.pr)
+
+paywall.pr:96:3 preview.other_file
+  96 |   PlanCard(name="Yearly", price="$59.99", on=true)
+     |   ^^^^^^^^
+  `PlanCard` is declared in `plan-card.pr`, not in `paywall.pr`: a `preview` belongs in the file that declares its component
+  fix: Move this `preview` to `plan-card.pr`.
+  plan-card.pr:14:11 `PlanCard` is declared here
+
+preview.other_file: A `preview` belongs in the file that declares its component, not in another file that brings it in with `use`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain preview.other_file` shows a program refused with that id and the same program corrected.

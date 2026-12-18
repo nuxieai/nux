@@ -1,0 +1,12 @@
+== 322 once-per-on-a-task (main.pr)
+
+main.pr:116:29 once.task_per
+  116 |     change(once(show_offer, per=1d))
+      |                             ^^^^^^
+  on a task, `once` is once ever for her, and takes no `per=`
+  fix: Write `change(once(begin))`, or put the time in the condition: `resource offered = count("winback_offered", within=90d)` and `derive due = lapsed and offered == 0`, with `task start when due`.
+
+once.task_per: On a task, `once` is once ever for her. A span of time on a condition is written into the condition, where the author says what happens when it is still true at the end of the span.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain once.task_per` shows a program refused with that id and the same program corrected.

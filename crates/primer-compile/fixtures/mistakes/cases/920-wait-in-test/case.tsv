@@ -1,0 +1,1 @@
+920	wait-in-test	main.test	Take	Uses `wait` inside a test file instead of `clock +`.	refused	step.pacing_in_test	10:3	10:10

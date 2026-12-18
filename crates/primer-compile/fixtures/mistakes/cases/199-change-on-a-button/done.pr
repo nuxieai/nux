@@ -1,0 +1,16 @@
+component Done
+  props
+    close: action
+
+  state reminders = false
+
+  action remind
+    reminders = not reminders
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      button id="remind" change=remind
+        text "Remind me daily"
+      button id="close" press=close
+        text "Start listening"

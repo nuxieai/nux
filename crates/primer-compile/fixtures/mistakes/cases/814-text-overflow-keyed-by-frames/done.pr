@@ -1,0 +1,13 @@
+keyframes cut
+  from text-overflow="clip"
+  to text-overflow="ellipsis"
+
+component Done
+  props
+    close: action
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      text "Welcome to Stillwater Pro." width=140 animation="cut 300ms linear"
+      button id="close" press=close
+        text "Start listening"

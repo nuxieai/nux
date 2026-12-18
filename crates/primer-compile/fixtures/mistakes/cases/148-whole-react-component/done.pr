@@ -1,0 +1,8 @@
+export default function Done({ close }) {
+  return (
+    <column>
+      <text>Welcome to Stillwater Pro.</text>
+      <button id="close" onClick={close}>Start listening</button>
+    </column>
+  );
+}

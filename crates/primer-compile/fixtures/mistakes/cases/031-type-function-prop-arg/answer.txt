@@ -1,0 +1,12 @@
+== 031 type-function-prop-arg (paywall.pr)
+
+paywall.pr:68:13 foreign.function_type
+  68 |     select: (plan: enum<"annual", "monthly", "annual_offer">) => void
+     |             ^
+  Nux has no `(` in a type; a prop that runs an action is an `action`, or an `action(T)` that receives a `T`
+  fix: Write `action`, or `action(T)` for an action that receives a `T`.
+
+foreign.function_type: A type is a name, not a function's form: a prop that takes an action has the type `action`, or `action(T)` when the action receives a `T`; brackets do not group a type.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.function_type` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+697	border-width-sides-in-frame	done	CSS	A `keyframes` frame keying two sides at once in `border-width="1 2"`, where a frame keys one width or each side on its own.	refused	style.value	2:21	2:26

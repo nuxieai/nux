@@ -1,0 +1,1 @@
+078	await-call	main	JavaScript, Swift	`await` on a store call, then lines after it.	refused	foreign.await_keyword	63:5	63:10

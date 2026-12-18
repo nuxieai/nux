@@ -1,0 +1,13 @@
+== 478 option-compared-with-plain (main.pr)
+
+main.pr:58:41 option.value_needed
+  58 |     if (who.plan == none or who.plan == "free") and not pro
+     |                                         ^^^^^^
+  this is compared with an `option<string>`, which is `some(…)` or `none`, and `"free"` is neither
+  write: if (who.plan == none or who.plan == some("free")) and not pro
+  fix: Write `some("free")` in place of `"free"`.
+
+option.value_needed: A value goes in an `option<T>` written `some(value)`, and an option is compared with `some(value)` or `none`: `picked = some("annual")`, `picked == some("annual")`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain option.value_needed` shows a program refused with that id and the same program corrected.

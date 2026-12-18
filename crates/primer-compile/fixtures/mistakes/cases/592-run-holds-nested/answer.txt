@@ -1,0 +1,12 @@
+== 592 run-holds-nested (done.pr)
+
+done.pr:9:11 run.holds
+  9 |           text "Stillwater Pro." font-weight=700
+    |           ^^^^
+  this run holds `text` beneath it, and a run holds nothing: write its words after `text`
+  fix: Write the run's words after its `text`. For part of them in another look, split it into runs side by side, each with its own look.
+
+run.holds: A run is a `text` beneath a paragraph, its words after `text`; it holds nothing beneath it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain run.holds` shows a program refused with that id and the same program corrected.

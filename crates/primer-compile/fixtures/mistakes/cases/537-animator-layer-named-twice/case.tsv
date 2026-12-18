@@ -1,0 +1,1 @@
+537	animator-layer-named-twice	done	Rive	The welcome line and the badge each on a layer of their own, both named `main`, as Rive lets two layers share a name.	refused	animator.name_twice	20:11	20:15

@@ -1,0 +1,12 @@
+== 097 navigate-call (main.pr)
+
+main.pr:56:9 foreign.navigate
+  56 |         navigate(paywall)
+     |         ^^^^^^^^
+  `navigate` is not a call in Nux; a route is presented with `nav = push(nav, path("<route>"))`
+  fix: Write `nav = push(nav, path("paywall"))`.
+
+foreign.navigate: A route of the root's `routes` is presented with `nav = push(nav, path("<route>"))`, a line of one of the root's actions; a component the root shows runs one through an action prop the root hands it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.navigate` shows a program refused with that id and the same program corrected.

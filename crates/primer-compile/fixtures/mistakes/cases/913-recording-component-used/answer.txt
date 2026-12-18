@@ -1,0 +1,13 @@
+== 913 recording-component-used (done.pr, launch.pr)
+
+done.pr:10:7 recording.used
+  10 |       Launch
+     |       ^^^^^^
+  `Launch` is a recording component and cannot be used in `Done`'s view
+  fix: Remove this use of the recording component, or remove every `nux/recording` tag from it if it should ship.
+  launch.pr:21:7 `Launch` is a recording because it writes `recording-device` here
+
+recording.used: A recording component never ships and cannot be used in another component's view or in a `preview`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain recording.used` shows a program refused with that id and the same program corrected.

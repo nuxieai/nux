@@ -1,0 +1,12 @@
+== 117 html-tags (done.pr)
+
+done.pr:6:5 foreign.div_tag
+  6 |     div
+    |     ^^^
+  Nux has no `div`; elements are held by a `column`, a `row`, a `stack` or a `box`
+  fix: Write `column`, `row`, `stack` or `box`, by how the elements inside are laid out.
+
+foreign.div_tag: Elements are laid out by the tag that holds them: a `column` stacks them down, a `row` lays them side by side, a `stack` lays one over another, and a `box` holds one.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.div_tag` shows a program refused with that id and the same program corrected.

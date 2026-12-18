@@ -1,0 +1,1 @@
+696	border-style-keyed-by-frames	done	CSS	The done page's border style keyed in a `keyframes` block (`border-style="dashed"`), which is not keyable.	refused	keyframes.property	2:8	2:20

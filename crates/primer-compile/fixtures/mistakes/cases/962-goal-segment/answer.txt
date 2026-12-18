@@ -1,0 +1,12 @@
+== 962 goal-segment (main.pr)
+
+main.pr:8:1 goal.segment
+  8 | goal segment "pro" within 14d
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  segment goals are not supported: a goal measures an event
+  fix: Name the event to measure at the top of the root file instead: `goal "$purchase_completed" within 14d`.
+
+goal.segment: A goal measures an event, not a segment: segment goals are not supported.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain goal.segment` shows a program refused with that id and the same program corrected.

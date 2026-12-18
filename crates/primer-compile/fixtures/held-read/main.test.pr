@@ -1,0 +1,15 @@
+test "the phone holds the headline: the start reads it and asks nothing"
+  given headline = "sleep"
+  event evening_opened
+  expect state opened == "sleep"
+  expect state current(headline)
+  expect state not pending(headline)
+  expect state followed == false
+
+test "nothing held: the start reads the first headline, asks, and the task follows the answer"
+  event evening_opened
+  expect state opened == "calm"
+  expect state pending(headline)
+  variant_of answers "sleep"
+  expect state current(headline)
+  expect state followed == true

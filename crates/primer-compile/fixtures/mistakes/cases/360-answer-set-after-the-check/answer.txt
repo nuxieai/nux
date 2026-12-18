@@ -1,0 +1,13 @@
+== 360 answer-set-after-the-check (main.pr)
+
+main.pr:141:7 submit.changed
+  141 |       submit(feedback)
+      |       ^^^^^^^^^^^^^^^^
+  `feedback = Feedback(reason="Declined the offer")` sets `feedback` after `if valid(feedback)` and before `submit(feedback)`, so what is sent is not what was checked. Set it after `submit(feedback)`, or write `if valid(feedback)` on the line above, with `submit(feedback)` indented beneath it.
+  fix: Set the value after the `submit`, or check it again on the line above the `submit`.
+  main.pr:140:7 `feedback` is set here, after its check
+
+submit.changed: No line between `if valid(answers)` and `submit(answers)` sets `answers`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain submit.changed` shows a program refused with that id and the same program corrected.

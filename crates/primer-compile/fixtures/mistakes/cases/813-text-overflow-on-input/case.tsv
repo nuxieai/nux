@@ -1,0 +1,1 @@
+813	text-overflow-on-input	done	CSS	Setting `text-overflow="ellipsis"` on an `input` text field, which scrolls sideways as you type and draws no ellipsis.	refused	input.text_overflow	12:59	12:83

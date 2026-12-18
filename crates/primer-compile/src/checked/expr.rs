@@ -1,0 +1,510 @@
+//! Expressions, reads, calls, actions and steps in a checked program.
+
+#[allow(unused_imports)]
+use primer_plan::{EnvField, RouterOp, TextStyle};
+#[allow(unused_imports)]
+use std::sync::Arc;
+
+#[allow(unused_imports)]
+use crate::syntax::{Duration, Mode, Name, Operator, Side, Span, Text, TimeOfDay};
+#[allow(unused_imports)]
+use crate::words;
+#[allow(unused_imports)]
+use super::*;
+
+impl Expr {
+    /// Whether this `string` shows words, by what is written: words
+    /// written out that are only spaces show none, a template shows words
+    /// when a part of it has some or it holds a value, and an `if` or a
+    /// `match` shows words when one of its sides may. Each kind of value
+    /// has its own answer here, so a new kind is a new decision.
+    ///
+    /// Only a `string` is asked: content and `label` take nothing else,
+    /// and a value of another type there is refused where it is written.
+    /// So a refused value, and a kind no `string` is written as, may show
+    /// words: it is refused already, and one mistake is refused once.
+    pub fn words(&self) -> Words {
+        let blank_or = |text: &str| if text.trim().is_empty() { Words::Blank } else { Words::May };
+        match &self.kind {
+            ExprKind::Text(text) => blank_or(text),
+            ExprKind::Template(parts) => parts
+                .iter()
+                .map(|part| match part {
+                    Part::Text(text) => blank_or(text),
+                    Part::Value(_) => Words::May,
+                })
+                .fold(Words::Blank, Words::max),
+            // Read as the view runs: it may be any words. A case name is
+            // what its `match` matched, read as the view runs too.
+            ExprKind::Read(read) => match read {
+                Read::Prop(_)
+                | Read::State(_)
+                | Read::Derive(_)
+                | Read::Parameter(_)
+                | Read::Fact(_)
+                | Read::Resource(_)
+                | Read::Value { .. }
+                | Read::Here
+                | Read::Mutation(_)
+                | Read::Asked(_)
+                | Read::Let(_)
+                | Read::Matched(_) => Words::May,
+            },
+            // Worked out as the view runs: it may be any words.
+            ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Unwrap(_)
+            | ExprKind::As(_)
+            | ExprKind::Call(_)
+            | ExprKind::Binary { .. } => Words::May,
+            ExprKind::If { then, otherwise, .. } => then.words().max(otherwise.words()),
+            ExprKind::Match { cases, .. } => cases.iter().map(|case| case.value.words()).fold(Words::Blank, Words::max),
+            // Refused, or never a `string`: refused where it is written.
+            ExprKind::Refused
+            | ExprKind::Number(_)
+            | ExprKind::Negative(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Not(_)
+            | ExprKind::Given { .. }
+            | ExprKind::None
+            | ExprKind::Duration(_)
+            | ExprKind::List(_) => Words::May,
+        }
+    }
+}
+
+/// A state, a derive or a resource that asks a source of a component, by
+/// its position among the component's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Value {
+    State(usize),
+    Derive(usize),
+    Read(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionDecl {
+    pub span: Span,
+    pub name: Name,
+    /// The values it takes, in order.
+    pub receives: Vec<FieldDecl>,
+    pub steps: Vec<Step>,
+    /// Every state it writes, its own lines and the actions it runs on a
+    /// line, by position, ascending.
+    pub writes: Vec<usize>,
+    pub home: Home,
+}
+
+/// One line of an action, with what is indented under it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// `failed = false`: a state of the component, by position.
+    Assign { span: Span, state: usize, value: Expr },
+    If { span: Span, condition: Expr, then: Vec<Step>, otherwise: Option<Vec<Step>> },
+    /// `match plan` and its cases, in the order written: the lines of the
+    /// first case whose pattern holds of `subject` run. The checker has
+    /// seen that every value has a case.
+    Match { span: Span, subject: Expr, cases: Vec<StepCase> },
+    /// `exit`.
+    Request { span: Span, request: Request },
+    /// `send bought = purchase(product)`: a send with an answer type, by
+    /// position, its answer landing in a mutation of the root, by
+    /// position.
+    SendInto { span: Span, mutation: usize, ext: ExternId, arguments: Vec<Argument> },
+    /// `bought = none`: a mutation of the root, by position, cleared.
+    Clear { span: Span, mutation: usize },
+    /// A send with no answer type, written as a plain call:
+    /// `exposed("headline")`.
+    Send { span: Span, send: SendId, arguments: Vec<Argument> },
+    /// `let name = value`: a value of the action's own, by its position
+    /// among the action's `let`s ([`Read::Let`]), held as `ty`: the type
+    /// written after its name, or the value's own.
+    Let { span: Span, local: usize, value: Expr, ty: Ty },
+    /// Runs another of the component's own actions, with its values: its
+    /// writes land with this action's.
+    Action { span: Span, action: usize, arguments: Vec<Expr> },
+    /// Calls an action prop of the component, by position.
+    Prop { span: Span, prop: usize, arguments: Vec<Expr> },
+    /// `refresh taken`: a resource of the root that asks a source, by
+    /// position, asked again.
+    Refresh { span: Span, read: usize },
+    /// `fire celebrate`: fires a declared trigger on this component's `animator`.
+    Fire { span: Span, trigger: String },
+}
+
+/// One case of a `match` of lines: its pattern, and the lines it runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepCase {
+    pub span: Span,
+    pub pattern: Pattern,
+    pub steps: Vec<Step>,
+}
+
+/// A request to the flow. Written anywhere but a line of an action
+/// (what a mutation's `then` runs, a request a stack's row hands a prop),
+/// it runs later, as the body of an action of its
+/// own, and captures nothing: it reads only the component's own members
+/// and what its file has in reach, never what the action it is written in
+/// receives, nor a value known there not to be `none`. Such a body writes
+/// no state, and its one step is the request, `exit`. Only the root makes
+/// one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    Exit,
+}
+
+/// One argument of a call, and the parameter it fills.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Argument {
+    pub span: Span,
+    pub to: To,
+    pub value: Expr,
+}
+
+/// What an argument fills.
+#[derive(Debug, Clone, PartialEq)]
+pub enum To {
+    /// A declared parameter, by position.
+    Parameter(usize),
+}
+
+/// An expression and its type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub span: Span,
+    pub ty: Ty,
+    pub kind: ExprKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    Number(f64),
+    Boolean(bool),
+    Text(String),
+    /// `none`; its type is the optional its place needs.
+    None,
+    Duration(Duration),
+    /// A template's text and values, each value made text.
+    Template(Vec<Part>),
+    List(Vec<Expr>),
+    Read(Read),
+    /// `a.b`.
+    Field { of: Box<Expr>, field: Field },
+    /// `prices["annual"]` or `prices[plan]`: a map keyed by an enum, read
+    /// by a value of it. `plans[0]`: a list, read by a number, giving an
+    /// optional.
+    Index { of: Box<Expr>, index: Box<Expr> },
+    /// A value that may be `none`, read where it is known not to be: inside
+    /// `if x != none`, or a `match` case other than `none`. Its type is
+    /// what the inner expression's optional holds.
+    Unwrap(Box<Expr>),
+    Call(Call),
+    Not(Box<Expr>),
+    Negative(Box<Expr>),
+    Binary { operator: Operator, left: Box<Expr>, right: Box<Expr> },
+    If { condition: Box<Expr>, then: Box<Expr>, otherwise: Box<Expr> },
+    /// The cases in the order written; the first that holds is taken.
+    Match { value: Box<Expr>, cases: Vec<Case> },
+    /// `x == none` (`equal`) or `x != none`, where `x` is an optional the
+    /// machine does not compare: one that holds a router, an entry, an
+    /// entry's `params` or a shape that holds one. The checker decides it
+    /// where the comparison is written, with the other side `none` as
+    /// written or worked out (`true ? none : none`); that side
+    /// is not kept, and the emitter writes the one presence test for `x`.
+    Given { value: Box<Expr>, equal: bool },
+    /// A value turned to the type of the place it is handed to, which is
+    /// this node's: an enum's value where text is wanted, as its member's
+    /// text, and a value of an enum where an enum that holds each of its
+    /// members is wanted, as the same member of that one. The checker
+    /// writes one wherever such a value is handed to a place, so the
+    /// place reads a value of its own type.
+    As(Box<Expr>),
+    /// What the checker stands in for a value it refused, typed
+    /// [`Ty::Refused`]. Never in a [`Checked`].
+    Refused,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Part {
+    Text(String),
+    Value(Expr),
+}
+
+/// What a name read denotes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Read {
+    /// A prop of the component, by position.
+    Prop(usize),
+    /// A state of the component, by position.
+    State(usize),
+    /// A derive of the component, by position.
+    Derive(usize),
+    /// A value the action or function receives, by position.
+    Parameter(usize),
+    Fact(FactId),
+    Resource(ResourceId),
+    /// A value of an enum, by its position in the enum's set
+    /// ([`Checked::members`]).
+    Value { of: EnumId, value: usize },
+    /// The core fact `here`.
+    Here,
+    /// A mutation of the root, by position: the answer it holds, or
+    /// `none`.
+    Mutation(usize),
+    /// A resource of the root that asks a source, by position: its latest
+    /// answer, or the empty value of its type before one.
+    Asked(usize),
+    /// A value an action names with `let`, by its position among the
+    /// action's `let`s.
+    Let(usize),
+    /// The name a `case some(v)` of a value or a view gives, by the id of
+    /// the case that declares it ([`Case::declares`]): what that `match`
+    /// matched, with its `?` taken off. It is worked out once, in a value
+    /// where the `match` is and in a view at the start of each body that
+    /// reads it, never again where the name is read.
+    Matched(usize),
+}
+
+/// Which field a field read reads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Field {
+    /// A field of a shape, by position.
+    Shape { shape: ShapeId, index: usize },
+    /// What an entry of the stack holds: `e.id`, `e.name`, `e.params`, and
+    /// a parameter read from `e.params`.
+    Entry(EntryField),
+}
+
+/// What is read of an entry of the stack.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EntryField {
+    Id,
+    Name,
+    Params,
+    /// A parameter, read from `e.params`: for each route the entry may be,
+    /// the route and the parameter's position in its path.
+    Param { name: String, at: Vec<(usize, u16)> },
+}
+
+/// One of the router's functions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RouterCall {
+    /// The router's starting value: no entries.
+    New,
+    /// `path("detail", id)`: a route of the table, by position, and its
+    /// parameters' values in path order.
+    Path { route: usize, values: Vec<Expr> },
+    /// `push(nav, place)`, `replace`, `go`, `back(nav)`, `empty(nav)`: the
+    /// router it is handed changed, with the place it is handed, a
+    /// [`RouterCall::Path`].
+    Change { change: Change, router: Box<Expr>, place: Option<Box<Expr>> },
+    /// `top(nav)`: the entry on top of the router it is handed, or `none`.
+    Top { router: Box<Expr> },
+    /// `depth(nav)`: how many entries the router it is handed holds.
+    Depth { router: Box<Expr> },
+    /// `query(e, "code")`: the first value of the name, decoded, in the
+    /// query of the address the entry it is handed came from; `""` when
+    /// there is none.
+    Query { entry: Box<Expr>, name: String },
+}
+
+impl Expr {
+    /// Each expression this one is made of, straight beneath it, in the
+    /// order written.
+    pub fn each_part<'e>(&'e self, visit: &mut impl FnMut(&'e Expr)) {
+        match &self.kind {
+            ExprKind::Number(_) | ExprKind::Boolean(_) | ExprKind::Text(_) | ExprKind::None | ExprKind::Duration(_) | ExprKind::Read(_) | ExprKind::Refused => {}
+            ExprKind::Template(parts) => {
+                for part in parts { // unmetered: the template's own parts, each typed and charged once
+                    if let Part::Value(value) = part {
+                        visit(value);
+                    }
+                }
+            }
+            ExprKind::List(items) => items.iter().for_each(visit), // unmetered: the list's own items, each typed and charged once
+            ExprKind::Field { of, .. }
+            | ExprKind::Unwrap(of)
+            | ExprKind::Not(of)
+            | ExprKind::Negative(of)
+            | ExprKind::Given { value: of, .. }
+            | ExprKind::As(of) => visit(of),
+            ExprKind::Index { of, index } => {
+                visit(of);
+                visit(index);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            ExprKind::If { condition, then, otherwise } => {
+                visit(condition);
+                visit(then);
+                visit(otherwise);
+            }
+            ExprKind::Match { value, cases } => {
+                visit(value);
+                cases.iter().for_each(|case| visit(&case.value)); // unmetered: the match's own cases, each typed and charged once
+            }
+            ExprKind::Call(call) => match call {
+                Call::Function { arguments, .. } => arguments.iter().for_each(|argument| visit(&argument.value)), // unmetered: the call's own arguments, each typed and charged once
+                Call::Shape { fields, .. } => fields.iter().for_each(visit), // unmetered: the shape's own fields, each typed and charged once
+                Call::Since(of)
+                | Call::Valid { of, .. }
+                | Call::Problem { of, .. }
+                | Call::BuiltinLength(of)
+                | Call::BuiltinAbs(of) => visit(of),
+                Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
+                    visit(list);
+                    visit(body);
+                }
+                Call::Router(RouterCall::Path { values, .. }) => values.iter().for_each(visit), // unmetered: the path's own values, each typed and charged once
+                Call::Router(RouterCall::Change { router, place, .. }) => {
+                    visit(router);
+                    if let Some(place) = place {
+                        visit(place);
+                    }
+                }
+                Call::Router(RouterCall::Top { router } | RouterCall::Depth { router }) => visit(router),
+                Call::Router(RouterCall::Query { entry, name: _ }) => visit(entry),
+                Call::Router(RouterCall::New)
+                | Call::Pending(_)
+                | Call::Failed(_)
+                | Call::Failure(_)
+                | Call::ReadPending(_)
+                | Call::ReadFailed(_)
+                | Call::ReadFailure(_)
+                | Call::Current(_)
+                | Call::Env(_) => {}
+            },
+        }
+    }
+}
+
+/// How a router is changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Push,
+    Replace,
+    Go,
+    Back,
+    Empty,
+    /// `open(nav, path(…))`: the stack replaced by the route over the
+    /// routes its row is nested under.
+    Open,
+}
+
+impl Change {
+    /// The plan's op it is written as: the one mapping from a change to
+    /// the plan's, so whether it can show a component that was not showing
+    /// ([`RouterOp::grows`]) and how many values it takes are the plan's.
+    pub fn op(self) -> RouterOp {
+        match self {
+            Change::Push => RouterOp::Push,
+            Change::Replace => RouterOp::Replace,
+            Change::Go => RouterOp::Go,
+            Change::Back => RouterOp::Back,
+            Change::Empty => RouterOp::Empty,
+            Change::Open => RouterOp::Open,
+        }
+    }
+}
+
+/// A call that gives a value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Call {
+    /// A declared function, its body worked out where it is called.
+    Function { function: FunctionId, arguments: Vec<Argument> },
+    /// A shape written out, its fields in the shape's order.
+    Shape { shape: ShapeId, fields: Vec<Expr> },
+    /// `pending(bought)`: whether a send into the mutation, by position,
+    /// is out or waits its turn.
+    Pending(usize),
+    /// `failed(bought)`: whether the latest send into the mutation failed
+    /// with no answer.
+    Failed(usize),
+    /// `failure(bought)`: why, an `option<Failure>`.
+    Failure(usize),
+    /// `pending(taken)`: whether an ask of the resource of the root, by
+    /// position, is out.
+    ReadPending(usize),
+    /// `failed(taken)`: whether the resource's latest ask failed with no
+    /// answer.
+    ReadFailed(usize),
+    /// `failure(taken)`: why, an `option<Failure>`.
+    ReadFailure(usize),
+    /// `current(taken)`: whether the resource shows an answer to the
+    /// arguments it asks with now.
+    Current(usize),
+    /// `since(x)`: how long ago `x` was. Of a `moment` or an
+    /// `option<moment>`, the time from it to the event, a `duration` or an
+    /// `option<duration>`; of a boolean fact (a read of `here`, of a
+    /// `resource server` boolean, or of a boolean `derive` outside any
+    /// component), how long ago it last became true, an
+    /// `option<duration>`, `none` while it never has.
+    Since(Box<Expr>),
+    /// `valid(intake)`: whether a value of the shape, one with a rule on a
+    /// field it reads inward, passes every rule.
+    Valid { shape: ShapeId, of: Box<Expr> },
+    /// `problem(intake.email)`: the word of the first rule the field's
+    /// value breaks, or `none`. `of` is the read of the field, the field
+    /// at `field` of `shape`, which carries a rule.
+    Problem { shape: ShapeId, field: usize, of: Box<Expr> },
+    /// One of the router's functions.
+    Router(RouterCall),
+    /// `env(width)`, `env(height)`, `env(locale)`, `env(platform)`.
+    Env(EnvField),
+    /// `length(xs)` (`profile = "app"`): list length via `Builtin::Length`.
+    BuiltinLength(Box<Expr>),
+    /// `abs(x)` (`profile = "app"`): numeric absolute value via `Builtin::Abs`.
+    BuiltinAbs(Box<Expr>),
+    /// `map(xs, x => body)` (`profile = "app"`): list map via `Instr::Map`.
+    BuiltinMap { list: Box<Expr>, item_id: usize, body: Box<Expr> },
+    /// `filter(xs, x => pred)` (`profile = "app"`): list filter via `Instr::Filter`.
+    BuiltinFilter { list: Box<Expr>, item_id: usize, body: Box<Expr> },
+}
+
+/// `case none => "Ten quiet minutes"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Case {
+    pub span: Span,
+    pub pattern: Pattern,
+    pub value: Expr,
+    /// For a `case some(v)` of a value or a view: the id its name reads
+    /// what the `match` matched by ([`Read::Matched`]), in this case's
+    /// value or, in a view, in what this case shows.
+    pub declares: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    /// `case none`.
+    None,
+    /// `none`, of a value the machine does not compare, as
+    /// [`ExprKind::Given`] says: the checker decides it, and the emitter
+    /// asks it with the one presence test.
+    NotGiven,
+    /// `case some(v)`, the case where the value is there.
+    Else,
+}
+
+/// Whether lines of steps hold a `let` that waits for an answer, at any
+/// depth: where the steps are cut into the actions that run after it.
+pub fn cuts(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step { // unmetered: each line once, charged as it was checked
+        Step::SendInto { .. } => true,
+        Step::If { then, otherwise, .. } => cuts(then) || otherwise.as_deref().is_some_and(cuts),
+        Step::Match { cases, .. } => cases.iter().any(|case| cuts(&case.steps)), // unmetered: as above
+        _ => false,
+    })
+}
+
+/// Whether lines of steps hold a `let` that still waits at run time (not
+/// already resolved to a publish-time media asset).
+pub fn cuts_runtime(steps: &[Step], awaited: &[Awaited]) -> bool {
+    steps.iter().any(|step| match step { // unmetered: each line once, charged as it was checked
+        Step::SendInto { mutation, .. } => awaited.get(*mutation).is_none_or(|waits| waits.media_asset.is_none()),
+        Step::If { then, otherwise, .. } => cuts_runtime(then, awaited) || otherwise.as_deref().is_some_and(|other| cuts_runtime(other, awaited)),
+        Step::Match { cases, .. } => cases.iter().any(|case| cuts_runtime(&case.steps, awaited)), // unmetered: as above
+        _ => false,
+    })
+}

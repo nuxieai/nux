@@ -1,0 +1,12 @@
+== 141 test-assert (main.test.pr)
+
+main.test.pr:14:3 foreign.assert_step
+  14 |   assert route == offer
+     |   ^^^^^^
+  Nux has no `assert`; a step of a test says what must be true with `expect`
+  fix: Write the step with `expect` and what it reads, such as `expect text "title" == "Welcome"`.
+
+foreign.assert_step: A step of a test that says what must be true starts with `expect`: `expect route`, `expect state`, `expect text`, `expect has` or `expect missing`, and what it reads.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.assert_step` shows a program refused with that id and the same program corrected.

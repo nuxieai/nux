@@ -1,0 +1,580 @@
+//! Integration tests for standalone compile-time refusals, `--standalone` /
+//! `--platform <standalone|nuxie>` flags, and `nux.toml` platform precedence
+//! across `nux check`, `nux build`, and `nux note`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use nux_cli::{CLEAN, REFUSED, WRONG, run};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let path = base.join(format!(
+            "nux-standalone-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let at = self.path.join(rel);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, text).unwrap();
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn call(args: &[&str]) -> (i32, String) {
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let mut out = Vec::new();
+    let code = run(&os_args, &mut out);
+    (code, String::from_utf8(out).expect("CLI output must be UTF-8"))
+}
+
+const CLOUD_LIB_MAIN: &str = "\
+use track from \"nuxie/person\"
+
+event client started()
+
+component App
+  on started
+    go
+  action go
+    track(name=\"opened\")
+    exit
+";
+
+const SERVER_DECL_MAIN: &str = "\
+send server sync_user(id: string)
+
+event client started()
+
+component App
+  on started
+    go
+  action go
+    sync_user(id=\"u1\")
+    exit
+";
+
+const GOAL_MAIN: &str = "\
+goal \"completed\" within 14d
+
+event client started()
+
+component App
+  on started
+    go
+  action go
+    exit
+";
+
+const AWAY_TASK_MAIN: &str = "\
+event client started()
+
+component App
+  state armed = false
+  state done = false
+  on started
+    arm
+  task follow_up  when armed
+    after(1h, finish)
+  action arm
+    armed = true
+  action finish
+    done = true
+";
+
+const CLEAN_STANDALONE_MAIN: &str = "\
+use device, open_link from \"nux/app\"
+use Product, product from \"nux/store\"
+use Profile, save_profile from \"acme/account\"
+
+routes nav
+  home \"/\"
+
+resource client greeting: string
+event client started()
+
+component App
+  state count = 0  persist
+  state armed = false
+  resource annual = product(ios=\"annual\")
+
+  on started
+    open
+
+  task finish_here  when armed and here
+    after(2s, done)
+
+  action open
+    armed = true
+    nav = push(nav, path(\"home\"))
+
+  action bump
+    count = count + 1
+    save_profile(profile=Profile(name=greeting))
+
+  action done
+    open_link(\"https://example.com\")
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Home count=count bump=bump
+
+component Home
+  props
+    count: number
+    bump: action
+  view
+    column
+      text `${count}` id=\"count\"
+      button id=\"bump\" press=bump
+        text \"Bump\"
+";
+
+const CLEAN_STANDALONE_TEST: &str = "\
+test \"standalone experience runs offline\"
+  given greeting = \"Ada\"
+  event started
+  expect text \"count\" == \"0\"
+  tap \"bump\"
+  expect text \"count\" == \"1\"
+";
+
+const ACME_ACCOUNT_LIB: &str = "\
+shape Profile
+  name: string
+
+send client save_profile(profile: Profile)
+";
+
+#[test]
+fn check_and_build_report_all_four_standalone_refusals() {
+    let cases = [
+        ("platform_lib", CLOUD_LIB_MAIN, "standalone.platform_library"),
+        ("server_decl", SERVER_DECL_MAIN, "standalone.server_declaration"),
+        ("goal", GOAL_MAIN, "standalone.goal_requires_platform"),
+        ("away_task", AWAY_TASK_MAIN, "standalone.server_only_task"),
+    ];
+
+    for (name, main, expected_id) in cases {
+        let dir = TempDir::new(name);
+        dir.write("main.pr", main);
+        let dir_s = dir.path.to_str().unwrap();
+
+        // Default (Nuxie) check compiles cleanly.
+        let (code, out) = call(&["check", dir_s]);
+        assert_eq!(code, CLEAN, "{name} should pass default Nuxie check: {out}");
+
+        // `nux check --standalone --json` refuses with the canonical refusal ID.
+        let (code, json_out) = call(&["check", dir_s, "--standalone", "--json"]);
+        assert_eq!(code, REFUSED, "{name} must be refused with --standalone: {json_out}");
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        let ids: Vec<&str> = parsed["refusals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec![expected_id], "{name}: unexpected refusal ids in {json_out}");
+
+        // `nux check --platform standalone` matches `--standalone`.
+        let (code, text_out) = call(&["check", dir_s, "--platform", "standalone"]);
+        assert_eq!(code, REFUSED, "{name} must be refused with --platform standalone: {text_out}");
+        assert!(text_out.contains(expected_id), "{name}: missing {expected_id} in {text_out}");
+
+        // `nux build --standalone` refuses and writes nothing.
+        let out_dir = TempDir::new(&format!("{name}-out"));
+        let target = out_dir.path.join("bundle");
+        let (code, build_json) = call(&[
+            "build",
+            dir_s,
+            target.to_str().unwrap(),
+            "--standalone",
+            "--json",
+        ]);
+        assert_eq!(code, REFUSED, "{name} build --standalone must refuse: {build_json}");
+        assert!(!target.exists(), "{name} refused build must not create output dir");
+        let build_parsed: serde_json::Value = serde_json::from_str(&build_json).unwrap();
+        assert_eq!(build_parsed["refusals"][0]["id"].as_str(), Some(expected_id));
+
+        // `nux build --archive` enforces the standalone gate even without `--standalone`.
+        let archive_target = out_dir.path.join("exp.nux");
+        let (code, archive_json) = call(&[
+            "build",
+            dir_s,
+            archive_target.to_str().unwrap(),
+            "--archive",
+            "--json",
+        ]);
+        assert_eq!(code, REFUSED, "{name} build --archive must refuse: {archive_json}");
+        assert!(!archive_target.exists(), "{name} refused archive must not be written");
+        let archive_parsed: serde_json::Value = serde_json::from_str(&archive_json).unwrap();
+        assert_eq!(archive_parsed["refusals"][0]["id"].as_str(), Some(expected_id));
+    }
+}
+
+#[test]
+fn platform_precedence_cli_overrides_nux_toml_and_bundle_always_gates() {
+    let dir = TempDir::new("precedence");
+    dir.write("main.pr", CLOUD_LIB_MAIN);
+    dir.write("nux.toml", "[experience]\nplatform = \"standalone\"\n");
+    let dir_s = dir.path.to_str().unwrap();
+
+    // 1. `nux.toml` `platform = "standalone"` gates `nux check` by default.
+    let (code, out) = call(&["check", dir_s, "--json"]);
+    assert_eq!(code, REFUSED, "{out}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["refusals"][0]["id"].as_str(), Some("standalone.platform_library"));
+
+    // 2. CLI `--platform nuxie` overrides `nux.toml` `platform = "standalone"` in `nux check`.
+    let (code, out) = call(&["check", dir_s, "--platform", "nuxie"]);
+    assert_eq!(code, CLEAN, "--platform nuxie must override nux.toml: {out}");
+
+    // 3. `nux note` honors `nux.toml` `platform = "standalone"`, and CLI `--platform` / `--standalone` overrides it.
+    let notes_dir = TempDir::new("notes");
+    let (code, note_out) = call(&[
+        "note",
+        dir_s,
+        "standalone check refused cloud library",
+        "--to",
+        notes_dir.path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, CLEAN, "{note_out}");
+    let note_text = fs::read_to_string(note_out.trim()).unwrap();
+    assert!(
+        note_text.contains("standalone.platform_library"),
+        "nux note must record standalone refusal from nux.toml: {note_text}"
+    );
+    let (code, note_nuxie_out) = call(&[
+        "note",
+        dir_s,
+        "override standalone manifest with nuxie",
+        "--platform",
+        "nuxie",
+        "--to",
+        notes_dir.path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, CLEAN, "{note_nuxie_out}");
+    let note_nuxie_text = fs::read_to_string(note_nuxie_out.trim()).unwrap();
+    assert!(
+        !note_nuxie_text.contains("standalone.platform_library"),
+        "nux note --platform nuxie must override nux.toml: {note_nuxie_text}"
+    );
+
+    // `nux note --standalone` also enforces standalone on a folder with no `nux.toml`.
+    let no_toml_dir = TempDir::new("note-no-toml");
+    no_toml_dir.write("main.pr", CLOUD_LIB_MAIN);
+    let (code, note_standalone_out) = call(&[
+        "note",
+        no_toml_dir.path.to_str().unwrap(),
+        "explicit standalone flag on note",
+        "--standalone",
+        "--to",
+        notes_dir.path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, CLEAN, "{note_standalone_out}");
+    let note_standalone_text = fs::read_to_string(note_standalone_out.trim()).unwrap();
+    assert!(
+        note_standalone_text.contains("standalone.platform_library"),
+        "nux note --standalone must capture standalone refusal without nux.toml: {note_standalone_text}"
+    );
+
+    // 4. `nux build` honors `nux.toml` `platform = "standalone"` by default (refusing cloud lib).
+    let out_root = TempDir::new("prec-out");
+    let default_out = out_root.path.join("default");
+    let (code, out) = call(&["build", dir_s, default_out.to_str().unwrap(), "--json"]);
+    assert_eq!(code, REFUSED, "{out}");
+    assert!(!default_out.exists());
+
+    // 5. CLI `--platform nuxie`, `--format delivery`, and `--experience <id>` all override
+    //    `nux.toml`'s `platform = "standalone"` default to build a Nuxie Delivery publication.
+    let delivery_out = out_root.path.join("delivery");
+    let (code, out) = call(&[
+        "build",
+        dir_s,
+        delivery_out.to_str().unwrap(),
+        "--platform",
+        "nuxie",
+    ]);
+    assert_eq!(code, CLEAN, "--platform nuxie build must succeed: {out}");
+    let delivery_manifest = fs::read_to_string(delivery_out.join("manifest.json")).unwrap();
+    assert!(
+        delivery_manifest.contains("nuxie.nux-publication.v1"),
+        "expected delivery manifest: {delivery_manifest}"
+    );
+
+    let explicit_delivery_out = out_root.path.join("explicit-delivery");
+    let (code, out) = call(&[
+        "build",
+        dir_s,
+        explicit_delivery_out.to_str().unwrap(),
+        "--format",
+        "delivery",
+    ]);
+    assert_eq!(code, CLEAN, "--format delivery must override standalone nux.toml: {out}");
+    let explicit_delivery_manifest = fs::read_to_string(explicit_delivery_out.join("manifest.json")).unwrap();
+    assert!(
+        explicit_delivery_manifest.contains("nuxie.nux-publication.v1"),
+        "expected delivery manifest: {explicit_delivery_manifest}"
+    );
+
+    let experience_out = out_root.path.join("experience-delivery");
+    let (code, out) = call(&[
+        "build",
+        dir_s,
+        experience_out.to_str().unwrap(),
+        "--experience",
+        "exp_123",
+    ]);
+    assert_eq!(code, CLEAN, "--experience must override standalone nux.toml: {out}");
+    let experience_manifest = fs::read_to_string(experience_out.join("manifest.json")).unwrap();
+    assert!(
+        experience_manifest.contains("nuxie.nux-publication.v1"),
+        "expected delivery manifest: {experience_manifest}"
+    );
+
+    // 6. `--format bundle` / `--archive` ALWAYS enforce standalone even when `nux.toml` sets `platform = "nuxie"`.
+    dir.write("nux.toml", "[experience]\nplatform = \"nuxie\"\n");
+    let bundle_out = out_root.path.join("bundle");
+    let (code, out) = call(&[
+        "build",
+        dir_s,
+        bundle_out.to_str().unwrap(),
+        "--format",
+        "bundle",
+        "--json",
+    ]);
+    assert_eq!(code, REFUSED, "--format bundle must enforce standalone gate even with platform=nuxie in nux.toml: {out}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["refusals"][0]["id"].as_str(), Some("standalone.platform_library"));
+}
+
+#[test]
+fn clean_standalone_project_checks_and_builds_bundle_and_archive() {
+    let dir = TempDir::new("clean");
+    dir.write(
+        "nux.toml",
+        "[experience]\nplatform = \"standalone\"\nbundle_id = \"com.acme.offline\"\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n",
+    );
+    dir.write("libs/acme/account.pr", ACME_ACCOUNT_LIB);
+    dir.write("main.pr", CLEAN_STANDALONE_MAIN);
+    dir.write("main.test.pr", CLEAN_STANDALONE_TEST);
+    let dir_s = dir.path.to_str().unwrap();
+
+    // `nux check` honors nux.toml standalone + external library and passes tests.
+    let (code, out) = call(&["check", dir_s]);
+    assert_eq!(code, CLEAN, "{out}");
+
+    // `nux build --standalone` writes a `nux.bundle.v2` directory with `mode = "standalone"`.
+    let out_root = TempDir::new("clean-out");
+    let bundle_dir = out_root.path.join("exp.nux");
+    let (code, out) = call(&["build", dir_s, bundle_dir.to_str().unwrap(), "--standalone"]);
+    assert_eq!(code, CLEAN, "{out}");
+    let manifest_raw = fs::read_to_string(bundle_dir.join("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest["schema"].as_str(), Some("nux.bundle.v2"));
+    assert_eq!(manifest["mode"].as_str(), Some("standalone"));
+    assert_eq!(manifest["bundleId"].as_str(), Some("com.acme.offline"));
+
+    // `nux build --archive` packs a deterministic `.nux` archive.
+    let archive_file = out_root.path.join("exp-packed.nux");
+    let (code, out) = call(&["build", dir_s, archive_file.to_str().unwrap(), "--archive"]);
+    assert_eq!(code, CLEAN, "{out}");
+    assert!(archive_file.is_file());
+}
+
+#[test]
+fn conflicting_or_invalid_platform_flags_exit_wrong() {
+    let dir = TempDir::new("flags");
+    dir.write("main.pr", "component App\n");
+    let dir_s = dir.path.to_str().unwrap();
+    let out_root = TempDir::new("flags-out");
+    let out_s = out_root.path.join("out").to_str().unwrap().to_owned();
+
+    let invalid_invocations: &[&[&str]] = &[
+        &["check", dir_s, "--standalone", "--standalone"],
+        &["check", dir_s, "--standalone", "--platform", "nuxie"],
+        &["check", dir_s, "--standalone", "--platform", "standalone"],
+        &["check", dir_s, "--platform", "bogus"],
+        &["check", dir_s, "--platform"],
+        &["check", dir_s, "--platform", "standalone", "--platform", "nuxie"],
+        &["build", dir_s, &out_s, "--standalone", "--standalone"],
+        &["build", dir_s, &out_s, "--standalone", "--platform", "nuxie"],
+        &["build", dir_s, &out_s, "--standalone", "--platform", "standalone"],
+        &["build", dir_s, &out_s, "--platform", "bogus"],
+        &["build", dir_s, &out_s, "--platform"],
+        &["build", dir_s, &out_s, "--platform", "nuxie", "--format", "bundle"],
+        &["build", dir_s, &out_s, "--platform", "nuxie", "--archive"],
+        &["build", dir_s, &out_s, "--platform", "nuxie", "--bundle-id", "com.acme.app"],
+        &["build", dir_s, &out_s, "--standalone", "--format", "delivery"],
+        &["build", dir_s, &out_s, "--standalone", "--experience", "exp_1"],
+        &["build", dir_s, &out_s, "--platform", "standalone", "--format", "delivery"],
+        &["build", dir_s, &out_s, "--platform", "standalone", "--experience", "exp_1"],
+        &["note", dir_s, "msg", "--standalone", "--standalone"],
+        &["note", dir_s, "msg", "--standalone", "--platform", "nuxie"],
+        &["note", dir_s, "msg", "--platform", "bogus"],
+        &["note", dir_s, "msg", "--platform"],
+    ];
+
+    for args in invalid_invocations {
+        let (code, out) = call(args);
+        assert_eq!(
+            code, WRONG,
+            "invocation {args:?} must exit WRONG (2), got {code}: {out}"
+        );
+    }
+}
+
+#[test]
+fn app_profile_checks_builds_web_dom_and_refuses_delivery() {
+    let dir = TempDir::new("app-profile");
+    dir.write(
+        "nux.toml",
+        r#"[experience]
+root = "main"
+bundle_id = "ai.nuxie.editor.slice"
+platform = "standalone"
+profile = "app"
+
+[libraries]
+"nuxie-kit" = "./libs/nuxie-kit"
+
+[modules]
+"nuxie-canvas" = { web = "./modules/canvas.ts", apple = "NuxieCanvasModule" }
+"#,
+    );
+    dir.write(
+        "libs/nuxie-kit/theme.pr",
+        r#"theme
+  ink = #f5f5f5
+  surface = #18181b
+
+style pill
+  padding=8
+  border-radius=10
+  background-color="surface"
+"#,
+    );
+    dir.write(
+        "libs/nuxie-kit/controls.pr",
+        r#"use pill from "nuxie-kit/theme"
+
+component PillLabel
+  props
+    text_value: string
+  view
+    box class=pill
+      text text_value color="ink"
+"#,
+    );
+    dir.write(
+        "main.pr",
+        r#"use PillLabel from "nuxie-kit/controls"
+
+routes nav
+  home "/"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      PillLabel text_value="Ready"
+"#,
+    );
+    let dir_s = dir.path.to_str().unwrap();
+
+    // 1. `nux check` accepts `profile = "app"`, `[modules]`, and UI-kit `[libraries]`.
+    let (code, out) = call(&["check", dir_s]);
+    assert_eq!(code, CLEAN, "app-profile nux check failed:\n{out}");
+
+    // 2. `nux build --web-dom` defaults to `nux.bundle.v2` (standalone) and writes `web-dom/`.
+    let out_root = TempDir::new("app-profile-out");
+    let bundle_dir = out_root.path.join("app.nux");
+    let (code, out) = call(&["build", dir_s, bundle_dir.to_str().unwrap(), "--web-dom"]);
+    assert_eq!(code, CLEAN, "app-profile nux build --web-dom failed:\n{out}");
+    let manifest_raw = fs::read_to_string(bundle_dir.join("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest["schema"].as_str(), Some("nux.bundle.v2"));
+    assert_eq!(manifest["bundleId"].as_str(), Some("ai.nuxie.editor.slice"));
+    assert!(bundle_dir.join("web-dom").is_dir());
+
+    // 3. Delivery format, `--experience`, and `--platform nuxie` are refused for `profile = "app"`.
+    let delivery_dir = out_root.path.join("delivery");
+    let delivery_s = delivery_dir.to_str().unwrap();
+    for args in [
+        &["build", dir_s, delivery_s, "--format", "delivery"][..],
+        &["build", dir_s, delivery_s, "--experience", "exp_123"][..],
+        &["build", dir_s, delivery_s, "--platform", "nuxie"][..],
+        &["check", dir_s, "--platform", "nuxie"][..],
+        &["note", dir_s, "app note", "--platform", "nuxie"][..],
+    ] {
+        let (code, out) = call(args);
+        assert_eq!(
+            code, WRONG,
+            "app-profile invocation {args:?} must exit WRONG (2), got {code}: {out}"
+        );
+    }
+
+    // 4. Switching to `profile = "experience"` refuses `[modules]` and UI-kit `[libraries]`.
+    dir.write(
+        "nux.toml",
+        "[experience]\nplatform = \"standalone\"\nprofile = \"experience\"\n\n[libraries]\n\"nuxie-kit\" = \"./libs/nuxie-kit\"\n",
+    );
+    let (code, out) = call(&["check", dir_s]);
+    assert_eq!(
+        code, REFUSED,
+        "experience profile must refuse UI-kit component/style/theme libraries:\n{out}"
+    );
+
+    // 5. App profile applies raised PlanLimits end-to-end across `nux check` and
+    //    `nux build --web-dom` (9-level nested component tree exceeds experience cap of 8).
+    let deep_dir = TempDir::new("app-profile-deep");
+    let mut deep_src = String::from("routes nav\n  home \"/\"\n\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      L0\n\n");
+    for i in 0..9 {
+        deep_src.push_str(&format!(
+            "component L{i}\n  view\n    column\n      L{}\n\n",
+            i + 1
+        ));
+    }
+    deep_src.push_str("component L9\n  view\n    text \"Deep\"\n");
+    deep_dir.write("main.pr", &deep_src);
+    deep_dir.write("nux.toml", "[experience]\nprofile = \"app\"\n");
+    let deep_s = deep_dir.path.to_str().unwrap();
+
+    let (code, out) = call(&["check", deep_s]);
+    assert_eq!(code, CLEAN, "9-level deep app must pass nux check under profile=app:\n{out}");
+
+    let deep_out = out_root.path.join("deep-app.nux");
+    let (code, out) = call(&["build", deep_s, deep_out.to_str().unwrap(), "--web-dom"]);
+    assert_eq!(code, CLEAN, "9-level deep app must pass nux build --web-dom under profile=app:\n{out}");
+    assert!(deep_out.join("web-dom/bundle.mjs").is_file());
+
+    // Under default experience profile, the same 9-level tree is refused (`limit.plan`).
+    deep_dir.write("nux.toml", "[experience]\nplatform = \"standalone\"\nprofile = \"experience\"\n");
+    let (code, out) = call(&["check", deep_s]);
+    assert_eq!(code, REFUSED, "9-level deep tree must still be refused under profile=experience:\n{out}");
+}

@@ -1,0 +1,1 @@
+833	text-transform-on-column	done	CSS	Setting `text-transform="uppercase"` on a `column` expecting its `text` children to inherit it, as in CSS.	refused	style.text_only	6:118	6:144

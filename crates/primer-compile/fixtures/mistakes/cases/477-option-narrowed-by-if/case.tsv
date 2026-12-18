@@ -1,0 +1,1 @@
+477	option-narrowed-by-if	main	TypeScript, Kotlin	The purchase's status read inside `if bought != none`, as a check for none makes the value plain there.	refused	optional.unguarded	83:10	83:16

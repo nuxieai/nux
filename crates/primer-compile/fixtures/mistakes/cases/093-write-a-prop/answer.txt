@@ -1,0 +1,12 @@
+== 093 write-a-prop (paywall.pr)
+
+paywall.pr:77:5 action.not_state
+  77 |     selected = "annual"
+     |     ^^^^^^^^
+  `selected` is a prop, and an action writes only a state of its own component
+  fix: Write a `state` of this component. To change what a parent holds, take an `action` prop and call it.
+
+action.not_state: An action writes only a `state` of its own component. A `derive`, a prop and what the action receives are read, never written; to change what a parent holds, call an `action` prop it hands in.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain action.not_state` shows a program refused with that id and the same program corrected.

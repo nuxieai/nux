@@ -1,0 +1,355 @@
+//! The libraries Nuxie ships with the compiler, as `.pr` text.
+//!
+//! A `use … from "nux/store"` reaches one of these, never a file handed
+//! in. Everything specific to a Nuxie feature (products, purchases, the
+//! customer, experiments, the person's device) is written here in the
+//! language's own declarations. The checker knows some of these names: the
+//! connection ([`CONNECTION`]), only to hold a test to its two steps, the
+//! submission ([`SUBMIT`]), to hold its value to a check of its rules, and
+//! the read of it ([`RESPONSE`]), to hold its type to a shape submitted,
+//! and the opened link's event ([`NAVIGATE`]),
+//! to hold its `on` line to the router.
+
+/// Each shipped library: the path a `use` names it by, and its text.
+pub const LIBRARIES: &[(&str, &str)] = &[
+    ("nux/store", include_str!("library/nux/store.pr")),
+    ("nuxie/person", include_str!("library/nuxie/person.pr")),
+    ("nuxie/experiments", include_str!("library/nuxie/experiments.pr")),
+    ("nux/app", include_str!("library/nux/app.pr")),
+    ("nuxie/responses", include_str!("library/nuxie/responses.pr")),
+    (MESSAGES, include_str!("library/nuxie/messages.pr")),
+    ("nuxie/segments", include_str!("library/nuxie/segments.pr")),
+    (TEXT, include_str!("library/nux/text.pr")),
+    ("nuxie/media", include_str!("library/nuxie/media.pr")),
+    (GRAPHICS, include_str!("library/nux/graphics.pr")),
+    (RECORDING, include_str!("library/nux/recording.pr")),
+];
+
+/// Reserved prefixes for shipped open-core (`nux/*`) and Nuxie platform
+/// (`nuxie/*`) libraries. Local Experience files and external packages may
+/// never occupy either namespace.
+pub const NUX_NAMESPACE_PREFIX: &str = "nux/";
+pub const NUXIE_NAMESPACE_PREFIX: &str = "nuxie/";
+
+/// Whether `prefix` is one of the reserved built-in library prefixes
+/// (`"nux"` or `"nuxie"`).
+pub fn is_reserved_package_prefix(prefix: &str) -> bool {
+    matches!(prefix, "nux" | "nuxie")
+}
+
+/// Whether `prefix` is a valid external library package prefix (non-empty
+/// ASCII `[A-Za-z0-9_.-]` and not reserved `"nux"` or `"nuxie"`).
+pub fn is_valid_package_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && !is_reserved_package_prefix(prefix)
+        && prefix != "."
+        && prefix != ".."
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Hyphenated tags already owned by shipped `nux/*` libraries, which host
+/// `[modules]` declarations may never shadow.
+pub const RESERVED_HOST_MODULE_TAGS: &[&str] = &[
+    SHADER_EFFECT,
+    SHADER_PAINT,
+    "text-motion",
+    "text-range",
+    RECORDING_DEVICE,
+    RECORDING_CAMERA,
+    RECORDING_AUDIO,
+    RECORDING_EXPORT,
+    RECORDING_TARGET_DEVICE,
+];
+
+/// Whether `tag` collides with a hyphenated tag owned by a shipped `nux/*`
+/// library.
+pub fn is_reserved_host_module_tag(tag: &str) -> bool {
+    RESERVED_HOST_MODULE_TAGS.contains(&tag)
+}
+
+/// Whether `tag` is a valid `[modules]` custom host element tag name:
+/// lowercase ASCII hyphenated (`^[a-z][a-z0-9]*-[a-z0-9-]*[a-z0-9]$`, at most
+/// 64 bytes) and not colliding with any shipped library tag.
+///
+/// Requiring a hyphen prevents collisions with every unhyphenated built-in
+/// Primer view tag (`box`, `column`, `row`, `text`, `button`, `canvas`, etc.).
+pub fn is_valid_host_module_tag(tag: &str) -> bool {
+    if tag.is_empty() || tag.len() > 64 || tag.contains("--") || is_reserved_host_module_tag(tag) {
+        return false;
+    }
+    let Some((prefix, rest)) = tag.split_once('-') else {
+        return false;
+    };
+    let Some(&first) = prefix.as_bytes().first() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    if !prefix
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    !rest.is_empty()
+        && !rest.starts_with('-')
+        && !rest.ends_with('-')
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// External pure-Primer declaration packages supplied beside an Experience's
+/// own files (from `nux.toml`'s `[libraries]` table and/or `--lib <pkg>=<dir>`).
+///
+/// Each configured prefix reserves `<prefix>/*` so local Experience files can
+/// never shadow it. Each module entry is `(specifier, source_text)` where
+/// `specifier` has no `.pr` suffix (for example `"acme/account"`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExternalPackages<'a> {
+    pub prefixes: &'a [&'a str],
+    pub modules: &'a [(&'a str, &'a str)],
+}
+
+/// Whether `path` falls in a reserved shipped library namespace (`nux/*` or
+/// `nuxie/*`) or names a library registered via [`with_libraries`].
+pub fn is_reserved_library_path(path: &str) -> bool {
+    path.starts_with(NUX_NAMESPACE_PREFIX)
+        || path.starts_with(NUXIE_NAMESPACE_PREFIX)
+        || library(path).is_some()
+}
+
+/// The library for procedural drawings, declarative GPU shaders, 3D models, and procedural 3D scenes (`nux/graphics`).
+pub const GRAPHICS: &str = "nux/graphics";
+pub const CANVAS: &str = "canvas";
+pub const SHADER: &str = "shader";
+pub const SHADER_EFFECT: &str = "shader-effect";
+pub const SHADER_PAINT: &str = "shader-paint";
+pub const MODEL3D: &str = "model3d";
+pub const SCENE3D: &str = "scene3d";
+
+/// The library of recording tags read by Nuxie's tools: its path and the
+/// four tags it declares. A component whose view holds a
+/// [`RECORDING_DEVICE`] is a recording and never ships.
+pub const RECORDING: &str = "nux/recording";
+pub const RECORDING_HOST: &str = "recording";
+pub const RECORDING_DEVICE: &str = "recording-device";
+pub const RECORDING_CAMERA: &str = "recording-camera";
+pub const RECORDING_AUDIO: &str = "recording-audio";
+pub const RECORDING_EXPORT: &str = "recording-export";
+pub const RECORDING_TARGET_DEVICE: &str = "target-device";
+
+/// The audio file extensions accepted by [`RECORDING_AUDIO`]'s `file=`
+/// attribute (`audio.kind`).
+pub const RECORDING_AUDIO_EXTENSIONS: &[&str] = &["m4a", "mp3", "wav", "ogg"];
+
+/// The library of tags that move the words of a `text`, a word or a
+/// letter at a time: its path. Every word of it is a placeholder until it
+/// is named, each written once here and in its text.
+pub const TEXT: &str = "nux/text";
+
+/// `nux/text`'s tag that moves the words of one `text`, and the
+/// attribute that names that `text` by its `id`. The checker holds the
+/// attribute to a `text` of the same view (`text-motion.target`), and the
+/// emitter puts the tag's object under the text's.
+pub const TEXT_MOTION: &str = "text-motion";
+pub const TEXT_TARGET: &str = "target";
+
+/// `nux/text`'s tag that says which of the words a [`TEXT_MOTION`]
+/// moves, and its attribute that counts them by a unit
+/// (`text-range.unit`).
+pub const TEXT_RANGE: &str = "text-range";
+pub const TEXT_UNIT: &str = "unit";
+
+/// The units [`TEXT_UNIT`] takes, each with the engine's value for it: a
+/// letter is any character, a space among them (the engine's characters,
+/// 0), and `letter-no-spaces` skips the spaces, so a space takes no turn
+/// (its characters excluding spaces, 1).
+pub const TEXT_UNITS: [(&str, u32); 4] = [("word", 2), ("letter", 0), ("letter-no-spaces", 1), ("line", 3)];
+
+/// The resource that says what the person's device knows about itself:
+/// the path of the library that declares it, and its name. A test sets
+/// `onLine` only with `offline` and `online` (`test.given_connection`), and
+/// `prefersReducedMotion` only with `prefer prefers-reduced-motion`
+/// (`test.given_preference`); the compiled tests name its row, when the
+/// program reads it, so a test's host sets it from those steps
+/// ([`crate::CompiledTest::connection`]).
+pub const CONNECTION: (&str, &str) = ("nux/app", "device");
+
+/// The field of `nux/app`'s `Device` that says whether the person asked
+/// the device for less motion (decided 2026-12-05).
+pub const DEVICE_REDUCED_MOTION: &str = "prefersReducedMotion";
+
+/// The field of `nux/app`'s `Device` that says which platform the client
+/// runs on (`"ios"`, `"android"`, or `"web"`).
+pub const DEVICE_PLATFORM: &str = "platform";
+
+/// `nux/app`'s send that opens an external link on the client.
+pub const OPEN_LINK: (&str, &str) = ("nux/app", "open_link");
+
+/// The event an opened link's address raises while the Experience is
+/// open: the path of the library that declares it, and its name. The root
+/// hears it only in a program with a `routes` table (`navigate.routes`),
+/// with an action that takes its one `Location` (`navigate.action`) and no
+/// `once` (`navigate.once`); its `on` line is the router's `navigate`
+/// entry, and a test hands it an address with the step `navigate`.
+pub const NAVIGATE: (&str, &str) = ("nux/app", "navigate");
+
+/// The shape `nux/app`'s permission calls answer, and its one field's
+/// name (`PermissionStatus.state`).
+pub const PERMISSION_STATUS_SHAPE: &str = "PermissionStatus";
+pub const PERMISSION_STATUS_FIELD: &str = "state";
+
+/// `nux/app`'s permission reads and asks: each library path and name.
+pub const NOTIFICATION_STATUS: (&str, &str) = ("nux/app", "notificationStatus");
+pub const REQUEST_NOTIFICATION_PERMISSION: (&str, &str) = ("nux/app", "requestNotificationPermission");
+pub const TRACKING_STATUS: (&str, &str) = ("nux/app", "trackingStatus");
+pub const REQUEST_TRACKING_PERMISSION: (&str, &str) = ("nux/app", "requestTrackingPermission");
+
+/// The resource that says when the server last heard from an app of the
+/// person's: the path of the library that declares it, and its name. Each
+/// holder of a record keeps its own of it, so its row is marked
+/// holder-owned (the emitter's `mark_holders`).
+pub const LAST_SEEN: (&str, &str) = ("nuxie/person", "last_seen");
+
+/// The removed library path `nuxie/goals`: a `use` of it is refused with
+/// `goal.removed`, pointing at the top-level `goal` line.
+pub const REMOVED_GOALS: &str = "nuxie/goals";
+
+/// The send that hands the server one value of a declared shape, the
+/// person's answers: the path of the library that declares it, and its
+/// name. A value of a shape with rules is sent only beneath `if valid(`
+/// the same written path `)` (`submit.unchecked`, `submit.changed`), and
+/// the server host judges it again by the same rules, by the same path and
+/// name.
+pub const SUBMIT: (&str, &str) = ("nuxie/responses", "submit");
+
+/// The source that reads back the person's latest answers to a form this
+/// Experience submits: the path of the library that declares it, and its
+/// name. It says nothing of what it answers, so each read states the form
+/// as an optional of a shape (`response.shape`), one a [`SUBMIT`] in the
+/// program hands over (`response.not_submitted`). The test harness answers
+/// it from the test's own submits, by the same path and name.
+pub const RESPONSE: (&str, &str) = ("nuxie/responses", "response");
+
+/// The library for outbound messages (`push`, `email`, `sms`): its path and
+/// three sends (`UNIV-7559`).
+pub const MESSAGES: &str = "nuxie/messages";
+pub const PUSH: (&str, &str) = (MESSAGES, "push");
+pub const EMAIL: (&str, &str) = (MESSAGES, "email");
+pub const SMS: (&str, &str) = (MESSAGES, "sms");
+
+/// `nuxie/person`'s read of the person's record, which says nothing of
+/// what it answers, so each read states a shape of the fields it reads:
+/// the path of the library that declares it, and its name. A message that
+/// writes a read of it names the read [`CUSTOMER_READ`],
+/// `resource who: Customer = customer()`.
+pub const CUSTOMER: (&str, &str) = ("nuxie/person", "customer");
+pub const CUSTOMER_READ: &str = "who";
+
+/// `nuxie/person`'s count of what she did: the path of the library that
+/// declares it, and its name. It reads the number from before the action
+/// ran, so a read after a [`TRACK`] of the same name in one action is
+/// refused (`count.after_track`).
+pub const COUNT: (&str, &str) = ("nuxie/person", "count");
+
+/// The parameters of [`COUNT`], by name: what it counts, and over how
+/// long.
+pub const COUNT_PARAMETERS: [&str; 2] = ["event", "within"];
+
+/// `nuxie/person`'s send that records what she did: the path of the
+/// library that declares it, its name, and the parameter that names what
+/// it records.
+pub const TRACK: (&str, &str) = ("nuxie/person", "track");
+pub const TRACK_NAME: &str = "name";
+
+/// `nuxie/media`'s still picture maker: the path of the library that
+/// declares it, and its name. A call of it with publish-time inputs is
+/// evaluated at compile time as an asset; one with a run-time input
+/// beneath a `source server` line or in a `resource` is refused
+/// (`media.runtime_input`).
+pub const MEDIA_PICTURE: (&str, &str) = ("nuxie/media", "picture");
+
+/// `nuxie/media`'s `Picture` shape: the path of the library that declares
+/// it, and its name.
+pub const MEDIA_PICTURE_SHAPE: (&str, &str) = ("nuxie/media", "Picture");
+
+/// `nuxie/media`'s video maker: the path of the library that declares it, and
+/// its name.
+pub const MEDIA_VIDEO: (&str, &str) = ("nuxie/media", "video");
+
+/// `nuxie/media`'s `Video` shape: the path of the library that declares it, and
+/// its name.
+pub const MEDIA_VIDEO_SHAPE: (&str, &str) = ("nuxie/media", "Video");
+
+/// `nux/store`'s `Product` shape: the path of the library that declares
+/// it and its name. Reading `TRIAL_DAYS` on it is refused with a fix that
+/// teaches the introductory offer fields to read for a free trial.
+pub const PRODUCT: (&str, &str) = ("nux/store", "Product");
+pub const TRIAL_DAYS: &str = "trial_days";
+
+/// `nuxie/person`'s send that writes the person's own properties: the
+/// path of the library that declares it, its name, and its one parameter,
+/// with no type, which each call states as a shape whose fields are the
+/// properties written (every value kind the language allows in a shape).
+/// The server writes them on her, so a later read of [`CUSTOMER`] answers
+/// them.
+pub const UPDATE_CUSTOMER: (&str, &str) = ("nuxie/person", "update_customer");
+pub const UPDATE_CUSTOMER_ATTRIBUTES: &str = "attributes";
+
+/// `nuxie/person`'s send that removes one or more properties of the person's
+/// by name: the path of the library that declares it, its name, and its one
+/// parameter (`string[]`). The server removes those properties from her, so a
+/// later read of [`CUSTOMER`] no longer sees them.
+pub const UNSET_CUSTOMER: (&str, &str) = ("nuxie/person", "unset_customer");
+pub const UNSET_CUSTOMER_NAMES: &str = "names";
+
+/// `nuxie/experiments`'s read of the version the server assigned this person:
+/// the path of the library that declares it, and its name.
+pub const ASSIGNED: (&str, &str) = ("nuxie/experiments", "assigned");
+/// The parameters of [`ASSIGNED`], by name: the experiment's name, the
+/// optional traffic split, and the optional holdout percent.
+pub const ASSIGNED_NAME: &str = "name";
+pub const ASSIGNED_SPLIT: &str = "split";
+pub const ASSIGNED_HOLDOUT: &str = "holdout";
+pub const ASSIGNED_PARAMETERS: [&str; 3] = [ASSIGNED_NAME, ASSIGNED_SPLIT, ASSIGNED_HOLDOUT];
+
+/// `nuxie/experiments`'s send that counts the person as having seen the
+/// experiment: the path of the library that declares it, its name, and its
+/// parameter.
+pub const EXPOSED: (&str, &str) = ("nuxie/experiments", "exposed");
+pub const EXPOSED_NAME: &str = "name";
+
+use std::cell::Cell;
+
+thread_local! {
+    /// Libraries a test of the compiler ships for the length of one run
+    /// ([`with_libraries`]), read before [`LIBRARIES`].
+    static TRIED: Cell<&'static [(&'static str, &'static str)]> = const { Cell::new(&[]) };
+}
+
+/// The text of the shipped library a `use` names by `path`, if there is one.
+pub fn library(path: &str) -> Option<&'static str> {
+    shipped(path).map(|(_, text)| text)
+}
+
+/// The shipped library a `use` names by `path`, if there is one: its path
+/// as the compiler ships it, and its text.
+pub(crate) fn shipped(path: &str) -> Option<(&'static str, &'static str)> {
+    let tried = TRIED.with(Cell::get);
+    tried.iter().chain(LIBRARIES).find(|(name, _)| *name == path).copied()
+}
+
+/// Runs `run` as though the compiler also shipped `libraries`, so a test
+/// can prove what only a shipped library may write on a library made up
+/// for it. Nothing outside a test calls it.
+#[doc(hidden)]
+pub fn with_libraries<R>(libraries: &'static [(&'static str, &'static str)], run: impl FnOnce() -> R) -> R {
+    let before = TRIED.with(|tried| tried.replace(libraries));
+    let out = run();
+    TRIED.with(|tried| tried.set(before));
+    out
+}

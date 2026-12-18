@@ -1,0 +1,12 @@
+== 930 preview-root-other-file (paywall.pr)
+
+paywall.pr:96:3 preview.root
+  96 |   Stillwater
+     |   ^^^^^^^^^^
+  `Stillwater` is the root component, which runs the Experience and takes no `preview`
+  fix: Preview a component the Experience shows instead of the root.
+
+preview.root: The root component is the Experience itself and takes no `preview`: write previews for the components the Experience shows.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain preview.root` shows a program refused with that id and the same program corrected.

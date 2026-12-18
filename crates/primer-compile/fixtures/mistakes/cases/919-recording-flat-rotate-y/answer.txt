@@ -1,0 +1,13 @@
+== 919 recording-flat-rotate-y (launch.pr)
+
+launch.pr:16:8 device.key_unused
+  16 |     0s rotate-y=-18
+     |        ^^^^^^^^^^^^
+  a flat phone faces the camera, so `rotate-y` does nothing on this `recording-device`
+  fix: Use `look="3d"` on this `recording-device`, or remove these `rotate-y` keys.
+  launch.pr:22:7 `"phone"` has `look="flat"` here
+
+device.key_unused: A `recording-device` with `look="flat"` ignores `rotate-x`, `rotate-y` and `translate-z`; one with `look="none"` uses only `translate-x`, `translate-y`, `scale`, `opacity` and `time`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain device.key_unused` shows a program refused with that id and the same program corrected.

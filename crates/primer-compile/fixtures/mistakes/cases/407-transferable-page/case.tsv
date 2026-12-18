@@ -1,0 +1,1 @@
+407	transferable-page	main+done	SwiftUI	The welcome page moves into place over the paywall and is marked `transferable` itself, to carry the whole page as one living view, as a hero transition carries a whole screen.	refused	transferable.page	1:16	1:28

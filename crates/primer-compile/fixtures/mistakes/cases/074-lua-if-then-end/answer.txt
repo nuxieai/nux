@@ -1,0 +1,12 @@
+== 074 lua-if-then-end (main.pr)
+
+main.pr:51:56 line.if_then
+  51 |       if annual_product.owned or monthly_product.owned then
+     |                                                        ^^^^
+  an `if` line holds only its condition: what follows `then` goes on a line of its own, indented beneath the `if`, and `else` on a line of its own; `c ? a : b` chooses between two values, inside a value
+  fix: Remove `then`: the lines indented beneath the `if` are what runs or shows when its condition holds.
+
+line.if_then: In an action and a view, `if` is a block: its line holds only the condition, what runs or shows when it holds is indented beneath it, and `else` is a line of its own. A choice between two values, inside a value, is written `c ? a : b`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain line.if_then` shows a program refused with that id and the same program corrected.

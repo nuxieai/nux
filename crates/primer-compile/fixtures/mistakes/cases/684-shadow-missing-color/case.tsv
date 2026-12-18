@@ -1,0 +1,1 @@
+684	shadow-missing-color	done	CSS	A shadow written with lengths alone and no color, leaving the color to `currentcolor`.	refused	style.shadow	6:130	6:136

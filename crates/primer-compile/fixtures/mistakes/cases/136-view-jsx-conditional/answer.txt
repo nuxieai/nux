@@ -1,0 +1,12 @@
+== 136 view-jsx-conditional (paywall.pr)
+
+paywall.pr:100:18 foreign.double_ampersand
+  100 |           failed && text "The purchase did not go through. Try again in a moment." class=Note color="alarm" id="error"
+      |                  ^^
+  Nux has no `&&`; `and` joins two conditions
+  fix: Where `&&` joins two conditions, write `and` in its place: `if open and ready`. Where it gives the second value when the first holds, write `?` and `:`: `failed ? "Try again" : ""`.
+
+foreign.double_ampersand: Two conditions are joined with the words `and` and `or`, and `and` binds tighter than `or`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.double_ampersand` shows a program refused with that id and the same program corrected.

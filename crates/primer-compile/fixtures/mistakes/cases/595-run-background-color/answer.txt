@@ -1,0 +1,12 @@
+== 595 run-background-color (done.pr)
+
+done.pr:9:32 run.property
+  9 |         text "Stillwater Pro." background-color=#eef3f1
+    |                                ^^^^^^^^^^^^^^^^
+  `background-color` does not go on a run: a run takes `color`, `font-weight`, `font-style`, `font-family` and `press`
+  fix: Put it on the paragraph, the `text` above the runs, or make this a `text` of its own beside the paragraph.
+
+run.property: A run takes `color`, `font-weight`, `font-style`, `font-family` and `press`, beside `id` and `class`; its paragraph holds its size, line height, spacing and box. A run takes its paragraph's looks where it gives none of its own.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain run.property` shows a program refused with that id and the same program corrected.

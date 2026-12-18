@@ -1,0 +1,12 @@
+== 269 router-push-url (main.pr)
+
+main.pr:56:25 router.location
+  56 |         nav = push(nav, "/paywall")
+     |                         ^^^^^^^^^^
+  A place to go is written `path("<route>", <values>)`, which is checked against the `routes` table: the route exists, and it is given each parameter its path names.
+  fix: Write `path("paywall")`.
+
+router.location: A place to go is written `path("<route>", <values>)`, which is checked against the `routes` table: the route exists, and it is given each parameter its path names.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain router.location` shows a program refused with that id and the same program corrected.

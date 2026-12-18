@@ -1,0 +1,12 @@
+== 943 exit-animation-place (paywall.pr)
+
+paywall.pr:75:71 exit-animation.place
+  75 |           text headline class=Title id="title" -primer-exit-animation="fade_out 300ms"
+     |                                                                       ^^^^^^^^^^^^^^^^
+  `-primer-exit-animation=` is on a `text` that cannot leave: put it on an element inside an `if`, `match` or `for`, or at the root of a used component
+  fix: Put `-primer-exit-animation=` on an element inside an `if`, `match` or `for`, or at the root of a used component, or remove it.
+
+exit-animation.place: `-primer-exit-animation=` plays when an element leaves the view, so it goes on an element inside an `if`, `match` or `for`, or at the root of a used component.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain exit-animation.place` shows a program refused with that id and the same program corrected.

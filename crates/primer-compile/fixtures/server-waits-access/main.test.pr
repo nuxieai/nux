@@ -1,0 +1,15 @@
+test "she has no pro: the Experience waits on the server"
+  given pro = false
+  app closes
+  event checked
+  expect not sent push
+  clock +30d
+  expect sent push text="gave up"
+
+test "she has pro: the Experience says done and ends"
+  given pro = true
+  app closes
+  event checked
+  expect sent push text="done"
+  clock +30d
+  expect not sent push

@@ -1,0 +1,12 @@
+== 222 use-from-test-file (main.pr)
+
+main.pr:8:26 use.test_file
+  8 | use sample_customer from "main.test"
+    |                          ^^^^^^^^^^^
+  `main.test` is a test file, and nothing is used from one
+  fix: Name the file that declares it: `use Offer from "main"`.
+
+use.test_file: A test file gives nothing to another file: `use` brings names in from a file that declares them.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain use.test_file` shows a program refused with that id and the same program corrected.

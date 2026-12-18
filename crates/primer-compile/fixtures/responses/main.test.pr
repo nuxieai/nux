@@ -1,0 +1,89 @@
+test "a blank finish sends nothing"
+  event signed_up
+  expect route form
+  tap "finish"
+  expect not sent submit
+
+test "an email with nothing after the @ shows its problem and sends nothing"
+  event signed_up
+  tap "calm"
+  type "email" "maya@"
+  expect text "email_format" == "That email does not look right."
+  tap "finish"
+  expect not sent submit
+
+test "a finished form sends one submit with its answers"
+  event signed_up
+  tap "calm"
+  type "email" "maya@example.com"
+  expect missing "email_format"
+  tap "finish"
+  expect sent submit answers.email="maya@example.com" answers.goal="calm"
+
+test "two finishes are two submits"
+  event signed_up
+  tap "focus"
+  type "email" "maya@example.com"
+  tap "finish"
+  expect sent submit answers.goal="focus"
+  tap "sleep"
+  tap "finish"
+  expect sent submit answers.goal="sleep"
+
+test "a killed app keeps the answers and sends nothing"
+  event signed_up
+  tap "calm"
+  type "email" "maya@example.com"
+  app closes
+  app opens
+  expect route form
+  expect state answers.email == "maya@example.com"
+  expect not sent submit
+
+test "the read is none before any submit"
+  event signed_up
+  expect state earlier == none
+  expect missing "welcome"
+
+test "after a submit the read gives it"
+  event signed_up
+  tap "calm"
+  type "email" "maya@example.com"
+  tap "finish"
+  expect sent submit answers.email="maya@example.com"
+  tap "close"
+  expect ended
+  event signed_up
+  expect state earlier.email == "maya@example.com"
+  expect text "earlier_email" == "maya@example.com"
+
+test "a second submit replaces what the read gives"
+  event signed_up
+  tap "calm"
+  type "email" "maya@example.com"
+  tap "finish"
+  expect sent submit answers.goal="calm"
+  tap "sleep"
+  tap "finish"
+  expect sent submit answers.goal="sleep"
+  tap "close"
+  event signed_up
+  expect state earlier.goal == "sleep"
+
+test "a given answer is read"
+  given earlier = Intake(email="ada@example.com", goal=some("focus"))
+  event signed_up
+  expect state earlier.email == "ada@example.com"
+  expect text "earlier_email" == "ada@example.com"
+
+test "a given answer is read after a submit too"
+  given earlier = Intake(email="ada@example.com", goal=some("focus"))
+  event signed_up
+  tap "calm"
+  type "email" "maya@example.com"
+  tap "finish"
+  expect sent submit answers.email="maya@example.com"
+  tap "close"
+  expect ended
+  event signed_up
+  expect state earlier.email == "ada@example.com"

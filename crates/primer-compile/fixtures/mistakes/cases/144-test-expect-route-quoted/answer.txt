@@ -1,0 +1,12 @@
+== 144 test-expect-route-quoted (main.test.pr)
+
+main.test.pr:14:16 syntax.expected
+  14 |   expect route "offer"
+     |                ^^^^^^^
+  expected a route's name, or `none`, found quoted text
+  fix: Write what the form takes at this place.
+
+syntax.expected: Each form takes its words, names, values and marks in one order, and where it takes one, that comes next: `state count = 1`, `use Plan from "plans"`, `nav = back(nav)`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain syntax.expected` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+633	video-paused-attribute	done	HTML	A `video` with `paused=true` instead of omitting `autoplay` or writing `autoplay=true`.	compiles

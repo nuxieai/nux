@@ -1,0 +1,17 @@
+use Plans from "plans"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Plans

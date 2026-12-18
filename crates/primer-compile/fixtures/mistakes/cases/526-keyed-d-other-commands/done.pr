@@ -1,0 +1,15 @@
+keyframes unfurl
+  from d="M4 20 L12 4 L20 20 Z"
+  to d="M4 20 C4 8 12 2 12 2 C12 2 20 8 20 20 Z"
+
+component Done
+  props
+    close: action
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      svg viewBox="0 0 24 24" width=48
+        path d="M4 20 L12 4 L20 20 Z" fill=#16a34a animation="unfurl 600ms ease-out"
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

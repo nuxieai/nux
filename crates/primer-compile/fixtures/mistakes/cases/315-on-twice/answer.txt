@@ -1,0 +1,13 @@
+== 315 on-twice (main.pr)
+
+main.pr:54:3 on.twice
+  54 |   on paywall_requested
+     |   ^^^^^^^^^^^^^^^^^^^^
+  `paywall_requested` is heard on an `on` line above this one, and an event is heard once
+  fix: Keep one `on signed_up`, and do both things in the action beneath it.
+  main.pr:51:6 `on paywall_requested` is here first
+
+on.twice: An event is heard once.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain on.twice` shows a program refused with that id and the same program corrected.

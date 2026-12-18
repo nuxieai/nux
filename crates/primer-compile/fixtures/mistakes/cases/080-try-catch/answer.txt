@@ -1,0 +1,12 @@
+== 080 try-catch (main.pr)
+
+main.pr:63:5 foreign.try_keyword
+  63 |     try
+     |     ^^^
+  Nux has no `try`; a call that brings no answer leaves `failed(…)` true for its mutation, and `failure(…)` says why
+  fix: Leave out `try` and `catch`: send into a mutation on a line of its own, and read `failed(…)` where the failure matters.
+
+foreign.try_keyword: Nothing in an action throws: a call that brings no answer leaves `failed(m)` true for the mutation it was sent into, and `failure(m)` says why, which a view, a `derive` or an action reads.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.try_keyword` shows a program refused with that id and the same program corrected.

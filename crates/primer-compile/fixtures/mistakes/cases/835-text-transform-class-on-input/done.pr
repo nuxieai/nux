@@ -1,0 +1,18 @@
+style Caps
+  text-transform="uppercase"
+
+component Done
+  props
+    close: action
+
+  state name = ""
+
+  action keep(text: string)
+    name = text
+
+  view
+    column
+      text "Welcome to Stillwater Pro." class=Caps
+      input id="name" value=name change=keep label="Your name" height=44 class=Caps
+      button id="close" press=close
+        text "Start listening"

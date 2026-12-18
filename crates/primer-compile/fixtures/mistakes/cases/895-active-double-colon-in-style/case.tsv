@@ -1,0 +1,1 @@
+895	active-double-colon-in-style	paywall	CSS	Writes `::active` with two colons instead of `:active` inside a `style`.	refused	style.part	35:3	35:11

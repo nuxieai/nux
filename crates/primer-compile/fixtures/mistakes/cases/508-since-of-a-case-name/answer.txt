@@ -1,0 +1,13 @@
+== 508 since-of-a-case-name (main.pr)
+
+main.pr:38:62 since.argument
+  38 |   derive back_for = match some(here) { case some(h) => since(h), case none => none }
+     |                                                              ^
+  `since` of a boolean reads a fact, which keeps the moment it last became true, and this is worked out where it is read and keeps no moment
+  write: derive back_for = match some(here) { case some(h) => since(here), case none => none }
+  fix: `h` holds the value `here` had when it was matched, not the fact. Hand `since` the fact by its own name: `since(here)`.
+
+since.argument: `since` takes one value, unnamed: a moment, and gives how long ago it was, or a fact (`here`, a `derive` at the top of a file, a boolean `resource` the server answers), and gives how long ago it last became true, `none` while it never was.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain since.argument` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,33 @@
+use app_opened from "nux/app"
+use count, track from "nuxie/person"
+
+routes nav
+  offer "/"
+
+component AfterClose
+  resource closed = count("offer_closed", within=7d)
+
+  on app_opened
+    begin
+
+  action begin
+    if closed == 0
+      nav = push(nav, path("offer"))
+
+  action close
+    track("offer_closed")
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Offer(close=close)  presentation="sheet" swipe="close"
+
+component Offer
+  props
+    close: action
+
+  view
+    column
+      text "A year of calm, at half the price."
+      button id="close" press=close
+        text "Not now"

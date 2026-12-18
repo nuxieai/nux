@@ -1,0 +1,1 @@
+810	text-overflow-bare	done	CSS	Truncating the done page's title with `text-overflow=ellipsis` written bare, as CSS writes a keyword without quotes.	refused	value.unquoted	7:65	7:73

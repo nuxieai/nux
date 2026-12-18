@@ -1,0 +1,12 @@
+== 197 input-without-value (done.pr)
+
+done.pr:13:7 input.value
+  13 |       input id="email" change=keep label="Email"
+     |       ^^^^^
+  this `input` has no `value=`: nothing gives it the text it shows
+  fix: Give it `value=` with a state or a prop of type `string`, such as `value=name`.
+
+input.value: An `input` shows the `string` its `value=` gives.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain input.value` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,13 @@
+== 503 svg-no-size (done.pr)
+
+done.pr:8:7 svg.size
+  8 |       svg viewBox="0 0 24 24"
+    |       ^^^
+  This `svg` has no `width` or `height`, and its drawing is fitted to the side written.
+  write: svg width=24 viewBox="0 0 24 24"
+  fix: Write `width=24`, the `viewBox`'s own width, or the width it shows at.
+
+svg.size: An `svg` is drawn at a number of points the compiler can work out, such as `width=48`; with one side written the other follows the `viewBox`'s shape, and at least one side is written.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain svg.size` shows a program refused with that id and the same program corrected.

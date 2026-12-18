@@ -1,0 +1,1 @@
+894	active-under-element	paywall	CSS	Writes `:active` directly beneath a `button` in a view instead of inside a `style`.	refused	view.part	79:15	79:22

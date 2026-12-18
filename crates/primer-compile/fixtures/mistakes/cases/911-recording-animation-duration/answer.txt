@@ -1,0 +1,12 @@
+== 911 recording-animation-duration (launch.pr)
+
+launch.pr:20:45 recording.animation
+  20 |     column width=1920 height=1080 animation="launch 4s"
+     |                                             ^^^^^^^^^^^
+  recording `Launch`'s root `column` writes a duration on `animation=`: write `animation="launch"` alone so the block plays from start to finish
+  fix: Write `animation="<name>"` alone on the recording's root element, naming a `keyframes` block written in times (`0s`, `3s`).
+
+recording.animation: A recording component's root element plays one timed `keyframes` block from start to finish, with no duration, delay, repeat, direction or fill written.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain recording.animation` shows a program refused with that id and the same program corrected.

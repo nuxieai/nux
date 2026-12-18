@@ -1,0 +1,30 @@
+keyframes arrive
+  "welcome"
+    0ms opacity=0
+    400ms opacity=1
+
+keyframes sparkle
+  "badge"
+    0ms rotate=0
+    900ms rotate=360
+
+component Done
+  props
+    close: action
+
+  animator
+    layer main
+      entry
+        to arrive
+      state arrive animation="arrive"
+    layer main
+      entry
+        to shine
+      state shine animation="sparkle infinite"
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      text "★" id="badge"
+      text "Welcome to Stillwater Pro." id="welcome"
+      button id="close" press=close
+        text "Start listening"

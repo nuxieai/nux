@@ -1,0 +1,13 @@
+== 458 look-keyword-bare (paywall.pr)
+
+paywall.pr:25:15 value.unquoted
+  25 |   align-items=center justify-content="center"
+     |               ^^^^^^
+  `align-items` takes this value in quotes, and `center` is written bare
+  write: align-items="center" justify-content="center"
+  fix: Write `align-items="center"`.
+
+value.unquoted: A word a place takes as text is written in quotes, `"annual"`, in a value, an attribute, a style, a rule, a test and a failure's code: a bare word is a name. So is a look's unit or function, `"100%"`, `"1.5rem"`, and a token's `"light-dark(#fff, #000)"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain value.unquoted` shows a program refused with that id and the same program corrected.

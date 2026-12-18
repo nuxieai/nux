@@ -1,0 +1,1 @@
+197	input-without-value	done	HTML, React	A field for her email that reports each edit and is given no text to show, as an uncontrolled input keeps its own text and reports it in `onChange`.	refused	input.value	13:7	13:12

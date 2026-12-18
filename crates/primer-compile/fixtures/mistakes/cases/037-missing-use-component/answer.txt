@@ -1,0 +1,13 @@
+== 037 missing-use-component (main.pr)
+
+main.pr:151:9 use.missing
+  151 |         Done(close=finish)
+      |         ^^^^
+  `Done` is a component declared in `done.pr`, and this file does not bring it in
+  write: use Done from "done"
+  done.pr:16:11 `Done` is declared here
+
+use.missing: A file reads what it declares and what its `use` lines bring in; a name another file declares at its top is brought in with `use Name from "path"`, the path without `.pr`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain use.missing` shows a program refused with that id and the same program corrected.

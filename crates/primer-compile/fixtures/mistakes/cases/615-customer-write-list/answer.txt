@@ -1,0 +1,19 @@
+== 615 customer-write-list (main.pr)
+
+main.pr:97:5 call.arguments
+  97 |     update_customer(interests=["calm", "sleep"])
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `update_customer` needs `attributes`
+  fix: Give `attributes` to `update_customer`: `attributes=…`, or in its place in order.
+  nuxie/person.pr:9:29 `attributes` is declared here
+
+main.pr:97:21 call.arguments
+  97 |     update_customer(interests=["calm", "sleep"])
+     |                     ^^^^^^^^^
+  `update_customer(interests=["calm", "sleep"])`: `update_customer` has no `interests`. Put it in a shape and hand that: `shape UpdateCustomer` with `interests: string[]`, then `update_customer(attributes=UpdateCustomer(interests=["calm", "sleep"]))`.
+  fix: Put the values `update_customer` does not declare in a shape, and hand it to `attributes`.
+
+call.arguments: A call, and a row of the stack, hand over exactly what is declared: values in order, then each other by its name, each once, with none that is needed left out.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain call.arguments` shows a program refused with that id and the same program corrected.

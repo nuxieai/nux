@@ -1,0 +1,1 @@
+911	recording-animation-duration	launch	CSS	Writes a duration (`4s`) on a recording component's root `animation=` instead of naming the timed `keyframes` block alone.	refused	recording.animation	20:45	20:56

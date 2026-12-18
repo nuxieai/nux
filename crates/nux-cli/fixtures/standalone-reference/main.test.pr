@@ -1,0 +1,48 @@
+test "standalone reference opens, completes purchase, and exits cleanly"
+  given member_name = "Ada"
+  given annual.price = "$59.99"
+  event opened
+  expect route offer
+  expect has "aurora"
+  expect text "headline" == "Welcome Ada"
+  expect text "price" == "$59.99"
+  tap "boost"
+  tap "buy"
+  expect text "waiting" == "Processing purchase..."
+  purchase answers status="completed"
+  expect route done
+  expect text "done_title" == "You are all set, Ada"
+  tap "finish"
+  expect ended
+
+test "standalone reference handles failed purchase and retry"
+  given member_name = "Grace"
+  given annual.price = "$59.99"
+  event opened
+  tap "buy"
+  purchase answers status="failed"
+  expect route offer
+  expect text "error" == "Purchase did not complete."
+  tap "buy"
+  expect missing "error"
+  purchase answers status="completed"
+  expect route done
+  expect text "done_title" == "You are all set, Grace"
+  tap "finish"
+  expect ended
+
+test "standalone reference gates purchase until product resolves"
+  given member_name = "Linus"
+  event opened
+  expect route offer
+  tap "buy"
+  expect not called purchase
+  product answers id="com.acme.pro.annual" title="Pro Annual" price="$59.99" period="year" per_month=some("$4.99") owned=false offer=none offer_price=none offer_period=none offer_units=none offer_periods=none offer_eligible=some(false)
+  expect text "price" == "$59.99"
+  tap "buy"
+  expect called purchase product.id="com.acme.pro.annual"
+  purchase answers status="completed"
+  expect route done
+  expect text "done_title" == "You are all set, Linus"
+  tap "finish"
+  expect ended

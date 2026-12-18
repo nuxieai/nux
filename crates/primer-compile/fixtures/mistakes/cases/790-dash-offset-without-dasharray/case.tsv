@@ -1,0 +1,1 @@
+790	dash-offset-without-dasharray	done	CSS, SVG	A check mark on the done page that draws itself, keying `stroke-dashoffset` on a stroked `path` with no `stroke-dasharray`, leaving it resting undashed.	refused	keyframes.dash_not_keyable	13:89	13:110

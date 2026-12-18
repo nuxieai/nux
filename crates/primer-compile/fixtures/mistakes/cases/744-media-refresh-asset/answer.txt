@@ -1,0 +1,12 @@
+== 744 media-refresh-asset (main.pr)
+
+main.pr:75:5 media.asset_fixed
+  75 |     refresh lake
+     |     ^^^^^^^^^^^^
+  `lake` is a picture made at publish, so it is fixed and there is nothing to refresh; to change it, edit the picture step and run it with the media tools
+  fix: Remove `refresh`, `refreshes`, `when`, or `given` on the publish-time picture; edit and run the step to change it, use `if` in the view to show or hide it, and read its stand-in in tests.
+
+media.asset_fixed: A picture made at publish is fixed into the Experience like a file in the folder, so nothing asks it at run time: it takes no `refresh`, `refreshes`, or `when`, and in a test it reads as its stand-in (`media/<resource>/<step>`, size `0` by `0`) with no `given`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain media.asset_fixed` shows a program refused with that id and the same program corrected.

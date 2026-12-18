@@ -1,0 +1,44 @@
+component Page
+  props
+    close: action
+
+  state pictured = true
+  state name = "Ann"
+  state chosen = true
+  state busy = false
+
+  view
+    column
+      box role="image" label="A lake at dawn" id="named_image"
+        text "Lake" id="lake_words"
+        column id="lake_column"
+          button press=close id="lake_button"
+            text "Close" id="lake_button_words"
+      box role="image" id="decoration"
+        text "Hidden" id="decoration_words"
+      box role="image" label=name id="bound_image"
+        text "Hidden" id="bound_image_words"
+      column role="group" label="Plans" id="group"
+        text "Yearly" id="group_words"
+      column role="group" id="bare_group"
+        text "Monthly"
+      box role=(pictured ? "image" : "group") label="Swap" id="swap"
+        text "Inside" id="swap_words"
+        box id="swap_inner"
+          text "Deeper" id="swap_deeper"
+      box role="button" press=close label="Open" disabled=busy id="pressable"
+        text "Go" id="pressable_words"
+      box press=close id="bare"
+        box
+      box "Words" press=close id="worded"
+      box label="Ignored" id="labelled_box"
+        text "Plain" id="labelled_box_words"
+      row role="radiogroup" label="Plan" id="plans"
+        button role="radio" checked=chosen press=close id="annual"
+          text "Yearly"
+        button role="radio" checked=false press=close id="monthly"
+          text "Monthly"
+        button role="radio" checked=true press=close id="lifetime"
+          text "Lifetime"
+        button role=(pictured ? "radio" : "radio") checked=true press=close id="worked_radio"
+          text "Weekly"

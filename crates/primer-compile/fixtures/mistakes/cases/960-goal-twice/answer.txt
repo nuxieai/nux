@@ -1,0 +1,12 @@
+== 960 goal-twice (main.pr)
+
+main.pr:9:1 goal.place
+  9 | goal "trial_started" within 7d
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  this Experience already has a `goal` line, and it may have at most one
+  fix: Keep one `goal` line at the top of `main.pr` and remove this second one.
+
+goal.place: An Experience has at most one `goal` line, written at the top of the root file.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain goal.place` shows a program refused with that id and the same program corrected.

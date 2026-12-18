@@ -1,0 +1,13 @@
+== 940 scroll-timeline-x-axis (paywall.pr)
+
+paywall.pr:72:47 scroll-timeline.axis
+  72 |       scroll flex=1 id="page" scroll-timeline="--plans x"
+     |                                               ^^^^^^^^^^^
+  `x` can never move here: this `scroll` only scrolls up and down, so write `y` or add `axis="x"`
+  write: scroll flex=1 id="page" scroll-timeline="--plans y"
+  fix: Write `scroll-timeline="--plans y"`.
+
+scroll-timeline.axis: `scroll-timeline=` must follow an axis its `scroll` scrolls along: `y` / `block` for `axis="y"` (the default), `x` / `inline` for `axis="x"`, or either for `axis="both"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain scroll-timeline.axis` shows a program refused with that id and the same program corrected.

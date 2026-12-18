@@ -1,0 +1,1 @@
+856	preview-missing-prop	plan-card	Nux	A preview of `PlanCard` that leaves out the required `on` prop.	refused	props.missing	30:3	30:11

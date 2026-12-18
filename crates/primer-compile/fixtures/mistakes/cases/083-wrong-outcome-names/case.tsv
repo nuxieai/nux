@@ -1,0 +1,1 @@
+083	wrong-outcome-names	main	JavaScript	Callbacks named `success` and `error` handed to a store call.	refused	send.no_mutation	63:5	63:54

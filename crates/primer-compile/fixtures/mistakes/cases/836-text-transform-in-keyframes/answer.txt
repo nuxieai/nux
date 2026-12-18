@@ -1,0 +1,18 @@
+== 836 text-transform-in-keyframes (done.pr)
+
+done.pr:2:8 keyframes.property
+  2 |   from text-transform="none"
+    |        ^^^^^^^^^^^^^^
+  `text-transform` is not a property a frame keys
+  fix: Key a property a frame accepts and write any other property on the element; `nux explain motion` names `references/motion.md`, which lists them (`nux explain svg` for `svg` parts).
+
+done.pr:3:6 keyframes.property
+  3 |   to text-transform="uppercase"
+    |      ^^^^^^^^^^^^^^
+  `text-transform` is not a property a frame keys
+  fix: Key a property a frame accepts and write any other property on the element; `nux explain motion` names `references/motion.md`, which lists them (`nux explain svg` for `svg` parts).
+
+keyframes.property: A frame keys Nux's keyable look properties (one side at a time for padding and margin) and, on an `svg` part, SVG paint, transform and path properties. The accepted names are listed in `references/motion.md` (`nux explain motion`) and `references/svg.md` (`nux explain svg`).
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain keyframes.property` shows a program refused with that id and the same program corrected.

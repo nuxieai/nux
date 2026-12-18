@@ -1,0 +1,12 @@
+== 232 scroll-gap (done.pr)
+
+done.pr:6:37 scroll.look
+  6 |     scroll height="100%" padding=24 gap=16
+    |                                     ^^^^^^
+  `gap` spaces nothing on a `scroll`
+  fix: Put one `column` inside the `scroll` and write the property on the `column`.
+
+scroll.look: A `scroll` stacks what it holds from the top. `gap`, `flex-direction`, `flex-wrap`, `justify-content`, `align-items` and `align-content` belong to a `column` or a `row`.
+
+1 refusal. Read and checked; refused as the plan was written.
+`nux explain scroll.look` shows a program refused with that id and the same program corrected.

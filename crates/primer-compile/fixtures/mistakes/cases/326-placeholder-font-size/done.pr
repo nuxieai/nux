@@ -1,0 +1,18 @@
+component Done
+  props
+    close: action
+
+  state email = ""
+
+  action keep(text: string)
+    email = text
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      input id="email" value=email change=keep label="Email" type="email" placeholder="you@example.com"
+        ::placeholder
+          color=#8e8e93
+          font-size=13
+      button id="close" press=close
+        text "Start listening"

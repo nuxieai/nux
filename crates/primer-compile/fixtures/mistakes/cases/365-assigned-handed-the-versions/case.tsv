@@ -1,0 +1,1 @@
+365	assigned-handed-the-versions	main	JavaScript, Swift	The versions of the experiment, and the one to show until the server answers, handed to `assigned`, as a call that fetches a value takes its options and its default.	refused	call.arguments	36:21	36:68

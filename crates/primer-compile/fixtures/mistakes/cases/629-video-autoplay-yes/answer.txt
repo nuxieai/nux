@@ -1,0 +1,12 @@
+== 629 video-autoplay-yes (done.pr)
+
+done.pr:8:40 video.flag
+  8 |       video "assets/clip.mp4" autoplay=yes width=320 height=180
+    |                                        ^^^
+  `autoplay` is fixed when the plan is made: it takes `true` or `false`
+  fix: Write `true` or `false` for `autoplay=`, or use `paused=` for reactive state.
+
+video.flag: `autoplay` on a `video` is fixed when the plan is made: it takes `true` or `false`. Use `paused=` for reactive playback state.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain video.flag` shows a program refused with that id and the same program corrected.

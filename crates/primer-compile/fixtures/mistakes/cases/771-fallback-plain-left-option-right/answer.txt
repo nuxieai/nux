@@ -1,0 +1,13 @@
+== 771 fallback-plain-left-option-right (main.pr)
+
+main.pr:39:30 option.fallback
+  39 |   derive fallback_headline = headline_text ?? who.plan
+     |                              ^^^^^^^^^^^^^^^^^^^^^^^^^
+  `??` is not read, and `headline_text` is never `none`: write `some(headline_text)` for the option
+  write: derive fallback_headline = some(headline_text)
+  fix: Write `some(headline_text)` in place of `headline_text ?? who.plan`: `headline_text` is never `none`.
+
+option.fallback: An `option<T>` is taken apart with `match`, which says what to use when it is `none`: `match picked { case some(picked) => picked, case none => "annual" }`. `??` is not read.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain option.fallback` shows a program refused with that id and the same program corrected.

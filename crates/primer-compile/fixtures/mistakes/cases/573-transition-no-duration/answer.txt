@@ -1,0 +1,12 @@
+== 573 transition-no-duration (plan-card.pr)
+
+plan-card.pr:4:15 transition.duration
+  4 |   transition="border-color ease-out"
+    |               ^^^^^^^^^^^^^^^^^^^^^
+  this transition names no duration, and a transition of no duration does nothing
+  fix: Write a duration, as `opacity 200ms ease-out`.
+
+transition.duration: A transition lasts its duration, a time such as `200ms`, written after its property; one of no duration does nothing. A spring of three numbers runs until it rests and takes none.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain transition.duration` shows a program refused with that id and the same program corrected.

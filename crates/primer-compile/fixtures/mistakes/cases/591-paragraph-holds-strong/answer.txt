@@ -1,0 +1,12 @@
+== 591 paragraph-holds-strong (done.pr)
+
+done.pr:9:9 view.unknown_tag
+  9 |         strong "Stillwater Pro."
+    |         ^^^^^^
+  `strong` is not a tag; expected `column`, `row`, `box`, `stack`, `scroll`, `spacer`, `text`, `image`, `symbol`, `svg`, `video`, `button`, `input`, `toggle`, `slider`, `select`, `option` or `progress`, or a component's name
+  fix: Use one of the language's tags, `column`, `row`, `box`, `stack`, `scroll`, `spacer`, `text`, `image`, `symbol`, `svg`, `video`, `button`, `input`, `toggle`, `slider`, `select` or `option`, or the name of a component in reach. A component's name starts with a capital.
+
+view.unknown_tag: A view is built from the language's tags, such as `column`, `row`, `box`, `text` and `button`; a name that starts with a capital is a component.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain view.unknown_tag` shows a program refused with that id and the same program corrected.

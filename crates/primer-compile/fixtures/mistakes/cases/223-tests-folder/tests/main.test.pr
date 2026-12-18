@@ -1,0 +1,5 @@
+test "the yearly plan is chosen as the paywall opens"
+  given who.plan = "free"
+  given pro = false
+  event onboarding_completed
+  expect state plan == "annual"

@@ -1,0 +1,51 @@
+use year_in_review from "app"
+
+routes nav
+  summary "/"
+
+event client year_review_opened()
+
+component Review
+  resource year = year_in_review()
+
+  on year_review_opened
+    begin
+
+  task done  when failed(year)
+    change(stop)
+
+  action begin
+    if failed(year)
+      exit
+    else
+      nav = push(nav, path("summary"))
+
+  action stop
+    exit
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Summary(loading=pending(year), minutes=year.minutes, sessions=year.sessions, streak=year.streak, close=close)  presentation="cover"
+
+component Summary
+  props
+    loading: boolean
+    minutes: number
+    sessions: number
+    streak: number
+    close: action
+
+  view
+    column
+      if loading
+        text "Counting your year" id="loading"
+      else
+        column
+          text `${minutes}` id="minutes"
+          text `${sessions}` id="sessions"
+          text `${streak}` id="streak"
+      button id="close" press=close
+        text "Close"

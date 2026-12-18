@@ -1,0 +1,12 @@
+# The files the folder of every case of the mistake corpus holds beside
+# its `.pr` files, as the compiler is handed them: each case is checked
+# beside these, and so is Stillwater itself. They are rows, not files: the
+# compiler never reads a file's bytes.
+#
+# Columns, separated by tabs: the path from the folder, the kind
+# (`picture`, `font`, `video` or `other`), the size in bytes, and for a
+# picture or video its width and height in pixels.
+assets/brand-bold.ttf	font	2048
+assets/brand.ttf	font	2048
+assets/clip.mp4	video	65536	1280	720
+assets/mark.png	picture	1024	80	80

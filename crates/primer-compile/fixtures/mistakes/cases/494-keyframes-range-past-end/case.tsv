@@ -1,0 +1,1 @@
+494	keyframes-range-past-end	done	timeline libraries	The close button shows from partway through the welcome line's fade, its range running past the block's last frame, as a timeline's tween can outlast the others.	refused	keyframes.range	5:25	5:31

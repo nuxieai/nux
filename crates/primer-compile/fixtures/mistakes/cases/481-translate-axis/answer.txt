@@ -1,0 +1,12 @@
+== 481 translate-axis (done.pr)
+
+done.pr:7:41 view.unknown_attribute
+  7 |       text "Welcome to Stillwater Pro." translate-y=24
+    |                                         ^^^^^^^^^^^
+  `text` takes no attribute `translate-y`: an element moves with `translate`, across and then down, as `translate="0 24"`
+  fix: Use an attribute the tag takes, and choose its look with `class=`.
+
+view.unknown_attribute: A tag takes `id`, `class`, `press`, `label`, `role`, `text`, look properties, `disabled`/`appearance` on controls, `fit` on `image`/`video`, `checked` on `toggle` or radio `button`, `min`/`max`/`step` on `slider`, playback attributes on `video`, and `value`, `change`, `submit`, `placeholder`, `maxlength`, `type` on controls.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain view.unknown_attribute` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,18 @@
+test "it makes the exposure and the push at once"
+  given pro = true
+  app closes
+  event go forge=false
+  expect sent exposed name="headline"
+  expect sent push text="hello"
+
+test "the numbers it is handed are tracked as they are"
+  given pro = false
+  app closes
+  event measured a=1 b=2 c=3 d=4
+  expect sent track name="measured"
+
+test "a name Nuxie keeps for its own events is sent as written"
+  given pro = false
+  app closes
+  event go forge=true
+  expect sent track name="$purchase_completed"

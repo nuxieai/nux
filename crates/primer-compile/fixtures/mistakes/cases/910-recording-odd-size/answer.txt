@@ -1,0 +1,12 @@
+== 910 recording-odd-size (launch.pr)
+
+launch.pr:20:12 recording.size
+  20 |     column width=1921 height=1080 animation="launch"
+     |            ^^^^^^^^^^
+  recording `Launch`'s root `column` has `width=1921`, and a recording's `width` and `height` must each be a whole, even number of points
+  fix: Give the recording's root element a written even `width` and `height` in points, such as `width=360 height=640`, which exports at three times that size.
+
+recording.size: A recording component's root element has a written `width` and `height`, each a whole, even number of points.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain recording.size` shows a program refused with that id and the same program corrected.

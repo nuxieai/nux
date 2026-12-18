@@ -1,0 +1,12 @@
+== 268 router-push-in-place (main.pr)
+
+main.pr:56:9 router.line
+  56 |         push(nav, path("paywall"))
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `push` gives a router and changes nothing by itself.
+  fix: Store what it gives: `nav = push(nav, path("paywall"))`.
+
+router.line: `push` gives a router and changes nothing by itself.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain router.line` shows a program refused with that id and the same program corrected.

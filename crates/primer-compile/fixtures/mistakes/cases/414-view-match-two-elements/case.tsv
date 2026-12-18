@@ -1,0 +1,1 @@
+414	view-match-two-elements	paywall	SwiftUI	The Buy button shows the offer's label and a second line beneath it, both under one case of a `match`, as a SwiftUI `switch` case holds several views.	refused	match.subject	79:21	79:29

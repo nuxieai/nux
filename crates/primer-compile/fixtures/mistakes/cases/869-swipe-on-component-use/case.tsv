@@ -1,0 +1,1 @@
+869	swipe-on-component-use	paywall	React	Writes `swiperight=` directly on a component use (`PlanCard`) instead of inside the component.	refused	view.use_attribute	77:129	77:139

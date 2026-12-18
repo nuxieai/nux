@@ -1,0 +1,12 @@
+== 896 press-scale-outside-active (paywall.pr)
+
+paywall.pr:32:49 style.unknown_property
+  32 |   align-items="center" justify-content="center" -primer-press-scale=0.97
+     |                                                 ^^^^^^^^^^^^^^^^^^^
+  `-primer-press-scale` is not a style property: set the pressed look inside a style's `:active` part
+  fix: Use the style property meant, spelled as in CSS. An attribute of a tag goes on the tag.
+
+style.unknown_property: A `style` holds a view's look in style properties spelled as in CSS, such as `padding` and `background-color`; an attribute of a tag, such as `label` or `press`, goes on the tag.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.unknown_property` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+815	text-overflow-in-transition	done	CSS	Easing `text-overflow` with `transition=` on the done page's title, which is not eased.	refused	transition.property	7:63	7:76

@@ -1,0 +1,12 @@
+== 199 change-on-a-button (done.pr)
+
+done.pr:13:26 view.event
+  13 |       button id="remind" change=remind
+     |                          ^^^^^^
+  `change` goes on an `input`, `toggle`, `slider` or `select`, and this is a `button`
+  fix: Run the action with `press` on a `button`, move `change=` and `submit=` to an `input`, or move video events to a `video`.
+
+view.event: `press` goes on any element but an `input`. `change` and `submit` go on an `input`. `ended`, `pause`, `playing`, `timeupdate` and `durationchange` go on a `video`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain view.event` shows a program refused with that id and the same program corrected.

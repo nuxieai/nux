@@ -1,0 +1,12 @@
+== 469 on-animation-end (done.pr)
+
+done.pr:15:73 foreign.on_animation_end
+  15 |       text "Welcome to Stillwater Pro." animation="rise 300ms ease-out" onAnimationEnd=reveal
+     |                                                                         ^^^^^^^^^^^^^^
+  Nux has no `onAnimationEnd`; the end of an animation is `animationend`, which names the action it runs
+  write: text "Welcome to Stillwater Pro." animation="rise 300ms ease-out" animationend=reveal
+
+foreign.on_animation_end: An element's events are attributes named for the event: `animationend` names the action that runs when the animation the element plays ends, `animationend=reveal`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.on_animation_end` shows a program refused with that id and the same program corrected.

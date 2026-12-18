@@ -1,0 +1,12 @@
+== 349 validate-call (done.pr)
+
+done.pr:19:51 foreign.validate
+  19 |       button id="close" press=close disabled=(not validate(signup))
+     |                                                   ^^^^^^^^
+  Nux has no `validate`; whether a value passes its shape's rules is `valid(intake)`
+  write: button id="close" press=close disabled=(not valid(signup))
+
+foreign.validate: Whether a value passes every rule on its shape's fields is `valid(intake)`, a `boolean`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.validate` shows a program refused with that id and the same program corrected.

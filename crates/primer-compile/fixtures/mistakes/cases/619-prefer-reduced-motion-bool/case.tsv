@@ -1,0 +1,1 @@
+619	prefer-reduced-motion-bool	main.test	any	A test writes `prefer prefers-reduced-motion true`, using a boolean instead of CSS's `reduce` or `no-preference`.	refused	test.prefer	4:33	4:37

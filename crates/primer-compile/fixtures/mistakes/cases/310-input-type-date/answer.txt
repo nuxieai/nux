@@ -1,0 +1,12 @@
+== 310 input-type-date (done.pr)
+
+done.pr:13:76 enum.not_member
+  13 |       input id="birthday" value=birthday change=keep label="Birthday" type=date
+     |                                                                            ^^^^
+  `type` is one of "text", "email", "password", "search", "tel", "url" and "number", in quotes, and `date` is none of them
+  fix: Write one of them, such as `type="text"`.
+
+enum.not_member: A value of an `enum<…>` is one of its values, quoted and written exactly as listed; an attribute or a style property that takes words, such as `presentation=` or `align-items=`, takes one of its own, and a color names a token of the `theme`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain enum.not_member` shows a program refused with that id and the same program corrected.

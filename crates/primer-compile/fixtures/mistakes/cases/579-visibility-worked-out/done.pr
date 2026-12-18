@@ -1,0 +1,16 @@
+component Done
+  props
+    close: action
+
+  state ready = false
+
+  action finish
+    ready = true
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      button press=finish
+        text "Finish setup"
+      button press=close visibility=(ready ? "visible" : "hidden")
+        text "Start listening"

@@ -1,0 +1,27 @@
+use product from "nux/store"
+use Paywall from "paywall"
+
+routes nav
+  paywall "/"
+
+component Upgrade
+  resource pro = product(ios="app.pro.yearly", android="pro:yearly")
+
+  task offer  when here and not pro.owned
+    change(show)
+
+  task done  when here and pro.owned
+    change(stop)
+
+  action show
+    nav = push(nav, path("paywall"))
+
+  action stop
+    exit
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Paywall(close=close)  presentation="sheet" swipe="close"

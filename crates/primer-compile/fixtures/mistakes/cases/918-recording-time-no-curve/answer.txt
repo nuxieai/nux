@@ -1,0 +1,12 @@
+== 918 recording-time-no-curve (launch.pr)
+
+launch.pr:16:8 recording.time_curve
+  16 |     0s time=0s
+     |        ^^^^^^^
+  `time` is keyed with no curve, so it would ease and speed and slow the take
+  write: 0s time=0s animation-timing-function="linear"
+
+recording.time_curve: Every key on a device's `time` or an audio's `current-time`, except the heading's last key for it, writes an `animation-timing-function=` curve so it does not silently ease.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain recording.time_curve` shows a program refused with that id and the same program corrected.

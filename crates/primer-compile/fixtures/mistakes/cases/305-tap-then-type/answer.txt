@@ -1,0 +1,13 @@
+== 305 tap-then-type (done.pr, main.test.pr)
+
+main.test.pr:151:7 test.tap_input
+  151 |   tap "email"
+      |       ^^^^^^^
+  `email` is an `input`, so a tap on it starts typing and runs no action
+  fix: Write `type "…" "…"` with the `input`'s `id` and the text. No tap comes first.
+  done.pr:13:7 `email` is written here
+
+test.tap_input: `tap` presses an element with `press=`. An `input` is typed into.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.tap_input` shows a program refused with that id and the same program corrected.

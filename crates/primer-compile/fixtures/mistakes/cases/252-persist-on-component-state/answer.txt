@@ -1,0 +1,12 @@
+== 252 persist-on-component-state (paywall.pr)
+
+paywall.pr:60:31 persist.root
+  60 |   state details_open = false  persist
+     |                               ^^^^^^^
+  `details_open` is a state of `Paywall`, not of the root, so `persist` saves nothing
+  fix: Move the state to the root and hand the component its value as a prop, or remove `persist`.
+
+persist.root: Only a state of the root can be marked `persist`: a component's own state is thrown away when the component closes.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain persist.root` shows a program refused with that id and the same program corrected.

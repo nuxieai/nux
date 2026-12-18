@@ -1,0 +1,26 @@
+== 640 assigned-option-match-bare (main.pr)
+
+main.pr:38:38 option.value_needed
+  38 |   derive headline_text = headline == "calm" ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."
+     |                                      ^^^^^^
+  this is compared with an `option<enum<"calm", "sleep">>`, which is `some(…)` or `none`, and `"calm"` is neither
+  write: derive headline_text = headline == some("calm") ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."
+  fix: Write `some("calm")` in place of `"calm"`.
+
+main.pr:64:11 match.case_form
+  64 |           "calm"
+     |           ^^^^^^
+  a `match` on an `option<enum<"calm", "sleep">>` has two cases, `case some(v)` and `case none`, and this one names `"calm"`
+  fix: Write `case some(v)` in place of this case, and compare `v` with `"calm"` inside it.
+
+main.pr:66:11 match.case_form
+  66 |           "sleep"
+     |           ^^^^^^^
+  a `match` on an `option<enum<"calm", "sleep">>` has two cases, `case some(v)` and `case none`, and this one names `"sleep"`
+  fix: Write `case some(v)` in place of this case, and compare `v` with `"sleep"` inside it.
+
+option.value_needed: A value goes in an `option<T>` written `some(value)`, and an option is compared with `some(value)` or `none`: `picked = some("annual")`, `picked == some("annual")`.
+match.case_form: A `match` on an `option<T>` has two cases, `case some(v)` and `case none`. In a value each is followed by `=>` and what it gives; in an action or a view each stands alone on its line with its lines beneath it, or with `=>` and one line after it.
+
+3 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain option.value_needed` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

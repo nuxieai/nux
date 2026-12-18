@@ -1,0 +1,7 @@
+test "the offer opens once on app_opened"
+  event app_opened
+  expect route offer
+  tap "close"
+  expect ended
+  event app_opened
+  expect route none

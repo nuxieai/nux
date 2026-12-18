@@ -1,0 +1,1 @@
+475	option-fallback	main	TypeScript, Swift, C#	The customer's plan taken as `"free"` while it is missing, written `who.plan ?? "free"`.	refused	option.fallback	58:9	58:27

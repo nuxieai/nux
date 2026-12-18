@@ -1,0 +1,13 @@
+== 914 recording-device-unknown-take (launch.pr)
+
+launch.pr:21:40 take.unknown
+  21 |       recording-device id="phone" take=departre
+     |                                        ^^^^^^^^
+  no `take` in this Experience is named `departre`; takes declared here are `departure`; `departure` is spelled near it
+  write: recording-device id="phone" take=departure
+  fix: Write `departure`, or declare `take departre` at the top of a `.pr` file.
+
+take.unknown: A `take=` attribute names a `take` declared at the top of a non-test `.pr` file of the Experience.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain take.unknown` shows a program refused with that id and the same program corrected.

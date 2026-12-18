@@ -1,0 +1,12 @@
+== 485 keyframes-heading-and-bare (done.pr)
+
+done.pr:4:3 keyframes.headings_mixed
+  4 |   "close"
+    |   ^^^^^^^
+  this block's first line is a frame, and this is a heading: a block's lines are all headings or all frames
+  fix: Put the bare frames under a heading of their own that names, by its `id`, the element that plays the block.
+
+keyframes.headings_mixed: A `keyframes` block's lines are all frames, which key the element that plays it, or all headings, each the quoted `id` of an element with its frames beneath it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.headings_mixed` shows a program refused with that id and the same program corrected.

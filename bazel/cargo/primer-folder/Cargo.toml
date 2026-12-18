@@ -1,0 +1,21 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "primer-folder"
+version = "0.11.0"
+edition = "2024"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+"nux-model3d" = { "path" = "../nux-model3d" }
+"primer-compile" = { "path" = "../primer-compile" }
+"nux-machine" = { "path" = "../nux-machine" }
+"primer-plan" = { "path" = "../primer-plan" }
+"scripted-resource-compiler" = { "path" = "../scripted-resource-compiler" }
+"sha2" = { "version" = "0.10" }

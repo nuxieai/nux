@@ -1,0 +1,20 @@
+== 480 match-cases-without-case (main.pr)
+
+main.pr:83:7 match.case_form
+  83 |       some(bought)
+     |       ^^^^^^^^^^^^
+  a case of a `match` on an `option<Purchase>` is written `case some(v)` or `case none`, and this one is written `some(bought)`
+  write: case some(bought)
+  fix: Write `case some(bought)` in place of `some(bought)`.
+
+main.pr:90:7 match.case_form
+  90 |       none
+     |       ^^^^
+  a case of a `match` on an `option<Purchase>` is written `case some(v)` or `case none`, and this one is written `none`
+  write: case none
+  fix: Write `case none` in place of `none`.
+
+match.case_form: A `match` on an `option<T>` has two cases, `case some(v)` and `case none`. In a value each is followed by `=>` and what it gives; in an action or a view each stands alone on its line with its lines beneath it, or with `=>` and one line after it.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain match.case_form` shows a program refused with that id and the same program corrected.

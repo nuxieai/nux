@@ -1,0 +1,731 @@
+//! Full-stack end-to-end execution tests for procedural `<scene3d>`:
+//! Primer `.pr` + Luau `Scene3D<Inputs, Events>` + `Material3D` `.wgsl` + `.glb`
+//!   -> `primer-compile` (`NXCB` plan + `Views` + `SceneAsset`)
+//!   -> `primer-folder::compile_script_asset` & `compile_hook_shader_asset(..., Material3d, Quad)`
+//!   -> `primer-machine` + `primer-scene-driver` (`surface_operations` + `surface_script_event_heard`)
+//!   -> `nux-engine` (`EngineFile` + `EnginePlayer` + hardened `nuxie-luau-vm` + `Scene3dGpuCache`)
+#![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::unwrap_used)]
+
+mod common;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use nux::engine::{
+    EngineDriver, EngineDriverRound, EngineFile, EnginePointerEvent, EngineStepInput, EngineWriter,
+    NodeIdx, NodeKind, ObjectRef as EngineObjectRef, Scene3dId, ScriptEventPayload,
+};
+use nux_render_api::RecordingFactory;
+use primer_compile::{Asset, AssetKind, Header, compile_with_scene_in};
+use primer_folder::{
+    ShaderGeometryKind, ShaderHookKind, compile_hook_shader_asset, compile_script_asset,
+};
+use nux_machine::{
+    Counts, Effect, Environment, Event, EventKind, Held, Instance, Known, KnownFact, KnownItem,
+    Moment, Record, RecordId, Side, Trigger, View, begin, step,
+};
+use primer_plan::{Number, On, Plan, SceneNames, Value};
+use nux_scene_driver::{Operation, Stacked, surface_operations, surface_script_event_heard};
+use primer_plan::SceneAsset;
+
+const HEADER: Header<'static> = Header { app: "app", experience: "scene3d-e2e", version: 1 };
+
+const HOLO_MATERIAL_WGSL: &str = r#"/// @material3d
+
+struct Inputs {
+    /// color default=#38bdf8
+    tint: vec4<f32>,
+    /// default=1.0 range=0..4
+    pulse: f32,
+}
+
+fn vs_material(v: NuxVert3d) -> NuxVert3d {
+    var out = v;
+    out.position.y += sin(nux.time * 2.0 + v.position.x) * 0.02;
+    return out;
+}
+
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    var mat = nux_pbr_default(f);
+    let n = normalize(f.world_normal);
+    let v = normalize(nux.camera_pos.xyz - f.world_pos);
+    let rim = pow(1.0 - max(dot(n, v), 0.0), 2.0);
+    mat.emissive = input.tint.rgb * (0.3 + 0.7 * rim) * input.pulse;
+    return mat;
+}
+"#;
+
+const GAME_PR: &str = r#"use scene3d from "nux/graphics"
+
+routes nav
+  arena "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("arena"))
+  view
+    for e in stack(nav) key=e.id
+      Arena()
+
+component Arena
+  state score = 0
+  state pulse = 1.0
+  action on_scored(points: number)
+    score = score + points
+  action boost
+    pulse = 2.5
+  view
+    column width=320 height=480
+      text `Score: ${score}` id="score_hud"
+      scene3d "scripts/game.luau" id="arena" width=320 height=320 environment="studio" exposure=1.1 tone-mapping="agx" shadow="directional" pulse=pulse scored=on_scored
+      button "Boost" id="boost" press=boost
+"#;
+
+const GAME_LUAU: &str = r#"
+type Inputs = {
+    pulse: Input<number>,
+}
+
+type Events = {
+    scored: Event<number>,
+}
+
+return function(scene: Scene3D<Inputs, Events>)
+    local holo = scene:material("shaders/holo.wgsl")
+    local trophy = scene:spawn(scene:model("assets/trophy.glb"), {
+        position = vector.create(-1.5, 0, 0),
+        scale = 0.5,
+        tag = "trophy",
+    })
+    local target = scene:spawn(Mesh3D.box(2.0, 2.0, 2.0), {
+        position = vector.create(0, 0, 0),
+        material = holo,
+        tag = "target",
+    })
+    local swarm = scene:spawnBatch(Mesh3D.box(0.1, 0.1, 0.1), 32, { material = holo })
+    swarm:setCount(32)
+    for i = 0, 31 do
+        local a = (i / 32) * math.pi * 2
+        swarm:setTransform(i, vector.create(math.cos(a) * 1.8, -0.5, math.sin(a) * 1.8), Quat.fromEuler(0, a, 0), 1)
+        swarm:setColor(i, Color.rgb(56, 189, 248))
+        swarm:setCustom(i, i / 32, 1, 0, 1)
+    end
+    scene:addLight({
+        kind = "directional",
+        direction = vector.create(-0.4, -1.0, -0.5),
+        intensity = 2.0,
+        castShadow = true,
+    })
+    scene.camera:setPosition(vector.create(0, 0, 5))
+    scene.camera:lookAt(vector.create(0, 0, 0))
+    scene.camera:perspective(45, 0.1, 100)
+
+    return {
+        pulse = 1.0,
+        advance = function(self: Inputs, dt: number): boolean
+            holo:set("pulse", self.pulse)
+            trophy:setRotation(Quat.fromEuler(0, dt, 0))
+            return target:alive()
+        end,
+        pointerDown = function(self: Inputs, ev: PointerEvent)
+            local ray = scene.camera:screenToRay(ev.x, ev.y)
+            local hit = scene:raycast(ray.origin, ray.dir, 50)
+            if hit.hit and hit.tag == "target" then
+                scene:emit("scored", 10)
+                ev:consume()
+            end
+        end,
+    }
+end
+"#;
+
+const CONFIGURATOR_PR: &str = r#"use scene3d from "nux/graphics"
+
+routes nav
+  cfg "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("cfg"))
+  view
+    for e in stack(nav) key=e.id
+      Configurator()
+
+component Configurator
+  state size = 1.0
+  state updates = 0
+  action bigger
+    size = 2.5
+  action mark_updated(count: number)
+    updates = count
+  view
+    column width=320 height=480
+      text `Updates: ${updates}` id="updates_hud"
+      scene3d "scripts/configurator.luau" id="viewer" width=320 height=320 size=size updated=mark_updated
+      button "Bigger" id="bigger" press=bigger
+"#;
+
+const CONFIGURATOR_LUAU: &str = r#"
+type Inputs = {
+    size: Input<number>,
+}
+
+type Events = {
+    updated: Event<number>,
+}
+
+return function(scene: Scene3D<Inputs, Events>)
+    local cube = scene:spawn(Mesh3D.box(1, 1, 1), { tag = "hero" })
+    scene.camera:setPosition(vector.create(0, 1.5, 4))
+    scene.camera:lookAt(vector.create(0, 0, 0))
+    local runs = 0
+    return {
+        size = 1.0,
+        update = function(self: Inputs)
+            runs += 1
+            cube:setScale(self.size)
+            scene:emit("updated", runs)
+        end,
+    }
+end
+"#;
+
+fn minimal_valid_glb() -> Vec<u8> {
+    let mut bin = Vec::new();
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    let json_str = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+        bin.len()
+    );
+    let mut json = json_str.into_bytes();
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+struct MachineState {
+    plan: Plan,
+    names: SceneNames,
+    record: Option<Record>,
+    view: View,
+    pending: Vec<Operation>,
+}
+
+impl MachineState {
+    fn start(plan: Plan, names: SceneNames) -> Self {
+        let t = plan.tables();
+        let entry = t
+            .entries
+            .iter()
+            .position(|row| matches!(row.on, On::Event(name) if t.string(name) == Some("started")))
+            .map(|at| primer_plan::EntryId(u32::try_from(at).unwrap()))
+            .expect("started entry");
+        let mut known = Known::start(t).expect("known");
+        for fact in [KnownFact::Here, KnownFact::Clear] {
+            known.learn(KnownItem::Fact {
+                fact,
+                value: Value::Bool(true),
+                changed: Moment(0),
+                became_true: Some(Moment(0)),
+            });
+        }
+        let trigger = Trigger::Event { name: "started".to_owned(), fields: Vec::new() };
+        let begun = begin(
+            &plan,
+            &Counts::new(&plan),
+            &known,
+            &Held::default(),
+            entry,
+            &trigger,
+            Side::Client,
+            Moment(0),
+            RecordId(1),
+            None,
+        )
+        .expect("begin");
+        let view = View {
+            environment: Environment { dark: false, ..Environment::default() },
+            shared_surface: true,
+            ..View::default()
+        };
+        let mut state = Self {
+            plan,
+            names,
+            record: Some(begun.record),
+            view,
+            pending: Vec::new(),
+        };
+        state.deliver(begun.event.kind);
+        state
+    }
+
+    fn deliver(&mut self, kind: EventKind) {
+        let record = self.record.take().expect("record");
+        let event = Event {
+            now: Moment(0),
+            side: Side::Client,
+            plan: self.plan.name(),
+            generation: record.generation(),
+            kind,
+        };
+        let result = step(&self.plan, record, std::mem::take(&mut self.view), event);
+        self.record = Some(result.record);
+        self.view = result.view;
+        for effect in &result.effects {
+            if let Effect::Scene { writes, .. } = effect {
+                self.pending.extend(surface_operations(writes).expect("surface operations"));
+            }
+        }
+    }
+
+    fn top(&self) -> (Instance, primer_plan::ComponentId) {
+        let stacked = self.record.as_ref().expect("record").stack();
+        let top = stacked.last().expect("presented component");
+        let comp = top.component(self.plan.tables()).expect("component");
+        (top.instance, comp)
+    }
+
+    fn tap_button(&mut self, id: &str) {
+        let (instance, comp) = self.top();
+        let object = self.names.object(comp, id).unwrap_or_else(|| panic!("no button {id:?}"));
+        let t = self.plan.tables();
+        let handler_idx = t
+            .handlers
+            .iter()
+            .position(|row| {
+                row.component == comp && row.object == object && t.string(row.event) == Some("tap")
+            })
+            .unwrap_or_else(|| panic!("no tap handler for {id:?}"));
+        let handler = primer_plan::HandlerId(u32::try_from(handler_idx).unwrap());
+        self.deliver(EventKind::Scene {
+            instance,
+            path: vec![],
+            heard: nux_machine::Heard::Handler(handler),
+            values: vec![],
+        });
+    }
+
+    fn forward_script_event(&mut self, created_id: u64, name: &str, payload: &ScriptEventPayload) {
+        let (instance, comp) = self.top();
+        let value = match payload {
+            ScriptEventPayload::None => None,
+            ScriptEventPayload::Bool(b) => Some(Value::Bool(*b)),
+            ScriptEventPayload::Number(n) => Number::new(*n).map(Value::Number),
+            ScriptEventPayload::String(s) => Some(Value::text(s.as_str())),
+        };
+        let kind =
+            surface_script_event_heard(&self.plan, &self.view, comp, instance, created_id, name, value)
+                .unwrap_or_else(|e| panic!("surface_script_event_heard({name}) failed: {e:?}"));
+        self.deliver(kind);
+    }
+
+    fn bound_text(&self, id: &str) -> String {
+        let (instance, comp) = self.top();
+        let t = self.plan.tables();
+        let obj = self.names.object(comp, id).unwrap_or_else(|| panic!("no element {id:?}"));
+        let inst_view = self
+            .view
+            .instances
+            .iter()
+            .find(|one| one.instance == instance)
+            .and_then(|one| one.state.as_ref())
+            .expect("instance state");
+        let binding_idx = t
+            .bindings_of(comp)
+            .unwrap()
+            .iter()
+            .position(|b| b.object == obj && t.string(b.key) == Some("text"))
+            .expect("text binding");
+        match inst_view.written.get(binding_idx).and_then(Option::as_ref) {
+            Some(Value::Text(s)) => s.as_str().to_owned(),
+            other => panic!("expected text binding for {id:?}, got {other:?}"),
+        }
+    }
+}
+
+struct TestDriver {
+    state: Rc<RefCell<MachineState>>,
+}
+
+impl EngineDriver for TestDriver {
+    fn drive(
+        &mut self,
+        round: EngineDriverRound<'_>,
+        scene: &mut EngineWriter<'_>,
+    ) -> Result<(), String> {
+        if round.index > 0 {
+            return Ok(());
+        }
+        let ops = std::mem::take(&mut self.state.borrow_mut().pending);
+        for op in ops {
+            match &op {
+                Operation::Commands { path, buffer } => {
+                    assert!(path.is_empty());
+                    scene
+                        .apply_command_buffer(buffer)
+                        .map_err(|why| format!("{op:?}: {why:?}"))?;
+                }
+                _ => common::write_operation(scene, &op)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn find_first_scene3d(scene: &nux::engine::Scene) -> (NodeIdx, Scene3dId) {
+    for idx in 0..scene.tree.slot_count() {
+        let node = NodeIdx(idx as u32);
+        if scene.tree.is_idx_alive(node) && scene.tree.kind(node) == NodeKind::Scene3d {
+            return (node, Scene3dId(scene.tree.payload(node)));
+        }
+    }
+    panic!("no live Scene3d node found in scene");
+}
+
+#[test]
+fn scene3d_interactive_game_pointer_raycast_emits_to_primer_and_updates_hud() {
+    let glb = minimal_valid_glb();
+    let assets = [Asset {
+        path: "assets/trophy.glb",
+        kind: AssetKind::Model3d,
+        bytes: glb.len() as u64,
+    }];
+    let files = [
+        ("main.pr", GAME_PR),
+        ("scripts/game.luau", GAME_LUAU),
+        ("shaders/holo.wgsl", HOLO_MATERIAL_WGSL),
+    ];
+
+    let (plan, names, compiled_scene) = compile_with_scene_in(&files, &assets, &[], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("compile failed:\n{}", r.text(&files)));
+
+    let mut file = EngineFile::new_empty(320.0, 480.0).expect("new_empty");
+    for asset in &compiled_scene.assets {
+        match asset {
+            SceneAsset::Script { path } => {
+                let src = files.iter().find(|(p, _)| *p == path).expect("script source").1;
+                let bc = compile_script_asset(src).expect("compile luau");
+                file.register_script(path.as_str(), bc);
+            }
+            SceneAsset::Shader { path } => {
+                let src = files.iter().find(|(p, _)| *p == path).expect("shader source").1;
+                let rstb = compile_hook_shader_asset(
+                    src,
+                    ShaderHookKind::Material3d,
+                    ShaderGeometryKind::Quad,
+                )
+                .expect("compile Material3D shader");
+                file.register_shader(path.as_str(), rstb);
+            }
+            SceneAsset::Model3d { path } => {
+                file.register_model3d(path.as_str(), glb.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    assert_eq!(state.borrow().bound_text("score_hud"), "Score: 0");
+
+    let mut player = file.instantiate(0).expect("instantiate");
+    player.set_driver(Some(Box::new(TestDriver { state: Rc::clone(&state) })));
+
+    // Step 0: materialize scene, initialize Luau controller, run first advance & draw.
+    let init_out = player
+        .step(&EngineStepInput { dt: 1.0 / 60.0, ..EngineStepInput::default() })
+        .expect("init step");
+
+    let (s3_node, s3_id) = find_first_scene3d(&player.scene);
+    {
+        let entry = player.scene.scene3d.entry(s3_id).expect("scene3d entry");
+        assert!(entry.last_error.is_none(), "unexpected luau error: {:?}", entry.last_error);
+        let w = entry.world.borrow();
+        assert_eq!(w.live_entity_count, 2, "trophy + target box");
+        assert_eq!(w.total_batch_instances, 32, "32 instanced ring cubes");
+        assert_eq!(w.live_light_count, 1, "directional shadow light");
+    }
+    assert!(init_out.owes_time, "active game advance() returning true must owe time");
+
+    // Draw through RecordingFactory to verify ORE submission & scene3d_drawn stats.
+    let mut factory = RecordingFactory::new();
+    let mut renderer = factory.make_renderer();
+    let draw_stats = player.scene.draw(&mut renderer, &mut factory);
+    // RecordingFactory has no GPU ORE device, so no composite image is emitted
+    // and `draw_count` stays 0 until a real GPU device executes the pass.
+    assert_eq!(draw_stats.draw.scene3d_drawn, 0);
+    assert_eq!(player.scene.scene3d.entry(s3_id).expect("scene3d").draw_count, 0);
+
+    // Find center of the `<scene3d>` node's layout bounds in artboard space.
+    let box_node = player.scene.tree.parent(s3_node);
+    let aabb = player.scene.node_world_bounds(box_node.0).expect("scene3d box bounds");
+    let tap_x = (aabb.min_x + aabb.max_x) * 0.5;
+    let tap_y = (aabb.min_y + aabb.max_y) * 0.5;
+
+    // Tap off-target top-right corner of `<scene3d>` -> raycast misses cleanly without error or emit.
+    let miss_out = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![EnginePointerEvent::Down {
+                x: aabb.max_x - 4.0,
+                y: aabb.min_y + 4.0,
+                pointer_id: 2,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("miss tap step");
+    assert!(
+        player.scene.scene3d.entry(s3_id).expect("scene3d").last_error.is_none(),
+        "off-target raycast miss must not throw a Luau error: {:?}",
+        player.scene.scene3d.entry(s3_id).expect("scene3d").last_error
+    );
+    assert!(!miss_out.taken_pointer, "unconsumed miss must not capture pointer");
+    assert!(miss_out.script_events.is_empty(), "miss must not emit scored");
+
+    // Tap center of `<scene3d>` -> raycast hits target box -> emits `scored(10)`.
+    let tap_out = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![EnginePointerEvent::Down {
+                x: tap_x,
+                y: tap_y,
+                pointer_id: 1,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("tap step");
+
+    assert!(tap_out.pointer_hit, "pointer down on scene3d must hit");
+    assert!(tap_out.taken_pointer, "ev:consume() must claim pointer");
+    assert_eq!(tap_out.script_events.len(), 1);
+    assert_eq!(tap_out.script_events[0].name, "scored");
+    assert_eq!(tap_out.script_events[0].payload, ScriptEventPayload::Number(10.0));
+
+    // Route the script event back into Primer machine and step once to apply HUD writes.
+    for ev in &tap_out.script_events {
+        let Some(EngineObjectRef::Id(created_id)) = ev.object else {
+            panic!("expected command-created Scene3d ObjectRef::Id, got {:?}", ev.object);
+        };
+        state.borrow_mut().forward_script_event(created_id, &ev.name, &ev.payload);
+    }
+    player
+        .step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() })
+        .expect("apply HUD update step");
+
+    assert_eq!(
+        state.borrow().bound_text("score_hud"),
+        "Score: 10",
+        "Primer HUD text must reflect score emitted from Luau raycast"
+    );
+}
+
+#[test]
+fn scene3d_reactive_configurator_update_only_sleeps_at_zero_idle_cost() {
+    let files = [
+        ("main.pr", CONFIGURATOR_PR),
+        ("scripts/configurator.luau", CONFIGURATOR_LUAU),
+    ];
+
+    let (plan, names, compiled_scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("compile failed:\n{}", r.text(&files)));
+
+    let mut file = EngineFile::new_empty(320.0, 480.0).expect("new_empty");
+    for asset in &compiled_scene.assets {
+        if let SceneAsset::Script { path } = asset {
+            let src = files.iter().find(|(p, _)| *p == path).expect("script source").1;
+            let bc = compile_script_asset(src).expect("compile luau");
+            file.register_script(path.as_str(), bc);
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    let mut player = file.instantiate(0).expect("instantiate");
+    player.set_driver(Some(Box::new(TestDriver { state: Rc::clone(&state) })));
+
+    // Initial step: update(self) runs once with size=1.0, emits updated(1), then sleeps!
+    let init_out = player
+        .step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() })
+        .expect("init step");
+    assert!(!init_out.owes_time, "update-only configurator must sleep with owes_time == false");
+    assert_eq!(init_out.script_events.len(), 1);
+    assert_eq!(init_out.script_events[0].name, "updated");
+    assert_eq!(init_out.script_events[0].payload, ScriptEventPayload::Number(1.0));
+    for ev in &init_out.script_events {
+        let Some(EngineObjectRef::Id(cid)) = ev.object else { panic!("expected Id") };
+        state.borrow_mut().forward_script_event(cid, &ev.name, &ev.payload);
+    }
+    assert_eq!(state.borrow().bound_text("updates_hud"), "Updates: 1");
+
+    // Idle frame: 0%-idle -> update must NOT fire again!
+    let idle_out = player
+        .step(&EngineStepInput { dt: 1.0 / 60.0, ..EngineStepInput::default() })
+        .expect("idle step");
+    assert!(!idle_out.owes_time);
+    assert_eq!(idle_out.advance.scene3d.scenes_advanced, 0);
+    assert!(idle_out.script_events.is_empty());
+
+    // Tap Primer button ("bigger") -> sets size = 2.5 -> wakes update(self) ONCE -> returns to sleep!
+    state.borrow_mut().tap_button("bigger");
+    let wake_out = player
+        .step(&EngineStepInput { dt: 1.0 / 60.0, ..EngineStepInput::default() })
+        .expect("wake step");
+    assert!(!wake_out.owes_time, "configurator must return to sleep after reactive update");
+    assert_eq!(wake_out.script_events.len(), 1);
+    assert_eq!(wake_out.script_events[0].payload, ScriptEventPayload::Number(2.0));
+    for ev in &wake_out.script_events {
+        let Some(EngineObjectRef::Id(cid)) = ev.object else { panic!("expected Id") };
+        state.borrow_mut().forward_script_event(cid, &ev.name, &ev.payload);
+    }
+    assert_eq!(state.borrow().bound_text("updates_hud"), "Updates: 2");
+
+    let (_, s3_id) = find_first_scene3d(&player.scene);
+    let entry = player.scene.scene3d.entry(s3_id).expect("scene3d entry");
+    let w = entry.world.borrow();
+    assert!((w.local_scale[0][0] - 2.5).abs() < 1e-4, "cube scale must update to 2.5");
+}
+
+#[test]
+fn scene3d_dispatches_declared_video_named_events_end_to_end() {
+    const TIMELINE_PR: &str = r#"use scene3d from "nux/graphics"
+
+routes nav
+  stage "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("stage"))
+  view
+    for e in stack(nav) key=e.id
+      Stage()
+
+component Stage
+  state tick = 1
+  state paused_hits = 0
+  state playing_hits = 0
+  state cur_time = 0
+  state cur_dur = 0
+
+  action on_pause
+    paused_hits = paused_hits + 1
+
+  action on_playing
+    playing_hits = playing_hits + 1
+
+  action on_time(secs: number)
+    cur_time = secs
+
+  action on_dur(secs: number)
+    cur_dur = secs
+
+  view
+    column width=320 height=480
+      text `p=${paused_hits} pl=${playing_hits} t=${cur_time} d=${cur_dur}` id="hud"
+      scene3d "scripts/timeline.luau" id="stage3d" width=320 height=320 tick=tick press=on_pause pause=on_pause playing=on_playing timeupdate=on_time durationchange=on_dur
+"#;
+
+    const TIMELINE_LUAU: &str = r#"
+type Inputs = {
+    tick: Input<number>,
+}
+type Events = {
+    pause: Event,
+    playing: Event,
+    timeupdate: Event<number>,
+    durationchange: Event<number>,
+}
+
+return function(scene: Scene3D<Inputs, Events>)
+    return {
+        tick = 1,
+        update = function(self: Inputs)
+            scene:emit("pause")
+            scene:emit("playing")
+            scene:emit("timeupdate", 4.5)
+            scene:emit("durationchange", 30.0)
+        end,
+    }
+end
+"#;
+
+    let files = [
+        ("main.pr", TIMELINE_PR),
+        ("scripts/timeline.luau", TIMELINE_LUAU),
+    ];
+
+    let (plan, names, compiled_scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("compile failed:\n{}", r.text(&files)));
+
+    let mut file = EngineFile::new_empty(320.0, 480.0).expect("new_empty");
+    for asset in &compiled_scene.assets {
+        if let SceneAsset::Script { path } = asset {
+            let src = files.iter().find(|(p, _)| *p == path).expect("script source").1;
+            let bc = compile_script_asset(src).expect("compile luau");
+            file.register_script(path.as_str(), bc);
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    let mut player = file.instantiate(0).expect("instantiate");
+    player.set_driver(Some(Box::new(TestDriver { state: Rc::clone(&state) })));
+
+    let out = player
+        .step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() })
+        .expect("step");
+    assert_eq!(out.script_events.len(), 4, "expected all 4 declared events emitted");
+    let mut scene3d_created_id = None;
+    for ev in &out.script_events {
+        let Some(EngineObjectRef::Id(cid)) = ev.object else {
+            panic!("expected Scene3d ObjectRef::Id, got {:?}", ev.object);
+        };
+        scene3d_created_id = Some(cid);
+        state.borrow_mut().forward_script_event(cid, &ev.name, &ev.payload);
+    }
+
+    assert_eq!(
+        state.borrow().bound_text("hud"),
+        "p=1 pl=1 t=4.5 d=30",
+        "declared pause/playing/timeupdate/durationchange events must dispatch on <scene3d>"
+    );
+
+    // Built-in `tap` remains rejected by `surface_script_event_heard` even when `press=` is wired.
+    let cid = scene3d_created_id.expect("scene3d created_id");
+    let (instance, comp) = state.borrow().top();
+    let tap_res = surface_script_event_heard(
+        &state.borrow().plan,
+        &state.borrow().view,
+        comp,
+        instance,
+        cid,
+        "tap",
+        None,
+    );
+    assert!(
+        matches!(tap_res, Err(nux_scene_driver::Uncarried::NoHandler { ref event, .. }) if event == "tap"),
+        "built-in `tap` must still be rejected by surface_script_event_heard, got {tap_res:?}"
+    );
+}

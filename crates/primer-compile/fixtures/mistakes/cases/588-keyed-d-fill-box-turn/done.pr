@@ -1,0 +1,15 @@
+keyframes sway
+  from rotate=-8 d="M6 18 Q12 10 18 18 Z"
+  to rotate=8 d="M6 18 Q12 4 18 18 Z"
+
+component Done
+  props
+    close: action
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      text "Welcome to Stillwater Pro."
+      svg viewBox="0 0 24 24" width=96
+        path d="M6 18 Q12 10 18 18 Z" fill=#16a34a transform-box="fill-box" transform-origin="center" animation="sway 1.6s ease-in-out infinite alternate"
+      button id="close" press=close
+        text "Start listening"

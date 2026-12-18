@@ -1,0 +1,1 @@
+741	media-loose-setting	main	Python, JavaScript	A model-specific setting passed directly as a loose named argument to `picture(...)` instead of inside a `settings=` shape.	refused	call.arguments	40:86	40:98

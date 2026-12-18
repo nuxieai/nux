@@ -1,0 +1,13 @@
+== 474 option-question-mark (main.pr)
+
+main.pr:18:9 option.question_mark
+  18 |   plan: string?
+     |         ^^^^^^^
+  `string?` is no type: a `string` that may be missing is `option<string>`
+  write: plan: option<string>
+  fix: Write `option<string>` in place of `string?`.
+
+option.question_mark: A value that may be missing has the type `option<T>`: `state picked: option<string> = none`. A `?` after a type is not read.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain option.question_mark` shows a program refused with that id and the same program corrected.

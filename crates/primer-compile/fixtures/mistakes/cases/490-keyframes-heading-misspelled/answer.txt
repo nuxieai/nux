@@ -1,0 +1,13 @@
+== 490 keyframes-heading-misspelled (done.pr)
+
+done.pr:14:22 id.unknown
+  14 |     column animation="arrive"
+     |                      ^^^^^^^^
+  no element of `Done`'s view has `id="colse"`, which `arrive` names; `close` is spelled near it
+  fix: Name an `id` an element of `Done`'s view has, or give the element meant `id="colse"`.
+  done.pr:5:3 `"colse"` is named here
+
+id.unknown: Where Nux names an element by its `id`, as a heading of a `keyframes` block does, an element of the same component's view has that `id`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain id.unknown` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,20 @@
+keyframes rise
+  0ms opacity=0 translate="0 12"
+  300ms opacity=1 translate="0 0"
+
+component Done
+  props
+    close: action
+
+  state ready = false
+
+  action reveal
+    ready = true
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      text "Welcome to Stillwater Pro." animation="rise 300ms" animationcue=reveal
+      if ready
+        text "Your first session is ready."
+      button id="close" press=close
+        text "Start listening"

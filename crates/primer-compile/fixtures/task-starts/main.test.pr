@@ -1,0 +1,9 @@
+test "she is in the app, and the welcome shows"
+  expect route welcome
+
+test "each time she comes back, it shows again"
+  tap "close"
+  expect ended
+  app closes
+  app opens
+  expect route welcome

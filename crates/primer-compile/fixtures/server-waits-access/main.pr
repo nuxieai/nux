@@ -1,0 +1,34 @@
+use access from "nuxie/person"
+
+event server checked()
+
+send server push(text: string)
+
+component Waits
+  resource pro = access("pro")
+  state waiting = false
+
+  on checked
+    begin
+
+  action begin
+    waiting = true
+
+  task done  when waiting and pro
+    change(finish)
+
+  // Here only until a task waiting on a flag keeps the Experience alive
+  // (job G, UNIV-7067). Today a `when` task whose condition is false
+  // keeps nothing open, so without this armed task the record ends at its
+  // start. Whoever lands that rule removes `later`, `give_up`, and the
+  // steps of the tests that read "gave up".
+  task later  when waiting
+    after(30d, give_up)
+
+  action finish
+    push(text="done")
+    exit
+
+  action give_up
+    push(text="gave up")
+    exit

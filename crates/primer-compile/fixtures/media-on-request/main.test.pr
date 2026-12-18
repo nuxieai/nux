@@ -1,0 +1,39 @@
+test "tapping make draws a sticker once and keeps its address"
+  event opened
+  expect route maker
+  tap "make"
+  expect state pending(made)
+  expect has "making"
+  tap "make"
+  sticker answers address="https://cdn.nuxie.ai/media-generation/fox/image" width=512 height=512
+  expect state not pending(made)
+  expect state not failed(made)
+  expect state mine == "https://cdn.nuxie.ai/media-generation/fox/image"
+  expect text "sticker" == "https://cdn.nuxie.ai/media-generation/fox/image"
+
+test "a refused sticker lets her try again"
+  event opened
+  tap "make"
+  sticker fails "refused" reason="blocked" message="The provider refused to generate this picture."
+  expect state not pending(made)
+  expect state failed(made)
+  expect has "again"
+  tap "again"
+  expect state pending(made)
+  sticker answers address="https://cdn.nuxie.ai/media-generation/fox-2/image" width=512 height=512
+  expect state mine == "https://cdn.nuxie.ai/media-generation/fox-2/image"
+
+test "offline fails the send and lets her try again once back online"
+  event opened
+  offline
+  tap "make"
+  expect state failed(made)
+  expect has "again"
+
+test "the server send asks picture and returns it"
+  call sticker wish="a red fox"
+  picture answers address="https://cdn.nuxie.ai/media-generation/fox/image" width=512 height=512
+
+test "the server send stops when picture fails for credits"
+  call sticker wish="a red fox"
+  picture fails "refused" reason="credits" message="This workspace does not have enough credits to generate the picture."

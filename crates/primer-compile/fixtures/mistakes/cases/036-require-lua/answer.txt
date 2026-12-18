@@ -1,0 +1,12 @@
+== 036 require-lua (main.pr)
+
+main.pr:15:1 foreign.local_keyword
+  15 | local Done = require("done")
+     | ^^^^^
+  Nux has no `local`; a value an action changes is a `state`, one worked out from others a `derive`, and a name from another file comes in with `use`
+  fix: Write `state Done = …` or `derive Done = …` in a component, or `use Done from "path"` at the top of a file.
+
+foreign.local_keyword: A value an action changes is a `state` and one worked out from others a `derive`, each declared in a component; `use` brings in a name from another file.
+
+1 refusal. Read; the program is checked once this is fixed.
+`nux explain foreign.local_keyword` shows a program refused with that id and the same program corrected.

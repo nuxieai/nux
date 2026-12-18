@@ -1,0 +1,11 @@
+component Page
+  props
+    close: action
+
+  view
+    column
+      svg viewBox="0 0 24 24" width=24
+        rect id="turned" x=0 y=0 width=10 height=10 rotate=90 transform-origin="center" transform-box="fill-box"
+        circle id="moved" cx=0 cy=0 r=1 translate="5 3" scale=2
+        g rotate=90 transform-origin="center" transform-box="fill-box"
+          rect id="wide" width=10 height=10 scale="2 1"

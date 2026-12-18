@@ -1,0 +1,5 @@
+test "the note shows while saving, and done closes it"
+  event saved
+  expect route saving
+  tap "close"
+  expect ended

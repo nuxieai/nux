@@ -1,0 +1,51 @@
+== 369 plan-read-bare (main.pr)
+
+main.pr:49:8 name.wrong_role
+  49 |     if customer.plan == "free" and not pro
+     |        ^^^^^^^^
+  `customer` is a `source`. A `resource` of the root asks a source and holds its answer
+  fix: Declare `shape Customer` with the fields you read, ask it from a resource of the root, `resource who: Customer = customer()`, and read `who.plan` here.
+
+main.test.pr:2:9 name.unknown
+  2 |   given who.plan = "free"
+    |         ^^^
+  nothing in reach is named `who`
+  fix: Declare `state who = …` in the root, declare `derive who = …` at the top of another file and bring it into `main.pr` with `use`, or read a name in reach.
+
+main.test.pr:22:9 name.unknown
+  22 |   given who.plan = "free"
+     |         ^^^
+  nothing in reach is named `who`
+  fix: Declare `state who = …` in the root, declare `derive who = …` at the top of another file and bring it into `main.pr` with `use`, or read a name in reach.
+
+main.test.pr:38:9 name.unknown
+  38 |   given who.plan = "free"
+     |         ^^^
+  nothing in reach is named `who`
+  fix: Declare `state who = …` in the root, declare `derive who = …` at the top of another file and bring it into `main.pr` with `use`, or read a name in reach.
+  and 11 more like this in this file
+
+main.test.pr:200:20 test.answer_fields
+  200 |   customer answers plan=none
+      |                    ^^^^
+  `customer` does not say what it answers, and nothing reads it with a type, so it has no fields to give: give the answer as one value, `customer answers value`
+  fix: Give each field the answer carries, once, by its name.
+
+main.test.pr:210:20 test.answer_fields
+  210 |   customer answers plan="free"
+      |                    ^^^^
+  `customer` does not say what it answers, and nothing reads it with a type, so it has no fields to give: give the answer as one value, `customer answers value`
+  fix: Give each field the answer carries, once, by its name.
+
+main.test.pr:222:20 test.answer_fields
+  222 |   customer answers plan="pro"
+      |                    ^^^^
+  `customer` does not say what it answers, and nothing reads it with a type, so it has no fields to give: give the answer as one value, `customer answers value`
+  fix: Give each field the answer carries, once, by its name.
+
+name.wrong_role: Each name is one kind of thing and is written only where that kind goes: a value where a value is read, a function or a shape where one is called for a value, an action or a send on a line that runs it, a mutation after `send`, a route in `path`, and a component on a row of the stack.
+name.unknown: A name is read only where something of that name is in reach: a value the action receives, a member of the component, or a declaration at the top of the file or brought in from another with `use`; a `use` brings in only what its file declares.
+test.answer_fields: A step that answers a send gives each field of its answer, by name and once: `ask answers note="hi"`. A step that fails one gives any of `reason` and `message`: `ask fails "timeout" reason="busy"`.
+
+7 of 18 shown. Read and checked; the plan is written once these are fixed.
+`nux explain name.wrong_role` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

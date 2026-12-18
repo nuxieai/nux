@@ -1,0 +1,12 @@
+== 553 gradient-fades-to-transparent (done.pr)
+
+done.pr:6:169 style.gradient
+  6 |     column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)" background-image="linear-gradient(180deg, #2f7d63, transparent)"
+    |                                                                                                                                                                         ^^^^^^^^^^^
+  `transparent` is not a color a gradient takes: a clear color is `#` and eight hex digits ending `00`: the color it fades from with `00` after its digits, such as `#ff8a0000`, keeps that hue as it fades
+  fix: Write one gradient in quotes, such as `background-image="linear-gradient(90deg, #ff8a00, #e52e71)"`: each stop a color with a percent or none, a clear color as `#` and eight hex digits, and one color alone as `background-color`.
+
+style.gradient: `background-image` takes one `linear-gradient(..)` or `radial-gradient(..)` in quotes, drawn over `background-color` inside `border-radius`. A linear one takes an angle or `to` a side or a corner; a radial one `circle` or `ellipse`, a size and `at` a center. Each stop is a hex color, a theme token or `light-dark()`, with up to two percents.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.gradient` shows a program refused with that id and the same program corrected.

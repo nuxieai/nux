@@ -1,0 +1,12 @@
+== 963 goal-no-within (main.pr)
+
+main.pr:8:1 goal.within
+  8 | goal "$purchase_completed"
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  this `goal` line has no `within` time limit
+  fix: Add `within` and a duration after the event name: `goal "$purchase_completed" within 14d`.
+
+goal.within: A `goal` line requires `within` and a time limit after the event name.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain goal.within` shows a program refused with that id and the same program corrected.

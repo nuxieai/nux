@@ -1,0 +1,12 @@
+== 128 css-class-attribute (done.pr)
+
+done.pr:7:47 class.not_style
+  7 |       text "Welcome to Stillwater Pro." class="title"
+    |                                               ^^^^^^^
+  `class` takes a style's name written bare, and this is quoted text
+  fix: Write a style's name bare, or choose one of two with `(… ? A : B)`.
+
+class.not_style: `class=` takes a style's name written bare, as `class=Card`, or `(on ? CardOn : Card)` to choose one of two styles as the view runs.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain class.not_style` shows a program refused with that id and the same program corrected.

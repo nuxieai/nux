@@ -1,0 +1,1 @@
+533	animationcue-without-cue	done	CSS	The welcome line rises and shows a hint, `animationcue=reveal` written on the line and no `cue=` in its block, as `animationstart=` needs nothing in the keyframes.	refused	animationcue.no_cue	16:64	16:76

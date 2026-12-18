@@ -1,0 +1,12 @@
+== 965 goal-over-limit (main.pr)
+
+main.pr:8:35 goal.limit
+  8 | goal "$purchase_completed" within 91d
+    |                                   ^^^
+  `91d` is over 90 days: a goal's time limit is at most 90 days
+  fix: Write a time limit between `1m` and `90d`, such as `goal "$purchase_completed" within 14d`.
+
+goal.limit: A goal's time limit must be greater than zero and at most 90 days.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain goal.limit` shows a program refused with that id and the same program corrected.

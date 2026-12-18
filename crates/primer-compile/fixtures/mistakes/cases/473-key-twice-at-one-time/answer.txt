@@ -1,0 +1,13 @@
+== 473 key-twice-at-one-time (done.pr)
+
+done.pr:4:6 keyframes.key_twice
+  4 |   0% opacity=0.9
+    |      ^^^^^^^
+  `opacity` is keyed twice at `0%`: a property has one value at each time of a block
+  fix: Remove one of the two keys, or move it to another time.
+  done.pr:2:8 `opacity` is keyed here first
+
+keyframes.key_twice: A property of an element has one value at each time of a block; two frames at one time may key other properties.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.key_twice` shows a program refused with that id and the same program corrected.

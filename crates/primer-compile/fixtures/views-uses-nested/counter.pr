@@ -1,0 +1,9 @@
+component Counter
+  state n = 0
+
+  action bump
+    n = n + 1
+
+  view
+    button press=bump height=40 id="bump"
+      text `${n}` id="count"

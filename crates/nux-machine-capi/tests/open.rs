@@ -1,0 +1,1427 @@
+//! A session opened from the bytes a server wrote, through the C interface
+//! a phone calls: what it opens and what it refuses, and the world a host
+//! says (whether anything is in the way, the device's connection, the
+//! person's clock) reaching the record, the events that start it, and
+//! what a call is made with and answered with. The bytes are built as a
+//! server builds them at publish (`primer_folder::compile`).
+#![allow(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+use core::ffi::c_void;
+use core::mem::size_of;
+use core::ptr;
+
+use primer_compile::Header;
+use primer_folder::{Built, Compiled, Folder};
+use nux_machine_capi::*;
+use primer_plan::{LoadError, Needs, Plan, Provides, decode_plan};
+
+const HOUR: i64 = 3_600_000;
+const NINE: i64 = 9 * HOUR;
+
+/// Built as a server builds it at publish.
+fn built(main: &str, experience: &str) -> Built {
+    let files = [("main.pr", main)];
+    let header = Header { app: "app", experience, version: 1 };
+    match primer_folder::compile(&Folder { root: "main", header, files: &files, assets: &[], drawings: &[] }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("{}", refused.text(&files)),
+    }
+}
+
+/// A plan that asks the device's connection as it starts: on line it
+/// presents its paywall, off line it exits.
+const OFFER: &str = "use device from \"nux/app\"\n\nroutes nav\n  paywall \"/\"\n\nevent client upgrade_tapped()\n\ncomponent Offer\n  on upgrade_tapped\n    open\n  action open\n    if device.onLine\n      nav = push(nav, path(\"paywall\"))\n    else\n      exit\n  view\n    for e in stack(nav) key=e.id\n      Paywall\n\ncomponent Paywall\n  view\n    text \"Go pro\"\n";
+
+/// A plan that waits for 18:00 on the person's clock.
+const EVENING: &str = "event client started()\n\ncomponent Evening\n  state shown = false\n\n  on started\n    arm\n\n  action arm\n    shown = false\n\n  task evening  when not shown\n    after(next 18:00, show)\n\n  action show\n    shown = true\n";
+
+/// A plan with a server program: `book_call` has steps the server runs.
+const BOOKING: &str = "event client started()\n\nsend server post_message(text: string)\n\nsend server book_call(email: string)\n  post_message(text=email)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"ana@example.com\")\n";
+
+/// What `nux_machine_session_open` gave: the status, the session (NULL
+/// unless it opened), the plan's name, and the refusal's text.
+struct Opened {
+    status: u32,
+    session: *mut NuxMachineSession,
+    name: u64,
+    text: String,
+}
+
+fn open(plan: &[u8]) -> Opened {
+    let mut session = ptr::null_mut();
+    let mut name = 0;
+    let mut buffer = vec![0u8; 4096];
+    let mut len = 0;
+    // SAFETY: live slices and out pointers for the call.
+    let status = unsafe { nux_machine_session_open(plan.as_ptr(), plan.len(), &mut session, &mut name, buffer.as_mut_ptr(), buffer.len(), &mut len) };
+    buffer.truncate(len);
+    Opened { status, session, name, text: String::from_utf8(buffer).unwrap() }
+}
+
+fn free(session: *mut NuxMachineSession) {
+    // SAFETY: a session `nux_machine_session_open` gave, freed once.
+    assert_eq!(unsafe { nux_machine_session_free(session) }, NUX_MACHINE_OK);
+}
+
+/// Each row's kind after the last call.
+fn kinds(session: *mut NuxMachineSession) -> Vec<u32> {
+    let mut count = 0;
+    // SAFETY: a live session and live storage.
+    assert_eq!(unsafe { nux_machine_effect_count(session, &mut count) }, NUX_MACHINE_OK);
+    (0..count)
+        .map(|index| {
+            let mut kind = 0;
+            // SAFETY: a live session and live storage.
+            assert_eq!(unsafe { nux_machine_effect_kind(session, index, &mut kind) }, NUX_MACHINE_OK);
+            kind
+        })
+        .collect()
+}
+
+/// Each wake the last call's rows ask for.
+fn wakes(session: *mut NuxMachineSession) -> Vec<Option<i64>> {
+    kinds(session)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, kind)| *kind == NUX_MACHINE_ROW_WAKE_AT)
+        .map(|(index, _)| {
+            let (mut has, mut at) = (false, 0);
+            // SAFETY: a live session and live storage.
+            assert_eq!(unsafe { nux_machine_effect_wake_at(session, index, &mut has, &mut at) }, NUX_MACHINE_OK);
+            has.then_some(at)
+        })
+        .collect()
+}
+
+fn start(session: *mut NuxMachineSession, event: &str, now: i64) -> u32 {
+    let mut declined = NuxMachineStr { ptr: ptr::null(), len: 0 };
+    // SAFETY: a live session; the event's bytes live for the call.
+    unsafe { nux_machine_start(session, NuxMachineStr { ptr: event.as_ptr(), len: event.len() }, now, &mut declined) }
+}
+
+/// The plan's name as the plan itself says it, loaded apart from the
+/// session, by a host that performs every extern it names.
+fn name_of(bytes: &[u8]) -> u64 {
+    let tables = decode_plan(bytes).unwrap();
+    let provides = Provides::nothing().performing(tables.externs.iter().map(|row| (tables.string(row.name).unwrap().to_owned(), row.place)));
+    Plan::load(tables, &provides).unwrap().name().0
+}
+
+#[test]
+fn a_plan_opens_and_starts() {
+    let built = built(EVENING, "evening");
+    let opened = open(&built.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    assert!(!opened.session.is_null());
+    assert_eq!(opened.name, name_of(&built.plan));
+    assert!(opened.text.is_empty());
+    assert_eq!(start(opened.session, "started", NINE), NUX_MACHINE_OK);
+    free(opened.session);
+}
+
+/// Bytes that are not a plan are refused as the plan's bytes, with what
+/// the plan's reader found.
+#[test]
+fn bytes_that_are_not_a_plan_are_refused() {
+    for plan in [&b"not a plan"[..], &[][..]] {
+        let opened = open(plan);
+        assert_eq!(opened.status, NUX_MACHINE_REFUSED);
+        assert!(opened.session.is_null());
+        assert_eq!(opened.text, format!("the plan's bytes were refused: {}\n", decode_plan(plan).unwrap_err()));
+    }
+}
+
+/// A server program is never a phone's: it is refused as needing the
+/// server.
+#[test]
+fn a_server_program_is_refused() {
+    let built = built(BOOKING, "booking");
+    let server = built.server.as_ref().expect("a server program");
+    let opened = open(server);
+    assert_eq!(opened.status, NUX_MACHINE_REFUSED);
+    assert!(opened.session.is_null());
+    assert_eq!(opened.text, format!("the plan was not loaded: {}\n", LoadError::Needs(Needs::Server)));
+    // The client's plan beside it opens.
+    let client = open(&built.plan);
+    assert_eq!(client.status, NUX_MACHINE_OK, "{}", client.text);
+    free(client.session);
+}
+
+/// Every cut of a plan's bytes is refused: none is the plan, none panics.
+#[test]
+fn every_cut_of_the_bytes_is_refused() {
+    let built = built(OFFER, "offer");
+    for cut in 0..built.plan.len() {
+        let opened = open(&built.plan[..cut]);
+        assert_eq!(opened.status, NUX_MACHINE_REFUSED, "the plan cut at {cut}");
+        assert!(opened.text.starts_with("the plan's bytes were refused: "), "{}", opened.text);
+    }
+}
+
+#[test]
+fn a_null_pointer_with_a_length_is_a_null_argument() {
+    let built = built(EVENING, "evening");
+    let mut session = ptr::null_mut();
+    let mut name = 0;
+    // SAFETY: NULL with a length is answered before anything is read.
+    unsafe {
+        assert_eq!(nux_machine_session_open(ptr::null(), 4, &mut session, &mut name, ptr::null_mut(), 0, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(nux_machine_session_open(built.plan.as_ptr(), built.plan.len(), ptr::null_mut(), &mut name, ptr::null_mut(), 0, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(nux_machine_session_open(built.plan.as_ptr(), built.plan.len(), &mut session, &mut name, ptr::null_mut(), 8, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+    }
+    assert!(session.is_null());
+}
+
+/// A buffer too small takes as much of the text as fits, and the whole
+/// length says how much to ask for again.
+#[test]
+fn a_small_buffer_takes_the_start_of_the_text_and_its_whole_length() {
+    let whole = open(b"not a plan").text;
+    let mut session = ptr::null_mut();
+    let mut name = 0;
+    let mut buffer = [0u8; 10];
+    let mut len = 0;
+    let plan = b"not a plan";
+    // SAFETY: live slices and out pointers for the call.
+    let status = unsafe { nux_machine_session_open(plan.as_ptr(), plan.len(), &mut session, &mut name, buffer.as_mut_ptr(), buffer.len(), &mut len) };
+    assert_eq!(status, NUX_MACHINE_REFUSED);
+    assert_eq!(len, whole.len());
+    assert_eq!(&buffer[..], &whole.as_bytes()[..10]);
+}
+
+/// The device's connection the host says before the start is the one the
+/// plan reads: on line it presents its paywall; off line its first step
+/// exits, which changes nothing, so the start did not happen (`unstarted`).
+#[test]
+fn the_connection_said_before_the_start_is_the_one_the_plan_reads() {
+    let built = built(OFFER, "offer");
+    for online in [false, true] {
+        let opened = open(&built.plan);
+        assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+        // SAFETY: a live session.
+        assert_eq!(unsafe { nux_machine_online(opened.session, online, NINE) }, NUX_MACHINE_OK);
+        let started = start(opened.session, "upgrade_tapped", NINE);
+        let rows = kinds(opened.session);
+        if online {
+            assert_eq!(started, NUX_MACHINE_OK);
+            assert!(rows.contains(&NUX_MACHINE_ROW_PRESENT), "{rows:?}");
+        } else {
+            assert_eq!(started, NUX_MACHINE_DECLINED);
+            let mut reason = 0;
+            // SAFETY: a live session and live storage.
+            assert_eq!(unsafe { nux_machine_declined_reason(opened.session, &mut reason) }, NUX_MACHINE_OK);
+            assert_eq!(reason, NUX_MACHINE_DECLINED_UNSTARTED);
+            assert!(rows.is_empty(), "{rows:?}");
+        }
+        free(opened.session);
+    }
+}
+
+/// `clear` and `online` said with no record open deliver nothing.
+#[test]
+fn the_world_said_with_no_record_delivers_nothing() {
+    let built = built(OFFER, "offer");
+    let opened = open(&built.plan);
+    // SAFETY: a live session.
+    unsafe {
+        assert_eq!(nux_machine_clear(opened.session, true, NINE), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_clear(opened.session, false, NINE), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_online(opened.session, false, NINE), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_online(opened.session, false, NINE), NUX_MACHINE_OK);
+    }
+    assert!(kinds(opened.session).is_empty());
+    free(opened.session);
+}
+
+/// A clock that answers a fixed number of hours past each midnight of
+/// the Unix epoch's days: the time zone `offset` hours behind UTC.
+unsafe extern "C" fn zoned(context: *mut c_void, after: i64, hour: u32, minute: u32, out_at: *mut i64) -> bool {
+    // SAFETY: the context is the test's offset, live for the session.
+    let offset = unsafe { *context.cast::<i64>() };
+    let day = 24 * HOUR;
+    let time = i64::from(hour) * HOUR + i64::from(minute) * 60_000 + offset * HOUR;
+    let today = after.div_euclid(day) * day + time;
+    let at = if today > after { today } else { today + day };
+    // SAFETY: the session hands a live out pointer.
+    unsafe { *out_at = at };
+    true
+}
+
+/// A clock that answers `after` itself, which is not after it.
+unsafe extern "C" fn stopped(_: *mut c_void, after: i64, _: u32, _: u32, out_at: *mut i64) -> bool {
+    // SAFETY: the session hands a live out pointer.
+    unsafe { *out_at = after };
+    true
+}
+
+fn clock(next: unsafe extern "C" fn(*mut c_void, i64, u32, u32, *mut i64) -> bool, context: *mut c_void) -> NuxMachineClock {
+    NuxMachineClock { struct_size: size_of::<NuxMachineClock>() as u32, context, next_time_of_day: Some(next) }
+}
+
+/// `next 18:00` is read on the clock the host hands in: the record asks
+/// to be woken at the moment that clock says, in its time zone.
+#[test]
+fn a_time_of_day_is_read_on_the_host_clock() {
+    let built = built(EVENING, "evening");
+    for offset in [0i64, 5] {
+        let opened = open(&built.plan);
+        let mut held = offset;
+        let given = clock(zoned, (&raw mut held).cast());
+        // SAFETY: a live session; `held` lives until the session is freed.
+        assert_eq!(unsafe { nux_machine_clock(opened.session, &given, NINE) }, NUX_MACHINE_OK);
+        assert_eq!(start(opened.session, "started", NINE), NUX_MACHINE_OK);
+        assert_eq!(wakes(opened.session), [Some(18 * HOUR + offset * HOUR)]);
+        free(opened.session);
+    }
+}
+
+/// An answer that is not after the moment asked about is not taken: the
+/// resource stays as the plan starts it, and nothing is woken for it.
+#[test]
+fn a_clock_answer_not_after_the_moment_is_not_taken() {
+    let built = built(EVENING, "evening");
+    let opened = open(&built.plan);
+    let given = clock(stopped, ptr::null_mut());
+    // SAFETY: a live session.
+    assert_eq!(unsafe { nux_machine_clock(opened.session, &given, NINE) }, NUX_MACHINE_OK);
+    assert_eq!(start(opened.session, "started", NINE), NUX_MACHINE_OK);
+    assert!(wakes(opened.session).iter().all(Option::is_none), "{:?}", wakes(opened.session));
+    free(opened.session);
+}
+
+#[test]
+fn a_clock_that_does_not_fit_changes_nothing() {
+    let built = built(EVENING, "evening");
+    let opened = open(&built.plan);
+    let mut small = clock(stopped, ptr::null_mut());
+    small.struct_size -= 1;
+    let none = NuxMachineClock { next_time_of_day: None, ..clock(stopped, ptr::null_mut()) };
+    // SAFETY: a live session and live structs.
+    unsafe {
+        assert_eq!(nux_machine_clock(opened.session, &small, NINE), NUX_MACHINE_CLOCK_DOES_NOT_FIT);
+        assert_eq!(nux_machine_clock(opened.session, &none, NINE), NUX_MACHINE_CLOCK_DOES_NOT_FIT);
+        assert_eq!(nux_machine_clock(opened.session, ptr::null(), NINE), NUX_MACHINE_NULL_ARGUMENT);
+    }
+    // No clock was taken: 18:00 stays as the plan starts it.
+    assert_eq!(start(opened.session, "started", NINE), NUX_MACHINE_OK);
+    assert!(wakes(opened.session).iter().all(Option::is_none), "{:?}", wakes(opened.session));
+    free(opened.session);
+}
+
+/// A plan with two entries, each on an event the phone sees.
+const TWO_STARTS: &str = "event client opened()\n\nevent client paid(plan: string)\n\ncomponent App\n  on opened\n    go\n  on paid\n    go\n  action go\n    exit\n";
+
+fn text(given: NuxMachineStr) -> String {
+    if given.ptr.is_null() {
+        assert_eq!(given.len, 0, "an absent string has no length");
+        return String::new();
+    }
+    // SAFETY: the session keeps it readable until the next call.
+    let bytes = unsafe { core::slice::from_raw_parts(given.ptr, given.len) };
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// Every start of the session's plan: each event's name and its side.
+fn starts(session: *mut NuxMachineSession) -> Vec<(String, u32)> {
+    let mut count = 0;
+    // SAFETY: a live session and live storage.
+    assert_eq!(unsafe { nux_machine_start_count(session, &mut count) }, NUX_MACHINE_OK);
+    (0..count)
+        .map(|index| {
+            let (mut event, mut place) = (NuxMachineStr { ptr: ptr::null(), len: 0 }, 0);
+            // SAFETY: a live session and live storage.
+            assert_eq!(unsafe { nux_machine_start_event(session, index, &mut event, &mut place) }, NUX_MACHINE_OK);
+            (text(event), place)
+        })
+        .collect()
+}
+
+/// The plan's starts are its `on` lines for events, in order, each the
+/// client's. Oracle: the source's `event client` and `on` lines.
+#[test]
+fn the_starts_are_the_events_the_plan_starts_on() {
+    let built = built(TWO_STARTS, "starts");
+    let opened = open(&built.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    let client = NUX_MACHINE_PLACE_CLIENT;
+    assert_eq!(starts(opened.session), [("opened".to_owned(), client), ("paid".to_owned(), client)]);
+    let (mut event, mut place) = (NuxMachineStr { ptr: ptr::null(), len: 0 }, 0);
+    // SAFETY: a live session and live storage; NULL out pointers are refused.
+    unsafe {
+        assert_eq!(nux_machine_start_event(opened.session, 2, &mut event, &mut place), NUX_MACHINE_OUT_OF_RANGE);
+        assert_eq!(nux_machine_start_event(opened.session, 0, ptr::null_mut(), &mut place), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(nux_machine_start_count(opened.session, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+    }
+    // A plan whose only entry is on an event has that one start.
+    let evening = built_and_opened(EVENING, "evening");
+    assert_eq!(starts(evening), [("started".to_owned(), client)]);
+    free(evening);
+    free(opened.session);
+}
+
+fn built_and_opened(source: &str, experience: &str) -> *mut NuxMachineSession {
+    let built = built(source, experience);
+    let opened = open(&built.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    opened.session
+}
+
+/// A plan whose action sends `order` with a value of every kind a send
+/// carries but a moment and a map: a shape holding a text, an enum and an
+/// optional that holds nothing, a number, a duration, an optional that
+/// holds a text, and a list. Its reply's note is optional.
+const ORDER: &str = "event client started()
+
+shape Item
+  name: string
+  size: enum<\"small\", \"large\">
+  note: option<string>
+
+shape Answered
+  ok: boolean
+  note: option<string>
+
+send client order(item: Item, count: number, wait: duration, gift: option<string>, tags: string[]): Answered
+
+component App
+  state left = \"\"
+  mutation ordered: Answered  then took
+
+  on started
+    buy
+
+  action buy
+    send ordered = order(item=Item(name=\"tea\", size=\"large\", note=none), count=2, wait=6h, gift=some(\"for ana\"), tags=[\"green\", \"loose\"])
+
+  action took
+    match ordered
+      case some(ordered)
+        left = match ordered.note { case some(note) => note, case none => \"no note\" }
+      case none
+";
+
+/// A node of a call's arguments, copied out.
+#[derive(Debug, PartialEq)]
+enum Node {
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    Enum(String),
+    None,
+    Duration(i64),
+    Moment(i64),
+    Shape(usize),
+    List(usize),
+}
+
+/// The call row's index, its id, and each node of its arguments with its
+/// name; the call is `order`.
+fn the_call(session: *mut NuxMachineSession) -> (usize, NuxMachineCallId, Vec<(String, Node)>) {
+    let index = kinds(session).iter().position(|kind| *kind == NUX_MACHINE_ROW_CALL).expect("a call row");
+    let (id, ext, _, nodes) = call_at(session, index);
+    assert_eq!(ext, "order");
+    (index, id, nodes)
+}
+
+/// The call row `index`: its id, the extern's name, where it runs, and
+/// each node of its arguments with its name.
+fn call_at(session: *mut NuxMachineSession, index: usize) -> (NuxMachineCallId, String, u32, Vec<(String, Node)>) {
+    let mut id = NuxMachineCallId { record: 0, generation: 0, counter: 0 };
+    let (mut ext, mut awaited, mut place) = (NuxMachineStr { ptr: ptr::null(), len: 0 }, false, 0);
+    let mut count = 0;
+    // SAFETY: a live session and live storage, here and below.
+    unsafe {
+        assert_eq!(nux_machine_effect_call(session, index, &mut id, &mut ext, &mut awaited, &mut place), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_effect_call_argument_count(session, index, &mut count), NUX_MACHINE_OK);
+    }
+    let nodes = (0..count)
+        .map(|node| {
+            let none = NuxMachineStr { ptr: ptr::null(), len: 0 };
+            let mut argument = NuxMachineArgument { name: none, kind: 0, boolean: false, number: 0.0, milliseconds: 0, text: none, children: 0 };
+            // SAFETY: as above.
+            assert_eq!(unsafe { nux_machine_effect_call_argument(session, index, node, &mut argument) }, NUX_MACHINE_OK);
+            let value = match argument.kind {
+                NUX_MACHINE_VALUE_BOOLEAN => Node::Bool(argument.boolean),
+                NUX_MACHINE_VALUE_NUMBER => Node::Number(argument.number),
+                NUX_MACHINE_VALUE_TEXT => Node::Text(text(argument.text)),
+                NUX_MACHINE_VALUE_ENUM => Node::Enum(text(argument.text)),
+                NUX_MACHINE_VALUE_NONE => Node::None,
+                NUX_MACHINE_VALUE_DURATION => Node::Duration(argument.milliseconds),
+                NUX_MACHINE_VALUE_MOMENT => Node::Moment(argument.milliseconds),
+                NUX_MACHINE_VALUE_SHAPE => Node::Shape(argument.children),
+                NUX_MACHINE_VALUE_LIST => Node::List(argument.children),
+                other => panic!("a node of kind {other}"),
+            };
+            (text(argument.name), value)
+        })
+        .collect();
+    (id, text(ext), place, nodes)
+}
+
+/// A send's arguments are read through C, each parameter in its order,
+/// what a shape or a list holds right after it. Oracle: the `order(...)`
+/// line of the source.
+#[test]
+fn a_call_carries_its_arguments() {
+    let session = built_and_opened(ORDER, "order");
+    assert_eq!(start(session, "started", NINE), NUX_MACHINE_OK);
+    let (index, _, nodes) = the_call(session);
+    let named = |name: &str, node: Node| (name.to_owned(), node);
+    assert_eq!(
+        nodes,
+        [
+            named("item", Node::Shape(3)),
+            named("name", Node::Text("tea".to_owned())),
+            named("size", Node::Enum("large".to_owned())),
+            named("note", Node::None),
+            named("count", Node::Number(2.0)),
+            named("wait", Node::Duration(6 * HOUR)),
+            named("gift", Node::Text("for ana".to_owned())),
+            named("tags", Node::List(2)),
+            named("", Node::Text("green".to_owned())),
+            named("", Node::Text("loose".to_owned())),
+        ]
+    );
+    let none = NuxMachineStr { ptr: ptr::null(), len: 0 };
+    let mut argument = NuxMachineArgument { name: none, kind: 0, boolean: false, number: 0.0, milliseconds: 0, text: none, children: 0 };
+    let mut count = 0;
+    let other = kinds(session).iter().position(|kind| *kind != NUX_MACHINE_ROW_CALL).expect("a row that is not a call");
+    // SAFETY: a live session and live storage.
+    unsafe {
+        assert_eq!(nux_machine_effect_call_argument(session, index, nodes.len(), &mut argument), NUX_MACHINE_OUT_OF_RANGE);
+        assert_eq!(nux_machine_effect_call_argument(session, other, 0, &mut argument), NUX_MACHINE_WRONG_KIND);
+        assert_eq!(nux_machine_effect_call_argument_count(session, other, &mut count), NUX_MACHINE_WRONG_KIND);
+        assert_eq!(nux_machine_effect_call_argument(session, index, 0, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+    }
+    free(session);
+}
+
+/// The slot `name` read through C.
+fn slot(session: *mut NuxMachineSession, name: &str) -> NuxMachineValue {
+    let mut value = NuxMachineValue { kind: 0, boolean: false, number: 0.0, text: NuxMachineStr { ptr: ptr::null(), len: 0 } };
+    // SAFETY: a live session and live storage.
+    assert_eq!(unsafe { nux_machine_slot(session, NuxMachineStr { ptr: name.as_ptr(), len: name.len() }, &mut value) }, NUX_MACHINE_OK);
+    value
+}
+
+/// A reply may give an optional field none, and the record takes it as
+/// none. Oracle: the source's `case none => "no note"`, and a reply that gives the
+/// note, which the record reads as given.
+#[test]
+fn a_reply_gives_an_optional_field_none() {
+    let none = NuxMachineValue { kind: NUX_MACHINE_VALUE_NONE, boolean: false, number: 0.0, text: NuxMachineStr { ptr: ptr::null(), len: 0 } };
+    let yes = NuxMachineValue { kind: NUX_MACHINE_VALUE_BOOLEAN, boolean: true, ..none };
+    let note = "left at the door";
+    let given = NuxMachineValue { kind: NUX_MACHINE_VALUE_TEXT, text: NuxMachineStr { ptr: note.as_ptr(), len: note.len() }, ..none };
+    for (fields, left) in [([yes, none], "no note"), ([yes, given], note)] {
+        let session = built_and_opened(ORDER, "order");
+        assert_eq!(start(session, "started", NINE), NUX_MACHINE_OK);
+        let (_, id, _) = the_call(session);
+        // SAFETY: a live session and live fields for the call.
+        assert_eq!(unsafe { nux_machine_reply(session, id, fields.as_ptr(), fields.len(), ptr::null(), NINE + 1000) }, NUX_MACHINE_OK);
+        let value = slot(session, "left");
+        assert_eq!((value.kind, text(value.text)), (NUX_MACHINE_VALUE_TEXT, left.to_owned()));
+        free(session);
+    }
+}
+
+/// Stillwater's files, which a publish builds the bytes of.
+const STILLWATER: [(&str, &str); 5] = [
+    ("main.pr", include_str!("../../primer-compile/fixtures/stillwater/main.pr")),
+    ("paywall.pr", include_str!("../../primer-compile/fixtures/stillwater/paywall.pr")),
+    ("plan-card.pr", include_str!("../../primer-compile/fixtures/stillwater/plan-card.pr")),
+    ("screens.pr", include_str!("../../primer-compile/fixtures/stillwater/screens.pr")),
+    ("done.pr", include_str!("../../primer-compile/fixtures/stillwater/done.pr")),
+];
+
+/// Stillwater opened from its bytes, with no stand-in for the person,
+/// asks the server who the person is and whether they have `pro` as it
+/// starts, each a call row the host answers: `customer` with no argument
+/// and `access` with `name` `"pro"`, both run on the server.
+///
+/// Oracle: Stillwater's own lines `resource who: Customer = customer()`
+/// and `resource pro = access("pro")`, which its `start` reads first, and
+/// the `source server` declarations of both in `nuxie/person`.
+#[test]
+fn stillwater_asks_who_the_person_is_as_call_rows() {
+    let header = Header { app: "app", experience: "stillwater", version: 1 };
+    let built = match primer_folder::compile(&Folder { root: "main", header, files: &STILLWATER, assets: &[], drawings: &[] }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("{}", refused.text(&STILLWATER)),
+    };
+    let opened = open(&built.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    // SAFETY: a live session.
+    assert_eq!(unsafe { nux_machine_online(opened.session, true, NINE) }, NUX_MACHINE_OK);
+    assert_eq!(start(opened.session, "onboarding_completed", NINE), NUX_MACHINE_OK);
+    let calls: Vec<(String, u32, Vec<(String, Node)>)> = kinds(opened.session)
+        .iter()
+        .enumerate()
+        .filter(|(_, kind)| **kind == NUX_MACHINE_ROW_CALL)
+        .map(|(index, _)| {
+            let (_, ext, place, nodes) = call_at(opened.session, index);
+            (ext, place, nodes)
+        })
+        .collect();
+    let asked = |name: &str| calls.iter().find(|(ext, _, _)| ext == name).unwrap_or_else(|| panic!("no call row for `{name}`: {calls:?}"));
+    assert_eq!(asked("customer"), &("customer".to_owned(), NUX_MACHINE_PLACE_SERVER, vec![]));
+    assert_eq!(asked("access"), &("access".to_owned(), NUX_MACHINE_PLACE_SERVER, vec![("name".to_owned(), Node::Text("pro".to_owned()))]));
+    free(opened.session);
+}
+
+/// The paywall whose plan cards are a `for` keyed by each product's id.
+const VIEWS_FOR: [(&str, &str); 4] = [
+    ("main.pr", include_str!("../../primer-compile/fixtures/views-for/main.pr")),
+    ("paywall.pr", include_str!("../../primer-compile/fixtures/views-for/paywall.pr")),
+    ("plan-card.pr", include_str!("../../primer-compile/fixtures/views-for/plan-card.pr")),
+    ("main.test.pr", include_str!("../../primer-compile/fixtures/views-for/main.test.pr")),
+];
+
+/// Two names the app has not handed in yet, shown by a `for` keyed by the
+/// name itself.
+const KEYS_WHILE_LOADING: [(&str, &str); 2] = [
+    ("main.pr", include_str!("../../primer-compile/fixtures/keys-while-loading/main.pr")),
+    ("names.pr", include_str!("../../primer-compile/fixtures/keys-while-loading/names.pr")),
+];
+
+/// Built from `files` as a server builds it at publish.
+fn built_folder(files: &[(&str, &str)], experience: &str) -> Built {
+    let header = Header { app: "app", experience, version: 1 };
+    match primer_folder::compile(&Folder { root: "main", header, files, assets: &[], drawings: &[] }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("{}", refused.text(files)),
+    }
+}
+
+/// Views-for opens on a phone from the bytes a publish builds of it.
+///
+/// Oracle: UNIV-7706, where opening these bytes was refused with "the plan
+/// was not loaded: regions row 1 field key at 2 trips when a new record is
+/// made": its products are still loading when a plan is opened, so the
+/// three plan cards' ids are all empty and their keys repeat.
+#[test]
+fn views_for_opens_from_its_bytes() {
+    let built = built_folder(&VIEWS_FOR, "views-for");
+    let opened = open(&built.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    free(opened.session);
+}
+
+/// A `for` keyed by two values the app has not handed in yet builds, opens,
+/// and when its rows are shown while both are still empty, ends the
+/// Experience on `action.check`, as any repeated key does.
+///
+/// Oracle: a value read before it arrives is its type's empty value (the
+/// language spec, "An incoming value always has a value"), so both names
+/// are `""`; and a repeated key is not refused, it ends the Experience
+/// when shown (the coordinator's ruling of 2026-11-28).
+#[test]
+fn a_for_keyed_by_two_empty_values_builds_opens_and_ends_when_shown() {
+    let built = built_folder(&KEYS_WHILE_LOADING, "keys-while-loading");
+    let opened = open(&built.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    assert_eq!(start(opened.session, "opened", NINE), NUX_MACHINE_OK);
+    let ends: Vec<(u32, Option<String>)> = kinds(opened.session)
+        .iter()
+        .enumerate()
+        .filter(|(_, kind)| **kind == NUX_MACHINE_ROW_END)
+        .map(|(index, _)| {
+            let (mut reason, mut has_fault) = (0, false);
+            let mut fault = NuxMachineStr { ptr: ptr::null(), len: 0 };
+            // SAFETY: a live session and live storage.
+            assert_eq!(unsafe { nux_machine_effect_end(opened.session, index, &mut reason, &mut has_fault, &mut fault) }, NUX_MACHINE_OK);
+            (reason, has_fault.then(|| text(fault)))
+        })
+        .collect();
+    assert_eq!(ends, [(NUX_MACHINE_END_FAULT, Some("action.check".to_owned()))]);
+    free(opened.session);
+}
+
+/// The compiler's fixtures, beside this crate.
+fn fixtures() -> std::path::PathBuf {
+    let crate_dir = std::path::PathBuf::from(option_env!("BAZEL_CARGO_MANIFEST_DIR").unwrap_or(env!("CARGO_MANIFEST_DIR")));
+    crate_dir.parent().expect("the folder of the crates").join("primer-compile/fixtures")
+}
+
+/// Every fixture folder that builds opens on a phone: what `nux build`
+/// accepts, a phone accepts, because the compiler checks a plan with the
+/// machine's own `load_plan` and a phone opens it with the same.
+///
+/// Oracle: the phone's own open path (`nux_machine_session_open`), held to
+/// what the compiler built.
+#[test]
+fn every_fixture_that_builds_opens_on_a_phone() {
+    let mut folders: Vec<std::path::PathBuf> = std::fs::read_dir(fixtures())
+        .expect("the fixtures")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| path.join("main.pr").is_file())
+        .collect();
+    folders.sort();
+    let mut opened_names = Vec::new();
+    let mut refused = Vec::new();
+    for folder in &folders {
+        let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        let mut owned: Vec<(String, String)> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "pr"))
+            .map(|path| (path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&path).unwrap()))
+            .collect();
+        owned.sort();
+        let files: Vec<(&str, &str)> = owned.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+        let header = Header { app: "app", experience: &name, version: 1 };
+        let Compiled::Built(built) = primer_folder::compile(&Folder { root: "main", header, files: &files, assets: &[], drawings: &[] }) else {
+            continue;
+        };
+        let opened = open(&built.plan);
+        if opened.status == NUX_MACHINE_OK {
+            free(opened.session);
+            opened_names.push(name);
+        } else {
+            refused.push(format!("{name}: {}", opened.text));
+        }
+    }
+    assert!(refused.is_empty(), "built, but refused on a phone:\n{}", refused.join("\n"));
+    for name in ["stillwater", "views-for", "keys-while-loading"] {
+        assert!(opened_names.iter().any(|opened| opened == name), "{name} built and opened: {opened_names:?}");
+    }
+    assert!(opened_names.len() > folders.len() / 2, "{} of {} folders built", opened_names.len(), folders.len());
+}
+
+const DEVICE_SYNC_CAPI: [(&str, &str); 1] = [(
+    "main.pr",
+    "\
+routes nav
+  main \"/\"
+
+event client go()
+
+shape Reply
+  ok: boolean
+
+send server create_contact(email: string, retries: number, vip: boolean, note: option<string>): Reply
+
+component App
+  state done = false
+  mutation saved: Reply  then kept
+
+  on go
+    begin
+
+  action begin
+    send saved = create_contact(email=\"ana@example.com\", retries=2, vip=true, note=none)
+    nav = push(nav, path(\"main\"))
+
+  action kept
+    done = true
+
+  view
+    for e in stack(nav) key=e.id
+      Main
+
+component Main
+  view
+    text \"hello\"
+",
+)];
+
+#[test]
+fn device_sync_capi_helpers_emit_said_held_copy_call_json_and_take_by_number() {
+    let built = built_folder(&DEVICE_SYNC_CAPI, "sync-capi-demo");
+    let opened = open(&built.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+
+    // Before start, no held copy.
+    let (mut has_copy, mut rec_id, mut generation, mut has_entry, mut entry) = (true, 99, 99, true, 99);
+    assert_eq!(
+        unsafe { nux_machine_held_copy(opened.session, &mut has_copy, &mut rec_id, &mut generation, &mut has_entry, &mut entry) },
+        NUX_MACHINE_OK
+    );
+    assert!(!has_copy);
+
+    assert_eq!(start(opened.session, "go", NINE), NUX_MACHINE_OK);
+
+    // After start, held copy is record 1, generation 0, entry 0.
+    assert_eq!(
+        unsafe { nux_machine_held_copy(opened.session, &mut has_copy, &mut rec_id, &mut generation, &mut has_entry, &mut entry) },
+        NUX_MACHINE_OK
+    );
+    assert!(has_copy);
+    assert_eq!(rec_id, 1);
+    assert_eq!(generation, 0);
+    assert!(has_entry);
+    assert_eq!(entry, 0);
+
+    // Say reports -> report_said emits standalone Said bytes (header PRMC + kind 1).
+    assert_eq!(unsafe { nux_machine_reached(opened.session) }, NUX_MACHINE_OK);
+    assert_eq!(unsafe { nux_machine_say(opened.session) }, NUX_MACHINE_OK);
+    let mut report_count = 0usize;
+    assert_eq!(unsafe { nux_machine_report_count(opened.session, &mut report_count) }, NUX_MACHINE_OK);
+    assert!(report_count >= 1);
+    let mut max_num = 0u64;
+    let mut saw_start = false;
+    for i in 0..report_count {
+        let (mut num, mut kind, mut ptr, mut len) = (0u64, 0u32, ptr::null(), 0usize);
+        assert_eq!(unsafe { nux_machine_report_said(opened.session, i, &mut num, &mut kind, &mut ptr, &mut len) }, NUX_MACHINE_OK);
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert!(bytes.len() >= 8);
+        assert_eq!(&bytes[..4], b"PRMC");
+        assert_eq!(bytes[4], 1, "must encode Kind::Said (1), not Kind::Report (2)");
+        if kind == NUX_MACHINE_SAID_START {
+            saw_start = true;
+        }
+        max_num = max_num.max(num);
+    }
+    assert!(saw_start, "expected a NUX_MACHINE_SAID_START report");
+
+    // Pending server call exposes send name + JSON arguments object.
+    let mut call_count = 0usize;
+    assert_eq!(unsafe { nux_machine_call_ask_count(opened.session, &mut call_count) }, NUX_MACHINE_OK);
+    assert_eq!(call_count, 1);
+    let mut call_id = NuxMachineCallId { record: 0, generation: 0, counter: 0 };
+    let (mut ask_ptr, mut ask_len) = (ptr::null(), 0usize);
+    assert_eq!(unsafe { nux_machine_call_ask(opened.session, 0, &mut call_id, &mut ask_ptr, &mut ask_len) }, NUX_MACHINE_OK);
+    let mut send = NuxMachineStr { ptr: ptr::null(), len: 0 };
+    let mut args = NuxMachineStr { ptr: ptr::null(), len: 0 };
+    assert_eq!(unsafe { nux_machine_call_arrival_json(opened.session, call_id, &mut send, &mut args) }, NUX_MACHINE_OK);
+    assert_eq!(text(send), "create_contact");
+    assert_eq!(text(args), r#"{"email":"ana@example.com","retries":2,"vip":true,"note":null}"#);
+
+    // taken_number acknowledges all reports without needing Kind::Taken bytes.
+    assert_eq!(unsafe { nux_machine_taken_number(opened.session, max_num) }, NUX_MACHINE_OK);
+    assert_eq!(unsafe { nux_machine_report_count(opened.session, &mut report_count) }, NUX_MACHINE_OK);
+    assert_eq!(report_count, 0);
+
+    free(opened.session);
+}
+
+/// Regression for UNIV-8355: `nux_machine_scene_asset_dimensions` exposes the
+/// declared intrinsic `(width, height)` decoded from views v5 for `Picture`
+/// and `Video` assets, writes `(0, 0)` for non-media assets (`PlatformFont`,
+/// `Font`, `Script`, `Shader`), and guards out-of-range indices and NULL
+/// pointers consistently with `nux_machine_scene_asset`.
+#[test]
+fn scene_asset_dimensions_reports_declared_picture_and_video_sizes() {
+    use primer_compile::{Asset, AssetKind};
+
+    let script = "\
+type Inputs = {}
+local function init(self: Inputs, context: Context): boolean
+  local _s = context:shader(\"shaders/glow.wgsl\")
+  return true
+end
+local function draw(self: Inputs, renderer: Renderer)
+end
+return function(): Node<Inputs>
+  return { init = init, draw = draw }
+end
+";
+    let main = "\
+use canvas from \"nux/graphics\"
+
+font \"Brand\"
+  400 = \"fonts/brand.ttf\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      text \"Default\"
+      text \"Branded\" font-family=\"Brand\"
+      image \"assets/hero.png\" width=320
+      video \"assets/intro.mp4\" autoplay=true muted=true width=320
+      canvas \"scripts/fx.luau\" width=100 height=100
+";
+    let files = [("main.pr", main), ("scripts/fx.luau", script)];
+    let assets = [
+        Asset { path: "fonts/brand.ttf", kind: AssetKind::Font, bytes: 1024 },
+        Asset { path: "assets/hero.png", kind: AssetKind::Picture { width: 1200, height: 600 }, bytes: 2048 },
+        Asset { path: "assets/intro.mp4", kind: AssetKind::Video { width: 640, height: 360 }, bytes: 4096 },
+        Asset { path: "shaders/glow.wgsl", kind: AssetKind::Shader, bytes: 256 },
+    ];
+    let header = Header { app: "app", experience: "asset-dims", version: 1 };
+    let built = match primer_folder::compile(&Folder { root: "main", header, files: &files, assets: &assets, drawings: &[] }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("{}", refused.text(&files)),
+    };
+    let opened = open(&built.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    let s = opened.session;
+
+    let mut count = 0usize;
+    assert_eq!(unsafe { nux_machine_scene_asset_count(s, &mut count) }, NUX_MACHINE_OK);
+    assert_eq!(count, 6);
+
+    let mut saw_picture = false;
+    let mut saw_video = false;
+    let mut saw_non_media = 0usize;
+    for pos in 0..count {
+        let (mut kind, mut path) = (0u32, NuxMachineStr { ptr: ptr::null(), len: 0 });
+        let (mut width, mut height) = (u32::MAX, u32::MAX);
+        unsafe {
+            assert_eq!(nux_machine_scene_asset(s, pos, &mut kind, &mut path), NUX_MACHINE_OK);
+            assert_eq!(nux_machine_scene_asset_dimensions(s, pos, &mut width, &mut height), NUX_MACHINE_OK);
+        }
+        match kind {
+            NUX_MACHINE_ASSET_PICTURE => {
+                assert_eq!(text(path), "assets/hero.png");
+                assert_eq!((width, height), (1200, 600));
+                saw_picture = true;
+            }
+            NUX_MACHINE_ASSET_VIDEO => {
+                assert_eq!(text(path), "assets/intro.mp4");
+                assert_eq!((width, height), (640, 360));
+                saw_video = true;
+            }
+            NUX_MACHINE_ASSET_PLATFORM_FONT
+            | NUX_MACHINE_ASSET_PLATFORM_FONT_ITALIC
+            | NUX_MACHINE_ASSET_FONT
+            | NUX_MACHINE_ASSET_SCRIPT
+            | NUX_MACHINE_ASSET_SHADER => {
+                assert_eq!((width, height), (0, 0), "non-media kind {kind} must report (0, 0)");
+                saw_non_media += 1;
+            }
+            other => panic!("unexpected asset kind {other}"),
+        }
+    }
+    assert!(saw_picture, "expected Picture asset");
+    assert!(saw_video, "expected Video asset");
+    assert_eq!(saw_non_media, 4, "expected PlatformFont, Font, Script, and Shader");
+
+    // Out-of-range and NULL pointer guards.
+    let (mut width, mut height) = (77u32, 88u32);
+    unsafe {
+        assert_eq!(nux_machine_scene_asset_dimensions(s, count, &mut width, &mut height), NUX_MACHINE_OUT_OF_RANGE);
+        assert_eq!(nux_machine_scene_asset_dimensions(s, usize::MAX, &mut width, &mut height), NUX_MACHINE_OUT_OF_RANGE);
+        assert_eq!((width, height), (77, 88), "out-of-range must leave out params untouched");
+        assert_eq!(nux_machine_scene_asset_dimensions(ptr::null(), 0, &mut width, &mut height), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(nux_machine_scene_asset_dimensions(s, 0, ptr::null_mut(), &mut height), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(nux_machine_scene_asset_dimensions(s, 0, &mut width, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+    }
+
+    free(s);
+}
+
+#[test]
+fn capi_video_events_armed_and_scene_video_event() {
+    let source = r#"
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  state ended_seen: boolean = false
+  state last_t: number = 0
+  action on_done
+    ended_seen = true
+  action on_time(t: number)
+    last_t = t
+  view
+    column
+      video "assets/intro.mp4" id="clip" ended=on_done timeupdate=on_time width=320 height=180
+"#;
+    let assets = [primer_compile::Asset {
+        path: "assets/intro.mp4",
+        kind: primer_compile::AssetKind::Video { width: 320, height: 180 },
+        bytes: 4096,
+    }];
+    let (plan, _names, _scene) = primer_compile::compile_with_scene_in(
+        &[("main.pr", source)],
+        &assets,
+        &[],
+        "main",
+        &primer_compile::Header { app: "app", experience: "capi-video", version: 1 },
+    )
+    .unwrap();
+    let plan_bytes = primer_plan::encode_plan(plan.tables()).unwrap();
+
+    let opened = open(&plan_bytes);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    let s = opened.session;
+    assert_eq!(start(s, "started", 100), NUX_MACHINE_OK);
+
+    let mut presented_count = 0usize;
+    unsafe { assert_eq!(nux_machine_presented_count(s, &mut presented_count), NUX_MACHINE_OK) };
+    assert_eq!(presented_count, 1);
+    let mut journey = 0u64;
+    let mut instance = 0u64;
+    let mut route = NuxMachineStr { ptr: ptr::null(), len: 0 };
+    let mut pres_kind = 0u32;
+    unsafe {
+        assert_eq!(
+            nux_machine_presented(s, 0, &mut journey, &mut instance, &mut route, &mut pres_kind),
+            NUX_MACHINE_OK
+        );
+    }
+    assert_ne!(journey, 0);
+
+    // Find the created VideoBase id by probing armed flags on created ids 1..32.
+    let mut video_id = None;
+    let mut armed_flags = 0u32;
+    for candidate in 1u64..32 {
+        let obj = nux_machine_session::engine_path::NuxMachineSceneObject {
+            struct_size: size_of::<nux_machine_session::engine_path::NuxMachineSceneObject>() as u32,
+            local_id: 0,
+            path: ptr::null(),
+            path_len: 0,
+            row_keys: ptr::null(),
+            row_key_count: 0,
+            created_id: candidate,
+            object_kind: 2,
+        };
+        let mut flags = 0u32;
+        unsafe {
+            assert_eq!(
+                nux_machine_video_events_armed(s, journey, instance, &obj, &mut flags),
+                NUX_MACHINE_OK
+            );
+        }
+        if flags != 0 {
+            video_id = Some(candidate);
+            armed_flags = flags;
+            break;
+        }
+    }
+    let video_id = video_id.expect("created VideoBase id with armed flags");
+    assert_eq!(armed_flags, NUX_MACHINE_VIDEO_ARMED_ENDED | NUX_MACHINE_VIDEO_ARMED_TIMEUPDATE);
+
+    let obj = nux_machine_session::engine_path::NuxMachineSceneObject {
+        struct_size: size_of::<nux_machine_session::engine_path::NuxMachineSceneObject>() as u32,
+        local_id: 0,
+        path: ptr::null(),
+        path_len: 0,
+        row_keys: ptr::null(),
+        row_key_count: 0,
+        created_id: video_id,
+        object_kind: 2,
+    };
+    unsafe {
+        // Valid events succeed.
+        assert_eq!(
+            nux_machine_scene_video_event(s, journey, instance, &obj, NUX_MACHINE_VIDEO_EVENT_TIMEUPDATE, 4.5, 500),
+            NUX_MACHINE_OK
+        );
+        assert_eq!(
+            nux_machine_scene_video_event(s, journey, instance, &obj, NUX_MACHINE_VIDEO_EVENT_ENDED, 0.0, 600),
+            NUX_MACHINE_OK
+        );
+        // Invalid seconds (negative / NaN) or unknown event return WRONG_KIND.
+        assert_eq!(
+            nux_machine_scene_video_event(s, journey, instance, &obj, NUX_MACHINE_VIDEO_EVENT_TIMEUPDATE, -1.0, 700),
+            NUX_MACHINE_WRONG_KIND
+        );
+        assert_eq!(
+            nux_machine_scene_video_event(s, journey, instance, &obj, NUX_MACHINE_VIDEO_EVENT_DURATIONCHANGE, f64::NAN, 700),
+            NUX_MACHINE_WRONG_KIND
+        );
+        assert_eq!(
+            nux_machine_scene_video_event(s, journey, instance, &obj, 99, 0.0, 700),
+            NUX_MACHINE_WRONG_KIND
+        );
+        // NULL pointer guards.
+        assert_eq!(
+            nux_machine_scene_video_event(s, journey, instance, ptr::null(), NUX_MACHINE_VIDEO_EVENT_ENDED, 0.0, 700),
+            NUX_MACHINE_NULL_ARGUMENT
+        );
+        assert_eq!(
+            nux_machine_video_events_armed(s, journey, instance, &obj, ptr::null_mut()),
+            NUX_MACHINE_NULL_ARGUMENT
+        );
+    }
+
+    free(s);
+}
+
+fn open_standalone(plan: &[u8]) -> Opened {
+    let mut session = ptr::null_mut();
+    let mut name = 0u64;
+    let mut buf = vec![0u8; 4096];
+    let mut len = 0usize;
+    let status = unsafe {
+        nux_machine_session_open_standalone(
+            plan.as_ptr(),
+            plan.len(),
+            &mut session,
+            &mut name,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+        )
+    };
+    buf.truncate(len.min(buf.len()));
+    Opened {
+        status,
+        session,
+        name,
+        text: String::from_utf8_lossy(&buf).into_owned(),
+    }
+}
+
+#[test]
+fn standalone_session_capi_refuses_sync_and_server_and_restores_on_relaunch() {
+    let server_plan = built(BOOKING, "standalone-capi-server");
+    let opened_srv = open_standalone(&server_plan.plan);
+    assert_eq!(opened_srv.status, NUX_MACHINE_OK, "{}", opened_srv.text);
+    assert_eq!(start(opened_srv.session, "started", NINE), NUX_MACHINE_SERVER_UNAVAILABLE);
+    assert!(kinds(opened_srv.session).is_empty());
+    free(opened_srv.session);
+
+    let persist_src = r#"
+routes nav
+  home "/"
+
+event client started()
+
+component Root
+  state count = 0  persist
+
+  on started
+    open
+
+  action open
+    count = 1
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home  presentation="cover"
+
+component Home
+  view
+    column
+      text "Hello"
+"#;
+    let built_plan = built(persist_src, "standalone-capi-persist");
+    let opened1 = open_standalone(&built_plan.plan);
+    assert_eq!(opened1.status, NUX_MACHINE_OK, "{}", opened1.text);
+    assert_eq!(start(opened1.session, "started", NINE), NUX_MACHINE_OK);
+
+    // Sync control calls are no-ops or return NUX_MACHINE_SERVER_UNAVAILABLE.
+    unsafe {
+        assert_eq!(nux_machine_reached(opened1.session), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_say(opened1.session), NUX_MACHINE_OK);
+        let mut report_count = 99usize;
+        assert_eq!(nux_machine_report_count(opened1.session, &mut report_count), NUX_MACHINE_OK);
+        assert_eq!(report_count, 0);
+        let mut has_ask = true;
+        let mut ask_ptr = ptr::null();
+        let mut ask_len = 99usize;
+        assert_eq!(nux_machine_ask_if_current(opened1.session, &mut has_ask, &mut ask_ptr, &mut ask_len), NUX_MACHINE_OK);
+        assert!(!has_ask);
+        assert_eq!(ask_len, 0);
+        assert_eq!(nux_machine_taken_number(opened1.session, 1), NUX_MACHINE_SERVER_UNAVAILABLE);
+        assert_eq!(nux_machine_taken(opened1.session, ptr::null(), 0), NUX_MACHINE_SERVER_UNAVAILABLE);
+        assert_eq!(nux_machine_answer(opened1.session, ptr::null(), 0), NUX_MACHINE_SERVER_UNAVAILABLE);
+        assert_eq!(nux_machine_copy(opened1.session, ptr::null(), 0, NINE), NUX_MACHINE_SERVER_UNAVAILABLE);
+    }
+
+    let count_name = NuxMachineStr {
+        ptr: b"count".as_ptr(),
+        len: 5,
+    };
+    let mut val = NuxMachineValue {
+        kind: 0,
+        boolean: false,
+        number: 0.0,
+        text: NuxMachineStr { ptr: ptr::null(), len: 0 },
+    };
+    let disk_bytes = unsafe {
+        assert_eq!(nux_machine_slot(opened1.session, count_name, &mut val), NUX_MACHINE_OK);
+        assert_eq!(val.kind, NUX_MACHINE_VALUE_NUMBER);
+        assert_eq!(val.number, 1.0);
+        let mut disk_ptr = ptr::null();
+        let mut disk_len = 0usize;
+        assert_eq!(nux_machine_disk(opened1.session, &mut disk_ptr, &mut disk_len), NUX_MACHINE_OK);
+        core::slice::from_raw_parts(disk_ptr, disk_len).to_vec()
+    };
+    free(opened1.session);
+
+    // Relaunch via nux_machine_resume (does not require original start event):
+    // restores open Experience with persisted count preserved and emits
+    // NUX_MACHINE_ROW_PRESENT.
+    let opened2 = open_standalone(&built_plan.plan);
+    assert_eq!(opened2.status, NUX_MACHINE_OK, "{}", opened2.text);
+    unsafe {
+        let mut resumed_empty = true;
+        assert_eq!(nux_machine_resume(opened2.session, NINE + 500, &mut resumed_empty), NUX_MACHINE_OK);
+        assert!(!resumed_empty);
+        assert_eq!(
+            nux_machine_restore(opened2.session, disk_bytes.as_ptr(), disk_bytes.len()),
+            NUX_MACHINE_OK
+        );
+        let mut resumed = false;
+        assert_eq!(nux_machine_resume(opened2.session, NINE + 1_000, &mut resumed), NUX_MACHINE_OK);
+        assert!(resumed);
+    }
+    assert!(
+        kinds(opened2.session).contains(&NUX_MACHINE_ROW_PRESENT),
+        "relaunch must emit NUX_MACHINE_ROW_PRESENT for the restored open page"
+    );
+    unsafe {
+        assert_eq!(nux_machine_slot(opened2.session, count_name, &mut val), NUX_MACHINE_OK);
+        assert_eq!(val.kind, NUX_MACHINE_VALUE_NUMBER);
+        assert_eq!(val.number, 1.0);
+        // Round-refusal getter returns OK when no driver refusal occurred, and
+        // guards NULL out pointer.
+        let mut round_refusal = 99u32;
+        assert_eq!(nux_machine_take_round_refusal(opened2.session, &mut round_refusal), NUX_MACHINE_OK);
+        assert_eq!(round_refusal, NUX_MACHINE_OK);
+        assert_eq!(nux_machine_take_round_refusal(opened2.session, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+    }
+    free(opened2.session);
+
+    // Restoring a cloud-synced snapshot into a standalone session is refused with
+    // NUX_MACHINE_DISK_REFUSED.
+    let cloud = open(&built_plan.plan);
+    assert_eq!(cloud.status, NUX_MACHINE_OK, "{}", cloud.text);
+    assert_eq!(start(cloud.session, "started", NINE), NUX_MACHINE_OK);
+    let cloud_disk = unsafe {
+        assert_eq!(nux_machine_say(cloud.session), NUX_MACHINE_OK);
+        let mut disk_ptr = ptr::null();
+        let mut disk_len = 0usize;
+        assert_eq!(nux_machine_disk(cloud.session, &mut disk_ptr, &mut disk_len), NUX_MACHINE_OK);
+        core::slice::from_raw_parts(disk_ptr, disk_len).to_vec()
+    };
+    free(cloud.session);
+
+    let standalone_refuse = open_standalone(&built_plan.plan);
+    assert_eq!(standalone_refuse.status, NUX_MACHINE_OK, "{}", standalone_refuse.text);
+    unsafe {
+        assert_eq!(
+            nux_machine_restore(standalone_refuse.session, cloud_disk.as_ptr(), cloud_disk.len()),
+            NUX_MACHINE_DISK_REFUSED
+        );
+    }
+    free(standalone_refuse.session);
+}
+
+#[test]
+fn c_abi_resources_and_row_call_library_work_end_to_end() {
+    let source = r#"
+use device, open_link from "nux/app"
+use Purchase, restore from "nux/store"
+
+routes nav
+  home "/"
+
+shape Profile
+  name: string
+  note: option<string>
+
+resource client profile: Profile
+resource client flag: boolean
+send client local_ping(tag: string)
+event client go()
+
+component Root
+  state captured = ""
+  state flag_seen = false
+  state online_seen = false
+  mutation restored: Purchase
+
+  on go
+    begin
+
+  action begin
+    captured = profile.name
+    flag_seen = flag
+    online_seen = device.onLine
+    open_link(url="https://nuxie.io")
+    send restored = restore()
+    local_ping(tag="hi")
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home  presentation="cover"
+
+component Home
+  view
+    column
+      text "ok"
+"#;
+    unsafe fn read_str(text: NuxMachineStr) -> String {
+        if text.ptr.is_null() || text.len == 0 {
+            return String::new();
+        }
+        String::from_utf8(unsafe { core::slice::from_raw_parts(text.ptr, text.len) }.to_vec()).unwrap()
+    }
+    let built_plan = built(source, "c_abi_resources");
+    let opened = open_standalone(&built_plan.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+
+    // 1. Resource introspection
+    let mut count = 0usize;
+    unsafe {
+        assert_eq!(nux_machine_resource_count(opened.session, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(nux_machine_resource_count(opened.session, &mut count), NUX_MACHINE_OK);
+    }
+    assert_eq!(count, 3);
+    let mut saw = std::collections::BTreeMap::new();
+    for i in 0..count {
+        let mut name = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        let mut kind = 0u32;
+        let mut optional = false;
+        let mut place = 99u32;
+        let mut host_settable = false;
+        unsafe {
+            assert_eq!(
+                nux_machine_resource_info(opened.session, i, &mut name, &mut kind, &mut optional, &mut place, &mut host_settable),
+                NUX_MACHINE_OK
+            );
+            saw.insert(read_str(name), (kind, optional, place, host_settable));
+        }
+    }
+    assert_eq!(saw.get("device"), Some(&(NUX_MACHINE_VALUE_SHAPE, false, NUX_MACHINE_PLACE_CLIENT, false)));
+    assert_eq!(saw.get("profile"), Some(&(NUX_MACHINE_VALUE_SHAPE, false, NUX_MACHINE_PLACE_CLIENT, true)));
+    assert_eq!(saw.get("flag"), Some(&(NUX_MACHINE_VALUE_BOOLEAN, false, NUX_MACHINE_PLACE_CLIENT, true)));
+    unsafe {
+        let mut name = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        let mut kind = 0u32;
+        let mut optional = false;
+        let mut place = 0u32;
+        let mut host_settable = false;
+        assert_eq!(
+            nux_machine_resource_info(opened.session, count, &mut name, &mut kind, &mut optional, &mut place, &mut host_settable),
+            NUX_MACHINE_OUT_OF_RANGE
+        );
+        assert_eq!(
+            nux_machine_resource_info(opened.session, 0, ptr::null_mut(), &mut kind, &mut optional, &mut place, &mut host_settable),
+            NUX_MACHINE_NULL_ARGUMENT
+        );
+    }
+
+    // 2. Setting host-supplied resources vs rejecting runtime-owned `device`, unknown, bad JSON, bad kind.
+    let s = |text: &str| NuxMachineStr { ptr: text.as_ptr(), len: text.len() };
+    let v_bool = |b: bool| NuxMachineValue {
+        kind: NUX_MACHINE_VALUE_BOOLEAN,
+        boolean: b,
+        number: 0.0,
+        text: NuxMachineStr { ptr: ptr::null(), len: 0 },
+    };
+    let v_bad_kind = NuxMachineValue {
+        kind: NUX_MACHINE_VALUE_SHAPE,
+        boolean: false,
+        number: 0.0,
+        text: NuxMachineStr { ptr: ptr::null(), len: 0 },
+    };
+    unsafe {
+        assert_eq!(
+            nux_machine_set_resource_json(opened.session, s("device"), s(r#"{"onLine":true,"prefersReducedMotion":false,"platform":"ios"}"#), NINE),
+            NUX_MACHINE_RESOURCE_DOES_NOT_FIT
+        );
+        assert_eq!(nux_machine_set_resource(opened.session, s("unknown"), v_bool(true), NINE), NUX_MACHINE_UNKNOWN_RESOURCE);
+        assert_eq!(nux_machine_set_resource(opened.session, s("flag"), v_bad_kind, NINE), NUX_MACHINE_RESOURCE_DOES_NOT_FIT);
+        assert_eq!(
+            nux_machine_set_resource_json(opened.session, s("profile"), s(r#"{"name":"Ada","extra":1}"#), NINE),
+            NUX_MACHINE_RESOURCE_DOES_NOT_FIT
+        );
+        let bad_utf8 = NuxMachineStr { ptr: [0xFFu8].as_ptr(), len: 1 };
+        assert_eq!(nux_machine_set_resource_json(opened.session, s("profile"), bad_utf8, NINE), NUX_MACHINE_NOT_UTF8);
+
+        // Both runtime-owned `online` + host-supplied `flag`/`profile` work together.
+        assert_eq!(nux_machine_online(opened.session, true, NINE), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_set_resource(opened.session, s("flag"), v_bool(true), NINE), NUX_MACHINE_OK);
+        assert_eq!(
+            nux_machine_set_resource_json(opened.session, s("profile"), s(r#"{"name":"Ada"}"#), NINE),
+            NUX_MACHINE_OK
+        );
+    }
+
+    assert_eq!(start(opened.session, "go", NINE + 10), NUX_MACHINE_OK);
+
+    // 3. Verify `captured`, `flag_seen`, `online_seen` AND `nux_machine_row_call_library`!
+    let mut slot_val = v_bool(false);
+    unsafe {
+        assert_eq!(nux_machine_slot(opened.session, s("captured"), &mut slot_val), NUX_MACHINE_OK);
+        assert_eq!(slot_val.kind, NUX_MACHINE_VALUE_TEXT);
+        assert_eq!(read_str(slot_val.text), "Ada");
+        assert_eq!(nux_machine_slot(opened.session, s("flag_seen"), &mut slot_val), NUX_MACHINE_OK);
+        assert!(slot_val.boolean);
+        assert_eq!(nux_machine_slot(opened.session, s("online_seen"), &mut slot_val), NUX_MACHINE_OK);
+        assert!(slot_val.boolean);
+    }
+
+    let mut row_count = 0usize;
+    unsafe {
+        assert_eq!(nux_machine_effect_count(opened.session, &mut row_count), NUX_MACHINE_OK);
+    }
+    let mut call_libs = Vec::new();
+    let mut non_call_idx = None;
+    for i in 0..row_count {
+        let mut kind = 0u32;
+        unsafe {
+            assert_eq!(nux_machine_effect_kind(opened.session, i, &mut kind), NUX_MACHINE_OK);
+        }
+        if kind == NUX_MACHINE_ROW_CALL {
+            let mut id = NuxMachineCallId { record: 0, generation: 0, counter: 0 };
+            let mut ext_name = NuxMachineStr { ptr: ptr::null(), len: 0 };
+            let mut awaited = false;
+            let mut call_place = 0u32;
+            let mut lib = NuxMachineStr { ptr: ptr::null(), len: 0 };
+            unsafe {
+                assert_eq!(
+                    nux_machine_effect_call(opened.session, i, &mut id, &mut ext_name, &mut awaited, &mut call_place),
+                    NUX_MACHINE_OK
+                );
+                let ext_copied = read_str(ext_name);
+                assert_eq!(nux_machine_row_call_library(opened.session, i, &mut lib), NUX_MACHINE_OK);
+                let lib_opt = if lib.ptr.is_null() && lib.len == 0 {
+                    None
+                } else {
+                    Some(read_str(lib))
+                };
+                call_libs.push((ext_copied, lib_opt));
+            }
+        } else {
+            non_call_idx = Some(i);
+        }
+    }
+    assert_eq!(
+        call_libs,
+        vec![
+            ("open_link".to_owned(), Some("nux/app".to_owned())),
+            ("restore".to_owned(), Some("nux/store".to_owned())),
+            ("local_ping".to_owned(), None),
+        ]
+    );
+    let non_call = non_call_idx.expect("expected a non-call row such as PRESENT");
+    unsafe {
+        let mut lib = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        assert_eq!(nux_machine_row_call_library(opened.session, non_call, &mut lib), NUX_MACHINE_WRONG_KIND);
+        assert_eq!(nux_machine_row_call_library(opened.session, row_count, &mut lib), NUX_MACHINE_OUT_OF_RANGE);
+        assert_eq!(nux_machine_row_call_library(opened.session, 0, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+    }
+
+    // 4. Live mid-session resource update succeeds without error.
+    unsafe {
+        assert_eq!(
+            nux_machine_set_resource_json(opened.session, s("profile"), s(r#"{"name":"Grace","note":"updated"}"#), NINE + 20),
+            NUX_MACHINE_OK
+        );
+    }
+    free(opened.session);
+}

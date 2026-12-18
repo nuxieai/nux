@@ -1,0 +1,23 @@
+use recording-device from "nux/recording"
+
+take departure
+  given who.plan = "free"
+  given pro = false
+  given headline = "calm"
+  given annual_product.id = "stillwater.pro.yearly"
+  given monthly_product.id = "stillwater.pro.monthly"
+  given offer_product.id = "stillwater.pro.yearly.offer"
+  clock to 09:00
+  event onboarding_completed
+  tap "close"
+
+component Done
+  props
+    close: action
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      text "Welcome to Stillwater Pro."
+      recording-device id="phone" take=departure
+      button id="close" press=close
+        text "Start listening"

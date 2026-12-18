@@ -1,0 +1,12 @@
+== 121 inline-handler-arrow (done.pr)
+
+done.pr:8:32 foreign.arrow_function
+  8 |       button id="close" press=(() => close())
+    |                                ^^^^^
+  Nux has no `() =>`; what runs later is an `action`, handed on by its name or as the call itself
+  fix: Leave out `() =>`: hand on the action's name, `press=close`, or the call itself, `close=exit`. A prop that takes one has the type `action`.
+
+foreign.arrow_function: What runs later is an `action`, handed on as it is written: by its name, `press=close`, or as the call itself, `close=exit`; nothing wraps it in a function, and a prop that takes one has the type `action`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.arrow_function` shows a program refused with that id and the same program corrected.

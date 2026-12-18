@@ -1,0 +1,4 @@
+test "she leaves with nothing open, and the welcome waits for her"
+  app closes
+  app opens
+  expect route welcome

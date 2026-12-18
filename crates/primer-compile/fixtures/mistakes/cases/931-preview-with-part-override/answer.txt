@@ -1,0 +1,12 @@
+== 931 preview-with-part-override (plan-card.pr)
+
+plan-card.pr:31:5 preview.attribute
+  31 |     ::placeholder
+     |     ^^^^^^^^^^^^^
+  `::placeholder` is not allowed on a use inside a `preview`
+  fix: Remove the `::placeholder` block from this `preview`.
+
+preview.attribute: A use inside a `preview` takes the component's props and an optional `color-scheme="dark"` or `color-scheme="light"`, and nothing else.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain preview.attribute` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,11 @@
+test "answering writes her attributes"
+  app closes
+  event answered goal="calm" minutes=10
+  expect sent update_customer attributes.goal="calm" attributes.minutes=10 attributes.coach=none
+  expect ended
+
+test "clearing removes attributes"
+  app closes
+  event cleared
+  expect sent unset_customer names=["goal", "minutes"]
+  expect ended

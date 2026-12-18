@@ -1,0 +1,12 @@
+== 253 persist-on-derive (main.pr)
+
+main.pr:36:68 persist.resource
+  36 |   resource headline: enum<"calm", "sleep"> = assigned("headline")  persist
+     |                                                                    ^^^^^^^
+  `headline` is a `resource`, and `persist` marks a `state`
+  fix: Remove `persist`. To save an answer, store it in a root `state` marked `persist`.
+
+persist.resource: `persist` marks a `state`. A `resource` is asked of a source or handed in by a host, and is asked or handed in again.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain persist.resource` shows a program refused with that id and the same program corrected.

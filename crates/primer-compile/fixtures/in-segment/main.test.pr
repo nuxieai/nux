@@ -1,0 +1,20 @@
+test "a person in beta sees the new welcome"
+  given beta = true
+  given vip = false
+  event opened
+  expect route new_welcome
+  expect text "title" == "Welcome to the new home."
+
+test "anyone else sees the old welcome"
+  given beta = false
+  given vip = false
+  event opened
+  expect route welcome
+  expect text "title" == "Welcome back."
+
+test "a person who enters vip is shown the vip welcome"
+  given beta = false
+  event opened
+  expect route welcome
+  in_segment answers true
+  expect route vip

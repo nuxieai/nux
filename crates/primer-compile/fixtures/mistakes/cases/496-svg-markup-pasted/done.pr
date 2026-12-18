@@ -1,0 +1,12 @@
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      <svg viewBox="0 0 24 24" width="24" height="24">
+        <path d="M5 12 L10 17 L19 7" fill="none" stroke="currentColor" stroke-width="2"/>
+      </svg>
+      button id="close" press=close
+        text "Start listening"

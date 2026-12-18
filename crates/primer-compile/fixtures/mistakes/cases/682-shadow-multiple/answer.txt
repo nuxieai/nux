@@ -1,0 +1,12 @@
+== 682 shadow-multiple (done.pr)
+
+done.pr:6:145 style.shadow
+  6 |     column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)" box-shadow="0 2 4 #00000020, 0 8 24 #00000015"
+    |                                                                                                                                                 ^^^^^^^^^^^^^^^^^^
+  `box-shadow` takes one shadow under its box, and a comma separates a second here: wrap the box in another `box` that holds the second `box-shadow`
+  fix: Write one outer shadow in quotes, such as `box-shadow="0 4 12 #00000040"`, or `box-shadow="none"`.
+
+style.shadow: `box-shadow` takes one outer shadow in quotes (horizontal and vertical offset, optional blur and spread in points, and a color: hex, a theme token or `light-dark()`), or `"none"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.shadow` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,31 @@
+use app_opened from "nux/app"
+
+routes nav
+  offer "/"
+
+component Offer
+  state seen = false  persist
+
+  on app_opened
+    once(show)
+
+  action show
+    seen = true
+    nav = push(nav, path("offer"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Deal(close=close)  presentation="sheet" swipe="close"
+
+component Deal
+  props
+    close: action
+
+  view
+    column
+      text "Half off this week." id="title"
+      button id="close" press=close
+        text "Not now"

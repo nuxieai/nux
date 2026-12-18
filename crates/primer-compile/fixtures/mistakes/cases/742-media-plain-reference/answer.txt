@@ -1,0 +1,12 @@
+== 742 media-plain-reference (main.pr)
+
+main.pr:41:93 call.shape_needed
+  41 |   resource remix = picture(model="xai/grok-imagine-image-2.0", prompt="at dusk", references=base.address)
+     |                                                                                             ^^^^^^^^^^^^
+  `references` takes a value of a shape you declare, with a field for each input the model takes. Write `shape Start` with the line `first_frame_url: string`, and `references=Start(first_frame_url=base.address)`.
+  fix: Declare a shape for the values and hand one.
+
+call.shape_needed: A parameter with no type takes a value of a shape the file declares or brings in.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain call.shape_needed` shows a program refused with that id and the same program corrected.

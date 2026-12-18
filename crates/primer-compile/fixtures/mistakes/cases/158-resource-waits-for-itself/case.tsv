@@ -1,0 +1,1 @@
+158	resource-waits-for-itself	main	JavaScript, React	A resource told to ask only while it is not waiting for its own answer, as a fetch is guarded against running twice.	refused	resource.cycle	40:60	40:65

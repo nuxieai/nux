@@ -1,0 +1,1 @@
+624	permission-read-on-device	main	iOS	Reading notification permission as a field on `device` (`device.notifications`) instead of `resource notifications = notificationStatus()`.	refused	shape.unknown_field	40:30	40:43

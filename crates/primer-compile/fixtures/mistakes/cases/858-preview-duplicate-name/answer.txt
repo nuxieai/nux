@@ -1,0 +1,13 @@
+== 858 preview-duplicate-name (plan-card.pr)
+
+plan-card.pr:32:9 name.declared_twice
+  32 | preview "Checked"
+     |         ^^^^^^^^^
+  `PlanCard` already has a `preview` named "Checked"
+  fix: Give each preview of a component a name of its own.
+  plan-card.pr:29:9 the first preview of this name
+
+name.declared_twice: A name is declared once where it lives: each member of a component, each declaration at the top of a file with those it brings in, and each test has a name of its own.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain name.declared_twice` shows a program refused with that id and the same program corrected.

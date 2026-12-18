@@ -1,0 +1,1 @@
+073	if-parens-braces	main	JavaScript, Swift	`if (…) { } else { }` in an action.	refused	foreign.open_brace	51:58	51:59

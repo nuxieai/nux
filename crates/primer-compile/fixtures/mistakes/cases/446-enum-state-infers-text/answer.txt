@@ -1,0 +1,13 @@
+== 446 enum-state-infers-text (main.pr)
+
+main.pr:146:65 type.mismatch
+  146 |         Paywall(headline=headline_text, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation="sheet" swipe="close"
+      |                                                                 ^^^^
+  `Paywall` takes `selected` as an `enum<"annual", "monthly", "annual_offer">`, and this is a `string`
+  fix: Write the type where `plan` is declared: `state plan: enum<"annual", "monthly", "annual_offer"> = "annual"`.
+  paywall.pr:52:5 `selected` is declared here
+
+type.mismatch: Every value has one type, and stands only where that type is taken: a `T` where a `T` is wanted; where an `option<T>` is wanted, write `some(…)` or `none`. Numbers, text, booleans, enum values, shapes and actions never stand for one another, and nothing turns one into another on its own: an element's content is a `string`, and a number shows in a template, `` `${count}` ``.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain type.mismatch` shows a program refused with that id and the same program corrected.

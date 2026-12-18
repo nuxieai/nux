@@ -1,0 +1,12 @@
+== 524 keyframes-fps-fraction (done.pr)
+
+done.pr:1:22 keyframes.fps
+  1 | keyframes wobble fps=23.976 quantize=true
+    |                      ^^^^^^
+  `fps=23.976` is not a whole number of frames a second
+  fix: Write `fps=` as a whole number of 1 or more, such as `fps=12`, or leave it off for a frame a millisecond.
+
+keyframes.fps: `fps=` on a `keyframes` line is the block's frame rate, a whole number of frames a second of 1 or more, such as `fps=12`: its times land on whole frames of it. `quantize=` is `true` or `false`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.fps` shows a program refused with that id and the same program corrected.

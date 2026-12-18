@@ -1,0 +1,12 @@
+== 756 take-in-test-file (main.test.pr)
+
+main.test.pr:251:1 take.test_file
+  251 | take departure
+      | ^^^^^^^^^^^^^^
+  `main.test.pr` is a test file: a test file holds tests, not a `take`
+  fix: Move the `take` to `main.pr` or another `.pr` file that is not a test file.
+
+take.test_file: A test file holds tests, never takes: a `take` is written at the top of a file of the Experience that is not a test file, such as `main.pr`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain take.test_file` shows a program refused with that id and the same program corrected.

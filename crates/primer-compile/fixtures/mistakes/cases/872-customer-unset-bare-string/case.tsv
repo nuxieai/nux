@@ -1,0 +1,1 @@
+872	customer-unset-bare-string	main	JavaScript, Python	Removing one property with a bare string `unset_customer("plan")` instead of a list of names.	refused	type.mismatch	97:20	97:26

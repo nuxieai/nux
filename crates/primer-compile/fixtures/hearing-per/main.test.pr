@@ -1,0 +1,15 @@
+test "it shows"
+  event week_started
+  expect route welcome
+
+test "not again inside seven days, and again after them"
+  event week_started
+  expect route welcome
+  tap "close"
+  expect ended
+  clock +6d
+  event week_started
+  expect route none
+  clock +1d
+  event week_started
+  expect route welcome

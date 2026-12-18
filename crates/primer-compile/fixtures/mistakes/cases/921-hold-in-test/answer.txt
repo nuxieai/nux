@@ -1,0 +1,12 @@
+== 921 hold-in-test (main.test.pr)
+
+main.test.pr:10:15 step.pacing_in_test
+  10 |   tap "close" hold=800ms
+     |               ^^^^^^^^^^
+  `hold=` paces a `take`'s clock, and a test's steps take no time
+  fix: Remove the pacing word or `wait` step; to move the person's clock in a test write `clock +1s`, or put the steps in a `take`.
+
+step.pacing_in_test: A test's steps take no time: `wait`, `hold=`, `duration=`, `at=` and `from=` belong only in a `take`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain step.pacing_in_test` shows a program refused with that id and the same program corrected.

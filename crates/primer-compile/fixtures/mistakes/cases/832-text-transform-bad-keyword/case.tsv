@@ -1,0 +1,1 @@
+832	text-transform-bad-keyword	done	CSS	A CSS Text 3 keyword `text-transform="full-width"` outside the four case transforms.	refused	enum.not_member	7:56	7:68

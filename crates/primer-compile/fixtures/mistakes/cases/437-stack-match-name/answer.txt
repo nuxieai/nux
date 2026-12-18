@@ -1,0 +1,13 @@
+== 437 stack-match-name (main.pr)
+
+main.pr:145:13 match.subject
+  145 |       match e.name
+      |             ^^^^^^
+  a `match` takes a value that may be `none`, and `e.name` is a `string`
+  write: if e.name == "paywall"\u{a}        Paywall(headline=headline_text, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation="sheet" swipe="close"\u{a}      if e.name == "offer"\u{a}        Offer(product=offer_product, busy=pending(bought), buy=buy_offer, close=decline)  presentation="sheet" swipe="close"\u{a}      if e.name == "thanks"\u{a}        Thanks(close=finish)  presentation="sheet" swipe="close"\u{a}      if e.name == "done"\u{a}        Done(close=finish)
+  fix: Write each page as its own line beneath the `for`: `if e.name == "paywall"` in place of `case paywall`, with its component beneath it, and remove `match e.name`.
+
+match.subject: A `match` takes apart a value that may be missing: its subject is an `option<T>`, with `case some(v)` and `case none`. To choose by a value, compare it: `if plan == "annual"` and `else if` in an action or a view, `plan == "annual" ? annual_product : monthly_product` inside a value, and beneath the root's `for` over the stack, a line `if e.name == "paywall"` for each page.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain match.subject` shows a program refused with that id and the same program corrected.

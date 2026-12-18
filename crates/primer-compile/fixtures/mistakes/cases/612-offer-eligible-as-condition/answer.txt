@@ -1,0 +1,12 @@
+== 612 offer-eligible-as-condition (screens.pr)
+
+screens.pr:14:10 optional.unguarded
+  14 |       if product.offer_eligible
+     |          ^^^^^^^^^^^^^^^^^^^^^^
+  an `if` asks a `boolean`, and this may be `none`
+  fix: Say what `none` means here: `x == some(true)` is false when it is `none`, or `x == none or x == some(true)` is true when it is `none`.
+
+optional.unguarded: An `option<T>` may be `none`, so it stands where a `T` is needed only through a `match`: `case some(x)` reads the value.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain optional.unguarded` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 398 navigate-unheard (main.test.pr)
+
+main.test.pr:200:3 test.navigate_unheard
+  200 |   navigate "/paywall"
+      |   ^^^^^^^^^^^^^^^^^^^
+  A `navigate` step hands an address to the root's `on navigate` line, and this root has none.
+  fix: Add `on navigate` with an action that takes a `Location`, or take out the step.
+
+test.navigate_unheard: A `navigate` step hands an address to the root's `on navigate` line, and this root has none.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.navigate_unheard` shows a program refused with that id and the same program corrected.

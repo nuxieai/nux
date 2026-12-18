@@ -1,0 +1,12 @@
+== 583 dash-keyed-with-stroke-brought-in (done.pr)
+
+done.pr:12:108 keyframes.dash_stroke_keyed
+  12 |         path d="M5 12 L10 17 L19 7" fill="none" stroke="none" stroke-width=2 stroke-dasharray=24 animation="draw 600ms ease-out"
+     |                                                                                                            ^^^^^^^^^^^^^^^^^^^^^
+  `draw` keys `stroke-dashoffset` on this `path`, and as written it draws no stroke: a keyed `stroke` or `stroke-width` brings the stroke in
+  fix: Write the stroke on the part, as `stroke=#16a34a` and `stroke-width=2`, and key the dashes alone, from `stroke-dashoffset` at the dash's length, where the line has not yet started.
+
+keyframes.dash_stroke_keyed: A keyed `stroke-dasharray` or `stroke-dashoffset` dashes the stroke a part draws as written: its `stroke` a color and its `stroke-width` above 0, not a stroke a key brings in.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.dash_stroke_keyed` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 002 semicolon-line-end (main.pr)
+
+main.pr:62:28 foreign.semicolon
+  62 |     purchase_failed = false;
+     |                            ^
+  Nux has no `;`; a line ends where its form ends
+  write: purchase_failed = false
+
+foreign.semicolon: A line of Nux ends where its form ends: no mark ends it, and each line holds one thing.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.semicolon` shows a program refused with that id and the same program corrected.

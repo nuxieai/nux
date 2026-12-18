@@ -1,0 +1,1 @@
+825	white-space-on-input-via-style	done	CSS	Applying a style with `white-space="nowrap"` to an `input` field through `class=`.	refused	input.white_space	16:7	16:12

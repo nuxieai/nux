@@ -1,0 +1,12 @@
+== 435 enum-declared (paywall.pr)
+
+paywall.pr:4:1 enum.declaration
+  4 | enum Plan annual monthly annual_offer
+    | ^^^^
+  there is no `enum` declaration: a set of values is written where it is used, each quoted inside `enum<` and `>`
+  fix: Write `enum<"annual", "monthly", "annual_offer">` as the type of each place that holds one of these values, and remove this line.
+
+enum.declaration: There is no `enum` declaration: a set of text values is written where it is used, its values quoted inside `enum<` and `>`, `state plan: enum<"annual", "monthly"> = "annual"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain enum.declaration` shows a program refused with that id and the same program corrected.

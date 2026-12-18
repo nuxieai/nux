@@ -1,0 +1,13 @@
+== 313 on-action-other-type (main.pr)
+
+main.pr:52:5 on.action
+  52 |     choose
+     |     ^^^^^^
+  `choose` takes `picked` as a `enum<"annual", "monthly", "annual_offer">`, and `plan_picked`'s value in that place, `plan`, is a `string`
+  fix: Name an action of the root beneath it, `begin`, and give that action the event's parameters with the same types: `action begin(plan: string)`.
+  main.pr:63:10 `choose` is declared here
+
+on.action: Beneath an `on` line is one action of the root, alone or inside `once(...)`. It takes the event's values in order: all of them, the first few, or none.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain on.action` shows a program refused with that id and the same program corrected.

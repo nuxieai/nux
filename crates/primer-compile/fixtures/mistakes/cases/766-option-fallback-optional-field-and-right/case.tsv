@@ -1,0 +1,1 @@
+766	option-fallback-optional-field-and-right	main	Swift, JavaScript	An optional field on an optional product paired with an optional fallback, `featured?.offer_price ?? annual_product.offer_price`, where the field itself can be `none`.	refused	option.fallback	47:27	47:78

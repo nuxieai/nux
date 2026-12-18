@@ -1,0 +1,12 @@
+== 198 input-without-label (done.pr)
+
+done.pr:13:7 input.unnamed
+  13 |       input id="email" value=email change=keep placeholder="Email"
+     |       ^^^^^
+  this `input` has no `label=`: a screen reader has nothing to say for it
+  fix: Give it `label="…"`, the words a screen reader says, such as `label="Username"`.
+
+input.unnamed: A screen reader says an `input`'s `label`. The text in it is what the person typed and names nothing.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain input.unnamed` shows a program refused with that id and the same program corrected.

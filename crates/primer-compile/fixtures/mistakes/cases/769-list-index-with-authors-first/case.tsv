@@ -1,0 +1,1 @@
+769	list-index-with-authors-first	paywall	JavaScript, Python	The first plan read with `plans[0]` in a file where the author already declared a function named `first`.	refused	list.index	63:23	63:31

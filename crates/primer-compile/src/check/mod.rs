@@ -1,0 +1,7000 @@
+//! The checker: from the trees the reader builds for a set of files to a
+//! [`Checked`] program, or the refusals that stop one.
+//!
+//! It works in phases, each over every file before the next starts, so no
+//! declaration is checked again for each use of it:
+//!
+//! 1. Read every file handed in, and every shipped library a `use` names.
+//!    What the reader refused is kept, and the checker runs on the rest.
+//! 2. Declare: each file's names and each component's members.
+//! 3. Bring in what each `use` names.
+//! 4. Resolve every declared type: shapes, resources, sends,
+//!    functions, props, states written with a type, what actions receive.
+//!    Each goes through one function with its place ([`TypeAt`]), which
+//!    holds what a type may be there: where a router and an entry may be,
+//!    and that only a prop's own type is an action.
+//! 5. Type the bodies of functions, then facts, then each component's
+//!    states and derives, each in an order where what is read comes first.
+//! 6. Check each component's actions, `on` lines and tasks, and
+//!    work out where each root action may run (`flow`).
+//! 7. Check each component's view (`view`): what it shows and what a tap
+//!    on it runs, once every action is checked.
+//! 8. Check the tests (`test`), the root's and its test files', once
+//!    every view is: each step resolved by the functions that resolve the
+//!    rest of the program.
+//!
+//! The libraries' own declarations are checked by the same rules as the
+//! program's. One rule names what a library declares: a test sets
+//! `nux/app`'s `device` only with the steps `offline` and `online`
+//! ([`crate::library::CONNECTION`], `test.given_connection`).
+//!
+//! **Names.** Two namespaces, told apart by where a name is written: types,
+//! and values and lines ([`names`]). In each, the words of the language
+//! mean themselves, and nothing that lives there may be named one
+//! (`name.reserved`), so no word is in any scope and none can be hidden. A
+//! place that takes a word matches the word; a place that takes a declared
+//! name asks one resolver ([`Checker::find`]), which holds declared names
+//! only, walking one chain of scopes from the place: what an action or
+//! function receives, the component's own names, then the file's names. A
+//! value of an enum is quoted text, never a name. Each place takes the kinds it takes
+//! and refuses any other where the name is written. What is in reach is
+//! set by a [`Site`], and a site in a component carries that component, so
+//! no lookup there can leave its names out ([`scope`]).
+//!
+//! **A `use` a file lacks.** Where nothing in reach is named so, every
+//! place that reads a name asks one rule ([`Checker::lacked`]) before it
+//! gives its own answer: a name another file or a shipped library declares
+//! at its top is refused as lacked (`use.missing`), once for each word a
+//! file lacks, at its read earliest in the file's text, with the one `use`
+//! line that brings it in when exactly one declaration fits ([`lacks`]).
+//!
+//! **Bounded.** The checker walks only trees the reader built, which the
+//! reader bounds ([`crate::limits`]), and the types it builds from them,
+//! whose deepest value is never more than [`MAX_VALUE_DEPTH`] levels deep
+//! (`limit.type_nesting`, counted as the machine counts a value,
+//! [`types::depth`]): a type is checked against it where it is built (a
+//! declared type at each level, `nested`; a shape at its declaration,
+//! [`Checker::shape_depths`]; every expression, [`Checker::used`]), since a
+//! type worked out from a value can grow along a chain of declarations. Nothing
+//! else the checker builds is copied from one declaration into another: a
+//! value reads another by its position, never by a copy of its tree. A
+//! chain the program can make as long as it likes (derives that read each
+//! other, facts, functions that call each other, actions that run or bind
+//! each other, shapes that hold each other) is walked by [`graph::walk`],
+//! which keeps its own stack. A `use` reads only the other file's own
+//! declarations, never what it brings in, and files that bring names in
+//! from each other in a circle are refused (`use.circle`): the files and
+//! their `use`s are a graph walked once ([`Checker::circles`]).
+//!
+//! **A function.** The same files give the same result every time, in
+//! whatever order they are handed in: they are read in the order of
+//! their paths ([`in_path_order`]), and each is named by its place in
+//! that order. A hash map is only ever looked up: nothing walks one, so
+//! the order it holds its keys in decides nothing. Every walk is over
+//! files in path order, and declarations, uses, values or arguments in
+//! the order written. What is shown of the refusals is decided by one
+//! function ([`shown`]) from what each says, never from the order found.
+//!
+//! **Linear.** Every name is found in a map built once; every declaration
+//! is typed once, and each use reads the type it was given. Some checks
+//! cost the product of two counts however they are written: a row of the
+//! stack gives every prop of the component it shows, a shape written out
+//! gives every field, a line that runs an action is checked against each
+//! state that action writes, and a file that imports an enum has each of
+//! its values in reach. Those, and every other loop, are paid for from one
+//! work budget, a fixed number of units for each byte read ([`meter`]):
+//! when it is spent the check stops, keeps what it refused so far, and
+//! adds one refusal, `limit.work`. So the checker's work and memory are linear in
+//! the text it reads, whatever the program holds. Refusals are found,
+//! and what is listed of them picked out in linear time ([`shown`]). A
+//! refusal names its file by position until then, and only those listed
+//! are written out with the file's path, which the budget counts as
+//! bytes read.
+
+mod animator;
+mod expected;
+mod expr;
+mod flow;
+mod gradient;
+mod graph;
+mod headings;
+mod lacks;
+mod look;
+pub(crate) mod media;
+mod motion;
+pub(crate) mod meter;
+mod names;
+mod near;
+mod recording;
+mod router;
+mod rules;
+mod scope;
+mod shadow;
+mod steps;
+mod svg;
+mod symbol;
+mod tags;
+mod test;
+pub(crate) mod types;
+mod view;
+
+pub(crate) use look::{StoredMove, held as held_number, stored_move};
+
+use std::cell::Cell;
+use crate::hashed::{HashMap, HashSet};
+
+use crate::checked::{self as out, Checked, ComponentId, EnumId, FactId, FieldDecl, FileId, Key, ShapeId, StepsOf, Ty};
+use crate::library::library;
+use crate::limits::{MAX_PATH_BYTES, WORK_FLOOR, WORK_PER_BYTE};
+use primer_plan::limits::MAX_VALUE_DEPTH;
+use crate::read::read;
+use crate::refusals::{self as ids, Kind, Raised, Refused, Remedy, Seen, Stage, WHOLE_FILE, Written, shown};
+use crate::syntax::{self as syn, Pos, Side, Span};
+use crate::words;
+use expected::{Expected, Set};
+use expr::{Found, Space};
+use graph::Edge;
+use meter::Meter;
+pub use meter::Work;
+use names::{Declares, TypeWord, type_word};
+pub use near::near;
+pub use names::{reserved_for_answered_sends, reserved_for_any, reserved_for_types};
+use router::{Handed, holds_entry};
+use scope::{Cx, Given, Site};
+use types::{Use, depth, entry_measure, is_poison, may_hold_action, optional, poison, router_measure};
+
+/// Checks a program: `files` are the files handed in, each a path and its
+/// text, and `root` is the path of the file whose first component is the
+/// program. A path may end in `.pr` or leave it out; a `use` leaves it out.
+/// A `use` of a path that starts `nuxie/` reads a library the compiler
+/// ships ([`crate::library`]); any other path names a file handed in.
+///
+/// Gives the checked program, or the refusals, what is listed of them
+/// and what is counted decided by [`shown`], with the furthest stage that
+/// ran ([`Refused`]). Both are the same for every order the files are
+/// handed in. The checker runs on what the reader could
+/// read, and what each refuses is kept together. A line the reader refused
+/// leaves its mark ([`syn::Broken`], and its place): a name it declares is
+/// broken, so no read of it is refused again, and every block it may have
+/// belonged to is incomplete ([`syn::File::left`]). Nothing the checker
+/// would refuse inside an incomplete member, test or declaration at the
+/// top of a file is said ([`held`]), nor anything concluded about another
+/// from what that line would have given ([`Checker::incomplete`]). No
+/// place the reader refused is refused again. Nothing is checked when the
+/// root file was refused as a whole, or which of its components is the
+/// program is not known ([`checkable`]): then only what the reader refused
+/// is reported.
+///
+/// It never panics, and its work is bounded as the module says.
+pub fn check(files: &[(&str, &str)], root: &str) -> Result<Checked, Refused> {
+    check_with_work_in(files, &[], &[], root).0
+}
+
+/// [`check`], with the folder's other files handed in beside the source
+/// files ([`crate::Asset`]): the files an `image` shows; and the drawings
+/// of the icons a `symbol` may name ([`crate::Drawing`]). What is refused
+/// is the same for every order the rows and the drawings are handed in.
+pub fn check_in(files: &[(&str, &str)], assets: &[crate::Asset<'_>], drawings: &[crate::Drawing<'_>], root: &str) -> Result<Checked, Refused> {
+    check_with_work_in(files, assets, drawings, root).0
+}
+
+/// [`check_in`], with chosen generated media pictures handed in beside the
+/// folder's files ([`crate::ResolvedMedia`]).
+pub fn check_in_with_media(
+    files: &[(&str, &str)],
+    assets: &[crate::Asset<'_>],
+    drawings: &[crate::Drawing<'_>],
+    media: &[crate::ResolvedMedia<'_>],
+    root: &str,
+) -> Result<Checked, Refused> {
+    check_with_work_in_media(files, assets, drawings, media, root).0
+}
+
+/// Options controlling [`check_with_options`] and [`check_with_work_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckOptions<'a> {
+    pub assets: &'a [crate::Asset<'a>],
+    pub drawings: &'a [crate::Drawing<'a>],
+    pub media: &'a [crate::ResolvedMedia<'a>],
+    pub external: crate::ExternalPackages<'a>,
+    /// Enforces the standalone compile-time gate (`--standalone` / `platform = "standalone"`),
+    /// refusing `nuxie/*` cloud platform libraries, `server` declarations, top-level `goal`,
+    /// and background/away root `task`s.
+    pub standalone: bool,
+    /// Enables `profile = "app"` extensions (such as UI-kit external `[libraries]`
+    /// exporting `component`, `style`, `theme`, and `keyframes`). Always `false` for
+    /// customer Experiences (`profile = "experience"`).
+    pub app_profile: bool,
+    /// Hyphenated custom host module tags declared in `nux.toml` `[modules]`
+    /// (admitted only when `app_profile` is `true`).
+    pub host_modules: &'a [&'a str],
+}
+
+/// Internal profile/platform check mode threaded through `check_once` and edit
+/// trials without duplicating parameter lists.
+#[derive(Debug, Clone, Copy, Default)]
+struct CheckMode<'a> {
+    standalone: bool,
+    app_profile: bool,
+    host_modules: &'a [&'a str],
+}
+
+/// Checks a program with explicit [`CheckOptions`] (assets, drawings, media,
+/// external packages, standalone platform gate, and app profile).
+pub fn check_with_options(files: &[(&str, &str)], options: CheckOptions<'_>, root: &str) -> Result<Checked, Refused> {
+    check_with_work_options(files, options, root).0
+}
+
+/// [`check_with_options`], and the work it spent.
+pub fn check_with_work_options(files: &[(&str, &str)], options: CheckOptions<'_>, root: &str) -> (Result<Checked, Refused>, Work) {
+    let mode = CheckMode {
+        standalone: options.standalone || options.app_profile,
+        app_profile: options.app_profile,
+        host_modules: if options.app_profile { options.host_modules } else { &[] },
+    };
+    check_with_work_in_mode(files, options.assets, options.drawings, options.media, options.external, mode, root)
+}
+
+/// [`check_in_with_media`], with external `.pr` declaration packages handed in
+/// beside the folder's files ([`crate::ExternalPackages`]).
+pub fn check_in_with_packages(
+    files: &[(&str, &str)],
+    assets: &[crate::Asset<'_>],
+    drawings: &[crate::Drawing<'_>],
+    media: &[crate::ResolvedMedia<'_>],
+    external: crate::ExternalPackages<'_>,
+    root: &str,
+) -> Result<Checked, Refused> {
+    check_with_work_in_packages(files, assets, drawings, media, external, root).0
+}
+
+/// [`check`], and the work it spent against its budget
+/// ([`crate::limits::WORK_PER_BYTE`]), so a test can require that no
+/// program takes more.
+pub fn check_with_work(files: &[(&str, &str)], root: &str) -> (Result<Checked, Refused>, Work) {
+    check_with_work_in(files, &[], &[], root)
+}
+
+/// [`check_in`], and the work it spent, as [`check_with_work`] gives it.
+/// The work is the one check's: an edit tried by checking the program
+/// again ([`edits_tried`]) spends its own.
+pub fn check_with_work_in(files: &[(&str, &str)], assets: &[crate::Asset<'_>], drawings: &[crate::Drawing<'_>], root: &str) -> (Result<Checked, Refused>, Work) {
+    check_with_work_in_mode(files, assets, drawings, &[], crate::ExternalPackages::default(), CheckMode::default(), root)
+}
+
+/// [`check_in_with_media`], and the work it spent.
+pub fn check_with_work_in_media(
+    files: &[(&str, &str)],
+    assets: &[crate::Asset<'_>],
+    drawings: &[crate::Drawing<'_>],
+    media: &[crate::ResolvedMedia<'_>],
+    root: &str,
+) -> (Result<Checked, Refused>, Work) {
+    check_with_work_in_mode(files, assets, drawings, media, crate::ExternalPackages::default(), CheckMode::default(), root)
+}
+
+/// [`check_in_with_packages`], and the work it spent.
+pub fn check_with_work_in_packages(
+    files: &[(&str, &str)],
+    assets: &[crate::Asset<'_>],
+    drawings: &[crate::Drawing<'_>],
+    media: &[crate::ResolvedMedia<'_>],
+    external: crate::ExternalPackages<'_>,
+    root: &str,
+) -> (Result<Checked, Refused>, Work) {
+    check_with_work_in_mode(files, assets, drawings, media, external, CheckMode::default(), root)
+}
+
+fn check_with_work_in_mode(
+    files: &[(&str, &str)],
+    assets: &[crate::Asset<'_>],
+    drawings: &[crate::Drawing<'_>],
+    media: &[crate::ResolvedMedia<'_>],
+    external: crate::ExternalPackages<'_>,
+    mode: CheckMode<'_>,
+    root: &str,
+) -> (Result<Checked, Refused>, Work) {
+    let (result, work, found) = check_once(files, assets, drawings, media, external, mode, root, false);
+    match result {
+        Err(mut refused) => {
+            edits_tried(&mut refused, &found, files, assets, drawings, external, mode, root);
+            (Err(refused), work)
+        }
+        checked => (checked, work),
+    }
+}
+
+/// A refusal as it was raised, before what is listed is decided: its
+/// file's path, its place and its id.
+type Placed = (String, Span, &'static str);
+
+/// Each refusal raised, as [`Placed`]: what a check of the program with an
+/// edit in place is held to ([`edits_tried`]). Empty unless `tally`, or a
+/// refusal carries an edit.
+fn placed(refusals: &[Raised], sources: &[Source], root: &str, tally: bool) -> Vec<Placed> {
+    if !tally && !refusals.iter().any(|raised| raised.write.is_some() && !unverified(raised.kind.id)) { // unmetered: one for each refusal raised, each charged as it was raised
+        return Vec::new();
+    }
+    refusals.iter().map(|raised| (sources.get(raised.file).map_or(root, |source| source.path.as_str()).to_string(), raised.at, raised.kind.id)).collect() // unmetered: one for each refusal raised, each charged as it was raised
+}
+
+/// Refusal ids whose edits are not held to the whole-program trial
+/// ([`edits_tried`]):
+/// - `use.missing`, `name.unknown`, `type.unknown`
+///   ([`near::is_name_resolution_edit`]): resolving an unimported or
+///   misspelled name/type intentionally un-poisons the site and lets the
+///   checker report a second mistake beneath or around it (missing
+///   arguments, type mismatches, wrong send answers).
+/// - `syntax.bad_indent`: a whole-file tabs-to-spaces re-indentation edit
+///   already judged by the reader (`read::spaced_edit` and `read::Judge`);
+///   its span crosses unrelated lines between the first and last tabbed
+///   line, and fixing indentation intentionally exposes checker refusals on
+///   lines the reader previously skipped.
+fn unverified(id: &str) -> bool {
+    near::is_name_resolution_edit(id) || id == ids::SYNTAX_BAD_INDENT.id
+}
+
+/// Every listed refusal's edit is kept only where [`edits_hold`] says it
+/// holds (except the ids in [`unverified`]); an edit dropped leaves its
+/// refusal its fix. Nothing is tried once the work ran out.
+fn edits_tried(
+    refused: &mut Refused,
+    found: &[Placed],
+    files: &[(&str, &str)],
+    assets: &[crate::Asset<'_>],
+    drawings: &[crate::Drawing<'_>],
+    external: crate::ExternalPackages<'_>,
+    mode: CheckMode<'_>,
+    root: &str,
+) {
+    if refused.ran_out {
+        return;
+    }
+    let at: Vec<usize> = refused
+        .refusals
+        .iter() // unmetered: the refusals listed, at most MAX_REFUSALS
+        .enumerate()
+        .filter(|(_, refusal)| refusal.write.is_some() && !unverified(refusal.id))
+        .map(|(at, _)| at)
+        .collect();
+    if at.is_empty() {
+        return;
+    }
+    let edits: Vec<(&ids::Refusal, &ids::Edit)> = at.iter().filter_map(|at| refused.refusals.get(*at)).filter_map(|refusal| Some((refusal, refusal.write.as_ref()?))).collect(); // unmetered: as above
+    let hold = edits_hold(&edits, found, files, assets, drawings, external, mode, root);
+    for (at, holds) in at.iter().zip(hold) { // unmetered: as above
+        if let Some(refusal) = refused.refusals.get_mut(*at).filter(|_| !holds) {
+            refusal.write = None;
+        }
+    }
+}
+
+/// Which of `edits`, each the edit a listed refusal of the program `files`
+/// carries, holds: the promise of every edit offered is that it removes
+/// the refusal it is attached to and never produces a wrong program. An
+/// edit holds when the program checked again by this same check
+/// ([`check_once`]), with it in place, is refused nothing that the program
+/// was not refused already (`found`), the refusals the edits put in place
+/// are attached to aside.
+///
+/// All of them are put in place together first, in one more check; when
+/// that holds, each holds. Otherwise, or where they cannot be put in place
+/// together, each is put in place alone, one check each. A check of an
+/// edited program tries no edit of its own.
+fn edits_hold(
+    edits: &[(&ids::Refusal, &ids::Edit)],
+    found: &[Placed],
+    files: &[(&str, &str)],
+    assets: &[crate::Asset<'_>],
+    drawings: &[crate::Drawing<'_>],
+    external: crate::ExternalPackages<'_>,
+    mode: CheckMode<'_>,
+    root: &str,
+) -> Vec<bool> {
+    let found: HashSet<(&str, Span, &str)> = found.iter().map(|(path, at, id)| (path.as_str(), *at, *id)).collect(); // unmetered: one for each refusal raised, each charged as it was raised
+    let placed: Vec<Option<Moved<'_>>> = edits.iter().map(|(refusal, edit)| Moved::of(refusal, edit, files)).collect(); // unmetered: the edits tried
+    let held = |tried: &[&Moved<'_>]| holds(tried, &found, files, assets, drawings, external, mode, root);
+    if edits.len() > 1 {
+        let all: Option<Vec<&Moved<'_>>> = placed.iter().map(Option::as_ref).collect(); // unmetered: the edits tried
+        if all.is_some_and(|all| held(&all)) {
+            return vec![true; edits.len()]; // unmetered: the edits tried
+        }
+    }
+    placed.iter().map(|one| one.as_ref().is_some_and(|one| held(&[one]))).collect() // unmetered: the edits tried, one check each
+}
+
+/// How an edit moves positions that follow it in its file.
+enum EditShape {
+    /// One line replaced with one line: keeps the leading characters up to
+    /// `past` unchanged and shifts later columns on that line back by `moved`.
+    OneLine { past: u32, moved: i64 },
+    /// Spans lines or writes a line break: `end_after` is the position
+    /// right after `edit.text` in the edited text.
+    MultiLine { end_after: Pos },
+}
+
+/// An edit to try, put in place as [`edits_hold`] says: the refusal it is
+/// attached to, the file handed in that it edits, its text, and how
+/// positions in the edited file map back to the original file.
+struct Moved<'r> {
+    refusal: &'r ids::Refusal,
+    edit: &'r ids::Edit,
+    /// The file handed in, by its place among `files`.
+    handed: usize,
+    shape: EditShape,
+}
+
+impl<'r> Moved<'r> {
+    /// `edit`, of `refusal`, as it is put in place in `files`: `None` when
+    /// no one file handed in is the refusal's, or when its span is not in
+    /// that file's text.
+    fn of(refusal: &'r ids::Refusal, edit: &'r ids::Edit, files: &[(&str, &str)]) -> Option<Self> {
+        let stem = |path: &str| path.strip_suffix(words::SOURCE_EXTENSION).unwrap_or(path).to_string();
+        let mut named = files.iter().enumerate().filter(|(_, (path, _))| stem(path) == refusal.file); // unmetered: the files handed in, once for each edit tried
+        let (Some((handed, (_, text))), None) = (named.next(), named.next()) else { return None };
+        let was = crate::read::offsets(text, edit).and_then(|(start, end)| text.get(start..end))?;
+        let shape = if edit.at.start.line == edit.at.end.line && !edit.text.contains('\n') {
+            let kept = was.chars().zip(edit.text.chars()).take_while(|(was, now)| was == now).count(); // unmetered: one line's text
+            let moved = i64::try_from(was.chars().count()).ok()?.checked_sub(i64::try_from(edit.text.chars().count()).ok()?)?; // unmetered: as above
+            let past = edit.at.start.column.checked_add(u32::try_from(kept).ok()?)?;
+            EditShape::OneLine { past, moved }
+        } else {
+            let new_lines = u32::try_from(edit.text.bytes().filter(|&b| b == b'\n').count()).ok()?; // unmetered: one edit's text
+            let tail = u32::try_from(edit.text.rsplit('\n').next().unwrap_or("").chars().count()).ok()?; // unmetered: one line's text
+            let end_after = if new_lines == 0 {
+                Pos::new(edit.at.start.line, edit.at.start.column.checked_add(tail)?)
+            } else {
+                Pos::new(edit.at.start.line.checked_add(new_lines)?, 1u32.checked_add(tail)?)
+            };
+            EditShape::MultiLine { end_after }
+        };
+        Some(Self { refusal, edit, handed, shape })
+    }
+
+    /// Whether it and `other` are in one file and the text one replaces
+    /// meets the other's.
+    fn meets(&self, other: &Self) -> bool {
+        let (one, two) = (self.edit.at, other.edit.at);
+        self.handed == other.handed && one.start <= two.end && two.start <= one.end
+    }
+
+    /// Maps `pos` from the file with this edit applied back to the file
+    /// without it. `is_end` distinguishes an exclusive span end right at
+    /// an edit's start from a span start inside newly inserted text.
+    fn back_pos(&self, pos: Pos, is_end: bool) -> Option<Pos> {
+        match self.shape {
+            EditShape::OneLine { past, moved } => {
+                if pos.line != self.edit.at.start.line {
+                    return Some(pos);
+                }
+                if self.edit.at.start == self.edit.at.end {
+                    if pos.column < self.edit.at.start.column || (is_end && pos.column == self.edit.at.start.column) {
+                        return Some(pos);
+                    }
+                    let end_col = u32::try_from(i64::from(self.edit.at.start.column).checked_sub(moved)?).ok()?;
+                    if pos.column < end_col {
+                        return None;
+                    }
+                    return Some(Pos::new(pos.line, u32::try_from(i64::from(pos.column).checked_add(moved)?).ok()?));
+                }
+                if pos.column < past || (is_end && pos.column == past) {
+                    return Some(pos);
+                }
+                Some(Pos::new(pos.line, u32::try_from(i64::from(pos.column).checked_add(moved)?).ok()?))
+            }
+            EditShape::MultiLine { end_after } => {
+                if pos < self.edit.at.start || (is_end && pos == self.edit.at.start) {
+                    return Some(pos);
+                }
+                if pos < end_after {
+                    return None;
+                }
+                if pos.line == end_after.line {
+                    let delta = i64::from(self.edit.at.end.column).checked_sub(i64::from(end_after.column))?;
+                    let column = u32::try_from(i64::from(pos.column).checked_add(delta)?).ok()?;
+                    Some(Pos::new(self.edit.at.end.line, column))
+                } else {
+                    let delta = i64::from(self.edit.at.end.line).checked_sub(i64::from(end_after.line))?;
+                    let line = u32::try_from(i64::from(pos.line).checked_add(delta)?).ok()?;
+                    Some(Pos::new(line, pos.column))
+                }
+            }
+        }
+    }
+}
+
+/// Whether the program `files`, with every edit of `tried` put in place, is
+/// refused nothing the program was not refused already (`found`), the
+/// refusals of `tried` aside, each place the edited program is refused at
+/// read back where it was before them. Edits that meet each other are not
+/// put in place together.
+fn holds(
+    tried: &[&Moved<'_>],
+    found: &HashSet<(&str, Span, &str)>,
+    files: &[(&str, &str)],
+    assets: &[crate::Asset<'_>],
+    drawings: &[crate::Drawing<'_>],
+    external: crate::ExternalPackages<'_>,
+    mode: CheckMode<'_>,
+    root: &str,
+) -> bool {
+    for (at, one) in tried.iter().enumerate() { // unmetered: the edits tried, each against those after it
+        if tried.iter().skip(at.saturating_add(1)).any(|other| one.meets(other)) { // unmetered: as above
+            return false;
+        }
+    }
+    // Each file with its edits put in place from its end back, so each
+    // edit's span is still the text it was written for.
+    let mut order: Vec<&&Moved<'_>> = tried.iter().collect(); // unmetered: the edits tried
+    order.sort_by_key(|one| std::cmp::Reverse((one.handed, one.edit.at.start)));
+    let mut texts: Vec<Option<String>> = vec![None; files.len()]; // unmetered: the files handed in
+    for one in order { // unmetered: the edits tried
+        let (Some((_, handed)), Some(slot)) = (files.get(one.handed), texts.get_mut(one.handed)) else { return false };
+        let text = slot.take().unwrap_or_else(|| (*handed).to_string());
+        let Some(edited) = crate::read::put(&text, one.edit) else { return false };
+        *slot = Some(edited);
+    }
+    let trial: Vec<(&str, &str)> = files.iter().zip(&texts).map(|((path, text), edited)| (*path, edited.as_deref().unwrap_or(text))).collect(); // unmetered: the files handed in
+    let (result, _, again) = check_once(&trial, assets, drawings, &[], external, mode, root, true);
+    let own: HashSet<(&str, Span, &str)> = tried.iter().map(|one| (one.refusal.file.as_str(), one.refusal.at, one.refusal.id)).collect(); // unmetered: the edits tried
+    // A place of the edited program read back where it was: un-apply each
+    // edit in that file from earliest to latest, the reverse of how `order`
+    // applied them to the text.
+    let back = |path: &str, mut pos: Pos, is_end: bool| -> Option<Pos> {
+        let mut on: Vec<&&Moved<'_>> = tried.iter().filter(|one| one.refusal.file == path).collect(); // unmetered: the edits tried
+        on.sort_by_key(|one| one.edit.at.start);
+        for one in on { // unmetered: as above
+            pos = one.back_pos(pos, is_end)?;
+        }
+        Some(pos)
+    };
+    match result {
+        Ok(_) => true,
+        Err(refused) if refused.ran_out => false,
+        Err(_) => again.iter().all(|(path, at, id)| { // unmetered: one for each refusal of the edited program
+            let (Some(start), Some(end)) = (back(path, at.start, false), back(path, at.end, true)) else { return false };
+            let placed = (path.as_str(), Span::new(start, end), *id);
+            !own.contains(&placed) && found.contains(&placed)
+        }),
+    }
+}
+
+thread_local! {
+    static CHECKS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many checks of a whole program have run on this thread, a count
+/// that only grows: each [`check`] runs one, and one more for each check
+/// of the program with edits in place that it tries ([`edits_hold`]). A
+/// test reads it before and after a check to see how many it tried.
+#[doc(hidden)]
+pub fn checks_run() -> u64 {
+    CHECKS.with(Cell::get)
+}
+
+/// One check of `files`, as [`check_with_work_in`] gives it with no edit
+/// tried, and what was raised, as [`Placed`] ([`placed`]: everything when
+/// `tally`).
+fn check_once(
+    files: &[(&str, &str)],
+    assets: &[crate::Asset<'_>],
+    drawings: &[crate::Drawing<'_>],
+    resolved_media: &[crate::ResolvedMedia<'_>],
+    external: crate::ExternalPackages<'_>,
+    mode: CheckMode<'_>,
+    root: &str,
+    tally: bool,
+) -> (Result<Checked, Refused>, Work, Vec<Placed>) {
+    CHECKS.with(|checks| checks.set(checks.get().saturating_add(1)));
+    let root_path = root.strip_suffix(words::SOURCE_EXTENSION).unwrap_or(root);
+    // The rows in the order of their paths, as the files are: the
+    // reader's work, before the meter is made, bounded by the bytes their
+    // paths take. A path handed twice is looked up as its least row.
+    let mut assets = assets.to_vec(); // unmetered: the reader's work, as above
+    assets.sort_by(|a, b| (a.path, a.bytes, kind_order(a.kind)).cmp(&(b.path, b.bytes, kind_order(b.kind)))); // unmetered: the reader's work, as above
+    // The drawings in the order of their sets and names, so a name is
+    // found by a search, bounded as the rows are by what they hold. One
+    // named twice is looked up as its least.
+    let mut drawings = drawings.to_vec(); // unmetered: the reader's work, as above
+    drawings.sort_by(|a, b| (a.set, a.name, a.body).cmp(&(b.set, b.name, b.body)).then(a.width.total_cmp(&b.width)).then(a.height.total_cmp(&b.height))); // unmetered: the reader's work, as above
+    let mut refusals = Vec::new();
+    let (sources, paths, external_texts, bytes) = load(&in_path_order(files), external, &mut refusals);
+    let meter = Meter::new(meter::budget(bytes));
+    let root_file = paths.get(root_path).copied().filter(|&file| sources.get(file).is_some_and(|s| !s.is_library()));
+    if !refusals.is_empty() && !checkable(&sources, root_file) {
+        let found = placed(&refusals, &sources, root_path, tally);
+        return (Err(finish(refusals, &sources, files, &external_texts, root_path, Stage::Reading)), meter.work(), found);
+    }
+    let root_component = root_file.and_then(|file| {
+        let source = sources.get(file)?;
+        // unmetered: the root file's declarations, walked once
+        let component = source.file.declarations.iter().any(|declaration| matches!(declaration, syn::Declaration::Component(_)));
+        component.then_some(file)
+    });
+    let Some(root_file) = root_component else {
+        if refusals.is_empty()
+            && let Some(file) = root_file
+            && sources.iter().filter(|s| !s.is_library()).all(|s| is_empty_starter(&s.file)) // unmetered: empty starter check, one pass over handed-in files
+        {
+            return (Ok(empty_starter_checked(&sources, file, &assets, &drawings, mode.app_profile, bytes)), meter.work(), Vec::new());
+        }
+        let (file, kind, message) = match root_file {
+            Some(file) => (file, ids::ROOT_NO_COMPONENT, format!("`{root_path}` declares no component, and its first component is the program")),
+            None => (0, ids::ROOT_MISSING, format!("no file handed in is `{root_path}`, the root this program names")),
+        };
+        refusals.push(Raised::new(file, WHOLE_FILE, kind, message, kind.remedy()));
+        let found = placed(&refusals, &sources, root_path, tally);
+        return (Err(finish(refusals, &sources, files, &external_texts, root_path, Stage::Checking)), meter.work(), found);
+    };
+    let mut checker = Checker::new(&sources, &meter, !refusals.is_empty(), mode);
+    checker.assets = &assets;
+    checker.drawings = &drawings;
+    checker.resolved_media = resolved_media;
+    checker.index_folder_pictures();
+    checker.declare(&sources, root_file);
+    // Each phase starts only while there is budget left; a phase that runs
+    // out stops at its next charge.
+    if !meter.out() {
+        checker.bring_in(&paths);
+    }
+    if !meter.out() {
+        checker.resolve();
+    }
+    if !meter.out() {
+        checker.bodies();
+    }
+    if !meter.out() {
+        checker.facts();
+    }
+    if !meter.out() {
+        checker.starts_and_derives();
+    }
+    if !meter.out() {
+        checker.reads();
+    }
+    if !meter.out() {
+        checker.flow();
+    }
+    if !meter.out() {
+        checker.send_steps();
+    }
+    if !meter.out() {
+        checker.keyframes_blocks();
+    }
+    if !meter.out() {
+        checker.media_assets();
+    }
+    if !meter.out() {
+        checker.views();
+    }
+    if !meter.out() {
+        checker.previews();
+    }
+    if !meter.out() {
+        checker.people();
+    }
+    if !meter.out() {
+        checker.tests();
+    }
+    if !meter.out() {
+        checker.call_tests();
+    }
+    if !meter.out() {
+        checker.raise_lacking();
+    }
+    // A shape's rules that nothing reads are said only of a program
+    // nothing else is refused in: a refusal may have left a read unread.
+    if !meter.out() && refusals.is_empty() && checker.refusals.is_empty() {
+        checker.rules_unread();
+    }
+    // So is a read of `response` of a shape no `submit` hands over: a
+    // refusal may have left a `submit` unread.
+    if !meter.out() && refusals.is_empty() && checker.refusals.is_empty() {
+        checker.responses_unsubmitted();
+    }
+    // So is a nested row where nothing calls `open`: a refusal may have
+    // left the call unread.
+    if !meter.out() && refusals.is_empty() && checker.refusals.is_empty() {
+        checker.nesting_unused();
+    }
+    // What was raised, for an edit tried ([`edits_tried`]); none once the
+    // work ran out, when no edit is tried.
+    let mut found = Vec::new();
+    let result = if meter.out() {
+        // What was found before the work ran out stands, and the check of
+        // the rest is cut short, and says so. Each refusal the checker
+        // raised is one it raises with any larger budget: it is raised
+        // only through [`Checker::raise`], which charges first, and the
+        // meter, once spent, refuses every charge after. So nothing is
+        // raised once a walk has stopped short, and nothing concluded from
+        // a walk cut short (a `use` lacked, an answer owed, a test's
+        // verdict) is said; what was raised before was raised by the same
+        // steps a check with work to spare takes, in the same order, as
+        // the files are walked in path order.
+        refusals.extend(checker.refusals); // unmetered: each was charged as it was raised
+        refusals.push(checker.ran_out_at.unwrap_or_else(|| out_of_work_raised(root_file, &meter)));
+        Err(Refused { ran_out: true, ..finish(refusals, &sources, files, &external_texts, root_path, Stage::Checking) })
+    } else if !refusals.is_empty() || !checker.refusals.is_empty() {
+        // Nothing the checker raised is said in a place the reader refused
+        // or left incomplete ([`Checker::raise`]).
+        refusals.extend(checker.refusals); // unmetered: each was charged as it was raised
+        found = placed(&refusals, &sources, root_path, tally);
+        Err(finish(refusals, &sources, files, &external_texts, root_path, Stage::Checking))
+    } else {
+        let checked = checker.assemble(bytes);
+        // What runs out while the program is put together leaves it
+        // unfinished, so it is refused too.
+        if meter.out() { Err(out_of_work(&sources, root_file, &meter)) } else { Ok(checked) }
+    };
+    (result, meter.work(), found)
+}
+
+/// An asset row's kind, as a key the rows are put in order by.
+fn kind_order(kind: crate::AssetKind) -> (u8, u32, u32) {
+    match kind {
+        crate::AssetKind::Picture { width, height } => (0, width, height),
+        crate::AssetKind::Font => (1, 0, 0),
+        crate::AssetKind::Video { width, height } => (2, width, height),
+        crate::AssetKind::Shader => (3, 0, 0),
+        crate::AssetKind::Model3d => (4, 0, 0),
+        crate::AssetKind::Audio => (5, 0, 0),
+        crate::AssetKind::Other => (6, 0, 0),
+    }
+}
+
+/// The files handed in, each with its place among them, in the order of
+/// their paths, a path's `.pr` left out (the two spellings of one path
+/// next to each other), then the path as handed, then the text. Every
+/// walk of the checker follows the files in this order, so what is
+/// refused, which refusals are given a suggestion while lookups last
+/// ([`crate::limits::MAX_LOOKUPS`]), and how far a check that runs out of
+/// work got, are the same for every order the files are handed in. Two
+/// files handed under one path are told apart by their text, and the
+/// least is read ([`ids::FILE_TWICE`]).
+///
+/// Sorting them is the reader's work, before the checker's meter is made:
+/// how many files there are is bounded by the bytes their paths take.
+fn in_path_order<'f>(files: &[(&'f str, &'f str)]) -> Vec<(usize, &'f str, &'f str)> {
+    let mut ordered: Vec<(usize, &str, &str)> = files.iter().enumerate().map(|(handed, (path, text))| (handed, *path, *text)).collect(); // unmetered: the reader's pass over the files handed in
+    fn stem(path: &str) -> &str {
+        path.strip_suffix(words::SOURCE_EXTENSION).unwrap_or(path)
+    }
+    ordered.sort_by(|a, b| (stem(a.1), a.1, a.2).cmp(&(stem(b.1), b.1, b.2))); // unmetered: the reader's, as above
+    ordered
+}
+
+/// The one refusal of a program whose checking spent its budget.
+fn out_of_work(sources: &[Source], root_file: usize, meter: &Meter) -> Refused {
+    let path = sources.get(root_file).map_or("", |source| source.path.as_str());
+    let refused = ids::alone(ids::LIMIT_WORK, path, WHOLE_FILE, out_of_work_message(meter), ids::LIMIT_WORK.remedy(), Stage::Checking);
+    Refused { ran_out: true, ..refused }
+}
+
+/// The refusal of [`out_of_work`], kept beside what the reader refused.
+fn out_of_work_raised(root_file: usize, meter: &Meter) -> Raised {
+    Raised::new(root_file, WHOLE_FILE, ids::LIMIT_WORK, out_of_work_message(meter), ids::LIMIT_WORK.remedy())
+}
+
+/// The work budget `meter` gives, and the bytes read that give it.
+pub(super) fn work_given(meter: &Meter) -> (u64, u64) {
+    let budget = meter.work().budget;
+    // Every byte read, a library read for its names among them.
+    (budget, budget.saturating_sub(WORK_FLOOR) / WORK_PER_BYTE)
+}
+
+fn out_of_work_message(meter: &Meter) -> String {
+    let (budget, bytes) = work_given(meter);
+    format!(
+        "checking this program needs more than the {budget} units of work its {} bytes give it: something in it grows as the product of two counts, such as calls of a function times its parameters, or route rows times the props of what they present",
+        bytes
+    )
+}
+
+/// Whether the checker can run on what was read: the root names a file
+/// handed in, that file was read, and which of its components is the
+/// program is known. The reader refuses a file as a whole
+/// ([`Source::unread`]) when it cannot read it line by line, and a root so
+/// refused is a program with nothing to check, as is a root the loader
+/// refused (its path past the longest, handed in twice, or a library's).
+/// A line the reader refused above the root file's first component or on
+/// its line, or in a root file with none, may have been the program's
+/// component ([`syn::Broken::component`]): then nothing is known of the
+/// program, and nothing is checked.
+fn checkable(sources: &[Source], root_file: Option<usize>) -> bool {
+    let Some(source) = root_file.and_then(|file| sources.get(file)) else { return true };
+    let first = source.file.declarations.iter().find_map(|declaration| match declaration { // unmetered: the root file's declarations, walked once
+        syn::Declaration::Component(component) => Some(component.span.start),
+        _ => None,
+    });
+    // In a root file with no component, any line refused at its top may
+    // have been the program's.
+    let unsure = source.file.broken.iter().any(|refused| first.is_none_or(|first| refused.component && refused.span.start.line <= first.line)); // unmetered: what the reader refused, which the reader bounds
+    !source.unread && !unsure
+}
+
+/// Whether `file` is a blank or comment-only starter with no code, uses,
+/// declarations, tests, takes, previews, people, routes, goals, or read errors.
+fn is_empty_starter(file: &syn::File) -> bool {
+    file.uses.is_empty()
+        && file.declarations.is_empty()
+        && file.broken.is_empty()
+        && file.tests.is_empty()
+        && file.takes.is_empty()
+        && file.previews.is_empty()
+        && file.people.is_empty()
+        && file.settings.is_empty()
+        && file.tables.is_empty()
+        && file.goals.is_empty()
+        && !file.unread
+}
+
+/// Builds an empty [`Checked`] program for an empty `main.pr` starter so a new
+/// Experience checks clean and opens an empty canvas without failing with
+/// `root.no_component` (Goal 2 Ask C1).
+fn empty_starter_checked(
+    sources: &[Source],
+    root_file: usize,
+    assets: &[crate::Asset<'_>],
+    drawings: &[crate::Drawing<'_>],
+    app_profile: bool,
+    bytes: usize,
+) -> Checked {
+    let files = sources
+        .iter() // unmetered: empty starter file list, bounded by handed-in files
+        .map(|info| out::SourceFile { path: info.path.to_string(), shipped: info.shipped, external: info.external, handed: info.handed })
+        .collect();
+    let root = out::ComponentDecl {
+        file: FileId(root_file),
+        span: Span::default(),
+        name: syn::Name { text: String::new(), span: Span::default() },
+        root: true,
+        transferable: None,
+        slot: None,
+        slot_fill: None,
+        slot_uses: Vec::new(),
+        props: Vec::new(),
+        states: Vec::new(),
+        derives: Vec::new(),
+        mutations: Vec::new(),
+        reads: Vec::new(),
+        value_order: Vec::new(),
+        actions: Vec::new(),
+        router: None,
+        hearings: Vec::new(),
+        tasks: Vec::new(),
+        view: Vec::new(),
+        host_tags: Vec::new(),
+        recording: None,
+        tests: Vec::new(),
+        animator: None,
+    };
+    Checked {
+        files,
+        root: ComponentId(0),
+        enums: Vec::new(),
+        sets: Vec::new(),
+        shapes: Vec::new(),
+        resources: Vec::new(),
+        externs: Vec::new(),
+        sends: Vec::new(),
+        functions: Vec::new(),
+        facts: Vec::new(),
+        fact_order: Vec::new(),
+        components: vec![root],
+        tokens: Vec::new(),
+        needs_server: false,
+        app_profile,
+        steps: Vec::new(),
+        call_tests: Vec::new(),
+        keyframes: Vec::new(),
+        previews: Vec::new(),
+        people: Vec::new(),
+        matched: Vec::new(),
+        media_steps: Vec::new(),
+        media_summary: Vec::new(),
+        media_only_steps: Vec::new(),
+        runtime_folder_pictures: Vec::new(),
+        runtime_folder_videos: Vec::new(),
+        runtime_video_poster_steps: std::collections::BTreeSet::new(),
+        goal: None,
+        assets: assets
+            .iter() // unmetered: caller-provided build inventory
+            .map(|asset| out::OwnedAsset { path: asset.path.to_owned(), kind: asset.kind, bytes: asset.bytes })
+            .collect(),
+        drawings: drawings
+            .iter() // unmetered: caller-provided build drawings
+            .map(|drawing| out::OwnedDrawing {
+                set: drawing.set.to_owned(),
+                name: drawing.name.to_owned(),
+                width: drawing.width,
+                height: drawing.height,
+                body: drawing.body.to_owned(),
+            })
+            .collect(),
+        bytes,
+    }
+}
+
+/// The refusals found, what is listed and what is counted decided by
+/// [`shown`], each listed one with its file's path: `root` for the one
+/// refusal of a program with no file at all. A refusal names its file by position until then, so
+/// however many refusals a long path has, it is copied at most
+/// [`MAX_REFUSALS`](crate::limits::MAX_REFUSALS) times. The work is linear in how many there are: at
+/// most one for each unit the checker charged, and the reader's, which
+/// the reader bounds.
+fn finish<'e>(
+    refusals: Vec<Raised>,
+    sources: &[Source],
+    files: &[(&str, &str)],
+    external_texts: &HashMap<String, &'e str>,
+    root: &str,
+    stage: Stage,
+) -> Refused {
+    // Each file's text, which judges the edits listed in it: a shipped
+    // library's own, an external library's own, or the text handed in.
+    let text = |file: usize| -> Option<&str> {
+        let source = sources.get(file)?;
+        if source.shipped {
+            library(&source.path)
+        } else if source.external {
+            external_texts.get(&source.path).copied()
+        } else {
+            files.get(source.handed).map(|(_, text)| *text)
+        }
+    };
+    shown(refusals, Vec::new(), |file| sources.get(file).map_or(root, |source| source.path.as_str()), text, stage)
+}
+
+/// A file as read.
+struct Source {
+    path: String,
+    shipped: bool,
+    /// Whether it is an external `.pr` declaration library module.
+    external: bool,
+    /// Whether it is a Luau drawing script (`.luau`), never read as `.pr`.
+    script: bool,
+    /// Whether it is a WGSL shader source (`.wgsl`), never read as `.pr`.
+    shader: bool,
+    /// Whether it is a test file, by its path's ending
+    /// ([`words::TEST_FILE_EXTENSION`]): one handed in, never a library.
+    test_file: bool,
+    /// Its place among the files handed in ([`out::SourceFile::handed`]).
+    handed: usize,
+    file: syn::File,
+    /// Its text, as handed in, and where each of its lines starts in it
+    /// ([`Checker::as_written`]): empty for a file refused as a whole.
+    text: String,
+    lines: Vec<usize>,
+    /// Whether the file was refused as a whole, so that nothing of it is
+    /// checked and every name another file brings in from it is broken:
+    /// its text is past the longest the reader reads, a line of it nests
+    /// past the deepest, its path is past the longest, or it is handed in
+    /// a second time or under the path of a shipped library. Its `file`
+    /// is empty.
+    unread: bool,
+    /// Where the reader refused text in it: the places of its refusals,
+    /// those that touch or overlap made one, in file order. A
+    /// declaration or block is incomplete when one of them lies within it
+    /// ([`Checker::incomplete`]).
+    refused: Vec<Span>,
+    /// The units of it that are incomplete ([`held`]), in file order:
+    /// nothing the checker would refuse inside one is said.
+    held: Vec<Span>,
+}
+
+impl Source {
+    fn is_library(&self) -> bool {
+        self.shipped || self.external
+    }
+}
+
+/// Returns the configured external package prefix that `path` sits beneath
+/// (`<prefix>/<module>`), if any.
+fn matching_external_prefix<'a>(path: &str, prefixes: &[&'a str]) -> Option<&'a str> {
+    let (first, _) = path.split_once('/')?;
+    prefixes.binary_search(&first).ok().and_then(|idx| prefixes.get(idx).copied())
+}
+
+/// Reads every file handed in, then every shipped or external library a `use`
+/// names, each once. Gives the files, a map from each path to its file, the
+/// normalized external module text table, and how many bytes were read, each
+/// file's path and text, which sets the checker's budget. A path handed in
+/// longer than [`MAX_PATH_BYTES`] is refused, and its file is not read.
+///
+/// Its loops are the reader's: one pass over each file and its `use`s,
+/// linear in the text and bounded by the reader's limits, before the
+/// checker's meter is made.
+fn load<'e>(
+    files: &[(usize, &str, &str)],
+    external: crate::ExternalPackages<'e>,
+    refusals: &mut Vec<Raised>,
+) -> (Vec<Source>, HashMap<String, usize>, HashMap<String, &'e str>, usize) {
+    let mut external_prefixes: Vec<&str> = external
+        .prefixes
+        .iter() // unmetered: configured external prefixes handed in by caller
+        .copied()
+        .filter(|prefix| crate::library::is_valid_package_prefix(prefix))
+        .collect();
+    let mut ordered_modules: Vec<(&str, &str, &'e str)> = external
+        .modules
+        .iter() // unmetered: configured external modules handed in by caller
+        .filter_map(|&(specifier, text)| {
+            let (prefix, rest) = specifier.split_once('/')?;
+            if rest.is_empty() || !crate::library::is_valid_package_prefix(prefix) {
+                return None;
+            }
+            Some((specifier, specifier, text))
+        })
+        .collect();
+    ordered_modules.sort_unstable(); // unmetered: deterministic order for configured external modules
+    let mut external_texts: HashMap<String, &'e str> = HashMap::new();
+    for &(stem, _, text) in &ordered_modules { // unmetered: deduplicating configured external modules
+        if let Some((prefix, _)) = stem.split_once('/') {
+            external_prefixes.push(prefix);
+        }
+        external_texts.entry(stem.to_string()).or_insert(text);
+    }
+    external_prefixes.sort_unstable(); // unmetered: deterministic order for configured external prefixes
+    external_prefixes.dedup();
+
+    let mut sources: Vec<Source> = Vec::new();
+    let mut paths: HashMap<String, usize> = HashMap::new();
+    // The paths handed in so far.
+    let mut handed: HashSet<String> = HashSet::new();
+    let mut bytes = 0usize;
+    let mut pending_reads: Vec<(usize, String, usize, &str, bool, bool, bool, Option<syn::Parsed>)> = Vec::new();
+    for &(handed_at, path, text) in files { // unmetered: the reader's pass over the files handed in
+        bytes = bytes.saturating_add(path.len()).saturating_add(text.len());
+        let long = path.len() > MAX_PATH_BYTES;
+        let is_script = path.ends_with(words::SCRIPT_EXTENSION);
+        let is_shader = path.ends_with(words::SHADER_EXTENSION);
+        let path = path.strip_suffix(words::SOURCE_EXTENSION).unwrap_or(path);
+        let file = pending_reads.len();
+        // Every `.pr` file handed in is what its path names, for the root and
+        // for a `use`, a file refused as a whole among them: the last one
+        // under a path in path order, so a path handed in twice names a
+        // file that is not read, and a library's path names the file
+        // handed in, never the library. `.luau` scripts and `.wgsl` shaders
+        // are looked up by `canvas`/`shader` rather than `use`.
+        if !is_script && !is_shader {
+            paths.insert(path.to_string(), file);
+        }
+        if long {
+            // Refused at the start of its file, which is not read.
+            let message = format!("a file's path is at most {MAX_PATH_BYTES} bytes, and this one is {} bytes", path.len());
+            refusals.push(Raised::new(file, WHOLE_FILE, ids::LIMIT_PATH_BYTES, message, ids::LIMIT_PATH_BYTES.remedy()));
+            pending_reads.push((file, path.to_string(), handed_at, text, true, is_script, is_shader, None));
+            continue;
+        }
+        if is_script || is_shader {
+            let mut unread = false;
+            if handed.contains(path) {
+                let message = format!("a file `{path}` is handed in twice");
+                refusals.push(Raised::new(file, WHOLE_FILE, ids::FILE_TWICE, message, ids::FILE_TWICE.remedy()));
+                unread = true;
+            }
+            handed.insert(path.to_string());
+            pending_reads.push((file, path.to_string(), handed_at, text, unread, is_script, is_shader, None));
+            continue;
+        }
+        let parsed = read(text);
+        let mut unread = parsed.file.unread;
+        if crate::library::is_reserved_library_path(path) {
+            let message = if path.starts_with(crate::library::NUX_NAMESPACE_PREFIX)
+                || path.starts_with(crate::library::NUXIE_NAMESPACE_PREFIX)
+            {
+                format!("`{path}` is under a reserved library namespace (`nux/` or `nuxie/`); give this file another path")
+            } else {
+                format!("`{path}` is the path of a library the compiler ships; give this file another")
+            };
+            refusals.push(Raised::new(file, WHOLE_FILE, ids::FILE_LIBRARY_PATH, message, ids::FILE_LIBRARY_PATH.remedy()));
+            unread = true;
+        } else if let Some(prefix) = matching_external_prefix(path, &external_prefixes) {
+            let message = format!("`{path}` is under the configured external library prefix `{prefix}/`; give this file another path");
+            refusals.push(Raised::new(file, WHOLE_FILE, ids::FILE_LIBRARY_PATH, message, ids::FILE_LIBRARY_PATH.remedy()));
+            unread = true;
+        } else if handed.contains(path) {
+            let message = format!("a file `{path}` is handed in twice");
+            refusals.push(Raised::new(file, WHOLE_FILE, ids::FILE_TWICE, message, ids::FILE_TWICE.remedy()));
+            unread = true;
+        }
+        handed.insert(path.to_string());
+        pending_reads.push((file, path.to_string(), handed_at, text, unread, false, false, Some(parsed)));
+    }
+    for (file, path, handed_at, text, unread, script, shader, parsed) in pending_reads { // unmetered: reader pass over handed-in files
+        if script || shader {
+            let (text, lines) = if unread { (String::new(), Vec::new()) } else { (text.to_string(), line_starts(text)) };
+            sources.push(Source { path, shipped: false, external: false, script, shader, test_file: false, handed: handed_at, file: syn::File::default(), text, lines, unread, refused: Vec::new(), held: Vec::new() });
+            continue;
+        }
+        let Some(parsed) = parsed else {
+            sources.push(Source { path: path.clone(), shipped: false, external: false, script: false, shader: false, test_file: words::is_test_file(&path), handed: handed_at, file: syn::File::default(), text: String::new(), lines: Vec::new(), unread: true, refused: Vec::new(), held: Vec::new() });
+            continue;
+        };
+        let refused = joined(&parsed);
+        refusals.extend(parsed.refusals.into_iter().map(|refused| from_reader(file, refused))); // unmetered: what the reader refused, which the reader bounds
+        let file = if unread { syn::File::default() } else { parsed.file };
+        let held = held(&file, &refused);
+        let (text, lines) = if unread { (String::new(), Vec::new()) } else { (text.to_string(), line_starts(text)) };
+        sources.push(Source { path: path.clone(), shipped: false, external: false, script: false, shader: false, test_file: words::is_test_file(&path), handed: handed_at, file, text, lines, unread, refused, held });
+    }
+    let mut next = 0;
+    while let Some(source) = sources.get(next) { // unmetered: one pass over the files read
+        let wanted: Vec<String> = source
+            .file
+            .uses
+            .iter() // unmetered: the file's own `use`s
+            .filter(|used| !paths.contains_key(&used.from.text))
+            .map(|used| used.from.text.clone())
+            .collect();
+        for path in wanted { // unmetered: the file's own `use`s
+            if paths.contains_key(&path) {
+                continue;
+            }
+            let (shipped, text) = if let Some(text) = library(&path) {
+                (true, text)
+            } else if let Some(&text) = external_texts.get(&path) {
+                (false, text)
+            } else {
+                continue;
+            };
+            let file = sources.len();
+            bytes = bytes.saturating_add(path.len()).saturating_add(text.len());
+            if !shipped && path.len() > MAX_PATH_BYTES {
+                let message = format!("a file's path is at most {MAX_PATH_BYTES} bytes, and this one is {} bytes", path.len());
+                refusals.push(Raised::new(file, WHOLE_FILE, ids::LIMIT_PATH_BYTES, message, ids::LIMIT_PATH_BYTES.remedy()));
+                paths.insert(path.clone(), file);
+                sources.push(Source { path, shipped: false, external: true, script: false, shader: false, test_file: false, handed: file, file: syn::File::default(), text: String::new(), lines: Vec::new(), unread: true, refused: Vec::new(), held: Vec::new() });
+                continue;
+            }
+            let parsed = read(text);
+            let unread = parsed.file.unread;
+            let refused = joined(&parsed);
+            refusals.extend(parsed.refusals.into_iter().map(|refused| from_reader(file, refused))); // unmetered: what the reader refused, which the reader bounds
+            paths.insert(path.clone(), file);
+            let parsed_file = if unread { syn::File::default() } else { parsed.file };
+            let held = held(&parsed_file, &refused);
+            let (stored_text, lines) = if unread { (String::new(), Vec::new()) } else { (text.to_string(), line_starts(text)) };
+            sources.push(Source { path, shipped, external: !shipped, script: false, shader: false, test_file: false, handed: file, file: parsed_file, text: stored_text, lines, unread, refused, held });
+        }
+        next = next.saturating_add(1);
+    }
+    // The built-in `Failure` and `FailureCode`, in reach in every file
+    // without a `use` ([`Checker::bring_in`]). No path names it, and its
+    // bytes are the compiler's, not the program's.
+    let file = sources.len();
+    let parsed = read(BUILT_IN);
+    let refused = joined(&parsed);
+    refusals.extend(parsed.refusals.into_iter().map(|refused| from_reader(file, refused))); // unmetered: a fixed text
+    let held = held(&parsed.file, &refused);
+    sources.push(Source {
+        path: BUILT_IN_PATH.to_string(),
+        shipped: true,
+        external: false,
+        script: false,
+        shader: false,
+        test_file: false,
+        handed: file,
+        file: parsed.file,
+        text: BUILT_IN.to_string(),
+        lines: line_starts(BUILT_IN),
+        unread: false,
+        refused,
+        held,
+    });
+    (sources, paths, external_texts, bytes)
+}
+
+/// Where the built-in declarations are, as a shipped library's path: no
+/// `use` reaches it, as every file has them in reach already.
+const BUILT_IN_PATH: &str = "nux/built_in";
+
+/// What every file has in reach without a `use`: why a send into a
+/// mutation brought no answer, as `failure(bought)` gives it, its code one
+/// of [`words::FAILURE_CODES`].
+pub const BUILT_IN: &str = "\
+shape Failure
+  code: enum<\"offline\", \"timeout\", \"refused\", \"shape\", \"error\">
+  reason: string
+  message: string
+";
+
+/// Where each line of `text` starts in it, the first at 0.
+fn line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at.saturating_add(1))).collect() // unmetered: the reader's pass over the files handed in
+}
+
+/// Where the reader refused text in a file: the places of its refusals,
+/// the end of each block a refused line below it may belong to
+/// ([`syn::File::left`]), as an empty place, and the members of a
+/// component that a refused line among them may have taken as a
+/// component's own, in file order, with those that touch or overlap made
+/// one.
+fn joined(parsed: &crate::syntax::Parsed) -> Vec<Span> {
+    let mut places: Vec<Span> = parsed.refusals.iter().map(|refused| refused.at).collect(); // unmetered: what the reader refused, which the reader bounds
+    places.extend(parsed.file.left.iter().map(|&end| Span::new(end, end))); // unmetered: as above
+    // What a refused line among a component's members that may have been
+    // a component's own line covers ([`syn::Broken::component`]): the
+    // members below it may be that component's.
+    for declaration in &parsed.file.declarations { // unmetered: as above
+        if let syn::Declaration::Component(component) = declaration {
+            places.extend(component.broken.iter().filter(|broken| broken.component).map(|broken| broken.span)); // unmetered: as above
+        }
+    }
+    places.sort_unstable_by_key(|at| (at.start, at.end)); // unmetered: as above
+    let mut joined: Vec<Span> = Vec::new();
+    for at in places { // unmetered: what the reader refused, which the reader bounds
+        match joined.last_mut() {
+            Some(last) if at.start <= last.end => last.end = last.end.max(at.end),
+            _ => joined.push(at),
+        }
+    }
+    joined
+}
+
+/// Whether a place the reader refused lies within `span`, or touches it:
+/// the one mark of a declaration or block that is incomplete
+/// ([`Checker::incomplete`]). A search of `refused`, which is in order.
+fn touches(refused: &[Span], span: Span) -> bool {
+    let at = refused.partition_point(|line| line.end < span.start);
+    refused.get(at).is_some_and(|line| line.start <= span.end)
+}
+
+/// The units of a file the reader refused a line of, or that a refused
+/// line may have belonged to ([`syn::File::left`]), in file order. A unit
+/// is the smallest of a component's member (a test among them) and a
+/// declaration at the top of the file other than a component. Whatever
+/// the checker would refuse inside one is not said: the line refused may
+/// be what it lacks, or what it has twice, and is refused already. The
+/// declarations and members are walked once, each with one search of
+/// `refused`, and only when the reader refused something.
+fn held(file: &syn::File, refused: &[Span]) -> Vec<Span> {
+    if refused.is_empty() {
+        return Vec::new();
+    }
+    let mut held = Vec::new();
+    for declaration in &file.declarations { // unmetered: the reader's declarations, walked once before the meter is made
+        let syn::Declaration::Component(component) = declaration else {
+            held.push(declaration.span());
+            continue;
+        };
+        held.extend(component.members.iter().map(syn::Member::span)); // unmetered: as above
+    }
+    held.extend(file.previews.iter().map(|preview| preview.span)); // unmetered: as above
+    held.extend(file.people.iter().map(|person| person.span)); // unmetered: as above
+    held.extend(file.takes.iter().map(|take| take.span)); // unmetered: as above
+    held.sort_unstable_by_key(|span| (span.start, span.end)); // unmetered: as above
+    held.retain(|unit| touches(refused, *unit));
+    held
+}
+
+/// Whether the place `at` in `file` says nothing: it lies inside text the
+/// reader refused, so that a refusal there would refuse that text again,
+/// or inside a unit the reader left incomplete ([`held`]). A refusal about
+/// a whole file, whose place is empty, is never held.
+fn silent(refused: &[Span], held: &[Span], at: Span) -> bool {
+    let inside = |spans: &[Span], whole: bool| {
+        let before = spans.partition_point(|line| line.start <= at.start);
+        before.checked_sub(1).and_then(|last| spans.get(last)).is_some_and(|line| if whole { at.end <= line.end } else { at.start <= line.end })
+    };
+    at.start != at.end && (inside(refused, true) || inside(held, false))
+}
+
+/// What the reader refused in `file`, as the checker keeps it, with the
+/// reader's kind. Every id the reader gives is a kind's
+/// ([`ids::READ`]), so the fallback is never taken.
+fn from_reader(file: usize, refused: syn::Refused) -> Raised {
+    let kind = ids::kind_of(refused.id).unwrap_or(ids::SYNTAX_UNEXPECTED);
+    Raised { write: refused.write, ..Raised::new(file, refused.at, kind, refused.message, refused.fix) }
+}
+
+/// What a name at the top of a file, or brought in by `use`, denotes. Each
+/// is a position in the checker's table of that kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Item {
+    Shape(usize),
+    Resource(usize),
+    Extern(usize),
+    Send(usize),
+    Function(usize),
+    Fact(usize),
+    Component(usize),
+    Style(usize),
+    /// An `event`, which the root hears on an `on` line.
+    Event(usize),
+    /// A tag a library declares, which a view writes as an element.
+    Tag(usize),
+    /// A name whose declaration or `use` was refused. Reading it refuses
+    /// nothing more.
+    Broken,
+}
+
+/// What a declaration at the top of a file is, as far as any place's
+/// taking it goes: its kind, and for a send whether it has an answer
+/// type. Every place that takes such declarations takes them by class
+/// ([`near::takes_class`], [`Allow::takes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Shape,
+    Resource,
+    /// A send with an answer type, sent into a mutation.
+    Extern,
+    /// A send with no answer type, written as a line.
+    Send,
+    /// A source, which a resource of the root asks.
+    Source,
+    Function,
+    Fact,
+    Component,
+    Style,
+    Event,
+    /// A tag of the view a library declares.
+    Tag,
+}
+
+/// Every class, each at its own position.
+const CLASSES: [Class; 11] = [
+    Class::Shape,
+    Class::Resource,
+    Class::Extern,
+    Class::Send,
+    Class::Source,
+    Class::Function,
+    Class::Fact,
+    Class::Component,
+    Class::Style,
+    Class::Event,
+    Class::Tag,
+];
+
+/// The class of a declaration at the top of a file, read from its syntax:
+/// what [`Checker::class`] gives for it once it is declared. A `theme`
+/// and a `font` declare no name, and have none: a font's name is quoted
+/// text, which only a `font-family` names.
+fn declared_class(declaration: &syn::Declaration) -> Option<Class> {
+    Some(match declaration {
+        syn::Declaration::Component(_) => Class::Component,
+        syn::Declaration::Shape(_) => Class::Shape,
+        syn::Declaration::Resource(_) => Class::Resource,
+        syn::Declaration::Send(send) => send_class(send),
+        syn::Declaration::Function(_) => Class::Function,
+        syn::Declaration::Derive(_) => Class::Fact,
+        syn::Declaration::Style(_) => Class::Style,
+        syn::Declaration::Event(_) => Class::Event,
+        syn::Declaration::Tag(_) => Class::Tag,
+        syn::Declaration::Theme(_) | syn::Declaration::Font(_) | syn::Declaration::Keyframes(_) => return None,
+    })
+}
+
+/// A send's class: one with an answer type is sent into a mutation. A
+/// source is asked by a resource.
+fn send_class(send: &syn::Send) -> Class {
+    if send.source {
+        Class::Source
+    } else if send.answer.is_some() {
+        Class::Extern
+    } else {
+        Class::Send
+    }
+}
+
+/// What a declaration of `class` is, for a refusal that names it: "a
+/// component".
+fn denotes_class(class: Class) -> &'static str {
+    match class {
+        Class::Shape => "a shape",
+        Class::Resource => "a resource",
+        Class::Extern => "a send with an answer type",
+        Class::Send => "a send with no answer type",
+        Class::Source => "a `source`",
+        Class::Function => "a function",
+        Class::Fact => "a fact",
+        Class::Component => "a component",
+        Class::Style => "a style",
+        Class::Event => "an event",
+        Class::Tag => "a tag",
+    }
+}
+
+/// What a name declared in a component denotes, by position among the
+/// component's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Member {
+    Prop(usize),
+    State(usize),
+    Derive(usize),
+    Action(usize),
+    /// A task of the root, by position among its tasks.
+    Task(usize),
+    /// A `mutation` of the root, by position among its mutations.
+    Mutation(usize),
+    /// A `resource` of the root that asks a source, by position among
+    /// them.
+    Read(usize),
+}
+
+struct FileInfo<'a> {
+    path: &'a str,
+    shipped: bool,
+    /// An external `.pr` declaration library module.
+    external: bool,
+    /// A Luau drawing script (`.luau`), never read as `.pr`.
+    script: bool,
+    /// A WGSL shader source (`.wgsl`), never read as `.pr`.
+    shader: bool,
+    /// A test file ([`Source::test_file`]).
+    test_file: bool,
+    handed: usize,
+    /// Refused as a whole by the reader ([`Source::unread`]).
+    unread: bool,
+    /// Where the reader refused text in it ([`Source::refused`]).
+    refused: &'a [Span],
+    /// Its units the reader left incomplete ([`Source::held`]).
+    held: &'a [Span],
+    /// Whether a line the reader refused at its top may have declared a
+    /// name it did not read ([`syn::Broken::more`]).
+    lost: bool,
+    /// Whether it brings in a name that is broken where it is declared, or
+    /// from a file the reader refused as a whole.
+    brings_broken: bool,
+    syntax: &'a syn::File,
+    /// Its text and where each line starts ([`Source::text`]).
+    text: &'a str,
+    lines: &'a [usize],
+    /// The file's own declarations.
+    declared: HashMap<&'a str, Item>,
+    /// Its components, in the order written.
+    components: Vec<usize>,
+    /// Its own declarations and what its `use`s bring in.
+    scope: HashMap<&'a str, Item>,
+}
+
+impl FileInfo<'_> {
+    fn is_library(&self) -> bool {
+        self.shipped || self.external
+    }
+}
+
+/// A list of an enum's values written in place, `enum<"a", "b">`: its
+/// members in the order written, and its set. The same members in the
+/// same order are one list wherever they are written
+/// ([`Checker::enumeration`]).
+struct EnumInfo {
+    members: Vec<String>,
+    set: usize,
+}
+
+/// A set of an enum's values: its members, a value being its position, and
+/// each member's position by its text. Every list of the same members, in
+/// whatever order, is of one set; its order is the first list of it met
+/// ([`Checker::enumeration`]), and is the checker's own: the plan holds a
+/// value as its word.
+struct SetInfo {
+    members: Vec<String>,
+    values: HashMap<String, usize>,
+}
+
+struct ShapeInfo<'a> {
+    file: usize,
+    syntax: &'a syn::Shape,
+    label: Option<String>,
+    fields: Vec<FieldDecl>,
+    by_name: HashMap<&'a str, usize>,
+}
+
+struct ResourceInfo<'a> {
+    file: usize,
+    syntax: &'a syn::Resource,
+    /// The side whose host hands it in: the one written, or `client`
+    /// ([`Checker::resource_place`]).
+    side: Side,
+    /// `None` when its type was refused.
+    ty: Option<Ty>,
+}
+
+/// The parameters of a function or a send.
+struct Signature<'a> {
+    parameters: Vec<FieldDecl>,
+    /// Each parameter's name as its declaration writes it, by the same
+    /// position: what a value that misses its type names as the
+    /// declaration ([`expected::Expected::declared`]).
+    written: Vec<&'a syn::Name>,
+    by_name: HashMap<&'a str, usize>,
+    /// How many parameters a call must give: those that are not optional.
+    required: usize,    /// Whether a parameter takes a shape each call states (`Ty::Stated`).
+    stated: bool,
+}
+
+/// Whether a declaration's parameters may leave out their types: only a
+/// `source` or `send` line the host answers, with no steps beneath it,
+/// whose calls each state the shape the value has. Anywhere else a type
+/// left out is refused (`parameter.type_missing`), written from where the
+/// declaration starts.
+#[derive(Clone, Copy)]
+enum Untyped {
+    Stated,
+    Refused(Pos),
+}
+
+impl Untyped {
+    /// A `source` or `send` line: stated with no steps beneath it.
+    fn of_send(send: &syn::Send) -> Untyped {
+        if send.body.is_some() { Untyped::Refused(send.span.start) } else { Untyped::Stated }
+    }
+}
+
+/// A send with an answer type.
+struct ExternInfo<'a> {
+    file: usize,
+    syntax: &'a syn::Send,
+    signature: Signature<'a>,
+    place: Side,
+    /// The type of its answer, once resolved: [`poison`] until then, and
+    /// where it is refused; none for a source that leaves it to each read
+    /// of it to say.
+    answer: Option<Ty>,
+    /// Declared with `source`: a resource asks it, and nothing sends it.
+    source: bool,
+    /// The shapes its calls hand its parameters with no type.
+    handed: out::Handed,
+}
+
+/// An `event`, which the root hears on an `on` line.
+struct EventInfo<'a> {
+    file: usize,
+    syntax: &'a syn::Event,
+    /// Its values, as parameters: what a test's `event` step gives by
+    /// name.
+    signature: Signature<'a>,
+    place: Side,
+}
+
+/// A send with no answer type.
+struct SendInfo<'a> {
+    file: usize,
+    syntax: &'a syn::Send,
+    signature: Signature<'a>,
+    place: Side,
+    /// The shapes its calls hand its parameters with no type.
+    handed: out::Handed,
+}
+
+struct FunctionInfo<'a> {
+    file: usize,
+    syntax: &'a syn::Function,
+    signature: Signature<'a>,
+    returns: Ty,
+    body: Option<out::Expr>,
+}
+
+/// A derive of the root, a fact or a function body, by position: what the
+/// walk of [`Checker::prepared`] follows from one value into another. A
+/// resource of the root that asks a source, by position, is followed into
+/// its arguments and its `when` only by [`Checker::reads_unsaved`]. What a
+/// view's `match` matched, by the id of its case name, is followed from a
+/// read of that name ([`Checker::matched_subject`]); what a `match` in the
+/// value walked matched is lent to its case names by the id, by a walk
+/// that reads it only where they are read ([`Checker::lend_matched`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Walked {
+    Derive(usize),
+    Fact(usize),
+    Function(usize),
+    Read(usize),
+    Matched(usize),
+}
+
+/// What a walk through [`Checker::settled`] has found so far: what each
+/// derive of the root, fact and function body it has settled reads (for
+/// [`Checker::prepared`], whether it reads the person's device; for
+/// [`Checker::reads_phone_fact`], what only the person's device knows
+/// that it reads), so each is settled once however many read it; what
+/// the walk of a `match` in a value lent its case names
+/// ([`Checker::lend_matched`]); the
+/// ones being settled now, which read [`Settles::LOOPING`] to anything
+/// that reads them meanwhile; and each one the value being walked read
+/// that is neither, which the walk settles next, from a list of its own,
+/// never by calling itself.
+#[derive(Default)]
+pub(super) struct Prepared<V = bool> {
+    known: HashMap<Walked, V>,
+    settling: HashSet<Walked>,
+    wanted: Vec<Walked>,
+}
+
+/// What one walk through [`Checker::settled`] finds for a value.
+pub(super) trait Settles: Clone {
+    /// What one being settled reads to anything that reads it meanwhile:
+    /// the checker refuses that loop elsewhere.
+    const LOOPING: Self;
+    /// What a derive, fact or function with no body, or a refused one,
+    /// reads.
+    const BODILESS: Self;
+    /// What one not settled yet reads for now, while it waits its turn.
+    const NOTHING: Self;
+    /// Whether this is found, so what reads it is settled at once.
+    fn found(&self) -> bool;
+}
+
+/// Whether a value reads something that can change on the person's
+/// device ([`Checker::reads_device`]). What is not known reads it.
+impl Settles for bool {
+    const LOOPING: Self = true;
+    const BODILESS: Self = true;
+    const NOTHING: Self = false;
+    fn found(&self) -> bool {
+        *self
+    }
+}
+
+/// The first thing only the person's device knows that a value reads
+/// ([`Checker::reads_phone_fact`]). What is not known reads none: a
+/// refused value is refused already.
+impl Settles for Option<PhoneRead> {
+    const LOOPING: Self = None;
+    const BODILESS: Self = None;
+    const NOTHING: Self = None;
+    fn found(&self) -> bool {
+        self.is_some()
+    }
+}
+
+/// Whether a value reads something other than state
+/// ([`Checker::reads_outside`]): what a side knows with no Experience
+/// open. What is not known reads it: a refused value is refused already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Outside(pub bool);
+
+impl Settles for Outside {
+    const LOOPING: Self = Outside(false);
+    const BODILESS: Self = Outside(true);
+    const NOTHING: Self = Outside(false);
+    fn found(&self) -> bool {
+        self.0
+    }
+}
+
+/// Whether a value reads a fact as it is ([`Checker::reads_bare_fact`]):
+/// what [`Outside`] finds, with what `since` is handed left out. What is
+/// not known reads one, as for [`Outside`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Bare(pub bool);
+
+impl Settles for Bare {
+    const LOOPING: Self = Bare(false);
+    const BODILESS: Self = Bare(true);
+    const NOTHING: Self = Bare(false);
+    fn found(&self) -> bool {
+        self.0
+    }
+}
+
+/// Whether a value changes a router so it may show a component that was
+/// not showing ([`Checker::grows_router`]). What is not known does not: a
+/// refused value is refused already.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Grows(pub bool);
+
+impl Settles for Grows {
+    const LOOPING: Self = Grows(false);
+    const BODILESS: Self = Grows(false);
+    const NOTHING: Self = Grows(false);
+    fn found(&self) -> bool {
+        self.0
+    }
+}
+
+/// Whether a value reads the clock, `since` of anything
+/// (`reads_clock` in `check::flow`). What is not known reads none: it is
+/// kept as written, and the machine reads it as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Clock(pub bool);
+
+impl Settles for Clock {
+    const LOOPING: Self = Clock(false);
+    const BODILESS: Self = Clock(false);
+    const NOTHING: Self = Clock(false);
+    fn found(&self) -> bool {
+        self.0
+    }
+}
+
+/// The two readings of one walk ([`Checker::outside_read`]): whether what
+/// `since` is handed counts, and the answer made from a yes or no.
+trait Reading: Settles {
+    /// Whether what `since` is handed is read.
+    const SINCE: bool;
+    fn of(found: bool) -> Self;
+}
+
+impl Reading for Outside {
+    const SINCE: bool = true;
+    fn of(found: bool) -> Self {
+        Outside(found)
+    }
+}
+
+impl Reading for Bare {
+    const SINCE: bool = false;
+    fn of(found: bool) -> Self {
+        Bare(found)
+    }
+}
+
+/// The first state of the root that may not be saved which a value reads
+/// ([`Checker::reads_unsaved`]). What is not known reads none: a refused
+/// value is refused already.
+impl Settles for Option<UnsavedRead> {
+    const LOOPING: Self = None;
+    const BODILESS: Self = None;
+    const NOTHING: Self = None;
+    fn found(&self) -> bool {
+        self.is_some()
+    }
+}
+
+/// A read of a state of the root that may not be saved
+/// ([`Checker::unsaveable`]), by a value whose reads are saved
+/// ([`Checker::reads_unsaved`]): the state, where the value walked reads
+/// it (the read of the derive or resource it reads it through, or the read
+/// itself), and, when it reads the state only through one field of the
+/// state's shape, that field by position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UnsavedRead {
+    pub state: usize,
+    pub at: Span,
+    pub field: Option<usize>,
+}
+
+/// Something only the person's device knows, which the server is never
+/// told: a `resource client`, or a
+/// read of a component (`resource annual = product(…)`) that asks a
+/// `source client`, by the component and the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PhoneFact {
+    Resource(usize),
+    Read(usize, usize),
+}
+
+/// A read of what only the person's device knows ([`Checker::reads_phone_fact`]):
+/// what it reads, however far down, and where the value walked reads it,
+/// the read of the derive, fact or function it reads it through, or the
+/// read itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PhoneRead {
+    pub fact: PhoneFact,
+    pub at: Span,
+}
+
+struct FactInfo<'a> {
+    file: usize,
+    syntax: &'a syn::Derive,
+    /// `None` until typed, and while it is read inside its own loop.
+    ty: Option<Ty>,
+    value: Option<out::Expr>,
+    server: bool,
+}
+
+struct ComponentInfo<'a> {
+    file: usize,
+    syntax: &'a syn::Component,
+    root: bool,
+    members: HashMap<&'a str, Member>,
+    /// The names of its members whose lines the reader refused, where no
+    /// member it read is named so ([`syn::Broken`]).
+    broken: HashSet<&'a str>,
+    /// Whether a member line the reader refused may have declared a name
+    /// it did not read.
+    lost: bool,
+    prop_syntax: Vec<&'a syn::Field>,
+    props: Vec<FieldDecl>,
+    /// The word `props` that declares them, for a refusal that lists them.
+    props_span: Option<Span>,
+    /// Where it declares `slot`, when it accepts child elements from its use sites.
+    slot: Option<Span>,
+    state_syntax: Vec<&'a syn::State>,
+    /// What each state was written with, when it was: `state x: T = …`.
+    state_declared: Vec<Option<Ty>>,
+    state_types: Vec<Option<Ty>>,
+    state_values: Vec<Option<out::Expr>>,
+    derive_syntax: Vec<&'a syn::Derive>,
+    derive_types: Vec<Option<Ty>>,
+    derive_values: Vec<Option<out::Expr>>,
+    derive_server: Vec<bool>,
+    value_order: Vec<out::Value>,
+    action_syntax: Vec<&'a syn::Action>,
+    receives: Vec<Vec<FieldDecl>>,
+    actions: Vec<flow::ActionWork>,
+    /// The component each route of the table shows, by the row of the
+    /// root's view that shows it: `None` when it was refused.
+    route_components: Vec<Option<usize>>,
+    /// Its `on` lines, as written.
+    hearing_syntax: Vec<&'a syn::Hearing>,
+    /// Each `on` line that checked, the event it hears, by position in
+    /// the checker's table, and its action as written: what a test's
+    /// `event` step finds, and where `event.away` points.
+    hearings: Vec<(out::HearingDecl, usize, Span)>,
+    task_syntax: Vec<&'a syn::Task>,
+    tasks: Vec<out::TaskDecl>,
+    /// For each of `tasks`, by the same position, what only the person's
+    /// device knows that its `when` or key reads, and whether its `when`
+    /// reads it: what `task.here` and `task.device_timer` name.
+    task_phone: Vec<Option<(PhoneRead, bool)>>,
+    mutation_syntax: Vec<&'a syn::Mutation>,
+    mutations: Vec<out::MutationDecl>,
+    /// Its resources that ask a source, as written.
+    read_syntax: Vec<&'a syn::Asked>,
+    /// The source each asks, once resolved: `None` where it was refused.
+    read_sources: Vec<Option<usize>>,
+    /// The type each reads as, its source's answer: [`poison`] where it
+    /// was refused.
+    read_types: Vec<Ty>,
+    /// Whether each resource's `when` or arguments read something only
+    /// the server works out, as [`Self::derive_server`] for a derive:
+    /// what reads the resource reads that too.
+    read_server: Vec<bool>,
+    /// Whether each resource's `when` and arguments are checked, and what
+    /// they were checked as: `None` where they were refused.
+    read_checked: Vec<bool>,
+    read_decls: Vec<Option<out::ReadDecl>>,
+    reads: Vec<out::ReadDecl>,
+    view_syntax: Option<&'a [syn::Node]>,
+    view: Vec<out::ViewNode>,
+    /// The root's router, in a table program, once its view is checked.
+    router: Option<out::RouterDecl>,
+    /// Every `id` in its view, and where it is, once the view is checked
+    /// ([`headings::IdPlace`]).
+    ids: HashMap<&'a str, headings::IdPlace>,
+    tests: Vec<out::TestDecl>,
+    /// Its `animator`, as written: the first, a second refused
+    /// (`animator.twice`).
+    animator_syntax: Option<&'a syn::Animator>,
+    /// Its `animator`, once checked ([`animator`]).
+    animator: Option<out::AnimatorDecl>,
+    /// Tags a library declares with `host=`, written in its view.
+    host_tags: Vec<out::HostTagDecl>,
+    /// Whether this non-root component's `view` syntax writes a
+    /// `recording-device` element anywhere beneath it, known before its
+    /// members are walked.
+    recording_syntax: bool,
+    /// Internal metadata parallel to `host_tags` (tag declaration index and
+    /// view-tree steps of the enclosing element).
+    host_tag_meta: Vec<tags::HostTagMeta>,
+    /// Recording metadata when this component is a valid recording.
+    recording: Option<out::RecordingInfo>,
+}
+
+/// A `style`, and its look once worked out ([`look`]).
+struct StyleInfo<'a> {
+    file: usize,
+    syntax: &'a syn::Style,
+    /// Each property once, with its value: those of the style it starts
+    /// from first, then its own, each of its own replacing the one of the
+    /// same name; a `padding` or `margin` as its four sides. Empty until
+    /// worked out, and for a style that starts from itself.
+    look: Vec<look::Row<'a>>,
+    /// The same for its `:disabled` part.
+    disabled: Vec<look::Row<'a>>,
+    /// The same for its `:checked` part.
+    checked: Vec<look::Row<'a>>,
+    /// The same for its `:active` part, mapped to its `LayoutCssStyle` keys.
+    active: Vec<look::Row<'a>>,
+    /// The same for its `:hover` part (`profile = "app"` only).
+    hover: Vec<look::Row<'a>>,
+    /// The same for its `:focus-visible` part (`profile = "app"` only).
+    focus_visible: Vec<look::Row<'a>>,
+    /// The style it starts from, once worked out: none for a style that
+    /// starts from itself.
+    base: Option<usize>,
+    /// Whether an element takes it, itself or through a style that starts
+    /// from it.
+    taken: Cell<bool>,
+    /// Whether an `input` with a `placeholder=` takes it so: its
+    /// `::placeholder` colors something (`placeholder.unused`).
+    hinted: Cell<bool>,
+}
+
+/// A token of the theme.
+struct TokenInfo<'a> {
+    syntax: &'a syn::ThemeToken,
+}
+
+/// A font, declared with `font` in any file and known in every file of
+/// the Experience ([`look`]).
+struct FontInfo<'a> {
+    file: usize,
+    syntax: &'a syn::Font,
+    /// Its faces, the lightest first. Empty when the reader refused a line
+    /// of it or the checker refused a file of it: nothing draws in it, and
+    /// a text that names it is not refused again.
+    faces: Vec<look::Face<'a>>,
+}
+
+pub(crate) struct Checker<'a> {
+    files: Vec<FileInfo<'a>>,
+    enums: Vec<EnumInfo>,
+    /// Each enum written in place, by its members in order
+    /// ([`Self::enumeration`]).
+    interned: HashMap<Vec<String>, usize>,
+    sets: Vec<SetInfo>,
+    /// Each set, by a key the same for every order of its members
+    /// ([`set_key`]): the sets that share it.
+    set_of: HashMap<u64, Vec<usize>>,
+    shapes: Vec<ShapeInfo<'a>>,
+    /// Whether each shape holds an entry of the stack, in a field or in a
+    /// shape a field holds, however deep; empty until the shapes are
+    /// resolved ([`Self::shape_entries`]).
+    shape_entries: Vec<bool>,
+    /// How deep each shape's deepest value is ([`types::depth`]); empty
+    /// until the shapes are resolved ([`Self::shape_depths`]), and 1 for a
+    /// shape refused for its depth, so what holds it is not refused again.
+    shape_depths: Vec<u32>,
+    resources: Vec<ResourceInfo<'a>>,
+    externs: Vec<ExternInfo<'a>>,
+    sends: Vec<SendInfo<'a>>,
+    events: Vec<EventInfo<'a>>,
+    functions: Vec<FunctionInfo<'a>>,
+    facts: Vec<FactInfo<'a>>,
+    fact_order: Vec<usize>,
+    components: Vec<ComponentInfo<'a>>,
+    styles: Vec<StyleInfo<'a>>,
+    /// The tags the libraries a `use` reaches declare, in the order
+    /// declared ([`tags`]).
+    tags: Vec<tags::TagInfo<'a>>,
+    /// The tags of a view waiting for the whole view to be checked, to go
+    /// with the element each names ([`Checker::place_tags`]).
+    placed_tags: Vec<tags::Placed<'a>>,
+    /// `shader-effect` tags written with `target="id"`, waiting to attach to
+    /// their target element in [`Checker::place_tags`].
+    placed_shader_effects: Vec<tags::PlacedShaderEffect<'a>>,
+    /// `shader-paint` tags written with `target="id"`, waiting to attach to
+    /// their target element in [`Checker::place_tags`].
+    placed_shader_paints: Vec<tags::PlacedShaderPaint<'a>>,
+    /// `shader-effect` tags nested directly inside the current parent element.
+    child_shader_effects: Vec<out::ShaderEffect>,
+    /// `shader-paint` tag nested directly inside the current parent element.
+    child_shader_paint: Option<out::ShaderPaint>,
+    /// Nesting depth inside conditional `if` / `match` view arms.
+    in_conditional_branch: u32,
+    /// Conditional branch depth at which the current `view_holder` element was entered.
+    holder_branch_depth: u32,
+    /// Host-tag attributes of type `id` waiting for the whole view to be
+    /// checked ([`Checker::place_tags`]).
+    placed_host_ids: Vec<tags::PlacedHostId<'a>>,
+    /// Host-tag attributes of type `element-id` waiting for every route's
+    /// view to be checked ([`Checker::check_host_element_ids`]).
+    pending_host_targets: Vec<tags::PendingElementId<'a>>,
+    /// The tag of the element whose lines a view is being read beneath,
+    /// none at the top of a view: where a library's tag stands.
+    view_holder: Option<&'a str>,
+    /// Enclosing elements while walking a view, outermost first, for
+    /// recording where each host tag stands.
+    view_parents: Vec<out::HostTagParent>,
+    /// View-tree steps (`headings::Step`) to the enclosing element while
+    /// walking a view, so headings can check whether a host tag is beneath a
+    /// player.
+    view_steps: Vec<headings::Step>,
+    /// Child position among siblings while walking a view.
+    view_child_index: usize,
+    /// The tokens of the program's one `theme`, in the order written.
+    tokens: Vec<TokenInfo<'a>>,
+    token_names: HashMap<&'a str, usize>,
+    /// The file and the word of the first `theme`, which every other is
+    /// refused beside.
+    theme: Option<(usize, Span)>,
+    /// The Experience's fonts, in the order declared, and each by its
+    /// name as written: one declared alike in two files is one.
+    fonts: Vec<FontInfo<'a>>,
+    font_names: HashMap<&'a str, usize>,
+    /// The Experience's `keyframes` blocks, in the order declared, and
+    /// each by its name: one name in any file names it ([`motion`]).
+    keyframes: Vec<motion::KeyframesInfo<'a>>,
+    keyframes_names: HashMap<&'a str, usize>,
+    /// Headings (`(keyframes_index, heading_index)`) whose frame keys were
+    /// deferred during `keyframes_blocks` because their block and `id` may
+    /// target a host-read tag; undeferred before any element or SVG part
+    /// inspects them, with any remaining non-host headings resolved in
+    /// `headings()`.
+    deferred_headings: Vec<(usize, usize)>,
+    /// Deferred headings whose element-heading resolution raised refusals, so
+    /// later consumers do not double-check a broken heading.
+    deferred_failed: HashSet<(usize, usize)>,
+    /// How many sides of a view's `if` or cases of its `match` hold the
+    /// element being checked: an animation that plays once is refused
+    /// there (`animation.in_if`).
+    in_side: usize,
+    /// While a paragraph's lines are checked: the looks of the paragraph
+    /// each of its runs takes where it gives none of its own
+    /// ([`crate::checked::ElementDecl::run`]).
+    paragraph: Option<Vec<out::AttributeDecl>>,
+    /// The paragraph's looks, handed to the next element checked when it
+    /// is one of its runs, and taken by it as it starts.
+    run_of: Option<Vec<out::AttributeDecl>>,
+    /// How many `animation=` have been read: the next one's clock
+    /// ([`crate::checked::Animation::clock`]).
+    clocks: usize,
+    /// Whether the value of the look being read is a frame's, which is one
+    /// value when the file compiles ([`Checker::varies`]): an edit to it is
+    /// offered only when what it writes is ([`Checker::look_edit`]).
+    in_frame: bool,
+    /// Whether the reading of the look under way offers no edit: a trial
+    /// reading, which reads back what an edit would write
+    /// ([`Checker::reads_back`]), or the reading of text worked out, where
+    /// nothing is written to edit. While it is set the reader builds no
+    /// edit and reads none back, so no reading starts another.
+    edits_off: bool,
+    root: usize,
+    needs_server: bool,
+    /// Whether the standalone compile-time gate (`--standalone` /
+    /// `platform = "standalone"`) is active for this check.
+    pub(super) standalone: bool,
+    /// Whether `profile = "app"` extensions are enabled for this check.
+    pub(super) app_profile: bool,
+    /// Registered custom host module tags from `nux.toml` `[modules]`
+    /// (always empty when `app_profile` is `false`), indexed once for O(1) lookup.
+    pub(super) host_modules: HashSet<&'a str>,
+    refusals: Vec<Raised>,
+    /// The `limit.work` refusal that names what spent the work, where the
+    /// place that spent it knows (a drawing's dashes, [`svg`]): said in
+    /// place of the general one, about the whole root file.
+    ran_out_at: Option<Raised>,
+    /// The one work meter of this `check` call ([`meter`]).
+    meter: &'a Meter,
+    /// How many sets this call has looked a name over in ([`near`]).
+    lookups: Cell<usize>,
+    /// How many times this call has looked over what is in reach for a
+    /// remedy that offers a name in reach ([`near`]): at most
+    /// [`crate::limits::MAX_LOOKUPS`], past which none is offered.
+    reach_lookups: Cell<usize>,
+    /// The declarations at the top of files, for a read a file lacks
+    /// ([`lacks`]).
+    tops: lacks::Tops<'a>,
+    /// The names of declarations at the top of files whose lines the
+    /// reader refused: a read of one elsewhere may be meant for it.
+    broken_tops: HashSet<&'a str>,
+    /// Whether a declaration at the top of a file that the reader refused
+    /// may have declared a name it did not read.
+    tops_lost: bool,
+    /// The built-in `Failure` shape, by position in its table, and the
+    /// enum of its `code` ([`words::FAILURE_CODES`]), once declared.
+    built_in: Option<(usize, EnumId)>,
+    /// The enum of [`words::ROLE_WORDS`], once made: the type of `role=`,
+    /// made where a `role=` is first checked.
+    pub(super) role: Option<EnumId>,
+    /// The folder's other files, handed in beside the source files, in the
+    /// order of their paths: what an `image` names ([`view`]).
+    assets: &'a [crate::Asset<'a>],
+    /// The drawings of the icons a `symbol` may name, handed in beside
+    /// them, in the order of their sets and names ([`view`]).
+    drawings: &'a [crate::Drawing<'a>],
+    /// Chosen generated pictures handed in beside the folder's files.
+    resolved_media: &'a [crate::ResolvedMedia<'a>],
+    /// Publish-time media steps discovered during [`Self::media_assets`].
+    media_steps: Vec<crate::media::MediaStep>,
+    /// Summary rows for `nux check`'s media list.
+    media_summary: Vec<crate::media::MediaSummaryRow>,
+    /// `source server` bodies used only at publish time for media assets.
+    media_only_steps: Vec<StepsOf>,
+    /// Component prop bindings `(component, prop)` that receive publish-time
+    /// media values across every use of that component (production + preview).
+    media_props: std::collections::BTreeMap<(usize, usize), media::MediaPropValues>,
+    /// Production-only component prop bindings `(component, prop)`, strictly
+    /// isolated from top-level `preview` uses (`UNIV-8327`).
+    prod_media_props: std::collections::BTreeMap<(usize, usize), media::MediaPropValues>,
+    /// Components reachable from `self.root` or any `preview` target after
+    /// dead-branch pruning in `collect_media_props` (`UNIV-8327`).
+    media_reachable_components: std::collections::BTreeSet<usize>,
+    /// Components reachable in production from `self.root` after dead-branch
+    /// pruning in `collect_media_props` (`UNIV-8327`).
+    media_prod_reachable_components: std::collections::BTreeSet<usize>,
+    /// Memoized per-`(fn_idx, proj)` folder-picture summaries for top-level
+    /// helper functions (`UNIV-8327`).
+    fn_proj_summaries: std::cell::RefCell<std::collections::BTreeMap<(usize, Vec<(usize, usize)>), media::FnProjSummary>>,
+    /// Index of folder picture assets (`AssetKind::Picture`) by path (keeping
+    /// the first row when duplicates exist, matching `asset_row`), built once
+    /// under `self.meter` so lookups never scan `self.assets` linearly.
+    folder_pictures: HashMap<&'a str, usize>,
+    /// Index of folder video assets (`AssetKind::Video`) by path.
+    folder_videos: HashMap<&'a str, usize>,
+    /// Production-only folder picture asset indices flowing into `(component, prop)`
+    /// keyed by checked field-projection path (used to retain production folder
+    /// pictures when an `image <expr>` falls back to runtime `ImageAsset`, without
+    /// pulling in unshown `text "..."` literals, preview-only pictures, or unrelated
+    /// shape fields on dynamic props, `UNIV-8327`).
+    prop_folder_pictures: std::collections::BTreeMap<(usize, usize), media::PropFolderPictures>,
+    /// Deduplication set of folder picture asset indices already added to
+    /// `runtime_folder_pictures`.
+    runtime_folder_picture_indices: HashSet<usize>,
+    /// Production-referenced folder pictures flowing into a runtime
+    /// `image <expr>`, retained for `scene.assets` (`UNIV-8327`).
+    runtime_folder_pictures: Vec<crate::checked::Picture>,
+    /// Deduplication set of folder video asset indices already added to
+    /// `runtime_folder_videos`.
+    runtime_folder_video_indices: HashSet<usize>,
+    /// Production-referenced folder videos flowing into a runtime
+    /// `video <expr>`, retained for `scene.assets` (`UNIV-8051`).
+    runtime_folder_videos: Vec<crate::checked::VideoAsset>,
+    /// Indices into `media_steps` of video steps whose `.poster` is explicitly
+    /// reachable through a mixed runtime `image`/`poster` expression.
+    runtime_video_poster_steps: std::collections::BTreeSet<usize>,
+    /// Whether publish-time `media_steps` picture limits have already been
+    /// checked for runtime `image <expr>` / `poster=<expr>` fallback bundling.
+    runtime_media_limits_checked: bool,
+    /// Whether publish-time `media_steps` video limits have already been
+    /// checked for runtime `video <expr>` fallback bundling.
+    runtime_video_media_limits_checked: bool,
+    /// The bytes of the pictures the views show so far, each counted once,
+    /// and the paths counted: the views' files together are held to
+    /// [`crate::limits::MAX_ASSETS_BYTES`] as they are checked.
+    shown_bytes: u64,
+    shown_paths: HashSet<String>,
+    /// Whether the reader or the loader refused anything in the program:
+    /// the one notion of it, whatever the refusal's place, a file refused
+    /// as a whole among them.
+    read_refused: bool,
+    /// Each component used in a view, as the views are checked: the
+    /// component whose view holds the use, and an edge to the component
+    /// used, at its name ([`view`]).
+    uses: Vec<(usize, Edge)>,
+    /// Whether a view holds an `input`, as the views are checked: only
+    /// then are they walked for what covers one ([`view`]).
+    inputs: bool,
+    /// Each send with steps beneath it, as the steps are checked
+    /// ([`steps`]).
+    bodies: Vec<steps::Body<'a>>,
+    /// The tests at the top of files, checked ([`test`]).
+    call_tests: Vec<out::CallTestDecl>,
+    /// Each test's name, and where the first of it is written: one name
+    /// for each test of the program, of both kinds and in every file.
+    test_names: HashMap<&'a str, (usize, Span)>,
+    /// Each take's name, and where the first of it is written: one name
+    /// for each take of the Experience, across all its `.pr` files.
+    take_names: HashMap<&'a str, (usize, Span)>,
+    /// All top-level `take` names declared across non-test Experience files,
+    /// populated in [`Self::declare`] so views can resolve `take` attributes.
+    declared_takes: HashMap<&'a str, (usize, Span)>,
+    /// The names in [`Self::declared_takes`], in file and source order.
+    declared_take_list: Vec<&'a str>,
+    /// The test files beside the root's file, the root's own first
+    /// (`main.test.pr` beside `main.pr`), then the others in path order:
+    /// the files whose tests run the Experience, found once in
+    /// [`Self::declare`] ([`test`]).
+    test_files: Vec<usize>,
+    /// The non-test Experience files that hold at least one top-level
+    /// `take`, in path order, found once in [`Self::declare`] ([`test`]).
+    take_files: Vec<usize>,
+    /// The non-test Experience files that hold at least one top-level
+    /// `preview`, in path order, found once in [`Self::declare`] ([`view`]).
+    preview_files: Vec<usize>,
+    /// Where each preview name was first seen for a given component:
+    /// `(component_index, preview_name) -> (file, name_span)`.
+    preview_names: HashMap<(usize, &'a str), (usize, Span)>,
+    /// Checked `preview` blocks, in file and source order.
+    previews: Vec<out::PreviewDecl>,
+    /// The non-test Experience files that hold at least one top-level
+    /// `person`, in path order, found once in [`Self::declare`] ([`test`]).
+    person_files: Vec<usize>,
+    /// Where each person name was first seen across the Experience:
+    /// `person_name -> (file, name_span)`.
+    person_names: HashMap<&'a str, (usize, Span)>,
+    /// Checked `person` blocks, in source order.
+    people: Vec<out::PersonDecl>,
+    /// What the walk of [`Checker::prepared`] has found, kept across the
+    /// root's reads ([`Prepared`]).
+    prepared_walk: Prepared,
+    /// The program's `routes` table, in a table program ([`router`]).
+    table: Option<router::Table<'a>>,
+    /// While a row of the stack is checked, the words it says how it is
+    /// presented with ([`router::RowWords`]).
+    row_words: Option<router::RowWords<'a>>,
+    /// Whether a call of the router's `open` is written anywhere in the
+    /// program ([`Checker::router_call`]), for [`Checker::nesting_unused`].
+    calls_open: bool,
+    /// How many expressions are being typed, one inside another: none
+    /// when the next is a whole value of its place ([`Checker::used`]).
+    typing: usize,
+    /// The locals each `case some(v)` of a view's `match` declares, in
+    /// reach in what its case shows, innermost last: a view's every part
+    /// is checked in a context of its own ([`Checker::cx`]), which
+    /// declares them.
+    view_matched: Vec<(&'a str, scope::Matched<'a>)>,
+    /// Depth of enclosing `select` elements while checking a view: `option` is
+    /// allowed only when `in_select > 0`, and non-`option` elements are refused.
+    in_select: usize,
+    /// The enclosing `for` row items and indices in scope while checking an
+    /// inline `for` body or children passed to a component used inside a `for`.
+    view_rows: Vec<(scope::Row<'a>, Ty)>,
+    /// Publish-time media candidate items for each enclosing `for` loop in
+    /// `view_rows` (aligned 1-to-1 by index; `None` when the list is dynamic).
+    view_row_media: Vec<Option<Vec<crate::media::MediaValue>>>,
+    /// Checked iterable expressions for each enclosing `for` loop in
+    /// `view_rows` (aligned 1-to-1 by index), retaining loop-source provenance
+    /// for dynamic lists when `view_row_media` is `None` (`UNIV-8327`).
+    view_row_sources: Vec<Option<out::Expr>>,
+    /// One for each id [`Checker::matched_local`] has given, so the next
+    /// is their count ([`out::Read::Matched`]): what a view's `match`
+    /// matched, for an id one of its cases gives, and none for the rest
+    /// ([`out::Checked::matched`]).
+    matched: Vec<Option<out::Expr>>,
+    /// The rules on shapes' fields, and which shapes `valid` and
+    /// `problem` read ([`rules`]).
+    rules: rules::Rules,
+    /// Each read of `nuxie/responses`'s `response` whose type was taken,
+    /// in the order checked: whether a `submit` hands over its shape is
+    /// judged once nothing else is refused ([`Checker::responses_unsubmitted`]).
+    responses: Vec<ResponseRead>,
+    /// Each experiment name read by `nuxie/experiments`'s `assigned`, so a
+    /// duplicate read of the same experiment name in one Experience is refused.
+    assigned_names: HashMap<String, Span>,
+    /// Each `.luau` script file handed in, by its path (`"scripts/aurora.luau"`).
+    script_files: HashMap<&'a str, usize>,
+    /// Analyzed Luau scripts, cached by file index so each script is read and
+    /// its own problems reported at most once, shared across canvases by `Rc`.
+    analyzed_scripts: HashMap<usize, Option<std::rc::Rc<crate::luau::ScriptAnalysis>>>,
+    /// Analyzed Luau `scene3d` scripts and their validated static asset lists,
+    /// cached by file index so each script is read and its problems reported at
+    /// most once, shared across `scene3d` elements by `Rc`.
+    analyzed_scene3d_scripts: HashMap<usize, Option<std::rc::Rc<view::CachedScene3dScript>>>,
+    /// Each `.wgsl` shader file handed in, by its path (`"shaders/aurora.wgsl"`).
+    shader_files: HashMap<&'a str, usize>,
+    /// Analyzed WGSL shaders, cached by file index so each shader is read and
+    /// its own problems reported at most once, shared across shader tags by `Rc`.
+    analyzed_shaders: HashMap<usize, Option<std::rc::Rc<crate::wgsl::WgslAnalysis>>>,
+    /// The Experience's validated top-level goal, if one was declared.
+    goal: Option<out::GoalDecl>,
+}
+
+/// A read of `response` ([`crate::library::RESPONSE`]) that states an
+/// optional of a shape: its file, its written type, the shape, and the
+/// line as written up to its `=`, for `response.not_submitted`.
+struct ResponseRead {
+    file: usize,
+    at: Span,
+    shape: usize,
+    line: String,
+}
+
+/// How a read of a source is written: a `resource` of the root, or a `let`
+/// in steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadForm {
+    Resource,
+    Let,
+}
+
+impl ReadForm {
+    /// The word its line starts with.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Resource => words::RESOURCE,
+            Self::Let => words::LET,
+        }
+    }
+}
+
+/// A read of a source as written, for [`Checker::read_type`]: its form,
+/// its name, the call after `=`, and the type written after the name.
+#[derive(Clone, Copy)]
+pub(super) struct ReadAt<'a> {
+    pub form: ReadForm,
+    pub name: &'a syn::Name,
+    pub call: &'a syn::Expr,
+    pub is: Option<&'a syn::Type>,
+}
+
+impl ReadAt<'_> {
+    /// The source's name, as the call writes it.
+    fn source_name(&self) -> &str {
+        match &self.call.kind {
+            syn::ExprKind::Call { name, .. } => &name.text,
+            syn::ExprKind::Name(name) => name,
+            _ => "",
+        }
+    }
+}
+
+/// Where a type is declared, which decides what it may be. Every declared
+/// type is resolved by [`Checker::declared_type`], with its place, and
+/// that is where the rules below are applied, once each.
+///
+/// Only a prop's own type is an action ([`types::may_hold_action`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeAt {
+    /// A prop of a component.
+    Prop,
+    /// A state written with its type.
+    State,
+    /// A shape's field.
+    Field,
+    /// What an action receives.
+    Receives,
+    /// What a send or a source answers, or what a mutation holds.
+    Answer,
+    /// A parameter of a send.
+    Parameter,
+    /// A function's parameter, or what it gives. Its body is written
+    /// where it is called, so it may take and give what an action
+    /// receives.
+    Function,
+    /// A resource.
+    Resource,
+}
+
+impl TypeAt {
+    /// What it holds, for a refusal.
+    fn what(self) -> &'static str {
+        match self {
+            Self::Prop => "a prop",
+            Self::State => "a state",
+            Self::Field | Self::Receives | Self::Answer => "this field",
+            Self::Parameter => "a parameter",
+            Self::Function => "a function's parameters and what it gives",
+            Self::Resource => "a resource",
+        }
+    }
+}
+
+/// What one level of a declared type may be, by where it stands: the one
+/// description both [`Checker::declared`] and the names it suggests for a
+/// name it finds no type for ([`Checker::type_names`]) read.
+#[derive(Debug, Clone, Copy, Default)]
+struct Allow {
+    /// Whether this level starts the whole type, so that a refusal of
+    /// what the whole holds (`action.held`) starts where it does.
+    head: bool,
+    /// Whether the whole type, started here, may be an action: a prop's
+    /// own type, and what its `?` holds.
+    action: bool,
+    /// At a map's key, which is an enum.
+    key: bool,
+    /// Whether `Router` and `Entry` stand at this level, in a table
+    /// program.
+    handing: Handing,
+    /// Whether `Location` stands at this level: the whole type of a prop,
+    /// of what an action receives, and of what an action prop is run
+    /// with.
+    location: bool,
+    /// Inside a map's key, where the key starts: nothing written here is
+    /// a key.
+    keyless: bool,
+}
+
+/// Where a level of a declared type stands, for `Router` and `Entry`:
+/// a router is handed by itself, as a prop, a state, a value an action
+/// receives, or what a function written where it is called takes and
+/// gives, and an entry there, in a list or an optional there, or in a
+/// shape's field; neither is held in a map or sent, and a router is held
+/// in no shape.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Handing {
+    /// The whole type of a prop, a state, what an action receives or an
+    /// action prop is run with, or what a function with a body and no host
+    /// takes and gives.
+    Whole,
+    /// Inside a list or an optional of such a type, or a shape's field.
+    Inside,
+    /// A map's value, or inside one.
+    #[default]
+    Held,
+    /// What is sent to a host or answered by one: a send's or a source's
+    /// parameters, a resource, an answer.
+    Sent,
+}
+
+impl Allow {
+    /// Whether this level takes a declaration of `class`: a shape anywhere
+    /// but a map's key; nothing inside a map's key where the key starts.
+    fn takes(self, class: Class) -> bool {
+        !self.keyless && class == Class::Shape && !self.key
+    }
+
+    /// Whether this level takes an `enum<…>`: anywhere but inside a map's
+    /// key where the key starts.
+    fn takes_enum(self) -> bool {
+        !self.keyless
+    }
+
+    /// The top of a type written at `at`.
+    fn at(at: TypeAt) -> Self {
+        let handing = match at {
+            TypeAt::Prop | TypeAt::State | TypeAt::Receives | TypeAt::Function => Handing::Whole,
+            TypeAt::Field => Handing::Inside,
+            TypeAt::Parameter | TypeAt::Resource | TypeAt::Answer => Handing::Sent,
+        };
+        let location = matches!(at, TypeAt::Prop | TypeAt::Receives);
+        Self { head: true, action: at == TypeAt::Prop, handing, location, ..Self::default() }
+    }
+
+    /// What a list or a `?` holds, which starts where it does. A list
+    /// holds no action; a `?` holds one where this level may.
+    fn held(self, optional: bool) -> Self {
+        let keyless = self.key || self.keyless;
+        let handing = if self.handing == Handing::Whole { Handing::Inside } else { self.handing };
+        Self { head: self.head, action: optional && self.action, keyless, handing, ..Self::default() }
+    }
+
+    /// What an action takes, or a map's value: inside the type, not at
+    /// its start.
+    fn within(self) -> Self {
+        let handing = if self.handing == Handing::Sent { Handing::Sent } else { Handing::Held };
+        Self { handing, ..Self::default() }
+    }
+
+    /// What an action prop is run with: handed on as a prop is.
+    fn taken(self) -> Self {
+        if self.action { Self { handing: Handing::Whole, location: true, ..self.within() } } else { self.within() }
+    }
+
+    /// A map's key: an enum.
+    fn key(self) -> Self {
+        Self { key: true, ..Self::default() }
+    }
+}
+
+impl<'a> Checker<'a> {
+    fn new(sources: &'a [Source], meter: &'a Meter, read_refused: bool, mode: CheckMode<'a>) -> Self {
+        let files = meter
+            .each(sources.iter())
+            .map(|source| {
+                // Reading the path, once: no refusal copies it ([`Raised`]).
+                meter.charge(source.path.len());
+                FileInfo {
+                    path: source.path.as_str(),
+                    shipped: source.shipped,
+                    external: source.external,
+                    script: source.script,
+                    shader: source.shader,
+                    test_file: source.test_file,
+                    handed: source.handed,
+                    unread: source.unread,
+                    refused: &source.refused,
+                    held: &source.held,
+                    lost: false,
+                    brings_broken: false,
+                    syntax: &source.file,
+                    text: &source.text,
+                    lines: &source.lines,
+                    declared: HashMap::new(),
+                    components: Vec::new(),
+                    scope: HashMap::new(),
+                }
+            })
+            .collect();
+        Self {
+            files,
+            enums: Vec::new(),
+            interned: HashMap::new(),
+            sets: Vec::new(),
+            set_of: HashMap::new(),
+            shapes: Vec::new(),
+            shape_entries: Vec::new(),
+            shape_depths: Vec::new(),
+            resources: Vec::new(),
+            externs: Vec::new(),
+            sends: Vec::new(),
+            events: Vec::new(),
+            functions: Vec::new(),
+            facts: Vec::new(),
+            fact_order: Vec::new(),
+            components: Vec::new(),
+            styles: Vec::new(),
+            tags: Vec::new(),
+            placed_tags: Vec::new(),
+            placed_shader_effects: Vec::new(),
+            placed_shader_paints: Vec::new(),
+            child_shader_effects: Vec::new(),
+            child_shader_paint: None,
+            in_conditional_branch: 0,
+            holder_branch_depth: 0,
+            placed_host_ids: Vec::new(),
+            pending_host_targets: Vec::new(),
+            view_holder: None,
+            view_parents: Vec::new(),
+            view_steps: Vec::new(),
+            view_child_index: 0,
+            uses: Vec::new(),
+            inputs: false,
+            tokens: Vec::new(),
+            token_names: HashMap::new(),
+            theme: None,
+            fonts: Vec::new(),
+            font_names: HashMap::new(),
+            keyframes: Vec::new(),
+            keyframes_names: HashMap::new(),
+            deferred_headings: Vec::new(),
+            deferred_failed: HashSet::new(),
+            in_side: 0,
+            paragraph: None,
+            run_of: None,
+            clocks: 0,
+            in_frame: false,
+            edits_off: false,
+            root: 0,
+            needs_server: false,
+            standalone: mode.standalone,
+            app_profile: mode.app_profile,
+            host_modules: meter.each(mode.host_modules).copied().collect(),
+            refusals: Vec::new(),
+            ran_out_at: None,
+            meter,
+            lookups: Cell::new(0),
+            reach_lookups: Cell::new(0),
+            tops: lacks::Tops::default(),
+            broken_tops: HashSet::new(),
+            tops_lost: false,
+            built_in: None,
+            role: None,
+            assets: &[],
+            drawings: &[],
+            resolved_media: &[],
+            media_steps: Vec::new(),
+            media_summary: Vec::new(),
+            media_only_steps: Vec::new(),
+            media_props: std::collections::BTreeMap::new(),
+            prod_media_props: std::collections::BTreeMap::new(),
+            media_reachable_components: std::collections::BTreeSet::new(),
+            media_prod_reachable_components: std::collections::BTreeSet::new(),
+            fn_proj_summaries: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            folder_pictures: HashMap::new(),
+            folder_videos: HashMap::new(),
+            prop_folder_pictures: std::collections::BTreeMap::new(),
+            runtime_folder_picture_indices: HashSet::new(),
+            runtime_folder_pictures: Vec::new(),
+            runtime_folder_video_indices: HashSet::new(),
+            runtime_folder_videos: Vec::new(),
+            runtime_video_poster_steps: std::collections::BTreeSet::new(),
+            runtime_media_limits_checked: false,
+            runtime_video_media_limits_checked: false,
+            shown_bytes: 0,
+            shown_paths: HashSet::new(),
+            read_refused,
+            bodies: Vec::new(),
+            call_tests: Vec::new(),
+            test_names: HashMap::new(),
+            take_names: HashMap::new(),
+            declared_takes: HashMap::new(),
+            declared_take_list: Vec::new(),
+            test_files: Vec::new(),
+            take_files: Vec::new(),
+            preview_files: Vec::new(),
+            preview_names: HashMap::new(),
+            previews: Vec::new(),
+            person_files: Vec::new(),
+            person_names: HashMap::new(),
+            people: Vec::new(),
+            prepared_walk: Prepared::default(),
+            table: None,
+            row_words: None,
+            calls_open: false,
+            typing: 0,
+            view_matched: Vec::new(),
+            in_select: 0,
+            view_rows: Vec::new(),
+            view_row_media: Vec::new(),
+            view_row_sources: Vec::new(),
+            matched: Vec::new(),
+            rules: rules::Rules::default(),
+            responses: Vec::new(),
+            assigned_names: HashMap::new(),
+            script_files: {
+                let mut scripts = HashMap::new();
+                for (index, source) in meter.each(sources.iter()).enumerate() {
+                    if source.script {
+                        scripts.insert(source.path.as_str(), index);
+                    }
+                }
+                scripts
+            },
+            analyzed_scripts: HashMap::new(),
+            analyzed_scene3d_scripts: HashMap::new(),
+            shader_files: {
+                let mut shaders = HashMap::new();
+                for (index, source) in meter.each(sources.iter()).enumerate() {
+                    if source.shader {
+                        shaders.insert(source.path.as_str(), index);
+                    }
+                }
+                shaders
+            },
+            analyzed_shaders: HashMap::new(),
+            goal: None,
+        }
+    }
+
+    /// Refuses a program at a place, with what to do about it there. Each
+    /// refusal charges the meter for what it holds, so many refusals, each
+    /// naming something long, are paid for. It names its file by position:
+    /// the path is not copied ([`Raised`]).
+    fn refuse(&mut self, file: usize, at: Span, kind: Kind, message: String, fix: Remedy) {
+        self.raise(Raised::new(file, at, kind, message, fix));
+    }
+
+    /// Refuses a form from another language at one of the checker's
+    /// places, in place of the general answer the place would give, when
+    /// `word` is a form of the table there: `look` is the place's lookup
+    /// in [`crate::foreign`]. Whether it refused, so the caller gives its
+    /// general answer only when it did not. The lookup is charged whether
+    /// or not it finds a row; once the meter has run out it looks nothing
+    /// up, and the check is already refused for that.
+    fn foreign(&mut self, file: usize, word: &str, look: impl FnOnce() -> Option<crate::foreign::Met>) -> bool {
+        if !self.meter.charge(crate::foreign::lookup_work(word)) {
+            return true;
+        }
+        let Some(met) = look() else { return false };
+        let message = met.row.message.to_string();
+        self.raise(Raised { write: met.write, ..Raised::new(file, met.at, met.row.kind, message, met.fix) });
+        true
+    }
+
+    /// Keeps a refusal that may carry an edit or other places, once the
+    /// meter is charged for what it holds. The one place the checker says
+    /// nothing inside what the reader refused or left incomplete
+    /// ([`Self::silent`]).
+    fn raise(&mut self, mut found: Raised) {
+        if self.silent(found.file, found.at) || !self.meter.charge(found.allocated().saturating_add(1)) {
+            return;
+        }
+        // Another place explains a refusal only from somewhere else.
+        let (file, at) = (found.file, found.at);
+        found.also.retain(|seen| (seen.file, seen.at) != (file, at)); // unmetered: what one refusal holds, charged above
+        self.refusals.push(found);
+    }
+
+    /// Whether the reader refused a line within `span` of `file`, or one a
+    /// block ending there may hold: the one mark of a declaration or block
+    /// that is incomplete. What the checker would refuse inside an
+    /// incomplete unit is held where it is raised ([`Self::raise`]); this
+    /// is asked only by a check that concludes something about another
+    /// unit (a row giving props to a component, a test of the root, a read
+    /// of a shape's field), which says nothing when
+    /// that one is incomplete: the line refused may have held what is
+    /// missing. A lookup among the places the reader refused, which are
+    /// few and in order.
+    fn incomplete(&self, file: usize, span: Span) -> bool {
+        self.files.get(file).is_some_and(|info| touches(info.refused, span))
+    }
+
+    /// Whether a refusal at `at` in `file` would say nothing ([`silent`]):
+    /// two searches of what the reader refused, which is few and in order.
+    fn silent(&self, file: usize, at: Span) -> bool {
+        self.files.get(file).is_some_and(|info| silent(info.refused, info.held, at))
+    }
+
+    /// [`Self::incomplete`] for a shape, over its fields.
+    fn incomplete_shape(&self, shape: usize) -> bool {
+        self.shapes.get(shape).is_some_and(|info| self.incomplete(info.file, info.syntax.span))
+    }
+
+    /// [`Self::incomplete`] for a component, over its whole block.
+    fn incomplete_component(&self, component: usize) -> bool {
+        self.components.get(component).is_some_and(|info| self.incomplete(info.file, info.syntax.span))
+    }
+
+    // ---- Declaring --------------------------------------------------------
+
+    /// Phase 2: every file's names and every component's members.
+    fn declare(&mut self, sources: &'a [Source], root_file: usize) {
+        self.find_table(sources, root_file);
+        self.check_goals(sources, root_file);
+        let mut root_found = false;
+        for (file, source) in self.meter.each(sources.iter().enumerate()) {
+            if source.test_file {
+                self.test_file_holds(file, root_file);
+            } else if source.external {
+                self.check_external_file_blocks(file, source);
+            } else if !source.shipped {
+                if !source.file.takes.is_empty() {
+                    self.take_files.push(file);
+                    for take in self.meter.each(&source.file.takes) {
+                        if self.declared_takes.insert(take.name.text.as_str(), (file, take.name.span)).is_none() {
+                            self.declared_take_list.push(take.name.text.as_str());
+                        }
+                    }
+                }
+                if !source.file.previews.is_empty() {
+                    self.preview_files.push(file);
+                }
+                if !source.file.people.is_empty() {
+                    self.person_files.push(file);
+                }
+            }
+            let mut declared: HashMap<&'a str, Item> = HashMap::new();
+            // Where each name was declared first, for a second declaration's
+            // refusal to point back to.
+            let mut first: HashMap<&'a str, Span> = HashMap::new();
+            for declaration in self.meter.each(&source.file.declarations) {
+                let (name, item) = match declaration {
+                    syn::Declaration::Component(component) => {
+                        if source.external && !self.app_profile {
+                            let message = format!("`{}` is a component, and external library `{}` may declare only client declarations", component.name.text, source.path);
+                            self.refuse(file, Span::new(component.span.start, component.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+                            (&component.name, Item::Broken)
+                        } else {
+                            let root = file == root_file && !root_found;
+                            root_found = root_found || root;
+                            let id = self.declare_component(file, component, root);
+                            if root {
+                                self.root = id;
+                            }
+                            if let Some(info) = self.files.get_mut(file) {
+                                info.components.push(id);
+                            }
+                            (&component.name, Item::Component(id))
+                        }
+                    }
+                    syn::Declaration::Shape(shape) => {
+                        let id = self.shapes.len();
+                        self.shapes.push(ShapeInfo { file, syntax: shape, label: None, fields: Vec::new(), by_name: HashMap::new() });
+                        (&shape.name, Item::Shape(id))
+                    }
+                    syn::Declaration::Resource(resource) => {
+                        if source.external
+                            && let Some(place) = resource.place
+                            && place.side == Side::Server
+                        {
+                            let message = format!("`{}` is a `server` resource, and external library `{}` may declare only `client` declarations", resource.name.text, source.path);
+                            self.refuse(file, place.span, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+                            (&resource.name, Item::Broken)
+                        } else {
+                            if self.standalone
+                                && !source.is_library()
+                                && !source.test_file
+                                && let Some(place) = resource.place
+                                && place.side == Side::Server
+                            {
+                                let message = format!("`{}` is a `server` resource, which requires Nuxie Cloud and is not available in standalone mode", resource.name.text);
+                                self.refuse(file, place.span, ids::STANDALONE_SERVER_DECLARATION, message, ids::STANDALONE_SERVER_DECLARATION.remedy());
+                            }
+                            let side = self.resource_place(file, resource);
+                            if side == Side::Client
+                                && resource.name.text == crate::library::CONNECTION.1
+                                && !(source.shipped && source.path == crate::library::CONNECTION.0)
+                            {
+                                let message = format!(
+                                    "`{}` is reserved for `{}`'s built-in device resource; import `{}` from `{}` or rename this resource.",
+                                    crate::library::CONNECTION.1,
+                                    crate::library::CONNECTION.0,
+                                    crate::library::CONNECTION.1,
+                                    crate::library::CONNECTION.0,
+                                );
+                                self.refuse(file, resource.name.span, ids::NAME_RESERVED, message, ids::NAME_RESERVED.remedy());
+                                (&resource.name, Item::Broken)
+                            } else {
+                                self.transient_handed_in(file, resource);
+                                self.persist_not_state(file, &resource.persist, ids::PERSIST_RESOURCE, &resource.name.text);
+                                let id = self.resources.len();
+                                self.resources.push(ResourceInfo { file, syntax: resource, side, ty: None });
+                                (&resource.name, Item::Resource(id))
+                            }
+                        }
+                    }
+                    syn::Declaration::Send(send) => {
+                        if source.external
+                            && let Some(place) = send.place
+                            && place.side == Side::Server
+                        {
+                            let word = words::sent_word(send.source);
+                            let message = format!("`{}` is a `server` `{word}`, and external library `{}` may declare only `client` declarations", send.name.text, source.path);
+                            self.refuse(file, place.span, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+                            (&send.name, Item::Broken)
+                        } else {
+                            if self.standalone
+                                && !source.is_library()
+                                && !source.test_file
+                                && let Some(place) = send.place
+                                && place.side == Side::Server
+                            {
+                                let word = words::sent_word(send.source);
+                                let message = format!("`{}` is a `server` `{word}`, which requires Nuxie Cloud and is not available in standalone mode", send.name.text);
+                                self.refuse(file, place.span, ids::STANDALONE_SERVER_DECLARATION, message, ids::STANDALONE_SERVER_DECLARATION.remedy());
+                            }
+                            let place = self.place(file, send);
+                            if send.answer.is_some() || send.source {
+                                let id = self.externs.len();
+                                let answer = send.answer.is_some().then(poison);
+                                self.externs.push(ExternInfo { file, syntax: send, signature: Signature::empty(), place, answer, source: send.source, handed: out::Handed::default() });
+                                (&send.name, Item::Extern(id))
+                            } else {
+                                let id = self.sends.len();
+                                self.sends.push(SendInfo { file, syntax: send, signature: Signature::empty(), place, handed: out::Handed::default() });
+                                (&send.name, Item::Send(id))
+                            }
+                        }
+                    }
+                    syn::Declaration::Function(function) => {
+                        let id = self.functions.len();
+                        self.functions.push(FunctionInfo {
+                            file,
+                            syntax: function,
+                            signature: Signature::empty(),
+                            returns: poison(),
+                            body: None,
+                        });
+                        (&function.name, Item::Function(id))
+                    }
+                    syn::Declaration::Derive(derive) => {
+                        self.persist_not_state(file, &derive.persist, ids::PERSIST_DERIVE, &derive.name.text);
+                        let id = self.facts.len();
+                        self.facts.push(FactInfo { file, syntax: derive, ty: None, value: None, server: false });
+                        (&derive.name, Item::Fact(id))
+                    }
+                    syn::Declaration::Style(style) => {
+                        if source.external && !self.app_profile {
+                            let message = format!("`{}` is a style, and external library `{}` may declare only client declarations", style.name.text, source.path);
+                            self.refuse(file, Span::new(style.span.start, style.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+                            (&style.name, Item::Broken)
+                        } else {
+                            let id = self.styles.len();
+                            self.styles.push(StyleInfo {
+                                file,
+                                syntax: style,
+                                look: Vec::new(),
+                                disabled: Vec::new(),
+                                checked: Vec::new(),
+                                active: Vec::new(),
+                                hover: Vec::new(),
+                                focus_visible: Vec::new(),
+                                base: None,
+                                taken: Cell::new(false),
+                                hinted: Cell::new(false),
+                            });
+                            (&style.name, Item::Style(id))
+                        }
+                    }
+                    syn::Declaration::Event(event) => {
+                        if source.external
+                            && let Some(place) = event.place
+                            && place.side != Side::Client
+                        {
+                            let side_word = match place.side {
+                                Side::Server => words::SERVER,
+                                Side::Web => words::WEB,
+                                Side::Client => words::CLIENT,
+                            };
+                            let message = format!("`{}` is a `{side_word}` event, and external library `{}` may declare only `client` declarations", event.name.text, source.path);
+                            self.refuse(file, place.span, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+                            (&event.name, Item::Broken)
+                        } else {
+                            if self.standalone
+                                && !source.is_library()
+                                && !source.test_file
+                                && let Some(place) = event.place
+                                && place.side == Side::Server
+                            {
+                                let message = format!("`{}` is a `server` event, which requires Nuxie Cloud and is not available in standalone mode", event.name.text);
+                                self.refuse(file, place.span, ids::STANDALONE_SERVER_DECLARATION, message, ids::STANDALONE_SERVER_DECLARATION.remedy());
+                            }
+                            let place = self.event_place(file, event);
+                            let id = self.events.len();
+                            self.events.push(EventInfo { file, syntax: event, signature: Signature::empty(), place });
+                            (&event.name, Item::Event(id))
+                        }
+                    }
+                    syn::Declaration::Theme(theme) => {
+                        if source.external && !self.app_profile {
+                            let message = format!("external library `{}` cannot declare a `{}`", source.path, words::THEME);
+                            self.refuse(file, theme.word, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+                        } else {
+                            self.declare_theme(file, theme);
+                        }
+                        continue;
+                    }
+                    syn::Declaration::Font(font) => {
+                        if source.external {
+                            let message = format!("external library `{}` cannot declare a `{}`", source.path, words::FONT);
+                            self.refuse(file, font.word, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+                        } else {
+                            self.declare_font(file, font);
+                        }
+                        continue;
+                    }
+                    syn::Declaration::Keyframes(keyframes) => {
+                        if source.external && !self.app_profile {
+                            let message = format!("external library `{}` cannot declare `{}`", source.path, words::KEYFRAMES);
+                            self.refuse(file, Span::new(keyframes.span.start, keyframes.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+                        } else {
+                            self.declare_keyframes(file, keyframes);
+                        }
+                        continue;
+                    }
+                    syn::Declaration::Tag(tag) => (&tag.name, self.declare_tag(file, tag)),
+                };
+                let declares = Declares::of(item);
+                self.not_reserved(file, name, declares);
+                if let Some(&at) = first.get(name.text.as_str()) {
+                    let message = format!("`{}` is declared twice in this file", name.text);
+                    let twice = ids::NAME_DECLARED_TWICE;
+                    let also = vec![Seen { file, at, note: format!("`{}` is declared here first", name.text) }];
+                    let fix = Remedy::one_of(Written::TopTwice, "", &["give this declaration a name nothing else at the top of the file has".to_string(), "remove it".to_string()], ".");
+                    self.raise(Raised { also, ..Raised::new(file, name.span, twice, message, fix) });
+                } else {
+                    declared.insert(name.text.as_str(), item);
+                    first.insert(name.text.as_str(), name.span);
+                }
+            }
+            // Each name a line the reader refused at the top of the file
+            // declares is broken, where the file declares nothing else so
+            // named: in reach, and never declared twice ([`syn::Broken`]).
+            // A file refused as a whole may declare any name at its top,
+            // which a read in another file may lack a `use` of.
+            let mut lost = source.unread;
+            self.tops_lost |= source.unread && !source.is_library();
+            for refused in &source.file.broken { // unmetered: what the reader refused, which the reader bounds
+                lost |= refused.more;
+                self.tops_lost |= refused.more && !refused.brought;
+                for name in &refused.names { // unmetered: as above
+                    if !refused.brought {
+                        self.broken_tops.insert(name.text.as_str());
+                    }
+                    declared.entry(name.text.as_str()).or_insert(Item::Broken);
+                }
+            }
+            if let Some(info) = self.files.get_mut(file) {
+                info.scope = declared.clone();
+                info.declared = declared;
+                info.lost = lost;
+            }
+        }
+        self.index_tops();
+        let built_in = sources.iter().position(|source| source.shipped && source.path == BUILT_IN_PATH); // unmetered: the files read, once
+        let declared = built_in.and_then(|file| self.files.get(file)).map(|info| &info.declared);
+        if let Some(&Item::Shape(shape)) = declared.and_then(|declared| declared.get(words::FAILURE_SHAPE)) {
+            let code = self.enumeration(&words::FAILURE_CODES[..]);
+            self.built_in = Some((shape, code));
+        }
+    }
+
+    /// Refuses top-level Experience-only blocks (`routes`, `goal`, `test`,
+    /// `take`, `preview`, `person`, test settings) inside external library files.
+    fn check_external_file_blocks(&mut self, file: usize, source: &'a Source) {
+        let path = source.path.as_str();
+        for table in self.meter.each(&source.file.tables) {
+            let message = format!("external library `{path}` cannot declare `{}`", words::ROUTES);
+            self.refuse(file, Span::new(table.span.start, table.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+        }
+        for goal in self.meter.each(&source.file.goals) {
+            let message = format!("external library `{path}` cannot declare `{}`", words::GOAL);
+            self.refuse(file, goal.span, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+        }
+        for test in self.meter.each(&source.file.tests) {
+            let message = format!("external library `{path}` cannot declare `{}`", words::TEST);
+            self.refuse(file, Span::new(test.span.start, test.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+        }
+        for step in self.meter.each(&source.file.settings) {
+            let message = format!("external library `{path}` cannot hold test settings");
+            self.refuse(file, step.span, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+        }
+        for take in self.meter.each(&source.file.takes) {
+            let message = format!("external library `{path}` cannot declare `{}`", words::TAKE);
+            self.refuse(file, Span::new(take.span.start, take.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+        }
+        for preview in self.meter.each(&source.file.previews) {
+            let message = format!("external library `{path}` cannot declare `{}`", words::PREVIEW);
+            self.refuse(file, Span::new(preview.span.start, preview.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+        }
+        for person in self.meter.each(&source.file.people) {
+            let message = format!("external library `{path}` cannot declare `{}`", words::PERSON);
+            self.refuse(file, Span::new(person.span.start, person.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+        }
+    }
+
+    /// The built-in `Failure` shape, as a type: what `failure(bought)`
+    /// gives when it is not `none`.
+    pub(super) fn failure_ty(&self) -> Ty {
+        self.built_in.map_or_else(poison, |(shape, _)| Ty::Shape(out::ShapeId(shape)))
+    }
+
+    /// The class of a declaration at the top of a file: `None` for one
+    /// that was refused.
+    fn class(&self, item: Item) -> Option<Class> {
+        Some(match item {
+            Item::Shape(_) => Class::Shape,
+            Item::Resource(_) => Class::Resource,
+            Item::Extern(declared) if self.externs.get(declared).is_some_and(|info| info.source) => Class::Source,
+            Item::Extern(_) => Class::Extern,
+            Item::Send(_) => Class::Send,
+            Item::Function(_) => Class::Function,
+            Item::Fact(_) => Class::Fact,
+            Item::Component(_) => Class::Component,
+            Item::Style(_) => Class::Style,
+            Item::Event(_) => Class::Event,
+            Item::Tag(_) => Class::Tag,
+            Item::Broken => return None,
+        })
+    }
+
+    /// Where an event happens, written straight after `event`
+    /// (`event.place`), and an answer type or lines beneath it refused
+    /// (`event.answer`). One with no side is `client`, as a send with none
+    /// is.
+    fn event_place(&mut self, file: usize, event: &syn::Event) -> Side {
+        if let Some(answer) = &event.answer {
+            let message = format!("`{}` has an answer type, and an event has values and no answer", event.name.text);
+            self.refuse(file, answer.span, ids::EVENT_ANSWER, message, ids::EVENT_ANSWER.remedy());
+        }
+        if let Some(beneath) = event.beneath {
+            let message = format!("lines are written beneath `{}`, and nothing is written beneath an event", event.name.text);
+            self.refuse(file, beneath, ids::EVENT_ANSWER, message, ids::EVENT_ANSWER.remedy());
+        }
+        match &event.place {
+            Some(at) => at.side,
+            None => {
+                let message = format!("`{}` says nowhere it happens", event.name.text);
+                self.refuse(file, event.name.span, ids::EVENT_PLACE, message, ids::EVENT_PLACE.remedy());
+                Side::Client
+            }
+        }
+    }
+
+    /// Where a send runs, written straight after `send` (`send.place`).
+    fn place(&mut self, file: usize, send: &syn::Send) -> Side {
+        match &send.place {
+            Some(at) => at.side,
+            None => {
+                let message = format!("`{}` says nowhere it runs", send.name.text);
+                self.refuse(file, send.name.span, ids::SEND_PLACE, message, ids::SEND_PLACE.remedy());
+                Side::Client
+            }
+        }
+    }
+
+    /// The side whose host hands a resource in, written straight after
+    /// `resource`. One with no side is refused at its name
+    /// (`resource.place`) and is `client`, as a send with none is.
+    fn resource_place(&mut self, file: usize, resource: &syn::Resource) -> Side {
+        match resource.place {
+            Some(place) => place.side,
+            None => {
+                let message = format!("`{}` says no side whose host hands it in", resource.name.text);
+                self.refuse(file, resource.name.span, ids::RESOURCE_PLACE, message, ids::RESOURCE_PLACE.remedy());
+                Side::Client
+            }
+        }
+    }
+
+    /// `transient` on a resource a host hands in, which is never asked, so
+    /// has no answer to keep (`transient.handed_in`).
+    fn transient_handed_in(&mut self, file: usize, resource: &syn::Resource) {
+        if let Some(at) = resource.transient {
+            let message = format!("`{}` is handed in by a host, not asked of a source, so `{}` keeps nothing", resource.name.text, words::TRANSIENT);
+            self.refuse(file, at, ids::TRANSIENT_HANDED_IN, message, ids::TRANSIENT_HANDED_IN.remedy());
+        }
+    }
+
+    /// `persist` on a line that is no state's, a `derive`'s (`persist.derive`)
+    /// or a `resource`'s (`persist.resource`): refused at the first, which
+    /// says what the line is.
+    fn persist_not_state(&mut self, file: usize, persist: &[Span], kind: Kind, name: &str) {
+        if let Some(&at) = persist.first() {
+            let line = if kind.id == ids::PERSIST_DERIVE.id { words::DERIVE } else { words::RESOURCE };
+            let message = format!("`{name}` is a `{line}`, and `{}` marks a `{}`", words::PERSIST, words::STATE);
+            self.refuse(file, at, kind, message, kind.remedy());
+        }
+    }
+
+    /// `persist` on a state: on one of a component that is not the root
+    /// (`persist.root`), refused at the first; each after the first is
+    /// written twice (`persist.twice`).
+    fn persist_state(&mut self, file: usize, state: &syn::State, root: bool, component: &str) {
+        // An unmarked state costs nothing here.
+        let [first, rest @ ..] = state.persist.as_slice() else { return };
+        if !root {
+            let message = format!("`{}` is a state of `{component}`, not of the root, so `{}` saves nothing", state.name.text, words::PERSIST);
+            self.refuse(file, *first, ids::PERSIST_ROOT, message, ids::PERSIST_ROOT.remedy());
+        }
+        for &at in self.meter.each(rest) {
+            let message = format!("`{}` is written more than once on `{}`'s line", words::PERSIST, state.name.text);
+            self.refuse(file, at, ids::PERSIST_TWICE, message, ids::PERSIST_TWICE.remedy());
+        }
+    }
+
+    /// The text written at `at` in `file`, on one line, as the author
+    /// wrote it: none when it runs over more than one line or the file's
+    /// text is not at hand. Charges the meter for it.
+    fn written_at(&self, file: usize, at: Span) -> Option<&'a str> {
+        let info = self.files.get(file)?;
+        if at.start.line != at.end.line {
+            return None;
+        }
+        let from = *info.lines.get(usize::try_from(at.start.line).ok()?.checked_sub(1)?)?;
+        let line = info.text.get(from..)?.split('\n').next()?;
+        let start = usize::try_from(at.start.column).ok()?.checked_sub(1)?;
+        let count = usize::try_from(at.end.column).ok()?.checked_sub(1)?.checked_sub(start)?;
+        let begin = line.char_indices().nth(start).map(|(byte, _)| byte)?; // unmetered: charged below, at most its line
+        let end = line.get(begin..)?.char_indices().nth(count).map_or(line.len(), |(byte, _)| begin.saturating_add(byte)); // unmetered: as above
+        let written = line.get(begin..end)?;
+        self.meter.charge(end);
+        Some(written)
+    }
+
+    /// Line `line` of `file`, as written, and the byte at which each of
+    /// its characters starts: read once and charged once for its length,
+    /// so that many spans on it are sliced from it ([`sliced`]) in work
+    /// linear in the line.
+    fn line_at(&self, file: usize, line: u32) -> Option<(&'a str, Vec<usize>)> {
+        let info = self.files.get(file)?;
+        let from = *info.lines.get(usize::try_from(line).ok()?.checked_sub(1)?)?;
+        let text = info.text.get(from..)?.split('\n').next()?;
+        self.meter.charge(text.len().saturating_mul(2));
+        let starts = text.char_indices().map(|(byte, _)| byte).collect(); // unmetered: charged above, once
+        Some((text, starts))
+    }
+
+    fn declare_component(&mut self, file: usize, component: &'a syn::Component, root: bool) -> usize {
+        let id = self.components.len();
+        let recording = !root && self.writes_recording_device(component);
+        let mut info = ComponentInfo {
+            file,
+            syntax: component,
+            root,
+            members: HashMap::new(),
+            broken: HashSet::new(),
+            lost: false,
+            prop_syntax: Vec::new(),
+            props: Vec::new(),
+            props_span: None,
+            slot: None,
+            state_syntax: Vec::new(),
+            state_declared: Vec::new(),
+            state_types: Vec::new(),
+            state_values: Vec::new(),
+            derive_syntax: Vec::new(),
+            derive_types: Vec::new(),
+            derive_values: Vec::new(),
+            derive_server: Vec::new(),
+            value_order: Vec::new(),
+            action_syntax: Vec::new(),
+            receives: Vec::new(),
+            actions: Vec::new(),
+            route_components: Vec::new(),
+            hearing_syntax: Vec::new(),
+            hearings: Vec::new(),
+            task_syntax: Vec::new(),
+            tasks: Vec::new(),
+            task_phone: Vec::new(),
+            mutation_syntax: Vec::new(),
+            mutations: Vec::new(),
+            read_syntax: Vec::new(),
+            read_sources: Vec::new(),
+            read_types: Vec::new(),
+            read_server: Vec::new(),
+            read_checked: Vec::new(),
+            read_decls: Vec::new(),
+            reads: Vec::new(),
+            view_syntax: None,
+            view: Vec::new(),
+            router: None,
+            ids: HashMap::new(),
+            tests: Vec::new(),
+            animator_syntax: None,
+            animator: None,
+            host_tags: Vec::new(),
+            recording_syntax: recording,
+            host_tag_meta: Vec::new(),
+            recording: None,
+        };
+        if root {
+            self.declare_router_state(file, &mut info);
+        }
+        let mut props_seen = false;
+        for member in self.meter.each(&component.members) {
+            match member {
+                syn::Member::Props { span, fields, comments: _ } => {
+                    if props_seen {
+                        self.twice(file, *span, words::PROPS);
+                    } else {
+                        info.props_span = Some(syn::along(span.start, syn::count(words::PROPS)));
+                    }
+                    props_seen = true;
+                    for field in self.meter.each(fields) {
+                        let index = info.prop_syntax.len();
+                        if self.member(file, &mut info, &field.name, Member::Prop(index)) {
+                            info.prop_syntax.push(field);
+                        }
+                    }
+                }
+                syn::Member::State(state) => {
+                    self.persist_state(file, state, root, &component.name.text);
+                    let index = info.state_syntax.len();
+                    if self.member(file, &mut info, &state.name, Member::State(index)) {
+                        info.state_syntax.push(state);
+                    }
+                }
+                syn::Member::Derive(derive) => {
+                    self.persist_not_state(file, &derive.persist, ids::PERSIST_DERIVE, &derive.name.text);
+                    let index = info.derive_syntax.len();
+                    if self.member(file, &mut info, &derive.name, Member::Derive(index)) {
+                        info.derive_syntax.push(derive);
+                    }
+                }
+                syn::Member::Action(action) => {
+                    let index = info.action_syntax.len();
+                    if self.member(file, &mut info, &action.name, Member::Action(index)) {
+                        info.action_syntax.push(action);
+                    }
+                }
+                syn::Member::Slot { span, comments: _ } => {
+                    if root {
+                        let message = format!("the root declares no `{}`: nothing uses the root in a view", words::SLOT);
+                        self.refuse(file, *span, ids::SLOT_ROOT, message, ids::SLOT_ROOT.remedy());
+                    } else if info.slot.is_some() {
+                        self.twice(file, *span, words::SLOT);
+                    } else {
+                        info.slot = Some(*span);
+                    }
+                }
+                syn::Member::View { span, nodes, comments: _ } if root && self.table.is_some() => {
+                        if self.table.as_ref().is_some_and(|table| table.view.is_some()) {
+                            self.twice(file, *span, words::VIEW);
+                        } else if let Some(table) = self.table.as_mut() {
+                            table.view = Some(nodes.as_slice());
+                        }
+                    }
+                syn::Member::View { span, nodes, comments: _ } => {
+                    if root {
+                        // A line the reader refused may have been the table
+                        // this view lists.
+                        if !self.table_unsure_in(file) {
+                            let message = format!("the root's `{}` draws the stack, and this file has no `{}`", words::VIEW, words::ROUTES);
+                            self.refuse(file, *span, ids::ROOT_VIEW_WITHOUT_ROUTES, message, ids::ROOT_VIEW_WITHOUT_ROUTES.remedy());
+                        }
+                    } else if info.view_syntax.is_some() {
+                        self.twice(file, *span, words::VIEW);
+                    } else {
+                        info.view_syntax = Some(nodes.as_slice());
+                    }
+                }
+                syn::Member::Animator(animator) => {
+                    if info.animator_syntax.is_some() {
+                        let message = format!("`{}` has an `{}` already: a component has one, with a `{}` for each part that plays apart", component.name.text, words::ANIMATOR, words::LAYER);
+                        self.refuse(file, animator.word, ids::ANIMATOR_TWICE, message, ids::ANIMATOR_TWICE.remedy());
+                    } else {
+                        info.animator_syntax = Some(animator);
+                    }
+                }
+                syn::Member::Table(table) => self.table_in_component(file, table, &component.name.text),
+                syn::Member::Goal(goal) => {
+                    let message = format!(
+                        "a `{}` line belongs at the top of the root file, not inside `{}`",
+                        words::GOAL,
+                        component.name.text
+                    );
+                    let fix = Remedy::written(
+                        Written::GoalPlaceComponent,
+                        format!(
+                            "Move the `{}` line to the top of the root file, at the left edge, above `{} {}`.",
+                            words::GOAL,
+                            words::COMPONENT,
+                            component.name.text
+                        ),
+                    );
+                    self.refuse(file, goal.span, ids::GOAL_PLACE, message, fix);
+                }
+                syn::Member::Hearing(hearing) => {
+                    if !root && !recording {
+                        let message = format!(
+                            "`{} {}` is written in `{}`, and only the root, where every Experience starts, hears an event",
+                            words::ON,
+                            hearing.event.text,
+                            component.name.text
+                        );
+                        let at = Span::new(hearing.span.start, hearing.event.span.end);
+                        self.refuse(file, at, ids::ON_PLACE, message, ids::ON_PLACE.remedy());
+                    } else {
+                        info.hearing_syntax.push(hearing);
+                    }
+                }
+                syn::Member::Task(task) => {
+                    if !root && !recording {
+                        self.root_only(file, task.span, words::TASK);
+                    } else {
+                        let index = info.task_syntax.len();
+                        if self.member(file, &mut info, &task.name, Member::Task(index)) {
+                            info.task_syntax.push(task);
+                        }
+                    }
+                }
+                syn::Member::Mutation(mutation) => {
+                    if !root {
+                        let message = format!("a mutation holds what a send of the root brings back, so only the root declares one, and `{}` is not the root", component.name.text);
+                        self.refuse(file, mutation.span, ids::MUTATION_NOT_ROOT, message, ids::MUTATION_NOT_ROOT.remedy());
+                    } else {
+                        let index = info.mutation_syntax.len();
+                        if self.member(file, &mut info, &mutation.name, Member::Mutation(index)) {
+                            info.mutation_syntax.push(mutation);
+                        }
+                    }
+                }
+                syn::Member::Asked(asked) => {
+                    self.persist_not_state(file, &asked.persist, ids::PERSIST_RESOURCE, &asked.name.text);
+                    if !root {
+                        let message = format!(
+                            "a resource that asks a source is asked and held by the root, so only the root declares one, and `{}` is not the root",
+                            component.name.text
+                        );
+                        self.refuse(file, asked.span, ids::RESOURCE_NOT_ROOT, message, ids::RESOURCE_NOT_ROOT.remedy());
+                    } else {
+                        let index = info.read_syntax.len();
+                        if self.member(file, &mut info, &asked.name, Member::Read(index)) {
+                            info.read_syntax.push(asked);
+                        }
+                    }
+                }
+                syn::Member::Test(test) => {
+                    let message = format!("a test is written in a test file, not inside `{}`", component.name.text);
+                    self.refuse(file, Span::new(test.span.start, test.name.span.end), ids::TEST_FILE, message, ids::TEST_FILE.remedy());
+                }
+                syn::Member::Resource(resource) => {
+                    self.persist_not_state(file, &resource.persist, ids::PERSIST_RESOURCE, &resource.name.text);
+                    self.in_component(file, resource.span, words::RESOURCE);
+                }
+                syn::Member::Send(send) => self.in_component(file, send.span, words::SEND),
+            }
+        }
+        // Each name a member line the reader refused declares is broken,
+        // where no member read is named so ([`syn::Broken`]).
+        for refused in &component.broken { // unmetered: what the reader refused, which the reader bounds
+            info.lost |= refused.more;
+            for name in &refused.names { // unmetered: as above
+                if !info.members.contains_key(name.text.as_str()) {
+                    info.broken.insert(name.text.as_str());
+                }
+            }
+        }
+        self.components.push(info);
+        id
+    }
+
+    /// Whether `component`'s first `view` member writes a `recording-device`
+    /// element anywhere beneath it, regardless of member order.
+    fn writes_recording_device(&self, component: &'a syn::Component) -> bool {
+        let mut stack: Vec<&'a syn::Node> = Vec::new();
+        for member in self.meter.each(&component.members) {
+            if let syn::Member::View { nodes, .. } = member {
+                stack.extend(self.meter.each(nodes));
+                break;
+            }
+        }
+        while let Some(node) = stack.pop() {
+            if !self.meter.charge(1) {
+                return false;
+            }
+            match node {
+                syn::Node::Element(element) => {
+                    if element.tag.text == crate::library::RECORDING_DEVICE {
+                        return true;
+                    }
+                    stack.extend(self.meter.each(&element.children));
+                }
+                syn::Node::If { then, otherwise, .. } => {
+                    stack.extend(self.meter.each(then));
+                    if let Some(otherwise) = otherwise {
+                        stack.extend(self.meter.each(&otherwise.nodes));
+                    }
+                }
+                syn::Node::For { body, .. } => {
+                    stack.extend(self.meter.each(body));
+                }
+                syn::Node::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        stack.extend(self.meter.each(&case.nodes));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The enum whose members are `written`, in this order: the one every
+    /// place that writes them so names, made the first time, of the set of
+    /// its members, made the first time any order of them is met, in this
+    /// order. Its members' text is charged as it is looked up, and again
+    /// as it is kept.
+    pub(super) fn enumeration<S: AsRef<str>>(&mut self, written: &[S]) -> EnumId {
+        let bytes = self.meter.each(written).map(|member| member.as_ref().len()).fold(written.len(), usize::saturating_add);
+        self.meter.charge(bytes);
+        let members: Vec<String> = written.iter().map(|member| member.as_ref().to_string()).collect(); // unmetered: charged above
+        if let Some(&found) = self.interned.get(&members) {
+            let set = self.enums.get(found).map_or(0, |info| info.set);
+            return EnumId { set, written: found };
+        }
+        self.meter.charge(bytes);
+        let set = self.set(&members);
+        let enumeration = self.enums.len();
+        self.interned.insert(members.clone(), enumeration);
+        self.enums.push(EnumInfo { members, set });
+        EnumId { set, written: enumeration }
+    }
+
+    /// The set of `members`, made in their order when no list of it was
+    /// met before. A set that shares its key is the one only when each
+    /// holds every member of the other: each looked up charged.
+    fn set(&mut self, members: &[String]) -> usize {
+        let key = set_key(&self.meter, members);
+        let same = |set: &SetInfo| {
+            let mine: HashSet<&str> = self.meter.each(members).map(String::as_str).collect();
+            let holds = |one: &[String], other: &dyn Fn(&str) -> bool| {
+                self.meter.each(one).all(|member| {
+                    self.meter.charge(member.len());
+                    other(member)
+                })
+            };
+            holds(members, &|member| set.values.contains_key(member)) && holds(&set.members, &|member| mine.contains(member))
+        };
+        let found = self.set_of.get(&key).and_then(|sets| self.meter.each(sets).copied().find(|&set| self.sets.get(set).is_some_and(same)));
+        if let Some(found) = found {
+            return found;
+        }
+        let set = self.sets.len();
+        let mut values: HashMap<String, usize> = HashMap::new();
+        for (index, member) in self.meter.each(members.iter().enumerate()) {
+            values.entry(member.clone()).or_insert(index);
+        }
+        self.set_of.entry(key).or_default().push(set);
+        self.sets.push(SetInfo { members: members.to_vec(), values }); // unmetered: charged by the caller as it is kept
+        set
+    }
+
+    /// The members of an enum as the place that holds it writes them.
+    pub(super) fn written_members(&self, enumeration: EnumId) -> &[String] {
+        self.enums.get(enumeration.written).map_or(&[], |info| info.members.as_slice())
+    }
+
+    /// The member of an enum at `position` in its set: the text of a value.
+    pub(super) fn member_at(&self, enumeration: EnumId, position: usize) -> Option<&String> {
+        self.sets.get(enumeration.set).and_then(|set| set.members.get(position))
+    }
+
+    /// The field of a map keyed by the enum that holds the value of its
+    /// member at `position`: the member's rank in the text order of the
+    /// set's members ([`primer_plan::text_order`]), each member charged.
+    pub(super) fn key_field(&self, enumeration: EnumId, position: usize) -> Option<usize> {
+        let set = self.sets.get(enumeration.set)?;
+        let bytes = self.meter.each(&set.members).map(String::len).fold(set.members.len(), usize::saturating_add);
+        let steps = usize::try_from(set.members.len().max(1).ilog2()).unwrap_or(usize::MAX).saturating_add(1);
+        self.meter.charge(bytes.saturating_mul(steps));
+        primer_plan::text_order(&set.members).get(position).copied()
+    }
+
+    /// The position of `member` in the enum's set, if it is one of its
+    /// members, its text charged as it is looked up: a value of the enum,
+    /// the same in every order its members are written in.
+    pub(super) fn member_of(&self, enumeration: EnumId, member: &str) -> Option<usize> {
+        self.meter.charge(member.len());
+        self.sets.get(enumeration.set).and_then(|set| set.values.get(member)).copied()
+    }
+
+    /// Whether the enum `wide` holds every member of `narrow`, each
+    /// member looked up charged ([`types::fits_by`]).
+    pub(super) fn holds(&self, wide: EnumId, narrow: EnumId) -> bool {
+        if wide == narrow {
+            return true;
+        }
+        let (Some(wide), Some(narrow)) = (self.sets.get(wide.set), self.sets.get(narrow.set)) else { return false };
+        self.meter.each(&narrow.members).all(|member| {
+            self.meter.charge(member.len());
+            wide.values.contains_key(member.as_str())
+        })
+    }
+
+    /// Whether a value of `have` stands where `want` is needed, turned to
+    /// it as it is handed ([`types::fits_by`]).
+    pub(super) fn fits_value(&self, want: &Ty, have: &Ty) -> types::Fit {
+        types::fits_by(want, have, Some(&|wide, narrow| self.holds(wide, narrow)))
+    }
+
+    /// The one type two values that must agree give, each turned to it
+    /// ([`types::join_by`]); two enums neither of which holds the other's
+    /// members give their union: the first's members in order, then each
+    /// of the second's the first lacks ([`Self::union`]).
+    pub(super) fn join_value(&mut self, one: &Ty, other: &Ty) -> Option<Ty> {
+        if let Some(joined) = types::join_by(one, other, Some(&|wide, narrow| self.holds(wide, narrow))) {
+            return Some(joined);
+        }
+        let (first, second, maybe) = types::enums_of(one, other)?;
+        let union = Ty::Enum(self.union(first, second));
+        Some(if maybe { optional(union) } else { union })
+    }
+
+    /// The enum of the members of `first`, in the order written, then
+    /// each member of `second` that `first` lacks, in the order written.
+    fn union(&mut self, first: EnumId, second: EnumId) -> EnumId {
+        let held = self.sets.get(first.set).map(|set| &set.values);
+        let (written, more) = (self.written_members(first), self.written_members(second));
+        self.meter.charge(written.len().saturating_add(more.len()));
+        let lacks = self.meter.each(more).filter(|member| {
+            self.meter.charge(member.len());
+            held.is_none_or(|held| !held.contains_key(member.as_str()))
+        });
+        let members: Vec<String> = written.iter().chain(lacks).cloned().collect(); // unmetered: charged above, and each member again as it is kept
+        self.enumeration(&members)
+    }
+
+    /// Declares a member's name. Gives whether it was new.
+    fn member(&mut self, file: usize, info: &mut ComponentInfo<'a>, name: &'a syn::Name, member: Member) -> bool {
+        self.not_reserved(file, name, Declares::Value);
+        let Some(&present) = info.members.get(name.text.as_str()) else {
+            info.members.insert(name.text.as_str(), member);
+            return true;
+        };
+        let first = match present {
+            Member::Prop(index) => info.prop_syntax.get(index).map(|field| field.name.span),
+            Member::State(index) => info.state_syntax.get(index).map(|state| state.name.span),
+            Member::Derive(index) => info.derive_syntax.get(index).map(|derive| derive.name.span),
+            Member::Action(index) => info.action_syntax.get(index).map(|action| action.name.span),
+            Member::Task(index) => info.task_syntax.get(index).map(|task| task.name.span),
+            Member::Mutation(index) => info.mutation_syntax.get(index).map(|mutation| mutation.name.span),
+            Member::Read(index) => info.read_syntax.get(index).map(|asked| asked.name.span),
+        };
+        let message = format!("`{}` is declared twice in this component", name.text);
+        let fix = Remedy::one_of(Written::MemberTwice, "", &["give this member a name no other member of the component has".to_string(), "remove it".to_string()], ".");
+        self.declared_twice(file, name, message, first, fix);
+        false
+    }
+
+    /// Refuses a name declared a second time: `first` is where the first
+    /// is, which explains it, and `fix` is the place's own way out.
+    fn declared_twice(&mut self, file: usize, name: &syn::Name, message: String, first: Option<Span>, fix: Remedy) {
+        let twice = ids::NAME_DECLARED_TWICE;
+        let also = first.map(|at| Seen { file, at, note: format!("the first `{}` is here", name.text) }).into_iter().collect(); // unmetered: at most one
+        self.raise(Raised { also, ..Raised::new(file, name.span, twice, message, fix) });
+    }
+
+    fn root_only(&mut self, file: usize, at: Span, word: &str) {
+        let message = format!("only the root holds `{word}`, and this component is not the root");
+        self.refuse(file, at, ids::ROOT_ONLY, message, ids::ROOT_ONLY.remedy());
+    }
+
+    fn twice(&mut self, file: usize, at: Span, word: &str) {
+        let message = format!("a component holds one `{word}`, and this is a second");
+        self.refuse(file, at, ids::SYNTAX_TWICE, message, ids::SYNTAX_TWICE.remedy());
+    }
+
+    fn in_component(&mut self, file: usize, at: Span, word: &str) {
+        let message = format!("a `{word}` is declared at the top of a file, never in a component");
+        self.refuse(file, at, ids::DECLARATION_IN_COMPONENT, message, ids::DECLARATION_IN_COMPONENT.remedy());
+    }
+
+    // ---- Bringing names in ------------------------------------------------
+
+    /// PROVISIONAL, UNIV-6445: what a `use` may bring in from a file: its
+    /// own declarations at the top of the file, a shape shared between
+    /// files among them, and nothing else. A `use` reads only the other
+    /// file's own declarations, never what it brings in, and no two files
+    /// bring names in from each other in a circle ([`Checker::circles`]).
+    fn exports(&self, file: usize) -> HashMap<&'a str, Item> {
+        self.files.get(file).map(|info| info.declared.clone()).unwrap_or_default()
+    }
+
+    /// PROVISIONAL, UNIV-6445: files may not bring names in from each other
+    /// in a circle of any length, a file that brings in from itself among
+    /// them (`use.circle`). The files and their `use`s are one graph,
+    /// walked once; each `use` that closes a circle is refused at its path.
+    fn circles(&mut self, paths: &HashMap<String, usize>) {
+        let mut edges: Vec<Vec<Edge>> = Vec::new();
+        for info in self.meter.each(&self.files) {
+            let out = self
+                .meter
+                .each(&info.syntax.uses)
+                .filter_map(|used| {
+                    let &to = paths.get(&used.from.text)?;
+                    if info.external && !self.files.get(to).is_some_and(FileInfo::is_library) {
+                        return None;
+                    }
+                    Some(Edge { to, at: used.from.span })
+                })
+                .collect();
+            edges.push(out);
+        }
+        for (from, edge) in self.meter.each(graph::walk(&edges, self.meter).loops) {
+            let path = |file: usize| self.files.get(file).map_or("", |info| info.path);
+            let message = if from == edge.to {
+                format!("`{}` brings names in from itself", path(from))
+            } else {
+                format!("`{}` brings names in from `{}`, which brings names in from `{0}`, in a circle", path(from), path(edge.to))
+            };
+            self.refuse(from, edge.at, ids::USE_CIRCLE, message, ids::USE_CIRCLE.remedy());
+        }
+    }
+
+    /// Phase 3: each file's `use`s.
+    fn bring_in(&mut self, paths: &HashMap<String, usize>) {
+        self.circles(paths);
+        let mut exports: Vec<HashMap<&'a str, Item>> = Vec::new();
+        for file in self.meter.each(0..self.files.len()) {
+            let given = self.exports(file);
+            exports.push(given);
+        }
+        for file in self.meter.each(0..self.files.len()) {
+            let Some(syntax) = self.files.get(file).map(|info| info.syntax) else { continue };
+            let mut scope = self.files.get(file).map(|info| info.scope.clone()).unwrap_or_default();
+            let mut brings_broken = false;
+            let in_test_file = self.files.get(file).is_some_and(|info| info.test_file);
+            let in_shipped = self.files.get(file).is_some_and(|info| info.shipped);
+            let in_external = self.files.get(file).is_some_and(|info| info.external);
+            let here_path = self.files.get(file).map_or("", |info| info.path);
+            for used in self.meter.each(&syntax.uses) {
+                // A test file gives nothing, known by the path's ending
+                // whether or not it is handed in: what the line names is
+                // broken. A test file's own `use` line is refused as what
+                // a test file does not hold ([`Self::test_file_holds`]).
+                let of_test_file = words::is_test_file(&used.from.text);
+                if of_test_file && !in_test_file {
+                    let message = format!("`{}` is a test file, and nothing is used from one", used.from.text);
+                    self.refuse(file, used.from.span, ids::USE_TEST_FILE, message, ids::USE_TEST_FILE.remedy());
+                }
+                brings_broken |= of_test_file;
+                let raw_from = paths.get(&used.from.text).copied().filter(|_| !of_test_file);
+                let blocked_local = in_external
+                    && raw_from.is_some_and(|to| self.files.get(to).is_some_and(|info| !info.is_library()));
+                let from = raw_from.filter(|_| !blocked_local);
+                // A file the reader refused as a whole gives every name
+                // brought in from it broken, and is refused nothing more.
+                let unread = from.and_then(|from| self.files.get(from)).is_some_and(|info| info.unread);
+                // A file whose refused lines may have declared what it does
+                // not give gives it broken.
+                let lost = from.and_then(|from| self.files.get(from)).is_some_and(|info| info.lost);
+                let given = from.filter(|_| !unread).and_then(|from| exports.get(from));
+                brings_broken |= unread;
+                if given.is_some()
+                    && self.standalone
+                    && !in_shipped
+                    && !in_test_file
+                    && from.and_then(|to| self.files.get(to)).is_some_and(|info| {
+                        info.shipped && info.path.starts_with(crate::library::NUXIE_NAMESPACE_PREFIX)
+                    })
+                {
+                    let message = format!(
+                        "`{}` is a Nuxie Cloud platform library and cannot be imported in standalone mode",
+                        used.from.text
+                    );
+                    self.refuse(file, used.from.span, ids::STANDALONE_PLATFORM_LIBRARY, message, ids::STANDALONE_PLATFORM_LIBRARY.remedy());
+                }
+                if given.is_none() && !unread && !of_test_file {
+                    if blocked_local {
+                        let message = format!("external library `{here_path}` cannot import Experience file `{}`", used.from.text);
+                        self.refuse(file, used.from.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                    } else if used.from.text == crate::library::REMOVED_GOALS {
+                        let message = format!(
+                            "`{}` was removed: an Experience's goal is one line at the top of the root file, `{} \"$purchase_completed\" {} 14d`",
+                            crate::library::REMOVED_GOALS,
+                            words::GOAL,
+                            words::WITHIN
+                        );
+                        self.refuse(file, used.from.span, ids::GOAL_REMOVED, message, ids::GOAL_REMOVED.remedy());
+                    } else {
+                        let message = format!("no file handed in, and no library the compiler ships, is `{}`", used.from.text);
+                        self.refuse(file, used.from.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                    }
+                }
+                for name in self.meter.each(&used.names) {
+                    // Under `profile = "app"`, external UI-kit libraries may hold
+                    // theme-only or keyframes-only modules. When the module does
+                    // not already export a scoped declaration under `name`, allow
+                    // explicit `use theme from "<lib>"` or `use <keyframes> from "<lib>"`
+                    // to load those program-global declarations.
+                    if self.app_profile
+                        && !unread
+                        && given.is_none_or(|g| !g.contains_key(name.text.as_str()))
+                        && let Some(from_file) = from
+                        && let Some(from_info) = self.files.get(from_file).filter(|info| info.external)
+                    {
+                        let imports_global = (name.text == words::THEME
+                            && self
+                                .meter
+                                .each(&from_info.syntax.declarations)
+                                .any(|d| matches!(d, syn::Declaration::Theme(_))))
+                            || self.meter.each(&from_info.syntax.declarations).any(|d| {
+                                matches!(d, syn::Declaration::Keyframes(k) if k.name.text == name.text)
+                            });
+                        if imports_global {
+                            continue;
+                        }
+                    }
+                    let item = match given {
+                        None => Item::Broken,
+                        Some(given) => match given.get(name.text.as_str()) {
+                            Some(item) => {
+                                brings_broken |= *item == Item::Broken;
+                                *item
+                            }
+                            None if lost => {
+                                brings_broken = true;
+                                Item::Broken
+                            }
+                            None => {
+                                let message = format!("`{}` declares nothing named `{}`", used.from.text, name.text);
+                                // A name it declares, where it declares one;
+                                // declared there, where the file is not a
+                                // shipped or external library.
+                                let mut ways = Vec::new();
+                                if !given.is_empty() {
+                                    ways.push("bring in a name the file declares at its top".to_string());
+                                }
+                                if !from.and_then(|from| self.files.get(from)).is_some_and(FileInfo::is_library) {
+                                    ways.push("declare this one at the top of that file".to_string());
+                                }
+                                let fix = Remedy::one_of(Written::UseNothing, "", &ways, ".");
+                                self.refuse(file, name.span, ids::NAME_UNKNOWN, message, fix);
+                                Item::Broken
+                            }
+                        },
+                    };
+                    let declares = Declares::of(item);
+                    self.not_reserved(file, name, declares);
+                    match scope.get(name.text.as_str()) {
+                        // A broken name never collides: what is read wins,
+                        // whichever comes first.
+                        Some(Item::Broken) => {
+                            scope.insert(name.text.as_str(), item);
+                        }
+                        Some(_) if item == Item::Broken => {}
+                        Some(&present) if present != item => {
+                            let message = format!("`{}` already names something in this file", name.text);
+                            let twice = ids::NAME_DECLARED_TWICE;
+                            // What to write in this `use`: the declaration
+                            // is read at its other places, so it is the `also`.
+                            let fix = Remedy::here(Written::UseTwice, "Leave the name out of this `use`: in this file it names what the other declaration declares.");
+                            let also = self
+                                .declared_at(present)
+                                .map(|(at, first)| Seen { file: at, at: first.span, note: format!("`{}` is declared here", first.text) })
+                                .into_iter() // unmetered: at most one
+                                .collect();
+                            self.raise(Raised { also, ..Raised::new(file, name.span, twice, message, fix) });
+                        }
+                        Some(_) => {}
+                        None => {
+                            scope.insert(name.text.as_str(), item);
+                        }
+                    }
+                }
+            }
+            // The built-in `Failure`, where the file names nothing so.
+            if let Some((shape, _)) = self.built_in {
+                scope.entry(words::FAILURE_SHAPE).or_insert(Item::Shape(shape));
+            }
+            if let Some(info) = self.files.get_mut(file) {
+                info.scope = scope;
+                info.brings_broken = brings_broken;
+            }
+        }
+    }
+
+    // ---- Declared types ---------------------------------------------------
+
+    /// Phase 4: every declared type, then the loops among shapes.
+    fn resolve(&mut self) {
+        for shape in self.meter.each(0..self.shapes.len()) {
+            let Some((file, syntax)) = self.shapes.get(shape).map(|info| (info.file, info.syntax)) else { continue };
+            let (fields, by_name) = self.fields(Site::File(file), &syntax.fields, TypeAt::Field);
+            if let Some(info) = self.shapes.get_mut(shape) {
+                info.fields = fields;
+                info.by_name = by_name;
+            }
+            self.shape_rules(shape);
+        }
+        self.judge_shapes();
+        self.shape_loops();
+        self.shape_entries();
+        self.shape_depths();
+        for resource in self.meter.each(0..self.resources.len()) {
+            let Some((file, syntax)) = self.resources.get(resource).map(|info| (info.file, info.syntax)) else {
+                continue;
+            };
+            let ty = self.declared_type(Site::File(file), &syntax.is, TypeAt::Resource);
+            if let Some(info) = self.resources.get_mut(resource) {
+                info.ty = ty;
+            }
+        }
+        for declared in self.meter.each(0..self.externs.len()) {
+            let Some((file, syntax)) = self.externs.get(declared).map(|info| (info.file, info.syntax)) else { continue };
+            let signature = self.signature(file, &syntax.parameters, TypeAt::Parameter, Untyped::of_send(syntax));
+            let answer = match &syntax.answer {
+                Some(is) => Some(self.answer_type(file, &syntax.name, syntax.source, is)),
+                None if syntax.source => None,
+                None => Some(poison()),
+            };
+            if let Some(info) = self.externs.get_mut(declared) {
+                info.signature = signature;
+                info.answer = answer;
+            }
+        }
+        for send in self.meter.each(0..self.sends.len()) {
+            let Some((file, syntax)) = self.sends.get(send).map(|info| (info.file, info.syntax)) else { continue };
+            let signature = self.signature(file, &syntax.parameters, TypeAt::Parameter, Untyped::of_send(syntax));
+            if let Some(info) = self.sends.get_mut(send) {
+                info.signature = signature;
+            }
+        }
+        for event in self.meter.each(0..self.events.len()) {
+            let Some((file, syntax, place)) = self.events.get(event).map(|info| (info.file, info.syntax, info.place)) else { continue };
+            let signature = self.signature(file, &syntax.parameters, TypeAt::Parameter, Untyped::Refused(syntax.span.start));
+            if place == Side::Web {
+                for field in self.meter.each(&signature.parameters) {
+                    if is_poison(&field.ty) {
+                        continue;
+                    }
+                    let ok = matches!(&field.ty, Ty::Optional(inner) if matches!(inner.as_ref(), Ty::Text));
+                    if !ok {
+                        let type_span = self
+                            .meter
+                            .each(&syntax.parameters)
+                            .find(|p| p.span == field.span)
+                            .and_then(|p| p.is.as_ref().map(|t| t.span))
+                            .unwrap_or(field.span);
+                        let message = format!(
+                            "parameter `{}` on `{} {} {}` has type `{}`, and every `{} {}` parameter must be `option<string>`",
+                            field.name.text,
+                            words::EVENT,
+                            words::WEB,
+                            syntax.name.text,
+                            self.show(&field.ty),
+                            words::EVENT,
+                            words::WEB
+                        );
+                        self.refuse(file, type_span, ids::EVENT_WEB_PARAMETER, message, ids::EVENT_WEB_PARAMETER.remedy());
+                    }
+                }
+            }
+            if let Some(info) = self.events.get_mut(event) {
+                info.signature = signature;
+            }
+        }
+        for function in self.meter.each(0..self.functions.len()) {
+            let Some((file, syntax)) = self.functions.get(function).map(|info| (info.file, info.syntax)) else {
+                continue;
+            };
+            // A function is written where it is called, so what it takes
+            // and gives is never sent.
+            let at = TypeAt::Function;
+            let signature = self.signature(file, &syntax.parameters, at, Untyped::Refused(syntax.span.start));
+            let returns = self.declared_type(Site::File(file), &syntax.returns, at).unwrap_or_else(poison);
+            if let Some(info) = self.functions.get_mut(function) {
+                info.signature = signature;
+                info.returns = returns;
+            }
+        }
+        for component in self.meter.each(0..self.components.len()) {
+            self.resolve_component(component);
+        }
+    }
+
+    /// The answer type of a send or a source. A source answers any type a
+    /// host may give ([`TypeAt::Answer`]); a send answers a shape
+    /// (`send.answer_type`), even for one value, and a plain value is
+    /// refused with the one-field shape to write in its place. Poison where
+    /// it is refused.
+    fn answer_type(&mut self, file: usize, name: &syn::Name, source: bool, is: &'a syn::Type) -> Ty {
+        let ty = self.declared_type(Site::File(file), is, TypeAt::Answer).unwrap_or_else(poison);
+        if source {
+            return ty;
+        }
+        if is_poison(&ty) || matches!(ty, Ty::Shape(_)) {
+            return ty;
+        }
+        let shown = self.show(&ty);
+        let shape = shape_named_for(&name.text, &[]);
+        {
+            let message = format!("`{}` answers {shown}, and a send answers a shape, even for one value: the mutation it lands in holds the shape's fields", name.text);
+            let fix = Remedy::written(
+                Written::SendAnswerShape,
+                format!("Declare a shape of one field, `shape {shape}` with the line `value: {shown}` beneath it, write `: {shape}` in place of `: {shown}`, and read `.value` of the mutation it lands in; name the shape and its field for what they say."),
+            );
+            self.refuse(file, is.span, ids::SEND_ANSWER_TYPE, message, fix);
+        }
+        poison()
+    }
+
+    /// The mutations of the root: each holds a shape a send answers, and
+    /// its `then` is a root action that takes nothing, never with
+    /// `parallel`.
+    fn mutations(&mut self, component: usize) {
+        let Some(info) = self.components.get(component) else { return };
+        let file = info.file;
+        let site = Site::Component(component);
+        let syntaxes = info.mutation_syntax.clone();
+        let mut mutations = Vec::new();
+        for mutation in self.meter.each(syntaxes) {
+            let ty = self.declared_type(site, &mutation.is, TypeAt::Answer).unwrap_or_else(poison);
+            let ty = if is_poison(&ty) || matches!(ty, Ty::Shape(_)) {
+                ty
+            } else {
+                let message = format!("`{}` holds {}, and a mutation holds the shape a send answers", mutation.name.text, self.show(&ty));
+                self.refuse(file, mutation.is.span, ids::MUTATION_TYPE, message, ids::MUTATION_TYPE.remedy());
+                poison()
+            };
+            let mode = mutation.mode.map(|mode| mode.mode);
+            let then = mutation.then.as_ref().and_then(|then| self.mutation_then(component, mutation, then));
+            let cx = self.cx(site);
+            let mut refreshes: Vec<usize> = self.meter.each(&mutation.refreshes).filter_map(|name| self.asked_named(&cx, name, words::REFRESHES)).collect();
+            self.meter.charge(refreshes.len());
+            refreshes.sort_unstable();
+            refreshes.dedup();
+            mutations.push(out::MutationDecl { span: mutation.span, name: mutation.name.clone(), ty, mode, then, refreshes });
+        }
+        if let Some(info) = self.components.get_mut(component) {
+            info.mutations = mutations;
+        }
+    }
+
+    /// The action a mutation's `then` runs: a root action that takes
+    /// nothing, on a mutation that is not `parallel`.
+    fn mutation_then(&mut self, component: usize, mutation: &'a syn::Mutation, then: &'a syn::ThenAt) -> Option<usize> {
+        let file = self.components.get(component)?.file;
+        if mutation.mode.is_some_and(|mode| mode.mode == syn::Mode::Parallel) {
+            let message = format!("`{}` is `{}`, so its answers land in no order, and a `then` runs for one answer at a time", mutation.name.text, words::PARALLEL);
+            self.refuse(file, then.span, ids::MUTATION_THEN_PARALLEL, message, ids::MUTATION_THEN_PARALLEL.remedy());
+            return None;
+        }
+        let cx = self.cx(Site::Component(component));
+        let name = then.action.text.as_str();
+        let at = then.action.span;
+        let held = mutation.name.text.as_str();
+        let found = self.find(&cx, name, Space::Value);
+        if self.refuse_verdict(&cx, at, name, found, self.then_verdict(component, at, name, found, held)) {
+            return None;
+        }
+        match found {
+            Found::Member(Member::Action(action)) => Some(action),
+            Found::Nothing => {
+                let answer = |checker: &mut Self| {
+                    if checker.foreign(file, name, || crate::foreign::name(name, at, None)) {
+                        return near::Unknown::Answered;
+                    }
+                    near::Unknown::Near(format!("nothing in reach is named `{name}`"), checker.unknown_remedy(&cx, near::Takes::Action, name))
+                };
+                let verdict = |checker: &Self, near: &'a str, found: Found| checker.then_verdict(component, at, near, found, held);
+                self.unknown_name(&cx, at, name, &[near::Reads::Name(near::Takes::Action)], answer, verdict, |_| None);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// What the `then` of the mutation `held` of the root `component`
+    /// gives `name`, written at `at`, where the resolver finds `found`
+    /// ([`near::Verdict`]): an action of the root that takes nothing is
+    /// run; one that takes values is `mutation.then_params`; a name of
+    /// another kind is refused for what it is.
+    fn then_verdict(&self, component: usize, at: Span, name: &str, found: Found, held: &str) -> near::Verdict {
+        match found {
+            Found::Member(Member::Action(action)) if self.receive_count(Some(component), action) > 0 => near::Verdict::Refused(near::Said {
+                at,
+                kind: ids::MUTATION_THEN_PARAMS,
+                message: format!("`{name}` takes values, and a mutation's `then` runs it with none: it reads the answer from `{held}`"),
+                fix: ids::MUTATION_THEN_PARAMS.remedy(),
+            }),
+            Found::Nothing | Found::Member(Member::Action(_)) | Found::Item(Item::Broken) => near::Verdict::Takes,
+            _ => near::Verdict::Role(near::Role {
+                kind: ids::NAME_WRONG_ROLE,
+                does: format!(", and a mutation's `{}` runs an action of the root", words::THEN),
+                fix: Remedy::written(Written::MutationThenRole, format!("Name an action of the root after `{}`, one that takes nothing.", words::THEN)),
+            }),
+        }
+    }
+
+    fn resolve_component(&mut self, component: usize) {
+        let Some(info) = self.components.get(component) else { return };
+        let site = Site::Component(component);
+        let prop_syntax = info.prop_syntax.clone();
+        let state_syntax = info.state_syntax.clone();
+        let action_syntax = info.action_syntax.clone();
+        let mut props = Vec::new();
+        for field in self.meter.each(prop_syntax) {
+            let ty = self.declared_type(site, &field.is, TypeAt::Prop).unwrap_or_else(poison);
+            props.push(FieldDecl { span: field.span, name: field.name.clone(), ty, label: None, rules: Vec::new() });
+        }
+        let mut state_declared = Vec::new();
+        for (index, state) in self.meter.each(state_syntax.iter().enumerate()) {
+            let ty = if self.is_router_state(component, index) {
+                Some(Ty::Router)
+            } else {
+                state.is.as_ref().map(|is| self.declared_type(site, is, TypeAt::State).unwrap_or_else(poison))
+            };
+            state_declared.push(ty);
+        }
+        let mut receives = Vec::new();
+        let file = self.site_file(site);
+        for action in self.meter.each(&action_syntax) {
+            for field in self.meter.each(&action.receives) {
+                self.not_reserved(file, &field.name, Declares::Value);
+            }
+            if !action.untyped.is_empty() {
+                let written = self.meter.each(action.receives.iter().map(|field| field.span.end).chain(action.untyped.iter().map(|parameter| parameter.span.end)));
+                let last = written.max().unwrap_or(action.name.span.end);
+                for parameter in self.meter.each(&action.untyped) {
+                    self.type_missing(file, action.span.start, parameter, last);
+                }
+            }
+            let (mut fields, _) = self.fields(site, &action.receives, TypeAt::Receives);
+            // A parameter refused for its missing type still takes its
+            // place, of no type, so what hands the action a value or reads
+            // the parameter is not refused for it a second time.
+            for parameter in self.meter.each(&action.untyped) {
+                fields.push(FieldDecl { span: parameter.span, name: parameter.name.clone(), ty: poison(), label: None, rules: Vec::new() });
+            }
+            fields.sort_by_key(|field| field.span.start); // unmetered: the action's own parameters, charged above
+            receives.push(fields);
+        }
+        if let Some(info) = self.components.get_mut(component) {
+            info.props = props;
+            info.state_types = state_declared.clone();
+            info.state_declared = state_declared;
+            info.receives = receives;
+        }
+        // The sources first, so a mutation's `refreshes` knows a count.
+        self.read_sources(component);
+        self.mutations(component);
+    }
+
+    /// The source each resource of the root asks, and the type it reads
+    /// as: a `source` in reach, never a `send` (`send.read`).
+    fn read_sources(&mut self, component: usize) {
+        let Some(info) = self.components.get(component) else { return };
+        let syntaxes = info.read_syntax.clone();
+        let cx = self.cx(Site::Component(component));
+        let mut sources = Vec::new();
+        let mut types = Vec::new();
+        let mut unchecked = Vec::new();
+        for asked in self.meter.each(syntaxes) {
+            let source = self.source_named(&cx, asked);
+            let ty = match source {
+                Some(source) => {
+                    let read = ReadAt { form: ReadForm::Resource, name: &asked.name, call: &asked.call, is: asked.is.as_ref() };
+                    self.read_type(cx.file(), Site::Component(component), source, read)
+                }
+                None => poison(),
+            };
+            sources.push(source);
+            types.push(ty);
+            unchecked.push(false);
+        }
+        if let Some(info) = self.components.get_mut(component) {
+            info.read_sources = sources;
+            info.read_types = types;
+            info.read_server.clone_from(&unchecked);
+            info.read_checked = unchecked;
+            info.read_decls = info.read_checked.iter().map(|_| None).collect(); // unmetered: one for each resource, charged by the loop above
+        }
+    }
+
+    /// The type of the answer a read of `source` holds, written at `read`
+    /// in `file` and resolved at `site`: the one place this is decided, for
+    /// a `resource` of the root and a `let` in steps. A source that says
+    /// what it answers gives its type, and a type written at the read is
+    /// that one, which the read keeps as written, or is refused
+    /// (`resource.shape_differs`); one that does not
+    /// is given its type by the read, which must write it
+    /// (`resource.shape_missing`). A written type is held to what a source
+    /// may answer ([`TypeAt::Answer`]), as a declared one is. Poison where
+    /// it is refused.
+    pub(in crate::check) fn read_type(&mut self, file: usize, site: Site, source: usize, read: ReadAt<'a>) -> Ty {
+        let Some(declared) = self.externs.get(source).map(|info| info.answer.clone()) else { return poison() };
+        let written = read.is.map(|is| self.declared_type(site, is, TypeAt::Answer).unwrap_or_else(poison));
+        if self.is_response(source) {
+            return self.response_type(file, read, written);
+        }
+        if self.is_assigned(source) {
+            return self.assigned_type(file, read, written);
+        }
+        match (declared, written) {
+            (Some(answer), None) => answer,
+            (None, Some(ty)) => ty,
+            (None, None) => {
+                self.shape_missing(file, read);
+                poison()
+            }
+            (Some(answer), Some(ty)) if is_poison(&answer) || is_poison(&ty) => answer,
+            // The read keeps the type it writes: an enum's values listed
+            // in another order than the source's are one type, and the
+            // first value written at the read is its empty value.
+            (Some(answer), Some(ty)) if answer == ty => ty,
+            (Some(answer), Some(_)) => {
+                self.shape_differs(file, read, &answer);
+                answer
+            }
+        }
+    }
+
+    /// `resource.shape_missing`: a read of a source that does not say what
+    /// it answers, and writes no type.
+    fn shape_missing(&mut self, file: usize, read: ReadAt<'a>) {
+        let name = &read.name.text;
+        let source = read.source_name();
+        let call = self.written_at(file, read.call.span).map_or_else(|| format!("{source}(…)"), str::to_string);
+        let ty = shape_named_for(name, &[]);
+        let word = read.form.word();
+        let message = format!(
+            "`{word} {name} = {call}`: `{source}` does not say what it answers, so say it here, after the name: a shape declared for it, `{shape} {ty}` with its fields and `{word} {name}: {ty} = {call}`, or the values it holds, each quoted, `{word} {name}: {enum_}{open}\"a\", \"b\"{close} = {call}`.",
+            shape = words::SHAPE,
+            enum_ = words::ENUM,
+            open = words::ENUM_OPEN,
+            close = words::ENUM_CLOSE,
+        );
+        self.refuse(file, read.name.span, ids::RESOURCE_SHAPE_MISSING, message, ids::RESOURCE_SHAPE_MISSING.remedy());
+    }
+
+    /// Whether the source declared at `source` is `nuxie/person`'s
+    /// `count` ([`crate::library::COUNT`]), and no source of the program's
+    /// own of that name. The one test of whether a read is a count: a
+    /// read of it is kept as a fact her device and the server work out as
+    /// she tracks, and nothing asks it ([`out::ReadDecl::count`]).
+    pub(in crate::check) fn is_count(&self, source: usize) -> bool {
+        let (path, name) = crate::library::COUNT;
+        self.externs
+            .get(source)
+            .is_some_and(|info| info.source && info.syntax.name.text == name && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path))
+    }
+
+    /// Whether resource `index` of `component` reads `nuxie/person`'s
+    /// `count` ([`Self::is_count`]).
+    pub(in crate::check) fn is_count_read(&self, component: usize, index: usize) -> bool {
+        self.components.get(component).and_then(|info| info.read_sources.get(index)).copied().flatten().is_some_and(|source| self.is_count(source))
+    }
+
+    /// Whether the source declared at `source` is `nuxie/responses`'s
+    /// `response` ([`crate::library::RESPONSE`]), and no source of the
+    /// program's own of that name.
+    fn is_response(&self, source: usize) -> bool {
+        let (path, name) = crate::library::RESPONSE;
+        self.externs
+            .get(source)
+            .is_some_and(|info| info.source && info.syntax.name.text == name && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path))
+    }
+
+    /// Whether the source declared at `source` is `nuxie/experiments`'s
+    /// `assigned` ([`crate::library::ASSIGNED`]), and no source of the
+    /// program's own of that name.
+    pub(in crate::check) fn is_assigned(&self, source: usize) -> bool {
+        let (path, name) = crate::library::ASSIGNED;
+        self.externs
+            .get(source)
+            .is_some_and(|info| info.source && info.syntax.name.text == name && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path))
+    }
+
+    /// The type of a read of `assigned`, written at `read` in `file`, as
+    /// `written` resolved its type: an enum of at least two versions, or an
+    /// optional of such an enum (`assigned.type`), and with no type at all
+    /// `resource.shape_missing`.
+    fn assigned_type(&mut self, file: usize, read: ReadAt<'a>, written: Option<Ty>) -> Ty {
+        let Some(ty) = written else {
+            self.shape_missing(file, read);
+            return poison();
+        };
+        let Some(is) = read.is else { return poison() };
+        if is_poison(&ty) {
+            return ty;
+        }
+        let enumeration = match &ty {
+            Ty::Enum(enumeration) => Some(*enumeration),
+            Ty::Optional(inner) => match &**inner {
+                Ty::Enum(enumeration) => Some(*enumeration),
+                _ => None,
+            },
+            _ => None,
+        };
+        let name = &read.name.text;
+        let word = read.form.word();
+        let shown = self.written_at(file, is.span).map_or_else(|| self.show(&ty), str::to_string);
+        let call = self.written_at(file, read.call.span).map_or_else(|| format!("{}(…)", read.source_name()), str::to_string);
+        match enumeration {
+            Some(enumeration) => {
+                let count = self.written_members(enumeration).len();
+                if count < 2 {
+                    let message = format!(
+                        "`{word} {name}: {shown} = {call}`: an experiment needs at least two versions, such as `{enum_}{open}\"calm\", \"sleep\"{close}`.",
+                        enum_ = words::ENUM,
+                        open = words::ENUM_OPEN,
+                        close = words::ENUM_CLOSE,
+                    );
+                    self.refuse(file, is.span, ids::ASSIGNED_TYPE, message, ids::ASSIGNED_TYPE.remedy());
+                    return poison();
+                }
+                let mut has_empty = false;
+                let mut has_holdout = false;
+                let members = self.enums.get(enumeration.written).map_or(&[][..], |info| info.members.as_slice());
+                for member in self.meter.each(members) {
+                    if member.trim().is_empty() {
+                        has_empty = true;
+                    } else if member == "$holdout" {
+                        has_holdout = true;
+                    }
+                }
+                if has_empty {
+                    let message = format!(
+                        "`{word} {name}: {shown} = {call}`: experiment version names cannot be empty.",
+                    );
+                    self.refuse(file, is.span, ids::ASSIGNED_TYPE, message, ids::ASSIGNED_TYPE.remedy());
+                    return poison();
+                }
+                if has_holdout {
+                    let message = format!(
+                        "`{word} {name}: {shown} = {call}`: `\"$holdout\"` is reserved for holdout traffic; pass `{}=` instead.",
+                        crate::library::ASSIGNED_HOLDOUT,
+                    );
+                    self.refuse(file, is.span, ids::ASSIGNED_TYPE, message, ids::ASSIGNED_TYPE.remedy());
+                    return poison();
+                }
+                ty
+            }
+            None => {
+                let message = format!(
+                    "`{word} {name}: {shown} = {call}`: `{}` states its versions as an `{enum_}{open}…{close}` of at least two quoted names, or `{option}{open}{enum_}{open}…{close}{close}` with a holdout.",
+                    read.source_name(),
+                    enum_ = words::ENUM,
+                    option = words::OPTION,
+                    open = words::ENUM_OPEN,
+                    close = words::ENUM_CLOSE,
+                );
+                self.refuse(file, is.span, ids::ASSIGNED_TYPE, message, ids::ASSIGNED_TYPE.remedy());
+                poison()
+            }
+        }
+    }
+
+    /// The type of a read of `response`, written at `read` in `file`, as
+    /// `written` resolved its type: it states the form as an optional of a
+    /// declared shape (`response.shape`), and with no type at all it is
+    /// `resource.shape_missing`, with a message that writes the read out.
+    /// A read taken is kept, so whether a `submit` hands over its shape is
+    /// judged at the end ([`Self::responses_unsubmitted`]). Poison where it
+    /// is refused, or where its type was itself refused.
+    fn response_type(&mut self, file: usize, read: ReadAt<'a>, written: Option<Ty>) -> Ty {
+        let name = &read.name.text;
+        let word = read.form.word();
+        let call = self.written_at(file, read.call.span).map_or_else(|| format!("{}()", read.source_name()), str::to_string);
+        let Some(ty) = written else {
+            let example = self.example_shape(name);
+            let message = format!(
+                "`{word} {name} = {call}`: say which form by its shape, as an option: `{word} {name}: {}{}{example}{} = {call}`.",
+                words::OPTION,
+                words::ENUM_OPEN,
+                words::ENUM_CLOSE
+            );
+            self.refuse(file, read.name.span, ids::RESOURCE_SHAPE_MISSING, message, ids::RESOURCE_SHAPE_MISSING.remedy());
+            return poison();
+        };
+        let Some(is) = read.is else { return poison() };
+        if is_poison(&ty) {
+            return ty;
+        }
+        let shown = self.written_at(file, is.span).map_or_else(|| self.show(&ty), str::to_string);
+        match ty {
+            Ty::Optional(inner) if matches!(*inner, Ty::Shape(_)) => {
+                if let Ty::Shape(shape) = *inner {
+                    self.responses.push(ResponseRead { file, at: is.span, shape: shape.0, line: format!("{word} {name}: {shown} = {call}") });
+                }
+                Ty::Optional(inner)
+            }
+            Ty::Shape(shape) => {
+                let shape_name = self.shapes.get(shape.0).map_or_else(|| shown.clone(), |info| info.syntax.name.text.clone());
+                let a = a_or_an(&shape_name);
+                let optional = |inner: &str| format!("{}{}{inner}{}", words::OPTION, words::ENUM_OPEN, words::ENUM_CLOSE);
+                let message = format!(
+                    "`{word} {name}: {shown} = {call}`: the person may not have submitted {a} `{shape_name}` yet, so the read is an `{read}`. Write `{word} {name}: {read} = {call}`.",
+                    read = optional(&shape_name)
+                );
+                let write = Some(ids::Edit { at: is.span, text: optional(&shown) });
+                self.raise(Raised { write, ..Raised::new(file, is.span, ids::RESPONSE_SHAPE, message, ids::RESPONSE_SHAPE.remedy()) });
+                poison()
+            }
+            _ => {
+                let example = self.example_shape(name);
+                let message = format!(
+                    "`{word} {name}: {shown} = {call}`: `{}` reads back a form, so its type is an option of a shape you declare, such as `{}{}{example}{}`.",
+                    read.source_name(),
+                    words::OPTION,
+                    words::ENUM_OPEN,
+                    words::ENUM_CLOSE
+                );
+                self.refuse(file, is.span, ids::RESPONSE_SHAPE, message, ids::RESPONSE_SHAPE.remedy());
+                poison()
+            }
+        }
+    }
+
+    /// A shape to name in a message about a read of `response` named
+    /// `name` that states none: the first shape the program's own files
+    /// declare, or one named for the read.
+    fn example_shape(&self, name: &str) -> String {
+        let built_in = self.built_in.map(|(shape, _)| shape);
+        self.meter
+            .each(self.shapes.iter().enumerate())
+            .find(|(at, info)| Some(*at) != built_in && self.files.get(info.file).is_some_and(|file| !file.is_library() && !file.test_file))
+            .map_or_else(|| shape_named_for(name, &[]), |(_, info)| info.syntax.name.text.clone())
+    }
+
+    /// The last phase, when nothing else was refused: each read of
+    /// `response` whose shape no `submit` in the program hands over is
+    /// refused (`response.not_submitted`). A refusal may have left a
+    /// `submit` unread, so it is said only of a program nothing else is
+    /// refused in.
+    fn responses_unsubmitted(&mut self) {
+        if self.responses.is_empty() {
+            return;
+        }
+        let submit = self.meter.each(0..self.sends.len()).find(|&send| self.is_submit(send));
+        let handed: HashSet<usize> = submit
+            .and_then(|send| self.sends.get(send))
+            .map(|info| self.meter.each(info.handed.of(0)).map(|shape| shape.0).collect())
+            .unwrap_or_default();
+        let (_, submit_name) = crate::library::SUBMIT;
+        let reads = std::mem::take(&mut self.responses);
+        for read in self.meter.each(&reads) {
+            if handed.contains(&read.shape) {
+                continue;
+            }
+            let shape_name = self.shapes.get(read.shape).map_or_else(String::new, |info| info.syntax.name.text.clone());
+            let a = a_or_an(&shape_name);
+            let message = format!(
+                "`{}`: nothing in this Experience submits {a} `{shape_name}`, so there is nothing to read back. Write `{submit_name}(answers)` for {a} `{shape_name}` in this Experience, or state the shape it does submit.",
+                read.line
+            );
+            self.refuse(read.file, read.at, ids::RESPONSE_NOT_SUBMITTED, message, ids::RESPONSE_NOT_SUBMITTED.remedy());
+        }
+        self.responses = reads;
+    }
+
+    /// Whether the send declared at `send` is `nuxie/responses`'s
+    /// `submit` ([`crate::library::SUBMIT`]).
+    fn is_submit(&self, send: usize) -> bool {
+        let (path, name) = crate::library::SUBMIT;
+        self.sends.get(send).is_some_and(|info| info.syntax.name.text == name && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path))
+    }
+
+    /// `resource.shape_differs`: a type written on a read of a source that
+    /// declares another; the edit takes the written type off.
+    fn shape_differs(&mut self, file: usize, read: ReadAt<'a>, answer: &Ty) {
+        let Some(is) = read.is else { return };
+        let name = &read.name.text;
+        let source = read.source_name();
+        let call = if matches!(&read.call.kind, syn::ExprKind::Call { arguments, .. } if !arguments.is_empty()) { format!("{source}(…)") } else { format!("{source}()") };
+        let written = self.written_at(file, is.span).unwrap_or("…");
+        let shown = self.show(answer);
+        let word = read.form.word();
+        let message = format!("`{word} {name}: {written} = {call}`: `{source}` answers `{shown}`. Write `{word} {name} = {call}`.");
+        let write = Some(ids::Edit { at: Span::new(read.name.span.end, is.span.end), text: String::new() });
+        self.raise(Raised { write, ..Raised::new(file, is.span, ids::RESOURCE_SHAPE_DIFFERS, message, ids::RESOURCE_SHAPE_DIFFERS.remedy()) });
+    }
+
+    /// The source a resource asks: what its call names, refusing anything
+    /// but a source.
+    fn source_named(&mut self, cx: &Cx<'a>, asked: &'a syn::Asked) -> Option<usize> {
+        let file = cx.file();
+        let (name, name_span, arguments): (&'a str, Span, &'a [syn::Argument]) = match &asked.call.kind {
+            syn::ExprKind::Name(name) => (name.as_str(), asked.call.span, &[]),
+            syn::ExprKind::Call { name, arguments } => (name.text.as_str(), name.span, arguments.as_slice()),
+            _ => return None,
+        };
+        let call_at = asked.call.span;
+        let read = asked.name.text.as_str();
+        let found = self.find(cx, name, Space::Value);
+        if self.refuse_verdict(cx, name_span, name, found, self.source_verdict(call_at, name, found, read)) {
+            return None;
+        }
+        match found {
+            Found::Item(Item::Extern(declared)) => Some(declared),
+            Found::Nothing => {
+                let answer = |checker: &mut Self| {
+                    if checker.foreign(file, name, || crate::foreign::name(name, name_span, expr::first_name(arguments))) {
+                        return near::Unknown::Answered;
+                    }
+                    near::Unknown::Near(format!("nothing in reach is named `{name}`"), checker.unknown_remedy(cx, near::Takes::Source, name))
+                };
+                let verdict = |checker: &Self, near: &'a str, found: Found| checker.source_verdict(call_at, near, found, read);
+                self.unknown_name(cx, name_span, name, &[near::Reads::Name(near::Takes::Source)], answer, verdict, |_| None);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// What a resource that asks a source, `resource read = name(…)`, the
+    /// call at `at`, gives `name`, where the resolver finds `found`
+    /// ([`near::Verdict`]): a source is asked; a send, which makes
+    /// something happen, is `send.read`; a name of another kind is refused
+    /// for what it is.
+    fn source_verdict(&self, at: Span, name: &str, found: Found, read: &str) -> near::Verdict {
+        match found {
+            Found::Item(Item::Extern(declared)) if self.externs.get(declared).is_some_and(|info| info.source) => near::Verdict::Takes,
+            Found::Nothing | Found::Item(Item::Broken) => near::Verdict::Takes,
+            Found::Item(Item::Extern(_) | Item::Send(_)) => near::Verdict::Refused(near::Said {
+                at,
+                kind: ids::SEND_READ,
+                message: format!(
+                    "`{name}` is {}, which makes something happen, and a `{}` asks a `{}`, which answers without changing anything",
+                    self.denotes(found),
+                    words::RESOURCE,
+                    words::SOURCE
+                ),
+                fix: ids::SEND_READ.remedy(),
+            }),
+            _ => near::Verdict::Role(near::Role {
+                kind: ids::NAME_WRONG_ROLE,
+                does: format!(", and a `{}` asks a source: `{} {read} = check(name=name)`", words::RESOURCE, words::RESOURCE),
+                fix: Remedy::written(Written::ReadNotSource, format!("Ask a source in reach here, one declared `{} server check(…): Answer`.", words::SOURCE)),
+            }),
+        }
+    }
+
+    /// Phase 5d: the resources of the root whose `when` and arguments
+    /// the walk of the derives left unchecked, which happens only where
+    /// the derives loop; then each resource in the order written.
+    fn reads(&mut self) {
+        let component = self.root;
+        let Some(info) = self.components.get(component) else { return };
+        let count = info.read_syntax.len();
+        for index in self.meter.each(0..count) {
+            let checked = self.components.get(component).and_then(|info| info.read_checked.get(index)).copied().unwrap_or(true);
+            if !checked {
+                self.read_bodies(component, index);
+            }
+        }
+        if let Some(info) = self.components.get_mut(component) {
+            info.reads = core::mem::take(&mut info.read_decls).into_iter().flatten().collect(); // unmetered: one for each resource
+        }
+    }
+
+    /// Whether the server makes read `read` of `component` ahead of time,
+    /// when it prepares a person's data, so the Experience starts with its
+    /// answer. This is the one place the rule is written. A read is
+    /// prepared when it is in the root, has no `when`, asks a `server`
+    /// source, and no argument of it reads something that can change on
+    /// the person's device ([`Self::reads_device`]). Any other read is
+    /// asked by the person's device when the record starts. Nothing is
+    /// refused for it.
+    fn prepared(&self, component: usize, read: &out::ReadDecl, walk: &mut Prepared) -> bool {
+        let root = component == self.root;
+        let server = self.externs.get(read.source.0).is_some_and(|info| info.place == Side::Server);
+        // A count is no read row, so nothing of it is made ahead of time.
+        !read.count
+            && root
+            && read.when.is_none()
+            && server
+            && !self.meter.each(read.arguments.iter()).any(|argument| self.settled(component, &argument.value, walk))
+    }
+
+    /// Whether `expr`, in `component`, reads something that can change on
+    /// the person's device: a state (the router too, read by `top` and
+    /// `depth`), a mutation (its value, `pending`, `failed`, `failure`), a
+    /// resource that asks a source (its value,
+    /// `pending`, `failed`, `failure`, `current`), a value a `client` host
+    /// hands in, `here`, `since`, or a
+    /// derive or a function whose body reads any of these, however far
+    /// down. Literals, constants, enum values, a value a `server` host
+    /// hands in, a count and what is worked out from
+    /// these read nothing that can. A derive, fact or function body is read
+    /// as settled ([`Self::settled`]), never walked from here; one node
+    /// costs a unit. What is not known
+    /// (a refused value, the work run out) counts as reading the device.
+    fn reads_device(&self, component: usize, expr: &out::Expr, walk: &mut Prepared) -> bool {
+        if !self.meter.charge(1) {
+            return true;
+        }
+        match &expr.kind {
+            out::ExprKind::Number(_) | out::ExprKind::Boolean(_) | out::ExprKind::Text(_) | out::ExprKind::None | out::ExprKind::Duration(_) => false,
+            out::ExprKind::Refused => true,
+            out::ExprKind::Template(parts) => {
+                let values = self.meter.each(parts.iter()).filter_map(|part| match part {
+                    out::Part::Text(_) => None,
+                    out::Part::Value(value) => Some(value),
+                });
+                self.any_reads_device(component, values, walk)
+            }
+            out::ExprKind::List(items) => self.any_reads_device(component, self.meter.each(items.iter()), walk),
+            out::ExprKind::Read(read) => match read {
+                out::Read::Value { .. } => false,
+                // What a function is handed is walked where it is called.
+                out::Read::Parameter(_) => false,
+                out::Read::Matched(id) => self.walked_matched(*id, walk),
+                out::Read::Resource(resource) => self.resources.get(resource.0).is_none_or(|info| info.side != Side::Server),
+                out::Read::Derive(index) => Self::walked(Walked::Derive(*index), walk),
+                out::Read::Fact(fact) => Self::walked(Walked::Fact(fact.0), walk),
+                // A count is the server's.
+                out::Read::Asked(index) if self.is_count_read(component, *index) => false,
+                out::Read::Prop(_) | out::Read::State(_) | out::Read::Here | out::Read::Mutation(_) | out::Read::Asked(_) | out::Read::Let(_) => true,
+            },
+            out::ExprKind::Field { of, .. }
+            | out::ExprKind::Unwrap(of)
+            | out::ExprKind::Not(of)
+            | out::ExprKind::Negative(of)
+            | out::ExprKind::As(of)
+            | out::ExprKind::Given { value: of, .. } => {
+                self.reads_device(component, of, walk)
+            }
+            out::ExprKind::Index { of, index } => self.any_reads_device(component, [of.as_ref(), index.as_ref()], walk),
+            out::ExprKind::Binary { left, right, .. } => self.any_reads_device(component, [left.as_ref(), right.as_ref()], walk),
+            out::ExprKind::If { condition, then, otherwise } => {
+                self.any_reads_device(component, [condition.as_ref(), then.as_ref(), otherwise.as_ref()], walk)
+            }
+            out::ExprKind::Match { value, cases } => {
+                let values = std::iter::once(value.as_ref()).chain(self.meter.each(cases.iter()).map(|case| &case.value));
+                self.any_reads_device(component, values, walk)
+            }
+            out::ExprKind::Call(call) => match call {
+                out::Call::Shape { fields, .. } => self.any_reads_device(component, self.meter.each(fields.iter()), walk),
+                out::Call::Valid { of, .. }
+                | out::Call::Problem { of, .. }
+                | out::Call::BuiltinLength(of)
+                | out::Call::BuiltinAbs(of) => self.reads_device(component, of, walk),
+                out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
+                    self.reads_device(component, list, walk) || self.reads_device(component, body, walk)
+                }
+                out::Call::Function { function, arguments } => {
+                    let body = Self::walked(Walked::Function(function.0), walk);
+                    body || self.any_reads_device(component, self.meter.each(arguments.iter()).map(|argument| &argument.value), walk)
+                }
+                out::Call::Pending(_)
+                | out::Call::Failed(_)
+                | out::Call::Failure(_)
+                | out::Call::ReadPending(_)
+                | out::Call::ReadFailed(_)
+                | out::Call::ReadFailure(_)
+                | out::Call::Current(_)
+                | out::Call::Since(_)
+                | out::Call::Env(_) => true,
+                out::Call::Router(out::RouterCall::Path { values, .. }) => self.any_reads_device(component, self.meter.each(values.iter()), walk),
+                // `top` and `depth` read the router, a state of the root.
+                out::Call::Router(_) => true,
+            },
+        }
+    }
+
+    /// Whether any of `exprs` reads the device, as [`Self::reads_device`].
+    fn any_reads_device<'e>(&self, component: usize, exprs: impl IntoIterator<Item = &'e out::Expr>, walk: &mut Prepared) -> bool {
+        exprs.into_iter().any(|expr| self.reads_device(component, expr, walk)) // unmetered: each charges in `reads_device`
+    }
+
+    /// Whether `expr` reads the device, with everything it reads through
+    /// settled first. A derive, fact or function body that a value reads
+    /// and that is not settled yet waits in a list kept here, and each is
+    /// settled in turn, so a chain of them however long never deepens the
+    /// call stack. A value is walked at most twice, once to find what it
+    /// reads and once when all of that is settled, so the work is linear
+    /// in what is read. One being settled reads the device to anything
+    /// that reads it meanwhile: the checker refuses that loop elsewhere.
+    fn settled(&self, component: usize, expr: &out::Expr, walk: &mut Prepared) -> bool {
+        self.settled_by(component, expr, walk, Self::reads_device)
+    }
+
+    /// What `expr` reads, as `look` finds it in one value, with everything
+    /// it reads through settled first, as [`Self::settled`] says. `look`
+    /// reads a derive, fact or function body it meets with
+    /// [`Self::walked`].
+    fn settled_by<V: Settles>(
+        &self,
+        component: usize,
+        expr: &out::Expr,
+        walk: &mut Prepared<V>,
+        look: fn(&Self, usize, &out::Expr, &mut Prepared<V>) -> V,
+    ) -> V {
+        // What is left to settle, the last first; `None` is `expr` itself.
+        let mut left: Vec<Option<Walked>> = vec![None];
+        let mut answer = V::BODILESS;
+        while let Some(&top) = left.last() { // unmetered: a turn walks a value, which charges for each node, or drops one a charged walk asked for
+            if top.is_some_and(|walked| walk.known.contains_key(&walked)) {
+                left.pop();
+                continue;
+            }
+            walk.wanted.clear();
+            let reads = match top {
+                None => look(self, component, expr, walk),
+                Some(walked) => self.walk_bodies(component, walked, walk, look),
+            };
+            if !reads.found() && !walk.wanted.is_empty() {
+                // It reads nothing of the device so far, and some of what
+                // it reads is not settled: those first, then it again.
+                if let Some(walked) = top {
+                    walk.settling.insert(walked);
+                }
+                left.extend(walk.wanted.drain(..).map(Some)); // unmetered: one for each read a charged walk met
+                continue;
+            }
+            left.pop();
+            match top {
+                // Once known it is read as known, whatever it was meanwhile.
+                Some(walked) => {
+                    walk.known.insert(walked, reads);
+                }
+                None => answer = reads,
+            }
+        }
+        answer
+    }
+
+    /// The value of a derive of `component`, of a fact or of a function
+    /// with a body: none when it has none or it was refused.
+    fn walked_body(&self, component: usize, walked: Walked) -> Option<&out::Expr> {
+        match walked {
+            Walked::Derive(index) => self.components.get(component).and_then(|info| info.derive_values.get(index)).and_then(Option::as_ref),
+            Walked::Fact(index) => self.facts.get(index).and_then(|info| info.value.as_ref()),
+            Walked::Function(index) => self.functions.get(index).and_then(|info| info.body.as_ref()),
+            Walked::Matched(id) => self.matched_subject(id),
+            // A read has many values: [`Self::walk_bodies`] walks each.
+            Walked::Read(_) => None,
+        }
+    }
+
+    /// What a read of the case name `id` has every property of, as
+    /// [`out::matched_subject`] says: each analysis walks it from the read
+    /// as it walks any value, and reads nothing more from a name whose
+    /// `match` is in the value it walks.
+    pub(super) fn matched_subject(&self, id: usize) -> Option<&out::Expr> {
+        out::matched_subject(&self.matched, id)
+    }
+
+    /// What a read of the case name `id` has every property of, read as
+    /// settled in a walk ([`Self::walked`]). For a `match` in the value
+    /// walked, what the walk of that `match` lent its names
+    /// ([`Self::lend_matched`]), and nothing in a walk that lends none,
+    /// which walks what it matched where the `match` is.
+    fn walked_matched<V: Settles>(&self, id: usize, walk: &mut Prepared<V>) -> V {
+        match self.matched_subject(id) {
+            Some(_) => Self::walked(Walked::Matched(id), walk),
+            None => walk.known.get(&Walked::Matched(id)).cloned().unwrap_or(V::NOTHING),
+        }
+    }
+
+    /// Lends `matched`, what a walk found in the value a `match` written
+    /// in a value matched, to the name each of its `cases` gives: a read
+    /// of that name in the case reads it ([`Self::walked_matched`]). Lent
+    /// again each time the `match` is walked, so the value it lends is the
+    /// one found last.
+    fn lend_matched<V: Settles>(&self, cases: &[out::Case], matched: &V, walk: &mut Prepared<V>) {
+        for case in self.meter.each(cases.iter()) {
+            if let Some(id) = case.declares {
+                walk.known.insert(Walked::Matched(id), matched.clone());
+            }
+        }
+    }
+
+    /// Whether a `match` written in a value with `cases` reads the value
+    /// it matched beyond where its case names are read: a `case some(v)`
+    /// that never reads `v` reads whether the value is there. `case none`
+    /// alone does not: which case runs is read where the name of the other
+    /// is, as `match x { case some(x) => since(x), case none => 0s }`
+    /// reads `x` only in `since`.
+    fn chooses_by_value(&self, cases: &[out::Case]) -> bool {
+        self.meter.each(cases.iter()).any(|case| match &case.pattern {
+            out::Pattern::None | out::Pattern::NotGiven => false,
+            out::Pattern::Else => case.declares.is_none_or(|id| !self.reads_case_name(&case.value, id)),
+        })
+    }
+
+    /// Whether `value` reads the case name `id` anywhere in it, `since`
+    /// included. One node costs a unit; with the work run out it is taken
+    /// to read it.
+    fn reads_case_name(&self, value: &out::Expr, id: usize) -> bool {
+        let mut left = vec![value];
+        while let Some(expr) = left.pop() { // unmetered: each turn charges a unit
+            if !self.meter.charge(1) {
+                return true;
+            }
+            if matches!(&expr.kind, out::ExprKind::Read(out::Read::Matched(read)) if *read == id) {
+                return true;
+            }
+            expr.each_part(&mut |part| left.push(part));
+        }
+        false
+    }
+
+    /// What `walked` itself reads, as `look` finds it: its body, or for a
+    /// resource that asks a source each of its arguments and its `when`,
+    /// the first that finds something.
+    fn walk_bodies<V: Settles>(
+        &self,
+        component: usize,
+        walked: Walked,
+        walk: &mut Prepared<V>,
+        look: fn(&Self, usize, &out::Expr, &mut Prepared<V>) -> V,
+    ) -> V {
+        if let Walked::Read(index) = walked {
+            let Some(read) = self.components.get(component).and_then(|info| info.reads.get(index)) else { return V::BODILESS };
+            let mut reads = V::NOTHING;
+            for body in self.meter.each(read.arguments.iter().map(|argument| &argument.value).chain(read.when.iter())) {
+                reads = look(self, component, body, walk);
+                if reads.found() {
+                    break;
+                }
+            }
+            return reads;
+        }
+        match self.walked_body(component, walked) {
+            Some(body) => look(self, component, body, walk),
+            None => V::BODILESS,
+        }
+    }
+
+    /// What `walked` reads, when that is settled. When it is not, it is
+    /// noted as one to settle next ([`Self::settled_by`]) and reads
+    /// nothing for now: the value that read it is walked again. One being
+    /// settled reads [`Settles::LOOPING`].
+    fn walked<V: Settles>(walked: Walked, walk: &mut Prepared<V>) -> V {
+        match walk.known.get(&walked) {
+            Some(known) => known.clone(),
+            None if walk.settling.contains(&walked) => V::LOOPING,
+            None => {
+                walk.wanted.push(walked);
+                V::NOTHING
+            }
+        }
+    }
+
+    /// As [`Self::walked`], lending what is known of `walked` instead of
+    /// copying it: none while it is not settled, with it noted as one to
+    /// settle next unless it is being settled.
+    fn walked_known<V: Settles>(walked: Walked, walk: &mut Prepared<V>) -> Option<&V> {
+        if walk.known.contains_key(&walked) {
+            return walk.known.get(&walked);
+        }
+        if !walk.settling.contains(&walked) {
+            walk.wanted.push(walked);
+        }
+        None
+    }
+
+    /// The first thing only the person's device knows that `expr`, in
+    /// `component`, reads: a `resource client` or a read of a `source
+    /// client`, read itself or
+    /// through a derive, a fact or a function's body however far down. The
+    /// server is never told these. This is the one place that says what
+    /// counts: an action's home, a task's mark (`task.here`,
+    /// `task.device_timer`) and what an `event server` runs
+    /// (`event.reads_device`) all ask it. Everything a
+    /// derive, fact or function body reads is settled once for each walk,
+    /// so a walk is kept for one component and handed to each value of
+    /// it. What is not known (a refused value, the work run out) reads
+    /// none: a refused value is refused already.
+    pub(super) fn reads_phone_fact(&self, component: usize, expr: &out::Expr, walk: &mut Prepared<Option<PhoneRead>>) -> Option<PhoneRead> {
+        self.settled_by(component, expr, walk, Self::phone_read)
+    }
+
+    /// Whether `expr`, in `component`, reads something other than state:
+    /// a resource, `here`, a count or a fact, read itself or through a derive, a fact or a function's
+    /// body however far down. `since` reads what it is handed. A state, a
+    /// mutation, what a resource asked holds, `pending`, `failed` and
+    /// `current`, a parameter, a prop and a `let` are state. This is the
+    /// one place that says which root tasks can start an Experience: a
+    /// task whose `when` reads something other than state is judged with
+    /// no Experience open (`tasks` in `check::flow`).
+    pub(super) fn reads_outside(&self, component: usize, expr: &out::Expr, walk: &mut Prepared<Outside>) -> bool {
+        self.settled_by(component, expr, walk, Self::outside_read::<Outside>).0
+    }
+
+    /// Whether `expr`, in `component`, reads a fact as it is: what
+    /// [`Self::reads_outside`] finds, with what `since` is handed left
+    /// out, however far down. `since` of anything is a clock part, so
+    /// `since(seen_at) < 2h` reads no fact this way. A `match` reads what
+    /// it matched where its case names are read, so the derive `away`,
+    /// `match last_seen { case some(last_seen) => since(last_seen), case
+    /// none => 0s }`, reads none either; a
+    /// `case some(t)` that never reads `t` reads whether the value is there,
+    /// a read of it as it is. The one place that says
+    /// which parts of a task's `when` its waiting condition replaces
+    /// (`waiting_condition` in `check::flow`).
+    pub(super) fn reads_bare_fact(&self, component: usize, expr: &out::Expr, walk: &mut Prepared<Bare>) -> bool {
+        self.settled_by(component, expr, walk, Self::outside_read::<Bare>).0
+    }
+
+    /// One value's walk for [`Self::reads_outside`] and
+    /// [`Self::reads_bare_fact`]: a derive, fact or function body is read
+    /// as settled ([`Self::walked`]). One node costs a unit.
+    fn outside_read<V: Reading>(&self, component: usize, expr: &out::Expr, walk: &mut Prepared<V>) -> V {
+        if !self.meter.charge(1) {
+            return V::of(false);
+        }
+        let any = |checker: &Self, exprs: &mut dyn Iterator<Item = &out::Expr>, walk: &mut Prepared<V>| {
+            for expr in exprs { // unmetered: each charges in `outside_read`
+                if checker.outside_read(component, expr, walk).found() {
+                    return V::of(true);
+                }
+            }
+            V::of(false)
+        };
+        match &expr.kind {
+            out::ExprKind::Number(_)
+            | out::ExprKind::Boolean(_)
+            | out::ExprKind::Text(_)
+            | out::ExprKind::None
+            | out::ExprKind::Duration(_)
+            | out::ExprKind::Refused => V::of(false),
+            out::ExprKind::Template(parts) => {
+                let mut values = self.meter.each(parts.iter()).filter_map(|part| match part {
+                    out::Part::Text(_) => None,
+                    out::Part::Value(value) => Some(value),
+                });
+                any(self, &mut values, walk)
+            }
+            out::ExprKind::List(items) => any(self, &mut self.meter.each(items.iter()), walk),
+            out::ExprKind::Read(read) => match read {
+                out::Read::Resource(_) | out::Read::Here => V::of(true),
+                // A count is a fact the host hands in.
+                out::Read::Asked(index) if self.is_count_read(component, *index) => V::of(true),
+                out::Read::Derive(index) => Self::walked(Walked::Derive(*index), walk),
+                out::Read::Fact(fact) => Self::walked(Walked::Fact(fact.0), walk),
+                out::Read::Value { .. }
+                | out::Read::Parameter(_)
+                | out::Read::Prop(_)
+                | out::Read::State(_)
+                | out::Read::Mutation(_)
+                | out::Read::Asked(_)
+                | out::Read::Let(_) => V::of(false),
+                out::Read::Matched(id) => self.walked_matched(*id, walk),
+            },
+            out::ExprKind::Field { of, .. } | out::ExprKind::Unwrap(of) | out::ExprKind::Not(of) | out::ExprKind::Negative(of) | out::ExprKind::As(of) => {
+                self.outside_read(component, of, walk)
+            }
+            out::ExprKind::Index { of: first, index: second } | out::ExprKind::Binary { left: first, right: second, .. } => {
+                V::of(self.outside_read(component, first, walk).found() || self.outside_read(component, second, walk).found())
+            }
+            out::ExprKind::If { condition, then, otherwise } => V::of(
+                self.outside_read(component, condition, walk).found()
+                    || self.outside_read(component, then, walk).found()
+                    || self.outside_read(component, otherwise, walk).found(),
+            ),
+            // What it matched is read where its case names are read, so
+            // `since(t)` in `case some(t)` is a clock part as `since` of
+            // the value is; a case that chooses by the value itself reads
+            // it as it is.
+            out::ExprKind::Match { value, cases } => {
+                let matched = self.outside_read(component, value, walk);
+                if matched.found() && self.chooses_by_value(cases) {
+                    return matched;
+                }
+                self.lend_matched(cases, &matched, walk);
+                any(self, &mut self.meter.each(cases.iter()).map(|case| &case.value), walk)
+            }
+            out::ExprKind::Call(call) => match call {
+                out::Call::Shape { fields, .. } => any(self, &mut self.meter.each(fields.iter()), walk),
+                out::Call::Function { function, arguments } => {
+                    let body = Self::walked(Walked::Function(function.0), walk);
+                    if body.found() {
+                        return body;
+                    }
+                    any(self, &mut self.meter.each(arguments.iter()).map(|argument| &argument.value), walk)
+                }
+                out::Call::Since(of) if V::SINCE => self.outside_read(component, of, walk),
+                out::Call::Since(_) => V::of(false),
+                out::Call::Valid { of, .. }
+                | out::Call::Problem { of, .. }
+                | out::Call::BuiltinLength(of)
+                | out::Call::BuiltinAbs(of) => self.outside_read(component, of, walk),
+                out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
+                    let first = self.outside_read(component, list, walk);
+                    if first.found() { first } else { self.outside_read(component, body, walk) }
+                }
+                out::Call::Pending(_)
+                | out::Call::Failed(_)
+                | out::Call::Failure(_)
+                | out::Call::ReadPending(_)
+                | out::Call::ReadFailed(_)
+                | out::Call::ReadFailure(_)
+                | out::Call::Current(_)
+                | out::Call::Env(_) => V::of(false),
+                // A router is a value handed on: what a call on one reads
+                // is what its router, its location and a path's values
+                // read.
+                out::Call::Router(_) => {
+                    let mut found = false;
+                    expr.each_part(&mut |part| {
+                        if !found {
+                            found = self.outside_read(component, part, walk).found();
+                        }
+                    });
+                    V::of(found)
+                }
+            },
+            out::ExprKind::Given { value, .. } => self.outside_read(component, value, walk),
+        }
+    }
+
+    /// Whether `expr`, in `component`, changes a router with `push`,
+    /// `replace`, `go` or `open` anywhere in it, or in the body of a function it
+    /// calls however far down, which is written in its place: what the
+    /// plan counts as presenting, wherever in an action it stands. A
+    /// derive's or a fact's body is not written in its place.
+    pub(super) fn grows_router(&self, component: usize, expr: &out::Expr, walk: &mut Prepared<Grows>) -> bool {
+        self.settled_by(component, expr, walk, Self::grow_read).0
+    }
+
+    /// One value's walk for [`Self::grows_router`]: a function's body is
+    /// read as settled ([`Self::walked`]). One node costs a unit.
+    fn grow_read(&self, component: usize, expr: &out::Expr, walk: &mut Prepared<Grows>) -> Grows {
+        if !self.meter.charge(1) {
+            return Grows(false);
+        }
+        let here = match &expr.kind {
+            out::ExprKind::Call(out::Call::Router(out::RouterCall::Change { change, .. })) => change.op().grows(),
+            out::ExprKind::Call(out::Call::Function { function, .. }) => Self::walked(Walked::Function(function.0), walk).0,
+            out::ExprKind::Read(read) => match read {
+                out::Read::Matched(id) => self.walked_matched(*id, walk).0,
+                out::Read::Prop(_)
+                | out::Read::State(_)
+                | out::Read::Derive(_)
+                | out::Read::Parameter(_)
+                | out::Read::Fact(_)
+                | out::Read::Resource(_)
+                | out::Read::Value { .. }
+                | out::Read::Here
+                | out::Read::Mutation(_)
+                | out::Read::Asked(_)
+                | out::Read::Let(_) => false,
+            },
+            _ => false,
+        };
+        if here {
+            return Grows(true);
+        }
+        let mut found = false;
+        expr.each_part(&mut |part| {
+            if !found {
+                found = self.grow_read(component, part, walk).0;
+            }
+        });
+        Grows(found)
+    }
+
+    /// The name of what only the person's device knows, as it is declared.
+    pub(super) fn phone_fact_name(&self, fact: PhoneFact) -> &str {
+        match fact {
+            PhoneFact::Resource(index) => self.resources.get(index).map_or("", |info| info.syntax.name.text.as_str()),
+            PhoneFact::Read(component, index) => {
+                self.components.get(component).and_then(|info| info.read_syntax.get(index)).map_or("", |asked| asked.name.text.as_str())
+            }
+        }
+    }
+
+    /// Where what only the person's device knows is declared, named, as a
+    /// refusal's note: in the program or in a library Nuxie ships.
+    pub(super) fn phone_fact_declared(&self, fact: PhoneFact) -> Option<Seen> {
+        let (file, name) = match fact {
+            PhoneFact::Resource(index) => self.resources.get(index).map(|info| (info.file, &info.syntax.name))?,
+            PhoneFact::Read(component, index) => self.components.get(component).and_then(|info| Some((info.file, &info.read_syntax.get(index)?.name)))?,
+        };
+        Some(Seen { file, at: name.span, note: format!("`{}` is known only to the person's device", name.text) })
+    }
+
+    /// One value's walk for [`Self::reads_phone_fact`]: a derive, fact or
+    /// function body is read as settled ([`Self::walked`]), never walked
+    /// from here. One node costs a unit.
+    fn phone_read(&self, component: usize, expr: &out::Expr, walk: &mut Prepared<Option<PhoneRead>>) -> Option<PhoneRead> {
+        if !self.meter.charge(1) {
+            return None;
+        }
+        let at = expr.span;
+        let through = |found: Option<PhoneRead>| found.map(|found| PhoneRead { at, ..found });
+        match &expr.kind {
+            out::ExprKind::Number(_)
+            | out::ExprKind::Boolean(_)
+            | out::ExprKind::Text(_)
+            | out::ExprKind::None
+            | out::ExprKind::Duration(_)
+            | out::ExprKind::Refused => None,
+            out::ExprKind::Template(parts) => {
+                let values = self.meter.each(parts.iter()).filter_map(|part| match part {
+                    out::Part::Text(_) => None,
+                    out::Part::Value(value) => Some(value),
+                });
+                self.first_phone_read(component, values, walk)
+            }
+            out::ExprKind::List(items) => self.first_phone_read(component, self.meter.each(items.iter()), walk),
+            out::ExprKind::Read(read) => match read {
+                out::Read::Resource(resource) => self
+                    .resources
+                    .get(resource.0)
+                    .filter(|info| info.side == Side::Client)
+                    .map(|_| PhoneRead { fact: PhoneFact::Resource(resource.0), at }),
+                out::Read::Derive(index) => through(Self::walked(Walked::Derive(*index), walk)),
+                out::Read::Fact(fact) => through(Self::walked(Walked::Fact(fact.0), walk)),
+                // A read of a `source client` is asked by her device, and
+                // a server holding the Experience is never told it: it
+                // keeps the last value that landed before the handover.
+                out::Read::Asked(index) => self
+                    .components
+                    .get(component)
+                    .and_then(|info| *info.read_sources.get(*index)?)
+                    .and_then(|source| self.externs.get(source))
+                    .filter(|source| source.place == Side::Client)
+                    .map(|_| PhoneRead { fact: PhoneFact::Read(component, *index), at }),
+                out::Read::Value { .. }
+                | out::Read::Parameter(_)
+                | out::Read::Prop(_)
+                | out::Read::State(_)
+                | out::Read::Here
+                | out::Read::Mutation(_)
+                | out::Read::Let(_) => None,
+                out::Read::Matched(id) => through(self.walked_matched(*id, walk)),
+            },
+            // A field, an entry or the value of what is read is where it
+            // is read: `pro.owned`, not `pro`.
+            out::ExprKind::Field { of, .. } | out::ExprKind::Unwrap(of) => through(self.phone_read(component, of, walk)),
+            out::ExprKind::Index { of, index } => {
+                through(self.phone_read(component, of, walk)).or_else(|| self.phone_read(component, index, walk))
+            }
+            out::ExprKind::Not(of) | out::ExprKind::Negative(of) | out::ExprKind::As(of) | out::ExprKind::Given { value: of, .. } => {
+                self.phone_read(component, of, walk)
+            }
+            out::ExprKind::Binary { left, right, .. } => self.first_phone_read(component, [left.as_ref(), right.as_ref()], walk),
+            out::ExprKind::If { condition, then, otherwise } => {
+                self.first_phone_read(component, [condition.as_ref(), then.as_ref(), otherwise.as_ref()], walk)
+            }
+            out::ExprKind::Match { value, cases } => {
+                let values = std::iter::once(value.as_ref()).chain(self.meter.each(cases.iter()).map(|case| &case.value));
+                self.first_phone_read(component, values, walk)
+            }
+            out::ExprKind::Call(call) => match call {
+                out::Call::Shape { fields, .. } => self.first_phone_read(component, self.meter.each(fields.iter()), walk),
+                out::Call::Function { function, arguments } => {
+                    let body = through(Self::walked(Walked::Function(function.0), walk));
+                    body.or_else(|| self.first_phone_read(component, self.meter.each(arguments.iter()).map(|argument| &argument.value), walk))
+                }
+                out::Call::Since(of)
+                | out::Call::Valid { of, .. }
+                | out::Call::Problem { of, .. }
+                | out::Call::BuiltinLength(of)
+                | out::Call::BuiltinAbs(of) => self.phone_read(component, of, walk),
+                out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
+                    self.phone_read(component, list, walk).or_else(|| self.phone_read(component, body, walk))
+                }
+                out::Call::Pending(_)
+                | out::Call::Failed(_)
+                | out::Call::Failure(_)
+                | out::Call::ReadPending(_)
+                | out::Call::ReadFailed(_)
+                | out::Call::ReadFailure(_)
+                | out::Call::Current(_)
+                | out::Call::Env(_) => None,
+                // A router is a value handed on: what a call on one reads
+                // is what its router, its location and a path's values
+                // read, each part the one function that knows them names.
+                out::Call::Router(_) => {
+                    let mut found = None;
+                    expr.each_part(&mut |part| {
+                        if found.is_none() {
+                            found = self.phone_read(component, part, walk);
+                        }
+                    });
+                    found
+                }
+            },
+        }
+    }
+
+    /// The first of `exprs` that reads what only the device knows, as
+    /// [`Self::phone_read`].
+    fn first_phone_read<'e>(
+        &self,
+        component: usize,
+        exprs: impl IntoIterator<Item = &'e out::Expr>,
+        walk: &mut Prepared<Option<PhoneRead>>,
+    ) -> Option<PhoneRead> {
+        exprs.into_iter().find_map(|expr| self.phone_read(component, expr, walk)) // unmetered: each charges in `phone_read`
+    }
+
+    /// The first state of the root that may not be saved
+    /// ([`Self::unsaveable`]) which `expr`, a value of the root whose reads
+    /// are saved, reads: itself, through a derive, through a fact or a
+    /// function's body, or through a resource that asks a source, whose
+    /// value and whose `pending`, `failed`, `failure` and `current` read
+    /// what its arguments and its `when` read. `since` reads what it is
+    /// handed. The router's own state is not saved with what a condition
+    /// reads, so reading it here reads nothing. This is the walk of
+    /// `slots_read` (`primer-plan`, `builder.rs`) said over the checked tree:
+    /// a slot, a derive, a since of a derive and a read's value or status,
+    /// each closed over; a function's body is written in its place in the
+    /// plan, so its reads are the call's.
+    pub(super) fn reads_unsaved(&self, component: usize, expr: &out::Expr, walk: &mut Prepared<Option<UnsavedRead>>) -> Option<UnsavedRead> {
+        self.settled_by(component, expr, walk, Self::unsaved_read)
+    }
+
+    /// One value's walk for [`Self::reads_unsaved`]: a derive, fact,
+    /// function body or read is read as settled ([`Self::walked`]). One
+    /// node costs a unit.
+    fn unsaved_read(&self, component: usize, expr: &out::Expr, walk: &mut Prepared<Option<UnsavedRead>>) -> Option<UnsavedRead> {
+        if !self.meter.charge(1) {
+            return None;
+        }
+        let at = expr.span;
+        let through = |found: Option<UnsavedRead>| found.map(|found| UnsavedRead { at, ..found });
+        match &expr.kind {
+            out::ExprKind::Read(read) => match read {
+                out::Read::State(state) => {
+                    let ty = self.components.get(component).and_then(|info| info.state_types.get(*state)).and_then(Option::as_ref)?;
+                    let kept = component == self.root && !self.is_router_state(component, *state) && self.unsaveable(ty).is_some();
+                    kept.then_some(UnsavedRead { state: *state, at, field: None })
+                }
+                out::Read::Derive(index) => through(Self::walked(Walked::Derive(*index), walk)),
+                out::Read::Fact(fact) => through(Self::walked(Walked::Fact(fact.0), walk)),
+                out::Read::Asked(index) => through(Self::walked(Walked::Read(*index), walk)),
+                out::Read::Matched(id) => through(self.walked_matched(*id, walk)),
+                out::Read::Prop(_) | out::Read::Parameter(_) | out::Read::Value { .. } | out::Read::Here | out::Read::Mutation(_) | out::Read::Let(_) => None,
+                out::Read::Resource(_) => None,
+            },
+            // A field of the state's shape read straight from it is noted,
+            // so the refusal can say which field it needs.
+            out::ExprKind::Field { of, field, .. } => {
+                let found = through(self.unsaved_read(component, of, walk))?;
+                match (&of.kind, field) {
+                    (out::ExprKind::Read(out::Read::State(_)), out::Field::Shape { index, .. }) if found.field.is_none() => {
+                        Some(UnsavedRead { field: Some(*index), ..found })
+                    }
+                    _ => Some(found),
+                }
+            }
+            out::ExprKind::Call(out::Call::Function { function, arguments }) => {
+                let body = through(Self::walked(Walked::Function(function.0), walk));
+                body.or_else(|| self.meter.each(arguments.iter()).find_map(|argument| self.unsaved_read(component, &argument.value, walk)))
+            }
+            out::ExprKind::Call(
+                out::Call::ReadPending(index) | out::Call::ReadFailed(index) | out::Call::ReadFailure(index) | out::Call::Current(index),
+            ) => through(Self::walked(Walked::Read(*index), walk)),
+            _ => {
+                let mut found = None;
+                expr.each_part(&mut |part| {
+                    if found.is_none() {
+                        found = self.unsaved_read(component, part, walk);
+                    }
+                });
+                found
+            }
+        }
+    }
+
+    /// What resource `index` of `component` asks with, one argument for
+    /// each of its source's parameters, and its `when`, a condition. They
+    /// are worked out again as the root's values change, as a derive's
+    /// body is, so they are checked as one: in the walk of the derives
+    /// (`starts_and_derives`), after every derive and resource they read,
+    /// and what they need, such as the server, is kept for whatever reads
+    /// the resource, as a derive's is.
+    fn read_bodies(&mut self, component: usize, index: usize) {
+        let Some(info) = self.components.get(component) else { return };
+        let (Some(&asked), Some(&source), Some(ty)) =
+            (info.read_syntax.get(index), info.read_sources.get(index), info.read_types.get(index).cloned())
+        else {
+            return;
+        };
+        let mut cx = self.cx(Site::Component(component));
+        let arguments: &'a [syn::Argument] = match &asked.call.kind {
+            syn::ExprKind::Call { arguments, .. } => arguments.as_slice(),
+            _ => &[],
+        };
+        let bound = source.map(|source| {
+            let given: Vec<&'a syn::Argument> = self.meter.each(arguments.iter()).collect();
+            self.arguments(&mut cx, asked.call.span, expr::Callee::Extern(source), &given).arguments
+        });
+        let when = asked.when.as_ref().map(|when| self.condition(&mut cx, when, expected::Condition::Asked));
+        let count = source.is_some_and(|source| self.is_count(source));
+        if count {
+            // Her device and the server each work it out as she tracks, so
+            // whatever reads it is judged where the server is.
+            cx.server = true;
+            if let Some(arguments) = &bound {
+                self.count_read_body(cx.file(), asked, arguments);
+            }
+        }
+        if let (Some(source), Some(arguments)) = (source, &bound)
+            && self.is_assigned(source)
+        {
+            self.assigned_read_body(cx.file(), source, asked, &ty, arguments);
+        }
+        let decl = match (source, bound) {
+            (Some(source), Some(arguments)) => {
+                Some(out::ReadDecl {
+                    span: asked.span,
+                    name: asked.name.clone(),
+                    source: out::ExternId(source),
+                    ty,
+                    arguments,
+                    when,
+                    server: cx.server,
+                    transient: asked.transient.is_some(),
+                    prepared: false,
+                    count,
+                    media_asset: None,
+                })
+            }
+            _ => None,
+        };
+        // Its arguments are checked, and so is everything they read: the
+        // derives worked out before it, and the facts and functions.
+        let decl = decl.map(|mut decl| {
+            let mut walk = core::mem::take(&mut self.prepared_walk);
+            decl.prepared = self.prepared(component, &decl, &mut walk);
+            self.prepared_walk = walk;
+            decl
+        });
+        if let Some(info) = self.components.get_mut(component) {
+            if let Some(slot) = info.read_checked.get_mut(index) {
+                *slot = true;
+            }
+            if let Some(slot) = info.read_server.get_mut(index) {
+                *slot = cx.server;
+            }
+            if let Some(slot) = info.read_decls.get_mut(index) {
+                *slot = decl;
+            }
+        }
+    }
+
+    /// What a read of `nuxie/person`'s `count`, `asked`, may not write:
+    /// a value it counts that is not fixed when the plan is made
+    /// (`fact.history_args`), and the words that hold back or keep an ask,
+    /// `when` and `transient` (`count.not_asked`), since nothing asks it.
+    fn count_read_body(&mut self, file: usize, asked: &'a syn::Asked, arguments: &[out::Argument]) {
+        for argument in self.meter.each(arguments) {
+            if let Some(at) = self.unfixed(&argument.value, false) {
+                let message = "what is counted is fixed when the plan is made, so her device can count it with no connection, and this reads something that changes".to_string();
+                let fix = Remedy::here(
+                    Written::CountArgument,
+                    "Write the name itself, `count(\"offer_shown\")`; for two names, read two counts and choose between them.",
+                );
+                self.refuse(file, at, ids::FACT_HISTORY_ARGS, message, fix);
+            }
+        }
+        let name = asked.name.text.as_str();
+        if let Some(when) = &asked.when {
+            let written = self.written_at(file, when.span).unwrap_or(words::REST);
+            self.meter.charge(written.len().saturating_mul(2).saturating_add(name.len().saturating_mul(2)));
+            let message = format!("`{}` holds back an ask, and a count is never asked", words::WHEN);
+            let fix = Remedy::written(
+                Written::CountWhen,
+                format!("Remove `{} {written}` and write it where `{name}` is read: `{} {written} {} {name} < 3`.", words::WHEN, words::IF, words::AND),
+            );
+            self.refuse(file, when.span, ids::COUNT_NOT_ASKED, message, fix);
+        }
+        if let Some(at) = asked.transient {
+            let message = format!("`{}` keeps an answer off her device, and a count is never asked", words::TRANSIENT);
+            let fix = Remedy::here(Written::CountTransient, "Remove `transient`: what her device keeps of a count is its own tracks.");
+            self.refuse(file, at, ids::COUNT_NOT_ASKED, message, fix);
+        }
+    }
+
+    /// Checks a read of `nuxie/experiments`'s `assigned`: fixed literal
+    /// arguments (`assigned.not_fixed`), unique experiment name
+    /// (`assigned.duplicate`), valid `split=` shares matching the enum's
+    /// version count and totaling 100 together with `holdout=`
+    /// (`assigned.split`), valid `holdout=` percent in 1..=99
+    /// (`assigned.holdout`), and an `option<enum<…>>` type when `holdout=` is
+    /// given (`assigned.holdout_option`).
+    fn assigned_read_body(&mut self, file: usize, source: usize, asked: &'a syn::Asked, ty: &Ty, arguments: &[out::Argument]) {
+        if let Some(when) = &asked.when {
+            let message = format!(
+                "`{}` holds back a read until a condition holds, but `assigned` is prepared ahead of time from the person's experiment assignment",
+                words::WHEN
+            );
+            self.refuse(file, when.span, ids::ASSIGNED_NOT_FIXED, message, ids::ASSIGNED_NOT_FIXED.remedy());
+        }
+        let Some(info) = self.externs.get(source) else { return };
+        let [name_param, split_param, holdout_param] =
+            crate::library::ASSIGNED_PARAMETERS.map(|field| info.signature.by_name.get(field).copied());
+        let meter = self.meter;
+        let arg_of = |param: Option<usize>| {
+            param.and_then(|index| {
+                meter.each(arguments.iter()).find(|argument| matches!(argument.to, out::To::Parameter(at) if at == index))
+            })
+        };
+        fn unwrap_as<'e>(meter: &meter::Meter, mut expr: &'e out::Expr) -> &'e out::Expr {
+            while let out::ExprKind::As(inner) = &expr.kind {
+                if !meter.charge(1) {
+                    break;
+                }
+                expr = inner;
+            }
+            expr
+        }
+        let split_word = crate::library::ASSIGNED_SPLIT;
+        let holdout_word = crate::library::ASSIGNED_HOLDOUT;
+
+        if let Some(name_arg) = arg_of(name_param)
+            && !is_poison(&name_arg.value.ty)
+        {
+            match &unwrap_as(meter, &name_arg.value).kind {
+                out::ExprKind::Text(text) if !text.trim().is_empty() => {
+                    self.meter.charge(text.len());
+                    if self.assigned_names.contains_key(text) {
+                        let message = format!("experiment `{text}` is already read by another `assigned` resource in this Experience");
+                        self.refuse(file, name_arg.value.span, ids::ASSIGNED_DUPLICATE, message, ids::ASSIGNED_DUPLICATE.remedy());
+                    } else {
+                        self.assigned_names.insert(text.clone(), name_arg.value.span);
+                    }
+                }
+                out::ExprKind::Text(_) => {
+                    let message = "an experiment's name cannot be empty: write a quoted name such as `\"headline\"`".to_string();
+                    self.refuse(file, name_arg.value.span, ids::ASSIGNED_NOT_FIXED, message, ids::ASSIGNED_NOT_FIXED.remedy());
+                }
+                _ => {
+                    let message = "an experiment's name is fixed when the plan is made: write quoted text such as `\"headline\"`".to_string();
+                    self.refuse(file, name_arg.value.span, ids::ASSIGNED_NOT_FIXED, message, ids::ASSIGNED_NOT_FIXED.remedy());
+                }
+            }
+        }
+
+        let (is_optional, members): (bool, Option<Vec<String>>) = match ty {
+            Ty::Enum(enumeration) => (false, Some(self.meter.each(self.written_members(*enumeration)).cloned().collect())),
+            Ty::Optional(inner) => match &**inner {
+                Ty::Enum(enumeration) => (true, Some(self.meter.each(self.written_members(*enumeration)).cloned().collect())),
+                _ => (true, None),
+            },
+            _ => (false, None),
+        };
+
+        let holdout_arg = arg_of(holdout_param).filter(|arg| !is_poison(&arg.value.ty) && !matches!(arg.value.kind, out::ExprKind::None));
+        let holdout_literal = holdout_arg.and_then(|arg| match &unwrap_as(meter, &arg.value).kind {
+            out::ExprKind::Number(number) => Some(*number),
+            out::ExprKind::Negative(inner) => match &unwrap_as(meter, inner).kind {
+                out::ExprKind::Number(number) => Some(-*number),
+                _ => None,
+            },
+            _ => None,
+        });
+        let holdout_percent: Option<u32> = holdout_literal.and_then(|number| {
+            if number.is_finite() && number.fract() == 0.0 && (1.0..=99.0).contains(&number) {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Some(number as u32)
+            } else {
+                None
+            }
+        });
+
+        if let Some(split_arg) = arg_of(split_param)
+            && !is_poison(&split_arg.value.ty)
+            && !matches!(split_arg.value.kind, out::ExprKind::None)
+        {
+            match &unwrap_as(meter, &split_arg.value).kind {
+                out::ExprKind::Text(text) => {
+                    self.meter.charge(text.len());
+                    let tokens: Vec<&str> = self.meter.each(text.split_ascii_whitespace()).collect();
+                    let parsed: Option<Vec<u32>> = (!tokens.is_empty()).then(|| {
+                        self.meter
+                            .each(tokens.iter())
+                            .map(|token| {
+                                (token.bytes().all(|byte| byte.is_ascii_digit()) && !token.is_empty())
+                                    .then(|| token.parse::<u32>().ok())
+                                    .flatten()
+                                    .filter(|&share| share >= 1)
+                            })
+                            .collect()
+                    }).flatten();
+                    match parsed {
+                        None => {
+                            let message = match holdout_percent {
+                                Some(holdout) => format!(
+                                    "`{split_word}=\"{text}\"`: write one positive whole number per version separated by spaces, totaling 100 together with `{holdout_word}={holdout}`"
+                                ),
+                                None => format!(
+                                    "`{split_word}=\"{text}\"`: write one positive whole number per version separated by spaces, such as `{split_word}=\"80 20\"`"
+                                ),
+                            };
+                            self.refuse(file, split_arg.value.span, ids::ASSIGNED_SPLIT, message, ids::ASSIGNED_SPLIT.remedy());
+                        }
+                        Some(shares) => {
+                            if let Some(cases) = &members
+                                && shares.len() != cases.len()
+                            {
+                                let listed = self.meter.each(cases.iter()).map(|case| format!("\"{case}\"")).collect::<Vec<_>>().join(", ");
+                                let share_word = if shares.len() == 1 { "share" } else { "shares" };
+                                let message = format!(
+                                    "`{split_word}=\"{text}\"` has {} {share_word}, and the enum has {} versions ({listed}): write one share per version in order",
+                                    shares.len(),
+                                    cases.len()
+                                );
+                                self.refuse(file, split_arg.value.span, ids::ASSIGNED_SPLIT, message, ids::ASSIGNED_SPLIT.remedy());
+                            } else if let Some(holdout) = holdout_percent {
+                                let total = self.meter.each(shares.iter()).try_fold(holdout, |acc, &share| acc.checked_add(share));
+                                if total != Some(100) {
+                                    let shown_total = total.map_or_else(|| "more than 100".to_string(), |total| total.to_string());
+                                    let message = format!(
+                                        "`{split_word}=\"{text}\"` plus `{holdout_word}={holdout}` totals {shown_total}, not 100: the shares in `{split_word}=` and `{holdout_word}=` together must total 100"
+                                    );
+                                    self.refuse(file, split_arg.value.span, ids::ASSIGNED_SPLIT, message, ids::ASSIGNED_SPLIT.remedy());
+                                }
+                            } else if holdout_arg.is_none() {
+                                let sum = self.meter.each(shares.iter()).try_fold(0u32, |acc, &share| acc.checked_add(share));
+                                if sum != Some(100) {
+                                    let shown_sum = sum.map_or_else(|| "more than 100".to_string(), |total| total.to_string());
+                                    let message = format!(
+                                        "`{split_word}=\"{text}\"` totals {shown_sum}, not 100: the shares across the versions must total 100"
+                                    );
+                                    self.refuse(file, split_arg.value.span, ids::ASSIGNED_SPLIT, message, ids::ASSIGNED_SPLIT.remedy());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let message = format!("`{split_word}=` is fixed when the plan is made: write quoted numbers separated by spaces, such as `{split_word}=\"80 20\"`");
+                    self.refuse(file, split_arg.value.span, ids::ASSIGNED_NOT_FIXED, message, ids::ASSIGNED_NOT_FIXED.remedy());
+                }
+            }
+        }
+
+        if let Some(holdout_arg) = holdout_arg {
+            match holdout_literal {
+                None => {
+                    let message = format!("`{holdout_word}=` is fixed when the plan is made: write a whole number from 1 to 99, such as `{holdout_word}=10`");
+                    self.refuse(file, holdout_arg.value.span, ids::ASSIGNED_NOT_FIXED, message, ids::ASSIGNED_NOT_FIXED.remedy());
+                }
+                Some(number) => {
+                    if holdout_percent.is_none() {
+                        let shown = self.written_at(file, holdout_arg.value.span).map_or_else(|| number.to_string(), str::to_string);
+                        let message = format!(
+                            "`{holdout_word}={shown}`: holdout must be a whole number from 1 to 99, or omit `{holdout_word}=` to hold nobody out"
+                        );
+                        self.refuse(file, holdout_arg.value.span, ids::ASSIGNED_HOLDOUT, message, ids::ASSIGNED_HOLDOUT.remedy());
+                    }
+                    if !is_optional
+                        && !is_poison(ty)
+                        && let Some(is) = &asked.is
+                    {
+                        let shown = self.written_at(file, is.span).map_or_else(|| self.show(ty), str::to_string);
+                        let wrapped = format!("{}{}{shown}{}", words::OPTION, words::ENUM_OPEN, words::ENUM_CLOSE);
+                        let name = &asked.name.text;
+                        let message = format!(
+                            "`{} {name}: {shown}`: with `{holdout_word}=`, a held-out person reads `{}`, so write `{wrapped}`",
+                            words::RESOURCE,
+                            words::NONE
+                        );
+                        let write = Some(ids::Edit { at: is.span, text: wrapped });
+                        self.raise(Raised { write, ..Raised::new(file, is.span, ids::ASSIGNED_HOLDOUT_OPTION, message, ids::ASSIGNED_HOLDOUT_OPTION.remedy()) });
+                    }
+                }
+            }
+        }
+    }
+
+    /// `name: type` lines: a shape's fields, what an
+    /// action receives. None may hold an action.
+    fn fields(&mut self, site: Site, fields: &'a [syn::Field], at: TypeAt) -> (Vec<FieldDecl>, HashMap<&'a str, usize>) {
+        let file = self.site_file(site);
+        let mut out = Vec::new();
+        let mut by_name = HashMap::new();
+        for field in self.meter.each(fields) {
+            if let Some(&first) = by_name.get(field.name.text.as_str()) {
+                let message = format!("`{}` is declared twice here", field.name.text);
+                let first = out.get(first).map(|field: &FieldDecl| field.name.span);
+                self.declared_twice(file, &field.name, message, first, Remedy::here(Written::FieldTwice, "Give each field its own name."));
+            } else {
+                by_name.insert(field.name.text.as_str(), out.len());
+            }
+            let ty = self.declared_type(site, &field.is, at).unwrap_or_else(poison);
+            out.push(FieldDecl { span: field.span, name: field.name.clone(), ty, label: None, rules: Vec::new() });
+        }
+        (out, by_name)
+    }
+
+    /// The parameters of a function (`at` is [`TypeAt::Function`]) or of
+    /// a send, a source or an event ([`TypeAt::Parameter`]).
+    fn signature(&mut self, file: usize, parameters: &'a [syn::Parameter], at: TypeAt, untyped: Untyped) -> Signature<'a> {
+        let mut signature = Signature::empty();
+        let site = Site::File(file);
+        if matches!(at, TypeAt::Function) {
+            for parameter in self.meter.each(parameters) {
+                // A function's parameters are values its body reads.
+                self.not_reserved(file, &parameter.name, Declares::Value);
+            }
+        }
+        for parameter in self.meter.each(parameters.iter()) {
+            let name = parameter.name.text.as_str();
+            if let Some(&first) = signature.by_name.get(name) {
+                let message = format!("`{name}` is a parameter twice");
+                let first = signature.parameters.get(first).map(|first| first.name.span);
+                self.declared_twice(file, &parameter.name, message, first, Remedy::here(Written::ParameterTwice, "Give each parameter its own name."));
+                continue;
+            }
+            let ty = {
+                match &parameter.is {
+                    // A value of a declared shape that each call states.
+                    None if matches!(untyped, Untyped::Stated) => {
+                        signature.stated = true;
+                        if parameter.optional {
+                            Ty::Optional(Box::new(Ty::Stated))
+                        } else {
+                            Ty::Stated
+                        }
+                    }
+                    None => {
+                        if let Untyped::Refused(starts) = untyped {
+                            let last = parameters.last().map_or(parameter.span.end, |last| last.span.end);
+                            self.type_missing(file, starts, parameter, last);
+                        }
+                        poison()
+                    }
+                    Some(is) => self.declared_top(site, is, at).unwrap_or_else(poison),
+                }
+            };
+            if !matches!(ty, Ty::Optional(_)) {
+                signature.required = signature.required.saturating_add(1);
+            }
+            signature.by_name.insert(name, signature.parameters.len());
+            signature.parameters.push(FieldDecl { span: parameter.span, name: parameter.name.clone(), ty, label: None, rules: Vec::new() });
+            signature.written.push(&parameter.name);
+        }
+        signature
+    }
+
+    /// `parameter.type_missing`: a parameter with no type, on a
+    /// declaration that starts at `starts` and whose parameters end at
+    /// `last`, which is not a `source` or `send` line the host answers.
+    /// The message writes the declaration as written, then with the type
+    /// written in.
+    fn type_missing(&mut self, file: usize, starts: Pos, parameter: &syn::Parameter, last: Pos) {
+        let before = self.written_at(file, Span::new(starts, parameter.span.start));
+        let after = self.written_at(file, Span::new(parameter.span.end, last));
+        let name = &parameter.name.text;
+        let optional = if parameter.optional { words::OPTIONAL } else { "" };
+        let suggested = if parameter.optional {
+            format!("{}<{}>", words::OPTION, words::NUMBER)
+        } else {
+            words::NUMBER.to_string()
+        };
+        let message = match (before, after) {
+            (Some(before), Some(after)) => format!(
+                "`{before}{name}{optional}{after}{close}`: write the type, `{before}{name}{colon} {suggested}{after}{close}`. Only a `{source}` or `{send}` with no steps beneath it leaves a type for the call to state.",
+                close = words::CLOSE,
+                colon = words::COLON,
+                source = words::SOURCE,
+                send = words::SEND,
+            ),
+            _ => format!(
+                "`{name}`: write the type, `{name}{colon} {suggested}`. Only a `{source}` or `{send}` with no steps beneath it leaves a type for the call to state.",
+                colon = words::COLON,
+                source = words::SOURCE,
+                send = words::SEND,
+            ),
+        };
+        self.refuse(file, parameter.span, ids::PARAMETER_TYPE_MISSING, message, ids::PARAMETER_TYPE_MISSING.remedy());
+    }
+
+    /// A declared type, written at `at`: the one place every declared type
+    /// is resolved, and so the one place the rules of [`TypeAt`] are
+    /// applied. `None` when it was refused.
+    fn declared_type(&mut self, site: Site, ty: &syn::Type, at: TypeAt) -> Option<Ty> {
+        self.declared_top(site, ty, at)
+    }
+
+    /// A type written where `cx` is, as a state's: any type a state may
+    /// hold. Poison where it is refused.
+    pub(in crate::check) fn held_type(&mut self, cx: &Cx<'a>, ty: &syn::Type) -> Ty {
+        self.declared_type(cx.site(), ty, TypeAt::State).unwrap_or_else(poison)
+    }
+
+    /// Refuses a prop declared `ty`, an action held in an option,
+    /// `option<action>` (`prop.optional_action`): an action prop is always
+    /// given an action. The plan's writer asks the same of each prop
+    /// ([`types::optional_action`]).
+    /// The edit writes the action alone in its place.
+    fn optional_action_prop(&mut self, file: usize, ty: &syn::Type) {
+        let syn::TypeKind::Optional(inner) = &ty.kind else { return };
+        let line = |at: Span| self.written_at(file, at).filter(|text| !text.contains('\n'));
+        let (was, action) = (line(ty.span), line(inner.span));
+        let message = format!("an action prop is always given an action, never `{}`, so it is never an option", words::NONE);
+        let fix = match (was, action) {
+            (Some(was), Some(action)) => Remedy::written(
+                Written::OptionalActionProp,
+                format!("Write `{action}` in place of `{was}`, and hand the prop an action that does nothing where there is none; to say whether there is one, give the component a `{}` prop beside it.", words::BOOLEAN),
+            ),
+            _ => ids::PROP_OPTIONAL_ACTION.remedy(),
+        };
+        let write = was.and(action).map(|action| ids::Edit { at: ty.span, text: action.to_string() });
+        self.raise(Raised { write, ..Raised::new(file, ty.span, ids::PROP_OPTIONAL_ACTION, message, fix) });
+    }
+
+    /// [`Self::declared_type`], with what the whole type may hold.
+    fn declared_top(&mut self, site: Site, ty: &syn::Type, at: TypeAt) -> Option<Ty> {
+        let file = self.site_file(site);
+        let resolved = self.declared(site, ty, ty.span, Allow::at(at))?;
+        if at == TypeAt::Prop && types::optional_action(&resolved) {
+            self.optional_action_prop(file, ty);
+            return None;
+        }
+        if !may_hold_action(at == TypeAt::Prop, &resolved) {
+            let message = if at == TypeAt::Prop {
+                format!("a prop holds an action only as itself, `{}` or `{}(T)`, and what it takes holds none", words::ACTION, words::ACTION)
+            } else {
+                format!("{} holds an action, and only a prop holds one", at.what())
+            };
+            self.refuse(file, ty.span, ids::ACTION_HELD, message, ids::ACTION_HELD.remedy());
+            return None;
+        }
+        Some(resolved)
+    }
+
+    /// One level of a declared type, and what it holds. `None` when it was
+    /// refused. A refusal of this level's type for where it stands (a
+    /// router, an entry, a shape that holds one, a location) marks `mark`,
+    /// the written type [`held_mark`] gives: `ty`'s own text at the top. A
+    /// word written as a type that is none here is refused at the word,
+    /// so an edit of it writes only the word.
+    fn declared(&mut self, site: Site, ty: &syn::Type, mark: Span, allow: Allow) -> Option<Ty> {
+        let file = self.site_file(site);
+        match &ty.kind {
+            syn::TypeKind::Named(name) => {
+                let name = name.as_str();
+                // A type word means itself where a type is written; any
+                // other name is an enum or a shape, found among the types.
+                if let Some(word) = type_word(name) {
+                    return match word {
+                        TypeWord::Number => Some(Ty::Number),
+                        TypeWord::Boolean => Some(Ty::Boolean),
+                        TypeWord::String => Some(Ty::Text),
+                        TypeWord::Duration => Some(Ty::Duration),
+                        TypeWord::Moment => Some(Ty::Moment),
+                        // The reader reads `action` with what it takes, so
+                        // only `map` written alone comes here.
+                        TypeWord::Action | TypeWord::Map => {
+                            let message = format!("`{name}` is written with what it holds: `{}(enum<\"low\", \"high\">, number)`", words::MAP);
+                            let fix = Remedy::here(Written::MapWritten, "Write the key and the value in parentheses after `map`.");
+                            self.refuse(file, ty.span, ids::TYPE_UNKNOWN, message, fix);
+                            None
+                        }
+                    };
+                }
+                let cx = self.cx(site);
+                let found = self.find(&cx, name, Space::Type);
+                if let near::Verdict::Refused(said) = self.type_verdict(mark, found, allow) {
+                    self.refuse(file, said.at, said.kind, said.message, said.fix);
+                    return None;
+                }
+                match found {
+                    Found::Item(Item::Shape(shape)) => Some(Ty::Shape(ShapeId(shape))),
+                    Found::Item(Item::Broken) => None,
+                    // A location, in any program.
+                    _ if name == words::LOCATION => self.location_type(file, mark, allow),
+                    // A table program's router and its entries.
+                    _ if self.table.is_some() && words::ROUTER_TYPES.contains(&name) => self.router_type(file, mark, name == words::ROUTER_TYPE, allow),
+                    // No type is named so: say what a value of the name is.
+                    _ => match self.find(&cx, name, Space::Value) {
+                        Found::Nothing => {
+                            let expected = |_: &Self| {
+                                let clause = format!("expected {}, a `shape` in reach, or an `enum<…>`", words::either(words::BUILT_IN_TYPES));
+                                Some(near::Listing { clause, declared: None })
+                            };
+                            let at = ty.span;
+                            let answer = |checker: &mut Self| {
+                                if checker.foreign(file, name, || crate::foreign::type_named(name, at)) {
+                                    return near::Unknown::Answered;
+                                }
+                                // What this level takes: a built-in type, an
+                                // enum, a shape, as the place allows.
+                                let mut ways = Vec::new();
+                                if !allow.key && !allow.keyless {
+                                    ways.push("use a built-in type".to_string());
+                                }
+                                if allow.takes_enum() {
+                                    ways.push(format!(
+                                        "write the values it holds where it is used, inside `{}{}` and `{}`, each in quotes",
+                                        words::ENUM,
+                                        words::ENUM_OPEN,
+                                        words::ENUM_CLOSE
+                                    ));
+                                }
+                                if allow.takes(Class::Shape) {
+                                    ways.push(format!("declare `{} {name}` with its fields", words::SHAPE));
+                                }
+                                if ways.is_empty() {
+                                    ways.push(format!("write the map's key as an `{}{}…{}`, outside any other type", words::ENUM, words::ENUM_OPEN, words::ENUM_CLOSE));
+                                }
+                                near::Unknown::Near(format!("`{name}` is not a type"), Remedy::one_of(Written::NotAType, "", &ways, "."))
+                            };
+                            // A name of a value written as a type has its own
+                            // answer (`not_a_type`), so no third set is looked in.
+                            let verdict = |checker: &Self, _: &'a str, found: Found| checker.type_verdict(at, found, allow);
+                            self.unknown_name(&cx, at, name, &[near::Reads::Type(allow)], answer, verdict, expected);
+                            None
+                        }
+                        found => self.not_a_type(file, ty.span, name, found, allow),
+                    },
+                }
+            }
+            // A set of text values written in place: the one enum of these
+            // members in this order.
+            syn::TypeKind::Enum(members) => {
+                let members: Vec<&str> = self.meter.each(members).map(|member| member.text.as_str()).collect();
+                Some(Ty::Enum(self.enumeration(&members)))
+            }
+            syn::TypeKind::List(inner) => {
+                let inner = self.declared(site, inner, held_mark(ty, mark, inner), allow.held(false))?;
+                self.nested(file, ty.span, Ty::List(Box::new(inner)))
+            }
+            syn::TypeKind::Optional(inner) => {
+                let inner = self.declared(site, inner, held_mark(ty, mark, inner), allow.held(true))?;
+                self.nested(file, ty.span, optional(inner))
+            }
+            syn::TypeKind::Action(takes) => {
+                let takes = match takes {
+                    None => Vec::new(),
+                    Some(takes) => vec![self.declared(site, takes, held_mark(ty, mark, takes), allow.taken())?],
+                };
+                self.nested(file, ty.span, Ty::Action(takes))
+            }
+            syn::TypeKind::Map { key, value } => {
+                // A key is a type, which is an enum.
+                let key = match self.declared(site, key, held_mark(ty, mark, key), allow.key())? {
+                    Ty::Enum(enumeration) => Key::Enum(enumeration),
+                    _ => {
+                        let message = "a map is keyed by an `enum<…>`: `map(enum<\"low\", \"high\">, number)`".to_string();
+                        let fix = Remedy::one_of(
+                            Written::MapKey,
+                            "",
+                            &["key the map by the values it holds, written inside `enum<` and `>`".to_string(), "hold a list of shapes".to_string()],
+                            ".",
+                        );
+                        self.refuse(file, key.span, ids::TYPE_UNKNOWN, message, fix);
+                        return None;
+                    }
+                };
+                let value = self.declared(site, value, held_mark(ty, mark, value), allow.within())?;
+                self.nested(file, ty.span, Ty::Map { key, value: Box::new(value) })
+            }
+        }
+    }
+
+    /// `Router` (`router`) or `Entry` written as a type at `at`, where
+    /// `allow` says: a router only as the whole type of what is handed on,
+    /// and an entry there or in a list or an optional there. Elsewhere
+    /// each is refused (`router.value`, `entry.value`).
+    fn router_type(&mut self, file: usize, at: Span, router: bool, allow: Allow) -> Option<Ty> {
+        let why = match (allow.handing, router) {
+            (Handing::Whole, _) | (Handing::Inside, false) => return Some(if router { Ty::Router } else { Ty::Entry }),
+            (Handing::Inside | Handing::Held, _) => Handed::Held,
+            (Handing::Sent, _) => Handed::Host,
+        };
+        self.handed_refused(file, at, router, why);
+        None
+    }
+
+    /// `Location` written as a type at `at`, in any program: the one place
+    /// it resolves. It stands as the whole type of a prop, of what an
+    /// action receives and of what an action prop is run with, and as a
+    /// parameter of a shipped library's event, as `nux/app`'s
+    /// `navigate`; elsewhere it is refused (`location.value`).
+    fn location_type(&mut self, file: usize, at: Span, allow: Allow) -> Option<Ty> {
+        let shipped = self.files.get(file).is_some_and(|info| info.shipped);
+        if allow.location || (shipped && allow.head && allow.handing == Handing::Sent) {
+            return Some(Ty::Place);
+        }
+        self.ruled(file, at, ids::LOCATION_VALUE, ids::LOCATION_VALUE.remedy());
+        None
+    }
+
+    /// The names a level of a declared type takes, where it stands
+    /// ([`Allow`]), as [`Self::declared`] reads them: at a map's key, an
+    /// enum, and nothing at all inside the key where it starts; anywhere
+    /// else the type words, `action` where an action may be held or is
+    /// refused elsewhere than here, and the enums and shapes in reach.
+    fn type_names(&self, cx: &Cx<'a>, allow: Allow, visit: &mut dyn FnMut(&'a str, near::What)) {
+        const WORD: near::What = near::What::Word("a type of the language");
+        if allow.keyless {
+            return;
+        }
+        // The declared types this level takes, by class, and the type
+        // words anywhere but a map's key.
+        self.types_in_reach(cx, &mut |name, what| {
+            let taken = match self.class_of(what) {
+                Some(class) => allow.takes(class),
+                None => matches!(what, near::What::Word(_)) && !allow.key,
+            };
+            if taken {
+                visit(name, what);
+            }
+        });
+        if allow.key {
+            return;
+        }
+        if allow.action || !allow.head {
+            visit(words::ACTION, WORD);
+        }
+    }
+
+    /// What a level of a declared type, as `allow` says, gives a type
+    /// written at `at`, where the resolver finds `found` among the types
+    /// ([`near::Verdict`]): a shape that holds an entry stands where an
+    /// entry does, never held in a map or sent ([`Self::handed_said`]);
+    /// any other type found is taken here. Which classes a level takes at
+    /// all (an enum alone at a map's key) is [`Allow::takes`], which the
+    /// names [`Self::type_names`] hands are walked by.
+    fn type_verdict(&self, at: Span, found: Found, allow: Allow) -> near::Verdict {
+        let Found::Item(Item::Shape(shape)) = found else { return near::Verdict::Takes };
+        let why = match allow.handing {
+            Handing::Whole | Handing::Inside => None,
+            Handing::Held => Some(Handed::Held),
+            Handing::Sent => Some(Handed::Host),
+        };
+        match why {
+            Some(why) if self.shape_entries.get(shape).copied().unwrap_or(false) => near::Verdict::Refused(self.handed_said(at, false, why)),
+            _ => near::Verdict::Takes,
+        }
+    }
+
+    /// Refuses a name written as a type that means something else.
+    fn not_a_type(&mut self, file: usize, at: Span, name: &str, found: Found, allow: Allow) -> Option<Ty> {
+        let message = format!("`{name}` is {} here, not a type: a type is a `shape` or an `enum<…>`", self.denotes(found));
+        let mut ways = Vec::new();
+        if allow.takes_enum() {
+            ways.push(format!("the values it holds inside `{}{}` and `{}`", words::ENUM, words::ENUM_OPEN, words::ENUM_CLOSE));
+        }
+        if allow.takes(Class::Shape) {
+            ways.push(format!("a `{}`'s name", words::SHAPE));
+        }
+        if !allow.key && !allow.keyless {
+            ways.push("a built-in type".to_string());
+        }
+        if ways.is_empty() {
+            ways.push(format!("an `{}{}…{}` as the map's key, outside any other type", words::ENUM, words::ENUM_OPEN, words::ENUM_CLOSE));
+        }
+        let fix = Remedy::one_of(Written::NameNotType, "Write ", &ways, " here.");
+        self.refuse(file, at, ids::TYPE_UNKNOWN, message, fix);
+        None
+    }
+
+    /// A type just built, or a refusal at `at` when its deepest value is
+    /// more than [`MAX_VALUE_DEPTH`] levels deep. Its parts were checked as
+    /// they were built, so only its own level can pass the limit.
+    fn nested(&mut self, file: usize, at: Span, ty: Ty) -> Option<Ty> {
+        if let Some(message) = self.too_deep(&ty) {
+            self.refuse(file, at, ids::LIMIT_TYPE_NESTING, message, ids::LIMIT_TYPE_NESTING.remedy());
+            return None;
+        }
+        Some(ty)
+    }
+
+    /// Why a type may not be built, when its deepest value is more than
+    /// [`MAX_VALUE_DEPTH`] levels deep ([`types::depth`]): the one rule
+    /// every place that builds or works out a type asks. A type with no
+    /// deeper value holds none deeper than the machine holds, so no value
+    /// of it trips the machine's own bound.
+    pub(super) fn too_deep(&self, ty: &Ty) -> Option<String> {
+        let levels = depth(ty, &self.shape_depths);
+        if levels <= MAX_VALUE_DEPTH {
+            return None;
+        }
+        let mut message = format!("this type is {levels} levels deep, and a value is at most {MAX_VALUE_DEPTH} levels deep");
+        if router::holds_router(ty) {
+            message.push_str(&format!("; a `{}` is {} of them", words::ROUTER_TYPE, router_measure().depth));
+        } else if self.holds_entry(ty) {
+            message.push_str(&format!("; an `{}` is {} of them", words::ENTRY_TYPE, entry_measure().depth));
+        }
+        Some(message)
+    }
+
+    /// How deep each shape's deepest value is ([`Self::shape_depths`]),
+    /// each worked out after every shape its fields hold, and
+    /// `limit.type_nesting` where one is too deep: at a field whose own
+    /// type is, or else at the shape's name. A shape refused, and every
+    /// shape that holds one, counts as 1 from then on, so neither it nor a
+    /// type that holds it is refused for it again. A shape that holds
+    /// itself was refused first, and the field that closes the loop counts
+    /// its shape as 1.
+    fn shape_depths(&mut self) {
+        let count = self.shapes.len();
+        self.meter.charge(count);
+        self.shape_depths = vec![1; count]; // unmetered: charged above, a slot for each shape
+        let edges: Vec<Vec<Edge>> = self
+            .meter
+            .each(self.shapes.iter())
+            .map(|shape| {
+                let mut edges = Vec::new();
+                for field in self.meter.each(&shape.fields) {
+                    shapes_in(&field.ty, field.span, &mut edges);
+                }
+                edges
+            })
+            .collect();
+        // Whether each shape was refused for its depth, or holds one that
+        // was: such a shape counts as 1 and is not refused again.
+        let mut refused_within = vec![false; count]; // unmetered: charged above, a slot for each shape
+        for shape in self.meter.each(graph::walk(&edges, self.meter).order) {
+            let holds_refused = edges.get(shape).is_some_and(|out| out.iter().any(|edge| refused_within.get(edge.to) == Some(&true))); // unmetered: its edges, charged as they were found
+            if holds_refused {
+                if let Some(slot) = refused_within.get_mut(shape) {
+                    *slot = true;
+                }
+                continue;
+            }
+            let Some(info) = self.shapes.get(shape) else { continue };
+            let file = info.file;
+            let mut fields: Vec<primer_plan::Measure> = Vec::new();
+            let mut refused: Option<(Span, String)> = None;
+            for (field, syntax) in self.meter.each(info.fields.iter().zip(&info.syntax.fields)) {
+                if refused.is_none() {
+                    refused = self.too_deep(&field.ty).map(|message| (syntax.is.span, message));
+                }
+                fields.push(primer_plan::Measure { size: 1, depth: depth(&field.ty, &self.shape_depths) });
+            }
+            let name = info.syntax.name.span;
+            if let Some(slot) = self.shape_depths.get_mut(shape) {
+                *slot = primer_plan::Measure::holding(fields).depth;
+            }
+            let refused = refused.or_else(|| self.too_deep(&Ty::Shape(ShapeId(shape))).map(|message| (name, message)));
+            let Some((at, message)) = refused else { continue };
+            if let Some(slot) = self.shape_depths.get_mut(shape) {
+                *slot = 1;
+            }
+            if let Some(slot) = refused_within.get_mut(shape) {
+                *slot = true;
+            }
+            self.refuse(file, at, ids::LIMIT_TYPE_NESTING, message, ids::LIMIT_TYPE_NESTING.remedy());
+        }
+    }
+
+    /// `type.recursive_shape`: a shape that holds itself.
+    fn shape_loops(&mut self) {
+        let edges: Vec<Vec<Edge>> = self
+            .meter
+            .each(self.shapes.iter())
+            .map(|shape| {
+                let mut edges = Vec::new();
+                for field in self.meter.each(&shape.fields) {
+                    shapes_in(&field.ty, field.span, &mut edges);
+                }
+                edges
+            })
+            .collect();
+        for (from, edge) in self.meter.each(graph::walk(&edges, self.meter).loops) {
+            let Some((file, name)) = self.shapes.get(from).map(|shape| (shape.file, shape.syntax.name.text.clone())) else {
+                continue;
+            };
+            let message = format!("`{name}` holds itself, through this field");
+            self.refuse(file, edge.at, ids::TYPE_RECURSIVE_SHAPE, message, ids::TYPE_RECURSIVE_SHAPE.remedy());
+        }
+    }
+
+    /// Which shapes hold an entry ([`Self::shape_entries`]), then
+    /// `entry.value` at each map's value in a shape's field that holds
+    /// one: the fields are resolved before it is known which shapes do.
+    /// Only a table program has entries, so no other program spends work
+    /// on this.
+    fn shape_entries(&mut self) {
+        if self.table.is_none() {
+            return;
+        }
+        let count = self.shapes.len();
+        self.meter.charge(count);
+        let mut holds = vec![false; count]; // unmetered: charged above, a slot for each shape
+        let mut within: Vec<Vec<usize>> = vec![Vec::new(); count]; // unmetered: charged above
+        let mut next = Vec::new();
+        for (index, shape) in self.meter.each(self.shapes.iter().enumerate()) {
+            for field in self.meter.each(&shape.fields) {
+                let mut edges = Vec::new();
+                shapes_in(&field.ty, field.span, &mut edges);
+                for edge in self.meter.each(edges) {
+                    if let Some(slot) = within.get_mut(edge.to) {
+                        slot.push(index);
+                    }
+                }
+                if holds_entry(&field.ty) && holds.get(index) == Some(&false) {
+                    if let Some(slot) = holds.get_mut(index) {
+                        *slot = true;
+                    }
+                    next.push(index);
+                }
+            }
+        }
+        while let Some(held) = next.pop() {
+            self.meter.charge(1);
+            for &outer in self.meter.each(within.get(held).map(Vec::as_slice).unwrap_or_default()) {
+                if let Some(slot) = holds.get_mut(outer) {
+                    if !*slot {
+                        *slot = true;
+                        next.push(outer);
+                    }
+                }
+            }
+        }
+        self.shape_entries = holds;
+        for shape in self.meter.each(0..count) {
+            let Some(info) = self.shapes.get(shape) else { continue };
+            let file = info.file;
+            let mut found = Vec::new();
+            for (field, syntax) in self.meter.each(info.fields.iter().zip(&info.syntax.fields)) {
+                self.entry_mapped(&field.ty, &syntax.is, syntax.is.span, false, &mut found);
+            }
+            for at in self.meter.each(found) {
+                self.handed_refused(file, at, false, Handed::Held);
+            }
+        }
+    }
+
+    /// Where `syntax`, written as `ty` in a shape's field and marked at
+    /// `mark` ([`held_mark`]), holds a shape that holds an entry as a
+    /// map's value (`held`), or inside one.
+    fn entry_mapped(&self, ty: &Ty, syntax: &syn::Type, mark: Span, held: bool, found: &mut Vec<Span>) {
+        if !self.meter.charge(1) {
+            return;
+        }
+        match (ty, &syntax.kind) {
+            (Ty::Shape(ShapeId(shape)), _) if held && self.shape_entries.get(*shape).copied().unwrap_or(false) => found.push(mark),
+            (Ty::List(inner), syn::TypeKind::List(written)) | (Ty::Optional(inner), syn::TypeKind::Optional(written)) => {
+                self.entry_mapped(inner, written, held_mark(syntax, mark, written), held, found);
+            }
+            (Ty::Map { value, .. }, syn::TypeKind::Map { value: written, .. }) => self.entry_mapped(value, written, held_mark(syntax, mark, written), true, found),
+            _ => {}
+        }
+    }
+
+    // ---- Functions and facts ----------------------------------------------
+
+    /// Phase 5a: the calls among functions, then each function's body.
+    ///
+    /// A body is worked out where it is read, so what it reads is read
+    /// there. The calls are found in the bodies as written, before any is
+    /// typed, so that a function that reaches itself is refused once, at
+    /// the call that closes the loop, and each body is checked after the
+    /// bodies it calls.
+    fn bodies(&mut self) {
+        let count = self.functions.len();
+        self.meter.charge(count);
+        let mut edges: Vec<Vec<Edge>> = vec![Vec::new(); count]; // unmetered: charged above, a slot for each function
+        for function in self.meter.each(0..count) {
+            let Some(info) = self.functions.get(function) else { continue };
+            let body = &info.syntax.body;
+            let cx = self.function_cx(function);
+            let mut calls = Vec::new();
+            calls_in(self.meter, body, &mut calls);
+            for (name, at) in self.meter.each(calls) {
+                let Found::Item(Item::Function(callee)) = self.find(&cx, name, Space::Value) else { continue };
+                if let Some(out) = edges.get_mut(function) {
+                    out.push(Edge { to: callee, at });
+                }
+            }
+        }
+        let walked = graph::walk(&edges, self.meter);
+        for (from, edge) in self.meter.each(walked.loops) {
+            let Some(file) = self.functions.get(from).map(|function| function.file) else { continue };
+            let message = "this call reaches the function it is written in".to_string();
+            self.refuse(file, edge.at, ids::FN_RECURSIVE, message, ids::FN_RECURSIVE.remedy());
+        }
+        for function in self.meter.each(0..count) {
+            let Some(info) = self.functions.get(function) else { continue };
+            let body = &info.syntax.body;
+            let returns = info.returns.clone();
+            let expected = Expected::declared(Set::Returns, info.file, &info.syntax.name);
+            let mut cx = self.function_cx(function);
+            let value = self.value(&mut cx, body, &returns, expected);
+            if let Some(info) = self.functions.get_mut(function) {
+                info.body = Some(value);
+            }
+        }
+    }
+
+    /// What a function's body is checked in: its parameters, each bound to
+    /// its place in the signature.
+    fn function_cx(&self, function: usize) -> Cx<'a> {
+        let mut cx = self.cx(Site::Function(function));
+        let Some(info) = self.functions.get(function) else { return cx };
+        cx.local_types = self.meter.each(info.signature.parameters.iter()).map(|field| field.ty.clone()).collect();
+        for parameter in self.meter.each(&info.syntax.parameters) {
+            let name = parameter.name.text.as_str();
+            if let Some(&index) = info.signature.by_name.get(name) {
+                cx.locals.entry(name).or_insert(index);
+            }
+        }
+        cx
+    }
+
+    /// Phase 5b: every fact, each after the facts it reads.
+    fn facts(&mut self) {
+        let mut edges: Vec<Vec<Edge>> = Vec::new();
+        for fact in self.meter.each(&self.facts) {
+            let mut read = Vec::new();
+            names_read(self.meter, &fact.syntax.value, &mut read);
+            let cx = self.cx(Site::File(fact.file));
+            let out = self
+                .meter
+                .each(read)
+                .filter_map(|(name, at)| match self.find(&cx, name, Space::Value) {
+                    Found::Item(Item::Fact(to)) => Some(Edge { to, at }),
+                    _ => None,
+                })
+                .collect();
+            edges.push(out);
+        }
+        let walked = graph::walk(&edges, self.meter);
+        for (from, edge) in self.meter.each(walked.loops) {
+            let Some(fact) = self.facts.get(from) else { continue };
+            let (file, name) = (fact.file, fact.syntax.name.text.clone());
+            let message = format!("`{name}` reads itself through this");
+            self.refuse(file, edge.at, ids::FACT_CYCLE, message, ids::FACT_CYCLE.remedy());
+        }
+        for &fact in self.meter.each(&walked.order) {
+            let Some(info) = self.facts.get(fact) else { continue };
+            let (file, syntax) = (info.file, info.syntax);
+            let mut cx = self.cx(Site::File(file));
+            cx.in_derive = true;
+            let value = self.expr(&mut cx, &syntax.value, None);
+            if let Some(info) = self.facts.get_mut(fact) {
+                info.ty = Some(value.ty.clone());
+                info.server = cx.server;
+                info.value = Some(value);
+            }
+        }
+        self.fact_order = walked.order;
+    }
+
+    /// Phase 5c: each component's states, in the order written, then its
+    /// derives, each after the derives it reads. A state starts from what
+    /// is fixed when the plan is made, and in a component that is not the
+    /// root from its props too, so no start reads a state or a derive.
+    ///
+    /// The root's resources that ask a source take their places among the
+    /// derives: a resource's `when` and arguments come after the derives
+    /// and resources they read, and a derive that reads a resource after
+    /// it. A loop through a resource is refused; a loop of derives alone is
+    /// refused first, as before.
+    fn starts_and_derives(&mut self) {
+        for component in self.meter.each(0..self.components.len()) {
+            let Some(info) = self.components.get(component) else { continue };
+            let file = info.file;
+            let states = info.state_syntax.clone();
+            let derives = info.derive_syntax.clone();
+            let asked = if component == self.root { info.read_syntax.clone() } else { Vec::new() };
+            let mut order = Vec::new();
+            for (index, state) in self.meter.each(states.iter().enumerate()) {
+                self.state_value(component, index, state);
+                order.push(out::Value::State(index));
+            }
+            let cx = self.cx(Site::Component(component));
+            // The derives are the first nodes, then the resources.
+            let count = derives.len();
+            let edges_of = |this: &Self, read: Vec<(&str, Span)>| -> (Vec<Edge>, Vec<Edge>) {
+                let mut derived = Vec::new();
+                let mut resources = Vec::new();
+                for (name, at) in this.meter.each(read) {
+                    match this.find(&cx, name, Space::Value) {
+                        Found::Member(Member::Derive(to)) => derived.push(Edge { to, at }),
+                        Found::Member(Member::Read(to)) if to < asked.len() => {
+                            resources.push(Edge { to: count.saturating_add(to), at });
+                        }
+                        _ => {}
+                    }
+                }
+                (derived, resources)
+            };
+            // The derives' edges among themselves, and with no resources
+            // nothing more is walked.
+            let mut edges: Vec<Vec<Edge>> = Vec::new();
+            let mut through: Vec<Vec<Edge>> = Vec::new();
+            for derive in self.meter.each(&derives) {
+                let mut read = Vec::new();
+                names_read(self.meter, &derive.value, &mut read);
+                let (derived, resources) = edges_of(self, read);
+                if !asked.is_empty() {
+                    through.push(self.meter.each(derived.iter().copied().chain(resources)).collect());
+                }
+                edges.push(derived);
+            }
+            if !asked.is_empty() {
+                for resource in self.meter.each(&asked) {
+                    let mut read = Vec::new();
+                    names_read(self.meter, &resource.call, &mut read);
+                    if let Some(when) = &resource.when {
+                        names_read(self.meter, when, &mut read);
+                    }
+                    let (derived, resources) = edges_of(self, read);
+                    through.push(self.meter.each(derived.into_iter().chain(resources)).collect());
+                }
+            }
+            let mut walked = graph::walk(&edges, self.meter);
+            let loops = core::mem::take(&mut walked.loops);
+            let derives_loop = !loops.is_empty();
+            for (from, edge) in self.meter.each(loops) {
+                let name = derives.get(from).map_or("", |derive| derive.name.text.as_str());
+                let message = format!("`{name}` reads itself through this");
+                self.refuse(file, edge.at, ids::DERIVE_CYCLE, message, ids::DERIVE_CYCLE.remedy());
+            }
+            // With the derives in order among themselves, the resources
+            // take their places; a loop now runs through a resource.
+            let walked = if asked.is_empty() || derives_loop { walked } else { graph::walk(&through, self.meter) };
+            if !asked.is_empty() && !derives_loop {
+                for &(from, edge) in self.meter.each(&walked.loops) {
+                    let name = match from.checked_sub(count) {
+                        Some(resource) => asked.get(resource).map_or("", |resource| resource.name.text.as_str()),
+                        None => derives.get(from).map_or("", |derive| derive.name.text.as_str()),
+                    };
+                    let message = format!("`{name}` reads itself through this, and a resource's `when` and arguments are worked out before anything that reads the resource");
+                    self.refuse(file, edge.at, ids::RESOURCE_CYCLE, message, ids::RESOURCE_CYCLE.remedy());
+                }
+            }
+            for &index in self.meter.each(&walked.order) {
+                if let Some(syntax) = derives.get(index) {
+                    self.derive_value(component, index, syntax);
+                    order.push(out::Value::Derive(index));
+                } else if index.checked_sub(count).is_some_and(|resource| resource < asked.len()) {
+                    self.read_bodies(component, index.saturating_sub(count));
+                    order.push(out::Value::Read(index.saturating_sub(count)));
+                }
+            }
+            if let Some(info) = self.components.get_mut(component) {
+                info.value_order = order;
+            }
+        }
+    }
+
+    fn state_value(&mut self, component: usize, index: usize, state: &'a syn::State) {
+        let Some(info) = self.components.get(component) else { return };
+        let file = info.file;
+        let root = info.root;
+        let declared = info.state_declared.get(index).cloned().flatten();
+        let mut cx = self.cx(Site::Component(component));
+        let value = match &declared {
+            Some(Ty::Router) if self.is_router_state(component, index) => self.router_start(state),
+            Some(ty) => self.value_used(&mut cx, &state.value, ty, Use::Kept, Expected::declared(Set::State, file, &state.name)),
+            None => self.used(&mut cx, &state.value, None, Use::Kept),
+        };
+        if let Some(at) = self.unfixed(&value, !root) {
+            let message = if root {
+                "a state of the root starts from what is fixed when the plan is made, and this reads something that changes"
+            } else {
+                "a component's state starts from its props and what is fixed when the plan is made, and this reads something that changes"
+            };
+            self.refuse(file, at, ids::STATE_START_NOT_FIXED, message.to_string(), ids::STATE_START_NOT_FIXED.remedy());
+        }
+        let ty = declared.unwrap_or_else(|| value.ty.clone());
+        // What is showing is not saved: a router or an entry in a state of
+        // the root marked `persist`.
+        if let (true, Some(&at)) = (root, state.persist.first()) {
+            if let Some(router) = self.unsaveable(&ty) {
+                self.handed_refused(file, at, router, Handed::Persist);
+            }
+        }
+        if let Some(info) = self.components.get_mut(component) {
+            if let Some(slot) = info.state_types.get_mut(index) {
+                *slot = Some(ty);
+            }
+            if info.state_values.len() <= index {
+                // States are typed in the order written, so this grows the
+                // list by one.
+                self.meter.charge(index.saturating_add(1).saturating_sub(info.state_values.len()));
+                info.state_values.resize(index.saturating_add(1), None);
+            }
+            if let Some(slot) = info.state_values.get_mut(index) {
+                *slot = Some(value);
+            }
+        }
+    }
+
+    fn derive_value(&mut self, component: usize, index: usize, derive: &'a syn::Derive) {
+        if self.components.get(component).is_none() {
+            return;
+        }
+        let mut cx = self.cx(Site::Component(component));
+        cx.in_derive = true;
+        let value = self.used(&mut cx, &derive.value, None, Use::Kept);
+        if let Some(info) = self.components.get_mut(component) {
+            if info.derive_types.len() <= index {
+                let grown = index.saturating_add(1);
+                self.meter.charge(grown.saturating_sub(info.derive_types.len()).saturating_mul(3));
+                info.derive_types.resize(grown, None);
+                info.derive_values.resize(grown, None);
+                info.derive_server.resize(grown, false);
+            }
+            if let Some(slot) = info.derive_types.get_mut(index) {
+                *slot = Some(value.ty.clone());
+            }
+            if let Some(slot) = info.derive_server.get_mut(index) {
+                *slot = cx.server;
+            }
+            if let Some(slot) = info.derive_values.get_mut(index) {
+                *slot = Some(value);
+            }
+        }
+    }
+
+    // ---- The checked program ----------------------------------------------
+
+    /// The checked program, which read `bytes` bytes of files.
+    fn assemble(self, bytes: usize) -> Checked {
+        let meter = self.meter;
+        let files = meter
+            .each(self.files.iter())
+            .map(|info| out::SourceFile { path: info.path.to_string(), shipped: info.shipped, external: info.external, handed: info.handed })
+            .collect();
+        let enums = meter.each(self.enums).map(|info| out::EnumDecl { values: info.members, set: info.set }).collect();
+        let sets = meter.each(self.sets).map(|info| out::EnumSet { values: info.members, positions: info.values }).collect();
+        let shape_entries = self.shape_entries;
+        let shape_depths = self.shape_depths;
+        let shapes = meter
+            .each(self.shapes.into_iter().enumerate())
+            .map(|(index, info)| out::ShapeDecl {
+                file: FileId(info.file),
+                span: info.syntax.span,
+                name: info.syntax.name.clone(),
+                label: info.label,
+                fields: info.fields,
+                holds_entry: shape_entries.get(index).copied().unwrap_or(false),
+                depth: shape_depths.get(index).copied().unwrap_or(1),
+            })
+            .collect();
+        let resources = meter
+            .each(self.resources.into_iter())
+            .map(|info| out::ResourceDecl {
+                file: FileId(info.file),
+                span: info.syntax.span,
+                name: info.syntax.name.clone(),
+                ty: info.ty.unwrap_or_else(poison),
+                from: info.side,
+            })
+            .collect();
+        let externs = meter
+            .each(self.externs.into_iter())
+            .map(|info| out::ExternDecl {
+                file: FileId(info.file),
+                span: info.syntax.span,
+                name: info.syntax.name.clone(),
+                parameters: info.signature.parameters,
+                place: info.place,
+                answer: info.answer,
+                source: info.source,
+                handed: info.handed,
+            })
+            .collect();
+        let sends = meter
+            .each(self.sends.into_iter())
+            .map(|info| out::SendDecl {
+                file: FileId(info.file),
+                span: info.syntax.span,
+                name: info.syntax.name.clone(),
+                parameters: info.signature.parameters,
+                place: info.place,
+                handed: info.handed,
+            })
+            .collect();
+        let functions = meter
+            .each(self.functions.into_iter())
+            .map(|info| out::FunctionDecl {
+                file: FileId(info.file),
+                span: info.syntax.span,
+                name: info.syntax.name.clone(),
+                parameters: info.signature.parameters,
+                returns: info.returns,
+                body: info.body.unwrap_or_else(|| poisoned(info.syntax.span)),
+            })
+            .collect();
+        let facts = meter
+            .each(self.facts.into_iter())
+            .map(|info| out::FactDecl {
+                file: FileId(info.file),
+                span: info.syntax.span,
+                name: info.syntax.name.clone(),
+                ty: info.ty.unwrap_or_else(poison),
+                value: info.value.unwrap_or_else(|| poisoned(info.syntax.value.span)),
+                server: info.server,
+            })
+            .collect();
+        let fact_order = meter.each(self.fact_order).map(FactId).collect();
+        let components = meter.each(self.components).map(|info| assemble_component(meter, info)).collect();
+        // A program with no theme spends nothing on one.
+        let tokens = if self.tokens.is_empty() {
+            Vec::new()
+        } else {
+            meter
+                .each(self.tokens.iter())
+                .map(|info| {
+                    let token = info.syntax;
+                    meter.charge(token.name.text.len().saturating_add(token.light.text.len()).saturating_add(token.dark.as_ref().map_or(0, |dark| dark.text.len())));
+                    out::TokenDecl { name: token.name.clone(), colors: match &token.dark {
+                        Some(dark) => out::Colors::new(token.light.text.clone(), dark.text.clone()),
+                        None => out::Colors::one(token.light.text.clone()),
+                    } }
+                })
+                .collect()
+        };
+        Checked {
+            files,
+            root: ComponentId(self.root),
+            enums,
+            sets,
+            shapes,
+            resources,
+            externs,
+            sends,
+            functions,
+            facts,
+            fact_order,
+            components,
+            tokens,
+            needs_server: self.needs_server,
+            app_profile: self.app_profile,
+            steps: self.bodies.into_iter().filter_map(|body| body.checked.map(std::rc::Rc::unwrap_or_clone)).collect(), // unmetered: one for each send with steps, each charged as it was checked
+            call_tests: self.call_tests,
+            keyframes: self.keyframes.into_iter().filter_map(|info| info.checked).collect(), // unmetered: one for each block, each charged as it was checked
+            previews: self.previews,
+            people: self.people,
+            matched: self.matched,
+            media_steps: self.media_steps,
+            media_summary: self.media_summary,
+            media_only_steps: self.media_only_steps,
+            runtime_folder_pictures: self.runtime_folder_pictures,
+            runtime_folder_videos: self.runtime_folder_videos,
+            runtime_video_poster_steps: self.runtime_video_poster_steps,
+            goal: self.goal,
+            assets: self
+                .assets
+                .iter() // unmetered: caller-provided build inventory preserved for editor lowering
+                .map(|asset| out::OwnedAsset { path: asset.path.to_owned(), kind: asset.kind, bytes: asset.bytes })
+                .collect(),
+            drawings: self
+                .drawings
+                .iter() // unmetered: caller-provided build drawings preserved for editor lowering
+                .map(|drawing| out::OwnedDrawing {
+                    set: drawing.set.to_owned(),
+                    name: drawing.name.to_owned(),
+                    width: drawing.width,
+                    height: drawing.height,
+                    body: drawing.body.to_owned(),
+                })
+                .collect(),
+            bytes,
+        }
+    }
+
+    /// Checks every top-level `goal` line across all files: at most one,
+    /// in the root file, naming a non-empty non-system event with a `within`
+    /// limit in whole minutes between 1m and 90d.
+    fn check_goals(&mut self, sources: &'a [Source], root_file: usize) {
+        let root_path = sources.get(root_file).map_or("", |source| source.path.as_str());
+        let root_name = root_path.rsplit('/').next().unwrap_or(root_path);
+        let root_shown = if root_name.ends_with(words::SOURCE_EXTENSION) {
+            root_name.to_string()
+        } else {
+            format!("{root_name}{}", words::SOURCE_EXTENSION)
+        };
+        let mut seen_root = false;
+        for (file, source) in self.meter.each(sources.iter().enumerate()) {
+            if source.is_library() {
+                continue;
+            }
+            for goal in self.meter.each(&source.file.goals) {
+                if source.test_file {
+                    let message = format!("a `{}` line belongs at the top of `{root_shown}`, not in a test file", words::GOAL);
+                    let fix = Remedy::written(
+                        Written::GoalPlaceTestFile,
+                        format!("Move this `{}` line to the top of `{root_shown}`.", words::GOAL),
+                    );
+                    self.refuse(file, goal.span, ids::GOAL_PLACE, message, fix);
+                    continue;
+                }
+                if self.standalone {
+                    let message = format!(
+                        "a `{}` line requires Nuxie Cloud and is not available in standalone mode",
+                        words::GOAL
+                    );
+                    self.refuse(
+                        file,
+                        goal.span,
+                        ids::STANDALONE_GOAL_REQUIRES_PLATFORM,
+                        message,
+                        ids::STANDALONE_GOAL_REQUIRES_PLATFORM.remedy(),
+                    );
+                    continue;
+                }
+                if file != root_file {
+                    let message = format!("a `{}` line belongs at the top of the root file `{root_shown}`, not in this file", words::GOAL);
+                    let fix = Remedy::written(
+                        Written::GoalPlaceFile,
+                        format!("Move this `{}` line to the top of `{root_shown}`.", words::GOAL),
+                    );
+                    self.refuse(file, goal.span, ids::GOAL_PLACE, message, fix);
+                    continue;
+                }
+                if seen_root {
+                    let message = format!("this Experience already has a `{}` line, and it may have at most one", words::GOAL);
+                    let fix = Remedy::written(
+                        Written::GoalPlaceSecond,
+                        format!("Keep one `{}` line at the top of `{root_shown}` and remove this second one.", words::GOAL),
+                    );
+                    self.refuse(file, goal.span, ids::GOAL_PLACE, message, fix);
+                    continue;
+                }
+                seen_root = true;
+                let event = match &goal.target {
+                    syn::GoalTarget::Segment(at) => {
+                        let message = "segment goals are not supported: a goal measures an event".to_string();
+                        self.refuse(file, *at, ids::GOAL_SEGMENT, message, ids::GOAL_SEGMENT.remedy());
+                        continue;
+                    }
+                    syn::GoalTarget::Call(at) => {
+                        let message = format!(
+                            "`{}(...)` was removed: write `{} \"$purchase_completed\" {} 14d` at the top of the root file instead",
+                            words::GOAL,
+                            words::GOAL,
+                            words::WITHIN
+                        );
+                        self.refuse(file, *at, ids::GOAL_REMOVED, message, ids::GOAL_REMOVED.remedy());
+                        continue;
+                    }
+                    syn::GoalTarget::Event(text) => text,
+                };
+                let mut ok = true;
+                let trimmed = trim_goal_event(&event.text);
+                if trimmed.is_empty() {
+                    let message = "the goal's event name is empty".to_string();
+                    self.refuse(file, event.span, ids::GOAL_EVENT, message, ids::GOAL_EVENT.remedy());
+                    ok = false;
+                } else if trimmed != event.text.as_str() {
+                    let message = "the goal's event name cannot have leading or trailing whitespace".to_string();
+                    self.refuse(file, event.span, ids::GOAL_EVENT, message, ids::GOAL_EVENT.remedy());
+                    ok = false;
+                } else if event.text.encode_utf16().count() > MAX_GOAL_EVENT_NAME_UTF16_LEN {
+                    let message = format!(
+                        "the goal's event name is too long (at most {MAX_GOAL_EVENT_NAME_UTF16_LEN} characters)"
+                    );
+                    self.refuse(file, event.span, ids::GOAL_EVENT, message, ids::GOAL_EVENT.remedy());
+                    ok = false;
+                } else if is_system_goal_event(&event.text) {
+                    let message = format!(
+                        "`{}` is an internal lifecycle event that Nuxie writes for itself and cannot be used as a goal",
+                        event.text
+                    );
+                    self.refuse(file, event.span, ids::GOAL_SYSTEM_EVENT, message, ids::GOAL_SYSTEM_EVENT.remedy());
+                    ok = false;
+                } else if event.text.starts_with('$') && !SUPPORTED_SYSTEM_GOAL_EVENTS.contains(&event.text.as_str()) {
+                    let message = format!(
+                        "`{}` is not a supported system event for a goal",
+                        event.text
+                    );
+                    self.refuse(file, event.span, ids::GOAL_SYSTEM_EVENT, message, ids::GOAL_SYSTEM_EVENT.remedy());
+                    ok = false;
+                }
+                let within_ms = match &goal.within {
+                    None => {
+                        let message = format!(
+                            "this `{}` line has no `{}` time limit",
+                            words::GOAL,
+                            words::WITHIN
+                        );
+                        self.refuse(file, goal.span, ids::GOAL_WITHIN, message, ids::GOAL_WITHIN.remedy());
+                        ok = false;
+                        None
+                    }
+                    Some(limit) => match &limit.kind {
+                        syn::GoalLimitKind::Missing => {
+                            let message = format!(
+                                "write `{}` and a duration after the event name, as `{} \"{}\" {} 14d`",
+                                words::WITHIN,
+                                words::GOAL,
+                                if event.text.is_empty() { "$purchase_completed" } else { event.text.as_str() },
+                                words::WITHIN
+                            );
+                            self.refuse(file, limit.span, ids::GOAL_WITHIN, message, ids::GOAL_WITHIN.remedy());
+                            ok = false;
+                            None
+                        }
+                        syn::GoalLimitKind::Negative => {
+                            let message = "a goal's time limit must be greater than zero and at most 90 days".to_string();
+                            self.refuse(file, limit.span, ids::GOAL_LIMIT, message, ids::GOAL_LIMIT.remedy());
+                            ok = false;
+                            None
+                        }
+                        syn::GoalLimitKind::Time { value, unit } => {
+                            let factor = match unit {
+                                syn::Unit::Milliseconds => 1.0,
+                                syn::Unit::Seconds => 1_000.0,
+                                syn::Unit::Minutes => 60_000.0,
+                                syn::Unit::Hours => 3_600_000.0,
+                                syn::Unit::Days => 86_400_000.0,
+                            };
+                            let ms = *value * factor;
+                            if !ms.is_finite() || ms <= 0.0 || ms > primer_plan::limits::MAX_GOAL_WITHIN_MS as f64 {
+                                let message = "a goal's time limit must be greater than zero and at most 90 days".to_string();
+                                self.refuse(file, limit.span, ids::GOAL_LIMIT, message, ids::GOAL_LIMIT.remedy());
+                                ok = false;
+                                None
+                            } else {
+                                let whole = ms.round();
+                                let exact = (ms - whole).abs() < 1e-6;
+                                let whole_ms = whole as i64;
+                                if whole_ms <= 0 {
+                                    let message = "a goal's time limit must be greater than zero and at most 90 days".to_string();
+                                    self.refuse(file, limit.span, ids::GOAL_LIMIT, message, ids::GOAL_LIMIT.remedy());
+                                    ok = false;
+                                    None
+                                } else if !exact || whole_ms.checked_rem(60_000) != Some(0) {
+                                    let message = "a goal's time limit must be a whole number of minutes".to_string();
+                                    self.refuse(file, limit.span, ids::GOAL_MINUTE, message, ids::GOAL_MINUTE.remedy());
+                                    ok = false;
+                                    None
+                                } else {
+                                    Some(whole_ms)
+                                }
+                            }
+                        }
+                        syn::GoalLimitKind::Duration(d) => {
+                            let factor: i64 = match d.unit {
+                                syn::Unit::Milliseconds => 1,
+                                syn::Unit::Seconds => 1_000,
+                                syn::Unit::Minutes => 60_000,
+                                syn::Unit::Hours => 3_600_000,
+                                syn::Unit::Days => 86_400_000,
+                            };
+                            match i64::from(d.count).checked_mul(factor) {
+                                None => {
+                                    let message = "a goal's time limit must be greater than zero and at most 90 days".to_string();
+                                    self.refuse(file, limit.span, ids::GOAL_LIMIT, message, ids::GOAL_LIMIT.remedy());
+                                    ok = false;
+                                    None
+                                }
+                                Some(ms) if ms <= 0 || ms > primer_plan::limits::MAX_GOAL_WITHIN_MS => {
+                                    let message = if ms <= 0 {
+                                        format!("`{}` is zero: a goal's time limit must be greater than zero and at most 90 days", d.written())
+                                    } else {
+                                        format!("`{}` is over 90 days: a goal's time limit is at most 90 days", d.written())
+                                    };
+                                    self.refuse(file, limit.span, ids::GOAL_LIMIT, message, ids::GOAL_LIMIT.remedy());
+                                    ok = false;
+                                    None
+                                }
+                                Some(ms) if ms.checked_rem(60_000) != Some(0) => {
+                                    let message = format!("`{}` is not a whole number of minutes", d.written());
+                                    self.refuse(file, limit.span, ids::GOAL_MINUTE, message, ids::GOAL_MINUTE.remedy());
+                                    ok = false;
+                                    None
+                                }
+                                Some(ms) => Some(ms),
+                            }
+                        }
+                    },
+                };
+                if ok && let Some(within_ms) = within_ms {
+                    self.goal = Some(out::GoalDecl { span: goal.span, event: event.text.clone(), within_ms });
+                }
+            }
+        }
+    }
+}
+
+/// Maximum UTF-16 length of a goal event name, matching `ExperiencePolicySchema`'s
+/// 128-character `Identifier` limit.
+const MAX_GOAL_EVENT_NAME_UTF16_LEN: usize = 128;
+
+/// SDK/runtime `$`-prefixed system events accepted as Experience goal evidence
+/// (mirrors `JOURNEY_ROUTE_SYSTEM_EVENT_NAMES` in `journey-event-names.ts`,
+/// excluding `$experiment_exposure`, which Nuxie writes for itself and refuses
+/// via [`is_system_goal_event`]).
+const SUPPORTED_SYSTEM_GOAL_EVENTS: &[&str] = &[
+    "$identify",
+    "$app_installed",
+    "$app_updated",
+    "$app_opened",
+    "$app_backgrounded",
+    "$feature_used",
+    "$products_unavailable",
+    "$screen_shown",
+    "$screen_dismissed",
+    "$purchase_completed",
+    "$purchase_failed",
+    "$purchase_cancelled",
+    "$purchase_pending",
+    "$purchase_synced",
+    "$restore_completed",
+    "$restore_failed",
+    "$restore_no_purchases",
+    "$notifications_enabled",
+    "$notifications_denied",
+    "$permission_granted",
+    "$permission_denied",
+    "$tracking_authorized",
+    "$tracking_denied",
+    "$experience_shown",
+    "$experience_dismissed",
+    "$experience_errored",
+    "$experience_artifact_load_succeeded",
+    "$experience_artifact_load_failed",
+    "$customer_updated",
+    "$app_action_requested",
+];
+
+fn trim_goal_event(event: &str) -> &str {
+    event.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+}
+
+/// Whether `event` is an internal lifecycle event that Nuxie writes for itself
+/// and therefore cannot be named as an Experience's goal.
+fn is_system_goal_event(event: &str) -> bool {
+    event == "$experience_started" || event == "$experiment_exposure" || event.starts_with("$journey_leg_")
+}
+
+impl Signature<'_> {
+    fn empty() -> Self {
+        Self { parameters: Vec::new(), written: Vec::new(), by_name: HashMap::new(), required: 0, stated: false }
+    }
+}
+
+fn assemble_component(meter: &Meter, info: ComponentInfo<'_>) -> out::ComponentDecl {
+    let states = meter
+        .each(info.state_syntax.iter())
+        .enumerate()
+        .map(|(index, syntax)| out::StateDecl {
+            span: syntax.span,
+            name: syntax.name.clone(),
+            ty: info.state_types.get(index).cloned().flatten().unwrap_or_else(poison),
+            value: info.state_values.get(index).cloned().flatten().unwrap_or_else(|| poisoned(syntax.value.span)),
+            persist: info.root && !syntax.persist.is_empty(),
+        })
+        .collect();
+    let derives = meter
+        .each(info.derive_syntax.iter())
+        .enumerate()
+        .map(|(index, syntax)| out::DeriveDecl {
+            span: syntax.span,
+            name: syntax.name.clone(),
+            ty: info.derive_types.get(index).cloned().flatten().unwrap_or_else(poison),
+            value: info.derive_values.get(index).cloned().flatten().unwrap_or_else(|| poisoned(syntax.value.span)),
+            server: info.derive_server.get(index).copied().unwrap_or(false),
+        })
+        .collect();
+    let actions = meter
+        .each(info.action_syntax.iter().zip(info.receives).zip(info.actions))
+        .map(|((syntax, receives), work)| out::ActionDecl {
+            span: syntax.span,
+            name: syntax.name.clone(),
+            receives,
+            steps: work.steps,
+            writes: work.writes,
+            home: work.home,
+        })
+        .collect();
+    out::ComponentDecl {
+        file: FileId(info.file),
+        span: info.syntax.span,
+        name: info.syntax.name.clone(),
+        root: info.root,
+        transferable: info.syntax.transferable,
+        slot: info.slot,
+        slot_fill: None,
+        slot_uses: Vec::new(),
+        props: info.props,
+        states,
+        derives,
+        value_order: info.value_order,
+        actions,
+        hearings: meter.each(info.hearings).map(|(hearing, ..)| hearing).collect(),
+        tasks: info.tasks,
+        mutations: info.mutations,
+        reads: info.reads,
+        view: info.view,
+        router: info.router,
+        tests: info.tests,
+        animator: info.animator,
+        host_tags: info.host_tags,
+        recording: info.recording,
+    }
+}
+
+/// An expression standing for what was refused.
+fn poisoned(span: Span) -> out::Expr {
+    out::Expr { span, ty: poison(), kind: out::ExprKind::Refused }
+}
+
+/// What a set of an enum's values is looked up by: a sum of a hash of
+/// each member, the same whatever order they are written in. Two sets
+/// may share one, so a set found by it is compared member by member
+/// ([`Checker::set`]). Each member's text is charged as it is hashed.
+fn set_key(meter: &Meter, members: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    meter.each(members).fold(0u64, |sum, member| {
+        meter.charge(member.len());
+        let mut hasher = std::hash::DefaultHasher::new();
+        member.hash(&mut hasher);
+        sum.wrapping_add(hasher.finish())
+    })
+}
+
+/// Where a refusal of `inner`, written inside `outer`, for where it
+/// stands is marked, when `outer`'s is marked at `mark`: the one rule
+/// every walk down a written type follows. An option is one type however
+/// it is written, `T?` or `option<T>`, so what it holds is marked as the
+/// whole option written around it; anything else is marked at its own
+/// text.
+fn held_mark(outer: &syn::Type, mark: Span, inner: &syn::Type) -> Span {
+    if matches!(outer.kind, syn::TypeKind::Optional(_)) { mark } else { inner.span }
+}
+
+/// Each shape a type holds, as an edge from the field at `at`.
+fn shapes_in(ty: &Ty, at: Span, edges: &mut Vec<Edge>) {
+    match ty {
+        Ty::Shape(shape) => edges.push(Edge { to: shape.0, at }),
+        Ty::List(inner) | Ty::Optional(inner) => shapes_in(inner, at, edges),
+        Ty::Map { value, .. } => shapes_in(value, at, edges),
+        Ty::Action(takes) => {
+            for take in takes { // unmetered: an action takes at most one value
+                shapes_in(take, at, edges);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every name an expression calls, and where the call is written.
+fn calls_in<'a>(meter: &Meter, expr: &'a syn::Expr, out: &mut Vec<(&'a str, Span)>) {
+    if !meter.charge(1) {
+        return;
+    }
+    match &expr.kind {
+        syn::ExprKind::Call { name, arguments } => {
+            out.push((name.text.as_str(), expr.span));
+            for argument in meter.each(arguments) {
+                calls_in(meter, &argument.value, out);
+            }
+        }
+        syn::ExprKind::Template(parts) => {
+            for part in meter.each(parts) {
+                if let syn::TemplatePart::Value(value) = part {
+                    calls_in(meter, value, out);
+                }
+            }
+        }
+        syn::ExprKind::List(items) => {
+            for item in meter.each(items) {
+                calls_in(meter, item, out);
+            }
+        }
+        syn::ExprKind::Field { of, .. } => calls_in(meter, of, out),
+        syn::ExprKind::Index { of, index, .. } => {
+            calls_in(meter, of, out);
+            calls_in(meter, index, out);
+        }
+        syn::ExprKind::Lambda { value, .. } => calls_in(meter, value, out),
+        syn::ExprKind::Not(inner) | syn::ExprKind::Negative(inner) => calls_in(meter, inner, out),
+        syn::ExprKind::Binary { left, right, .. } => {
+            calls_in(meter, left, out);
+            calls_in(meter, right, out);
+        }
+        syn::ExprKind::If { condition, then, otherwise } => {
+            calls_in(meter, condition, out);
+            calls_in(meter, then, out);
+            calls_in(meter, otherwise, out);
+        }
+        syn::ExprKind::Match { value, cases, .. } => {
+            calls_in(meter, value, out);
+            for case in meter.each(cases) {
+                calls_in(meter, &case.value, out);
+            }
+        }
+        syn::ExprKind::Name(_)
+        | syn::ExprKind::Number(_)
+        | syn::ExprKind::Percent(_)
+        | syn::ExprKind::Rem(_)
+        | syn::ExprKind::Duration { .. }
+        | syn::ExprKind::Time { .. }
+        | syn::ExprKind::TimeOfDay { .. }
+        | syn::ExprKind::Text(_)
+        | syn::ExprKind::Color(_)
+        | syn::ExprKind::Boolean(_)
+        | syn::ExprKind::None => {}
+    }
+}
+
+/// Every bare name an expression reads, and where: what a fact, a state or
+/// a derive may depend on. A called name is not read, nor a field's name,
+/// nor a `match` case, nor, inside its case, the name a `case some(v)`
+/// gives.
+fn names_read<'a>(meter: &Meter, expr: &'a syn::Expr, out: &mut Vec<(&'a str, Span)>) {
+    if !meter.charge(1) {
+        return;
+    }
+    match &expr.kind {
+        syn::ExprKind::Name(name) => out.push((name.as_str(), expr.span)),
+        syn::ExprKind::Template(parts) => {
+            for part in meter.each(parts) {
+                if let syn::TemplatePart::Value(value) = part {
+                    names_read(meter, value, out);
+                }
+            }
+        }
+        syn::ExprKind::List(items) => {
+            for item in meter.each(items) {
+                names_read(meter, item, out);
+            }
+        }
+        syn::ExprKind::Field { of, .. } => names_read(meter, of, out),
+        syn::ExprKind::Index { of, index, .. } => {
+            names_read(meter, of, out);
+            names_read(meter, index, out);
+        }
+        syn::ExprKind::Call { arguments, .. } => {
+            for argument in meter.each(arguments) {
+                names_read(meter, &argument.value, out);
+            }
+        }
+        syn::ExprKind::Lambda { receives, value } => {
+            let from = out.len();
+            names_read(meter, value, out);
+            let read = out.split_off(from.min(out.len()));
+            out.extend(read.into_iter().filter(|(name, _)| *name != receives.text)); // unmetered: the reads just found, each charged as it was walked
+        }
+        syn::ExprKind::Not(inner) | syn::ExprKind::Negative(inner) => names_read(meter, inner, out),
+        syn::ExprKind::Binary { left, right, .. } => {
+            names_read(meter, left, out);
+            names_read(meter, right, out);
+        }
+        syn::ExprKind::If { condition, then, otherwise } => {
+            names_read(meter, condition, out);
+            names_read(meter, then, out);
+            names_read(meter, otherwise, out);
+        }
+        syn::ExprKind::Match { value, cases, .. } => {
+            names_read(meter, value, out);
+            for case in meter.each(cases) {
+                let from = out.len();
+                names_read(meter, &case.value, out);
+                // The name a `case some(v)` gives is a local of its case,
+                // hiding what else has it: a read of it there reads none.
+                if let syn::Pattern::Some(bound) = &case.pattern {
+                    let read = out.split_off(from.min(out.len()));
+                    out.extend(read.into_iter().filter(|(name, _)| *name != bound.text)); // unmetered: the reads just found, each charged as it was walked
+                }
+            }
+        }
+        syn::ExprKind::Number(_)
+        | syn::ExprKind::Percent(_)
+        | syn::ExprKind::Rem(_)
+        | syn::ExprKind::Duration { .. }
+        | syn::ExprKind::Time { .. }
+        | syn::ExprKind::TimeOfDay { .. }
+        | syn::ExprKind::Text(_)
+        | syn::ExprKind::Color(_)
+        | syn::ExprKind::Boolean(_)
+        | syn::ExprKind::None => {}
+    }
+}
+
+/// The name a read of a value of the type `ty` is given in a message:
+/// `Headline` is read as `headline`, `TrialLength` as `trial_length`.
+fn read_named_for(ty: &str) -> String {
+    // unmetered: a declaration's name, short
+    let mut read = String::with_capacity(ty.len().saturating_add(4));
+    for (at, c) in ty.char_indices() { // unmetered: a declaration's name, short
+        if c.is_uppercase() && at > 0 {
+            read.push('_');
+        }
+        read.extend(c.to_lowercase()); // unmetered: one character's lower case
+    }
+    read
+}
+
+/// The name a message proposes for a shape: the first value of
+/// `arguments`, a call's, written in quotes as a word, `log("bought")`
+/// giving `Bought`, or else `name`, the declaration's or the read's; its
+/// words each capitalized and joined, as `check_username` gives
+/// `CheckUsername`. The one place a proposed shape's name is made.
+/// The word before `name` in "a `Plan`" or "an `Intake`", by its first
+/// letter.
+fn a_or_an(name: &str) -> &'static str {
+    if name.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']) { "an" } else { "a" }
+}
+
+/// The word before a type a message prints ([`Checker::show`]): "an"
+/// before an `enum<…>` or an `option<…>` written out, and "a" before any
+/// other, as "a `number`" and "a `Plan`".
+pub(super) fn article(shown: &str) -> &'static str {
+    let opens = |word: &str| shown.strip_prefix(word).is_some_and(|rest| rest.starts_with(words::ENUM_OPEN));
+    if opens(words::ENUM) || opens(words::OPTION) { "an" } else { "a" }
+}
+
+fn shape_named_for(name: &str, arguments: &[&syn::Argument]) -> String {
+    let word = arguments.iter().find_map(|argument| match &argument.value.kind { // unmetered: a call's arguments, each checked beside this
+        syn::ExprKind::Text(text) if text.starts_with(|c: char| c.is_ascii_alphabetic()) && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => Some(text.as_str()), // unmetered: a word in quotes, at most a line
+        _ => None,
+    });
+    // unmetered: a declaration's name or a word in quotes, each short
+    word.unwrap_or(name)
+        .split('_')
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars(); // unmetered: its first character is taken
+            let first = chars.next().map(|first| first.to_uppercase().collect::<String>()).unwrap_or_default();
+            format!("{first}{}", chars.as_str())
+        })
+        .collect()
+}
+
+/// The text at `at` on a line read by [`Checker::line_at`]: none when `at`
+/// runs past the line.
+fn sliced<'a>(line: &'a str, starts: &[usize], at: Span) -> Option<&'a str> {
+    let begin = *starts.get(usize::try_from(at.start.column).ok()?.checked_sub(1)?)?;
+    let end = usize::try_from(at.end.column).ok()?.checked_sub(1)?;
+    let end = starts.get(end).copied().unwrap_or(line.len());
+    line.get(begin..end)
+}

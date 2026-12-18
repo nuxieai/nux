@@ -1,0 +1,12 @@
+== 533 animationcue-without-cue (done.pr)
+
+done.pr:16:64 animationcue.no_cue
+  16 |       text "Welcome to Stillwater Pro." animation="rise 300ms" animationcue=reveal
+     |                                                                ^^^^^^^^^^^^
+  `rise` writes no `cue=`, the time `animationcue=` runs its action at
+  fix: Write `cue="landed"` on the block's frame at the time the action runs, or leave out `animationcue=`.
+
+animationcue.no_cue: `animationcue=` names the action an element runs when the animation it plays reaches its block's `cue=`, so it goes on an element whose `animation=` plays a block with one.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animationcue.no_cue` shows a program refused with that id and the same program corrected.

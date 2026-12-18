@@ -1,0 +1,1 @@
+063	method-call-length	paywall	JavaScript	`.length` as a property.	refused	type.mismatch	100:14	100:26

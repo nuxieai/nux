@@ -1,0 +1,5 @@
+shape AccountSnapshot
+  member_name: string
+  tier: string
+
+send client record_upgrade(snapshot: AccountSnapshot)

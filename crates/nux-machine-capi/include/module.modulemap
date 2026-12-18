@@ -1,0 +1,4 @@
+module NuxMachineC {
+    header "nux_machine.h"
+    export *
+}

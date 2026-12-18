@@ -1,0 +1,1 @@
+060	enum-as-string	main	TypeScript	The plan's type named `Plan`, as a TypeScript union of strings is named once and used by its name.	refused	type.unknown	27:15	27:19

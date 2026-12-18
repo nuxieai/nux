@@ -1,0 +1,12 @@
+component Page
+  props
+    close: action
+
+  view
+    column color=#ff0000
+      svg id="flame" viewBox="0 0 24 24" width=48
+        title "Streak"
+        g id="body" fill=#00ff00
+          rect id="back" x=2 y=2 width=10 height=10
+          circle cx=12 cy=12 r=4 fill="currentColor"
+        path id="tick" d="M2 2 L4 4" stroke=#0000ff fill="none"

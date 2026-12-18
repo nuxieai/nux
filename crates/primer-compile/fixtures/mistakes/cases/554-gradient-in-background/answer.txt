@@ -1,0 +1,12 @@
+== 554 gradient-in-background (done.pr)
+
+done.pr:6:118 style.property
+  6 |     column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)" background="linear-gradient(180deg, #2f7d63, #0d1214)"
+    |                                                                                                                      ^^^^^^^^^^
+  `background` is not among the properties a view's look is written with: write its color as `background-color` and a gradient over it as `background-image`
+  fix: Write the look with properties Nux accepts; `nux explain look` names `references/look.md`, which lists them (for a border, use `border-width`, `border-style` and `border-color`; for a background, `background-color` and `background-image`).
+
+style.property: A view's look takes Nux's CSS-named layout, box, border, paint, transform and text properties, not every property CSS has. The accepted names are listed in `references/look.md` (`nux explain look`).
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.property` shows a program refused with that id and the same program corrected.

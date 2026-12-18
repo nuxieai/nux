@@ -1,0 +1,12 @@
+== 540 animator-no-entry (done.pr)
+
+done.pr:20:11 animator.no_entry
+  20 |     layer badge
+     |           ^^^^^
+  `layer badge` has no `entry` line: its `to` lines say the state the layer starts in
+  fix: Give the layer one `entry` line, with `to` and the state it starts in beneath it, as `to idle`.
+
+animator.no_entry: A layer has one `entry` line, and the `to` lines beneath it say the state the layer starts in.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animator.no_entry` shows a program refused with that id and the same program corrected.

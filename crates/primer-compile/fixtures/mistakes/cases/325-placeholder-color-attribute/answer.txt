@@ -1,0 +1,12 @@
+== 325 placeholder-color-attribute (done.pr)
+
+done.pr:13:105 view.unknown_attribute
+  13 |       input id="email" value=email change=keep label="Email" type="email" placeholder="you@example.com" placeholder-color=#8e8e93
+     |                                                                                                         ^^^^^^^^^^^^^^^^^
+  `input` takes no attribute `placeholder-color`: color a placeholder with a `::placeholder` block under the `input`
+  fix: Use an attribute the tag takes, and choose its look with `class=`.
+
+view.unknown_attribute: A tag takes `id`, `class`, `press`, `label`, `role`, `text`, look properties, `disabled`/`appearance` on controls, `fit` on `image`/`video`, `checked` on `toggle` or radio `button`, `min`/`max`/`step` on `slider`, playback attributes on `video`, and `value`, `change`, `submit`, `placeholder`, `maxlength`, `type` on controls.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain view.unknown_attribute` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 149 whole-swiftui-struct (done.pr)
+
+done.pr:1:1 foreign.struct_keyword
+  1 | struct Done: View {
+    | ^^^^^^
+  Nux has no `struct`; a part of an Experience with its own state and view is a `component`, and a record of named fields a `shape`
+  fix: Write `component Done` with its members indented beneath it, or `shape Done` for a record of named fields.
+
+foreign.struct_keyword: A part of an Experience with its own state, actions and view is a `component`, and a record of named fields is a `shape`; both are declared at the top of a file.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.struct_keyword` shows a program refused with that id and the same program corrected.

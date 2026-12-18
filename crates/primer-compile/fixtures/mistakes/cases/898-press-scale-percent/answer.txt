@@ -1,0 +1,12 @@
+== 898 press-scale-percent (paywall.pr)
+
+paywall.pr:36:25 style.value
+  36 |     -primer-press-scale="97%"
+     |                         ^^^^^
+  `-primer-press-scale` takes a number, as `-primer-press-scale=0.97`
+  fix: Write a value the property takes: `24` for `24px`, 0 or more for a size, a color as a token of the theme in quotes or `#` and hex digits, or one of the property's words in quotes.
+
+style.value: Each style property takes its own kind of value. A number is bare: points such as `24`, a weight such as `700`; so is a hex color. Anything else is quoted: a percent, a length in `rem`, `env()` or `calc()`, such as `"50%"`, a token of the `theme`, `"ink"`, one of its words, `"center"`, or several parts, `padding="24 16"`. A size is at least 0; a margin and `letter-spacing` go below it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.value` shows a program refused with that id and the same program corrected.

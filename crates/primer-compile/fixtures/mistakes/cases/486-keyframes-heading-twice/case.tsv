@@ -1,0 +1,1 @@
+486	keyframes-heading-twice	done	timeline libraries	The close button fades in, then later scales, each under its own `"close"` heading, as a timeline adds a second step for the same target.	refused	keyframes.heading_twice	5:3	5:10

@@ -1,0 +1,11 @@
+# Inbox for old-layout mistake cases not yet moved into per-case folders.
+#
+# Every converted case lives in its own folder under `cases/<number>-<slug>/`
+# (see `README.md`). Rows here are legacy cases added by branches still on
+# the old layout: each row names `cases/NNN-slug.<file>.pr` (or two files
+# joined by `+`, or a nested path such as `tests/main.test`).
+#
+# Run `python3 scripts/dev/convert-mistake-corpus.py` to move every row here
+# and its flat `.pr` file(s) into `cases/<number>-<slug>/` and clear the
+# row from this file. When no rows remain and no open branch still uses the
+# old layout, this file is deleted.

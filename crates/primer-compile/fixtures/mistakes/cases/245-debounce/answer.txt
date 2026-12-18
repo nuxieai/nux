@@ -1,0 +1,12 @@
+== 245 debounce (main.pr)
+
+main.pr:88:5 foreign.debounce
+  88 |     debounce(skip_offer, 300ms)
+     |     ^^^^^^^^
+  Nux has no `debounce`; a pause after the last change is a task with a key
+  fix: `task settle  when name != asked  key=name` with `after(300ms, skip_offer)` beneath it.
+
+foreign.debounce: A pause after the last change is a task with a key.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.debounce` shows a program refused with that id and the same program corrected.

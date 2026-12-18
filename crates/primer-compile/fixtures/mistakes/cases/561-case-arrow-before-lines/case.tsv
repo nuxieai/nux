@@ -1,0 +1,1 @@
+561	case-arrow-before-lines	main	Rust, Scala	The purchase taken apart with `match`, its case `case some(bought) =>` with its lines beneath it, as a Rust `match` arm writes `=>` before a block.	refused	match.case_form	83:7	83:27

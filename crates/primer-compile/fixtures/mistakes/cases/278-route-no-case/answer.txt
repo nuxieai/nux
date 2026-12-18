@@ -1,0 +1,12 @@
+== 278 route-no-case (main.pr)
+
+main.pr:141:5 route.no_row
+  141 |     for e in stack(nav) key=e.id
+      |     ^^^
+  Every route of `routes` has a row in the stack's `for`: a push of one without a row would show nothing.
+  fix: Add `if e.name == "thanks"` beneath the `for`, with the component it shows beneath it; or remove `thanks` from `routes`.
+
+route.no_row: Every route of `routes` has a row in the stack's `for`: a push of one without a row would show nothing.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain route.no_row` shows a program refused with that id and the same program corrected.

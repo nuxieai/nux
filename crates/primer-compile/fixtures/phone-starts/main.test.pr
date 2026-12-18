@@ -1,0 +1,43 @@
+test "the phone starts it, and a day later the server sends and offers it again"
+  event tapped
+  expect route offer
+  tap "close"
+  expect route none
+  expect held server
+  clock +1d
+  expect sent push text="again"
+  expect route again
+  tap "close"
+  expect ended
+
+test "closed after it and back before the day, she is offered it when the day comes"
+  event tapped
+  tap "close"
+  app closes
+  clock +23h
+  app opens
+  expect route none
+  clock +1h
+  expect sent push text="again"
+  expect route again
+
+test "away when the day comes, it is offered when she is back"
+  event tapped
+  tap "close"
+  app closes
+  clock +1d
+  expect sent push text="again"
+  expect held server
+  app opens
+  expect route again
+
+test "away past the six hours after the day, it has ended"
+  event tapped
+  tap "close"
+  app closes
+  clock +1d
+  expect sent push text="again"
+  clock +6h
+  expect ended
+  app opens
+  expect route none

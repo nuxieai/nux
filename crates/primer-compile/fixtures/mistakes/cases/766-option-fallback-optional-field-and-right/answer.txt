@@ -1,0 +1,13 @@
+== 766 option-fallback-optional-field-and-right (main.pr)
+
+main.pr:47:27 option.fallback
+  47 |   derive featured_offer = featured?.offer_price ?? annual_product.offer_price
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  an option is taken apart with `match`, which says what to use when it is `none`, and `??` is not read
+  write: derive featured_offer = match featured { case some(featured) => match featured.offer_price { case some(offer_price) => some(offer_price), case none => annual_product.offer_price }, case none => annual_product.offer_price }
+  fix: Write `match featured { case some(featured) => match featured.offer_price { case some(offer_price) => some(offer_price), case none => annual_product.offer_price }, case none => annual_product.offer_price }` in place of `featured?.offer_price ?? annual_product.offer_price`.
+
+option.fallback: An `option<T>` is taken apart with `match`, which says what to use when it is `none`: `match picked { case some(picked) => picked, case none => "annual" }`. `??` is not read.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain option.fallback` shows a program refused with that id and the same program corrected.

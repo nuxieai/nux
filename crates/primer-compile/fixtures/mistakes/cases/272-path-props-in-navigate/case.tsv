@@ -1,0 +1,1 @@
+272	path-props-in-navigate	main	React Navigation	An action pushes the paywall and hands it its headline, as navigate takes a screen's params.	refused	path.parameters	56:41	56:54

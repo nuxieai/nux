@@ -1,0 +1,1 @@
+572	transition-transform	plan-card	CSS	The chosen plan card grows a little and eases as it does, written `transition="transform 300ms ease-out"`, as CSS eases a transform.	refused	transition.property	4:15	4:24

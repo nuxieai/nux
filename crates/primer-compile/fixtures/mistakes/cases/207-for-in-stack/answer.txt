@@ -1,0 +1,12 @@
+== 207 for-in-stack (paywall.pr)
+
+paywall.pr:72:11 for.in_stack
+  72 |           for perk in ["Guided sessions every day", "Sleep stories", "Listen offline"] key=perk
+     |           ^^^
+  this `for` is in a `stack`, and its rows follow one another
+  fix: Put the `for` in a `column` or a `row` inside the `stack`.
+
+for.in_stack: A `for` sits in a `column`, a `row` or a `box`: the rows of a `for` follow one another, and the children of a `stack` lie over one another. This is the `stack` element; the entries of a router are `stack(nav)`, listed in the root's view.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain for.in_stack` shows a program refused with that id and the same program corrected.

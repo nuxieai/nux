@@ -1,0 +1,31 @@
+use app_opened from "nux/app"
+use Welcome from "welcome"
+
+routes nav
+  welcome "/"
+  offer "/offer"
+
+event client offer_push_opened()
+
+component TwoWaysIn
+  on app_opened
+    once(start)
+
+  on offer_push_opened
+    open_offer
+
+  action start
+    nav = push(nav, path("welcome"))
+
+  action open_offer
+    nav = push(nav, path("offer"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "welcome"
+        Welcome(close=close)  presentation="sheet" swipe="close"
+      if e.name == "offer"
+        Welcome(close=close)  presentation="sheet" swipe="close"

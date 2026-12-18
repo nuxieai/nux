@@ -1,0 +1,20 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "nux-standalone-harness"
+version = "0.11.0"
+edition = "2024"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+"nux-client-host" = { "path" = "../nux-client-host" }
+"nux-machine" = { "path" = "../nux-machine" }
+"primer-compile" = { "path" = "../primer-compile" }
+"primer-folder" = { "path" = "../primer-folder" }
+"primer-plan" = { "path" = "../primer-plan" }

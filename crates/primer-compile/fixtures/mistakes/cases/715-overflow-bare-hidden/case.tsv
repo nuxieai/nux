@@ -1,0 +1,1 @@
+715	overflow-bare-hidden	done	CSS	`overflow=hidden` written without quotes, as a bare CSS keyword.	refused	value.unquoted	7:40	7:46

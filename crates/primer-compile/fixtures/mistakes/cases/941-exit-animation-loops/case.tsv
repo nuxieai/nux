@@ -1,0 +1,1 @@
+941	exit-animation-loops	paywall	CSS	Writes infinite on -primer-exit-animation, which plays once as an element leaves.	refused	exit-animation.loops	97:178	97:186

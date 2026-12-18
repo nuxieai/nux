@@ -1,0 +1,75 @@
+use app_opened from "nux/app"
+
+routes nav
+  ask_first "/"
+  ask_second "/ask_second"
+  survey "/survey"
+
+event client paywall_closed()
+
+component Onboarding
+  state first = ""  persist
+
+  on app_opened
+    once(begin)
+
+  on paywall_closed
+    once(ask_survey)
+
+  action begin
+    if first != ""
+      nav = push(nav, path("ask_second"))
+    else
+      nav = push(nav, path("ask_first"))
+
+  action pick_calm
+    first = "calm"
+    nav = replace(nav, path("ask_second"))
+
+  action finish
+    exit
+
+  action ask_survey
+    nav = push(nav, path("survey"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "ask_first"
+        First(pick=pick_calm)  presentation="sheet" swipe=none
+      if e.name == "ask_second"
+        Second(done=finish)  presentation="sheet" swipe=none
+      if e.name == "survey"
+        Survey(close=close)  presentation="sheet" swipe="close"
+
+component First
+  props
+    pick: action
+
+  view
+    column
+      text "What do you want more of?" id="title"
+      button id="calm" press=pick
+        text "Calm"
+
+component Second
+  props
+    done: action
+
+  view
+    column
+      text "When do you want to practice?" id="title"
+      button id="done" press=done
+        text "Evenings"
+
+component Survey
+  props
+    close: action
+
+  view
+    column
+      text "What made you close it?" id="title"
+      button id="close" press=close
+        text "Not now"

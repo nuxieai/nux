@@ -1,0 +1,18 @@
+keyframes rise
+  from opacity=0
+
+component Done
+  props
+    close: action
+
+  state ready = false
+
+  action reveal
+    ready = true
+
+  view
+    column
+      text "Welcome to Stillwater Pro." animation="rise 300ms ease-out" onAnimationEnd=reveal
+      if ready
+        button id="close" press=close
+          text "Start listening"

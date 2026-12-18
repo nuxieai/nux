@@ -1,0 +1,35 @@
+use assigned, exposed from "nuxie/experiments"
+
+routes nav
+  welcome "/"
+
+event client onboarding_completed()
+
+component Intro
+  resource headline: enum<"calm", "sleep"> = assigned("headline")
+  derive headline_text = headline == "calm" ? "Ten quiet minutes, every day." : "Fall asleep in ten minutes."
+
+  on onboarding_completed
+    start
+
+  action start
+    exposed("headline")
+    nav = push(nav, path("welcome"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Welcome(headline=headline_text, close=close)  presentation="sheet" swipe="close"
+
+component Welcome
+  props
+    headline: string
+    close: action
+
+  view
+    column
+      text headline id="title"
+      button id="close" press=close
+        text "Begin"

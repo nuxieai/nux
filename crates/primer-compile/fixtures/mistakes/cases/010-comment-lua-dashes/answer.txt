@@ -1,0 +1,12 @@
+== 010 comment-lua-dashes (main.pr)
+
+main.pr:27:3 comment.dashes
+  27 |   -- the plan she picked
+     |   ^^^^^^^^^^^^^^^^^^^^^^
+  a comment starts with `//`, not `--`
+  write: // the plan she picked
+
+comment.dashes: A comment starts with `//`, never `--`. Two dashes written together are never a minus of a negative either: that is written `a - -b`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain comment.dashes` shows a program refused with that id and the same program corrected.

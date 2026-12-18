@@ -1,0 +1,12 @@
+== 401 count-answers (main.pr, main.test.pr)
+
+main.test.pr:10:3 test.not_answered
+  10 |   count answers 0
+     |   ^^^^^
+  `count` is never asked, so no answer is waiting for it
+  fix: Say the number the test starts from: `given shown = 0`.
+
+test.not_answered: A test's `given` sets what a host answers that the program reads: a resource, its field or key. Before a test's first step, `given` on a read of the root sets the answer the Experience starts with, whole or one field: `given headline = "sleep"`. State is set by the program's own actions.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.not_answered` shows a program refused with that id and the same program corrected.

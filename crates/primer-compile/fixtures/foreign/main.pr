@@ -1,0 +1,33 @@
+import { Plan } from './plan';
+export async function start(plan) {
+  const picked = 'annual';
+  let tries = 0;
+  var failed = false;
+  if (plan === picked && !failed) {
+    this.tries += 1;
+    tries++;
+  } else if (plan !== picked || failed) {
+    return plan ? picked : null;
+  }
+  /* a note */
+  <!-- a note -->
+  # a note
+  try {
+    await buy(plan);
+  } catch (error) {
+    throw error;
+  }
+  for (const each of plans) {
+    self.count = each..name;
+  }
+}
+class Paywall {
+  func show() -> Void {
+    switch plan {
+    }
+  }
+}
+local done = {}
+def finish():
+  elif failed:
+    pass

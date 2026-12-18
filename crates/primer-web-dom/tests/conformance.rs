@@ -1,0 +1,2121 @@
+//! End-to-end conformance tests compiling real Primer `.pr` programs via
+//! `primer-compile` -> `PRMP` bytes -> `primer-web-dom` ES module + CSS + manifest.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+use primer_compile::{Asset, AssetKind, Header, compile_with_scene, compile_with_scene_in};
+use primer_plan::{Builder, Plan, Provides, encode_plan};
+use primer_web_dom::{CompileOptions, compile_plan, compile_plan_with_options, compile_prmp_bytes, sample_spring_linear_css};
+
+fn header() -> Header<'static> {
+    Header {
+        app: "nuxie.test",
+        experience: "web-dom-conformance",
+        version: 1,
+    }
+}
+
+fn compile_source(files: &[(&str, &str)], root: &str) -> primer_plan::Plan {
+    match compile_with_scene(files, root, &header()) {
+        Ok((plan, _, _)) => plan,
+        Err(refused) => panic!("Primer compile failed:\n{}", refused.text(files)),
+    }
+}
+
+#[test]
+fn counter_and_conditional_compiles_with_zero_wasm() {
+    let main_pr = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state count = 0
+
+  derive doubled = count * 2
+  derive ratio = count / 0
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action inc
+    count = count + 1
+
+  action dec
+    count = count - 1
+
+  view
+    for e in stack(nav) key=e.id
+      Counter(count=count, doubled=doubled, ratio=ratio, inc=inc, dec=dec)
+
+component Counter
+  props
+    count: number
+    doubled: number
+    ratio: number
+    inc: action
+    dec: action
+
+  view
+    column id="counter_root" gap=12 padding=16
+      text `Count: ${count}` id="count_label"
+      text `Doubled: ${doubled}` id="doubled_label"
+      text `Ratio: ${ratio}` id="ratio_label"
+      if count > 0
+        text "Positive" id="pos_badge"
+      else
+        text "Zero or less" id="zero_badge"
+      row gap=8
+        button id="inc_btn" press=inc
+          text "+"
+        button id="dec_btn" press=dec
+          text "-"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let prmp = encode_plan(plan.tables()).expect("encode_plan");
+    let bundle = compile_prmp_bytes(&prmp).expect("compile_prmp_bytes");
+
+    assert!(!bundle.manifest.has_canvas_islands, "pure-DOM counter must ship 0 WASM");
+    assert!(!bundle.manifest.needs_wasm_islands, "pure-DOM counter must ship 0 WASM");
+    assert!(bundle.manifest.wasm_island_nodes.is_empty());
+    assert_eq!(bundle.manifest.routes, vec!["home"]);
+
+    assert!(!bundle.module_js.contains("import * as rt"), "must not emit bare runtime imports");
+    assert!(!bundle.module_js.contains("@nuxie/nux-web-rt"), "must emit zero bare @nuxie/* imports");
+    assert!(bundle.module_js.contains("export function createBundle(rt) {"));
+    assert!(bundle.module_js.contains("export default createBundle;"));
+    assert!(bundle.module_js.contains("Symbol.for(\"nux.web.dom.registry.v1\")"));
+    assert!(!bundle.module_js.contains("canvasIsland"), "pure-DOM counter must not import canvasIsland");
+    assert!(!bundle.module_js.contains("islandCanvas"), "pure-DOM counter must not import islandCanvas");
+    assert!(bundle.module_js.contains("function renderToHtml("));
+    assert!(bundle.module_js.contains("function renderDocument("));
+    assert!(bundle.module_js.contains("export const stylesCss ="));
+    assert_eq!(bundle.manifest.declared_entry_events.len(), 1);
+    assert_eq!(bundle.manifest.declared_entry_events[0].name, "opened");
+    assert!(bundle.manifest.declared_entry_events[0].params.is_empty());
+    assert!(bundle.module_js.contains("when("));
+    assert!(bundle.module_js.contains("div("));
+    assert!(bundle.module_js.contains("routeStack("));
+    assert!(bundle.module_js.contains("\"inc_btn\""));
+    assert!(bundle.module_js.contains("\"dec_btn\""));
+    assert!(bundle.module_js.contains("Object.assign(Object.create(null)"));
+    // [P2-1] `if count > 0` sits before `row` (holding `inc_btn`) via `seat.after`
+    let when_pos = bundle.module_js.find("when(").expect("when(");
+    let row_pos = bundle.module_js.find("\"inc_btn\"").expect("inc_btn");
+    assert!(when_pos < row_pos, "seated `if` region must precede `row` in DOM order");
+    assert!(bundle.styles_css.contains("light-dark("));
+    assert!(bundle.styles_css.contains("env(safe-area-inset-top"));
+    assert!(bundle.styles_css.contains(":active"));
+    assert!(bundle.styles_css.contains(".pr-root [hidden]"));
+
+    // Verify `compile_plan` matches `compile_prmp_bytes` bit-for-bit.
+    let direct = compile_plan(&plan).expect("compile_plan");
+    assert_eq!(direct, bundle);
+}
+
+#[test]
+fn keyed_for_list_emits_each_and_zero_wasm() {
+    let main_pr = r#"
+routes nav
+  list "/"
+
+event client opened()
+
+shape Todo
+  id: string
+  title: string
+
+component App
+  state items: Todo[] = [Todo(id="a", title="First"), Todo(id="b", title="Second")]
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("list"))
+
+  action swap
+    items = [Todo(id="b", title="Second"), Todo(id="a", title="First")]
+
+  view
+    for e in stack(nav) key=e.id
+      TodoList(items=items, swap=swap)
+
+component TodoList
+  props
+    items: Todo[]
+    swap: action
+
+  view
+    column id="list_root"
+      button id="swap_btn" press=swap
+        text "Swap"
+      for item in items key=item.id
+        TodoRow(title=item.title)
+
+component TodoRow
+  props
+    title: string
+
+  view
+    row
+      text title
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile_plan");
+
+    assert!(!bundle.manifest.needs_wasm_islands);
+    assert!(bundle.module_js.contains("each("));
+    assert!(bundle.module_js.contains("\"swap_btn\""));
+}
+
+#[test]
+fn native_form_controls_and_validation_rules_lower_to_semantic_html() {
+    let main_pr = r#"
+routes nav
+  form "/"
+
+event client opened()
+
+shape Signup
+  email: string  required  format="email"
+
+component App
+  state email = ""
+  state subscribed = false
+  state volume = 50
+  state plan = "starter"
+
+  derive intake = Signup(email=email)
+  derive form_ok = valid(intake)
+  derive email_err = problem(intake.email)
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("form"))
+
+  action set_email(v: string)
+    email = v
+
+  action set_sub(v: boolean)
+    subscribed = v
+
+  action set_vol(v: number)
+    volume = v
+
+  action set_plan(v: string)
+    plan = v
+
+  view
+    for e in stack(nav) key=e.id
+      FormView(email=email, subscribed=subscribed, volume=volume, plan=plan, ok=form_ok, on_email=set_email, on_sub=set_sub, on_vol=set_vol, on_plan=set_plan)
+
+component FormView
+  props
+    email: string
+    subscribed: boolean
+    volume: number
+    plan: string
+    ok: boolean
+    on_email: action(string)
+    on_sub: action(boolean)
+    on_vol: action(number)
+    on_plan: action(string)
+
+  view
+    column id="form_root" gap=12
+      input id="email_input" type="email" label="Email" maxlength=120 value=email placeholder="you@example.com" change=on_email
+      toggle id="sub_toggle" checked=subscribed label="Subscribe" change=on_sub
+      slider id="vol_slider" value=volume min=0 max=100 step=5 label="Volume" change=on_vol
+      select id="plan_select" value=plan label="Plan" change=on_plan
+        option value="starter" label="Starter"
+        option value="pro" label="Pro"
+      button id="submit_btn" disabled=(not ok) press=on_email(email)
+        text (ok ? "Ready" : "Invalid")
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile_plan");
+
+    assert!(!bundle.manifest.needs_wasm_islands);
+    assert!(bundle.module_js.contains("h(\"input\""));
+    assert!(bundle.module_js.contains("type: \"email\""));
+    assert!(bundle.module_js.contains("maxlength: 120"));
+    assert!(bundle.module_js.contains("type: \"checkbox\", role: \"switch\""));
+    assert!(bundle.module_js.contains("type: \"range\""));
+    assert!(bundle.module_js.contains("h(\"select\""));
+    assert!(bundle.module_js.contains("h(\"option\""));
+    assert!(bundle.module_js.contains("valid("));
+    assert!(bundle.module_js.contains("problem("));
+    // Ternary `(ok ? "Ready" : "Invalid")` folds inline without `_j` state machine.
+    assert!(bundle.module_js.contains("? \"Ready\" : \"Invalid\""));
+    assert!(bundle.module_js.contains("format: \"email\""));
+    assert!(bundle.styles_css.contains("::placeholder"));
+    assert!(bundle.styles_css.contains(":checked"));
+    assert!(bundle.styles_css.contains(":disabled"));
+}
+
+#[test]
+fn stillwater_paywall_compiles_cleanly_with_zero_wasm() {
+    let paywall_pr = r#"
+use Product, Purchase, product, purchase from "nux/store"
+
+routes nav
+  paywall "/"
+  done "/done"
+
+event client upgrade_tapped()
+
+fn first_month(plan: Product): option<string> = plan.offer_eligible == some(true) and plan.offer == some("pay_as_you_go") and plan.offer_period == some("month") and plan.offer_units == some(1) and plan.offer_periods == some(1) ? plan.offer_price : none
+fn free_week(plan: Product): boolean = plan.offer_eligible == some(true) and plan.offer == some("free_trial") and plan.offer_periods == some(1) and ((plan.offer_period == some("week") and plan.offer_units == some(1)) or (plan.offer_period == some("day") and plan.offer_units == some(7)))
+
+component Upgrade
+  resource annual_product = product(ios="app.pro.yearly", android="pro:yearly")
+  resource monthly_product = product(ios="app.pro.monthly", android="pro:monthly")
+
+  state plan: enum<"annual", "monthly"> = "annual"
+
+  derive chosen = plan == "annual" ? annual_product : monthly_product
+
+  mutation bought: Purchase  then landed
+
+  on upgrade_tapped
+    start
+
+  action start
+    nav = push(nav, path("paywall"))
+
+  action choose(picked: enum<"annual", "monthly">)
+    plan = picked
+
+  action buy
+    if not pending(bought)
+      send bought = purchase(chosen)
+
+  action landed
+    match bought
+      case some(bought)
+        if bought.status == "completed"
+          nav = replace(nav, path("done"))
+      case none
+
+  action close
+    exit
+
+  action finish
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(yearly=annual_product, month=monthly_product, waiting=pending(bought), select=choose, buy=buy, close=close)  presentation="sheet" swipe="close"
+      if e.name == "done"
+        Done(close=finish)
+
+component Paywall
+  props
+    yearly: Product
+    month: Product
+    waiting: boolean
+    select: action(enum<"annual", "monthly">)
+    buy: action
+    close: action
+
+  view
+    column
+      text "Choose a plan" id="title"
+      button id="annual" press=select("annual")
+        text "Yearly"
+        text yearly.price id="annual_price"
+        if free_week(yearly)
+          text "7 days free" id="annual_trial"
+      button id="monthly" press=select("monthly")
+        text "Monthly"
+        text month.price id="monthly_price"
+        match first_month(month)
+          case some(price)
+            text `${price} the first month` id="monthly_offer"
+          case none
+      button id="buy" press=buy
+        text (waiting ? "Waiting for the store." : "Continue")
+      button id="close" press=close
+        text "Not now"
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "You are all set."
+      button id="close" press=close
+        text "Done"
+"#;
+
+    let plan = compile_source(&[("main.pr", paywall_pr)], "main");
+    let bundle = compile_plan_with_options(&plan, &CompileOptions::default())
+    .expect("compile paywall");
+
+    assert!(!bundle.manifest.needs_wasm_islands);
+    assert_eq!(bundle.manifest.routes, vec!["paywall", "done"]);
+    assert!(!bundle.module_js.contains("import * as rt"));
+    assert!(bundle.module_js.contains("res("));
+    assert!(bundle.module_js.contains("mut("));
+    assert!(bundle.module_js.contains("routerPush("));
+    assert!(bundle.module_js.contains("routerReplace("));
+    // Primitive `===` fast path + inline ternary folding for `plan == "annual"` and `waiting ? ... : ...`
+    assert!(bundle.module_js.contains("slots[1]() === \"annual\""));
+    assert!(bundle.module_js.contains("? \"Waiting for the store.\" : \"Continue\""));
+    assert!(bundle.module_js.contains("\"annual_price\""));
+    assert!(bundle.module_js.contains("\"monthly_offer\""));
+    assert!(bundle.module_js.contains("\"buy\""));
+    assert!(bundle.module_js.contains("presentation: \"sheet\""));
+
+    // [P1-4] `compile_prmp_bytes` must load & compile real plans with externs/reads/features.
+    let prmp = encode_plan(plan.tables()).expect("encode paywall PRMP");
+    let from_bytes = compile_prmp_bytes(&prmp).expect("compile_prmp_bytes on paywall");
+    assert_eq!(from_bytes, bundle);
+}
+
+#[test]
+fn canvas_scripted_drawable_marks_needs_wasm_islands_and_emits_lazy_island() {
+    let main_pr = r#"
+use canvas from "nux/graphics"
+
+routes nav
+  aurora "/"
+
+event client opened()
+
+component App
+  on opened
+    show
+
+  action show
+    nav = push(nav, path("aurora"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Aurora(close=close)
+
+component Aurora
+  props
+    close: action
+
+  state speed = 0.6
+
+  action boost
+    speed = 1.4
+
+  view
+    column id="aurora_page" gap=16 padding=24
+      canvas "scripts/aurora.luau" id="aurora" width=320 height=180 speed=speed
+      button id="boost" press=boost
+        text "Boost"
+      button id="close" press=close
+        text "Done"
+"#;
+
+    let luau = r#"
+type Inputs = { speed: Input<number> }
+return function(): Node<Inputs>
+  return {
+    speed = 0.6,
+    init = function(self: Inputs, context: Context): boolean
+      return true
+    end,
+    draw = function(self: Inputs, renderer: Renderer)
+    end,
+  }
+end
+"#;
+
+    let files = [("main.pr", main_pr), ("scripts/aurora.luau", luau)];
+    let assets: [Asset<'_>; 0] = [];
+    let (plan, _, _) = compile_with_scene_in(&files, &assets, &[], "main", &header())
+        .unwrap_or_else(|refused| panic!("compile canvas failed:\n{}", refused.text(&files)));
+
+    let bundle = compile_plan(&plan).expect("compile canvas bundle");
+    assert!(bundle.manifest.has_canvas_islands, "canvas flow must flag hasCanvasIslands");
+    assert!(bundle.manifest.needs_wasm_islands, "canvas flow must flag needsWasmIslands");
+    assert_eq!(bundle.manifest.wasm_island_nodes.len(), 1);
+    let node = &bundle.manifest.wasm_island_nodes[0];
+    assert_eq!(node.id, "aurora");
+    assert_eq!(node.kind, "canvas");
+    assert_eq!(node.script.as_deref(), Some("scripts/aurora.luau"));
+    assert_eq!(node.asset.as_deref(), Some("scripts/aurora.luau"));
+    assert_eq!(node.width, Some(320.0));
+    assert_eq!(node.height, Some(180.0));
+    assert!(bundle.module_js.contains("canvasIsland("));
+    assert!(bundle.module_js.contains("\"speed\": () => (own[0]())"));
+    assert!(bundle.manifest.to_json().contains("\"hasCanvasIslands\": true"));
+    assert!(bundle.manifest.to_json().contains("\"needsWasmIslands\": true"));
+}
+
+#[test]
+fn map_and_filter_do_not_redeclare_bound_param_or_shadow_outer_locals() {
+    let mut b = Builder::new("nuxie.test", "map-filter", 1);
+    let num = b.number();
+    let num_list = b.list(num);
+    let offset_slot = b.slot("offset", num, |e| {
+        e.number(10.0);
+    });
+    let nums_slot = b.slot("nums", num_list, |e| {
+        e.number(1.0);
+        e.number(2.0);
+        e.number(3.0);
+        e.number(4.0);
+        e.list(4);
+    });
+    b.derive("filtered_mapped", num_list, |e| {
+        let l0 = e.local();
+        let l1 = e.local();
+        let l2 = e.local();
+        // Store offset into outer local 0, then filter with item in local 1, then map with item in local 1 using inner local 2.
+        e.slot(offset_slot);
+        e.set_local(l0);
+        e.slot(nums_slot);
+        e.filter(l1, |e| {
+            e.get_local(l1);
+            e.number(2.0);
+            e.remainder();
+            e.number(0.0);
+            e.equal();
+        });
+        e.map(l1, |e| {
+            e.get_local(l1);
+            e.get_local(l0);
+            e.add();
+            e.set_local(l2);
+            e.get_local(l2);
+        });
+    });
+
+    let plan = Plan::load(b.finish(), &Provides::nothing()).expect("load map_filter plan");
+    let bundle = compile_plan(&plan).expect("compile map_filter");
+    assert!(bundle.module_js.contains(".filter((_l1) => {"));
+    assert!(bundle.module_js.contains(".map((_l1) => {"));
+    // Bound parameter `_l1` and outer local `_l0` must NOT be redeclared inside callbacks.
+    assert!(!bundle.module_js.contains("(_l1) => {\n  let _l1"), "must not redeclare callback param");
+    assert!(!bundle.module_js.contains("(_l1) => {\n  let _l0"), "must not shadow outer local");
+    assert!(bundle.module_js.contains("let _l2;"), "new inner local should be declared");
+    // Primitive `=== 0` fast path used inside filter predicate!
+    assert!(bundle.module_js.contains("=== _s1") || bundle.module_js.contains("=== 0"));
+}
+
+#[test]
+fn deep_stack_declares_all_slots_past_64() {
+    let mut b = Builder::new("nuxie.test", "deep-stack", 1);
+    let num = b.number();
+    let num_list = b.list(num);
+    let list_slot = b.slot("big", num_list, |e| {
+        e.list(0);
+    });
+    // Actions lower through `lower_region`; push 70 items to exercise uncapped stack slots.
+    b.action("fill_big", &[], &[list_slot], |e| {
+        for i in 0..70 {
+            e.number(f64::from(i));
+        }
+        e.list(70);
+        e.store(list_slot);
+    });
+
+    let plan = Plan::load(b.finish(), &Provides::nothing()).expect("load deep_stack plan");
+    let bundle = compile_plan(&plan).expect("compile deep_stack");
+    assert!(bundle.module_js.contains("_s69"), "stack slots above 64 must be declared");
+}
+
+#[test]
+fn long_strings_are_pooled_into_module_constants() {
+    let long_copy = "Subscriptions renew automatically unless canceled at least 24 hours before the end of the current billing period.";
+    assert!(long_copy.len() >= 64);
+
+    let mut b = Builder::new("nuxie.test", "string-pool", 1);
+    let text_ty = b.text();
+    let bool_ty = b.boolean();
+    let flag = b.slot("flag", bool_ty, |e| {
+        e.boolean(true);
+    });
+    b.derive("copy_a", text_ty, |e| {
+        e.if_else(
+            |e| {
+                e.slot(flag);
+            },
+            |e| {
+                e.text(long_copy);
+            },
+            |e| {
+                e.text(long_copy);
+            },
+        );
+    });
+
+    let plan = Plan::load(b.finish(), &Provides::nothing()).expect("load string_pool plan");
+    let bundle = compile_plan(&plan).expect("compile string_pool");
+    assert!(bundle.module_js.contains("const _str0 = "), "long string must be pooled");
+    assert!(bundle.module_js.contains("(_str0 : _str0)") || bundle.module_js.contains("? _str0 : _str0"), "both uses must reference _str0");
+    assert_eq!(bundle.module_js.matches(long_copy).count(), 1, "pooled string literal emitted only once");
+}
+
+#[test]
+fn spring_solver_handles_all_three_damping_regimes() {
+    // 1. Underdamped (zeta < 1): overshoots past 1.0
+    let (under_css, under_ms) = sample_spring_linear_css(0.35, 300.0, 14.0, 1.0);
+    assert!(under_css.starts_with("linear(0, "));
+    assert!(under_css.ends_with(", 1)"));
+    assert!(under_css.contains('%'), "stops should include percentage offsets");
+    assert!(under_ms > 100.0 && under_ms < 5000.0, "realistic settle duration: {under_ms}");
+    let has_overshoot = under_css
+        .split([',', ' ', '(', ')'])
+        .filter_map(|tok| tok.parse::<f64>().ok())
+        .any(|v| v > 1.02);
+    assert!(has_overshoot, "underdamped spring must overshoot 1.0: {under_css}");
+
+    // 2. Critically damped (zeta == 1.0): stiffness=100, mass=1 => critical damping = 2*sqrt(100)=20
+    let (crit_css, crit_ms) = sample_spring_linear_css(0.0, 100.0, 20.0, 1.0);
+    assert!(crit_css.starts_with("linear(0, "));
+    assert!(crit_css.ends_with(", 1)"));
+    assert!(crit_ms > 100.0 && crit_ms < 5000.0);
+    let crit_overshoot = crit_css
+        .split([',', ' ', '(', ')'])
+        .filter_map(|tok| tok.parse::<f64>().ok())
+        .any(|v| v > 1.001);
+    assert!(!crit_overshoot, "critically damped spring must not overshoot: {crit_css}");
+
+    // 3. Overdamped (zeta > 1) and near-critical overdamped (zeta = 1.0005, exercises exp_m1 stability)
+    let (over_css, over_ms) = sample_spring_linear_css(0.0, 100.0, 40.0, 1.0);
+    assert!(over_css.starts_with("linear(0, "));
+    assert!(over_css.ends_with(", 1)"));
+    assert!(over_ms > crit_ms, "overdamped spring ({over_ms}ms) settles slower than critical ({crit_ms}ms)");
+    let (near_css, near_ms) = sample_spring_linear_css(0.0, 100.0, 20.01, 1.0);
+    assert!(near_css.starts_with("linear(0, "));
+    assert!(!near_css.contains("NaN") && !near_css.contains("Infinity"));
+    assert!((near_ms - crit_ms).abs() < 80.0, "near-critical overdamped ({near_ms}ms) must match critical ({crit_ms}ms) smoothly");
+}
+
+#[test]
+fn progress_element_lowers_to_aria_progressbar_with_reactive_fill() {
+    let main_pr = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state step = 2
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      StepBar(step=step)
+
+component StepBar
+  props
+    step: number
+
+  view
+    column gap=8
+      progress id="setup_progress" value=step max=4 label="Setup progress"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let prmp = encode_plan(plan.tables()).expect("encode_plan");
+    let bundle = compile_prmp_bytes(&prmp).expect("compile_prmp_bytes");
+
+    assert!(bundle.module_js.contains("role: \"progressbar\""), "must emit role=progressbar: {}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"aria-valuemin\": \"0\""));
+    assert!(bundle.module_js.contains("\"aria-valuemax\": \"100\""));
+    assert!(bundle.module_js.contains("\"aria-valuenow\": () =>"));
+    assert!(bundle.module_js.contains("\"aria-valuetext\": () =>"));
+    assert!(bundle.module_js.contains("pr-progress-fill"));
+    assert!(bundle.module_js.contains("+ \"%\""));
+    assert!(bundle.styles_css.contains(".pr-progress "));
+    assert!(bundle.styles_css.contains(".pr-progress-fill "));
+}
+
+#[test]
+fn shaders_effects_paints_and_model3d_emit_canvas_islands() {
+    let aurora_wgsl = r#"
+struct Inputs {
+    /// default=0.6 range=0..3
+    speed: f32,
+    /// color default=#3399ff
+    tint: vec4<f32>,
+    /// bool default=true
+    active: u32,
+    offset: vec2<f32>,
+};
+
+@group(1) @binding(0) var<uniform> input: Inputs;
+@group(1) @binding(1) var art: texture_2d<f32>;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let n = nux_noise2d(in.uv * 4.0 + input.offset + vec2<f32>(nux.time * input.speed, 0.0));
+    let tex = textureSample(art, art_sampler, in.uv);
+    let glow = select(0.25, 1.0, input.active != 0u);
+    return vec4<f32>(mix(tex.rgb, input.tint.rgb, n * glow), 1.0);
+}
+"#;
+    let peel_wgsl = r#"
+struct Inputs {
+    /// default=0.0 range=0..1
+    progress: f32,
+};
+
+@group(1) @binding(0) var<uniform> input: Inputs;
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let base = textureSample(nux_layer, nux_sampler, in.uv);
+    return vec4<f32>(base.rgb * (1.0 - input.progress * 0.5), base.a);
+}
+"#;
+    let foil_wgsl = r#"
+struct Inputs {
+    /// default=0.5 range=0..1
+    shimmer: f32,
+};
+
+@group(1) @binding(0) var<uniform> input: Inputs;
+
+fn paint(p: NuxPaint) -> vec4<f32> {
+    let band = 0.5 + 0.5 * sin(p.uv.x * 12.0 + nux.time);
+    return vec4<f32>(band * input.shimmer, 0.7, 1.0, 1.0);
+}
+"#;
+    let main_pr = r#"use shader, shader-effect, shader-paint, model3d from "nux/graphics"
+
+theme
+  accent = "light-dark(#2288cc, #cc8822)"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  state speed = 1.2
+  state tear = 0.4
+  state tilt = 12
+  state active = true
+  view
+    column width=320 height=640
+      shader "shaders/aurora.wgsl" id="aurora_shader" width=320 height=180 speed=speed tint="accent" active=active offset="0.25, 0.75" art="assets/hero.png"
+      column id="card" width=240 height=120
+        shader-paint "shaders/foil.wgsl" opacity=0.9 shimmer=0.8
+        text "Pro Tier"
+      shader-effect "shaders/peel.wgsl" target="card" pad=32 progress=tear
+      model3d "assets/trophy.glb" id="trophy" width=200 height=200 yaw=30 pitch=tilt orbit="drag"
+"#;
+
+    let files = [
+        ("main.pr", main_pr),
+        ("shaders/aurora.wgsl", aurora_wgsl),
+        ("shaders/peel.wgsl", peel_wgsl),
+        ("shaders/foil.wgsl", foil_wgsl),
+    ];
+    let assets = [
+        Asset { path: "assets/hero.png", kind: AssetKind::Picture { width: 256, height: 256 }, bytes: 1024 },
+        Asset { path: "assets/trophy.glb", kind: AssetKind::Model3d, bytes: 4096 },
+    ];
+    let (plan, _, _) = compile_with_scene_in(&files, &assets, &[], "main", &header())
+        .unwrap_or_else(|refused| panic!("compile shaders/model3d failed:\n{}", refused.text(&files)));
+
+    let bundle = compile_plan(&plan).expect("compile shaders/model3d bundle");
+    assert!(bundle.manifest.has_canvas_islands);
+    assert!(bundle.manifest.needs_wasm_islands);
+    let kinds: Vec<&str> = bundle.manifest.wasm_island_nodes.iter().map(|n| n.kind.as_str()).collect();
+    assert!(kinds.contains(&"shader"), "expected shader island in {kinds:?}");
+    assert!(kinds.contains(&"model3d"), "expected model3d island in {kinds:?}");
+    assert!(
+        kinds.contains(&"shader-effect") || kinds.contains(&"shader-paint"),
+        "expected shader-effect or shader-paint island in {kinds:?}"
+    );
+    assert!(bundle.module_js.contains("canvasIsland("));
+    assert!(bundle.module_js.contains("kind: \"shader\""));
+    assert!(bundle.module_js.contains("kind: \"model3d\""));
+    assert!(bundle.module_js.contains("shaders/aurora.wgsl"));
+    assert!(bundle.module_js.contains("assets/trophy.glb"));
+}
+
+#[test]
+fn scene3d_emits_canvas_island_with_model3d_material3d_and_trigger_inputs() {
+    let holo_wgsl = r#"/// @material3d
+struct Inputs {
+    /// default=1.0 range=0..4
+    pulse: f32,
+}
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    var mat = nux_pbr_default(f);
+    mat.emissive = vec3<f32>(0.2, 0.5, 1.0) * input.pulse;
+    return mat;
+}
+"#;
+    let luau_mat_wgsl = r#"fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    return nux_pbr_default(f);
+}
+"#;
+    let glow_wgsl = r#"@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(nux_layer, nux_sampler, in.uv);
+}
+"#;
+    let scene_luau = r#"
+type Inputs = {
+    trophy: Input<Model3d>,
+    holo: Input<Material3d>,
+    burst: Input<Trigger>,
+}
+return function(scene: Scene3D<Inputs>)
+    scene:model("assets/extra.glb")
+    scene:material("shaders/extra.wgsl")
+    scene:image("assets/extra.png")
+    return {}
+end
+"#;
+    let main_pr = r#"use scene3d, shader-effect from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  state pulse = 0
+  state env_name = "neon"
+  view
+    column width=360 height=480
+      scene3d "scripts/arena.luau" id="arena" width=320 height=240 environment=env_name tone-mapping="aces" shadow="directional" reduce-motion="pause" exposure=1.5 trophy="assets/trophy.glb" holo="shaders/holo.wgsl" burst=pulse
+        shader-effect "shaders/glow.wgsl"
+"#;
+
+    let files = [
+        ("main.pr", main_pr),
+        ("scripts/arena.luau", scene_luau),
+        ("shaders/holo.wgsl", holo_wgsl),
+        ("shaders/extra.wgsl", luau_mat_wgsl),
+        ("shaders/glow.wgsl", glow_wgsl),
+    ];
+    let assets = [
+        Asset { path: "assets/trophy.glb", kind: AssetKind::Model3d, bytes: 4096 },
+        Asset { path: "assets/extra.glb", kind: AssetKind::Model3d, bytes: 2048 },
+        Asset { path: "assets/extra.png", kind: AssetKind::Picture { width: 64, height: 64 }, bytes: 512 },
+    ];
+    let (plan, _, _) = compile_with_scene_in(&files, &assets, &[], "main", &header())
+        .unwrap_or_else(|refused| panic!("compile scene3d failed:\n{}", refused.text(&files)));
+
+    let bundle = compile_plan(&plan).expect("compile scene3d bundle");
+    assert!(bundle.manifest.has_canvas_islands);
+    assert!(bundle.manifest.needs_wasm_islands);
+    assert_eq!(bundle.manifest.wasm_island_nodes.len(), 1);
+    assert_eq!(bundle.manifest.wasm_island_nodes[0].kind, "scene3d", "nested shader-effect must preserve scene3d island");
+    assert!(bundle.manifest.assets.contains(&"assets/trophy.glb".to_owned()));
+    assert!(bundle.manifest.assets.contains(&"shaders/holo.wgsl".to_owned()));
+    assert!(bundle.manifest.assets.contains(&"assets/extra.glb".to_owned()), "Luau-only model must be in manifest: {:?}", bundle.manifest.assets);
+    assert!(bundle.manifest.assets.contains(&"shaders/extra.wgsl".to_owned()), "Luau-only material must be in manifest: {:?}", bundle.manifest.assets);
+    assert!(bundle.manifest.assets.contains(&"assets/extra.png".to_owned()), "Luau-only image must be in manifest: {:?}", bundle.manifest.assets);
+    assert!(bundle.manifest.assets.contains(&"shaders/glow.wgsl".to_owned()), "attached shader-effect must be in manifest: {:?}", bundle.manifest.assets);
+    assert!(bundle.module_js.contains("kind: \"scene3d\""), "js:\n{}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"trophy\": () => \"assets/trophy.glb\""), "js:\n{}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"holo\": () => \"shaders/holo.wgsl\""), "js:\n{}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"burst\": () =>"), "js:\n{}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"environment\": () => (() => {"), "reactive environment must normalize numeric presets to strings:\n{}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"studio\", \"warm\", \"cool\", \"dark\", \"sunset\", \"neon\""), "js:\n{}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"tone-mapping\": () => \"aces\""), "js:\n{}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"shadow\": () => \"directional\""), "js:\n{}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"reduce-motion\": () => \"pause\""), "js:\n{}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"exposure\": () => 1.5"), "js:\n{}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"shader-effect\": () => \"shaders/glow.wgsl\""), "js:\n{}", bundle.module_js);
+}
+
+#[test]
+fn complex_blended_animator_routes_component_to_canvas_island() {
+    let main_pr = r#"
+keyframes idle
+  "pip"
+    0ms opacity=1
+    400ms opacity=0.8
+
+keyframes cheer
+  "pip"
+    0ms opacity=0.8
+    200ms opacity=0.4
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      MascotPage(close=close)
+
+component MascotPage
+  props
+    close: action
+  state busy = true
+  state cheers = 0
+
+  action cheered
+    cheers = cheers + 1
+
+  animator
+    layer pip
+      entry
+        to idle
+      state idle animation="idle infinite alternate"
+        to cheer when=(not busy) duration=150ms
+      state cheer animation="cheer" entered=cheered
+        to idle when=busy exit-time=50%
+
+  view
+    column id="mascot_root" width=320 height=240
+      text "Pip" id="pip"
+      button press=close
+        text "Close"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile complex animator");
+    assert!(bundle.manifest.has_canvas_islands, "cross-fade/exit-time animator must flag hasCanvasIslands");
+    assert!(
+        bundle.manifest.wasm_island_nodes.iter().any(|n| n.kind == "animator"),
+        "expected animator island node: {:?}",
+        bundle.manifest.wasm_island_nodes
+    );
+    assert!(bundle.module_js.contains("canvasIsland("));
+    assert!(bundle.module_js.contains("kind: \"animator\""));
+}
+
+#[test]
+fn unsupported_follow_animation_returns_typed_unsupported_error() {
+    let main_pr = r#"
+keyframes grow
+  0% font-size=16
+  100% font-size=24
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      FollowPage(close=close)
+
+component FollowPage
+  props
+    close: action
+  view
+    column
+      box swiperight=close -primer-drag-timeline="--drag x"
+        text "Card"
+      text "Dragging" animation="grow linear" animation-timeline="--drag"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    assert!(
+        !plan.tables().follows.is_empty(),
+        "fixture must emit at least one follow row"
+    );
+
+    let err = compile_plan(&plan).expect_err("follow animation must return WebDomError::Unsupported");
+    match err {
+        primer_web_dom::WebDomError::Unsupported(reason) => {
+            assert!(
+                reason.contains("follow animations"),
+                "unexpected unsupported reason: {reason}"
+            );
+        }
+        other => panic!("expected WebDomError::Unsupported, got {other:?}"),
+    }
+
+    let prmp = encode_plan(plan.tables()).expect("encode_plan");
+    let prmp_err =
+        compile_prmp_bytes(&prmp).expect_err("compile_prmp_bytes must preserve Unsupported");
+    assert!(
+        matches!(prmp_err, primer_web_dom::WebDomError::Unsupported(_)),
+        "expected WebDomError::Unsupported from compile_prmp_bytes, got {prmp_err:?}"
+    );
+}
+
+#[test]
+fn unsupported_swipe_handler_without_follow_returns_typed_unsupported_error() {
+    let main_pr = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      SwipeCard(close=close)
+
+component SwipeCard
+  props
+    close: action
+  view
+    column
+      box swiperight=close
+        text "Swipe me"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    assert!(
+        plan.tables().follows.is_empty(),
+        "fixture must not rely on follow rows"
+    );
+
+    let err = compile_plan(&plan).expect_err("standalone swiperight must return Unsupported");
+    match err {
+        primer_web_dom::WebDomError::Unsupported(reason) => {
+            assert!(
+                reason.contains("swiperight"),
+                "expected swiperight in unsupported reason, got: {reason}"
+            );
+        }
+        other => panic!("expected WebDomError::Unsupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn unsupported_media_press_and_animationend_return_typed_unsupported_error() {
+    let media_press_pr = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      HeroCard(close=close)
+
+component HeroCard
+  props
+    close: action
+  view
+    column
+      image "assets/hero.png" width=120 height=80 press=close
+"#;
+    let assets = [Asset {
+        path: "assets/hero.png",
+        kind: AssetKind::Picture {
+            width: 120,
+            height: 80,
+        },
+        bytes: 512,
+    }];
+    let (media_plan, _, _) =
+        compile_with_scene_in(&[("main.pr", media_press_pr)], &assets, &[], "main", &header())
+            .expect("compile media press fixture");
+    let media_err =
+        compile_plan(&media_plan).expect_err("image press handler must return Unsupported");
+    assert!(
+        matches!(media_err, primer_web_dom::WebDomError::Unsupported(_)),
+        "expected WebDomError::Unsupported for image press, got {media_err:?}"
+    );
+
+    let anim_end_pr = r#"
+keyframes fade
+  0% opacity=0
+  100% opacity=1
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      AnimCard(close=close)
+
+component AnimCard
+  props
+    close: action
+  view
+    column
+      text "Hello" animation="fade 200ms" animationend=close
+"#;
+    let anim_plan = compile_source(&[("main.pr", anim_end_pr)], "main");
+    let anim_err =
+        compile_plan(&anim_plan).expect_err("animationend handler must return Unsupported");
+    match anim_err {
+        primer_web_dom::WebDomError::Unsupported(reason) => {
+            assert!(
+                reason.contains("engine event"),
+                "expected engine event in unsupported reason, got: {reason}"
+            );
+        }
+        other => panic!("expected WebDomError::Unsupported for animationend, got {other:?}"),
+    }
+
+    let svg_press_pr = r##"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      SvgCard(close=close)
+
+component SvgCard
+  props
+    close: action
+  view
+    column
+      svg viewBox="0 0 24 24" width=24 height=24 press=close
+        path d="M0 0 L24 24" stroke=#ffffff
+"##;
+    let svg_plan = compile_source(&[("main.pr", svg_press_pr)], "main");
+    let svg_err =
+        compile_plan(&svg_plan).expect_err("svg press handler must return Unsupported");
+    assert!(
+        matches!(svg_err, primer_web_dom::WebDomError::Unsupported(_)),
+        "expected WebDomError::Unsupported for svg press, got {svg_err:?}"
+    );
+
+    let moveend_pr = r#"
+routes nav
+  first "/"
+  second "/second"
+
+event client opened()
+
+component App
+  state landed = 0
+  on opened
+    start
+  action start
+    nav = push(nav, path("first"))
+  action on_landed
+    landed = landed + 1
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "first"
+        First() presentation="cover"
+      if e.name == "second"
+        Second() presentation="move" moveend=on_landed
+
+component First
+  view
+    column
+      text "First"
+
+component Second
+  view
+    column
+      text "Second"
+"#;
+    let moveend_plan = compile_source(&[("main.pr", moveend_pr)], "main");
+    let moveend_err =
+        compile_plan(&moveend_plan).expect_err("route moveend must return Unsupported");
+    match moveend_err {
+        primer_web_dom::WebDomError::Unsupported(reason) => {
+            assert!(
+                reason.contains("moveend"),
+                "expected moveend in unsupported reason, got: {reason}"
+            );
+        }
+        other => panic!("expected WebDomError::Unsupported for route moveend, got {other:?}"),
+    }
+}
+
+fn compile_app_source(source: &str, host_modules: &[&str]) -> primer_web_dom::WebDomBundle {
+    let opts = primer_compile::CheckOptions {
+        app_profile: true,
+        host_modules,
+        ..primer_compile::CheckOptions::default()
+    };
+    let checked = primer_compile::check_with_options(&[("main.pr", source)], opts, "main.pr")
+        .unwrap_or_else(|e| panic!("app-profile check failed:\n{}", e.text(&[("main.pr", source)])));
+    let plan = primer_compile::emit(&checked, &header())
+        .unwrap_or_else(|e| panic!("app-profile emit failed:\n{}", e.text(&[("main.pr", source)])));
+    let prmp = encode_plan(plan.tables()).expect("encode_plan");
+    primer_web_dom::compile_prmp_bytes_app(&prmp).expect("compile_prmp_bytes_app")
+}
+
+#[test]
+fn app_profile_lowers_desktop_styles_pseudo_parts_and_inset_shadow() {
+    let source = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+theme
+  surface = #18181b
+  surfaceHover = #27272a
+  accent = #6366f1
+  ink = #f4f4f5
+  border = #3f3f46
+
+style PillBase
+  background-color="surface"
+  border-width=1
+  border-style="solid"
+  border-color="border"
+  cursor="pointer"
+  backdrop-blur=12
+  font-variant-numeric="tabular-nums"
+  box-shadow="inset 0 1 2 #ffffff20"
+  :hover
+    background-color="surfaceHover"
+    opacity=0.95
+    color="ink"
+    border-color="accent"
+  :focus-visible
+    outline-color="accent"
+
+style PillActive from PillBase
+  z-index=20
+  :hover
+    background-color="accent"
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Screen()
+
+component Screen
+  state active = false
+  action toggle
+    active = not active
+  view
+    row flex-wrap="wrap" align-content="stretch" row-gap=6 column-gap=8 overflow-x="hidden" overflow-y="auto" z-index=10
+      button class=(active ? PillActive : PillBase) press=toggle
+        text "Zoom 100%"
+"#;
+
+    let bundle = compile_app_source(source, &[]);
+    assert!(!bundle.manifest.has_canvas_islands);
+    assert!(!bundle.module_js.contains("hatch"));
+    assert!(!bundle.module_js.contains("hostModule"));
+    assert!(!bundle.module_js.contains("bindCommand"));
+    assert!(!bundle.module_js.contains("canvasIsland"));
+
+    assert!(bundle.styles_css.contains("flex-wrap: wrap;"));
+    assert!(bundle.styles_css.contains("align-content: stretch;"));
+    assert!(bundle.styles_css.contains("row-gap: 6px;"));
+    assert!(bundle.styles_css.contains("column-gap: 8px;"));
+    assert!(bundle.styles_css.contains("overflow-x: hidden;"));
+    assert!(bundle.styles_css.contains("overflow-y: auto;"));
+    assert!(bundle.styles_css.contains("z-index: 10;"));
+    assert!(bundle.styles_css.contains("cursor: pointer;"));
+    assert!(bundle.styles_css.contains("backdrop-filter: blur(12px);"));
+    assert!(bundle.styles_css.contains("-webkit-backdrop-filter: blur(12px);"));
+    assert!(bundle.styles_css.contains("font-variant-numeric: tabular-nums;"));
+    assert!(bundle.styles_css.contains("box-shadow: inset 0px 1px 2px 0px"));
+    assert!(bundle.styles_css.contains(":hover {"));
+    assert!(bundle.styles_css.contains("background-color: var(--pr-hover-bg);"));
+    assert!(bundle.styles_css.contains("opacity: 0.95;"));
+    assert!(bundle.styles_css.contains(":focus-visible { outline: 2px solid #6366f1; outline-offset: 2px; }"));
+    assert!(bundle.module_js.contains("\"--pr-hover-bg\": () =>"));
+    assert!(bundle.module_js.contains("\"z-index\": () => String("));
+}
+
+#[test]
+fn app_profile_lowers_overlays_hatch_data_attrs_and_desktop_events() {
+    let source = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Screen()
+
+component Screen
+  state hovered = false
+  state count = 0
+  state last_key = ""
+  state query = ""
+
+  action on_hover(over: boolean)
+    hovered = over
+  action on_ctx
+    count = count + 1
+  action on_dbl
+    count = count + 2
+  action on_key(k: string)
+    last_key = k
+  action on_keyup
+    last_key = ""
+  action on_query(next: string)
+    query = next
+  action on_submit
+    count = count + 10
+
+  view
+    column hatch="selection-bar" data-static="ok" data-count=count data-hovered=hovered hover=on_hover contextmenu=on_ctx dblclick=on_dbl key=on_key keyup=on_keyup
+      button popovertarget="insert-menu" commandfor="insert-menu" command="toggle-popover"
+        text "Insert"
+      box id="insert-menu" popover="auto"
+        text "Menu"
+      input value=query change=on_query submit=on_submit key=on_key label="Search"
+"#;
+
+    let bundle = compile_app_source(source, &[]);
+    assert!(bundle.module_js.contains("bindCommand"));
+    assert!(bundle.module_js.contains("hatch"));
+    assert!(!bundle.module_js.contains("hostModule"));
+    assert!(bundle.module_js.contains("\"data-pr-hatch\": \"selection-bar\""));
+    assert!(bundle.module_js.contains("\"data-static\": \"ok\""));
+    assert!(bundle.module_js.contains("\"data-count\": () => String("));
+    assert!(bundle.module_js.contains("\"data-hovered\": () => (Boolean("));
+    assert!(bundle.module_js.contains("hatch("));
+    assert!(bundle.module_js.contains("\"selection-bar\""));
+    assert!(bundle.module_js.contains("\"count\": () => Number("));
+    assert!(bundle.module_js.contains("\"hovered\": () => Boolean("));
+    assert!(bundle.module_js.contains("popovertarget: (\"insert-menu\" + _ovSfx)"));
+    assert!(bundle.module_js.contains("commandfor: (\"insert-menu\" + _ovSfx)"));
+    assert!(bundle.module_js.contains("command: \"toggle-popover\""));
+    assert!(bundle.module_js.contains("bindCommand("));
+    assert!(bundle.module_js.contains("popover: \"auto\""));
+    assert!(bundle.styles_css.contains(":not(:popover-open) { display: none; }"));
+    assert!(bundle.module_js.contains("onPointerenter: (e) => { if (e.pointerType !== \"touch\")"));
+    assert!(bundle.module_js.contains("onPointerleave: (e) => { if (e.pointerType !== \"touch\")"));
+    assert!(bundle.module_js.contains("onContextmenu: (e) => { e.preventDefault();"));
+    assert!(bundle.module_js.contains("onDblclick:"));
+    assert!(bundle.module_js.contains("onKeydown:"));
+    assert!(bundle.module_js.contains("onKeyup:"));
+    // Input with both `submit` and `key` merges into a single onKeydown handler without duplicate keys.
+    assert!(bundle.module_js.contains("if (e.key === \"Enter\")"));
+}
+
+#[test]
+fn app_profile_lowers_host_module_tag_props_precision_events_and_builtins() {
+    let source = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Screen()
+
+component Screen
+  state zoom = 1
+  state cmd = "zoom-in"
+  state selected = ""
+  state ready_flag = false
+  state items: number[] = [-3, 0, 2, 5]
+
+  derive positive = filter(items, n => n > 0)
+  derive doubled = map(positive, n => abs(n) * 2)
+  derive count = length(doubled)
+
+  action on_select(id: string)
+    selected = id
+  action on_change(payload: string)
+    selected = payload
+  action on_ready
+    ready_flag = true
+
+  view
+    stack width="100%" height="100%"
+      nuxie-canvas id="viewport" flex=1 zoom=zoom command=cmd grid=true data-id=16777217 selection=on_select change=on_change ready=on_ready
+      text `${count}:${selected}`
+"#;
+
+    let bundle = compile_app_source(source, &["nuxie-canvas"]);
+    assert!(!bundle.manifest.has_canvas_islands);
+    assert!(!bundle.module_js.contains("canvasIsland"));
+    assert!(!bundle.module_js.contains("bindCommand"));
+    assert!(!bundle.module_js.contains("hatch"));
+    assert!(bundle.module_js.contains("hostModule"));
+    assert!(bundle.module_js.contains("hostModule(\"nuxie-canvas\", {"));
+    assert!(bundle.module_js.contains("id: \"viewport\""));
+    assert!(bundle.module_js.contains("\"data-id\": \"16777217\""));
+    assert!(bundle.module_js.contains("\"data-id\": () => 16777217"));
+    assert!(bundle.module_js.contains("\"grid\": () => true"));
+    assert!(bundle.module_js.contains("\"zoom\": () => Number("));
+    assert!(bundle.module_js.contains("\"command\": () => String("));
+    assert!(bundle.module_js.contains("\"selection\": (e) =>"));
+    assert!(bundle.module_js.contains("\"change\": (e) =>"));
+    assert!(bundle.module_js.contains("\"ready\": (e) =>"));
+    assert!(bundle.module_js.contains(".filter("));
+    assert!(bundle.module_js.contains(".map("));
+    assert!(bundle.module_js.contains("Math.abs("));
+    assert!(bundle.module_js.contains(".length"));
+}
+
+#[test]
+fn experience_profile_imports_zero_app_profile_runtime_symbols() {
+    let source = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Card()
+
+component Card
+  view
+    column padding=16 gap=8
+      text "Hello"
+"#;
+    let plan = compile_source(&[("main.pr", source)], "main");
+    let bundle = compile_plan(&plan).expect("compile_plan");
+    assert!(!bundle.module_js.contains("hatch"));
+    assert!(!bundle.module_js.contains("hostModule"));
+    assert!(!bundle.module_js.contains("bindCommand"));
+    assert!(!bundle.styles_css.contains(":hover"));
+    assert!(!bundle.styles_css.contains(":focus-visible"));
+}
+
+#[test]
+fn app_profile_round1_regressions_popovers_modals_reactive_pseudo_and_hatches() {
+    let source = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+style DimBase
+  background-color=#202020
+  opacity=0.5
+
+style HotActive from DimBase
+  opacity=0.9
+  :hover
+    opacity=1
+  :active
+    opacity=0.7
+    background-color=#404040
+
+style DisabledInset
+  :disabled
+    box-shadow="inset 0 1 2 #00000040"
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Screen()
+
+component Screen
+  state hot = false
+  state off = true
+  state hovered = false
+  state choice = "a"
+
+  action on_hover(over: boolean)
+    hovered = over
+  action pick(next: string)
+    choice = next
+
+  view
+    column font-variant-numeric="tabular-nums"
+      text "Reset" font-variant-numeric="normal"
+      button class=(hot ? HotActive : DimBase)
+        text "Reactive Hover+Active"
+      button class=DisabledInset disabled=off
+        text "Inset Disabled"
+      button commandfor="export-modal" command="show-modal"
+        text "Export"
+      box id="export-modal"
+        text "Dialog Body"
+      nuxie-canvas hatch="viewport" data-mode="hatch" mode="module"
+      progress value=50 label="Upload" hover=on_hover data-state="ok"
+      select value=choice change=pick label="Pick"
+        option value="a" label="A" hatch="opt-a"
+"#;
+
+    let bundle = compile_app_source(source, &["nuxie-canvas"]);
+
+    // 1. Explicit `font-variant-numeric="normal"` reset is preserved.
+    assert!(bundle.styles_css.contains("font-variant-numeric: tabular-nums;"));
+    assert!(bundle.styles_css.contains("font-variant-numeric: normal;"));
+
+    // 2. Modal target emits `<dialog>` with closed `:not([open]) { display: none; }` rule and scoped IDs.
+    assert!(bundle.module_js.contains("h(\"dialog\","));
+    assert!(bundle.styles_css.contains(":not([open]) { display: none; }"));
+    assert!(bundle.module_js.contains("const _ovSfx ="));
+
+    // 3. Reactive hover + active opacity/bg uses custom properties with `--pr-base-opacity` and `initial` reset,
+    //    never promoting placeholder `-1` sentinels.
+    assert!(!bundle.styles_css.contains("opacity: -1"));
+    assert!(bundle.styles_css.contains("--pr-hover-opacity: initial;"));
+    assert!(bundle.styles_css.contains("--pr-active-opacity: initial;"));
+    assert!(bundle.styles_css.contains("--pr-active-bg: initial;"));
+    assert!(bundle.styles_css.contains("var(--pr-hover-opacity, var(--pr-base-opacity, 1)) !important;"));
+    assert!(bundle.styles_css.contains("var(--pr-active-opacity, var(--pr-base-opacity, 1)) !important;"));
+    assert!(bundle.module_js.contains("\"--pr-base-opacity\": () => String("));
+    assert!(bundle.module_js.contains("\"--pr-active-opacity\": () =>"));
+    assert!(bundle.module_js.contains("\"--pr-active-bg\": () =>"));
+
+    // 4. Reactive `:disabled` inset `box-shadow` emits reactive inline getter and skips static 0px placeholder.
+    assert!(!bundle.styles_css.contains("box-shadow: inset 0px 0px 0px 0px"));
+    assert!(bundle.module_js.contains("\"box-shadow\": () => { const _s = String("));
+    assert!(bundle.module_js.contains("\"inset \""));
+
+    // 5. Host module + hatch keeps `data-mode="hatch"` separate from module prop `mode="module"` (no duplicate key).
+    let hatch_idx = bundle.module_js.find("\"viewport\", {").expect("viewport hatch");
+    let hatch_tail = &bundle.module_js[hatch_idx..];
+    let hatch_obj_end = hatch_tail.find("}, host)").expect("hatch data object end");
+    let hatch_obj = &hatch_tail[..hatch_obj_end];
+    assert_eq!(
+        hatch_obj.matches("\"mode\":").count(),
+        1,
+        "hatch data must only include data-mode, not module prop `mode`: {hatch_obj}"
+    );
+    assert!(hatch_obj.contains("\"hatch\""), "hatch data must preserve data-mode value: {hatch_obj}");
+
+    // 6. `progress` emits desktop events + `data-*`, and `option` emits `hatch`.
+    assert!(bundle.module_js.contains("\"data-state\": \"ok\""));
+    assert!(bundle.module_js.contains("onPointerenter:"));
+    assert!(bundle.module_js.contains("\"opt-a\""));
+}
+
+#[test]
+fn app_profile_round2_regressions_isolation_cross_modal_svg_and_gap_units() {
+    // 1. Experience profile with conditional :active and reactive box-shadow stays 100% isolated (no app custom props).
+    let exp_src = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+style BtnA
+  background-color=#202020
+  opacity=0.8
+  box-shadow="0 2 6 #00000040"
+  :active
+    opacity=0.6
+    background-color=#303030
+
+style BtnB from BtnA
+  opacity=1
+  box-shadow="none"
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Screen()
+
+component Screen
+  state alt = false
+  action flip
+    alt = not alt
+  view
+    button class=(alt ? BtnB : BtnA) press=flip
+      text "Tap"
+"#;
+    let exp_plan = compile_source(&[("main.pr", exp_src)], "main");
+    let exp_bundle = compile_plan(&exp_plan).expect("compile_plan");
+    assert!(!exp_bundle.styles_css.contains("--pr-active-"));
+    assert!(!exp_bundle.styles_css.contains("--pr-base-opacity"));
+    assert!(!exp_bundle.module_js.contains("--pr-active-"));
+    assert!(!exp_bundle.module_js.contains("\"box-shadow\":"));
+
+    // 2. Cross-component modal target, interactive modal box (`press=`), component-namespaced `_ovSfx`,
+    //    SVG reactive app styles, mixed-unit `row-gap`, and unset hover/focus branches.
+    let app_src = r##"
+routes nav
+  home "/"
+
+event client opened()
+
+style IconBase
+  cursor="default"
+
+style IconHot from IconBase
+  cursor="pointer"
+  :hover
+    opacity=0.8
+    color=#f4f4f5
+  :focus-visible
+    outline-color=#6366f1
+
+style GapPct
+  row-gap="20%"
+
+style GapPx
+  row-gap=10
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Screen()
+
+component ModalTrigger
+  view
+    button commandfor="shared-modal" command="show-modal"
+      text "Open Modal"
+
+component Screen
+  state hot = false
+  state clicks = 0
+
+  action bump
+    clicks = clicks + 1
+
+  view
+    column class=(hot ? GapPct : GapPx)
+      ModalTrigger()
+      box id="shared-modal" press=bump
+        text "Interactive Modal"
+      svg class=(hot ? IconHot : IconBase) viewBox="0 0 24 24" width=16 height=16
+        path d="M0 0 L16 16" stroke=#ffffff
+"##;
+    let bundle = compile_app_source(app_src, &[]);
+    // Cross-component modal target with `press=` becomes `<dialog>` (not hidden `<button>`), with closed rule.
+    assert!(bundle.module_js.contains("h(\"dialog\","));
+    assert!(bundle.styles_css.contains(":not([open]) { display: none; }"));
+    // Reactive mixed-unit row-gap normalizes numeric strings to px while preserving "%".
+    assert!(bundle.module_js.contains("\"row-gap\": () => { const _s = String("));
+    assert!(bundle.module_js.contains("/^-?\\d+(?:\\.\\d+)?$/.test(_s)"));
+    // SVG receives reactive app styles (`cursor`, `--pr-hover-opacity`, `--pr-hover-color`, `--pr-focus-outline`).
+    assert!(bundle.module_js.contains("cursor: () => String("));
+    assert!(bundle.module_js.contains("\"--pr-focus-outline\":"));
+    assert!(bundle.styles_css.contains("outline: var(--pr-focus-outline, auto);"));
+    assert!(bundle.styles_css.contains("color: var(--pr-hover-color, inherit);"));
+}
+
+#[test]
+fn emits_declared_entry_events_packaged_fonts_and_client_resources() {
+    let main_pr = r#"
+font "Brand"
+  400 = "assets/brand.ttf"
+
+shape UserInfo
+  name: string
+  age: number
+
+resource client profile: UserInfo
+
+event client launched(tier: enum<"free", "pro">, user: UserInfo, tags: string[], coupon: option<string>)
+
+routes nav
+  home "/"
+
+component App
+  derive user_name = profile.name
+
+  on launched
+    start
+
+  action start(t: enum<"free", "pro">, u: UserInfo, labels: string[], promo: option<string>)
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home(name=user_name)
+
+component Home
+  props
+    name: string
+
+  view
+    column
+      text `Ready ${name}` font-family="Brand"
+"#;
+
+    let assets = [Asset {
+        path: "assets/brand.ttf",
+        kind: AssetKind::Font,
+        bytes: 2048,
+    }];
+    let (plan, _, _) =
+        compile_with_scene_in(&[("main.pr", main_pr)], &assets, &[], "main", &header())
+            .unwrap_or_else(|refused| {
+                panic!("compile failed:\n{}", refused.text(&[("main.pr", main_pr)]))
+            });
+    let bundle = compile_plan(&plan).expect("compile_plan");
+
+    // Zero bare imports & self-registering factory output.
+    assert!(!bundle.module_js.contains("import "));
+    assert!(bundle.module_js.contains("export function createBundle(rt) {"));
+    assert!(bundle.module_js.contains("setResource(name, val)"));
+    assert!(
+        bundle.module_js.contains("batch(() => { if (val === undefined)"),
+        "setResource must batch value + state transitions:\n{}",
+        bundle.module_js
+    );
+    assert!(bundle.module_js.contains("host.initialResources"));
+    assert!(!bundle.styles_css.contains("@font-face"));
+
+    // Packaged font family is referenced in CSS and listed in manifest (never via @font-face).
+    assert_eq!(bundle.manifest.packaged_fonts.len(), 1);
+    let font = &bundle.manifest.packaged_fonts[0];
+    assert_eq!(font.path, "assets/brand.ttf");
+    assert!(font.family.starts_with("nux-font-"));
+    assert!(
+        bundle.styles_css.contains(&font.family),
+        "expected font family {} in CSS:\n{}",
+        font.family,
+        bundle.styles_css
+    );
+
+    // Declared entry event schema uses public event names from tables.hearings
+    // (NOT private action parameter names `t`, `u`, `labels`, `promo`).
+    assert_eq!(bundle.manifest.declared_entry_events.len(), 1);
+    let ev = &bundle.manifest.declared_entry_events[0];
+    assert_eq!(ev.name, "launched");
+    assert_eq!(ev.params.len(), 4);
+    assert_eq!(ev.params[0].name, "tier");
+    assert!(ev.params[0].required);
+    assert_eq!(ev.params[1].name, "user");
+    assert!(ev.params[1].required);
+    assert_eq!(ev.params[2].name, "tags");
+    assert!(ev.params[2].required);
+    assert_eq!(ev.params[3].name, "coupon");
+    assert!(!ev.params[3].required);
+
+    let json = bundle.manifest.to_json();
+    assert!(json.contains("\"declaredEntryEvents\""));
+    assert!(json.contains("\"kind\": \"enum\""));
+    assert!(json.contains("\"kind\": \"shape\""));
+    assert!(json.contains("\"kind\": \"list\""));
+    assert!(json.contains("\"kind\": \"optional\""));
+    assert!(json.contains("\"required\": false"));
+    assert!(json.contains("\"packagedFonts\""));
+    assert!(json.contains("assets/brand.ttf"));
+}
+
+#[test]
+fn rejects_exponential_declared_entry_event_schema_expansion() {
+    // 10 levels of 3-way shape reuse => 3^10 = 59,049 expanded nodes, exceeding the 1,024 node budget
+    // despite staying well under the 32-level nesting depth limit.
+    let main_pr = r#"
+shape S0
+  x: string
+
+shape S1
+  a: option<S0>
+  b: option<S0>
+  c: option<S0>
+
+shape S2
+  a: option<S1>
+  b: option<S1>
+  c: option<S1>
+
+shape S3
+  a: option<S2>
+  b: option<S2>
+  c: option<S2>
+
+shape S4
+  a: option<S3>
+  b: option<S3>
+  c: option<S3>
+
+shape S5
+  a: option<S4>
+  b: option<S4>
+  c: option<S4>
+
+shape S6
+  a: option<S5>
+  b: option<S5>
+  c: option<S5>
+
+shape S7
+  a: option<S6>
+  b: option<S6>
+  c: option<S6>
+
+event client boom(payload: S7)
+
+routes nav
+  home "/"
+
+component App
+  on boom
+    start
+
+  action start(payload: S7)
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  view
+    column
+      text "Hi"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let err = compile_plan(&plan).expect_err("exponential entry schema must hit node budget");
+    match err {
+        primer_web_dom::WebDomError::Unsupported(msg) => {
+            assert!(
+                msg.contains("maximum node budget"),
+                "expected node budget error, got: {msg}"
+            );
+        }
+        other => panic!("expected WebDomError::Unsupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn excludes_router_navigate_and_server_resources_and_rejects_reactive_font_faces() {
+    // 1. `on navigate` is excluded from `declaredEntryEvents`, and `resource server` is excluded from host setters.
+    let main_pr = r#"
+use navigate from "nux/app"
+
+resource client client_name: string
+resource server server_secret: string
+
+event client opened()
+
+routes nav
+  home "/"
+  detail "/detail"
+
+component App
+  derive label = `${client_name}:${server_secret}`
+
+  on opened
+    start
+
+  on navigate
+    route_to
+
+  action start
+    nav = push(nav, path("home"))
+
+  action route_to(loc: Location)
+    nav = push(nav, loc)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(label=label)
+      if e.name == "detail"
+        Home(label=label)
+
+component Home
+  props
+    label: string
+
+  view
+    column
+      text label
+"#;
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile_plan");
+    let names: Vec<&str> = bundle
+        .manifest
+        .declared_entry_events
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["opened"], "on navigate must not appear in declaredEntryEvents: {names:?}");
+    let resource_map_section = bundle
+        .module_js
+        .split("const resourceByName =")
+        .nth(1)
+        .and_then(|rest| rest.split("});").next())
+        .expect("resourceByName map");
+    assert!(resource_map_section.contains("\"client_name\": 0"));
+    assert!(!resource_map_section.contains("\"server_secret\""));
+
+    // 1b. Direct PRMP plan with server-owned and host_sets=false resources: neither is exposed to host setters.
+    let mut b = primer_plan::Builder::new("nuxie.test", "resource_ownership", 1);
+    let str_ty = b.text();
+    let _client_settable = b.resource("user_tier", str_ty, primer_plan::Place::Client, true);
+    let _client_device = b.resource("device", str_ty, primer_plan::Place::Client, true);
+    let _client_internal = b.resource("internal_flag", str_ty, primer_plan::Place::Client, false);
+    let _server_only = b.resource("server_entitlement", str_ty, primer_plan::Place::Server, true);
+    let root = b.component("Root");
+    b.route("home", root, primer_plan::Presentation::Push);
+    let ownership_plan = primer_plan::Plan::load(b.finish(), &primer_plan::Provides::nothing())
+        .expect("ownership plan loads");
+    let ownership_bundle = compile_plan(&ownership_plan).expect("compile ownership plan");
+    assert!(ownership_bundle.module_js.contains("host.initialResources, \"user_tier\""));
+    assert!(!ownership_bundle.module_js.contains("host.initialResources, \"internal_flag\""));
+    assert!(!ownership_bundle.module_js.contains("host.initialResources, \"server_entitlement\""));
+    assert!(ownership_bundle.module_js.contains("\"user_tier\": 0"));
+    assert!(!ownership_bundle.module_js.contains("\"internal_flag\":"));
+    assert!(!ownership_bundle.module_js.contains("\"server_entitlement\":"));
+    let declared_res_names: Vec<&str> = ownership_bundle
+        .manifest
+        .declared_resources
+        .iter()
+        .map(|r| r.name.as_str())
+        .collect();
+    assert_eq!(
+        declared_res_names,
+        vec!["user_tier"],
+        "declaredResources must include only host-settable non-runtime-owned client resources"
+    );
+    assert!(ownership_bundle.manifest.to_json().contains("\"declaredResources\""));
+
+    // 2. Reactive packaged font face switching (`ValueKind::Face`) returns WebDomError::Unsupported.
+    let font_pr = r#"
+font "Brand"
+  400 = "assets/brand.ttf"
+  700 = "assets/brand-bold.ttf"
+
+event client opened()
+
+routes nav
+  home "/"
+
+component App
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      FaceSwitch()
+
+component FaceSwitch
+  state bold = false
+
+  action flip
+    bold = not bold
+
+  view
+    column
+      button press=flip
+        text "Toggle" font-family="Brand" font-weight=(bold ? 700 : 400)
+"#;
+    let assets = [
+        Asset { path: "assets/brand.ttf", kind: AssetKind::Font, bytes: 2048 },
+        Asset { path: "assets/brand-bold.ttf", kind: AssetKind::Font, bytes: 2048 },
+    ];
+    let (font_plan, _, _) =
+        compile_with_scene_in(&[("main.pr", font_pr)], &assets, &[], "main", &header())
+            .unwrap_or_else(|refused| {
+                panic!("compile reactive font failed:\n{}", refused.text(&[("main.pr", font_pr)]))
+            });
+    let err = compile_plan(&font_plan).expect_err("reactive packaged font face must return Unsupported");
+    assert!(
+        matches!(err, primer_web_dom::WebDomError::Unsupported(ref msg) if msg.contains("font face")),
+        "expected WebDomError::Unsupported for reactive font face, got {err:?}"
+    );
+}
+
+#[test]
+fn packaged_font_family_includes_asset_digest_for_multi_embed_isolation() {
+    use std::collections::BTreeMap;
+
+    let main_pr = r#"
+font "Brand"
+  400 = "assets/brand.ttf"
+
+event client opened()
+
+routes nav
+  home "/"
+
+component App
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Card()
+
+component Card
+  view
+    column
+      text "Hello" font-family="Brand"
+"#;
+    let assets = [Asset { path: "assets/brand.ttf", kind: AssetKind::Font, bytes: 2048 }];
+    let (plan, _, _) =
+        compile_with_scene_in(&[("main.pr", main_pr)], &assets, &[], "main", &header())
+            .unwrap_or_else(|refused| {
+                panic!("compile font plan failed:\n{}", refused.text(&[("main.pr", main_pr)]))
+            });
+
+    let digest_a = "a1b2c3d4e5f60718".repeat(4);
+    let digest_b = "9988776655443322".repeat(4);
+
+    let bundle_a = compile_plan_with_options(
+        &plan,
+        &CompileOptions {
+            asset_digests: BTreeMap::from([("assets/brand.ttf".to_owned(), digest_a.to_ascii_uppercase())]),
+        },
+    )
+    .expect("compile bundle A");
+    let bundle_b = compile_plan_with_options(
+        &plan,
+        &CompileOptions {
+            asset_digests: BTreeMap::from([("assets/brand.ttf".to_owned(), digest_b.clone())]),
+        },
+    )
+    .expect("compile bundle B");
+
+    assert_eq!(bundle_a.manifest.packaged_fonts.len(), 1);
+    assert_eq!(bundle_b.manifest.packaged_fonts.len(), 1);
+    let fam_a = &bundle_a.manifest.packaged_fonts[0].family;
+    let fam_b = &bundle_b.manifest.packaged_fonts[0].family;
+    assert_ne!(
+        fam_a, fam_b,
+        "distinct font byte digests at the same path must produce distinct font-family names"
+    );
+    assert!(fam_a.ends_with("-a1b2c3d4e5f60718"), "unexpected family A: {fam_a}");
+    assert!(fam_b.ends_with("-9988776655443322"), "unexpected family B: {fam_b}");
+    assert!(bundle_a.styles_css.contains(&format!("font-family: \"{fam_a}\"")));
+    assert!(bundle_b.styles_css.contains(&format!("font-family: \"{fam_b}\"")));
+    assert!(!bundle_a.styles_css.contains("@font-face"));
+    assert!(!bundle_b.styles_css.contains("@font-face"));
+
+    // Packaged-font CSS rules must use distinct content-hashed `.pr-sf-<hash>`
+    // selectors so two hosted Experiences with unscoped stylesheets in the same
+    // document never overwrite each other's computed font-family.
+    let selector_a = bundle_a
+        .styles_css
+        .lines()
+        .find(|line| line.contains(&format!("font-family: \"{fam_a}\"")))
+        .and_then(|line| line.split_whitespace().next())
+        .expect("packaged font rule A selector");
+    let selector_b = bundle_b
+        .styles_css
+        .lines()
+        .find(|line| line.contains(&format!("font-family: \"{fam_b}\"")))
+        .and_then(|line| line.split_whitespace().next())
+        .expect("packaged font rule B selector");
+    assert!(selector_a.starts_with(".pr-sf-"), "unexpected selector A: {selector_a}");
+    assert!(selector_b.starts_with(".pr-sf-"), "unexpected selector B: {selector_b}");
+    let class_a = selector_a
+        .split('.')
+        .nth(1)
+        .expect("class name A");
+    let class_b = selector_b
+        .split('.')
+        .nth(1)
+        .expect("class name B");
+    assert_eq!(selector_a, format!(".{class_a}.{class_a}"));
+    assert_eq!(selector_b, format!(".{class_b}.{class_b}"));
+    assert_ne!(
+        class_a, class_b,
+        "distinct packaged font digests must not collide on CSS class selector"
+    );
+    assert!(bundle_a.module_js.contains(class_a));
+    assert!(bundle_b.module_js.contains(class_b));
+
+    // Invalid SHA-256 digest fails closed instead of silently dropping isolation.
+    let err = compile_plan_with_options(
+        &plan,
+        &CompileOptions {
+            asset_digests: BTreeMap::from([("assets/brand.ttf".to_owned(), "not-a-digest".to_owned())]),
+        },
+    )
+    .expect_err("malformed asset digest must fail closed");
+    assert!(matches!(err, primer_web_dom::WebDomError::Emit(_)));
+}

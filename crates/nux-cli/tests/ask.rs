@@ -1,0 +1,1491 @@
+use std::ffi::OsString;
+use std::fs;
+
+use nux_cli::{CLEAN, REFUSED, WRONG, run};
+
+fn os(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+fn minimal_glb_with_material_and_animation() -> Vec<u8> {
+    // 3 vertices (36 bytes) + 2 keyframe times (8 bytes) + 2 vec3 translations (24 bytes) = 68 bytes.
+    let mut bin = Vec::new();
+    for f in [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in [0.0f32, 1.5] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in [0.0f32, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let json_str = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":8}},{{"buffer":0,"byteOffset":44,"byteLength":24}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[2,2,0]}},{{"bufferView":1,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1.5]}},{{"bufferView":2,"componentType":5126,"count":2,"type":"VEC3"}}],"materials":[{{"name":"GoldTrim","pbrMetallicRoughness":{{"baseColorFactor":[1.0,0.8,0.2,1.0],"metallicFactor":0.9,"roughnessFactor":0.25}}}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],"nodes":[{{"name":"Trophy","mesh":0}}],"animations":[{{"name":"Float","channels":[{{"sampler":0,"target":{{"node":0,"path":"translation"}}}}],"samplers":[{{"input":1,"output":2,"interpolation":"LINEAR"}}]}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+        bin.len()
+    );
+    let mut json = json_str.into_bytes();
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+#[test]
+fn primer_ask_inspects_wgsl_shader_in_json_and_text() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-wgsl-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let wgsl_path = dir.join("aurora.wgsl");
+    fs::write(
+        &wgsl_path,
+        r#"
+@group(1) @binding(1) var art: texture_2d<f32>;
+
+struct Inputs {
+    /// default=0.6 range=0..3
+    speed: f32,
+    /// color default=#2288cc
+    tint: vec4<f32>,
+}
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(art, art_sampler, in.uv) * input.tint;
+}
+"#,
+    )
+    .expect("write wgsl");
+
+    let path_str = wgsl_path.to_string_lossy().into_owned();
+    let mut json_out = Vec::new();
+    let code = run(&os(&["ask", &path_str, "--json"]), &mut json_out);
+    assert_eq!(code, CLEAN);
+    let json_text = String::from_utf8(json_out).expect("utf8");
+    assert!(json_text.contains("\"name\":\"speed\""));
+    assert!(json_text.contains("\"kind\":\"f32\""));
+    assert!(json_text.contains("\"range\":[0,3]"));
+    assert!(json_text.contains("\"name\":\"tint\""));
+    assert!(json_text.contains("\"kind\":\"color\""));
+    assert!(json_text.contains("\"textures\":[{\"name\":\"art\",\"binding\":1"));
+
+    let mut plain_out = Vec::new();
+    let code2 = run(&os(&["ask", &path_str]), &mut plain_out);
+    assert_eq!(code2, CLEAN);
+    let plain_text = String::from_utf8(plain_out).expect("utf8");
+    assert!(plain_text.contains("speed: f32 range=0..3"));
+    assert!(plain_text.contains("tint: color"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_refuses_bad_wgsl_and_inventories_experience_folder() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-folder-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("shaders")).expect("mkdir shaders");
+    fs::create_dir_all(dir.join("models")).expect("mkdir models");
+    fs::write(
+        dir.join("main.pr"),
+        "event client opened()\ncomponent App\n  view\n    column id=\"hero\"\n      text \"Hi\"\n",
+    )
+    .expect("write pr");
+    fs::write(
+        dir.join("models/trophy.glb"),
+        minimal_glb_with_material_and_animation(),
+    )
+    .expect("write glb");
+    fs::write(
+        dir.join("shaders/foil.wgsl"),
+        r#"
+struct Inputs {
+    /// default=1.0 range=0..2
+    shimmer: f32,
+}
+fn paint(c: NuxPaint) -> vec4<f32> {
+    return vec4<f32>(1.0);
+}
+"#,
+    )
+    .expect("write foil");
+
+    let dir_str = dir.to_string_lossy().into_owned();
+    let mut out = Vec::new();
+    let code = run(&os(&["ask", &dir_str, "--json"]), &mut out);
+    assert_eq!(code, CLEAN);
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("\"sources\":[\"main.pr\"]"));
+    assert!(text.contains("\"components\":[\"App\"]"));
+    assert!(text.contains("\"events\":[\"opened\"]"));
+    assert!(text.contains("\"elementIds\":[\"hero\"]"));
+    assert!(text.contains("\"path\":\"models/trophy.glb\""));
+    assert!(text.contains("\"triangles\":1"));
+    assert!(text.contains("\"name\":\"GoldTrim\""));
+    assert!(text.contains("\"name\":\"Float\""));
+    assert!(text.contains("\"paint\":true"));
+    assert!(text.contains("\"name\":\"shimmer\""));
+
+    // Add a broken shader -> `nux ask` returns REFUSED with problem detail.
+    fs::write(
+        dir.join("shaders/broken.wgsl"),
+        "struct Inputs {\n    /// color\n    bad: f32,\n}\n",
+    )
+    .expect("write broken");
+    let mut bad_out = Vec::new();
+    let bad_code = run(&os(&["ask", &dir_str, "--json"]), &mut bad_out);
+    assert_eq!(bad_code, REFUSED);
+    let bad_text = String::from_utf8(bad_out).expect("utf8");
+    assert!(bad_text.contains("requires `vec4<f32>`"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_inspects_glb_3d_model_in_json_and_text_and_refuses_corrupt_glb() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-glb-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let glb_path = dir.join("trophy.glb");
+    fs::write(&glb_path, minimal_glb_with_material_and_animation()).expect("write glb");
+
+    let path_str = glb_path.to_string_lossy().into_owned();
+    let mut json_out = Vec::new();
+    let code = run(&os(&["ask", &path_str, "--json"]), &mut json_out);
+    assert_eq!(code, CLEAN);
+    let json_text = String::from_utf8(json_out).expect("utf8");
+    assert!(json_text.contains("\"meshes\":1"));
+    assert!(json_text.contains("\"vertices\":3"));
+    assert!(json_text.contains("\"triangles\":1"));
+    assert!(json_text.contains("\"name\":\"GoldTrim\""));
+    assert!(json_text.contains("\"metallic\":0.9"));
+    assert!(json_text.contains("\"name\":\"Float\",\"duration\":1.5"));
+
+    let mut plain_out = Vec::new();
+    let code2 = run(&os(&["ask", &path_str]), &mut plain_out);
+    assert_eq!(code2, CLEAN);
+    let plain_text = String::from_utf8(plain_out).expect("utf8");
+    assert!(plain_text.contains("GoldTrim"));
+    assert!(plain_text.contains("Float: 1.50s"));
+
+    let bad_path = dir.join("broken.glb");
+    fs::write(&bad_path, b"not a valid glb").expect("write bad glb");
+    let bad_str = bad_path.to_string_lossy().into_owned();
+    let mut bad_out = Vec::new();
+    let bad_code = run(&os(&["ask", &bad_str, "--json"]), &mut bad_out);
+    assert_eq!(bad_code, REFUSED);
+    let bad_text = String::from_utf8(bad_out).expect("utf8");
+    assert!(bad_text.contains("\"error\":"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_extracts_ids_from_parsed_syntax_and_handles_edge_cases() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-syntax-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("assets")).expect("mkdir assets");
+    fs::create_dir_all(dir.join("shaders")).expect("mkdir shaders");
+
+    // 520 non-inventoried asset files must not crowd out main.pr.
+    for i in 0..520 {
+        fs::write(dir.join(format!("assets/img_{i:04}.png")), b"png").expect("write png");
+    }
+
+    // Imported component with an `id` prop: `Badge(id="prop_val")` is a prop, not an element ID.
+    fs::write(
+        dir.join("badge.pr"),
+        "component Badge\n  props\n    id: string\n  view\n    text id\n",
+    )
+    .expect("write badge");
+    fs::write(
+        dir.join("main.pr"),
+        "use Badge from \"badge\"\ncomponent App\n  view\n    column id=\"root_box\"\n      text \"Read id= here\" id=\"title\"\n      Badge(id=\"prop_val\")\n",
+    )
+    .expect("write main");
+    // Uppercase .GLB extension must be discovered in folder mode.
+    fs::write(dir.join("TROPHY.GLB"), minimal_glb_with_material_and_animation())
+        .expect("write uppercase glb");
+    // Unsupported direct file must be refused.
+    let readme = dir.join("README.md");
+    fs::write(&readme, "# Readme\n").expect("write readme");
+
+    let mut readme_out = Vec::new();
+    let readme_code = run(&os(&["ask", &readme.to_string_lossy(), "--json"]), &mut readme_out);
+    assert_eq!(readme_code, WRONG);
+
+    #[cfg(unix)]
+    {
+        let outside = std::env::temp_dir().join(format!(
+            "primer-ask-outside-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::write(outside.join("secret.pr"), "component Secret\n  view\n    box id=\"leaked\"\n")
+            .expect("write secret");
+        std::os::unix::fs::symlink(outside.join("secret.pr"), dir.join("linked.pr"))
+            .expect("symlink");
+
+        let mut out = Vec::new();
+        let code = run(&os(&["ask", &dir.to_string_lossy(), "--json"]), &mut out);
+        assert_eq!(code, CLEAN);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"truncated\":false"), "unexpected: {text}");
+        assert!(text.contains("\"root_box\""), "unexpected: {text}");
+        assert!(text.contains("\"title\""), "unexpected: {text}");
+        assert!(!text.contains("\"prop_val\""), "prop id leaked: {text}");
+        assert!(!text.contains("\"leaked\""), "symlinked file leaked: {text}");
+        assert!(text.contains("\"path\":\"TROPHY.GLB\""), "missing uppercase GLB: {text}");
+
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    // Invalid UTF-8 shader in folder mode must report an error and return REFUSED.
+    fs::write(dir.join("shaders/bad_utf8.wgsl"), [0xff, 0xfe, 0xfd]).expect("write bad utf8");
+    let mut err_out = Vec::new();
+    let err_code = run(&os(&["ask", &dir.to_string_lossy(), "--json"]), &mut err_out);
+    assert_eq!(err_code, REFUSED);
+    let err_text = String::from_utf8(err_out).expect("utf8");
+    assert!(err_text.contains("\"path\":\"shaders/bad_utf8.wgsl\",\"error\":"), "unexpected: {err_text}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_large_bounds_emit_valid_finite_json_radius() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-large-bounds-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let mut bin = Vec::new();
+    for f in [0.0f32, 0.0, 0.0, 1e20f32, 0.0, 0.0, 0.0, 1e20f32, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    let json_str = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1e20,1e20,0]}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+        bin.len()
+    );
+    let mut json = json_str.into_bytes();
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+
+    let glb_path = dir.join("huge.glb");
+    fs::write(&glb_path, glb).expect("write huge glb");
+
+    let mut out = Vec::new();
+    let code = run(&os(&["ask", &glb_path.to_string_lossy(), "--json"]), &mut out);
+    assert_eq!(code, CLEAN);
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(!text.contains("inf") && !text.contains("NaN"), "invalid JSON number: {text}");
+    assert!(text.contains("\"radius\":"), "missing radius: {text}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_reflects_multiline_wgsl_textures_and_reports_primer_parse_errors() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-multiline-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let wgsl_path = dir.join("multiline.wgsl");
+    fs::write(
+        &wgsl_path,
+        "@group(1)\n@binding(2)\nvar art: texture_2d<f32>;\n@fragment\nfn fs_main(in: NuxVert) -> @location(0) vec4<f32> {\n    return textureSample(art, art_sampler, in.uv);\n}\n",
+    )
+    .expect("write multiline wgsl");
+    let mut wgsl_out = Vec::new();
+    let wgsl_code = run(&os(&["ask", &wgsl_path.to_string_lossy(), "--json"]), &mut wgsl_out);
+    assert_eq!(wgsl_code, CLEAN);
+    let wgsl_text = String::from_utf8(wgsl_out).expect("utf8");
+    assert!(wgsl_text.contains("\"name\":\"art\",\"binding\":2"), "missing multiline texture: {wgsl_text}");
+
+    let bad_pr = dir.join("broken.pr");
+    fs::write(&bad_pr, "component Broken\n\ttext \"tabs are refused\"\n").expect("write broken pr");
+    let mut pr_out = Vec::new();
+    let pr_code = run(&os(&["ask", &bad_pr.to_string_lossy(), "--json"]), &mut pr_out);
+    assert_eq!(pr_code, REFUSED);
+    let pr_text = String::from_utf8(pr_out).expect("utf8");
+    assert!(pr_text.contains("\"problems\":["), "expected parse problems: {pr_text}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_single_file_mode_resolves_peer_imports() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-single-peers-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("components")).expect("mkdir");
+
+    fs::write(
+        dir.join("components/badge.pr"),
+        "component Badge\n  props\n    id: string\n  view\n    text id\n",
+    )
+    .expect("write badge.pr");
+    let main_path = dir.join("main.pr");
+    fs::write(
+        &main_path,
+        "use Badge from \"components/badge\"\n\ncomponent Home\n  view\n    column id=\"root_box\"\n      Badge(id=\"prop_id_not_element\")\n      text \"Hi\" id=\"greeting\"\n",
+    )
+    .expect("write main.pr");
+
+    let mut out = Vec::new();
+    let code = run(&os(&["ask", &main_path.to_string_lossy(), "--json"]), &mut out);
+    assert_eq!(code, CLEAN);
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("\"root_box\""), "missing root_box: {text}");
+    assert!(text.contains("\"greeting\""), "missing greeting: {text}");
+    assert!(
+        !text.contains("\"prop_id_not_element\""),
+        "single-file peer import resolution should exclude component `id` prop: {text}"
+    );
+
+    // Symlinked parent directories must never be traversed when resolving peer `.pr` imports.
+    #[cfg(unix)]
+    {
+        let outside = std::env::temp_dir().join(format!(
+            "primer-ask-single-peers-outside-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::write(
+            outside.join("secret_badge.pr"),
+            "component SecretBadge\n  props\n    id: string\n  view\n    text id\n",
+        )
+        .expect("write outside secret_badge.pr");
+        std::os::unix::fs::symlink(&outside, dir.join("linked_dir")).expect("symlink dir");
+        let linked_main = dir.join("linked_main.pr");
+        fs::write(
+            &linked_main,
+            "use SecretBadge from \"linked_dir/secret_badge\"\n\ncomponent LinkedHome\n  view\n    column id=\"root_box\"\n      SecretBadge(id=\"symlink_peer_ignored\")\n",
+        )
+        .expect("write linked_main.pr");
+
+        let mut linked_out = Vec::new();
+        let linked_code = run(&os(&["ask", &linked_main.to_string_lossy(), "--json"]), &mut linked_out);
+        assert_eq!(linked_code, CLEAN);
+        let linked_text = String::from_utf8(linked_out).expect("utf8");
+        // Because `linked_dir` is a symlinked directory, `SecretBadge` is not loaded from outside,
+        // so `id="symlink_peer_ignored"` is treated as a regular use `id`, proving traversal was blocked.
+        assert!(
+            linked_text.contains("\"symlink_peer_ignored\""),
+            "symlinked parent directory must not be followed: {linked_text}"
+        );
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_eval_returns_exact_bounds_text_size_path_length_and_inputs() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-eval-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("shaders")).expect("mkdir shaders");
+    fs::create_dir_all(dir.join("models")).expect("mkdir models");
+
+    fs::write(
+        dir.join("shaders/aurora.wgsl"),
+        r#"
+struct Inputs {
+    /// default=0.6 range=0..4
+    speed: f32,
+    /// color default=#2288cc
+    tint: vec4<f32>,
+    /// default=0.8 range=0..1
+    intensity: f32,
+}
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let wave = 0.5 + 0.5 * sin(nux.time * input.speed + in.uv.x * 6.28318);
+    return vec4<f32>(input.tint.rgb * wave * input.intensity, 1.0);
+}
+"#,
+    )
+    .expect("write aurora.wgsl");
+
+    fs::write(
+        dir.join("models/trophy.glb"),
+        minimal_glb_with_material_and_animation(),
+    )
+    .expect("write trophy.glb");
+
+    fs::write(
+        dir.join("main.pr"),
+        r##"use shader, model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  state speed = 1.25
+  view
+    column width=390 height=844
+      box id="cta" width=200 height=48
+        text "Continue"
+      box id="clipped" width=200 height=40 margin-left=290
+      box width=120
+        text "A long headline that wraps cleanly across multiple lines inside a narrow container" id="wrapped_headline" font-size=18
+      text "Short" id="short_headline" font-size=18
+      svg id="route_svg" viewBox="0 0 100 100" width=100 height=100
+        path id="route_path" d="M 0 0 L 60 0 L 60 40" fill="none" stroke="#ffffff" stroke-width=4
+      shader "shaders/aurora.wgsl" id="aurora" width=320 height=160 speed=speed tint=#3366ff
+      model3d "models/trophy.glb" id="trophy" width=160 height=160 yaw=15 auto-rotate=60
+"##,
+    )
+    .expect("write main.pr");
+
+    let dir_str = dir.to_string_lossy().into_owned();
+
+    // 1. `bounds` via `--eval` and `--bounds` shortcut (fully inside viewport).
+    let mut out = Vec::new();
+    let code = run(
+        &os(&["ask", &dir_str, "--eval", r#"{"element":"cta","read":"bounds"}"#, "--viewport", "390x844"]),
+        &mut out,
+    );
+    assert_eq!(code, CLEAN, "bounds eval failed: {}", String::from_utf8_lossy(&out));
+    let bounds: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+    assert_eq!(bounds["read"], "bounds");
+    assert!((bounds["width"].as_f64().unwrap() - 200.0).abs() < 0.5, "got {bounds}");
+    assert!((bounds["height"].as_f64().unwrap() - 48.0).abs() < 0.5, "got {bounds}");
+    assert_eq!(bounds["viewport"], serde_json::json!([390.0, 844.0]));
+    assert!((bounds["inside"].as_f64().unwrap() - 1.0).abs() < 1e-4, "got {bounds}");
+
+    // 1b. Partially off-screen box (`margin-left=290`, `width=200` in 390px viewport -> 100/200 = 0.5 inside).
+    let mut clipped_out = Vec::new();
+    let clipped_code = run(
+        &os(&["ask", &dir_str, "--bounds", "clipped", "--viewport", "390x844", "--json"]),
+        &mut clipped_out,
+    );
+    assert_eq!(clipped_code, CLEAN, "clipped bounds failed: {}", String::from_utf8_lossy(&clipped_out));
+    let clipped: serde_json::Value = serde_json::from_slice(&clipped_out).expect("valid json");
+    assert!(
+        (clipped["inside"].as_f64().unwrap() - 0.5).abs() < 0.02,
+        "expected inside ~0.5 for half-clipped box, got {clipped}"
+    );
+
+    // 2. `text.size` via `--eval` (multi-line wrapped text) and `--text-size` shortcut (single-line).
+    let mut wrap_out = Vec::new();
+    let wrap_code = run(
+        &os(&["ask", &dir_str, "--eval", r#"{"text":"wrapped_headline","read":"size"}"#, "--viewport", "390x844"]),
+        &mut wrap_out,
+    );
+    assert_eq!(wrap_code, CLEAN, "wrapped text eval failed: {}", String::from_utf8_lossy(&wrap_out));
+    let wrap: serde_json::Value = serde_json::from_slice(&wrap_out).expect("valid json");
+    assert_eq!(wrap["read"], "text.size");
+    assert!(wrap["width"].as_f64().unwrap() > 20.0, "got {wrap}");
+    assert!(wrap["height"].as_f64().unwrap() > 30.0, "got {wrap}");
+    assert!(wrap["lines"].as_u64().unwrap() >= 3, "expected wrapped lines >= 3, got {wrap}");
+
+    let mut short_out = Vec::new();
+    let short_code = run(
+        &os(&["ask", &dir_str, "--text-size", "short_headline", "--viewport", "390x844", "--json"]),
+        &mut short_out,
+    );
+    assert_eq!(short_code, CLEAN, "short text eval failed: {}", String::from_utf8_lossy(&short_out));
+    let short: serde_json::Value = serde_json::from_slice(&short_out).expect("valid json");
+    assert_eq!(short["lines"].as_u64(), Some(1), "expected single line, got {short}");
+    assert!(short["width"].as_f64().unwrap() > 10.0, "got {short}");
+    assert!(short["height"].as_f64().unwrap() > 10.0, "got {short}");
+
+    // 3. `path.length` via `--eval` (`M 0 0 L 60 0 L 60 40` => exact arc length 100.0).
+    let mut path_out = Vec::new();
+    let path_code = run(
+        &os(&["ask", &dir_str, "--eval", r#"{"path":"route_svg","read":"length"}"#, "--viewport", "390x844"]),
+        &mut path_out,
+    );
+    assert_eq!(path_code, CLEAN, "path length eval failed: {}", String::from_utf8_lossy(&path_out));
+    let path_json: serde_json::Value = serde_json::from_slice(&path_out).expect("valid json");
+    assert_eq!(path_json["read"], "path.length");
+    assert!(
+        (path_json["length"].as_f64().unwrap() - 100.0).abs() < 0.5,
+        "expected exact arc length 100.0, got {path_json}"
+    );
+    assert_eq!(path_json["contours"].as_u64(), Some(1), "got {path_json}");
+
+    // 4. `inputs` for `shader` across `at: [0, 0.5, 1.0]` (evaluates live state + default + advancing shader clock).
+    let mut shader_out = Vec::new();
+    let shader_code = run(
+        &os(&[
+            "ask",
+            &dir_str,
+            "--eval",
+            r#"{"shader":"aurora","read":"inputs","at":[0,0.5,1.0]}"#,
+            "--viewport",
+            "390x844",
+        ]),
+        &mut shader_out,
+    );
+    assert_eq!(shader_code, CLEAN, "shader inputs eval failed: {}", String::from_utf8_lossy(&shader_out));
+    let shader_json: serde_json::Value = serde_json::from_slice(&shader_out).expect("valid json");
+    assert_eq!(shader_json["kind"], "shader");
+    let samples = shader_json["samples"].as_array().expect("samples array");
+    assert_eq!(samples.len(), 3);
+    assert!((samples[0]["time"].as_f64().unwrap() - 0.0).abs() < 1e-3, "got {shader_json}");
+    assert!((samples[1]["time"].as_f64().unwrap() - 0.5).abs() < 0.03, "got {shader_json}");
+    assert!((samples[2]["time"].as_f64().unwrap() - 1.0).abs() < 0.03, "got {shader_json}");
+    assert!((samples[0]["values"]["speed"].as_f64().unwrap() - 1.25).abs() < 1e-4, "got {shader_json}");
+    assert!((samples[0]["values"]["intensity"].as_f64().unwrap() - 0.8).abs() < 1e-4, "default intensity missing: {shader_json}");
+    assert_eq!(samples[0]["values"]["tint"], "#3366ff", "got {shader_json}");
+
+    // 5. `inputs` for `model3d` via `--inputs trophy --at 0,0.5,1.0 --json` (yaw starts at 15, auto-rotate=60 deg/s -> 15, 45, 75).
+    let mut model_out = Vec::new();
+    let model_code = run(
+        &os(&["ask", &dir_str, "--inputs", "trophy", "--at", "0,0.5,1.0", "--json"]),
+        &mut model_out,
+    );
+    assert_eq!(model_code, CLEAN, "model3d inputs eval failed: {}", String::from_utf8_lossy(&model_out));
+    let model_json: serde_json::Value = serde_json::from_slice(&model_out).expect("valid json");
+    assert_eq!(model_json["kind"], "model3d");
+    let msamples = model_json["samples"].as_array().expect("model samples");
+    assert_eq!(msamples.len(), 3);
+    assert!((msamples[0]["values"]["yaw"].as_f64().unwrap() - 15.0).abs() < 0.5, "got {model_json}");
+    assert!((msamples[1]["values"]["yaw"].as_f64().unwrap() - 45.0).abs() < 1.5, "got {model_json}");
+    assert!((msamples[2]["values"]["yaw"].as_f64().unwrap() - 75.0).abs() < 1.5, "got {model_json}");
+
+    // 6. `nux help` mentions `--eval`, `--bounds`, `--text-size`, and `--inputs`.
+    let mut help_out = Vec::new();
+    let help_code = run(&os(&["help"]), &mut help_out);
+    assert_eq!(help_code, CLEAN);
+    let help_text = String::from_utf8(help_out).expect("utf8");
+    assert!(help_text.contains("--eval"), "help missing --eval: {help_text}");
+    assert!(help_text.contains("--bounds"), "help missing --bounds: {help_text}");
+    assert!(help_text.contains("--text-size"), "help missing --text-size: {help_text}");
+    assert!(help_text.contains("--inputs"), "help missing --inputs: {help_text}");
+
+    // 7. Targeting an inner `<path id="route_path">` directly via `--path-length` shortcut works identically.
+    let mut inner_path_out = Vec::new();
+    let inner_path_code = run(
+        &os(&["ask", &dir_str, "--path-length", "route_path", "--json"]),
+        &mut inner_path_out,
+    );
+    assert_eq!(inner_path_code, CLEAN, "inner path-length failed: {}", String::from_utf8_lossy(&inner_path_out));
+    let inner_path_json: serde_json::Value = serde_json::from_slice(&inner_path_out).expect("valid json");
+    assert!((inner_path_json["length"].as_f64().unwrap() - 100.0).abs() < 0.5, "got {inner_path_json}");
+
+    // 8. Missing element ID returns REFUSED with JSON error; invalid --eval JSON returns WRONG.
+    let mut missing_out = Vec::new();
+    let missing_code = run(
+        &os(&["ask", &dir_str, "--bounds", "does_not_exist", "--json"]),
+        &mut missing_out,
+    );
+    assert_eq!(missing_code, REFUSED);
+    let missing_json: serde_json::Value = serde_json::from_slice(&missing_out).expect("valid json");
+    assert!(missing_json["error"].as_str().unwrap_or("").contains("does_not_exist"));
+
+    let mut bad_eval_out = Vec::new();
+    let bad_eval_code = run(
+        &os(&["ask", &dir_str, "--eval", "{not valid json"]),
+        &mut bad_eval_out,
+    );
+    assert_eq!(bad_eval_code, WRONG);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_eval_supports_component_preview_and_animated_bounds() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-eval-standalone-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    fs::write(
+        dir.join("main.pr"),
+        r#"routes nav
+  card "/"
+
+event client opened()
+
+keyframes slide
+  from
+    translate="0 0"
+  to
+    translate="100 0"
+
+component App
+  on opened
+    show
+  action show
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card()
+
+component Card
+  view
+    column width=300 height=200
+      box id="pill" width=80 height=32 animation="slide 1s linear"
+        text "Ready" id="label"
+"#,
+    )
+    .expect("write main.pr");
+
+    let dir_str = dir.to_string_lossy().into_owned();
+    let mut out = Vec::new();
+    let code = run(
+        &os(&[
+            "ask",
+            &dir_str,
+            "--eval",
+            r#"{"element":"pill","read":"bounds","at":[0,0.5],"component":"Card"}"#,
+            "--viewport",
+            "300x200",
+        ]),
+        &mut out,
+    );
+    assert_eq!(code, CLEAN, "component preview eval failed: {}", String::from_utf8_lossy(&out));
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+    let samples = parsed["samples"].as_array().expect("samples");
+    assert_eq!(samples.len(), 2);
+    let x0 = samples[0]["x"].as_f64().unwrap();
+    let x1 = samples[1]["x"].as_f64().unwrap();
+    assert!((x0 - 0.0).abs() < 1.0, "expected x0 ~0, got {parsed}");
+    assert!((x1 - 50.0).abs() < 4.0, "expected x1 ~50 at t=0.5s, got {parsed}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_eval_advances_tasks_mounts_before_clock_skips_server_entries_clamps_uniforms_and_dedupes_svg_paint() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-eval-regressions-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("shaders")).expect("mkdir");
+
+    // Shader with a ranged input (`clamped_in`) and an unbound field with no explicit default (`bare_in`).
+    fs::write(
+        dir.join("shaders/check.wgsl"),
+        r#"struct Inputs {
+  /// default=0.5 range=0..1
+  clamped_in: f32,
+  bare_in: f32,
+}
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.clamped_in, input.bare_in, fract(nux.time), 1.0);
+}
+"#,
+    )
+    .expect("write shader");
+
+    // Experience with:
+    // - A server entry listed BEFORE the client entry (default must pick client; explicit server must explain clearly)
+    // - A delayed task (100ms) that resizes `growing_box` from 40 to 80 points
+    // - A shader with out-of-range state value (2.0 -> clamped to 1.0) and an unbound `bare_in` (default 0.0)
+    // - Two identical closed SVG paths: one plain fill+stroke, one fill + `stroke-dasharray="10 10"`
+    fs::write(
+        dir.join("main.pr"),
+        r##"use shader from "nux/graphics"
+
+routes nav
+  home "/"
+
+event server webhook_fired()
+event client app_opened()
+
+component App
+  state box_w = 40
+
+  on webhook_fired
+    noop
+
+  on app_opened
+    show
+
+  task grow_later  when box_w == 40
+    after(100ms, widen)
+
+  action noop
+    exit
+
+  action show
+    nav = push(nav, path("home"))
+
+  action widen
+    box_w = 80
+
+  view
+    for e in stack(nav) key=e.id
+      Home(box_w=box_w)
+
+component Home
+  props
+    box_w: number
+  state raw_level = 2.0
+
+  view
+    column width=300 height=400 gap=8
+      box id="growing_box" width=box_w height=24
+      shader "shaders/check.wgsl" id="fx" width=100 height=40 clamped_in=raw_level
+      svg id="solid_svg" viewBox="0 0 100 60" width=100 height=60
+        path id="solid_path" d="M 10 10 L 70 10 L 70 36 L 10 36 Z" fill="#334155" stroke="#ffffff" stroke-width=2
+      svg id="dashed_svg" viewBox="0 0 100 60" width=100 height=60
+        path id="dashed_path" d="M 10 10 L 70 10 L 70 36 L 10 36 Z" fill="#334155" stroke="#ffffff" stroke-width=2 stroke-dasharray="10 10"
+"##,
+    )
+    .expect("write main.pr");
+
+    let dir_str = dir.to_string_lossy().into_owned();
+
+    // 1. Default start skips server entry (`webhook_fired`) and runs `app_opened`;
+    //    delayed 100ms task updates `growing_box` width from 40 (at 0s) to 80 (at 1s).
+    let mut task_out = Vec::new();
+    let task_code = run(
+        &os(&["ask", &dir_str, "--bounds", "growing_box", "--at", "0,1", "--json"]),
+        &mut task_out,
+    );
+    assert_eq!(task_code, CLEAN, "task eval failed: {}", String::from_utf8_lossy(&task_out));
+    let task_json: serde_json::Value = serde_json::from_slice(&task_out).expect("valid json");
+    let tsamples = task_json["samples"].as_array().expect("samples");
+    assert_eq!(tsamples.len(), 2);
+    assert!((tsamples[0]["width"].as_f64().unwrap() - 40.0).abs() < 0.5, "at t=0 expected 40, got {task_json}");
+    assert!((tsamples[1]["width"].as_f64().unwrap() - 80.0).abs() < 0.5, "at t=1 expected 80 after 100ms task, got {task_json}");
+
+    // 2. Explicit server event gives a clear diagnostic (never raw `OtherSide`).
+    let mut srv_out = Vec::new();
+    let srv_code = run(
+        &os(&[
+            "ask",
+            &dir_str,
+            "--eval",
+            r#"{"element":"growing_box","read":"bounds","event":"webhook_fired"}"#,
+            "--json",
+        ]),
+        &mut srv_out,
+    );
+    assert_eq!(srv_code, REFUSED);
+    let srv_text = String::from_utf8(srv_out).expect("utf8");
+    assert!(srv_text.contains("server"), "expected clear server diagnostic, got: {srv_text}");
+    assert!(!srv_text.contains("OtherSide"), "raw OtherSide leaked: {srv_text}");
+
+    // 3. Positive first timestamp (`--at 0.01`) matches `--at 0,0.01` because initial writes mount at t=0 first,
+    //    AND `--inputs` reports packed/clamped uniform values (`clamped_in == 1.0`, `bare_in == 0.0`).
+    let mut single_t_out = Vec::new();
+    let single_t_code = run(
+        &os(&["ask", &dir_str, "--inputs", "fx", "--at", "0.01", "--json"]),
+        &mut single_t_out,
+    );
+    assert_eq!(single_t_code, CLEAN, "single --at 0.01 failed: {}", String::from_utf8_lossy(&single_t_out));
+    let single_t_json: serde_json::Value = serde_json::from_slice(&single_t_out).expect("valid json");
+
+    let mut dual_t_out = Vec::new();
+    let dual_t_code = run(
+        &os(&["ask", &dir_str, "--inputs", "fx", "--at", "0,0.01", "--json"]),
+        &mut dual_t_out,
+    );
+    assert_eq!(dual_t_code, CLEAN, "dual --at 0,0.01 failed: {}", String::from_utf8_lossy(&dual_t_out));
+    let dual_t_json: serde_json::Value = serde_json::from_slice(&dual_t_out).expect("valid json");
+
+    let t_single = single_t_json["time"].as_f64().unwrap();
+    let t_dual_1 = dual_t_json["samples"][1]["time"].as_f64().unwrap();
+    assert!((t_single - 0.01).abs() < 1e-4, "expected time ~0.01 for --at 0.01, got {single_t_json}");
+    assert!((t_single - t_dual_1).abs() < 1e-4, "time mismatch between --at 0.01 ({t_single}) and --at 0,0.01 ({t_dual_1})");
+    assert!((single_t_json["values"]["clamped_in"].as_f64().unwrap() - 1.0).abs() < 1e-5, "expected clamped_in == 1.0, got {single_t_json}");
+    assert!((single_t_json["values"]["bare_in"].as_f64().unwrap() - 0.0).abs() < 1e-5, "expected unbound bare_in == 0.0, got {single_t_json}");
+
+    // 4. `path.length` measures a logical SVG path once even when fill + `stroke-dasharray` splits paint shapes.
+    let mut solid_out = Vec::new();
+    let solid_code = run(
+        &os(&["ask", &dir_str, "--path-length", "solid_path", "--json"]),
+        &mut solid_out,
+    );
+    assert_eq!(solid_code, CLEAN, "solid path-length failed: {}", String::from_utf8_lossy(&solid_out));
+    let solid_json: serde_json::Value = serde_json::from_slice(&solid_out).expect("valid json");
+
+    let mut dashed_out = Vec::new();
+    let dashed_code = run(
+        &os(&["ask", &dir_str, "--path-length", "dashed_path", "--json"]),
+        &mut dashed_out,
+    );
+    assert_eq!(dashed_code, CLEAN, "dashed path-length failed: {}", String::from_utf8_lossy(&dashed_out));
+    let dashed_json: serde_json::Value = serde_json::from_slice(&dashed_out).expect("valid json");
+
+    let solid_len = solid_json["length"].as_f64().unwrap();
+    let dashed_len = dashed_json["length"].as_f64().unwrap();
+    assert!((solid_len - 172.0).abs() < 1.0, "expected perimeter ~172, got {solid_json}");
+    assert!((dashed_len - solid_len).abs() < 0.5, "dashed path length {dashed_len} diverged from solid {solid_len}: {dashed_json}");
+    assert_eq!(solid_json["contours"].as_u64(), Some(1));
+    assert_eq!(dashed_json["contours"].as_u64(), Some(1), "dashed stroke must not inflate contour count: {dashed_json}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_delivers_scene3d_events_and_reports_effective_owes_time() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-scene3d-events-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("scripts")).expect("mkdir scripts");
+    fs::create_dir_all(dir.join("shaders")).expect("mkdir shaders");
+    fs::write(
+        dir.join("shaders/glow.wgsl"),
+        r#"
+struct Inputs {
+    /// default=0.5 range=0..1
+    strength: f32,
+}
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(nux_layer, nux_sampler, in.uv) * vec4<f32>(1.0 + input.strength * 0.01, 1.0, 1.0, 1.0);
+}
+"#,
+    )
+    .expect("write glow.wgsl");
+    fs::write(
+        dir.join("scripts/ready.luau"),
+        r#"
+type Inputs = {
+    entityCount: Input<number>,
+}
+type Events = {
+    ready: Event<number>,
+    armWake: Event,
+}
+return function(scene: Scene3D<Inputs, Events>)
+    local armed = false
+    return {
+        update = function(self: Inputs)
+            scene:emit("ready", 2.5)
+        end,
+        advance = function(self: Inputs, dt: number): boolean
+            if not armed and dt > 0 then
+                armed = true
+                scene:emit("armWake")
+            end
+            return true
+        end,
+    }
+end
+"#,
+    )
+    .expect("write ready.luau");
+    fs::write(
+        dir.join("main.pr"),
+        r##"
+use scene3d, shader-effect from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state exp = 1.0
+  state bar_w = 40
+  state wake_armed = false
+  state wake_exp = 1.0
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action on_ready(val: number)
+    exp = val
+    bar_w = 180
+
+  action arm_wake
+    wake_armed = true
+
+  task wake_later  when wake_armed
+    after(1s, bump_wake)
+
+  action bump_wake
+    wake_exp = 3.25
+
+  view
+    for e in stack(nav) key=e.id
+      Home(exp=exp, bar_w=bar_w, wake_exp=wake_exp, on_ready=on_ready, arm_wake=arm_wake)
+
+component Home
+  props
+    exp: number
+    bar_w: number
+    wake_exp: number
+    on_ready: action(number)
+    arm_wake: action
+
+  view
+    column width=300 height=500 gap=8
+      box id="bar" width=bar_w height=20
+      scene3d "scripts/ready.luau" id="arena" width=200 height=200 paused=true exposure=exp entityCount=42 ready=on_ready armWake=arm_wake
+        shader-effect "shaders/glow.wgsl" id="arena_glow" strength=0.5
+      scene3d "scripts/ready.luau" id="ticker" width=200 height=200 exposure=wake_exp entityCount=7 ready=on_ready armWake=arm_wake
+"##,
+    )
+    .expect("write main.pr");
+
+    let dir_str = dir.to_string_lossy().into_owned();
+
+    // 1. `--inputs arena` resolves to `kind: "scene3d"` (not nested `shader-effect`), keeps
+    //    authored `entityCount=42` under `values` distinct from `diagnostics.entityCount=0`,
+    //    and observes post-event `exposure=2.5` and effective `owesTime=false` while paused.
+    let mut in_out = Vec::new();
+    let in_code = run(&os(&["ask", &dir_str, "--inputs", "arena", "--json"]), &mut in_out);
+    assert_eq!(in_code, CLEAN, "scene3d --inputs failed: {}", String::from_utf8_lossy(&in_out));
+    let in_json: serde_json::Value = serde_json::from_slice(&in_out).expect("valid json");
+    assert_eq!(in_json["kind"].as_str(), Some("scene3d"), "nested shader-effect must not shadow scene3d: {in_json}");
+    assert_eq!(in_json["values"]["entityCount"].as_f64(), Some(42.0), "authored input must not be clobbered by diagnostic: {in_json}");
+    assert_eq!(in_json["diagnostics"]["entityCount"].as_u64(), Some(0), "diagnostic entityCount must stay distinct: {in_json}");
+    let exp = in_json["diagnostics"]["exposure"].as_f64().unwrap();
+    assert!((exp - 2.5).abs() < 1e-4, "expected post-event exposure=2.5, got {in_json}");
+    assert_eq!(
+        in_json["diagnostics"]["owesTime"].as_bool(),
+        Some(false),
+        "paused scene3d must report effective owesTime=false: {in_json}"
+    );
+
+    // 2. `--bounds` observes the sibling box width updated by the `ready` event handler (40 -> 180).
+    let mut b_out = Vec::new();
+    let b_code = run(&os(&["ask", &dir_str, "--bounds", "bar", "--json"]), &mut b_out);
+    assert_eq!(b_code, CLEAN, "bar --bounds failed: {}", String::from_utf8_lossy(&b_out));
+    let b_json: serde_json::Value = serde_json::from_slice(&b_out).expect("valid json");
+    let w = b_json["width"].as_f64().unwrap();
+    assert!((w - 180.0).abs() < 0.5, "expected post-event bar width=180, got {b_json}");
+
+    // 3. A wake armed during a nonzero engine substep fires identically for `--at 2` and `--at 0.3,2`.
+    let mut at2_out = Vec::new();
+    let at2_code = run(&os(&["ask", &dir_str, "--inputs", "ticker", "--at", "2", "--json"]), &mut at2_out);
+    assert_eq!(at2_code, CLEAN, "--at 2 failed: {}", String::from_utf8_lossy(&at2_out));
+    let at2_json: serde_json::Value = serde_json::from_slice(&at2_out).expect("valid json");
+    let exp_at2 = at2_json["diagnostics"]["exposure"].as_f64().unwrap();
+    assert!((exp_at2 - 3.25).abs() < 1e-4, "expected wake-updated exposure=3.25 at --at 2, got {at2_json}");
+
+    let mut split_out = Vec::new();
+    let split_code = run(&os(&["ask", &dir_str, "--inputs", "ticker", "--at", "0.3,2", "--json"]), &mut split_out);
+    assert_eq!(split_code, CLEAN, "--at 0.3,2 failed: {}", String::from_utf8_lossy(&split_out));
+    let split_json: serde_json::Value = serde_json::from_slice(&split_out).expect("valid json");
+    let exp_split = split_json["samples"][1]["diagnostics"]["exposure"].as_f64().unwrap();
+    assert!((exp_split - 3.25).abs() < 1e-4, "expected identical wake-updated exposure=3.25 at --at 0.3,2, got {split_json}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_inspects_material3d_wgsl_and_reports_scene3d_luau_script_local_errors() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-material3d-luau-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    // 1. Lit Material3D with `vs_material` and `nux.time`.
+    let dissolve_path = dir.join("dissolve.wgsl");
+    fs::write(
+        &dissolve_path,
+        r#"
+/// @hook material3d alpha=mask double_sided
+@group(1) @binding(1) var noise_tex: texture_2d<f32>;
+
+struct Inputs {
+    /// default=0.0 range=0..1
+    dissolve: f32,
+}
+
+fn vs_material(v: NuxVert3d) -> NuxVert3d {
+    var out = v;
+    out.position.y += sin(nux.time * 2.0) * 0.05;
+    return out;
+}
+
+fn fs_material(in: NuxFrag3d) -> NuxMaterialOut {
+    var mat = nux_pbr_default(in);
+    let n = textureSample(noise_tex, noise_tex_sampler, in.uv).r;
+    mat.alpha = select(0.0, 1.0, n > input.dissolve);
+    return mat;
+}
+"#,
+    )
+    .expect("write dissolve.wgsl");
+
+    let mut d_json_out = Vec::new();
+    let d_code = run(&os(&["ask", &dissolve_path.to_string_lossy(), "--json"]), &mut d_json_out);
+    assert_eq!(d_code, CLEAN, "dissolve ask failed: {}", String::from_utf8_lossy(&d_json_out));
+    let d_json: serde_json::Value = serde_json::from_slice(&d_json_out).expect("valid dissolve json");
+    assert_eq!(d_json["hook"], "material3d");
+    assert_eq!(d_json["entries"]["material3d"], true);
+    assert_eq!(d_json["entries"]["material3dVertex"], true);
+    assert_eq!(d_json["hasVertexHook"], true);
+    assert_eq!(d_json["unlit"], false);
+    assert_eq!(d_json["readsTime"], true);
+    assert_eq!(d_json["reads"]["time"], true);
+
+    let mut d_text_out = Vec::new();
+    let d_text_code = run(&os(&["ask", &dissolve_path.to_string_lossy()]), &mut d_text_out);
+    assert_eq!(d_text_code, CLEAN);
+    let d_text = String::from_utf8(d_text_out).expect("utf8");
+    assert!(d_text.contains("hook=material3d"), "got:\n{d_text}");
+    assert!(d_text.contains("material3d=true"), "got:\n{d_text}");
+    assert!(d_text.contains("material3d_vertex=true"), "got:\n{d_text}");
+    assert!(d_text.contains("has_vertex_hook=true unlit=false"), "got:\n{d_text}");
+    assert!(d_text.contains("time=true"), "got:\n{d_text}");
+
+    // 2. Unlit Material3D without `vs_material`, reading `in.time`.
+    let holo_path = dir.join("holo.wgsl");
+    fs::write(
+        &holo_path,
+        r#"
+/// @hook material3d alpha=blend
+fn fs_material(in: NuxFrag3d) -> NuxMaterialOut {
+    let pulse = 0.5 + 0.5 * sin(in.time * 3.0);
+    return nux_unlit(vec3<f32>(0.2, pulse, 1.0), 0.9);
+}
+"#,
+    )
+    .expect("write holo.wgsl");
+
+    let mut h_json_out = Vec::new();
+    let h_code = run(&os(&["ask", &holo_path.to_string_lossy(), "--json"]), &mut h_json_out);
+    assert_eq!(h_code, CLEAN);
+    let h_json: serde_json::Value = serde_json::from_slice(&h_json_out).expect("valid holo json");
+    assert_eq!(h_json["hook"], "material3d");
+    assert_eq!(h_json["entries"]["material3d"], true);
+    assert_eq!(h_json["entries"]["material3dVertex"], false);
+    assert_eq!(h_json["hasVertexHook"], false);
+    assert_eq!(h_json["unlit"], true);
+    assert_eq!(h_json["readsTime"], true);
+
+    // 3. Static lit Material3D (no vertex hook, not unlit, no time read).
+    let static_path = dir.join("static_pbr.wgsl");
+    fs::write(
+        &static_path,
+        r#"
+/// @hook material3d
+fn fs_material(in: NuxFrag3d) -> NuxMaterialOut {
+    return nux_pbr_default(in);
+}
+"#,
+    )
+    .expect("write static_pbr.wgsl");
+
+    let mut s_json_out = Vec::new();
+    let s_code = run(&os(&["ask", &static_path.to_string_lossy(), "--json"]), &mut s_json_out);
+    assert_eq!(s_code, CLEAN);
+    let s_json: serde_json::Value = serde_json::from_slice(&s_json_out).expect("valid static json");
+    assert_eq!(s_json["hook"], "material3d");
+    assert_eq!(s_json["hasVertexHook"], false);
+    assert_eq!(s_json["unlit"], false);
+    assert_eq!(s_json["readsTime"], false);
+
+    // 4. Standalone `.luau` inspection reports script-local undeclared emits and computed `scene:audio(...)`
+    // while cleanly cataloging literal `scene:audio("...")` asset dependencies.
+    let bad_luau = dir.join("bad_scene.luau");
+    fs::write(
+        &bad_luau,
+        r#"
+type Inputs = { speed: Input<number> }
+type Events = { ready: Event }
+return function(scene: Scene3D<Inputs, Events>)
+    local sfx = scene:audio("audio/hit.wav")
+    local dyn_path = "audio/dyn.wav"
+    local bad = scene:audio(dyn_path)
+    scene:emit("nope")
+    return {}
+end
+"#,
+    )
+    .expect("write bad_scene.luau");
+
+    let mut bad_luau_out = Vec::new();
+    let bad_luau_code = run(&os(&["ask", &bad_luau.to_string_lossy(), "--json"]), &mut bad_luau_out);
+    assert_eq!(
+        bad_luau_code,
+        REFUSED,
+        "standalone luau ask must refuse undeclared emit and computed scene:audio: {}",
+        String::from_utf8_lossy(&bad_luau_out)
+    );
+    let bad_luau_json: serde_json::Value = serde_json::from_slice(&bad_luau_out).expect("valid luau json");
+    assert_eq!(bad_luau_json["protocol"], "scene3d");
+    assert_eq!(bad_luau_json["audio"], serde_json::json!(["audio/hit.wav"]));
+    let problems = bad_luau_json["problems"].as_array().expect("problems array");
+    assert!(
+        problems.iter().any(|p| p["message"].as_str().unwrap_or("").contains(":audio(...)")),
+        "missing computed :audio(...) problem: {bad_luau_json}"
+    );
+    assert!(
+        problems.iter().any(|p| p["message"].as_str().unwrap_or("").contains("nope")),
+        "missing undeclared emit problem: {bad_luau_json}"
+    );
+
+    // 5. Standalone `.luau` inspection discovers helper-loaded and emit-nested assets cleanly.
+    let helper_luau = dir.join("helper_scene.luau");
+    fs::write(
+        &helper_luau,
+        r#"
+type Events = { ready: Event<boolean> }
+local function load(s)
+    return s:material("shaders/holo.wgsl")
+end
+return function(scene: Scene3D<{}, Events>)
+    local _mat = load(scene)
+    scene:emit("ready", scene:model("models/arena.glb") ~= nil)
+    return {}
+end
+"#,
+    )
+    .expect("write helper_scene.luau");
+
+    let mut helper_out = Vec::new();
+    let helper_code = run(&os(&["ask", &helper_luau.to_string_lossy(), "--json"]), &mut helper_out);
+    assert_eq!(helper_code, CLEAN, "helper luau ask failed: {}", String::from_utf8_lossy(&helper_out));
+    let helper_json: serde_json::Value = serde_json::from_slice(&helper_out).expect("valid helper json");
+    assert_eq!(helper_json["protocol"], "scene3d");
+    assert_eq!(helper_json["materials"], serde_json::json!(["shaders/holo.wgsl"]));
+    assert_eq!(helper_json["models"], serde_json::json!(["models/arena.glb"]));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_eval_supports_multi_bounds_preferences_and_scene3d_interaction_steps() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-scene3d-steps-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("scripts")).expect("mkdir scripts");
+    fs::create_dir_all(dir.join("audio")).expect("mkdir audio");
+
+    // Minimal valid PCM WAV header + 4 samples so asset bundling accepts audio/chime.wav.
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36u32 + 8).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&44100u32.to_le_bytes());
+    wav.extend_from_slice(&88200u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&8u32.to_le_bytes());
+    wav.extend_from_slice(&[0u8; 8]);
+    fs::write(dir.join("audio/chime.wav"), &wav).expect("write wav");
+
+    fs::write(
+        dir.join("scripts/stage.luau"),
+        r#"
+type Inputs = {
+    tilt: Input<number>,
+    accent: Input<Color>,
+    wave: Input<Trigger>,
+}
+
+type Events = {
+    tapped: Event<number>,
+}
+
+return function(scene: Scene3D<Inputs, Events>)
+    local chime = scene:audio("audio/chime.wav")
+    local orb = scene:spawn(Mesh3D.sphere(0.8, 24, 16), {
+        position = vector.create(0, 0, 0),
+        tag = "orb",
+    })
+    scene.camera:setPosition(vector.create(0, 0, 4))
+    scene.camera:lookAt(vector.create(0, 0, 0))
+    scene.camera:perspective(45, 0.1, 20)
+
+    local angle = 0
+    return {
+        tilt = 0,
+        accent = 0xff112233,
+        update = function(self: Inputs)
+            orb:setRotation(vector.create(self.tilt, angle, 0))
+        end,
+        wave = function(self: Inputs)
+            chime:play({ volume = 0.75, pitch = 1.1 })
+        end,
+        advance = function(self: Inputs, dt: number): boolean
+            if scene.reducedMotion then
+                return false
+            end
+            angle += dt
+            orb:setRotation(vector.create(self.tilt, angle, 0))
+            return true
+        end,
+        pointerDown = function(self: Inputs, ev: PointerEvent)
+            local ray = scene.camera:screenToRay(ev.x, ev.y)
+            local hit = scene:raycast(ray.origin, ray.dir, 20)
+            if hit.hit and hit.tag == "orb" then
+                chime:play({ volume = 0.85 })
+                scene:emit("tapped", 1)
+                ev:consume()
+            end
+        end,
+    }
+end
+"#,
+    )
+    .expect("write stage.luau");
+
+    fs::write(
+        dir.join("main.pr"),
+        r##"
+use scene3d from "nux/graphics"
+
+theme
+  accent = "light-dark(#ff6600, #33ccff)"
+
+routes nav
+  stage "/"
+
+event client opened()
+
+component App
+  state taps = 0
+  state tilt = 0
+  state wave_seq = 0
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("stage"))
+
+  action add_taps(n: number)
+    taps = taps + n
+
+  action do_wave
+    wave_seq = wave_seq + 1
+
+  action toggle_pose
+    tilt = tilt == 0 ? 0.65 : 0
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Stage(
+        taps=taps,
+        tilt=tilt,
+        wave_seq=wave_seq,
+        add_taps=add_taps,
+        do_wave=do_wave,
+        toggle_pose=toggle_pose,
+        close=close
+      )
+
+component Stage
+  props
+    taps: number
+    tilt: number
+    wave_seq: number
+    add_taps: action(number)
+    do_wave: action
+    toggle_pose: action
+    close: action
+
+  view
+    column id="page" width="100%" height="100%" padding=20 gap=12 align-items="center"
+      text `High-fives: ${taps}` id="taps_label"
+      scene3d "scripts/stage.luau" id="stage" width=320 height=240 reduce-motion="notify" tilt=tilt accent="accent" wave=wave_seq tapped=add_taps
+      row gap=8
+        button id="wave" width=90 height=44 press=do_wave
+          text "Wave"
+        button id="pose" width=110 height=44 press=toggle_pose
+          text (tilt == 0 ? "Tilt Arm" : "Reset Arm")
+        button id="close" width=90 height=44 press=close
+          text "Done"
+"##,
+    )
+    .expect("write main.pr");
+
+    let dir_str = dir.to_string_lossy().into_owned();
+
+    // 1. Multi-ID `--bounds` and wildcard `--bounds *` work in one pass.
+    let mut multi_out = Vec::new();
+    let multi_code = run(
+        &os(&["ask", &dir_str, "--bounds", "stage,taps_label,wave,pose,close", "--viewport", "390x844", "--json"]),
+        &mut multi_out,
+    );
+    assert_eq!(multi_code, CLEAN, "multi --bounds failed: {}", String::from_utf8_lossy(&multi_out));
+    let multi_json: serde_json::Value = serde_json::from_slice(&multi_out).expect("valid multi json");
+    assert_eq!(
+        multi_json["targets"],
+        serde_json::json!(["stage", "taps_label", "wave", "pose", "close"])
+    );
+    assert_eq!(multi_json["bounds"]["stage"]["width"].as_f64(), Some(320.0));
+    assert_eq!(multi_json["bounds"]["stage"]["height"].as_f64(), Some(240.0));
+    assert_eq!(multi_json["bounds"]["close"]["inside"].as_f64(), Some(1.0));
+
+    let mut all_out = Vec::new();
+    let all_code = run(
+        &os(&["ask", &dir_str, "--bounds", "*", "--viewport", "390x844", "--json"]),
+        &mut all_out,
+    );
+    assert_eq!(all_code, CLEAN, "wildcard --bounds failed: {}", String::from_utf8_lossy(&all_out));
+    let all_json: serde_json::Value = serde_json::from_slice(&all_out).expect("valid wildcard json");
+    assert!(all_json["bounds"]["stage"].is_object(), "wildcard missing stage: {all_json}");
+    assert!(all_json["bounds"]["wave"].is_object(), "wildcard missing wave: {all_json}");
+
+    // 2. `--eval` accepts `target` alias + `prefersReducedMotion` + `prefersColorScheme`.
+    let pref_query = r#"{"target":"stage","read":"inputs","at":[0,0.2],"prefersReducedMotion":true,"prefersColorScheme":"dark"}"#;
+    let mut pref_out = Vec::new();
+    let pref_code = run(
+        &os(&["ask", &dir_str, "--eval", pref_query, "--viewport", "390x844", "--json"]),
+        &mut pref_out,
+    );
+    assert_eq!(pref_code, CLEAN, "pref --eval failed: {}", String::from_utf8_lossy(&pref_out));
+    let pref_json: serde_json::Value = serde_json::from_slice(&pref_out).expect("valid pref json");
+    assert_eq!(pref_json["samples"][0]["values"]["accent"].as_str(), Some("#33ccff"));
+    assert_eq!(pref_json["samples"][1]["diagnostics"]["owesTime"].as_bool(), Some(false));
+
+    // 3. Interactive `steps`: raycast hit + raycast miss + button taps + live env toggle + close.
+    let steps_query = r##"{
+        "scene3d": "stage",
+        "read": "inputs",
+        "readTexts": ["taps_label", "pose"],
+        "steps": [
+            {"tap": "stage", "local": [160, 120]},
+            {"tap": "stage", "local": [6, 6]},
+            {"tap": "wave"},
+            {"tap": "pose"},
+            {"prefersReducedMotion": true, "prefersColorScheme": "dark"},
+            {"wait": 0.1}
+        ]
+    }"##;
+    let mut steps_out = Vec::new();
+    let steps_code = run(
+        &os(&["ask", &dir_str, "--eval", steps_query, "--viewport", "390x844", "--json"]),
+        &mut steps_out,
+    );
+    assert_eq!(steps_code, CLEAN, "steps --eval failed: {}", String::from_utf8_lossy(&steps_out));
+    let steps_json: serde_json::Value = serde_json::from_slice(&steps_out).expect("valid steps json");
+    let sr = steps_json["stepResults"].as_array().expect("stepResults array");
+    assert_eq!(sr.len(), 6, "unexpected stepResults: {steps_json}");
+
+    // Step 0: center tap hits the sphere, consumes gesture, emits tapped(1), plays chime, updates HUD text.
+    assert_eq!(sr[0]["consumed"].as_bool(), Some(true), "step 0 must consume: {}", sr[0]);
+    assert_eq!(sr[0]["events"], serde_json::json!([{"name": "tapped", "payload": 1.0}]));
+    assert_eq!(sr[0]["audio"][0]["path"].as_str(), Some("audio/chime.wav"));
+    assert_eq!(sr[0]["audio"][0]["action"].as_str(), Some("play"));
+    assert_eq!(sr[0]["texts"]["taps_label"].as_str(), Some("High-fives: 1"));
+
+    // Step 1: corner tap misses the sphere, does not consume, emits nothing, HUD unchanged.
+    assert_eq!(sr[1]["consumed"].as_bool(), Some(false), "step 1 must not consume: {}", sr[1]);
+    assert_eq!(sr[1]["events"], serde_json::json!([]));
+    assert_eq!(sr[1]["audio"], serde_json::json!([]));
+    assert_eq!(sr[1]["texts"]["taps_label"].as_str(), Some("High-fives: 1"));
+
+    // Step 2: tapping `wave` button triggers `do_wave` -> `wave` trigger -> plays audio/chime.wav.
+    assert_eq!(sr[2]["audio"][0]["path"].as_str(), Some("audio/chime.wav"), "wave step audio: {}", sr[2]);
+
+    // Step 3: tapping `pose` button toggles `tilt` to 0.65 and label to "Reset Arm".
+    assert_eq!(sr[3]["texts"]["pose"].as_str(), Some("Reset Arm"), "pose step text: {}", sr[3]);
+
+    // Post-steps sample reflects dark accent, tilt=0.65, wave=1, and reduced-motion owesTime=false.
+    assert_eq!(steps_json["values"]["accent"].as_str(), Some("#33ccff"), "dark accent: {steps_json}");
+    let tilt_val = steps_json["values"]["tilt"].as_f64().expect("tilt f64");
+    assert!((tilt_val - 0.65).abs() < 1e-4, "tilt value: {steps_json}");
+    assert_eq!(steps_json["values"]["wave"].as_u64(), Some(1), "wave trigger count: {steps_json}");
+    assert_eq!(steps_json["diagnostics"]["owesTime"].as_bool(), Some(false), "reduced-motion sleep: {steps_json}");
+    assert_eq!(steps_json["texts"]["taps_label"].as_str(), Some("High-fives: 1"));
+    assert_eq!(steps_json["ended"].as_bool(), Some(false));
+
+    // 4. Tapping `close` button ends the Experience cleanly.
+    let close_query = r#"{"id":"stage","read":"bounds","steps":[{"tap":"close"}]}"#;
+    let mut close_out = Vec::new();
+    let close_code = run(
+        &os(&["ask", &dir_str, "--eval", close_query, "--viewport", "390x844", "--json"]),
+        &mut close_out,
+    );
+    assert_eq!(close_code, CLEAN, "close --eval failed: {}", String::from_utf8_lossy(&close_out));
+    let close_json: serde_json::Value = serde_json::from_slice(&close_out).expect("valid close json");
+    assert_eq!(close_json["ended"].as_bool(), Some(true), "expected ended=true: {close_json}");
+    assert_eq!(
+        close_json["stepResults"][0]["ended"].as_bool(),
+        Some(true),
+        "expected stepResults[0].ended=true: {close_json}"
+    );
+
+    // 5. Validation errors: multi-target on non-bounds read and bad prefersColorScheme are rejected.
+    let mut bad_multi = Vec::new();
+    let bad_multi_code = run(
+        &os(&["ask", &dir_str, "--eval", r#"{"targets":["stage","wave"],"read":"inputs"}"#, "--json"]),
+        &mut bad_multi,
+    );
+    assert_eq!(bad_multi_code, WRONG);
+
+    let mut bad_scheme = Vec::new();
+    let bad_scheme_code = run(
+        &os(&["ask", &dir_str, "--eval", r#"{"id":"stage","read":"inputs","prefersColorScheme":"sepia"}"#, "--json"]),
+        &mut bad_scheme,
+    );
+    assert_eq!(bad_scheme_code, WRONG);
+
+    let _ = fs::remove_dir_all(&dir);
+}

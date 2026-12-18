@@ -1,0 +1,13 @@
+== 624 permission-read-on-device (main.pr)
+
+main.pr:40:30 shape.unknown_field
+  40 |   derive can_notify = device.notifications == "granted"
+     |                              ^^^^^^^^^^^^^
+  `Device` has no field `notifications`; the fields of `Device` are `onLine`, `prefersReducedMotion` and `platform`
+  fix: Use a field the shape declares, or add the field to the shape.
+  nux/app.pr:1:7 `Device` is declared here
+
+shape.unknown_field: A shape has only the fields it declares, whether its value is written out, `Plan(name="Pro")`, or read, `plan.name`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain shape.unknown_field` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 851 preview-in-test-file (main.test.pr)
+
+main.test.pr:251:1 preview.test_file
+  251 | preview "Checked"
+      | ^^^^^^^^^^^^^^^^^
+  `main.test.pr` is a test file: a test file holds tests, not a `preview`
+  fix: Move the `preview` to the file that declares its component.
+
+preview.test_file: A test file holds tests, never previews: a `preview` is written at the top of the file that declares its component.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain preview.test_file` shows a program refused with that id and the same program corrected.

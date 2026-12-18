@@ -1,0 +1,12 @@
+== 043 not-equals-lua (paywall.pr)
+
+paywall.pr:85:34 foreign.tilde_equals
+  85 |           button class=(selected ~= "monthly" ? CardOn : Card) press=select("annual") id="annual"
+     |                                  ^^
+  Nux has no `~=`; `!=` asks whether two values differ
+  write: button class=(selected != "monthly" ? CardOn : Card) press=select("annual") id="annual"
+
+foreign.tilde_equals: `!=` asks whether two values of one type differ, and `==` whether they are the same.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.tilde_equals` shows a program refused with that id and the same program corrected.

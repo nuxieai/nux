@@ -1,0 +1,13 @@
+== 767 question-dot-on-plain-value (main.pr)
+
+main.pr:59:10 option.question_dot
+  59 |       if annual_product?.owned or monthly_product.owned
+     |          ^^^^^^^^^^^^^^^^^^^^^
+  `?.` is not read, and `annual_product` is never `none`: read its field with `.`
+  write: if annual_product.owned or monthly_product.owned
+  fix: Write `annual_product.owned` in place of `annual_product?.owned`: `annual_product` is never `none`.
+
+option.question_dot: A field of an `option<T>` is read inside a `match`, in `case some(x)`, where `x` is the value it holds: `match who { case some(who) => who.plan, case none => "free" }`. `?.` is not read.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain option.question_dot` shows a program refused with that id and the same program corrected.

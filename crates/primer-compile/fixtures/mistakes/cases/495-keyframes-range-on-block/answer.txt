@@ -1,0 +1,18 @@
+== 495 keyframes-range-on-block (done.pr)
+
+done.pr:1:18 keyframes.range
+  1 | keyframes arrive from=600ms to=900ms
+    |                  ^^^^
+  `from=` is not written on a `keyframes` line: it goes on a heading, the quoted `id` of the element drawn only for a stretch of the block, as `"badge" from=400ms to=900ms`
+  fix: Write `from=` and `to=` on the element's heading, within the block and as its frames are, `from` first, and key `visibility` only between them.
+
+done.pr:1:29 keyframes.range
+  1 | keyframes arrive from=600ms to=900ms
+    |                             ^^
+  `to=` is not written on a `keyframes` line: it goes on a heading, the quoted `id` of the element drawn only for a stretch of the block, as `"badge" from=400ms to=900ms`
+  fix: Write `from=` and `to=` on the element's heading, within the block and as its frames are, `from` first, and key `visibility` only between them.
+
+keyframes.range: A heading's `from=` and `to=` give the stretch of the block its element is drawn in; outside it the element keeps its place and is not drawn or tapped. Each is written as the block's frames are, within the block, `from` before `to`, and a frame keys `visibility` only inside it.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain keyframes.range` shows a program refused with that id and the same program corrected.

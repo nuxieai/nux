@@ -1,0 +1,15 @@
+keyframes swell
+  from d="M12 4 C16 4 20 8 20 12 C20 16 16 20 12 20 C8 20 4 16 4 12 C4 8 8 4 12 4 Z"
+  to d="M12 2 C18 3 22 7 21 12 C20 18 16 22 12 21 C7 20 3 17 3 12 C3 6 7 2 12 2 Z"
+
+component Done
+  props
+    close: action
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      svg viewBox="0 0 24 24" width=48
+        circle cx=12 cy=12 r=8 fill=#16a34a animation="swell 2s ease-in-out infinite alternate"
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

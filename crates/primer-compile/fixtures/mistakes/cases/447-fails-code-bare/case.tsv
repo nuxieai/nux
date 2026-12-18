@@ -1,0 +1,1 @@
+447	fails-code-bare	main.test	Swift, Kotlin	A test that has the purchase fail when offline, the code written bare, `purchase fails offline`, as an error case is named.	refused	value.unquoted	76:18	76:25

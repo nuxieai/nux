@@ -1,0 +1,12 @@
+== 353 offer-nested-never-opened (main.pr)
+
+main.pr:11:5 routes.nesting_unused
+  11 |     offer "/paywall/offer"
+     |     ^^^^^^^^^^^^^^^^^^^^^^
+  A row is nested, and nothing calls `open`. Nesting only says what `open` puts beneath a page.
+  fix: Call `open(nav, path("offer"))` where the page should arrive with the ones beneath it, or write the row at the depth of the others.
+
+routes.nesting_unused: A row is nested, and nothing calls `open`. Nesting only says what `open` puts beneath a page.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain routes.nesting_unused` shows a program refused with that id and the same program corrected.

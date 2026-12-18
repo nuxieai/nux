@@ -1,0 +1,12 @@
+== 063 method-call-length (paywall.pr)
+
+paywall.pr:100:14 type.mismatch
+  100 |           if plans.length == 0
+      |              ^^^^^^^^^^^^
+  a `Choice[]` has no fields
+  fix: Read an item of `plans` with `first(plans)` or `plans.at(i)`, each `none` past the end: `first(plans) == none` asks whether it is empty.
+
+type.mismatch: Every value has one type, and stands only where that type is taken: a `T` where a `T` is wanted; where an `option<T>` is wanted, write `some(…)` or `none`. Numbers, text, booleans, enum values, shapes and actions never stand for one another, and nothing turns one into another on its own: an element's content is a `string`, and a number shows in a template, `` `${count}` ``.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain type.mismatch` shows a program refused with that id and the same program corrected.

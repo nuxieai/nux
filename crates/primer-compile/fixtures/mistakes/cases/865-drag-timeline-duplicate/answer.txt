@@ -1,0 +1,13 @@
+== 865 drag-timeline-duplicate (paywall.pr)
+
+paywall.pr:70:114 drag-timeline.value
+  70 |             box width=12 height=12 border-radius=6 background-color="mint" swipeleft=close -primer-drag-timeline="--swipe x"
+     |                                                                                                                  ^^^^^^^^^^^
+  `--swipe` is already declared on another element in this component: each timeline in a component has its own name
+  fix: Write a quoted name starting with `--`, unique in this component, followed by `x` or `y`, such as `-primer-drag-timeline="--swipe x"`.
+  paywall.pr:69:65 the first `--swipe` is here
+
+drag-timeline.value: `-primer-drag-timeline=` takes quoted text with a name starting with `--`, unique in its component, followed by axis `x` or `y` matching the element's swipe handlers, such as `-primer-drag-timeline="--swipe x"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain drag-timeline.value` shows a program refused with that id and the same program corrected.

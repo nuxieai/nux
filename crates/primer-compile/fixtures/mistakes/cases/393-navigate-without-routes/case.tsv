@@ -1,0 +1,1 @@
+393	navigate-without-routes	main	React Native, Swift	Opened links heard in an Experience with no `routes` table, as a deep link handler is added to an app with no router.	refused	navigate.routes	44:3	44:14

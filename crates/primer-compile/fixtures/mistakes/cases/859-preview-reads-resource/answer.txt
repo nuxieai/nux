@@ -1,0 +1,12 @@
+== 859 preview-reads-resource (plan-card.pr)
+
+plan-card.pr:32:46 preview.value
+  32 |   PlanCard(name="Yearly", price="$59.99", on=device.onLine)
+     |                                              ^^^^^^
+  `on` in a `preview` cannot use a resource: write the value out as a literal, a shape, a list of these, or a top-level `derive`
+  fix: Write the value out as a literal, a shape made by name, a list of these, or a top-level `derive` built from them.
+
+preview.value: A prop value in a `preview` is written out: a literal, a shape made by name, a list of these, or a top-level `derive` that reads no resource or clock.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain preview.value` shows a program refused with that id and the same program corrected.

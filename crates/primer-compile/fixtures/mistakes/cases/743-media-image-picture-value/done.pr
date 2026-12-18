@@ -1,0 +1,14 @@
+use Picture from "nuxie/media"
+
+component Done
+  props
+    close: action
+
+  state still = Picture(address="assets/mark.png", width=80, height=80)
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      image still width=40 height=40
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

@@ -1,0 +1,1 @@
+865	drag-timeline-duplicate	paywall	CSS	Declares two drag timelines with the same `--swipe` name in the same component.	refused	drag-timeline.value	70:114	70:125

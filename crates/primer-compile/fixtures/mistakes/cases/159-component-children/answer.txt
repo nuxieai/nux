@@ -1,0 +1,12 @@
+== 159 component-children (screens.pr)
+
+screens.pr:26:9 view.use_content
+  26 |         symbol "star"
+     |         ^^^^^^^^^^^^^
+  `Badge` takes no content from where it is used: the lines beneath a use are its props, and what differs is handed in as a prop
+  fix: Declare a prop for what differs in the component, hand it in where the component is used, and show it in the component's own view.
+
+view.use_content: A component takes no content from where it is used: the lines beneath a use, and what follows its name, are its props, and what differs between two uses is handed in as a prop.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain view.use_content` shows a program refused with that id and the same program corrected.

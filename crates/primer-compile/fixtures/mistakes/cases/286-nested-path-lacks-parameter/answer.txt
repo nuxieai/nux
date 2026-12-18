@@ -1,0 +1,12 @@
+== 286 nested-path-lacks-parameter (main.pr)
+
+main.pr:11:11 routes.parent_parameter
+  11 |     offer "/offer"
+     |           ^^^^^^^^
+  A nested row's path holds every parameter of the row it is under; this one lacks `:source`.
+  fix: Add `:source` to the nested row's path, or move the row out from under it.
+
+routes.parent_parameter: A nested row's path holds every parameter of the row it is under; this one lacks `:<name>`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain routes.parent_parameter` shows a program refused with that id and the same program corrected.

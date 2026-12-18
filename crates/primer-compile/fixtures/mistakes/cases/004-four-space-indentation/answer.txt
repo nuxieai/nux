@@ -1,0 +1,22 @@
+== 004 four-space-indentation (done.pr)
+
+done.pr:2:5 syntax.bad_indent
+  2 |     props
+    |     ^^^^^
+  expected each level indented by two spaces, one level at a time, with no tabs
+  fix: Indent by two spaces a level, and nest a line only under one that holds lines beneath it.
+  done.pr:3:9 the same is written here
+  done.pr:6:9 the same is written here
+  and 5 more like this in this file
+
+done.pr:5:5 syntax.expected
+  5 |     view
+    |     ^^^^
+  expected `:`, found the end of the line
+  fix: Write what the form takes at this place.
+
+syntax.bad_indent: Each level is indented two spaces, with no tabs, one level beneath the line that holds it, and only a line that holds lines beneath it has any indented under it.
+syntax.expected: Each form takes its words, names, values and marks in one order, and where it takes one, that comes next: `state count = 1`, `use Plan from "plans"`, `nav = back(nav)`.
+
+2 of 7 shown. Read and checked; the plan is written once these are fixed.
+`nux explain syntax.bad_indent` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

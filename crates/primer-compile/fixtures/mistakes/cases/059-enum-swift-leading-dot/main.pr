@@ -1,0 +1,152 @@
+use product, purchase, restore, Purchase from "nux/store"
+use customer, access, track from "nuxie/person"
+use assigned, exposed from "nuxie/experiments"
+goal "$purchase_completed" within 14d
+use Paywall, Choice from "paywall"
+use Offer, Thanks from "screens"
+use Done from "done"
+
+routes nav
+  paywall "/paywall"
+  offer "/offer"
+  thanks "/thanks"
+  done "/done"
+
+event client onboarding_completed()
+
+shape Customer
+  plan: option<string>
+
+component Stillwater
+  resource who: Customer = customer()
+  resource pro = access("pro")
+  resource annual_product = product(ios="stillwater.pro.yearly", android="pro:yearly")
+  resource monthly_product = product(ios="stillwater.pro.monthly", android="pro:monthly")
+  resource offer_product = product(ios="stillwater.pro.yearly.offer", android="pro:yearly-offer")
+
+  state plan: enum<"annual", "monthly", "annual_offer"> = .annual  persist
+  state offer_due = false
+  state ready = false
+  state offer_ahead = false
+  state offer_live = false
+  state purchase_failed = false
+
+  mutation bought: Purchase  then purchased
+
+  resource headline: enum<"calm", "sleep"> = assigned("headline")
+  derive headline_text = headline == "calm" ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."
+
+  derive chosen = plan == "annual" ? annual_product : plan == "monthly" ? monthly_product : offer_product
+
+  derive yearly = Choice(plan="annual", name="Yearly", product=annual_product)
+  derive monthly_choice = Choice(plan="monthly", name="Monthly", product=monthly_product)
+  derive offer_choice = Choice(plan="annual_offer", name="Tonight only", product=offer_product)
+  derive offered = (offer_live ? [offer_choice, yearly, monthly_choice] : [yearly, monthly_choice])
+
+  on onboarding_completed
+    once(start)
+
+  action start
+    if (who.plan == none or who.plan == some("free")) and not pro
+      if annual_product.owned or monthly_product.owned
+        nav = push(nav, path("thanks"))
+      else
+        exposed("headline")
+        offer_ahead = true
+        nav = push(nav, path("paywall"))
+
+  action choose(picked: enum<"annual", "monthly", "annual_offer">)
+    plan = picked
+
+  action buy
+    purchase_failed = false
+    send bought = purchase(chosen)
+
+  action buy_offer
+    send bought = purchase(offer_product)
+
+  action restore_purchases
+    send bought = restore()
+
+  action purchased
+    match bought
+      case some(bought)
+        if bought.status == "completed"
+          offer_ahead = false
+          offer_live = false
+          nav = replace(nav, path("done"))
+        else if bought.status == "failed"
+          purchase_failed = true
+      case none
+
+  action close
+    offer_ahead = false
+    offer_live = false
+    offer_due = true
+    track("paywall_closed")
+    nav = empty(nav)
+
+  task offer_missed  when offer_ahead
+    after(next 20:00, skip_offer)
+
+  task offer_starts  when offer_ahead
+    after(next 18:00, begin_offer)
+
+  action skip_offer
+    offer_ahead = false
+
+  action begin_offer
+    offer_ahead = false
+    offer_live = true
+    if plan == "annual"
+      plan = "annual_offer"
+
+  task offer_ends  when offer_live
+    after(next 20:00, end_offer)
+
+  action end_offer
+    offer_live = false
+    if plan == "annual_offer"
+      plan = "annual"
+
+  task offer_time  when offer_due
+    after(next 18:00, offer_ready)
+
+  task evening_offer  when ready and here
+    change(show_offer)
+
+  task offer_lapses  when ready and not here
+    after(6h, give_up)
+
+  action offer_ready
+    offer_due = false
+    ready = true
+
+  action show_offer
+    ready = false
+    nav = push(nav, path("offer"))
+
+  action give_up
+    ready = false
+    exit
+
+  action decline
+    track("offer_declined")
+    nav = empty(nav)
+    exit
+
+  action finish
+    track("purchased")
+    nav = empty(nav)
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(headline=headline_text, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation="sheet" swipe="close"
+      if e.name == "offer"
+        Offer(product=offer_product, busy=pending(bought), buy=buy_offer, close=decline)  presentation="sheet" swipe="close"
+      if e.name == "thanks"
+        Thanks(close=finish)  presentation="sheet" swipe="close"
+      if e.name == "done"
+        Done(close=finish)

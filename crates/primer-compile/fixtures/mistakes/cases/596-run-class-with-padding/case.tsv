@@ -1,0 +1,1 @@
+596	run-class-with-padding	paywall	CSS	A run inside a paragraph on the paywall taking `class=Link`, a style with layout properties, as CSS applies a class to a `span`.	refused	run.property	95:43	95:53

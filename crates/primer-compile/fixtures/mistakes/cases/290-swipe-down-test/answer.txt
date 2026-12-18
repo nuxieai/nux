@@ -1,0 +1,12 @@
+== 290 swipe-down-test (main.pr, main.test.pr)
+
+main.test.pr:149:3 test.swipe_no_sheet
+  149 |   swipe
+      |   ^^^^^
+  `swipe` swipes a sheet down, and no sheet of this program can be swiped: a sheet's row says `swipe="<id>"` for that.
+  fix: Write `swipe="close"` on the row of the sheet this test swipes, naming the control that closes it; or remove the step.
+
+test.swipe_no_sheet: `swipe` swipes a sheet down, and no sheet of this program can be swiped: a sheet's row says `swipe="<id>"` for that.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.swipe_no_sheet` shows a program refused with that id and the same program corrected.

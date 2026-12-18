@@ -1,0 +1,7 @@
+component Page
+  props
+    close: action
+
+  view
+    column color=#ff0000
+      symbol "close" id="mark"

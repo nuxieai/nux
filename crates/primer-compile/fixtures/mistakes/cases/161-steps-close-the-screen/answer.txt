@@ -1,0 +1,12 @@
+== 161 steps-close-the-screen (done.pr)
+
+done.pr:5:3 steps.reach
+  5 |   exit
+    |   ^^^^
+  `exit`, which changes what the person sees, is out of the steps' reach: steps read only the send's parameters, their own `let`s, and the sends, sources, functions, shapes and enums in reach
+  fix: Pass what the steps need as a parameter of the send, and do what the person sees in the action that sends it.
+
+steps.reach: Steps run on the server, apart from the person: they read only the send's parameters, their own `let`s, and the sends, sources, functions, shapes and enums in reach. They change no state, show no component, read no `derive`, resource, `here` or `since`, and make no `send client` and ask no `source client`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain steps.reach` shows a program refused with that id and the same program corrected.

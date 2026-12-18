@@ -1,0 +1,20 @@
+shape Product
+  id: string
+  title: string
+  price: string
+  period: string
+  per_month: option<string>
+  owned: boolean
+  offer: option<enum<"free_trial", "pay_as_you_go", "pay_up_front">>
+  offer_price: option<string>
+  offer_period: option<string>
+  offer_units: option<number>
+  offer_periods: option<number>
+  offer_eligible: option<boolean>
+
+shape Purchase
+  status: enum<"completed", "canceled", "failed", "pending">
+
+source client product(ios: option<string>, android: option<string>, web: option<string>): Product
+send client purchase(product: Product): Purchase
+send client restore(): Purchase

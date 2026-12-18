@@ -1,0 +1,1 @@
+443	enum-unquoted-members	paywall	TypeScript, Swift	The plans a choice holds written bare inside `enum<` and `>`, `enum<annual, monthly, annual_offer>`, as enum cases are names.	refused	enum.member_unquoted	5:14	5:20

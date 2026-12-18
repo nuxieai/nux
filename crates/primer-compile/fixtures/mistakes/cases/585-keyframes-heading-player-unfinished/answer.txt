@@ -1,0 +1,12 @@
+== 585 keyframes-heading-player-unfinished (done.pr)
+
+done.pr:15:57 keyframes.missing_frame
+  15 |     column id="card" opacity=(busy ? 0.5 : 1) animation="arrive"
+     |                                                         ^^^^^^^^
+  `arrive` leaves `opacity` out of its last frame under `"card"`, which then hold that `column`'s own `opacity`, and that is worked out as the view runs
+  fix: Add a `300ms` frame for `opacity` under `"card"` in `arrive`, with the value it starts or ends at.
+
+keyframes.missing_frame: A block's first and last frame hold the element's own value of each property they leave out, which is written out; where the element's value is worked out as the view runs, the block writes those frames itself.
+
+1 refusal. Read and checked; refused as the plan was written.
+`nux explain keyframes.missing_frame` shows a program refused with that id and the same program corrected.

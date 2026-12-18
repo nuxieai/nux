@@ -1,0 +1,11 @@
+test "she already has Pro: she opens the app, and nothing shows"
+  on phone
+  given pro.owned = true
+  app opens
+  expect route none
+
+test "she does not: the paywall shows"
+  on phone
+  given pro.owned = false
+  app opens
+  expect route paywall

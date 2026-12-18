@@ -1,0 +1,33 @@
+== 180 input-for-email (done.pr)
+
+done.pr:8:7 input.change
+  8 |       input "Your email" id="email"
+    |       ^^^^^
+  this `input` has no `change=`: what the person types reaches no state
+  fix: Give it `change=` with an action whose last value is a `string`, and write that value to the state `value=` reads: `change=rename`, with `action rename(text: string)` and `name = text` beneath it.
+
+done.pr:8:7 input.unnamed
+  8 |       input "Your email" id="email"
+    |       ^^^^^
+  this `input` has no `label=`: a screen reader has nothing to say for it
+  fix: Give it `label="…"`, the words a screen reader says, such as `label="Username"`.
+
+done.pr:8:7 input.value
+  8 |       input "Your email" id="email"
+    |       ^^^^^
+  this `input` has no `value=`: nothing gives it the text it shows
+  fix: Give it `value=` with a state or a prop of type `string`, such as `value=name`.
+
+done.pr:8:13 input.holds
+  8 |       input "Your email" id="email"
+    |             ^^^^^^^^^^^^
+  this `input` has words after its tag, and an `input` shows its `value`
+  fix: Write the words as `placeholder="…"` or `label="…"` on the `input`, and put any element beside it in the `column` or `row` that holds it.
+
+input.change: An `input` runs its `change=` action on every edit, with the text now in it. That action is how typed text reaches a state.
+input.unnamed: A screen reader says an `input`'s `label`. The text in it is what the person typed and names nothing.
+input.value: An `input` shows the `string` its `value=` gives.
+input.holds: An `input` holds no elements and takes no words after its tag. It shows its `value`, and its `placeholder` while that is empty.
+
+4 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain input.change` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

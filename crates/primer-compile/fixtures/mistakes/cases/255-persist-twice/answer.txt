@@ -1,0 +1,12 @@
+== 255 persist-twice (main.pr)
+
+main.pr:28:36 persist.twice
+  28 |   state offer_due = false  persist persist
+     |                                    ^^^^^^^
+  `persist` is written more than once on `offer_due`'s line
+  fix: Remove the second `persist`.
+
+persist.twice: `persist` is written once, last on a state's line.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain persist.twice` shows a program refused with that id and the same program corrected.

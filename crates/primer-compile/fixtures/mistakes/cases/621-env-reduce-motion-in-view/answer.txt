@@ -1,0 +1,12 @@
+== 621 env-reduce-motion-in-view (done.pr)
+
+done.pr:7:13 name.unknown
+  7 |       text (env.reduceMotion ? "Welcome to Stillwater Pro." : "Welcome to Stillwater Pro!")
+    |             ^^^
+  nothing in reach is named `env`
+  fix: Declare `state env = …` in this component, declare `derive env = …` at the top of another file and bring it with `use`, or read a name in reach.
+
+name.unknown: A name is read only where something of that name is in reach: a value the action receives, a member of the component, or a declaration at the top of the file or brought in from another with `use`; a `use` brings in only what its file declares.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain name.unknown` shows a program refused with that id and the same program corrected.

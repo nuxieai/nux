@@ -1,0 +1,34 @@
+test "the offer shows, and is counted"
+  event app_opened
+  expect route offer
+  expect sent track name="offer_shown"
+
+test "after three times, nothing starts"
+  given shown = 3
+  event app_opened
+  expect route none
+  expect not sent track
+
+test "with no connection, the third showing is the last"
+  given shown = 2
+  offline
+  event app_opened
+  expect route offer
+  tap "close"
+  clock +1h
+  event app_opened
+  expect route none
+
+test "a phone never told anything shows it three times with no connection"
+  offline
+  event app_opened
+  expect route offer
+  tap "close"
+  event app_opened
+  expect route offer
+  tap "close"
+  event app_opened
+  expect route offer
+  tap "close"
+  event app_opened
+  expect route none

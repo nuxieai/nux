@@ -1,0 +1,1 @@
+223	tests-folder	tests/main.test	Rust, Python, Go	The tests kept in a `tests` folder, as a Rust crate or a Python project keeps them.	refused	test_file.place	1:1	1:1

@@ -1,0 +1,12 @@
+== 050 undefined-value (main.pr)
+
+main.pr:51:31 foreign.strict_not_equals
+  51 |       if annual_product.owned !== undefined
+     |                               ^^^
+  Nux has no `!==`; `!=` asks whether two values of one type differ
+  fix: Write `!=` in place of `!==`.
+
+foreign.strict_not_equals: `!=` asks whether two values of one type differ by their contents, as `==` compares them: lists item by item, shapes and maps part by part. Comparing values of two types is refused, so Nux has one equality.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.strict_not_equals` shows a program refused with that id and the same program corrected.

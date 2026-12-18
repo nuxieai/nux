@@ -1,0 +1,9 @@
+test "she paid on her tablet a minute ago"
+  given pro.owned = true
+  event onboarding_completed
+  expect route thanks
+
+test "the start does not wait for the server"
+  offline
+  event onboarding_completed
+  expect route paywall

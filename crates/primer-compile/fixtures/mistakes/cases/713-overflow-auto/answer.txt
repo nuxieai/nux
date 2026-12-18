@@ -1,0 +1,12 @@
+== 713 overflow-auto (done.pr)
+
+done.pr:6:138 overflow.scroll
+  6 |     column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)" height=240 overflow="auto"
+    |                                                                                                                                          ^^^^^^
+  `overflow` is `visible` or `hidden` and never scrolls; `auto` scrolls in CSS, which a `scroll` element does
+  fix: Write `overflow="hidden"` to clip without scrolling, or put the content in a `scroll` element with a height to scroll.
+
+overflow.scroll: `overflow` takes `"visible"` or `"hidden"`; it clips what spills past a box and never scrolls it. Scrolling is the `scroll` element.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain overflow.scroll` shows a program refused with that id and the same program corrected.

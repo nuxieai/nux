@@ -1,0 +1,12 @@
+== 193 title-as-swiftui-names-it (paywall.pr)
+
+paywall.pr:28:34 enum.not_member
+  28 |   margin-top=28 color="ink" font=title line-height="2.24rem" letter-spacing=-0.4
+     |                                  ^^^^^
+  `font` is one of "large-title", "title1", "title2", "title3", "headline", "body", "callout", "subheadline", "footnote", "caption1" and "caption2", in quotes, and `title` is none of them
+  fix: Write one of them, such as `font="large-title"`.
+
+enum.not_member: A value of an `enum<…>` is one of its values, quoted and written exactly as listed; an attribute or a style property that takes words, such as `presentation=` or `align-items=`, takes one of its own, and a color names a token of the `theme`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain enum.not_member` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+621	env-reduce-motion-in-view	done	Nuxie HTML	A view reads `env.reduceMotion`, as an HTML Experience did, instead of `device.prefersReducedMotion` from `nux/app`.	refused	name.unknown	7:13	7:16

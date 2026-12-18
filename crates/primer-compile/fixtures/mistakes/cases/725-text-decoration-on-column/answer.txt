@@ -1,0 +1,12 @@
+== 725 text-decoration-on-column (done.pr)
+
+done.pr:6:118 style.text_only
+  6 |     column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)" text-decoration="underline"
+    |                                                                                                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `text-decoration` is a text's look, and this `column` shows no text
+  fix: Put it on the `text` that shows the words, or in a style that `text` takes.
+
+style.text_only: `font`, `font-family`, `font-size`, `font-weight`, `font-style`, `line-height`, `letter-spacing`, `text-align`, `text-decoration`, `text-overflow`, `white-space` and `text-transform` are a text's look: they go on a `text`, or in a style it takes, and an element that shows no text has none.
+
+1 refusal. Read and checked; refused as the plan was written.
+`nux explain style.text_only` shows a program refused with that id and the same program corrected.

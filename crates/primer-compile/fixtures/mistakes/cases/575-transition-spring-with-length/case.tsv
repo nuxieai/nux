@@ -1,0 +1,1 @@
+575	transition-spring-with-length	plan-card	SwiftUI	The chosen plan card's border springs to its new width, a spring of stiffness, damping and mass with a duration beside it, `transition="border-width 300ms -primer-spring(170, 26, 1)"`.	refused	transition.spring	4:28	4:33

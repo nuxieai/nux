@@ -1,0 +1,1 @@
+306	type-past-maxlength	done+main.test	HTML	A test types a long email to see the field cut it at its `maxlength`, as a browser drops the characters past it.	refused	test.typed_length	151:16	151:48

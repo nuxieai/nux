@@ -1,0 +1,13 @@
+== 459 theme-token-bare (plan-card.pr)
+
+plan-card.pr:12:9 value.unquoted
+  12 |   color=ink font-size="1rem" font-weight=600 line-height="1.29rem"
+     |         ^^^
+  `color` takes this value in quotes, and `ink` is written bare
+  write: color="ink" font-size="1rem" font-weight=600 line-height="1.29rem"
+  fix: Write `color="ink"`.
+
+value.unquoted: A word a place takes as text is written in quotes, `"annual"`, in a value, an attribute, a style, a rule, a test and a failure's code: a bare word is a name. So is a look's unit or function, `"100%"`, `"1.5rem"`, and a token's `"light-dark(#fff, #000)"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain value.unquoted` shows a program refused with that id and the same program corrected.

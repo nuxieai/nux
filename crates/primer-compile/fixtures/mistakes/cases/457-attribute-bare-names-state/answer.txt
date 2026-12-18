@@ -1,0 +1,61 @@
+== 457 attribute-bare-names-state (main.pr)
+
+main.pr:149:195 type.mismatch
+  149 |         Paywall(headline=headline_text, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation=sheet swipe="close"
+      |                                                                                                                                                                                                   ^^^^^
+  `presentation` takes one of "push", "sheet", "cover", "fade", "none" and "move", and `sheet` is the state `sheet`, a `boolean`
+  fix: To give the word, quote it: `presentation="sheet"`.
+
+main.test.pr:10:15 test.unknown_id
+  10 |   expect text "title" == "Ten quiet minutes,\nevery day."
+     |               ^^^^^^^
+  no component a route of the root presents has an element with `id="title"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="title"`.
+
+main.test.pr:74:18 test.unknown_id
+  74 |   expect missing "error"
+     |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="error"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="error"`.
+
+main.test.pr:78:14 test.unknown_id
+  78 |   expect has "error"
+     |              ^^^^^^^
+  no component a route of the root presents has an element with `id="error"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="error"`.
+
+main.test.pr:102:18 test.unknown_id
+  102 |   expect missing "terms"
+      |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+main.test.pr:103:7 test.unknown_id
+  103 |   tap "details"
+      |       ^^^^^^^^^
+  no component a route of the root presents has an element with `id="details"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="details"`.
+
+main.test.pr:104:14 test.unknown_id
+  104 |   expect has "terms"
+      |              ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+main.test.pr:105:7 test.unknown_id
+  105 |   tap "details"
+      |       ^^^^^^^^^
+  no component a route of the root presents has an element with `id="details"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="details"`.
+
+main.test.pr:106:18 test.unknown_id
+  106 |   expect missing "terms"
+      |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+type.mismatch: Every value has one type, and stands only where that type is taken: a `T` where a `T` is wanted; where an `option<T>` is wanted, write `some(…)` or `none`. Numbers, text, booleans, enum values, shapes and actions never stand for one another, and nothing turns one into another on its own: an element's content is a `string`, and a number shows in a template, `` `${count}` ``.
+test.unknown_id: A test's `tap`, `expect text`, `expect has` and `expect missing` name an `id` given to an element of a component a row of the stack shows.
+
+9 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain type.mismatch` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

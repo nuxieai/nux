@@ -1,0 +1,1 @@
+444	enum-member-twice	paywall	any	A plan written twice in the values a choice holds, `enum<"annual", "monthly", "annual_offer", "annual">`.	refused	enum.member_twice	5:51	5:59

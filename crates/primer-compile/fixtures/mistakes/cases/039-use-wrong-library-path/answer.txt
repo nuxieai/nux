@@ -1,0 +1,27 @@
+== 039 use-wrong-library-path (main.pr)
+
+main.pr:1:61 use.not_found
+  1 | use products, purchase, restore, store, owns, Purchase from "@nuxie/store"
+    |                                                             ^^^^^^^^^^^^^^
+  no file handed in, and no library the compiler ships, is `@nuxie/store`
+  fix: Correct the path. Paths start at the Experience's folder and leave out `.pr`; `nux/…` or `nuxie/…` names a library the compiler ships.
+
+main.pr:23:29 use.missing
+  23 |   resource annual_product = product(ios="stillwater.pro.yearly", android="pro:yearly")
+     |                             ^^^^^^^
+  `product` is a `source` from `"nux/store"`, and this file does not bring it in
+  write: use product from "nux/store"
+  nux/store.pr:18:15 `product` is declared here
+
+main.test.pr:234:3 use.missing
+  234 |   product answers id="stillwater.pro.yearly" title="Yearly" price="$59.99" period="year" per_month=none owned=false offer=none offer_price=none offer_period=none offer_units=none offer_periods=none offer_eligible=none
+      |   ^^^^^^^
+  `product` is a `source` from `"nux/store"`, and `main.pr` does not bring it in
+  fix: Add `use product from "nux/store"` at the top of `main.pr`, so `product` is in reach.
+  nux/store.pr:18:15 `product` is declared here
+
+use.not_found: A `use` names a file of the Experience by its path from the Experience's folder, without `.pr`, or a library shipped under `nux/` or `nuxie/`.
+use.missing: A file reads what it declares and what its `use` lines bring in; a name another file declares at its top is brought in with `use Name from "path"`, the path without `.pr`.
+
+3 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain use.not_found` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

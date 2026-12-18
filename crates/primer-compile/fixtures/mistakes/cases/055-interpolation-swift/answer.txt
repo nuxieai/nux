@@ -1,0 +1,12 @@
+== 055 interpolation-swift (screens.pr)
+
+screens.pr:13:18 text.escape
+  13 |       text "Only \(product.price)" id="price"
+     |                  ^^
+  after `\` comes `n`, `"`, `\`, ``` or `$`
+  fix: Write `\n`, `\"`, `\\`, `` \` `` or `\$`, or remove the `\`.
+
+text.escape: Inside quotes and templates, `\` comes only before `n`, `"`, `\`, `` ` `` or `$`, and writes a line break or that character.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain text.escape` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 162 steps-without-their-answer (done.pr)
+
+done.pr:9:3 steps.answer
+  9 |   note_receipt(id=receipt.id)
+    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `save_receipt` answers a `Receipt`, and its last line, `note_receipt(…)`, is a step: the steps end with the `Receipt` they answer
+  fix: End the steps with a value of the answer type, on a line of its own.
+
+steps.answer: A send with an answer type ends its steps with the value it answers, on a line of its own, of that type: `contact`. A choice of it is a value on that line: `vip ? first : second`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain steps.answer` shows a program refused with that id and the same program corrected.

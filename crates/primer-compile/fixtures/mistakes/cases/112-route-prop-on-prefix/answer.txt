@@ -1,0 +1,13 @@
+== 112 route-prop-on-prefix (main.pr)
+
+main.pr:150:16 props.unknown
+  150 |         Thanks(onClose=finish)  presentation="sheet" swipe="close"
+      |                ^^^^^^^
+  `Thanks` has no prop `onClose`, and `Thanks` still needs `close`
+  fix: Give `Thanks` the names it declares: `close=…` in place of this one.
+  screens.pr:46:3 the props of `Thanks` are declared here
+
+props.unknown: Where a component is used it is given only the props it declares in `props`, each by its declared name.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain props.unknown` shows a program refused with that id and the same program corrected.

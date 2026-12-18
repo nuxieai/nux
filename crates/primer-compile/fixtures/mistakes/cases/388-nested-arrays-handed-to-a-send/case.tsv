@@ -1,0 +1,1 @@
+388	nested-arrays-handed-to-a-send	main	JavaScript, Python	The person's answers kept as arrays inside arrays, as deep as a value may be, and handed whole to a send of the app's, as a JSON array is passed to a call.	refused	limit.type_nesting	62:5	62:29

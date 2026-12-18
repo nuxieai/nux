@@ -1,0 +1,12 @@
+== 536 animator-move-to-block (done.pr)
+
+done.pr:22:12 animator.state_unknown
+  22 |         to sparkle
+     |            ^^^^^^^
+  no `state` of this layer is named `sparkle`: its states are `shine`
+  fix: Name a state of this layer, or add a `state` line of that name to it.
+
+animator.state_unknown: A `to` line names a state of its own layer: the state the layer moves to.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animator.state_unknown` shows a program refused with that id and the same program corrected.

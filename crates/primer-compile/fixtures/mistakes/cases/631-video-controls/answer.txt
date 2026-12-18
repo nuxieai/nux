@@ -1,0 +1,12 @@
+== 631 video-controls (done.pr)
+
+done.pr:8:31 foreign.controls_attribute
+  8 |       video "assets/clip.mp4" controls=true width=320 height=180
+    |                               ^^^^^^^^
+  Nux has no `controls` attribute; a `video` plays without built-in playback controls
+  fix: Leave out `controls` and compose custom controls in a `stack` with `paused=`, `muted=`, `timeupdate=` and `press=`.
+
+foreign.controls_attribute: A `video` plays without built-in playback controls; compose custom controls in a `stack` using `paused=`, `muted=`, `timeupdate=` and `press=`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.controls_attribute` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+use Fixed from "fixed"
+use Half from "half"
+use Bound from "bound"
+
+component Sizes
+  view
+    column padding=16 id="page"
+      Fixed id="fixed"
+      Fixed width=200 id="over"
+      row id="strip"
+        Half id="half"
+      Bound id="bound"

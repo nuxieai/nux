@@ -1,0 +1,1 @@
+883	use-transition-several-roots	paywall	any	Writes `transition=` on a use of a component whose view has two root elements.	refused	view.use_one_root	84:23	84:33

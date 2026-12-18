@@ -1,0 +1,18 @@
+== 476 option-question-dot (main.pr)
+
+main.pr:82:8 option.question_dot
+  82 |     if bought?.status == "completed"
+     |        ^^^^^^^^^^^^^^
+  a field of an option is read inside `case some(…)` of a `match`, and `?.` is not read
+  fix: Write `match bought { case some(bought) => some(bought.status), case none => none }` in place of `bought?.status`, or give a value in place of `none` after `case none =>`.
+
+main.pr:86:13 option.question_dot
+  86 |     else if bought?.status == "failed"
+     |             ^^^^^^^^^^^^^^
+  a field of an option is read inside `case some(…)` of a `match`, and `?.` is not read
+  fix: Write `match bought { case some(bought) => some(bought.status), case none => none }` in place of `bought?.status`, or give a value in place of `none` after `case none =>`.
+
+option.question_dot: A field of an `option<T>` is read inside a `match`, in `case some(x)`, where `x` is the value it holds: `match who { case some(who) => who.plan, case none => "free" }`. `?.` is not read.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain option.question_dot` shows a program refused with that id and the same program corrected.

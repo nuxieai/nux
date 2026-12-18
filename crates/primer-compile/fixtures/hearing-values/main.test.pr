@@ -1,0 +1,13 @@
+test "the action takes the first of the event's values"
+  event signed_up plan="pro" seats=3
+  expect route welcome
+  expect state chosen == "pro"
+
+test "it starts each time the event happens"
+  event signed_up plan="free" seats=1
+  expect route welcome
+  tap "close"
+  expect ended
+  event signed_up plan="pro" seats=2 referrer="a friend"
+  expect route welcome
+  expect state chosen == "pro"

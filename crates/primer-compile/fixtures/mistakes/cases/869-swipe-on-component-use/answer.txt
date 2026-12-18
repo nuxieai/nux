@@ -1,0 +1,12 @@
+== 869 swipe-on-component-use (paywall.pr)
+
+paywall.pr:77:129 view.use_attribute
+  77 |                 PlanCard(name=choice.name, price=choice.product.price, on=(selected == choice.plan), press=select(choice.plan)) swiperight=close
+     |                                                                                                                                 ^^^^^^^^^^
+  `PlanCard` has no prop `swiperight`, and a use takes its props, `id` and where it is placed: how `PlanCard` looks and what it does are its own
+  fix: Hand it in as a prop: declare `swiperight` in the `props` of `PlanCard`, give it here as `swiperight=…`, and read it in `PlanCard`'s view.
+
+view.use_attribute: A use of a component takes its props, `id`, and where it is placed in what holds it: `width`, `height` and their limits, margins, `flex`, `align-self`, `aspect-ratio` and the pins `top`, `right`, `bottom` and `left`. How it looks, and what it is to a screen reader, is the component's own.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain view.use_attribute` shows a program refused with that id and the same program corrected.

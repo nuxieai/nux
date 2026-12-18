@@ -1,0 +1,3 @@
+component HalfBasis
+  view
+    column height=30 flex-basis="50%" background-color="#9fcdb9" id="face"

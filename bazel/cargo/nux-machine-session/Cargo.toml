@@ -1,0 +1,24 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "nux-machine-session"
+version = "0.11.0"
+edition = "2024"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+"nux-client-host" = { "path" = "../nux-client-host" }
+"nux-conversation" = { "path" = "../nux-conversation" }
+"nux-machine" = { "path" = "../nux-machine" }
+"primer-plan" = { "path" = "../primer-plan" }
+"nux-scene-driver" = { "path" = "../nux-scene-driver" }
+
+[dev-dependencies]
+"primer-compile" = { "path" = "../primer-compile" }
+"primer-folder" = { "path" = "../primer-folder" }

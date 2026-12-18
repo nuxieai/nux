@@ -1,0 +1,19 @@
+== 183 progress-on-welcome (done.pr)
+
+done.pr:8:7 control.no_label
+  8 |       progress
+    |       ^^^^^^^^
+  this `progress` has no `label=`: a screen reader has nothing to say for it
+  fix: Give it a `label=`, such as `label="Notifications"`.
+
+done.pr:8:7 control.value
+  8 |       progress
+    |       ^^^^^^^^
+  this `progress` has no `value=`: give it a `number`
+  fix: Give the control its required attribute with a valid value.
+
+control.no_label: Every `toggle`, `slider` and `select` has a `label=` so a screen reader can name it.
+control.value: A `toggle` needs `checked=` (`boolean`), a `slider` needs `value=` (`number`) with `min < max` and positive `step`, and a `select` or `option` needs `value=` (`string`).
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain control.no_label` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

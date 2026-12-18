@@ -1,0 +1,12 @@
+== 542 keyframes-heading-part-box-color (done.pr)
+
+done.pr:12:50 svg.part_property
+  12 |       svg viewBox="0 0 24 24" width=24 animation="draw"
+     |                                                  ^^^^^^
+  `draw` keys `background-color` on `"check"`, a part of a drawing, which takes `fill`
+  fix: Key the property the element takes, in a block of its own if another element plays this one; the refusal names it.
+
+svg.part_property: A part of an `svg` is keyed by SVG's names, as `opacity`, `fill`, `stroke-width`, `stroke-dashoffset`, `rotate` and a `path`'s `d`; a box of the view by the look's. A part's paint is `fill`, `stroke` and `stroke-width`, and a box's is `background-color`, `border-color` and `border-width`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain svg.part_property` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+018	async-action	main	JavaScript, Swift	`async` before an action that calls the store.	refused	foreign.async_keyword	61:3	61:8

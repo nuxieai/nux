@@ -1,0 +1,98 @@
+== 277 routes-no-view (main.pr)
+
+main.pr:20:11 stack.not_listed
+  20 | component Stillwater
+     |           ^^^^^^^^^^
+  A route shows nothing until the root's view lists the stack and says which component each route shows.
+  fix: Write, as the root's view, `for e in stack(nav) key=e.id` with the component for each route beneath it.
+
+main.test.pr:10:15 test.unknown_id
+  10 |   expect text "title" == "Ten quiet minutes,\nevery day."
+     |               ^^^^^^^
+  no component a route of the root presents has an element with `id="title"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="title"`.
+
+main.test.pr:11:7 test.unknown_id
+  11 |   tap "close"
+     |       ^^^^^^^
+  no component a route of the root presents has an element with `id="close"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="close"`.
+
+main.test.pr:19:15 test.unknown_id
+  19 |   expect text "buy" == "Claim the offer"
+     |               ^^^^^
+  no component a route of the root presents has an element with `id="buy"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="buy"`.
+
+main.test.pr:30:7 test.unknown_id
+  30 |   tap "close"
+     |       ^^^^^^^
+  no component a route of the root presents has an element with `id="close"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="close"`.
+
+main.test.pr:47:15 test.unknown_id
+  47 |   expect text "close" == "Done"
+     |               ^^^^^^^
+  no component a route of the root presents has an element with `id="close"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="close"`.
+
+main.test.pr:59:7 test.unknown_id
+  59 |   tap "buy"
+     |       ^^^^^
+  no component a route of the root presents has an element with `id="buy"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="buy"`.
+
+main.test.pr:63:18 test.unknown_id
+  63 |   expect missing "buy"
+     |                  ^^^^^
+  no component a route of the root presents has an element with `id="buy"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="buy"`.
+  and 10 more like this in this file
+
+main.test.pr:74:18 test.unknown_id
+  74 |   expect missing "error"
+     |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="error"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="error"`.
+
+main.test.pr:78:14 test.unknown_id
+  78 |   expect has "error"
+     |              ^^^^^^^
+  no component a route of the root presents has an element with `id="error"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="error"`.
+
+main.test.pr:102:18 test.unknown_id
+  102 |   expect missing "terms"
+      |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+main.test.pr:103:7 test.unknown_id
+  103 |   tap "details"
+      |       ^^^^^^^^^
+  no component a route of the root presents has an element with `id="details"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="details"`.
+
+main.test.pr:104:14 test.unknown_id
+  104 |   expect has "terms"
+      |              ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+main.test.pr:105:7 test.unknown_id
+  105 |   tap "details"
+      |       ^^^^^^^^^
+  no component a route of the root presents has an element with `id="details"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="details"`.
+
+main.test.pr:106:18 test.unknown_id
+  106 |   expect missing "terms"
+      |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+stack.not_listed: A route shows nothing until the root's view lists the stack and says which component each route shows.
+test.unknown_id: A test's `tap`, `expect text`, `expect has` and `expect missing` name an `id` given to an element of a component a row of the stack shows.
+
+15 of 25 shown. Read and checked; the plan is written once these are fixed.
+`nux explain stack.not_listed` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

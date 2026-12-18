@@ -1,0 +1,12 @@
+== 371 track-props-text (main.pr)
+
+main.pr:86:25 call.shape_needed
+  86 |     track("left", props="annual")
+     |                         ^^^^^^^^
+  `track("left", props="annual")`: `props` takes a value of a shape you declare. Write `shape Left` with the line `plan: string` beneath it, and `track("left", props=Left(plan="annual"))`.
+  fix: Declare a shape for the values and hand one.
+
+call.shape_needed: A parameter with no type takes a value of a shape the file declares or brings in.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain call.shape_needed` shows a program refused with that id and the same program corrected.

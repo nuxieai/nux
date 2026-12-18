@@ -1,0 +1,12 @@
+== 344 rules-never-checked (done.pr)
+
+done.pr:2:18 shape.rules_unread
+  2 |   email: string  required  format="email"
+    |                  ^^^^^^^^
+  `Signup` has rules and nothing checks one. Write `valid(signup)` where a `Signup` is finished, or remove the rules.
+  fix: Check a value of the shape with `valid`, or one field with `problem`, or take the rules off.
+
+shape.rules_unread: A rule on a shape's field is read by `valid`, `problem` or `submit`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain shape.rules_unread` shows a program refused with that id and the same program corrected.

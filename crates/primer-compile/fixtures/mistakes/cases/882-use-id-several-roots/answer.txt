@@ -1,0 +1,12 @@
+== 882 use-id-several-roots (paywall.pr)
+
+paywall.pr:84:23 view.use_one_root
+  84 |             Summary() id="summary"
+     |                       ^^
+  `id` on this use of `Summary` needs `Summary` to have one root element that is always there
+  fix: Give the component one root by wrapping its view in one `column`, `row`, or `box`.
+
+view.use_one_root: Placement, `id`, and `transition` on a use require the component's view to be one element that is always there (not several roots, an `if`, a `match`, a `for`, or a use).
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain view.use_one_root` shows a program refused with that id and the same program corrected.

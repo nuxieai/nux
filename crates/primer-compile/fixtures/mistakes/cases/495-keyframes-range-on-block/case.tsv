@@ -1,0 +1,1 @@
+495	keyframes-range-on-block	done	CSS	The close button fades in for a stretch of its block, the range written on the `keyframes` line, as CSS's `animation-range` belongs to the whole animation.	refused	keyframes.range	1:18	1:22

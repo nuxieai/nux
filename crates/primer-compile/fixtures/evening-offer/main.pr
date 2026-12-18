@@ -1,0 +1,52 @@
+use Paywall, Offer from "screens"
+
+routes nav
+  paywall "/"
+  offer "/offer"
+
+event client onboarding_completed()
+
+component Evening
+  state offer_due = false
+  state ready = false
+
+  on onboarding_completed
+    once(begin)
+
+  action begin
+    nav = push(nav, path("paywall"))
+
+  action close
+    offer_due = true
+    nav = empty(nav)
+
+  task due  when offer_due
+    after(next 18:00, mark_ready)
+
+  task show  when ready and here
+    change(show_offer)
+
+  task lapse  when ready and not here
+    after(6h, give_up)
+
+  action mark_ready
+    offer_due = false
+    ready = true
+
+  action show_offer
+    ready = false
+    nav = push(nav, path("offer"))
+
+  action give_up
+    ready = false
+    exit
+
+  action decline
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(close=close)  presentation="sheet" swipe="close"
+      if e.name == "offer"
+        Offer(close=decline)  presentation="sheet" swipe="close"

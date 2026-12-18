@@ -1,0 +1,13 @@
+== 449 role-bare (plan-card.pr)
+
+plan-card.pr:22:17 value.unquoted
+  22 |     button role=radio checked=on class=Card press=press
+     |                 ^^^^^
+  `role` takes quoted text, and `radio` is written bare
+  write: button role="radio" checked=on class=Card press=press
+  fix: Write `role="radio"`.
+
+value.unquoted: A word a place takes as text is written in quotes, `"annual"`, in a value, an attribute, a style, a rule, a test and a failure's code: a bare word is a name. So is a look's unit or function, `"100%"`, `"1.5rem"`, and a token's `"light-dark(#fff, #000)"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain value.unquoted` shows a program refused with that id and the same program corrected.

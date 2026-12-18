@@ -1,0 +1,1 @@
+344	rules-never-checked	done	Zod, Yup	Rules written on the form's shape, as a schema declares them, and nothing that checks a value against them.	refused	shape.rules_unread	2:18	2:26

@@ -1,0 +1,1 @@
+816	lines-on-text	done	SwiftUI	Limiting the done page's title to two lines with `lines=2`, a reserved attribute not taken on `text`.	refused	view.unknown_attribute	7:41	7:46

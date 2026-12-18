@@ -1,0 +1,12 @@
+== 527 keyed-d-on-circle (done.pr)
+
+done.pr:12:55 keyframes.d_on_shape
+  12 |         circle cx=12 cy=12 r=8 fill=#16a34a animation="swell 2s ease-in-out infinite alternate"
+     |                                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `swell` keys `d` on this `circle`, a part drawn by numbers of its own: `d` is a `path`'s path data, and only a `path` is keyed by it
+  fix: Draw the part as a `path` whose `d` draws the same shape, and key that `path`'s `d`. To grow or move a shape, key its `scale` or `translate` instead.
+
+keyframes.d_on_shape: A frame's `d` keys a `path`'s path data, and only a `path` has one: a `circle`, a `rect`, a `g`, an `svg` and a box are keyed by their other properties.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.d_on_shape` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 164 steps-drop-an-answer (done.pr)
+
+done.pr:7:3 steps.unused
+  7 |   create_contact(email=email)
+    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `create_contact` has an answer type, and the steps wait for its answer however it is written: hold it in a `let`, `let answer = create_contact(…)`, and read `answer`
+  fix: Hold the answer in a `let`, `let answer = call(…)`, and read `answer`; read any other value where it is needed.
+
+steps.unused: Steps wait for what a send with an answer type or a source answers, and hold it in a `let`: `let contact = create_contact(email=email)`, then read `contact`. Any other value on a line of its own is held nowhere.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain steps.unused` shows a program refused with that id and the same program corrected.

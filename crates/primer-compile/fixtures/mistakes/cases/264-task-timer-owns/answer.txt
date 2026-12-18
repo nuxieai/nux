@@ -1,0 +1,13 @@
+== 264 task-timer-owns (main.pr)
+
+main.pr:119:5 task.device_timer
+  119 |     after(1h, give_up)
+      |     ^^^^^^^^^^^^^^^^^^
+  this task's `when` reads `annual_product`, which only the person's device knows, so nobody can run its timer while the server holds the Experience
+  fix: Use `change` on this task to set state, and time a second task from that state: `task seen  when here and pro.owned`, `change(mark)`, then `task later  when marked`, `after(10s, act)`.
+  main.pr:23:12 `annual_product` is known only to the person's device
+
+task.device_timer: A task whose `when` reads what only the person's device knows runs with `change`. `after` and `every` count from the moment the `when` became true, and the server does not know that moment.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain task.device_timer` shows a program refused with that id and the same program corrected.

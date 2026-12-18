@@ -1,0 +1,32 @@
+routes nav
+  pick "/"
+
+event client goals_started()
+
+component Goals
+  state goal = ""  persist
+
+  on goals_started
+    begin
+
+  action begin
+    nav = push(nav, path("pick"))
+
+  action calm
+    goal = "calm"
+
+  view
+    for e in stack(nav) key=e.id
+      Pick(goal=goal, calm=calm)
+
+component Pick
+  props
+    goal: string
+    calm: action
+
+  view
+    column
+      text "What do you want more of?" id="title"
+      text goal id="goal"
+      button id="calm" press=calm
+        text "Calm"

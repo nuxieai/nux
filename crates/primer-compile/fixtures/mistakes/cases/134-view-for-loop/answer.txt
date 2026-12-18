@@ -1,0 +1,12 @@
+== 134 view-for-loop (paywall.pr)
+
+paywall.pr:84:9 for.no_key
+  84 |         for choice in plans
+     |         ^^^
+  this `for` gives its rows no `key=`, by which a row keeps its state when the list changes
+  fix: Add `key=` with a value that is different for every row.
+
+for.no_key: A `for` in a view has a `key`: a value read from the item that is different for every row, by which a row keeps its state when the list changes.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain for.no_key` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+413	view-match-gives-text	paywall	SwiftUI, JSX	The Buy button's label chosen by the selected plan with a `match` beneath the label's `text`, each case giving the words, as a JSX expression or a SwiftUI `switch` chooses a label's string in place.	refused	match.subject	80:23	80:31

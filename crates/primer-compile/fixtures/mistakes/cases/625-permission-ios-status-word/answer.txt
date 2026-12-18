@@ -1,0 +1,12 @@
+== 625 permission-ios-status-word (main.pr)
+
+main.pr:41:46 enum.not_member
+  41 |   derive can_notify = notifications.state == "authorized"
+     |                                              ^^^^^^^^^^^^
+  the value it is compared with is one of "unknown", "prompt", "granted" and "denied", and `"authorized"` is not one of them, so the two are never equal
+  fix: Write one of them, such as `"unknown"`.
+
+enum.not_member: A value of an `enum<…>` is one of its values, quoted and written exactly as listed; an attribute or a style property that takes words, such as `presentation=` or `align-items=`, takes one of its own, and a color names a token of the `theme`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain enum.not_member` shows a program refused with that id and the same program corrected.

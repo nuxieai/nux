@@ -1,0 +1,15 @@
+test "actions send push without data and sms with data"
+  event upgrade_tapped
+  expect route offer
+  tap "push_btn"
+  expect sent push template="instant_nudge"
+  tap "sms_btn"
+  expect sent sms template="vip_code" data.discount=20 data.code="SAVE20"
+
+test "server task sends email after one day away"
+  event upgrade_tapped
+  expect route offer
+  tap "not_now"
+  app closes
+  clock +1d
+  expect sent email template="come_back" data.discount=25 data.code="COMEBACK25"

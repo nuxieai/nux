@@ -1,0 +1,12 @@
+== 582 cue-before-work-start-time (done.pr)
+
+done.pr:17:51 keyframes.cue_past_end
+  17 |       text "Welcome to Stillwater Pro." animation="rise 500ms" animationcue=reveal
+     |                                                   ^^^^^^^^^^^^
+  `rise`'s `cue=` at `60%` falls at `300ms` of this 500ms play, outside the part that plays, from `400ms` to `500ms` (`work-start=` to `work-end=`)
+  fix: Move the `cue=` to a time at or before the block's last frame, inside the part of it that plays.
+
+keyframes.cue_past_end: A block's `cue=` is at a time the block plays: at or before its last frame, and from its `work-start=` to its `work-end=` when it has them.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.cue_past_end` shows a program refused with that id and the same program corrected.

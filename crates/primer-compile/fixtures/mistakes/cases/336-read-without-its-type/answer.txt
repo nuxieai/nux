@@ -1,0 +1,12 @@
+== 336 read-without-its-type (main.pr)
+
+main.pr:25:12 resource.shape_missing
+  25 |   resource tagline = variant_of(name="tagline")
+     |            ^^^^^^^
+  `resource tagline = variant_of(name="tagline")`: `variant_of` does not say what it answers, so say it here, after the name: a shape declared for it, `shape Tagline` with its fields and `resource tagline: Tagline = variant_of(name="tagline")`, or the values it holds, each quoted, `resource tagline: enum<"a", "b"> = variant_of(name="tagline")`.
+  fix: Write the answer's type after the name: a `shape` declared for it, or the values it holds, each quoted, inside `enum<` and `>`.
+
+resource.shape_missing: A read of a source that does not say what it answers says it: the type after the read's name.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain resource.shape_missing` shows a program refused with that id and the same program corrected.

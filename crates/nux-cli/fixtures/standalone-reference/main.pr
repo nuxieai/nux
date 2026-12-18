@@ -1,0 +1,121 @@
+use device, open_link from "nux/app"
+use Product, Purchase, product, purchase from "nux/store"
+use shader from "nux/graphics"
+use text-motion, text-range from "nux/text"
+use AccountSnapshot, record_upgrade from "acme/account"
+
+theme
+  surface = "light-dark(#f6f8f7, #0d1214)"
+  ink = "light-dark(#16211d, #eef3f1)"
+  accent = "light-dark(#2288cc, #58b8ff)"
+
+routes nav
+  offer "/"
+  done "/done"
+
+resource client member_name: string
+send client analytics_ping(screen: string)
+event client opened()
+
+component App
+  resource annual = product(ios="com.acme.pro.annual", android="pro:annual")
+  state speed = 0.6
+  state declined = false
+  mutation bought: Purchase  then landed
+
+  on opened
+    start
+
+  action start
+    analytics_ping(screen="offer")
+    nav = push(nav, path("offer"))
+
+  action boost
+    speed = 1.8
+
+  action buy
+    if current(annual)
+      declined = false
+      send bought = purchase(annual)
+
+  action landed
+    match bought
+      case some(bought)
+        if bought.status == "completed"
+          record_upgrade(snapshot=AccountSnapshot(member_name=member_name, tier="annual"))
+          nav = replace(nav, path("done"))
+        else if bought.status == "failed"
+          declined = true
+      case none
+
+  action open_terms
+    open_link("https://example.com/terms")
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "offer"
+        Offer(
+          member_name=member_name,
+          platform=device.platform,
+          price=annual.price,
+          ready=current(annual),
+          speed=speed,
+          waiting=pending(bought),
+          failed=declined or failed(bought),
+          boost=boost,
+          buy=buy,
+          open_terms=open_terms,
+          close=close
+        )
+      if e.name == "done"
+        Done(member_name=member_name, close=close)
+
+component Offer
+  props
+    member_name: string
+    platform: string
+    price: string
+    ready: boolean
+    speed: number
+    waiting: boolean
+    failed: boolean
+    boost: action
+    buy: action
+    open_terms: action
+    close: action
+
+  view
+    column id="offer_page" width="100%" height="100%" padding=24 gap=16 background-color="surface"
+      shader "shaders/aurora.wgsl" id="aurora" width=320 height=160 speed=speed tint="accent" enabled=true
+      text `Welcome ${member_name}` id="headline" color="ink"
+      text-motion target="headline" y=8 opacity=0.9
+        text-range unit="word" modify-from=0.5
+      text price id="price" color="ink"
+      text platform id="platform" color="ink"
+      button id="boost" press=boost
+        text "Boost Aurora"
+      if waiting
+        text "Processing purchase..." id="waiting"
+      else
+        button id="buy" disabled=(not ready) press=buy
+          text "Upgrade Now"
+      if failed
+        text "Purchase did not complete." id="error"
+      button id="terms" press=open_terms
+        text "Terms"
+      button id="close" press=close
+        text "Not now"
+
+component Done
+  props
+    member_name: string
+    close: action
+
+  view
+    column id="done_page" width="100%" height="100%" padding=24 gap=16 background-color="surface"
+      text `You are all set, ${member_name}` id="done_title" color="ink"
+      button id="finish" press=close
+        text "Done"

@@ -1,0 +1,1 @@
+250	task-key-colon	main	YAML	`key: name` for `key=name`.	refused	syntax.expected	104:40	104:41

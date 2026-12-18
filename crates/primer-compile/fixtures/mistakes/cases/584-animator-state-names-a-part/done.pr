@@ -1,0 +1,29 @@
+keyframes arrive
+  "welcome"
+    0ms opacity=0
+    400ms opacity=1
+
+keyframes tick
+  "check"
+    0ms opacity=0
+    300ms opacity=1
+
+component Done
+  props
+    close: action
+
+  animator
+    layer welcome
+      entry
+        to arrive
+      state arrive animation="arrive"
+        to ticked exit-time=100%
+      state ticked animation="tick"
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      svg viewBox="0 0 24 24" width=24
+        path d="M5 12 L10 17 L19 7" fill="none" stroke=#2f7d63 stroke-width=2 id="check"
+      text "Welcome to Stillwater Pro." id="welcome"
+      button id="close" press=close
+        text "Start listening"

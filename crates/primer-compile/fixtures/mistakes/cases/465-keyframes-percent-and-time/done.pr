@@ -1,0 +1,13 @@
+keyframes rise
+  0% opacity=0 margin-top=12
+  300ms opacity=1 margin-top=0
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro." animation="rise 300ms ease-out"
+      button id="close" press=close
+        text "Start listening"

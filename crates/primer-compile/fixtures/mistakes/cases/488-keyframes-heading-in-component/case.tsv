@@ -1,0 +1,1 @@
+488	keyframes-heading-in-component	paywall	CSS	The plans column plays a block whose heading names `"price"`, inside `PlanCard`, as a CSS descendant selector reaches into a component's markup.	refused	keyframes.heading_use	80:68	80:76

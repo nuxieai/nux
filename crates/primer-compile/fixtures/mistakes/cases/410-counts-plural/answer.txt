@@ -1,0 +1,13 @@
+== 410 counts-plural (main.pr)
+
+main.pr:23:20 name.unknown
+  23 |   resource shown = counts("offer_shown")
+     |                    ^^^^^^
+  nothing in reach is named `counts`; `count`, spelled near it, is a `source` from `"nuxie/person"`, and this file does not bring it in
+  fix: Write `count` here, and add `use count from "nuxie/person"` at the top of this file, after its other `use` lines.
+  nuxie/person.pr:5:15 `count` is declared here
+
+name.unknown: A name is read only where something of that name is in reach: a value the action receives, a member of the component, or a declaration at the top of the file or brought in from another with `use`; a `use` brings in only what its file declares.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain name.unknown` shows a program refused with that id and the same program corrected.

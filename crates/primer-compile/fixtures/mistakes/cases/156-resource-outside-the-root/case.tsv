@@ -1,0 +1,1 @@
+156	resource-outside-the-root	done	React, SwiftUI	A component the root presents asking for its own data, as a view loads its own.	refused	resource.not_root	10:3	10:27

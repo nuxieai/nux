@@ -1,0 +1,1 @@
+818	line-clamp-in-style	done	CSS	Limiting the done page's title to two lines with CSS's `line-clamp=2` inside a `style` block.	refused	style.unknown_property	2:3	2:13

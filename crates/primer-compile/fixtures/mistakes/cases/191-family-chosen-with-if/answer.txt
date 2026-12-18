@@ -1,0 +1,12 @@
+== 191 family-chosen-with-if (paywall.pr)
+
+paywall.pr:80:95 font.runs
+  80 |             text (selected == "annual_offer" ? "Claim the offer" : "Continue") class=BuyLabel font-family=(selected == "annual_offer" ? "Display" : "Brand")
+     |                                                                                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `font-family` here is not a font's name written out
+  fix: Write the text once under each side of an `if`, each with its own `font-family`.
+
+font.runs: A text's font is a name written out: `font-family` is not worked out as the view runs.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain font.runs` shows a program refused with that id and the same program corrected.

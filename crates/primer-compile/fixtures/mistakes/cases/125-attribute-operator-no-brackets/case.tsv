@@ -1,0 +1,1 @@
+125	attribute-operator-no-brackets	paywall	any	An operator in an attribute with no brackets.	refused	syntax.expected	84:37	84:38

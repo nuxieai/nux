@@ -1,0 +1,12 @@
+== 148 whole-react-component (done.pr)
+
+done.pr:1:1 foreign.export_keyword
+  1 | export default function Done({ close }) {
+    | ^^^^^^
+  Nux has no `export`; every declaration at the top of a file can be brought in with `use`
+  fix: Leave out `export`.
+
+foreign.export_keyword: Every declaration at the top of a file can be brought into another file with `use`; nothing marks it as shared.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.export_keyword` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,70 @@
+routes nav
+  plans "/"
+  checkout "/checkout"
+  home "/home"
+  quick "/quick"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("plans"))
+
+  action show
+    nav = push(nav, path("checkout"))
+
+  action back_out
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "plans"
+        Plans(choose=show)  presentation="cover"
+      if e.name == "checkout"
+        Checkout(close=back_out)  presentation="move"
+      if e.name == "home"
+        Home(close=back_out)
+      if e.name == "quick"
+        Checkout(close=back_out)  presentation="fade"
+
+component Plans
+  props
+    choose: action
+  state price = "$39"
+  view
+    column
+      box id="swatch" width=40 height=40 background-color=#1d3a5c border-radius=8
+      button id="plan" press=choose background-color=#1d3a5c border-radius=16
+        text "Yearly" id="name"
+      text price id="price"
+      text "Choose a plan" id="title"
+      Badge
+
+component Checkout
+  props
+    close: action
+  state price = "$39"
+  view
+    column
+      box id="swatch" width=64 height=64 background-color=#1d3a5c border-radius=8
+      column id="plan" background-color=#1d3a5c
+        text "Yearly" id="name"
+      text price id="price"
+      text "Checkout" id="title"
+      button press=close
+        text "Back"
+
+component Home
+  props
+    close: action
+  view
+    column
+      text "Welcome" id="welcome"
+      Checkout(close=close)
+
+component Badge
+  view
+    text "Best value"

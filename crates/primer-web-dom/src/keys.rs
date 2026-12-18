@@ -1,0 +1,375 @@
+//! Stable numeric engine type keys and property keys decoded from `PRMP`
+//! `ElementObjectRow`, `ConstantRow`, `BindingTargetRow`, `MotionPartRow`,
+//! and `ExitObjectRow` tables without depending on the renderer or schema
+//! crates.
+
+#![allow(dead_code)]
+
+pub use primer_plan::property::app_keys::*;
+
+// Engine object type keys (`ElementObjectRow::kind`, `MotionPartRow::kind`).
+pub const TYPE_NODE: u16 = 2;
+pub const TYPE_SHAPE: u16 = 3;
+pub const TYPE_STRAIGHT_VERTEX: u16 = 5;
+pub const TYPE_CUBIC_DETACHED_VERTEX: u16 = 6;
+pub const TYPE_POINTS_PATH: u16 = 16;
+pub const TYPE_RADIAL_GRADIENT: u16 = 17;
+pub const TYPE_SOLID_COLOR: u16 = 18;
+pub const TYPE_GRADIENT_STOP: u16 = 19;
+pub const TYPE_FILL: u16 = 20;
+pub const TYPE_LINEAR_GRADIENT: u16 = 22;
+pub const TYPE_STROKE: u16 = 24;
+pub const TYPE_KEYED_OBJECT: u16 = 25;
+pub const TYPE_KEYED_PROPERTY: u16 = 26;
+pub const TYPE_CUBIC_EASE_INTERPOLATOR: u16 = 28;
+pub const TYPE_KEYFRAME_DOUBLE: u16 = 30;
+pub const TYPE_LINEAR_ANIMATION: u16 = 31;
+pub const TYPE_KEYFRAME_COLOR: u16 = 37;
+pub const TYPE_STATE_MACHINE: u16 = 53;
+pub const TYPE_STATE_MACHINE_NUMBER: u16 = 56;
+pub const TYPE_STATE_MACHINE_LAYER: u16 = 57;
+pub const TYPE_STATE_MACHINE_TRIGGER: u16 = 58;
+pub const TYPE_STATE_MACHINE_BOOL: u16 = 59;
+pub const TYPE_STATE_TRANSITION: u16 = 65;
+pub const TYPE_BLEND_STATE_DIRECT: u16 = 73;
+pub const TYPE_BLEND_ANIMATION_1D: u16 = 75;
+pub const TYPE_BLEND_STATE_1D_INPUT: u16 = 76;
+pub const TYPE_BLEND_ANIMATION_DIRECT: u16 = 77;
+pub const TYPE_BLEND_STATE_TRANSITION: u16 = 78;
+pub const TYPE_IMAGE: u16 = 100;
+pub const TYPE_TEXT: u16 = 134;
+pub const TYPE_TEXT_VALUE_RUN: u16 = 135;
+pub const TYPE_TEXT_STYLE_PAINT: u16 = 137;
+pub const TYPE_TEXT_STYLE_AXIS: u16 = 144;
+pub const TYPE_TEXT_MODIFIER_RANGE: u16 = 158;
+pub const TYPE_TEXT_MODIFIER_GROUP: u16 = 159;
+pub const TYPE_LAYOUT_COMPONENT: u16 = 409;
+pub const TYPE_LAYOUT_COMPONENT_STYLE: u16 = 420;
+pub const TYPE_KEYFRAME_UINT: u16 = 450;
+pub const TYPE_SCROLL_CONSTRAINT: u16 = 521;
+pub const TYPE_BLEND_STATE_1D_VIEW_MODEL: u16 = 528;
+pub const TYPE_FEATHER: u16 = 533;
+pub const TYPE_TEXT_INPUT: u16 = 569;
+pub const TYPE_SCRIPTED_DRAWABLE: u16 = 603;
+pub const TYPE_SCRIPT_INPUT_NUMBER: u16 = 611;
+pub const TYPE_SCRIPT_INPUT_TRIGGER: u16 = 618;
+pub const TYPE_SCRIPT_INPUT_ARTBOARD: u16 = 621;
+pub const TYPE_SCRIPT_INPUT_COLOR: u16 = 626;
+pub const TYPE_SCRIPT_INPUT_STRING: u16 = 627;
+pub const TYPE_SCRIPT_INPUT_BOOLEAN: u16 = 631;
+pub const TYPE_SEMANTIC_DATA: u16 = 668;
+pub const TYPE_VIDEO: u16 = 60001;
+pub const TYPE_TEXT_STYLE_DECORATION: u16 = 60002;
+pub const TYPE_SPRING_INTERPOLATOR: u16 = 60004;
+pub const TYPE_PROPERTY_TRANSITION: u16 = 60005;
+pub const TYPE_SCRIPT_INPUT_IMAGE: u16 = 60008;
+pub const TYPE_SCRIPT_INPUT_VIDEO: u16 = 60009;
+pub const TYPE_LAYOUT_CSS_STYLE: u16 = 61000;
+pub const TYPE_BOX_BORDER: u16 = 61001;
+pub const TYPE_BOX_GRADIENT: u16 = 61002;
+pub const TYPE_BOX_SHADOW: u16 = 61003;
+pub const TYPE_TEXT_STYLE_CSS_TEXT: u16 = 61005;
+pub const TYPE_SHADER_DRAWABLE: u16 = 63000;
+pub const TYPE_SHADER_EFFECT: u16 = 63001;
+pub const TYPE_SHADER_PAINT: u16 = 63002;
+pub const TYPE_SHADER_INPUT_FLOAT: u16 = 63003;
+pub const TYPE_SHADER_INPUT_VEC2: u16 = 63004;
+pub const TYPE_SHADER_INPUT_VEC3: u16 = 63005;
+pub const TYPE_SHADER_INPUT_VEC4: u16 = 63006;
+pub const TYPE_SHADER_INPUT_COLOR: u16 = 63007;
+pub const TYPE_SHADER_INPUT_BOOL: u16 = 63008;
+pub const TYPE_SHADER_INPUT_INT: u16 = 63009;
+pub const TYPE_SHADER_INPUT_IMAGE: u16 = 63010;
+pub const TYPE_SHADER_INPUT_VIDEO: u16 = 63011;
+pub const TYPE_MODEL3D: u16 = 63014;
+pub const TYPE_SCENE3D: u16 = 63100;
+pub const TYPE_SCRIPT_INPUT_MODEL3D: u16 = 63102;
+pub const TYPE_SCRIPT_INPUT_MATERIAL3D: u16 = 63103;
+
+// Common component / transform properties.
+pub const PROP_COMPONENT_NAME: u16 = 4;
+pub const PROP_LAYOUT_WIDTH: u16 = 7;
+pub const PROP_LAYOUT_HEIGHT: u16 = 8;
+pub const PROP_NODE_X: u16 = 13;
+pub const PROP_NODE_Y: u16 = 14;
+pub const PROP_TRANSFORM_ROTATION: u16 = 15;
+pub const PROP_TRANSFORM_SCALE_X: u16 = 16;
+pub const PROP_TRANSFORM_SCALE_Y: u16 = 17;
+pub const PROP_OPACITY: u16 = 18;
+pub const PROP_VERTEX_X: u16 = 24;
+pub const PROP_VERTEX_Y: u16 = 25;
+pub const PROP_POINTS_IS_CLOSED: u16 = 32;
+pub const PROP_SOLID_COLOR_VALUE: u16 = 37;
+pub const PROP_GRADIENT_STOP_COLOR: u16 = 38;
+pub const PROP_GRADIENT_STOP_POSITION: u16 = 39;
+pub const PROP_STROKE_THICKNESS: u16 = 47;
+pub const PROP_KEYED_OBJECT_ID: u16 = 51;
+pub const PROP_KEYED_PROPERTY_KEY: u16 = 53;
+pub const PROP_ANIMATION_NAME: u16 = 55;
+pub const PROP_ANIMATION_FPS: u16 = 56;
+pub const PROP_ANIMATION_DURATION: u16 = 57;
+pub const PROP_ANIMATION_LOOP: u16 = 59;
+pub const PROP_CUBIC_X1: u16 = 63;
+pub const PROP_CUBIC_Y1: u16 = 64;
+pub const PROP_CUBIC_X2: u16 = 65;
+pub const PROP_CUBIC_Y2: u16 = 66;
+pub const PROP_KEYFRAME_FRAME: u16 = 67;
+pub const PROP_KEYFRAME_DOUBLE_VALUE: u16 = 70;
+pub const PROP_KEYFRAME_COLOR_VALUE: u16 = 88;
+pub const PROP_KEYFRAME_UINT_VALUE: u16 = 631;
+pub const PROP_LAYOUT_CLIP: u16 = 196;
+
+// Image / media / text properties.
+pub const PROP_IMAGE_ASSET_ID: u16 = 206;
+pub const PROP_IMAGE_FIT: u16 = 974;
+pub const PROP_TEXT_INPUT_ALIGN: u16 = 222;
+pub const PROP_TEXT_RUN_TEXT: u16 = 268;
+pub const PROP_TEXT_STYLE_FONT_SIZE: u16 = 274;
+pub const PROP_TEXT_STYLE_FONT_ASSET_ID: u16 = 279;
+pub const PROP_TEXT_ALIGN: u16 = 281;
+pub const PROP_TEXT_OVERFLOW: u16 = 287;
+pub const PROP_TEXT_AXIS_VALUE: u16 = 288;
+pub const PROP_TEXT_AXIS_TAG: u16 = 289;
+pub const PROP_TEXT_STYLE_LINE_HEIGHT: u16 = 370;
+pub const PROP_TEXT_STYLE_LETTER_SPACING: u16 = 390;
+pub const PROP_TEXT_INPUT_MAX_CHARS: u16 = 489;
+pub const PROP_TEXT_WRAP: u16 = 683;
+pub const PROP_TEXT_INPUT_TEXT: u16 = 817;
+pub const PROP_TEXT_INPUT_MULTILINE: u16 = 979;
+pub const PROP_TEXT_INPUT_OBSCURED: u16 = 1095;
+pub const PROP_TEXT_DECORATION_LINE: u16 = 60022;
+pub const PROP_TEXT_CSS_TRANSFORM: u16 = 61104;
+pub const PROP_TEXT_CSS_WHITE_SPACE: u16 = 61105;
+
+// Corner radii (`LayoutComponentStyleBase`).
+pub const PROP_RADIUS_TL: u16 = 640;
+pub const PROP_RADIUS_TR: u16 = 641;
+pub const PROP_RADIUS_BL: u16 = 642;
+pub const PROP_RADIUS_BR: u16 = 643;
+
+// Feather / shadow.
+pub const PROP_FEATHER_STRENGTH: u16 = 749;
+pub const PROP_FEATHER_OFFSET_X: u16 = 750;
+pub const PROP_FEATHER_OFFSET_Y: u16 = 751;
+pub const PROP_BOX_SHADOW_SPREAD: u16 = 61096;
+
+// ScriptedDrawable & inputs.
+pub const PROP_SCRIPTED_DRAWABLE_SCRIPT_ASSET_ID: u16 = 848;
+pub const PROP_CUSTOM_NUMBER_VALUE: u16 = 243;
+pub const PROP_CUSTOM_BOOL_VALUE: u16 = 245;
+pub const PROP_CUSTOM_STRING_VALUE: u16 = 246;
+pub const PROP_CUSTOM_COLOR_VALUE: u16 = 836;
+pub const PROP_CUSTOM_TRIGGER_VALUE: u16 = 870;
+pub const PROP_SCRIPT_INPUT_IMAGE_ASSET_ID: u16 = 60048;
+pub const PROP_SCRIPT_INPUT_VIDEO_ASSET_ID: u16 = 60049;
+pub const PROP_SCRIPT_INPUT_MODEL3D_ASSET_ID: u16 = 63111;
+pub const PROP_SCRIPT_INPUT_MATERIAL3D_ASSET_ID: u16 = 63112;
+
+// SemanticDataBase.
+pub const PROP_SEMANTIC_ROLE: u16 = 982;
+pub const PROP_SEMANTIC_LABEL: u16 = 983;
+pub const PROP_SEMANTIC_VALUE: u16 = 984;
+pub const PROP_SEMANTIC_IS_CHECKED: u16 = 998;
+pub const PROP_SEMANTIC_IS_DISABLED: u16 = 1002;
+pub const PROP_SEMANTIC_IS_HIDDEN: u16 = 1004;
+
+// VideoBase.
+pub const PROP_VIDEO_AUTOPLAY: u16 = 60003;
+pub const PROP_VIDEO_LOOP: u16 = 60004;
+pub const PROP_VIDEO_MUTED: u16 = 60005;
+pub const PROP_VIDEO_VOLUME: u16 = 60006;
+pub const PROP_VIDEO_PLAYBACK_RATE: u16 = 60007;
+pub const PROP_VIDEO_POSTER_ASSET_ID: u16 = 60009;
+pub const PROP_VIDEO_PAUSED: u16 = 60016;
+pub const PROP_VIDEO_POSITION: u16 = 60017;
+
+// Spring / PropertyTransition.
+pub const PROP_SPRING_BOUNCE: u16 = 60029;
+pub const PROP_SPRING_STIFFNESS: u16 = 60030;
+pub const PROP_SPRING_DAMPING: u16 = 60031;
+pub const PROP_SPRING_MASS: u16 = 60032;
+pub const PROP_TRANSITION_PROPERTY_KEY: u16 = 60033;
+pub const PROP_TRANSITION_DURATION: u16 = 60034;
+pub const PROP_TRANSITION_DELAY: u16 = 60035;
+pub const PROP_TRANSITION_INTERPOLATOR_ID: u16 = 60036;
+
+// LayoutCssStyleBase.
+pub const PROP_CSS_DISPLAY: u16 = 61000;
+pub const PROP_CSS_POSITION: u16 = 61002;
+pub const PROP_CSS_OVERFLOW_X: u16 = 61003;
+pub const PROP_CSS_OVERFLOW_Y: u16 = 61004;
+pub const PROP_CSS_FLEX_DIRECTION: u16 = 61006;
+pub const PROP_CSS_FLEX_GROW: u16 = 61008;
+pub const PROP_CSS_FLEX_SHRINK: u16 = 61009;
+pub const PROP_CSS_FLEX_BASIS_KIND: u16 = 61010;
+pub const PROP_CSS_FLEX_BASIS: u16 = 61011;
+pub const PROP_CSS_FLEX_BASIS_PERCENT: u16 = 61012;
+pub const PROP_CSS_ALIGN_ITEMS: u16 = 61013;
+pub const PROP_CSS_ALIGN_SELF: u16 = 61014;
+pub const PROP_CSS_JUSTIFY_CONTENT: u16 = 61018;
+pub const PROP_CSS_ASPECT_RATIO: u16 = 61020;
+pub const PROP_CSS_WIDTH_KIND: u16 = 61021;
+pub const PROP_CSS_WIDTH: u16 = 61022;
+pub const PROP_CSS_WIDTH_PERCENT: u16 = 61023;
+pub const PROP_CSS_HEIGHT_KIND: u16 = 61024;
+pub const PROP_CSS_HEIGHT: u16 = 61025;
+pub const PROP_CSS_HEIGHT_PERCENT: u16 = 61026;
+pub const PROP_CSS_MIN_WIDTH_KIND: u16 = 61027;
+pub const PROP_CSS_MIN_WIDTH: u16 = 61028;
+pub const PROP_CSS_MIN_WIDTH_PERCENT: u16 = 61029;
+pub const PROP_CSS_MIN_HEIGHT_KIND: u16 = 61030;
+pub const PROP_CSS_MIN_HEIGHT: u16 = 61031;
+pub const PROP_CSS_MIN_HEIGHT_PERCENT: u16 = 61032;
+pub const PROP_CSS_MAX_WIDTH_KIND: u16 = 61033;
+pub const PROP_CSS_MAX_WIDTH: u16 = 61034;
+pub const PROP_CSS_MAX_WIDTH_PERCENT: u16 = 61035;
+pub const PROP_CSS_MAX_HEIGHT_KIND: u16 = 61036;
+pub const PROP_CSS_MAX_HEIGHT: u16 = 61037;
+pub const PROP_CSS_MAX_HEIGHT_PERCENT: u16 = 61038;
+pub const PROP_CSS_MARGIN_TOP: u16 = 61040;
+pub const PROP_CSS_MARGIN_TOP_PERCENT: u16 = 61041;
+pub const PROP_CSS_MARGIN_RIGHT: u16 = 61043;
+pub const PROP_CSS_MARGIN_RIGHT_PERCENT: u16 = 61044;
+pub const PROP_CSS_MARGIN_BOTTOM: u16 = 61046;
+pub const PROP_CSS_MARGIN_BOTTOM_PERCENT: u16 = 61047;
+pub const PROP_CSS_MARGIN_LEFT: u16 = 61049;
+pub const PROP_CSS_MARGIN_LEFT_PERCENT: u16 = 61050;
+pub const PROP_CSS_INSET_TOP_KIND: u16 = 61051;
+pub const PROP_CSS_INSET_TOP: u16 = 61052;
+pub const PROP_CSS_INSET_TOP_PERCENT: u16 = 61053;
+pub const PROP_CSS_INSET_RIGHT_KIND: u16 = 61054;
+pub const PROP_CSS_INSET_RIGHT: u16 = 61055;
+pub const PROP_CSS_INSET_RIGHT_PERCENT: u16 = 61056;
+pub const PROP_CSS_INSET_BOTTOM_KIND: u16 = 61057;
+pub const PROP_CSS_INSET_BOTTOM: u16 = 61058;
+pub const PROP_CSS_INSET_BOTTOM_PERCENT: u16 = 61059;
+pub const PROP_CSS_INSET_LEFT_KIND: u16 = 61060;
+pub const PROP_CSS_INSET_LEFT: u16 = 61061;
+pub const PROP_CSS_INSET_LEFT_PERCENT: u16 = 61062;
+pub const PROP_CSS_PADDING_TOP: u16 = 61063;
+pub const PROP_CSS_PADDING_TOP_PERCENT: u16 = 61064;
+pub const PROP_CSS_PADDING_RIGHT: u16 = 61065;
+pub const PROP_CSS_PADDING_RIGHT_PERCENT: u16 = 61066;
+pub const PROP_CSS_PADDING_BOTTOM: u16 = 61067;
+pub const PROP_CSS_PADDING_BOTTOM_PERCENT: u16 = 61068;
+pub const PROP_CSS_PADDING_LEFT: u16 = 61069;
+pub const PROP_CSS_PADDING_LEFT_PERCENT: u16 = 61070;
+pub const PROP_CSS_BORDER_TOP: u16 = 61071;
+pub const PROP_CSS_BORDER_RIGHT: u16 = 61072;
+pub const PROP_CSS_BORDER_BOTTOM: u16 = 61073;
+pub const PROP_CSS_BORDER_LEFT: u16 = 61074;
+pub const PROP_CSS_ROW_GAP: u16 = 61075;
+pub const PROP_CSS_ROW_GAP_PERCENT: u16 = 61076;
+pub const PROP_CSS_COLUMN_GAP: u16 = 61077;
+pub const PROP_CSS_COLUMN_GAP_PERCENT: u16 = 61078;
+pub const PROP_CSS_RADIUS_TL_PERCENT: u16 = 61079;
+pub const PROP_CSS_RADIUS_TR_PERCENT: u16 = 61080;
+pub const PROP_CSS_RADIUS_BR_PERCENT: u16 = 61081;
+pub const PROP_CSS_RADIUS_BL_PERCENT: u16 = 61082;
+pub const PROP_BOX_BORDER_SIDES: u16 = 61083;
+pub const PROP_BOX_GRADIENT_ANGLE: u16 = 61084;
+pub const PROP_CSS_Z_INDEX_KIND: u16 = 61099;
+pub const PROP_CSS_Z_INDEX: u16 = 61100;
+pub const PROP_BOX_BORDER_STYLE: u16 = 61103;
+pub const PROP_CSS_VISIBILITY: u16 = 61109;
+pub const PROP_CSS_PRESSABLE: u16 = 61110;
+pub const PROP_CSS_PRESS_BG_COLOR: u16 = 61111;
+pub const PROP_CSS_PRESS_OPACITY: u16 = 61112;
+pub const PROP_CSS_PRESS_SCALE: u16 = 61113;
+
+// State machine & layer mix properties.
+pub const PROP_SM_COMPONENT_NAME: u16 = 138;
+pub const PROP_STATE_TRANSITION_DURATION: u16 = 158;
+pub const PROP_STATE_TRANSITION_EXIT_TIME: u16 = 160;
+pub const PROP_SM_LAYER_BLEND_MODE: u16 = 60052;
+pub const PROP_SM_LAYER_MIX_VALUE: u16 = 60053;
+pub const PROP_SM_LAYER_MIX_INPUT_ID: u16 = 60054;
+
+// Declarative WGSL shaders & shader inputs (`defs/nuxie/shader_*.json`).
+pub const PROP_SHADER_DRAWABLE_ASSET_ID: u16 = 63000;
+pub const PROP_SHADER_DRAWABLE_PAUSED: u16 = 63006;
+pub const PROP_SHADER_DRAWABLE_TIME_SCALE: u16 = 63007;
+pub const PROP_SHADER_DRAWABLE_RESOLUTION_SCALE: u16 = 63009;
+pub const PROP_SHADER_DRAWABLE_DEPTH: u16 = 63019;
+pub const PROP_SHADER_EFFECT_ASSET_ID: u16 = 63010;
+pub const PROP_SHADER_EFFECT_ENABLED: u16 = 63011;
+pub const PROP_SHADER_EFFECT_MAX_SAMPLE_OFFSET: u16 = 63012;
+pub const PROP_SHADER_EFFECT_PAUSED: u16 = 63016;
+pub const PROP_SHADER_EFFECT_TIME_SCALE: u16 = 63017;
+pub const PROP_SHADER_EFFECT_RESOLUTION_SCALE: u16 = 63018;
+pub const PROP_SHADER_PAINT_ASSET_ID: u16 = 63020;
+pub const PROP_SHADER_PAINT_OPACITY: u16 = 63021;
+pub const PROP_SHADER_PAINT_PAUSED: u16 = 63022;
+pub const PROP_SHADER_PAINT_TIME_SCALE: u16 = 63023;
+pub const PROP_SHADER_INPUT_FLOAT_VALUE: u16 = 63030;
+pub const PROP_SHADER_INPUT_VEC2_X: u16 = 63031;
+pub const PROP_SHADER_INPUT_VEC2_Y: u16 = 63032;
+pub const PROP_SHADER_INPUT_VEC3_X: u16 = 63033;
+pub const PROP_SHADER_INPUT_VEC3_Y: u16 = 63034;
+pub const PROP_SHADER_INPUT_VEC3_Z: u16 = 63035;
+pub const PROP_SHADER_INPUT_VEC4_X: u16 = 63036;
+pub const PROP_SHADER_INPUT_VEC4_Y: u16 = 63037;
+pub const PROP_SHADER_INPUT_VEC4_Z: u16 = 63038;
+pub const PROP_SHADER_INPUT_VEC4_W: u16 = 63039;
+pub const PROP_SHADER_INPUT_COLOR_VALUE: u16 = 63040;
+pub const PROP_SHADER_INPUT_BOOL_VALUE: u16 = 63041;
+pub const PROP_SHADER_INPUT_INT_VALUE: u16 = 63042;
+pub const PROP_SHADER_INPUT_IMAGE_ASSET_ID: u16 = 63043;
+pub const PROP_SHADER_INPUT_VIDEO_ASSET_ID: u16 = 63044;
+
+// Native 3D model (`defs/nuxie/model3d.json`).
+pub const PROP_MODEL3D_ASSET_ID: u16 = 63060;
+pub const PROP_MODEL3D_YAW: u16 = 63061;
+pub const PROP_MODEL3D_PITCH: u16 = 63062;
+pub const PROP_MODEL3D_DISTANCE: u16 = 63063;
+pub const PROP_MODEL3D_FOV: u16 = 63064;
+pub const PROP_MODEL3D_ORBIT: u16 = 63065;
+pub const PROP_MODEL3D_AUTO_ROTATE: u16 = 63066;
+pub const PROP_MODEL3D_ENVIRONMENT: u16 = 63067;
+pub const PROP_MODEL3D_EXPOSURE: u16 = 63068;
+pub const PROP_MODEL3D_TONE_MAPPING: u16 = 63069;
+pub const PROP_MODEL3D_CLIP: u16 = 63070;
+pub const PROP_MODEL3D_CLIP_TIME: u16 = 63071;
+pub const PROP_MODEL3D_PAUSED: u16 = 63072;
+pub const PROP_MODEL3D_SHADOW: u16 = 63073;
+
+// Procedural Luau 3D scene (`defs/nuxie/scene3d.json`).
+pub const PROP_SCENE3D_SCRIPT_ASSET_ID: u16 = 63100;
+pub const PROP_SCENE3D_PAUSED: u16 = 63101;
+pub const PROP_SCENE3D_TIME_SCALE: u16 = 63102;
+pub const PROP_SCENE3D_ENVIRONMENT: u16 = 63103;
+pub const PROP_SCENE3D_EXPOSURE: u16 = 63104;
+pub const PROP_SCENE3D_TONE_MAPPING: u16 = 63105;
+pub const PROP_SCENE3D_SHADOW: u16 = 63106;
+pub const PROP_SCENE3D_RESOLUTION_SCALE: u16 = 63107;
+pub const PROP_SCENE3D_REDUCE_MOTION: u16 = 63108;
+
+/// OpenType `wght` tag (`b"wght"` big-endian).
+pub const AXIS_WGHT: u32 = u32::from_be_bytes(*b"wght");
+
+/// Maps an engine property key to a CSS property name when emitting
+/// `transition:` or `@keyframes`.
+pub fn css_property_for_key(key: u16) -> Option<&'static str> {
+    match key {
+        PROP_OPACITY => Some("opacity"),
+        PROP_SOLID_COLOR_VALUE => Some("background-color"),
+        PROP_TRANSFORM_ROTATION | PROP_TRANSFORM_SCALE_X | PROP_TRANSFORM_SCALE_Y | PROP_NODE_X | PROP_NODE_Y => {
+            Some("transform")
+        }
+        PROP_CSS_WIDTH | PROP_CSS_WIDTH_PERCENT => Some("width"),
+        PROP_CSS_HEIGHT | PROP_CSS_HEIGHT_PERCENT => Some("height"),
+        PROP_CSS_PADDING_TOP | PROP_CSS_PADDING_RIGHT | PROP_CSS_PADDING_BOTTOM | PROP_CSS_PADDING_LEFT => {
+            Some("padding")
+        }
+        PROP_CSS_MARGIN_TOP | PROP_CSS_MARGIN_RIGHT | PROP_CSS_MARGIN_BOTTOM | PROP_CSS_MARGIN_LEFT => {
+            Some("margin")
+        }
+        PROP_RADIUS_TL | PROP_RADIUS_TR | PROP_RADIUS_BL | PROP_RADIUS_BR => Some("border-radius"),
+        PROP_CSS_BORDER_TOP | PROP_CSS_BORDER_RIGHT | PROP_CSS_BORDER_BOTTOM | PROP_CSS_BORDER_LEFT => {
+            Some("border-width")
+        }
+        PROP_TEXT_STYLE_FONT_SIZE => Some("font-size"),
+        PROP_CSS_ROW_GAP | PROP_CSS_COLUMN_GAP => Some("gap"),
+        _ => None,
+    }
+}

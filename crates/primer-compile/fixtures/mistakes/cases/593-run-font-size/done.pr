@@ -1,0 +1,11 @@
+component Done
+  props
+    close: action
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      text
+        text "Welcome to "
+        text "Stillwater Pro." font-size=20 font-weight=700
+      button id="close" press=close
+        text "Start listening"

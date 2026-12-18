@@ -1,0 +1,18 @@
+== 477 option-narrowed-by-if (main.pr)
+
+main.pr:83:10 optional.unguarded
+  83 |       if bought.status == "completed"
+     |          ^^^^^^
+  this may be `none`: take it apart with `match` before reading `.status`
+  fix: Write `match bought { case some(bought) => bought.status, case none => … }`, with the value to use when it is `none`.
+
+main.pr:87:15 optional.unguarded
+  87 |       else if bought.status == "failed"
+     |               ^^^^^^
+  this may be `none`: take it apart with `match` before reading `.status`
+  fix: Write `match bought { case some(bought) => bought.status, case none => … }`, with the value to use when it is `none`.
+
+optional.unguarded: An `option<T>` may be `none`, so it stands where a `T` is needed only through a `match`: `case some(x)` reads the value.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain optional.unguarded` shows a program refused with that id and the same program corrected.

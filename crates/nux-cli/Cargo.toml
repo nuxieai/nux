@@ -1,0 +1,49 @@
+[package]
+name = "nux-cli"
+version = "0.12.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Open-core Primer compiler, checker, standalone test runner, bundler, and Ed25519 bundle signer/verifier."
+
+[[bin]]
+name = "nux"
+path = "src/nux.rs"
+
+[dependencies]
+nux-bundle-verify = { path = "../nux-bundle-verify", features = ["sign"] }
+nux-kernels = { path = "../nux-kernels" }
+nux = { path = "../nux", default-features = false, features = ["scripting-luau"] }
+nux-model3d = { path = "../nux-model3d" }
+nux-render-api = { path = "../nux-render-api" }
+primer-compile = { path = "../primer-compile" }
+# Compiles the folder and runs its tests, as every host does.
+primer-folder = { path = "../primer-folder" }
+nux-machine = { path = "../nux-machine" }
+nux-standalone-harness = { path = "../nux-standalone-harness" }
+primer-plan = { path = "../primer-plan" }
+nux-scene-driver = { path = "../nux-scene-driver" }
+primer-web-dom = { path = "../primer-web-dom" }
+serde_json = "1"
+
+[package.metadata.bazel.run.example.symbol_files]
+outputs = [{ argument = 0, directory = true }]
+
+[package.metadata.bazel.run.bin.nux.commands.check]
+options = { "--json" = 0, "--root" = 1, "--standalone" = 0, "--platform" = 1, "--help" = 0, "-h" = 0 }
+local_options = ["--lib"]
+local_if_nux_libraries = true
+inputs = [{ position = 0 }]
+
+[package.metadata.bazel.run.bin.nux.commands.build]
+options = { "--json" = 0, "--root" = 1, "--experience" = 1, "--standalone" = 0, "--platform" = 1, "--format" = 1, "--bundle-id" = 1, "--version" = 1, "--created-at" = 1, "--expires-at" = 1, "--expires-in" = 1, "--recordings" = 0, "--web-dom" = 0, "--archive" = 0, "--help" = 0, "-h" = 0 }
+local_options = ["--sign-key", "--key-id", "--signed-at", "--lib"]
+local_env_vars = ["SOURCE_DATE_EPOCH"]
+local_if_nux_signing_env = true
+local_if_nux_libraries = true
+inputs = [{ position = 0 }]
+outputs = [{ position = 1, directory = true, file_when = ["--archive"], local_when_present = ["signature.json"] }]
+
+[package.metadata.bazel]
+test-compile-memory-gib = 2

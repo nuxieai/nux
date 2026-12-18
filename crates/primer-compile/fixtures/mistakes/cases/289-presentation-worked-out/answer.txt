@@ -1,0 +1,12 @@
+== 289 presentation-worked-out (main.pr)
+
+main.pr:145:105 row.fixed
+  145 |         Offer(product=offer_product, busy=pending(bought), buy=buy_offer, close=decline)  presentation=(offer_live ? "cover" : "sheet") swipe="close"
+      |                                                                                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  How a route arrives is written, not worked out: `presentation=`, `detent=` and `swipe=` take quoted words written out, and one route arrives one way.
+  fix: Give each arrival its own route that shows the same component: `offer_sheet "/offer/sheet"` and `offer_cover "/offer/cover"` in `routes`, each with its row, `Offer(…) presentation="sheet"` and `Offer(…) presentation="cover"`. The action pushes the one it wants.
+
+row.fixed: How a route arrives is written, not worked out: `presentation=`, `detent=` and `swipe=` take quoted words written out, and one route arrives one way.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain row.fixed` shows a program refused with that id and the same program corrected.

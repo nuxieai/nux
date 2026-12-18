@@ -1,0 +1,12 @@
+== 638 assigned-holdout-not-option (main.pr)
+
+main.pr:37:22 assigned.holdout_option
+  37 |   resource headline: enum<"calm", "sleep"> = assigned("headline", holdout=10)
+     |                      ^^^^^^^^^^^^^^^^^^^^^
+  `resource headline: enum<"calm", "sleep">`: with `holdout=`, a held-out person reads `none`, so write `option<enum<"calm", "sleep">>`
+  fix: Wrap the enum in `option<…>`: `resource headline: option<enum<"calm", "sleep">> = assigned("headline", holdout=10)`.
+
+assigned.holdout_option: With `holdout=`, a held-out person reads `none`, so the read's type is `option<enum<…>>`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain assigned.holdout_option` shows a program refused with that id and the same program corrected.

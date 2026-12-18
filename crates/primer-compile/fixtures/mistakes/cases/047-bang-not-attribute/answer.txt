@@ -1,0 +1,12 @@
+== 047 bang-not-attribute (paywall.pr)
+
+paywall.pr:97:35 foreign.bang_before_value
+  97 |         button class=Buy disabled=!busy press=buy id="buy"
+     |                                   ^
+  Nux has no `!` before a value; `not` is a word, and binds looser than a comparison
+  fix: Write `not` in place of `!`, with what it applies to in brackets when that is more than one value: `not (a == b)`. Where one value fits, as in an attribute, bracket the whole: `disabled=(not ready)`.
+
+foreign.bang_before_value: `not` turns a condition around. It is a word, and it takes everything up to the next `and` or `or`: `not a == b` is `not (a == b)`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.bang_before_value` shows a program refused with that id and the same program corrected.

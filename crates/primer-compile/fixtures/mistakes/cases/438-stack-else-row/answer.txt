@@ -1,0 +1,12 @@
+== 438 stack-else-row (main.pr)
+
+main.pr:151:7 stack.row
+  151 |       else
+      |       ^^^^
+  A row of the stack is one component: it is what a host pushes, or presents as a sheet or a cover.
+  fix: Write `if e.name == "done"` in place of `else`, naming the route its component shows.
+
+stack.row: A row of the stack is one component: it is what a host pushes, or presents as a sheet or a cover.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain stack.row` shows a program refused with that id and the same program corrected.

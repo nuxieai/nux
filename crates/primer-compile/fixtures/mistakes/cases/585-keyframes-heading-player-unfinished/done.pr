@@ -1,0 +1,19 @@
+keyframes arrive
+  "card"
+    0ms opacity=0
+  "badge"
+    0ms scale=0
+    300ms scale=1
+
+component Done
+  props
+    close: action
+
+  state busy = false
+
+  view
+    column id="card" opacity=(busy ? 0.5 : 1) animation="arrive"
+      box id="badge" width=12 height=12
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

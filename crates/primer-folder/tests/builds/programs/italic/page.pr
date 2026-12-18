@@ -1,0 +1,18 @@
+font "Brand"
+  400 = "assets/brand.ttf"
+  400 italic = "assets/brand-italic.ttf"
+  700 = "assets/brand-bold.ttf"
+
+component Page
+  props
+    close: action
+
+  view
+    column
+      text "Hello" id="plain"
+      text "Aside" id="aside" font-style="italic"
+      text "Welcome" id="regular" font-family="Brand"
+      text "Terms" id="slanted" font-family="Brand" font-style="italic"
+      text "Plans" id="bold_slanted" font-family="Brand" font-weight=700 font-style="italic"
+      text "Restore" id="bold" font-family="Brand" font-weight=700
+      text "Cancel" id="upright" font-family="Brand" font-style="normal"

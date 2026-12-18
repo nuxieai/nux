@@ -1,0 +1,1 @@
+770	optional-parameter-without-type	main	TypeScript	An action parameter written `picked?` with no type, as TypeScript writes an optional parameter.	refused	parameter.type_missing	68:17	68:24

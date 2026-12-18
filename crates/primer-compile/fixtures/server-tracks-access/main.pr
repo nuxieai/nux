@@ -1,0 +1,70 @@
+use access, track from "nuxie/person"
+use exposed from "nuxie/experiments"
+
+goal "$purchase_completed" within 14d
+
+event server go(forge: boolean)
+event server measured(a: number, b: number, c: number, d: number)
+
+send server push(text: string)
+
+shape Started
+  plan: string
+  seats: number
+
+shape Measured
+  a: number
+  b: number
+  c: number
+  d: number
+
+component TracksAccess
+  resource pro = access("pro")
+  state due = false
+  state asking = false
+
+  on go
+    begin
+
+  on measured
+    measure
+
+  // What the server makes at once: an exposure, the app's own
+  // push, and what it tracks: that it started and that she was welcomed,
+  // two events in one step, or with `forge` a name Nuxie keeps for its own
+  // events. `expect sent` checks exactly one send of a kind, so the first
+  // test leaves the two tracks to the person authority's Workers test.
+  action begin(forge: boolean)
+    due = true
+    exposed("headline")
+    push(text="hello")
+    if forge
+      track("$purchase_completed")
+    else
+      track("started", props=Started(plan="annual", seats=2))
+      track("welcomed")
+
+  // The numbers it is handed, tracked as they are: the person authority's
+  // Workers test hands it whole numbers past JavaScript's exact range.
+  action measure(a: number, b: number, c: number, d: number)
+    due = true
+    track("measured", props=Measured(a=a, b=b, c=c, d=d))
+
+  // Each day the server asks her access again, as she has it then.
+  task daily  when due
+    every(1d, ask)
+
+  action ask
+    asking = true
+    refresh pro
+
+  // Once the answer is in, it tracks what she has.
+  task answered  when asking and not pending(pro)
+    change(say)
+
+  action say
+    asking = false
+    if pro
+      track("pro_kept")
+    else
+      track("pro_lapsed")

@@ -1,0 +1,18 @@
+== 332 plan-without-persist (main.pr)
+
+main.pr:101:8 persist.missing
+  101 |     if plan == "annual"
+      |        ^^^^
+  `begin_offer` reads `plan`, and `task offer_starts` can run it after the Experience has left the person's device; `plan` has no `persist`, so it is back at its starting value by then
+  fix: Write `persist` last on `state plan`. To start over each time, keep `persist` and set `plan` back in the action that closes the component.
+
+main.pr:109:8 persist.missing
+  109 |     if plan == "annual_offer"
+      |        ^^^^
+  `end_offer` reads `plan`, and `task offer_ends` can run it after the Experience has left the person's device; `plan` has no `persist`, so it is back at its starting value by then
+  fix: Write `persist` last on `state plan`. To start over each time, keep `persist` and set `plan` back in the action that closes the component.
+
+persist.missing: State with no `persist` goes back to its starting value when the Experience leaves the person's device. An action that can run after that reads only saved state: state marked `persist`, or state a task's `when` reads.
+
+2 refusals. Read and checked; refused as the plan was written.
+`nux explain persist.missing` shows a program refused with that id and the same program corrected.

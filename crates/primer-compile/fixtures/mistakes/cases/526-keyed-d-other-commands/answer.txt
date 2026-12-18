@@ -1,0 +1,12 @@
+== 526 keyed-d-other-commands (done.pr)
+
+done.pr:12:62 keyframes.d_commands
+  12 |         path d="M4 20 L12 4 L20 20 Z" fill=#16a34a animation="unfurl 600ms ease-out"
+     |                                                              ^^^^^^^^^^^^^^^^^^^^^^^
+  `unfurl` keys `d` at `100%` whose command 2 is `C`, and this `path`'s own `d` has `L` there: a `d` is keyed between paths of the same commands
+  fix: Write each frame's `d` with the commands of the `path`'s own. To give one shape a point the other lacks, add it to the other as a line of no length.
+
+keyframes.d_commands: A `path`'s `d` is keyed between paths of the same commands: each frame's `d` has the letters of the `path`'s own in the same order, absolute or relative alike, and each arc turns through as many quarters of its ellipse, so each point moves to its own place.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.d_commands` shows a program refused with that id and the same program corrected.

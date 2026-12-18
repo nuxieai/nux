@@ -1,0 +1,12 @@
+== 530 dash-offset-carried-below-zero (done.pr)
+
+done.pr:13:116 keyframes.dash_not_keyable
+  13 |         path d="M5 12 L10 17 L19 7" fill="none" stroke="currentColor" stroke-width=2 stroke-dasharray=24 animation="draw 1.2s ease-in-out infinite"
+     |                                                                                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `draw` keys `stroke-dashoffset` on this `path`, and at `stroke-dashoffset=-24` the offset, -24, is below 0, which slides the dash toward the line's far end
+  fix: Write `stroke-dasharray` as one length at least the line's, and key `stroke-dashoffset` from it to 0, as `from stroke-dashoffset=24` and `to stroke-dashoffset=0`. Draw each line as a part of its own.
+
+keyframes.dash_not_keyable: A keyed `stroke-dasharray` or `stroke-dashoffset` draws one line on from its start: at every frame one dash and one gap, the offset from 0 to the dash's length, the gap reaching past the line's end.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.dash_not_keyable` shows a program refused with that id and the same program corrected.

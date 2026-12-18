@@ -1,0 +1,1 @@
+899	active-duplicate-block	paywall	CSS	Writes two `:active` blocks in the same `style`.	refused	syntax.twice	37:3	37:10

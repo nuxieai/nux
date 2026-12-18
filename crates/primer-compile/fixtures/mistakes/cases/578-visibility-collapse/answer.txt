@@ -1,0 +1,12 @@
+== 578 visibility-collapse (done.pr)
+
+done.pr:8:50 visibility.collapse
+  8 |       text "Your trial starts today." visibility="collapse"
+    |                                                  ^^^^^^^^^^
+  `visibility` is `visible` or `hidden`, and either way the element keeps its place; `collapse` takes it out of the layout, which an `if` does
+  fix: Write `visibility="hidden"` to keep its place, or put the element inside an `if` to take it out of the layout.
+
+visibility.collapse: `visibility` is `visible` or `hidden`; a hidden element keeps its place and is not drawn, tapped or read. An element that leaves the layout, so the elements around it close up, is written inside an `if`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain visibility.collapse` shows a program refused with that id and the same program corrected.

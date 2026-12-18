@@ -1,0 +1,12 @@
+== 923 hold-on-swipe (main.pr)
+
+main.pr:172:9 step.pacing_word
+  172 |   swipe hold=300ms
+      |         ^^^^^^^^^^
+  `hold=` means nothing on `swipe`
+  fix: Remove `hold=`; `swipe` takes `duration=` and `at=`.
+
+step.pacing_word: Each pacing word applies only to steps that use it, and may be written at most once on a step: `hold=` on `tap` and `press`, `duration=` on `swipe`, `flick`, `scroll`, `drag`, `pull sheet` and `type`, `from=` on steps that put a finger on an element, and `at=` on any step of a `take`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain step.pacing_word` shows a program refused with that id and the same program corrected.

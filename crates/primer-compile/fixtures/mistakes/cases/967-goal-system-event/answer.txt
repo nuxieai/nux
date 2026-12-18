@@ -1,0 +1,12 @@
+== 967 goal-system-event (main.pr)
+
+main.pr:8:6 goal.system_event
+  8 | goal "$experiment_exposure" within 14d
+    |      ^^^^^^^^^^^^^^^^^^^^^^
+  `$experiment_exposure` is an internal lifecycle event that Nuxie writes for itself and cannot be used as a goal
+  fix: Measure an app or SDK outcome event instead, such as `goal "$purchase_completed" within 14d`.
+
+goal.system_event: A goal cannot measure an internal lifecycle event that Nuxie writes for itself (`$experience_started`, `$experiment_exposure`, `$journey_leg_*`).
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain goal.system_event` shows a program refused with that id and the same program corrected.

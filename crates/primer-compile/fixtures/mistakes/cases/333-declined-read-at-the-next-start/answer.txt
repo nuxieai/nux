@@ -1,0 +1,12 @@
+== 333 declined-read-at-the-next-start (main.pr)
+
+main.pr:54:15 persist.missing
+  54 |       else if declined
+     |               ^^^^^^^^
+  `start` reads `declined`, and `start` can run when this Experience is already alive; `declined` has no `persist`, so it is back at its starting value by then
+  fix: Write `persist` last on `state declined`. To start over each time, keep `persist` and set `declined` back in the action that closes the component.
+
+persist.missing: State with no `persist` goes back to its starting value when the Experience leaves the person's device. An action that can run after that reads only saved state: state marked `persist`, or state a task's `when` reads.
+
+1 refusal. Read and checked; refused as the plan was written.
+`nux explain persist.missing` shows a program refused with that id and the same program corrected.

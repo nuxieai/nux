@@ -1,0 +1,18 @@
+use access from "nuxie/person"
+
+event server checked()
+
+send server push(text: string)
+
+component Checked
+  resource pro = access("pro")
+
+  on checked
+    begin
+
+  action begin
+    if pro
+      push(text="pro")
+    else
+      push(text="free")
+    exit

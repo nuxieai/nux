@@ -1,0 +1,12 @@
+== 396 query-name-bare (main.pr)
+
+main.pr:68:40 query.name
+  68 |         friend_code = query(top_entry, code)
+     |                                        ^^^^
+  `query` reads a value by a name written in quotes, as the address writes it.
+  fix: Write the name: `query(e, "code")`.
+
+query.name: `query` reads a value by a name written in quotes, as the address writes it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain query.name` shows a program refused with that id and the same program corrected.

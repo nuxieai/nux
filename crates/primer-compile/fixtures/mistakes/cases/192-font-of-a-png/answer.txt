@@ -1,0 +1,12 @@
+== 192 font-of-a-png (paywall.pr)
+
+paywall.pr:23:16 asset.kind
+  23 | font "Brand" = "assets/mark.png"
+     |                ^^^^^^^^^^^^^^^^^
+  `assets/mark.png` is a picture, and a `font` names a TTF or OTF file
+  fix: Name a file of that kind.
+
+asset.kind: An `image` or a `video`'s `poster` shows a PNG, JPEG or WebP file, a `video` plays an MP4, MOV or WebM file, a `canvas` runs a `.luau` script and `.wgsl` shaders, and a `font` names a TTF or OTF file.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain asset.kind` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+893	active-on-non-pressable-box	paywall	CSS	Adds `:active` to a style used on a plain `box` with no `press=`.	refused	active.not_pressable	71:15	71:25

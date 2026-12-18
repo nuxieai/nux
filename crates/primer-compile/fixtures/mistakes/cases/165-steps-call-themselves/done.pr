@@ -1,0 +1,12 @@
+send server sync_library(page: number)
+  sync_library(page=page + 1)
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

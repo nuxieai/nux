@@ -1,0 +1,1 @@
+437	stack-match-name	main	Swift, Kotlin	The page each entry of the stack shows chosen by a `match` on the entry's name, a `case` for each route with its component beneath it, as a Swift `switch` over a route's name chooses a view.	refused	match.subject	145:13	145:19

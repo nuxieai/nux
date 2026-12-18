@@ -1,0 +1,11 @@
+test "a step that names a use acts on the top of its view"
+  event opened
+  expect text "second" == "Off Yearly"
+  expect has "offer"
+  tap "light"
+  expect text "first" == "On Monthly"
+  expect text "second" == "Off Yearly"
+  tap "total"
+  expect text "total" == "9"
+  tap "toggle"
+  expect missing "offer"

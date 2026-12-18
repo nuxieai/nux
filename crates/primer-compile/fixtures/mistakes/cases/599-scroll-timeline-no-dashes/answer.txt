@@ -1,0 +1,12 @@
+== 599 scroll-timeline-no-dashes (paywall.pr)
+
+paywall.pr:72:47 scroll-timeline.value
+  72 |       scroll flex=1 id="page" scroll-timeline="plans y"
+     |                                               ^^^^^^^^^
+  `plans` is not a scroll timeline name: a timeline name starts with `--`, such as `--plans`
+  fix: Write a quoted name starting with `--`, unique in this component, with an optional axis (`y`, `block`, `x`, or `inline`) such as `scroll-timeline="--plans y"`.
+
+scroll-timeline.value: `scroll-timeline=` takes quoted text with a name starting with `--`, unique in its component, and an optional axis (`block`, `y`, `inline`, or `x`), such as `scroll-timeline="--plans y"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain scroll-timeline.value` shows a program refused with that id and the same program corrected.

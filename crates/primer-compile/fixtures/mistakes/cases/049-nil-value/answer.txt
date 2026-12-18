@@ -1,0 +1,12 @@
+== 049 nil-value (main.pr)
+
+main.pr:51:34 foreign.nil
+  51 |       if annual_product.owned != nil
+     |                                  ^^^
+  Nux has no `nil`; the lack of a value is `none`, and an `option<T>` is a value that may be `none`
+  fix: Write `none`.
+
+foreign.nil: The lack of a value is written `none`, in lower case, and only a value whose type is `option<T>` may be `none`; every other value always has one.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.nil` shows a program refused with that id and the same program corrected.

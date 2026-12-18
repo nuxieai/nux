@@ -1,0 +1,12 @@
+== 312 on-in-a-screen (paywall.pr)
+
+paywall.pr:64:3 on.place
+  64 |   on details_requested
+     |   ^^^^^^^^^^^^^^^^^^^^
+  `on details_requested` is written in `Paywall`, and only the root, where every Experience starts, hears an event
+  fix: Move `on signed_up` to the root, and pass what a component needs to it as a prop.
+
+on.place: An `on` line is written in the root, the one component every Experience starts in.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain on.place` shows a program refused with that id and the same program corrected.

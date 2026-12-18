@@ -1,0 +1,12 @@
+== 511 svg-part-token-quoted (done.pr)
+
+done.pr:9:38 svg.not_written_out
+  9 |         circle cx=12 cy=12 r=10 fill="mint"
+    |                                      ^^^^^^
+  `mint` is one color in light and another in dark, and a part's paint is one color
+  fix: Write `fill="currentColor"` on the part and give the `svg` `color="mint"`. For a drawing in two such colors, draw each color's parts in an `svg` of its own, the two in a `stack`, each `svg` with its own `color`.
+
+svg.not_written_out: A drawing is drawn when the file compiles: every value of its parts, its `viewBox` and its `preserveAspectRatio` is written out, and a part's paint is one color in light and in dark.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain svg.not_written_out` shows a program refused with that id and the same program corrected.

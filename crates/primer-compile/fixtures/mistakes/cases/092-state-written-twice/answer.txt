@@ -1,0 +1,12 @@
+== 092 state-written-twice (main.pr)
+
+main.pr:63:5 action.written_twice
+  63 |     purchase_failed = true
+     |     ^^^^^^^^^^^^^^^^^^^^^^
+  `purchase_failed` is written twice on one path through this action
+  fix: Write it once. All writes land together, so there is no earlier and later.
+
+action.written_twice: An action writes each state at most once on any path through its lines and the actions it runs, since every line reads the values from when the action started and all writes land together.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain action.written_twice` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 282 sheet-no-swipe (main.pr)
+
+main.pr:145:91 swipe.missing
+  145 |         Offer(product=offer_product, busy=pending(bought), buy=buy_offer, close=decline)  presentation="sheet"
+      |                                                                                           ^^^^^^^^^^^^^^^^^^^^
+  A sheet's row says what a swipe down does: it presses a control, or the sheet cannot be swiped away.
+  fix: Write `swipe="close"`, the `id` of the control whose `press` closes it; or `swipe=none`.
+
+swipe.missing: A sheet's row says what a swipe down does: it presses a control, or the sheet cannot be swiped away.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain swipe.missing` shows a program refused with that id and the same program corrected.

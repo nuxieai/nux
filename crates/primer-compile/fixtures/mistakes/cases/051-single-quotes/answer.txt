@@ -1,0 +1,12 @@
+== 051 single-quotes (main.pr)
+
+main.pr:86:11 foreign.single_quote
+  86 |     track('paywall_closed')
+     |           ^^^^^^^^^^^^^^^^
+  Nux has no `'` around text; text is quoted with `"`
+  write: track("paywall_closed")
+
+foreign.single_quote: Text is written between double quotes, `"text"`, or between backticks as a template; a `'` quotes nothing.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.single_quote` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 535 animationcue-in-if (done.pr)
+
+done.pr:20:74 animationcue.in_if
+  20 |         text "Getting your session ready." animation="pulse 1s infinite" animationcue=count
+     |                                                                          ^^^^^^^^^^^^
+  an `if` or a `match` shows this element, and its animation plays from when its component is shown, whether the element is or not, so `animationcue=` would run its action while the element is hidden
+  fix: Put the element with `animationcue=` outside the `if` or `match`, or leave out `animationcue=`.
+
+animationcue.in_if: An element an `if` or a `match` shows plays its animation forever from when its component is shown, whether the element is shown or not, so it runs no action at a `cue=`: the action would run while the element is hidden.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animationcue.in_if` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+812	text-overflow-on-column	done	CSS	Setting `text-overflow="ellipsis"` on the done page's `column` container instead of on the `text` inside it.	refused	style.text_only	6:118	6:142

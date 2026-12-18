@@ -1,0 +1,13 @@
+== 306 type-past-maxlength (done.pr, main.test.pr)
+
+main.test.pr:151:16 test.typed_length
+  151 |   type "email" "ana.lucia.ferreira@example.com"
+      |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  this types 30 UTF-16 code units into `email`, which takes at most 20; most emoji count 2
+  fix: Shorten the text, or raise the `input`'s `maxlength`.
+  done.pr:13:7 `email` is written here
+
+test.typed_length: A `type` step types what the field takes: at most its `maxlength` UTF-16 code units.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.typed_length` shows a program refused with that id and the same program corrected.

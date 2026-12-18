@@ -1,0 +1,1 @@
+498	svg-camel-attribute	done	React, JSX	A ring drawn on the done page, its stroke width written `strokeWidth=2`, as React writes SVG attributes.	refused	svg.attribute	9:67	9:78

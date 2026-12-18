@@ -1,0 +1,32 @@
+[package]
+name = "primer-compile"
+version = "0.11.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+primer-plan = { path = "../primer-plan" }
+# Judges whether a task is standing: its waiting condition at the start.
+nux-machine = { path = "../nux-machine" }
+# Writes the engine's records of each view, its keys from the engine's own registry.
+rive-compiler-core = { path = "../rive-compiler-core" }
+# Reads a `symbol`'s drawing into shapes, as the editor reads its own icons.
+rive-compiler-svg = { path = "../rive-compiler-svg" }
+
+[dev-dependencies]
+# Opens a plan as a phone opens one, the oracle for a program the compiler
+# refuses because a phone would. Never a normal dependency: the compiler
+# runs no session.
+nux-machine-session = { path = "../nux-machine-session" }
+
+[package.metadata.bazel]
+test-compile-memory-gib = 4
+bundle-tests = true
+
+[package.metadata.bazel.run.example.mistakes]
+outputs = [
+  { path = "fixtures/mistakes/cases", directory = true },
+  { path = "fixtures/mistakes/cases.tsv" },
+]

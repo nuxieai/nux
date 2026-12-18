@@ -1,0 +1,69 @@
+use submit, response from "nuxie/responses"
+
+routes nav
+  form "/"
+
+event client signed_up()
+
+shape Intake
+  email: string  required  format="email"
+  goal: option<enum<"calm", "focus", "sleep">>    required
+
+component Onboarding
+  state answers: Intake = Intake(email="", goal=none) persist
+  resource earlier: option<Intake> = response()
+  derive earlier_email = match earlier { case some(earlier) => earlier.email, case none => "" }
+
+  on signed_up
+    begin
+
+  action begin
+    nav = push(nav, path("form"))
+
+  action typed(text: string)
+    answers = Intake(email=text, goal=answers.goal)
+
+  action picked(goal: enum<"calm", "focus", "sleep">)
+    answers = Intake(email=answers.email, goal=some(goal))
+
+  action finish
+    if valid(answers)
+      submit(answers)
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      IntakeForm(answers=answers, earlier_email=earlier_email, typed=typed, picked=picked, finish=finish, close=close)  presentation="sheet" swipe="close"
+
+component IntakeForm
+  props
+    answers: Intake
+    earlier_email: string
+    typed: action(string)
+    picked: action(enum<"calm", "focus", "sleep">)
+    finish: action
+    close: action
+
+  view
+    column
+      if earlier_email != ""
+        row
+          text "Welcome back" id="welcome"
+          text earlier_email id="earlier_email"
+      text "What brings you here?"
+      row
+        button id="calm" press=picked("calm")
+          text "Calm"
+        button id="focus" press=picked("focus")
+          text "Focus"
+        button id="sleep" press=picked("sleep")
+          text "Sleep"
+      input id="email" value=answers.email change=typed label="Email" type="email"
+      if problem(answers.email) == some("format")
+        text "That email does not look right." id="email_format"
+      button id="finish" press=finish
+        text "Finish"
+      button id="close" press=close
+        text "Not now"

@@ -1,0 +1,8 @@
+component Badge
+  props
+    count: number
+    tap: action
+
+  view
+    button press=tap height=32 id="tag"
+      text `${count}` id="count"

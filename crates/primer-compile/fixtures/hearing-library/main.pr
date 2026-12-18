@@ -1,0 +1,19 @@
+use app_opened from "nux/app"
+use Welcome from "welcome"
+
+routes nav
+  welcome "/"
+
+component Opened
+  on app_opened
+    once(begin, per=1d)
+
+  action begin
+    nav = push(nav, path("welcome"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Welcome(close=close)  presentation="sheet" swipe="close"

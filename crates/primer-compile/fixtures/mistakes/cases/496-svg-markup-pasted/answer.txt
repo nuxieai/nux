@@ -1,0 +1,12 @@
+== 496 svg-markup-pasted (done.pr)
+
+done.pr:8:7 foreign.svg_markup
+  8 |       <svg viewBox="0 0 24 24" width="24" height="24">
+    |       ^^^^
+  Nux has no `<svg>` markup; a drawing is an `svg` line with each part on a line of its own indented beneath it
+  fix: Write the `svg` and each part as a line of its own, with no `<`, `/>` or closing tag, its attributes as they are, the parts indented under the `svg`.
+
+foreign.svg_markup: A drawing is an `svg` line with its parts on the lines indented beneath it, each part a tag and its attributes, with no `<`, `>` or closing tag: `svg viewBox="0 0 24 24" width=24`, then `path d="M4 12 L20 12" stroke="ink"` beneath it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.svg_markup` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+component Paywall
+  props
+    offline: boolean
+    close: action
+
+  view
+    column
+      text "Go Pro." id="title"
+      if offline
+        text "You are offline. Prices may be out of date." id="offline"
+      button id="close" press=close
+        text "Not now"

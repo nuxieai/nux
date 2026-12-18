@@ -1,0 +1,12 @@
+== 059 enum-swift-leading-dot (main.pr)
+
+main.pr:27:59 foreign.leading_dot
+  27 |   state plan: enum<"annual", "monthly", "annual_offer"> = .annual  persist
+     |                                                           ^
+  Nux has no `.` before an enum's value; the value is quoted text
+  fix: Write the value as quoted text, `"annual"`, without the `.`.
+
+foreign.leading_dot: An enum's value is quoted text, `"annual"`; nothing comes before it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.leading_dot` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 470 animationend-infinite (done.pr)
+
+done.pr:15:87 animationend.infinite
+  15 |       text "Welcome to Stillwater Pro." animation="breathe 1.6s ease-in-out infinite" animationend=reveal
+     |                                                                                       ^^^^^^^^^^^^
+  `breathe` plays forever with `infinite`, so it never ends and `animationend=` never runs
+  fix: Leave `infinite` out of `animation=` so the animation plays once and ends, or leave out `animationend=`.
+
+animationend.infinite: `animationend=` runs its action when the element's animation ends, and an animation with `infinite` plays forever and never ends: the animation an `animationend=` waits for plays once.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animationend.infinite` shows a program refused with that id and the same program corrected.

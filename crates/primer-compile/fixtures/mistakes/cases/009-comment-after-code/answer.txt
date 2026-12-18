@@ -1,0 +1,12 @@
+== 009 comment-after-code (main.pr)
+
+main.pr:28:27 comment.after_code
+  28 |   state offer_due = false // set when she closes the paywall
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  a comment is a line of its own: put `//` and its text on the line above what it describes
+  fix: Put the comment on a line of its own, above what it describes.
+
+comment.after_code: A comment is a line of its own that starts with `//`, kept with the line below it; nothing follows code on its line.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain comment.after_code` shows a program refused with that id and the same program corrected.

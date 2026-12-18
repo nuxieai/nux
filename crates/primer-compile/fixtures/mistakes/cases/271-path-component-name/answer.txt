@@ -1,0 +1,12 @@
+== 271 path-component-name (main.pr)
+
+main.pr:56:30 path.unknown
+  56 |         nav = push(nav, path("Paywall"))
+     |                              ^^^^^^^^^
+  `path` names a route of the `routes` table.
+  fix: Write one of: `paywall`, `offer`, `thanks`, `done`; or add a row for it to `routes`.
+
+path.unknown: `path` names a route of the `routes` table.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain path.unknown` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,5 @@
+test "the box rises and the ring grows, and done closes it"
+  event opened
+  expect route opening
+  tap "close"
+  expect ended

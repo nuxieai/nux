@@ -1,0 +1,3481 @@
+//! Pure-client standalone runner for compiled Primer `.test.pr` and `take`
+//! suites on top of `nux-client-host`, `nux-machine`, and [`Engine`].
+
+use core::fmt;
+
+use nux_client_host::{CATCH_UP_LIMIT, CatchUp, Device, device_resource};
+use nux_machine::{
+    CommandValue, Declined, Effect, Ending, Environment, Event, EventKind, Failure as MachineFailure,
+    FailureCode, Heard, Held as MachineHeld, HeldAnswer, Instance, Key, Known, KnownFact, KnownItem,
+    Marks, Moment, OnStack, Place as Placed, Record, RecordId, Reply, ResourceState, Saved, Sent,
+    Shown as MachineShown, Side, Step, SwipeDoes, Trigger, View, begin, begin_at_rest, noted, page,
+    rested, step, swipe_would,
+};
+use primer_compile::syntax::Span;
+use primer_compile::{
+    Act, CalledValue, Compare, CompiledTest, Element, ElementOn, HostRead, HostRow, IfSide,
+    NextTime, ReadIs, ReadPart, ReplyParts, RootRow, SentValue, ShapeName, StateRead, Stated,
+    StepTiming, SwipeDirection, TestKind, TestSettings, Typed, Words,
+};
+use primer_folder::{
+    Built, NeedsScreen, TestFailure, TestRunner, Tested, TestedProperty, TestedValue, Written,
+};
+use primer_plan::{
+    ArmRoute, BindingId, ComponentId, EntryId, ExternId, HandlerId, Number, ObjectId, Place, Plain,
+    Plan, Presentation, ReadId, RegionId, RowId, SceneNames, StrId, Swipe, TypeId, TypeKind, Value,
+};
+
+use crate::Engine;
+use crate::properties::{
+    NavigateFailed, SwipeStill, is_placed_step, live_top_properties_in, next_of_day, node_at,
+    physical_path, property_in_view, select_has_enabled_option_in,
+};
+
+const DAY: i64 = 86_400_000;
+const HOUR: i64 = 3_600_000;
+const MINUTE: i64 = 60_000;
+const TAP: &str = "tap";
+const CHANGE: &str = "change";
+const SUBMIT: &str = "submit";
+const VALUE: &str = "value";
+
+/// Standalone pure-client [`TestRunner`] with zero server host dependency.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StandaloneTestRunner;
+
+impl TestRunner for StandaloneTestRunner {
+    fn run(
+        &self,
+        built: &Built,
+        files: &[(&str, &str)],
+        label: &str,
+        collect_properties: bool,
+    ) -> Vec<Tested> {
+        let plan = built.loaded_plan();
+        built
+            .tests
+            .iter()
+            .map(|test| run_one(label, files, plan, &built.names, test, collect_properties))
+            .collect()
+    }
+}
+
+/// Runs every test and take of `built` through [`StandaloneTestRunner`].
+pub fn test_folder(built: &Built, files: &[(&str, &str)], label: &str) -> Vec<Tested> {
+    primer_folder::test_with_runner(built, files, label, &StandaloneTestRunner)
+}
+
+/// Like [`test_folder`], snapshotting live element properties on the top
+/// presented screen at the end of each passing component/take test.
+pub fn test_folder_with_properties(
+    built: &Built,
+    files: &[(&str, &str)],
+    label: &str,
+) -> Vec<Tested> {
+    primer_folder::test_with_properties_and_runner(built, files, label, &StandaloneTestRunner)
+}
+
+fn named(plan: &Plan, id: StrId) -> String {
+    plan.tables().string(id).unwrap_or("?").to_owned()
+}
+
+fn extern_name(plan: &Plan, ext: ExternId) -> String {
+    plan.tables()
+        .externs
+        .get(ext.index())
+        .map_or_else(|| "?".to_owned(), |row| named(plan, row.name))
+}
+
+fn extern_key(plan: &Plan, ext: ExternId) -> (Option<String>, Place, String) {
+    let t = plan.tables();
+    let Some(row) = t.externs.get(ext.index()) else {
+        return (None, Place::Client, "?".to_owned());
+    };
+    let library = match row.by {
+        primer_plan::AnsweredBy::Library(path) => t.string(path).map(str::to_owned),
+        primer_plan::AnsweredBy::App | primer_plan::AnsweredBy::Steps => None,
+    };
+    (library, row.place, named(plan, row.name))
+}
+
+fn one_declaration(plan: &Plan, ext: ExternId, other: ExternId) -> bool {
+    ext == other || extern_key(plan, ext) == extern_key(plan, other)
+}
+
+fn rows_of(plan: &Plan, ext: ExternId) -> Vec<ExternId> {
+    (0..plan.tables().externs.len())
+        .filter_map(|at| u32::try_from(at).ok())
+        .map(ExternId)
+        .filter(|row| one_declaration(plan, ext, *row))
+        .collect()
+}
+
+fn shape_fields(plan: &Plan, ty: TypeId) -> Vec<(String, TypeId)> {
+    let tables = plan.tables();
+    let Some(TypeKind::Shape { fields, .. }) = tables.types.get(ty.index()) else {
+        return Vec::new();
+    };
+    fields
+        .iter()
+        .filter_map(|field| tables.fields.get(field.index()))
+        .map(|field| (named(plan, field.name), field.ty))
+        .collect()
+}
+
+fn extern_params(plan: &Plan, ext: ExternId) -> Vec<(String, TypeId)> {
+    plan.tables()
+        .externs
+        .get(ext.index())
+        .map_or_else(Vec::new, |row| shape_fields(plan, row.params))
+}
+
+fn inside_optional(plan: &Plan, ty: TypeId) -> TypeId {
+    match plan.tables().type_kind(ty) {
+        Some(TypeKind::Optional(inner)) => *inner,
+        _ => ty,
+    }
+}
+
+fn shape_type_within(plan: &Plan, ty: TypeId, path: &[String]) -> Option<TypeId> {
+    let mut ty = ty;
+    for name in path {
+        ty = shape_fields(plan, inside_optional(plan, ty))
+            .into_iter()
+            .find(|(field, _)| field == name)?
+            .1;
+    }
+    Some(ty)
+}
+
+fn written_type(
+    plan: &Plan,
+    ext: ExternId,
+    parameter: &str,
+    path: &[String],
+    value: &Value,
+) -> Option<TypeId> {
+    let types: Vec<TypeId> = rows_of(plan, ext)
+        .into_iter()
+        .filter_map(|row| {
+            let (_, ty) = extern_params(plan, row)
+                .into_iter()
+                .find(|(name, _)| name == parameter)?;
+            shape_type_within(plan, ty, path)
+        })
+        .collect();
+    types
+        .iter()
+        .copied()
+        .find(|ty| plan.tables().fits(value, *ty))
+        .or_else(|| types.first().copied())
+}
+
+struct Carried<'v> {
+    name: String,
+    ty: TypeId,
+    value: &'v Value,
+}
+
+fn carried<'v>(plan: &Plan, row: ExternId, values: &'v [Value]) -> Vec<Carried<'v>> {
+    extern_params(plan, row)
+        .into_iter()
+        .zip(values)
+        .map(|((name, ty), value)| Carried { name, ty, value })
+        .collect()
+}
+
+enum AtPath<'v> {
+    Field(TypeId, &'v Value),
+    Absent,
+    Missing,
+}
+
+fn within<'v>(plan: &Plan, ty: TypeId, value: &'v Value, path: &[String]) -> AtPath<'v> {
+    let mut at = (ty, value);
+    for name in path {
+        let ty = inside_optional(plan, at.0);
+        let value = match at.1 {
+            Value::None if ty != at.0 => return AtPath::Absent,
+            Value::Some(inner) if ty != at.0 => &**inner,
+            value => value,
+        };
+        let fields = shape_fields(plan, ty);
+        let Some(index) = fields.iter().position(|(field, _)| field == name) else {
+            return AtPath::Missing;
+        };
+        let (Value::Record(values), Some((_, field))) = (value, fields.get(index)) else {
+            return AtPath::Missing;
+        };
+        let Some(value) = values.get(index) else {
+            return AtPath::Missing;
+        };
+        at = (*field, value);
+    }
+    AtPath::Field(at.0, at.1)
+}
+
+#[derive(Clone, Copy)]
+enum Wanted<'w> {
+    Value(&'w Value),
+    Stated(&'w Stated),
+}
+
+fn holds(
+    plan: &Plan,
+    row: ExternId,
+    carried: &[Carried<'_>],
+    parameter: &str,
+    path: &[String],
+    wanted: Wanted<'_>,
+) -> bool {
+    if let Wanted::Stated(Stated { rows: Some(rows), .. }) = wanted
+        && !rows.contains(&row)
+    {
+        return false;
+    }
+    let reached = match carried.iter().find(|carried| carried.name == parameter) {
+        Some(at) => within(plan, at.ty, at.value, path),
+        None => AtPath::Absent,
+    };
+    match (reached, wanted) {
+        (AtPath::Field(_, value), Wanted::Value(want)) => value == want,
+        (AtPath::Field(ty, value), Wanted::Stated(stated)) => plan
+            .tables()
+            .taken_as(ty, &stated.plain)
+            .is_some_and(|taken| taken == *value),
+        (AtPath::Absent, Wanted::Value(want)) => *want == Value::None,
+        (AtPath::Absent, Wanted::Stated(stated)) => stated.plain == Plain::None,
+        (AtPath::Missing, _) => false,
+    }
+}
+
+enum Want<'w> {
+    Value(Value),
+    Stated(&'w Stated),
+}
+
+impl Want<'_> {
+    fn as_wanted(&self) -> Wanted<'_> {
+        match self {
+            Want::Value(value) => Wanted::Value(value),
+            Want::Stated(stated) => Wanted::Stated(stated),
+        }
+    }
+}
+
+fn sent_wanted(field: &SentValue) -> Option<Wanted<'_>> {
+    match &field.value {
+        Compare::Written(value) => Some(Wanted::Value(value)),
+        Compare::Stated(stated) => Some(Wanted::Stated(stated)),
+        Compare::Answer(_) => None,
+    }
+}
+
+fn sent_spelled(field: &SentValue) -> String {
+    core::iter::once(field.parameter.as_str())
+        .chain(field.path.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn holds_field(plan: &Plan, row: ExternId, carried: &[Carried<'_>], field: &SentValue) -> bool {
+    sent_wanted(field)
+        .is_some_and(|wanted| holds(plan, row, carried, &field.parameter, &field.path, wanted))
+}
+
+fn spelled_state(read: &StateRead, parts: usize) -> String {
+    let mut out = read.name.clone();
+    for part in read.path.iter().take(parts) {
+        match part {
+            ReadPart::Field { name, .. } => out.push_str(&format!(".{name}")),
+            ReadPart::Key { name, .. } => out.push_str(&format!("[{name}]")),
+            ReadPart::Item(at) => out.push_str(&format!("[{at}]")),
+        }
+    }
+    out
+}
+
+fn at_key<'v>(whole: &'v Value, key: u32, path: &[ReadPart]) -> Option<&'v Value> {
+    let Value::Record(entries) = whole else {
+        return None;
+    };
+    let mut at = entries.get(key as usize)?;
+    for part in path {
+        let (ReadPart::Field { at: field, .. } | ReadPart::Key { at: field, .. }) = part else {
+            return None;
+        };
+        at = match at {
+            Value::Record(fields) => fields.get(*field as usize)?,
+            Value::Some(inner) => match &**inner {
+                Value::Record(fields) => fields.get(*field as usize)?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+    }
+    Some(at)
+}
+
+fn key_at(read: &HostRead) -> u32 {
+    match read.key {
+        ReadPart::Key { at, .. } | ReadPart::Field { at, .. } => at,
+        ReadPart::Item(at) => at,
+    }
+}
+
+fn with_key(read: &HostRead, key: &str) -> String {
+    let mut out = format!(
+        "{}[{}]",
+        read.base,
+        primer_compile::words::quoted(key).unwrap_or_default()
+    );
+    for part in &read.path {
+        if let ReadPart::Field { name, .. } = part {
+            out.push('.');
+            out.push_str(name);
+        }
+    }
+    out
+}
+
+fn read_at(read: &HostRead, whole: &Value, key: u32) -> Option<Value> {
+    at_key(whole, key, &read.path)
+        .cloned()
+        .and_then(|value| read.conversion.apply(value))
+}
+
+fn same_as(read: &HostRead, whole: &Value, value: &Value) -> Vec<String> {
+    let own = key_at(read);
+    read.keys
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| u32::try_from(*at).ok() != Some(own))
+        .filter(|(at, _)| {
+            u32::try_from(*at)
+                .ok()
+                .and_then(|at| read_at(read, whole, at))
+                .as_ref()
+                == Some(value)
+        })
+        .map(|(_, key)| key.clone())
+        .collect()
+}
+
+fn of_day(time: &NextTime) -> i64 {
+    i64::from(time.hour)
+        .saturating_mul(HOUR)
+        .saturating_add(i64::from(time.minute).saturating_mul(MINUTE))
+}
+
+fn next_at(now: Moment, time: &NextTime) -> Moment {
+    next_of_day(now, of_day(time))
+}
+
+fn when(at: Moment) -> String {
+    let day = at.0.checked_div_euclid(DAY).unwrap_or(0);
+    let of_day = at.0.checked_rem_euclid(DAY).unwrap_or(0);
+    let hour = of_day.checked_div(HOUR).unwrap_or(0);
+    let minute = of_day
+        .checked_rem(HOUR)
+        .and_then(|rest| rest.checked_div(MINUTE))
+        .unwrap_or(0);
+    format!("day {day}, {hour:02}:{minute:02}")
+}
+
+fn length(ms: i64) -> String {
+    const UNITS: [(i64, &str); 4] = [(DAY, "d"), (HOUR, "h"), (MINUTE, "m"), (1_000, "s")];
+    for (unit, word) in UNITS {
+        if ms != 0 && ms.checked_rem(unit) == Some(0) {
+            return format!("{}{word}", ms.checked_div(unit).unwrap_or(0));
+        }
+    }
+    format!("{ms}ms")
+}
+
+fn listed(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shown {
+    Number(String),
+    Bool(bool),
+    Text(String),
+    None,
+    Enum(String),
+    Duration(i64),
+    Moment(i64),
+    List(Vec<Shown>),
+    Shape { name: String, fields: Vec<(String, Shown)> },
+    Map(Vec<(String, Shown)>),
+    Unfit,
+}
+
+impl Shown {
+    fn written(plain: &Plain) -> Shown {
+        match plain {
+            Plain::Bool(value) => Shown::Bool(*value),
+            Plain::Number(number) => Shown::Number(number.get().to_string()),
+            Plain::Text(text) => Shown::Text(text.clone()),
+            Plain::Duration(length) => Shown::Duration(*length),
+            Plain::Case(name) => Shown::Enum(name.clone()),
+            Plain::None => Shown::None,
+            Plain::List(items) => Shown::List(items.iter().map(Shown::written).collect()),
+            Plain::Fields(fields) => Shown::Shape {
+                name: "?".to_owned(),
+                fields: fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), Shown::written(value)))
+                    .collect(),
+            },
+        }
+    }
+
+    fn of(plan: &Plan, ty: TypeId, shapes: &[ShapeName], value: &Value) -> Shown {
+        let tables = plan.tables();
+        let Some(kind) = tables.types.get(ty.index()) else {
+            return Shown::Unfit;
+        };
+        match (kind, value) {
+            (TypeKind::Optional(_), Value::None) => Shown::None,
+            (TypeKind::Optional(inner), Value::Some(value)) => Shown::of(plan, *inner, shapes, value),
+            (TypeKind::Number, Value::Number(number)) => Shown::Number(number.get().to_string()),
+            (TypeKind::Boolean, Value::Bool(value)) => Shown::Bool(*value),
+            (TypeKind::Text, Value::Text(text)) => Shown::Text(text.clone()),
+            (TypeKind::Duration, Value::Duration(length)) => Shown::Duration(*length),
+            (TypeKind::Moment, Value::Moment(at)) => Shown::Moment(*at),
+            (TypeKind::Enum { .. }, Value::Text(word)) if tables.fits(value, ty) => {
+                Shown::Enum(word.clone())
+            }
+            (TypeKind::List(item), Value::List(items)) => {
+                Shown::List(items.iter().map(|value| Shown::of(plan, *item, shapes, value)).collect())
+            }
+            (TypeKind::Shape { fields, .. }, Value::Record(values))
+                if values.len() == fields.len as usize =>
+            {
+                let name = shapes
+                    .iter()
+                    .find(|shape| shape.ty == ty)
+                    .map_or_else(|| "?".to_owned(), |shape| shape.name.clone());
+                let fields = fields
+                    .iter()
+                    .zip(values)
+                    .map(|(field, value)| match tables.fields.get(field.index()) {
+                        Some(row) => (named(plan, row.name), Shown::of(plan, row.ty, shapes, value)),
+                        None => ("?".to_owned(), Shown::Unfit),
+                    })
+                    .collect();
+                Shown::Shape { name, fields }
+            }
+            (TypeKind::Map { key, value: of }, Value::Record(values)) => {
+                let Some(keys) = tables.map_keys(*key) else {
+                    return Shown::Unfit;
+                };
+                if values.len() != keys.len() {
+                    return Shown::Unfit;
+                }
+                let held = keys
+                    .into_iter()
+                    .zip(values)
+                    .map(|(key, value)| (key.to_owned(), Shown::of(plan, *of, shapes, value)))
+                    .collect();
+                Shown::Map(held)
+            }
+            _ => Shown::Unfit,
+        }
+    }
+}
+
+fn joined_shown<'v>(
+    values: impl Iterator<Item = (Option<&'v str>, &'v Shown)>,
+    between: &str,
+) -> String {
+    values
+        .map(|(name, value)| match name {
+            Some(name) => format!("{name}{between}{value}"),
+            None => value.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl fmt::Display for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Shown::Number(number) => write!(f, "{number}"),
+            Shown::Bool(value) => write!(f, "{value}"),
+            Shown::Text(text) => {
+                write!(f, "{}", primer_compile::quoted_text(text).unwrap_or_else(|| format!("\"{text}\"")))
+            }
+            Shown::None => write!(f, "none"),
+            Shown::Enum(name) => {
+                write!(f, "{}", primer_compile::quoted_text(name).unwrap_or_else(|| format!("\"{name}\"")))
+            }
+            Shown::Duration(ms) => write!(f, "{}", length(*ms)),
+            Shown::Moment(at) => write!(f, "{}", when(Moment(*at))),
+            Shown::List(items) => {
+                write!(f, "[{}]", joined_shown(items.iter().map(|item| (None, item)), ""))
+            }
+            Shown::Shape { name, fields } => write!(
+                f,
+                "{name}({})",
+                joined_shown(fields.iter().map(|(field, value)| (Some(field.as_str()), value)), "=")
+            ),
+            Shown::Map(held) => write!(
+                f,
+                "{{{}}}",
+                joined_shown(held.iter().map(|(key, value)| (Some(key.as_str()), value)), ": ")
+            ),
+            Shown::Unfit => write!(f, "a value that does not fit its type"),
+        }
+    }
+}
+
+fn stated_shown(
+    plan: &Plan,
+    ext: ExternId,
+    parameter: &str,
+    path: &[String],
+    stated: &Stated,
+    shapes: &[ShapeName],
+) -> Shown {
+    let rows = stated.rows.clone().unwrap_or_else(|| rows_of(plan, ext));
+    rows.into_iter()
+        .filter_map(|row| {
+            let (_, ty) = extern_params(plan, row)
+                .into_iter()
+                .find(|(name, _)| name == parameter)?;
+            let ty = shape_type_within(plan, ty, path)?;
+            Some(Shown::of(
+                plan,
+                ty,
+                shapes,
+                &plan.tables().taken_as(ty, &stated.plain)?,
+            ))
+        })
+        .next()
+        .unwrap_or_else(|| Shown::written(&stated.plain))
+}
+
+fn expected_text(plan: &Plan, act: Option<&Act>) -> String {
+    let tables = plan.tables();
+    let name = |id: Option<StrId>| id.map_or_else(|| "?".to_owned(), |id| named(plan, id));
+    match act {
+        Some(Act::ExpectRoute(Some(route))) => format!(
+            "the route on top is `{}`",
+            name(tables.routes.get(route.index()).map(|row| row.name))
+        ),
+        Some(Act::ExpectRoute(None)) | Some(Act::ExpectEntry(None)) => {
+            "nothing is showing".to_owned()
+        }
+        Some(Act::ExpectEntry(Some(route))) => format!(
+            "the route on top is `{}`",
+            name(tables.stack_routes.get(route.index()).map(|row| row.name))
+        ),
+        Some(Act::ExpectOwed(action)) => format!(
+            "the Experience owes `{}`",
+            name(tables.actions.get(action.index()).map(|row| row.name))
+        ),
+        Some(Act::ExpectHeld(Place::Client)) => "an Experience is open on this device".to_owned(),
+        Some(Act::ExpectHeld(Place::Server)) => {
+            "no Experience is open on any of the person's devices, and the server has it".to_owned()
+        }
+        Some(Act::ExpectEnded) => "the Experience has ended".to_owned(),
+        Some(Act::ExpectState { read, equal, value, ty, shapes, .. }) => {
+            let shown = Shown::of(plan, *ty, shapes, value);
+            let read = spelled_state(read, read.path.len());
+            if *equal {
+                format!("`{read}` is {shown}")
+            } else {
+                format!("`{read}` is not {shown}")
+            }
+        }
+        Some(Act::ExpectConstant { name, path, equal, expected, ty, shapes, .. }) => {
+            let mut written = name.clone();
+            for part in path {
+                match part {
+                    ReadPart::Field { name, .. } => written.push_str(&format!(".{name}")),
+                    ReadPart::Key { name, .. } => written.push_str(&format!("[{name}]")),
+                    ReadPart::Item(at) => written.push_str(&format!("[{at}]")),
+                }
+            }
+            let shown = Shown::of(plan, *ty, shapes, expected);
+            if *equal {
+                format!("`{written}` is {shown}")
+            } else {
+                format!("`{written}` is not {shown}")
+            }
+        }
+        Some(Act::ExpectConstantRead { name, is, not })
+        | Some(Act::ExpectRead { name, is, not, .. }) => {
+            let asked = match is {
+                ReadIs::Pending => "pending",
+                ReadIs::Failed => "failed",
+                ReadIs::Current => "current",
+            };
+            format!("`{}{asked}({name})` holds", if *not { "not " } else { "" })
+        }
+        Some(Act::ExpectSaved { name, equal, value, ty, shapes, .. }) => {
+            let shown = Shown::of(plan, *ty, shapes, value);
+            if *equal {
+                format!("the server has {shown} for `{name}`")
+            } else {
+                format!("the server does not have {shown} for `{name}`")
+            }
+        }
+        Some(Act::ExpectAsked { name, failed, not, .. }) => {
+            let asked = if *failed { "failed" } else { "pending" };
+            format!("`{}{asked}({name})` holds", if *not { "not " } else { "" })
+        }
+        Some(
+            Act::Tap(element)
+            | Act::TapTwice(element)
+            | Act::Press(element)
+            | Act::SwipeElement { element, .. }
+            | Act::Flick { element, .. }
+            | Act::Scroll { element, .. }
+            | Act::Drag { element, .. }
+            | Act::Type { element, .. }
+            | Act::Slide { element, .. }
+            | Act::Select { element, .. },
+        ) => format!("an element with id `{}` that takes a tap, on the route on top", element.id),
+        Some(Act::ExpectText { element, words }) => {
+            format!("`{}` says {}", element.id, Shown::Text(words.clone()))
+        }
+        Some(Act::ExpectHas(element)) => format!("`{}` is there", element.id),
+        Some(Act::ExpectMissing(element)) => format!("`{}` is not there", element.id),
+        Some(Act::ExpectSent { send, fields, shapes }) => {
+            let send_name = extern_name(plan, *send);
+            if fields.is_empty() {
+                format!("one send of `{send_name}`")
+            } else {
+                let shown: Vec<(String, Shown)> = fields
+                    .iter()
+                    .map(|field| {
+                        let s = match &field.value {
+                            Compare::Written(value) => {
+                                written_type(plan, *send, &field.parameter, &field.path, value)
+                                    .map_or(Shown::Unfit, |ty| Shown::of(plan, ty, shapes, value))
+                            }
+                            Compare::Stated(stated) => {
+                                stated_shown(plan, *send, &field.parameter, &field.path, stated, shapes)
+                            }
+                            Compare::Answer(_) => Shown::Unfit,
+                        };
+                        (sent_spelled(field), s)
+                    })
+                    .collect();
+                format!(
+                    "one send of `{send_name}` with {}",
+                    joined_shown(shown.iter().map(|(k, v)| (Some(k.as_str()), v)), " = ")
+                )
+            }
+        }
+        Some(Act::ExpectNotSent { send, .. }) => format!("no send of `{}`", extern_name(plan, *send)),
+        Some(Act::ExpectCalled { ext, fields, shapes }) => {
+            let ext_name = extern_name(plan, *ext);
+            if fields.is_empty() {
+                format!("one call of `{ext_name}`")
+            } else {
+                let params: Vec<String> = fields
+                    .iter()
+                    .map(|CalledValue { parameter, path, value }| {
+                        let spelled = core::iter::once(parameter.as_str())
+                            .chain(path.iter().map(String::as_str))
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        match value {
+                            Compare::Written(value) => {
+                                let s = written_type(plan, *ext, parameter, path, value)
+                                    .map_or(Shown::Unfit, |ty| Shown::of(plan, ty, shapes, value));
+                                format!("{spelled} = {s}")
+                            }
+                            Compare::Stated(stated) => {
+                                let s = stated_shown(plan, *ext, parameter, path, stated, shapes);
+                                format!("{spelled} = {s}")
+                            }
+                            Compare::Answer(read) => format!("{spelled} = {}", read.spelled),
+                        }
+                    })
+                    .collect();
+                format!("one call of `{ext_name}` with {}", params.join(", "))
+            }
+        }
+        Some(Act::ExpectNotCalled { ext, .. }) => format!("no call of `{}`", extern_name(plan, *ext)),
+        Some(Act::Reply { ext, .. } | Act::Fail { ext, .. }) => {
+            format!("a send of `{}` out, to answer", extern_name(plan, *ext))
+        }
+        Some(Act::ClockTo(_) | Act::ClockBy(_)) => {
+            "the clock moves on, delivering each wake on the way".to_owned()
+        }
+        _ => "the machine takes the step in".to_owned(),
+    }
+}
+
+fn describe_declined(plan: &Plan, trigger: &Trigger, side: Side, why: Declined) -> String {
+    let on = match trigger {
+        Trigger::Event { name, .. } => format!("`on {name}`"),
+        Trigger::Fact { fact, .. } => format!(
+            "what starts as `{}` becomes true",
+            plan.tables()
+                .facts
+                .get(fact.index())
+                .map_or_else(|| "?".to_owned(), |row| named(plan, row.name))
+        ),
+        Trigger::Api { .. } | Trigger::Rest => "what starts on an API request".to_owned(),
+    };
+    let other = match side {
+        Side::Client => "server",
+        Side::Server => "client",
+    };
+    let reason = match why {
+        Declined::Counts => "the person's counts do not fit the plan".to_owned(),
+        Declined::NotItsTrigger => "it does not start on this".to_owned(),
+        Declined::OtherSide => format!("it starts on the `{other}`, and this came on the `{}`", side.name()),
+        Declined::Known => "what the host knows does not fit what the program reads".to_owned(),
+        Declined::Fields => "the event's values are not the ones its action takes".to_owned(),
+        Declined::If => "the plan's condition on its start is false".to_owned(),
+        Declined::IfTrips => "the plan's condition on its start could not be worked out".to_owned(),
+        Declined::Once => "it is `once`, and it has started before".to_owned(),
+        Declined::TooSoon => "it started too recently to start again".to_owned(),
+        Declined::Open => "another Experience is open".to_owned(),
+        Declined::NotHere => "the person is not in the app".to_owned(),
+        Declined::NotClear => "something else is showing".to_owned(),
+        Declined::Full => "the person's counts have no room for another start".to_owned(),
+        Declined::Unmade => "its state's starting values cannot be worked out".to_owned(),
+        Declined::Rest => "no task's `when` came true".to_owned(),
+    };
+    format!("{on} did not begin: {reason}")
+}
+
+fn describe_ending(ending: &Ending) -> String {
+    match ending {
+        Ending::Exited => "the Experience has ended: it exited".to_owned(),
+        Ending::Finished => "the Experience has ended: nothing was left to do".to_owned(),
+        Ending::Unstarted => "no Experience has started: nothing starts on what this test gave".to_owned(),
+        Ending::Fault(code) => format!("the Experience has ended on the fault `{}`", code.as_str()),
+        Ending::Answered(_) => "the call has ended: it answered".to_owned(),
+        Ending::Failed(failed) => {
+            format!("the call has ended: a call it made failed with `{}`", failed.code.name())
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Since {
+    Start,
+    Line { file: String, line: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MadeKey {
+    Send((Option<String>, Place, String)),
+    Call((Option<String>, Place, String)),
+}
+
+#[derive(Default)]
+struct Looked {
+    from: Vec<(MadeKey, usize, Since)>,
+}
+
+impl Looked {
+    fn since_at(&mut self, made: MadeKey, next: usize, at: Since) -> (usize, Since) {
+        let looked = self
+            .from
+            .iter()
+            .find(|(named, ..)| *named == made)
+            .map_or((0, Since::Start), |(_, from, since)| (*from, since.clone()));
+        match self.from.iter_mut().find(|(named, ..)| *named == made) {
+            Some(kept) => *kept = (made, next, at),
+            None => self.from.push((made, next, at)),
+        }
+        looked
+    }
+}
+
+struct NextTimes {
+    rows: Vec<(primer_plan::ResourceId, NextTime, Moment)>,
+}
+
+impl NextTimes {
+    fn at_start(test: &CompiledTest) -> Self {
+        let rows = test
+            .times
+            .iter()
+            .map(|time| (time.row, *time, next_at(Moment(0), time)))
+            .collect();
+        Self { rows }
+    }
+
+    fn initial_items(&self) -> Vec<KnownItem> {
+        self.rows
+            .iter()
+            .map(|(resource, _, at)| KnownItem::Resource {
+                resource: *resource,
+                state: ResourceState::Ready(Value::Moment(at.0)),
+                changed: Moment(0),
+            })
+            .collect()
+    }
+
+    fn last_change(&self, clock: Moment, stop: Moment) -> Option<Moment> {
+        let before = Moment(stop.0.saturating_sub(1));
+        self.rows
+            .iter()
+            .filter_map(|(_, time, held)| {
+                let answer = next_at(before, time);
+                (answer != *held).then(|| Moment(answer.0.saturating_sub(DAY)))
+            })
+            .filter(|at| *at > clock && *at < stop)
+            .min()
+    }
+
+    fn answer_at(&mut self, at: Moment) -> Vec<KnownItem> {
+        let mut changed = Vec::new();
+        for (resource, time, held) in &mut self.rows {
+            let now = next_at(at, time);
+            if now != *held {
+                *held = now;
+                changed.push(KnownItem::Resource {
+                    resource: *resource,
+                    state: ResourceState::Ready(Value::Moment(now.0)),
+                    changed: at,
+                });
+            }
+        }
+        changed
+    }
+
+    fn items_at(&self, at: Moment) -> Vec<KnownItem> {
+        self.rows
+            .iter()
+            .map(|(resource, time, _)| KnownItem::Resource {
+                resource: *resource,
+                state: ResourceState::Ready(Value::Moment(next_at(at, time).0)),
+                changed: at,
+            })
+            .collect()
+    }
+}
+
+enum ReachResult {
+    Value(Value),
+    NoneAt(usize),
+    PastEnd { at: usize, items: usize },
+    Gone,
+}
+
+struct StandaloneSession<'a> {
+    plan: &'a Plan,
+    names: &'a SceneNames,
+    device: Device<Known>,
+    held_answers: MachineHeld,
+    engine: Engine,
+    clock: Moment,
+    online: bool,
+    connection: Option<primer_plan::ResourceId>,
+    environment: Environment,
+    settings: TestSettings,
+    not_begun: Vec<(Trigger, Side, Declined)>,
+    sends_made: Vec<Sent>,
+    calls_made: Vec<(usize, ExternId, Vec<Value>)>,
+    asks: Vec<(nux_machine::CallId, ExternId)>,
+    step_seq: usize,
+    last_step_declined: Option<Vec<String>>,
+}
+
+impl<'a> StandaloneSession<'a> {
+    fn new(plan: &'a Plan, names: &'a SceneNames, test: &CompiledTest) -> Option<Self> {
+        let known = Known::start(plan.tables())?;
+        let counts = nux_machine::Counts::new(plan);
+        let marks = Marks::new(plan);
+        let mut device = Device::new(known, counts, marks);
+        device.set_open(true);
+        let mut environment = Environment::default();
+        if let Some(env) = environment_of(&environment, &test.settings) {
+            environment = env;
+        }
+        let mut held_answers = MachineHeld::default();
+        for answered in &test.answers {
+            if let HostRow::Read(read) = answered.row {
+                held_answers.answers.push(HeldAnswer {
+                    read,
+                    value: answered.value.clone(),
+                });
+            }
+        }
+        Some(Self {
+            plan,
+            names,
+            device,
+            held_answers,
+            engine: Engine::default().with_uses(plan.tables()),
+            clock: Moment(0),
+            online: true,
+            connection: test.connection,
+            environment,
+            settings: test.settings,
+            not_begun: Vec::new(),
+            sends_made: Vec::new(),
+            calls_made: Vec::new(),
+            asks: Vec::new(),
+            step_seq: 0,
+            last_step_declined: None,
+        })
+    }
+
+    fn record(&self) -> Option<&Record> {
+        self.device.alive.copy.as_ref()
+    }
+
+    fn view(&self) -> &View {
+        &self.device.alive.view
+    }
+
+    fn started(&self) -> bool {
+        self.record().is_some_and(|r| r.entry().is_some())
+    }
+
+    fn ended(&self) -> Option<Ending> {
+        self.record().and_then(Record::ended)
+    }
+
+    fn on_top(&self) -> Option<(Instance, Option<ComponentId>)> {
+        let stack = self.record()?.stack();
+        let top = stack.last()?;
+        Some((top.instance, self.component_shown(top.shown)))
+    }
+
+    fn top_route(&self) -> Option<String> {
+        let stack = self.record()?.stack();
+        let top = stack.last()?;
+        self.route_shown(top.shown).map(|(route, _, _)| route)
+    }
+
+    fn component_shown(&self, shown: MachineShown) -> Option<ComponentId> {
+        let t = self.plan.tables();
+        match shown {
+            MachineShown::Route(route) => t.routes.get(route.index()).map(|row| row.component),
+            MachineShown::Entry(route) => t.stack_routes.get(route.index()).map(|row| row.component),
+        }
+    }
+
+    fn route_shown(&self, shown: MachineShown) -> Option<(String, Presentation, Swipe)> {
+        let t = self.plan.tables();
+        match shown {
+            MachineShown::Route(route) => {
+                let row = t.routes.get(route.index())?;
+                Some((named(self.plan, row.name), Presentation::Sheet, Swipe::Unsaid))
+            }
+            MachineShown::Entry(route) => {
+                let row = t.stack_routes.get(route.index())?;
+                Some((named(self.plan, row.name), row.presentation, row.swipe))
+            }
+        }
+    }
+
+    fn component_name(&self, comp: ComponentId) -> String {
+        self.plan
+            .tables()
+            .components
+            .get(comp.index())
+            .map_or_else(|| "?".to_owned(), |row| named(self.plan, row.name))
+    }
+
+    fn owed_names(&self) -> Vec<String> {
+        let Some(record) = self.record() else {
+            return Vec::new();
+        };
+        let t = self.plan.tables();
+        let action_name = |rows: Option<(primer_plan::ActionId, Option<primer_plan::ActionId>)>| {
+            rows.and_then(|(action, _)| t.actions.get(action.index()))
+                .and_then(|a| t.string(a.name))
+                .unwrap_or("?")
+                .to_owned()
+        };
+        let owed = record.owed();
+        owed.entry
+            .iter()
+            .map(|item| action_name(item.rows(t, record.entry())))
+            .chain(
+                t.tasks
+                    .iter()
+                    .zip(record.tasks())
+                    .filter(|(_, task)| matches!(task.state, nux_machine::TaskState::Due { .. }))
+                    .map(|(row, _)| action_name(Some((row.action, None)))),
+            )
+            .collect()
+    }
+
+    fn no_experience_lines(&self) -> Vec<String> {
+        if self.not_begun.is_empty() {
+            vec!["no Experience has started: nothing starts on what this test gave".to_owned()]
+        } else {
+            core::iter::once("no Experience has started".to_owned())
+                .chain(
+                    self.not_begun
+                        .iter()
+                        .map(|(trigger, side, why)| describe_declined(self.plan, trigger, *side, *why)),
+                )
+                .collect()
+        }
+    }
+
+    fn event_envelope(&self, kind: EventKind) -> Option<Event> {
+        let record = self.record()?;
+        Some(Event {
+            now: self.clock,
+            side: Side::Client,
+            plan: self.plan.name(),
+            generation: record.generation(),
+            kind,
+        })
+    }
+
+    fn apply_step_effects(&mut self, effects: &[Effect], count_notes: bool) -> Result<(), Vec<String>> {
+        self.step_seq = self.step_seq.saturating_add(1);
+        if count_notes
+            && let Some(entry) = self.device.alive.copy.as_ref().and_then(Record::entry)
+        {
+            for effect in effects {
+                if let Effect::Note { kind, .. } = effect
+                    && let Some(after) = noted(self.plan, &self.device.disk.counts, entry, *kind, self.clock)
+                {
+                    self.device.disk.counts = after;
+                }
+            }
+        }
+        let t = self.plan.tables();
+        for effect in effects {
+            if let Effect::Call { id, ext, arguments, .. } = effect {
+                self.calls_made.push((self.step_seq, *ext, arguments.clone()));
+                if t.externs.get(ext.index()).is_some_and(|row| row.source) {
+                    self.asks.push((*id, *ext));
+                }
+            }
+        }
+        if let Some(copy) = self.device.alive.copy.as_ref() {
+            for sent in copy.sends() {
+                self.sends_made.push(sent.clone());
+            }
+        }
+        self.device.after_step_standalone();
+        self.engine
+            .apply(effects)
+            .map_err(|why| vec![format!("the engine refused a write: {why}")])?;
+        self.engine.follow(&self.device.alive.view);
+        Ok(())
+    }
+
+    fn deliver(&mut self, event: Event) -> Result<Vec<Effect>, Vec<String>> {
+        let Some(copy) = self.device.alive.copy.take() else {
+            return Err(vec!["the Experience is not open on this device".to_owned()]);
+        };
+        let before_saved: Option<Saved> = (copy.entry().is_some() && copy.ended().is_none()).then(|| copy.save());
+        let replied_call = match &event.kind {
+            EventKind::Reply { call, .. } => Some(*call),
+            _ => None,
+        };
+        let kind_for_check = event.kind.clone();
+        let view = core::mem::take(&mut self.device.alive.view);
+        let result = step(self.plan, copy, view, event);
+        let unchanged = before_saved.as_ref().is_some_and(|before| *before == result.record.save());
+        if unchanged && let Some(before) = before_saved.as_ref() {
+            let refused = match &kind_for_check {
+                EventKind::Reply { call, .. } => {
+                    before.mutations.iter().any(|held| held.out.iter().any(|out| out.id == *call))
+                        || before.reads.iter().any(|held| held.out == Some(*call))
+                }
+                EventKind::Known { items } => {
+                    let mut learned = before.known.clone();
+                    for item in items {
+                        learned.learn(item.clone());
+                    }
+                    learned != before.known
+                }
+                _ => false,
+            };
+            if refused {
+                self.last_step_declined = Some(vec![
+                    "the machine took nothing from it: the Experience was left as it came".to_owned(),
+                ]);
+            }
+        }
+        self.device.alive.copy = Some(result.record);
+        self.device.alive.view = result.view;
+        if let Some(call) = replied_call
+            && self
+                .record()
+                .is_none_or(|r| !r.reads().iter().any(|read| read.out == Some(call)))
+        {
+            self.asks.retain(|(id, _)| *id != call);
+        }
+        self.apply_step_effects(&result.effects, true)?;
+        Ok(result.effects)
+    }
+
+    fn update_device_resource(&mut self) -> Result<(), Vec<String>> {
+        let Some(row) = self.connection else {
+            return Ok(());
+        };
+        let t = self.plan.tables();
+        let Some(resource) = t.resources.get(row.index()) else {
+            return Ok(());
+        };
+        let says = device_resource::DeviceSays {
+            online: self.online,
+            reduce_motion: self.environment.reduce_motion,
+            platform: self.environment.platform.clone(),
+        };
+        let Some(value) = device_resource::value(t, resource.ty, says) else {
+            return Ok(());
+        };
+        let item = KnownItem::Resource {
+            resource: row,
+            state: ResourceState::Ready(value),
+            changed: self.clock,
+        };
+        self.device.learns_connection(item.clone());
+        if self.device.is_open() && self.device.running() {
+            if let Some(event) = self.event_envelope(EventKind::Known { items: vec![item] }) {
+                self.deliver(event)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn learn_items(&mut self, items: Vec<KnownItem>, try_rest: bool) -> Result<(), Vec<String>> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut changed = Vec::new();
+        for item in items {
+            if !known_holds(self.device.known(), &item) {
+                self.device.learn(item.clone(), self.clock);
+                changed.push(item);
+            }
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        if !self.device.is_open() {
+            return Ok(());
+        }
+        if self.device.running() {
+            if let Some(event) = self.event_envelope(EventKind::Known { items: changed }) {
+                self.deliver(event)?;
+            }
+        } else if try_rest {
+            self.try_begin_at_rest()?;
+        }
+        Ok(())
+    }
+
+    fn try_begin_at_rest(&mut self) -> Result<(), Vec<String>> {
+        if self.device.running() || !self.device.is_open() {
+            return Ok(());
+        }
+        let id = self.device.start_id(RecordId(7));
+        let known = self.device.known().clone();
+        match begin_at_rest(
+            self.plan,
+            &self.device.disk.counts,
+            self.device.marks(),
+            &known,
+            &self.held_answers,
+            Side::Client,
+            self.clock,
+            id,
+            None,
+        ) {
+            Ok((begun, marks)) => {
+                *self.device.marks_mut() = marks;
+                self.finish_begun(begun)?;
+            }
+            Err(why) => {
+                if let Some(after) = rested(
+                    self.plan,
+                    &self.device.disk.counts,
+                    self.device.marks(),
+                    &known,
+                    &self.held_answers,
+                    Side::Client,
+                    self.clock,
+                ) {
+                    *self.device.marks_mut() = after;
+                }
+                if matches!(why, Declined::Known | Declined::Fields) {
+                    self.last_step_declined = Some(vec![describe_declined(
+                        self.plan,
+                        &Trigger::Rest,
+                        Side::Client,
+                        why,
+                    )]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_begun(&mut self, begun: nux_machine::Begun) -> Result<(), Vec<String>> {
+        let before = self.device.before_start();
+        self.device.disk.counts = begun.counts;
+        let ended_immediately = begun.record.ended().is_some();
+        self.device
+            .start(begun.record, begun.joined, self.environment.clone());
+        self.apply_step_effects(&begun.effects, false)?;
+        if !ended_immediately {
+            self.deliver(begun.event)?;
+            if self.device.drop_unstarted(before).is_some() {
+                self.engine = Engine::default().with_uses(self.plan.tables());
+            }
+        }
+        Ok(())
+    }
+
+    fn trigger_event(&mut self, name: &str, fields: Vec<Value>) -> Result<(), Vec<String>> {
+        let trigger = Trigger::Event {
+            name: name.to_owned(),
+            fields,
+        };
+        let t = self.plan.tables();
+        for idx in 0..t.entries.len() {
+            let Some(entry_u32) = u32::try_from(idx).ok() else {
+                continue;
+            };
+            let entry = EntryId(entry_u32);
+            let id = self.device.start_id(RecordId(7));
+            match begin(
+                self.plan,
+                &self.device.disk.counts,
+                self.device.known(),
+                &self.held_answers,
+                entry,
+                &trigger,
+                Side::Client,
+                self.clock,
+                id,
+                None,
+            ) {
+                Ok(begun) => {
+                    self.finish_begun(begun)?;
+                    return Ok(());
+                }
+                Err(Declined::NotItsTrigger) => {}
+                Err(why @ (Declined::Known | Declined::Fields)) => {
+                    self.not_begun.push((trigger.clone(), Side::Client, why));
+                    self.last_step_declined =
+                        Some(vec![describe_declined(self.plan, &trigger, Side::Client, why)]);
+                    return Ok(());
+                }
+                Err(why) => {
+                    self.not_begun.push((trigger.clone(), Side::Client, why));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn due_by(&self, to: Moment) -> Option<Moment> {
+        if !self.device.is_open() {
+            return None;
+        }
+        self.record()?.wake().filter(|at| *at <= to)
+    }
+
+    fn set_clock(&mut self, to: Moment) -> Result<(), Vec<String>> {
+        self.clock = to;
+        if !self.device.is_open() {
+            return Ok(());
+        }
+        if let Some(wake) = self.record().and_then(Record::wake)
+            && wake <= to
+        {
+            let prev = wake;
+            if let Some(event) = self.event_envelope(EventKind::Wake) {
+                self.deliver(event)?;
+            }
+            if self.record().and_then(Record::wake) == Some(prev) {
+                return Err(vec![format!(
+                    "the wake at {} asked to be woken at that same moment again",
+                    when(prev)
+                )]);
+            }
+        }
+        Ok(())
+    }
+
+    fn move_clock(&mut self, times: &mut NextTimes, to: Moment) -> Result<(), Vec<String>> {
+        let mut stops = 0usize;
+        loop {
+            let due = self.due_by(to);
+            let stop = due.map_or(to, |at| at.max(self.clock));
+            if let Some(changed) = times.last_change(self.clock, stop) {
+                self.set_clock(changed)?;
+                let items = times.answer_at(changed);
+                self.learn_items(items, true)?;
+                continue;
+            }
+            if stop >= to {
+                self.set_clock(to)?;
+                let items = times.answer_at(to);
+                self.learn_items(items, true)?;
+                return Ok(());
+            }
+            if stops >= CATCH_UP_LIMIT {
+                return Err(vec![format!(
+                    "moving the clock stopped after the most wakes one move delivers, with a wake still asked for at {}",
+                    when(stop)
+                )]);
+            }
+            stops = stops.saturating_add(1);
+            self.set_clock(stop)?;
+            let items = times.answer_at(stop);
+            self.learn_items(items, true)?;
+        }
+    }
+
+    fn app_closes(&mut self) -> Result<(), Vec<String>> {
+        if !self.device.is_open() {
+            return Ok(());
+        }
+        let here_false = KnownItem::Fact {
+            fact: KnownFact::Here,
+            value: Value::Bool(false),
+            changed: self.clock,
+            became_true: None,
+        };
+        self.learn_items(vec![here_false], false)?;
+        self.device.closes(self.clock);
+        Ok(())
+    }
+
+    fn app_opens(&mut self, times: &mut NextTimes) -> Result<(), Vec<String>> {
+        if self.device.is_open() {
+            return Ok(());
+        }
+        let now = self.clock;
+        if self.device.running() {
+            let kept = self.device.begin_catch_up();
+            let mut since = self.device.away_from(None, now);
+            let mut wakes = 0usize;
+            while wakes < CATCH_UP_LIMIT {
+                let Some(due) = self.device.catch_up_next(now, since) else {
+                    break;
+                };
+                let at = due.at();
+                self.clock = at;
+                let mut items = copy_news_at(kept.as_ref(), self.device.known(), self.record(), at);
+                for item in times.items_at(at) {
+                    nux_client_host::keep_latest(&mut items, item);
+                }
+                if !items.is_empty()
+                    && let Some(event) = self.event_envelope(EventKind::Known { items })
+                {
+                    self.deliver(event)?;
+                }
+                match due {
+                    CatchUp::Learned(_) => since = None,
+                    CatchUp::Wake(_) => {
+                        wakes = wakes.saturating_add(1);
+                        if self.record().and_then(Record::wake).is_some_and(|w| w <= at) {
+                            if let Some(event) = self.event_envelope(EventKind::Wake) {
+                                self.deliver(event)?;
+                            }
+                        }
+                    }
+                }
+                if !self.device.running() {
+                    break;
+                }
+            }
+            self.clock = now;
+        }
+        self.device.opens();
+        let here_true = KnownItem::Fact {
+            fact: KnownFact::Here,
+            value: Value::Bool(true),
+            changed: now,
+            became_true: Some(now),
+        };
+        let mut opening = vec![here_true];
+        for item in times.answer_at(now) {
+            nux_client_host::keep_latest(&mut opening, item);
+        }
+        for item in &opening {
+            self.device.learn(item.clone(), now);
+        }
+        if self.device.running() {
+            let items = self.device.opening_known(opening);
+            if !items.is_empty()
+                && let Some(event) = self.event_envelope(EventKind::Known { items })
+            {
+                self.deliver(event)?;
+            }
+        } else {
+            self.try_begin_at_rest()?;
+        }
+        Ok(())
+    }
+
+    fn tell_settings(&mut self) -> Result<(), Vec<String>> {
+        if let Some(told) = environment_of(&self.environment, &self.settings) {
+            self.environment = told.clone();
+            if self.device.running()
+                && let Some(event) = self.event_envelope(EventKind::Environment { environment: told })
+            {
+                self.deliver(event)?;
+            } else {
+                self.device.alive.view.environment = self.environment.clone();
+            }
+            self.update_device_resource()?;
+        }
+        let Some((width, height)) = self.settings.size else {
+            return Ok(());
+        };
+        if !self.device.running() {
+            return Ok(());
+        }
+        let placed = Placed {
+            width: Number::new(f64::from(width)).unwrap_or(Number::ZERO),
+            height: Number::new(f64::from(height)).unwrap_or(Number::ZERO),
+            ..Placed::default()
+        };
+        let instances: Vec<Instance> = self
+            .record()
+            .map(|r| r.stack().iter().map(|on| on.instance).collect())
+            .unwrap_or_default();
+        for instance in instances {
+            if self.view().of(instance).is_some_and(|view| view.place != placed)
+                && let Some(event) = self.event_envelope(EventKind::Place { instance, place: placed })
+            {
+                self.deliver(event)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn in_front(&self) -> Result<(), Vec<String>> {
+        if !self.started() {
+            return Err(self.no_experience_lines());
+        }
+        if let Some(ending) = self.ended() {
+            return Err(vec![describe_ending(&ending)]);
+        }
+        if !self.device.is_open() {
+            return Err(vec!["the app is closed".to_owned()]);
+        }
+        Ok(())
+    }
+
+    fn arm_showing(&self, instance: Instance, path: &[Step], region: RegionId) -> Option<u32> {
+        let tables = self.plan.tables();
+        let engine_path = physical_path(tables, path);
+        if let Some(arm) = self.engine.arm_showing(instance, &engine_path, region) {
+            return Some(arm);
+        }
+        let row = tables.regions.get(region.index())?;
+        let comp = tables.components.get(row.component.index())?;
+        let offset = usize::try_from(region.0.checked_sub(comp.regions.start)?).ok()?;
+        let (_, state) = node_at(self.view(), instance, path)?;
+        let arm = state.showing.get(offset).copied().flatten()?;
+        if row.kind == primer_plan::RegionKind::Children {
+            let mut child_path = path.to_vec();
+            child_path.push(Step { region, key: Key::Arm(arm) });
+            return node_at(self.view(), instance, &child_path).is_some().then_some(arm);
+        }
+        let arm_row = tables.arms.get(row.arms.nth(arm)?.index())?;
+        if arm_row.is_placed() {
+            let mut child_path = path.to_vec();
+            child_path.push(Step { region, key: Key::Arm(arm) });
+            let (_, child_state) = node_at(self.view(), instance, &child_path)?;
+            if let primer_plan::Shows::Component { component, .. } = arm_row.shows
+                && let Some(&first_el) = self.plan.instance_content(component).first()
+                && let Some(before) = self.plan.instance_place(first_el)
+            {
+                let base = child_state.made_with?;
+                return self
+                    .engine
+                    .has_made(instance, &engine_path, base.checked_add(before)?)
+                    .then_some(arm);
+            }
+            return Some(arm);
+        }
+        if row.kind == primer_plan::RegionKind::Use {
+            let mut child_path = path.to_vec();
+            child_path.push(Step { region, key: Key::Arm(arm) });
+            return node_at(self.view(), instance, &child_path).is_some().then_some(arm);
+        }
+        let first = state.made.get(offset).copied().flatten()?;
+        (arm_row.route == ArmRoute::Created && self.engine.has_made(instance, &engine_path, first))
+            .then_some(arm)
+    }
+
+    fn hidden<'s>(
+        &self,
+        instance: Instance,
+        path: &[Step],
+        sides: &'s [IfSide],
+    ) -> Option<(&'s IfSide, Option<u32>)> {
+        sides.iter().find_map(|side| {
+            let showing = self.arm_showing(instance, path, side.region);
+            (showing != Some(side.arm)).then_some((side, showing))
+        })
+    }
+
+    fn there<'e>(&self, element: &'e Element) -> Result<(&'e ElementOn, Instance), Vec<String>> {
+        self.in_front()?;
+        let tables = self.plan.tables();
+        let screens = || element.on.iter().map(|on| on.screen.clone()).collect::<Vec<_>>();
+        let top = self.on_top().and_then(|(instance, comp)| Some((instance, comp?)));
+        let Some((instance, component)) = top else {
+            return Err(vec![format!(
+                "`{}` is not there: nothing is showing, and `{}` is on {}",
+                element.id,
+                element.id,
+                listed(&screens())
+            )]);
+        };
+        let matching: Vec<&ElementOn> = element.on.iter().filter(|on| on.component == component).collect();
+        if matching.is_empty() {
+            let top_name = self.component_name(component);
+            return Err(vec![format!(
+                "`{}` is not there: the component on top is `{top_name}`, and `{}` is on {}",
+                element.id,
+                element.id,
+                listed(&screens())
+            )]);
+        }
+        let mut first_err: Option<Vec<String>> = None;
+        for on in matching {
+            if let Some((side, showing)) = self.hidden(instance, &[], &on.under) {
+                first_err.get_or_insert_with(|| vec![describe_under(&element.id, side, showing)]);
+                continue;
+            }
+            let path = path_of(on);
+            let mut nested_hidden = false;
+            for (depth, side) in &on.nested_under {
+                let prefix = path.get(..*depth).unwrap_or(&path);
+                if let Some((side, showing)) = self.hidden(instance, prefix, core::slice::from_ref(side)) {
+                    first_err.get_or_insert_with(|| vec![describe_under(&element.id, side, showing)]);
+                    nested_hidden = true;
+                    break;
+                }
+            }
+            if nested_hidden {
+                continue;
+            }
+            if !path.is_empty() && node_at(self.view(), instance, &path).is_none() {
+                let top_name = self.component_name(component);
+                first_err.get_or_insert_with(|| {
+                    vec![format!(
+                        "`{}` is not there: the component on top is `{top_name}`, and `{}` is on {}",
+                        element.id,
+                        element.id,
+                        listed(&screens())
+                    )]
+                });
+                continue;
+            }
+            return Ok((on, instance));
+        }
+        let top_name = tables
+            .components
+            .get(component.index())
+            .map_or_else(|| "?".to_owned(), |row| named(self.plan, row.name));
+        Err(first_err.unwrap_or_else(|| {
+            vec![format!(
+                "`{}` is not there: the component on top is `{top_name}`, and `{}` is on {}",
+                element.id,
+                element.id,
+                listed(&screens())
+            )]
+        }))
+    }
+
+    fn text_property_at(
+        &self,
+        instance: Instance,
+        path: &[Step],
+        component: ComponentId,
+        object: ObjectId,
+        key: &str,
+    ) -> Option<String> {
+        let tables = self.plan.tables();
+        let engine_path = physical_path(tables, path);
+        let binding = tables.bindings_of(component).and_then(|bindings| {
+            let start = tables.components.get(component.index())?.bindings.start;
+            let offset = bindings
+                .iter()
+                .position(|row| row.object == object && tables.string(row.key) == Some(key))?;
+            Some(BindingId(start.checked_add(u32::try_from(offset).ok()?)?))
+        });
+        let targets = binding.map(|id| tables.binding_targets_of(id)).unwrap_or(&[]);
+        if !targets.is_empty() {
+            let (_, state) = node_at(self.view(), instance, path)?;
+            for target in targets {
+                let first = if let Some(before) = self.plan.instance_place(target.element) {
+                    state.made_with?.checked_add(before)?
+                } else {
+                    let (arm, before) = self.plan.element_place(target.element)?;
+                    let region = tables.arms.get(arm.index())?.region;
+                    let row = tables.regions.get(region.index())?;
+                    let comp = tables.components.get(row.component.index())?;
+                    let offset = usize::try_from(region.0.checked_sub(comp.regions.start)?).ok()?;
+                    let position = arm.0.checked_sub(row.arms.start)?;
+                    if state.showing.get(offset).copied().flatten() != Some(position) {
+                        continue;
+                    }
+                    state.made.get(offset).copied().flatten()?.checked_add(before)?
+                };
+                let id = first.checked_add(u64::from(target.position))?;
+                if let Some(CommandValue::Text(text)) =
+                    self.engine.made_property(instance, &engine_path, id, target.property)
+                {
+                    return Some(text.clone());
+                }
+            }
+            return None;
+        }
+        if path.last().is_some_and(|step| is_placed_step(tables, step)) {
+            return None;
+        }
+        if let Some(Value::Text(text)) = self.engine.property_at(tables, instance, &engine_path, object, key) {
+            return Some(text.clone());
+        }
+        None
+    }
+
+    fn text_of(&self, instance: Instance, on: &ElementOn) -> (String, Vec<(String, u32)>) {
+        let path = path_of(on);
+        let mut words: Vec<String> = Vec::new();
+        let mut joined: Vec<(String, u32)> = Vec::new();
+        let mut paragraph_before = None;
+        for line in &on.lines {
+            if self.hidden(instance, &path, &line.under).is_some() {
+                continue;
+            }
+            let said = match &line.words {
+                primer_compile::Words::Written(written) => Some(written.clone()),
+                Words::Read { object, key } => {
+                    self.text_property_at(instance, &path, on.view, *object, key)
+                }
+            };
+            let Some(said) = said.filter(|said| !said.is_empty()) else {
+                continue;
+            };
+            match (line.paragraph, words.last_mut()) {
+                (Some(paragraph), Some(last)) if paragraph_before == Some(paragraph) => {
+                    last.push_str(&said);
+                }
+                _ => {
+                    words.push(said);
+                    joined.push((line.file.clone(), line.paragraph.unwrap_or(line.line)));
+                }
+            }
+            paragraph_before = line.paragraph;
+        }
+        (words.join(" "), joined)
+    }
+
+    fn written_binding_in(
+        &self,
+        instance: Instance,
+        path: &[Step],
+        component: ComponentId,
+        object: ObjectId,
+        key: &str,
+    ) -> Option<Value> {
+        let t = self.plan.tables();
+        let bindings = t.bindings_of(component)?;
+        let offset = bindings
+            .iter()
+            .position(|row| row.object == object && t.string(row.key) == Some(key))?;
+        let (_, state) = node_at(self.view(), instance, path)?;
+        state.written.get(offset).and_then(Option::as_ref).cloned()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tapped(
+        &mut self,
+        instance: Instance,
+        component: ComponentId,
+        path: Vec<Step>,
+        object: ObjectId,
+        name: &str,
+        heard: &str,
+        values: Vec<Value>,
+    ) -> Result<(), Vec<String>> {
+        let t = self.plan.tables();
+        let is_toggle = heard == TAP
+            && t.islands.iter().any(|i| {
+                i.component == component
+                    && i.object == object
+                    && i.control_kind == primer_plan::IslandRow::CONTROL_TOGGLE
+            });
+        if is_toggle {
+            if matches!(
+                self.written_binding_in(
+                    instance,
+                    &path,
+                    component,
+                    object,
+                    primer_plan::property::words::CONTROL_DISABLED,
+                ),
+                Some(Value::Bool(true))
+            ) {
+                return Ok(());
+            }
+            let checked = matches!(
+                self.written_binding_in(
+                    instance,
+                    &path,
+                    component,
+                    object,
+                    primer_plan::property::words::CONTROL_CHECKED,
+                ),
+                Some(Value::Bool(true))
+            );
+            let Some(handler) = t
+                .handlers
+                .iter()
+                .position(|h| {
+                    h.component == component && h.object == object && t.string(h.event) == Some(CHANGE)
+                })
+                .and_then(|at| u32::try_from(at).ok())
+            else {
+                return Ok(());
+            };
+            if let Some(event) = self.event_envelope(EventKind::Scene {
+                instance,
+                path,
+                heard: Heard::Handler(HandlerId(handler)),
+                values: vec![Value::Bool(!checked)],
+            }) {
+                self.deliver(event)?;
+            }
+            return Ok(());
+        }
+        let Some(handler) = t
+            .handlers
+            .iter()
+            .position(|h| h.component == component && h.object == object && t.string(h.event) == Some(heard))
+            .and_then(|at| u32::try_from(at).ok())
+        else {
+            if let Some(route) = self.top_route() {
+                return Err(vec![format!(
+                    "the route on top is `{route}`, with no element `{name}` that takes a tap"
+                )]);
+            }
+            return Err(vec![format!("nothing on top takes `{name}`")]);
+        };
+        if let Some(event) = self.event_envelope(EventKind::Scene {
+            instance,
+            path,
+            heard: Heard::Handler(HandlerId(handler)),
+            values,
+        }) {
+            self.deliver(event)?;
+        }
+        Ok(())
+    }
+
+    fn type_in(
+        &mut self,
+        instance: Instance,
+        path: Vec<Step>,
+        component: ComponentId,
+        object: ObjectId,
+        typed: &Typed,
+    ) -> Result<(), Vec<String>> {
+        let name = self.names.name(component, object).unwrap_or("?").to_owned();
+        let most = self
+            .plan
+            .tables()
+            .islands
+            .iter()
+            .find(|island| island.component == component && island.object == object)
+            .map(|island| island.maxlength);
+        let text = match (typed, most) {
+            (Typed::Text(text), Some(most)) => Some(primer_plan::field::kept(text, most)),
+            (Typed::Text(_), None) => return Err(vec![format!("nothing on top takes `{name}`")]),
+            (Typed::Enter, _) => None,
+        };
+        if let Some(text) = &text
+            && let Some(Value::Text(ref shown)) =
+                property_in_view(self.plan, self.view(), &self.engine, instance, &path, component, object, VALUE)
+            && shown == text
+        {
+            return Ok(());
+        }
+        let (event, values) = match text {
+            Some(text) => (CHANGE, vec![Value::Text(text)]),
+            None => (SUBMIT, Vec::new()),
+        };
+        self.tapped(instance, component, path, object, &name, event, values)
+    }
+
+    fn slide_in(
+        &mut self,
+        instance: Instance,
+        path: Vec<Step>,
+        component: ComponentId,
+        object: ObjectId,
+        value: f64,
+    ) -> Result<(), Vec<String>> {
+        let name = self.names.name(component, object).unwrap_or("?").to_owned();
+        let is_slider = self.plan.tables().islands.iter().any(|i| {
+            i.component == component
+                && i.object == object
+                && i.control_kind == primer_plan::IslandRow::CONTROL_SLIDER
+        });
+        if !is_slider {
+            return Err(vec![format!("nothing on top takes `{name}`")]);
+        }
+        if matches!(
+            self.written_binding_in(
+                instance,
+                &path,
+                component,
+                object,
+                primer_plan::property::words::CONTROL_DISABLED,
+            ),
+            Some(Value::Bool(true))
+        ) {
+            return Ok(());
+        }
+        let min = match self.written_binding_in(
+            instance,
+            &path,
+            component,
+            object,
+            primer_plan::property::words::CONTROL_MIN,
+        ) {
+            Some(Value::Number(v)) => v.get(),
+            _ => 0.0,
+        };
+        let max = match self.written_binding_in(
+            instance,
+            &path,
+            component,
+            object,
+            primer_plan::property::words::CONTROL_MAX,
+        ) {
+            Some(Value::Number(v)) => v.get(),
+            _ => 100.0,
+        };
+        let step_val = match self.written_binding_in(
+            instance,
+            &path,
+            component,
+            object,
+            primer_plan::property::words::CONTROL_STEP,
+        ) {
+            Some(Value::Number(v)) if v.get() > 0.0 => Some(v.get()),
+            _ => None,
+        };
+        let snapped = primer_plan::field::snap_slider(value, min, max, step_val);
+        let t = self.plan.tables();
+        let has_change = t
+            .handlers
+            .iter()
+            .any(|h| h.component == component && h.object == object && t.string(h.event) == Some(CHANGE));
+        if !has_change {
+            return Ok(());
+        }
+        self.tapped(
+            instance,
+            component,
+            path,
+            object,
+            &name,
+            CHANGE,
+            vec![Value::Number(Number::saturate(snapped))],
+        )
+    }
+
+    fn select_in(
+        &mut self,
+        instance: Instance,
+        path: Vec<Step>,
+        component: ComponentId,
+        object: ObjectId,
+        value: &str,
+    ) -> Result<(), Vec<String>> {
+        let name = self.names.name(component, object).unwrap_or("?").to_owned();
+        let is_select = self.plan.tables().islands.iter().any(|i| {
+            i.component == component
+                && i.object == object
+                && i.control_kind == primer_plan::IslandRow::CONTROL_SELECT
+        });
+        if !is_select {
+            return Err(vec![format!("nothing on top takes `{name}`")]);
+        }
+        if matches!(
+            self.written_binding_in(
+                instance,
+                &path,
+                component,
+                object,
+                primer_plan::property::words::CONTROL_DISABLED,
+            ),
+            Some(Value::Bool(true))
+        ) {
+            return Ok(());
+        }
+        if !select_has_enabled_option_in(self.plan, self.view(), instance, &path, component, object, value) {
+            return Err(vec![format!("nothing on top takes `{name}:{value}`")]);
+        }
+        let t = self.plan.tables();
+        let has_change = t
+            .handlers
+            .iter()
+            .any(|h| h.component == component && h.object == object && t.string(h.event) == Some(CHANGE));
+        if !has_change {
+            return Ok(());
+        }
+        self.tapped(
+            instance,
+            component,
+            path,
+            object,
+            &name,
+            CHANGE,
+            vec![Value::Text(value.to_owned())],
+        )
+    }
+
+    fn swiped(&mut self, does: SwipeDoes) -> Result<(), Vec<String>> {
+        match does {
+            SwipeDoes::Stays => Ok(()),
+            SwipeDoes::Presses { instance, handler } => {
+                if let Some(event) = self.event_envelope(EventKind::Scene {
+                    instance,
+                    path: Vec::new(),
+                    heard: Heard::Handler(handler),
+                    values: Vec::new(),
+                }) {
+                    self.deliver(event)?;
+                }
+                Ok(())
+            }
+            SwipeDoes::Closes { instance } => {
+                if let Some(event) = self.event_envelope(EventKind::Closed { instance }) {
+                    self.deliver(event)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn swipe(&mut self) -> Result<(), Vec<String>> {
+        self.in_front()?;
+        let stack: Vec<OnStack> = self.record().map(|r| r.stack().to_vec()).unwrap_or_default();
+        let t = self.plan.tables();
+        let Some(top) = stack.last().copied() else {
+            return Err(vec![SwipeStill::NoSheet(None).to_string()]);
+        };
+        let mut sheet = None;
+        let mut at = page::bottom(t, &stack, stack.len().saturating_sub(1));
+        while let Some(index) = at {
+            match stack
+                .get(index)
+                .and_then(|on| self.route_shown(on.shown))
+                .map(|(_, presentation, _)| presentation)
+            {
+                Some(Presentation::Sheet) => {
+                    sheet = Some(index);
+                    break;
+                }
+                Some(Presentation::Push) if index > 0 => {
+                    at = page::bottom(t, &stack, index.saturating_sub(1));
+                }
+                _ => break,
+            }
+        }
+        let Some(sheet) = sheet else {
+            let (route, presentation, _) = self
+                .route_shown(top.shown)
+                .unwrap_or_else(|| ("?".to_owned(), Presentation::Push, Swipe::Unsaid));
+            return Err(vec![SwipeStill::NoSheet(Some((route, presentation))).to_string()]);
+        };
+        match swipe_would(t, &stack, self.view(), sheet, nux_machine::Gesture::Down) {
+            None | Some(SwipeDoes::Stays) => {
+                let on = stack.get(sheet).copied().unwrap_or(top);
+                let (route, _, swipe) = self
+                    .route_shown(on.shown)
+                    .unwrap_or_else(|| ("?".to_owned(), Presentation::Sheet, Swipe::Unsaid));
+                let still = match swipe {
+                    Swipe::Control(id) => SwipeStill::Disabled {
+                        sheet: route,
+                        control: t.string(id).unwrap_or("?").to_owned(),
+                        page: self
+                            .component_shown(top.shown)
+                            .map_or_else(|| "?".to_owned(), |c| self.component_name(c)),
+                    },
+                    Swipe::None | Swipe::Unsaid => SwipeStill::CannotSwipe(route),
+                };
+                Err(vec![still.to_string()])
+            }
+            Some(does) => self.swiped(does),
+        }
+    }
+
+    fn swipe_back(&mut self) -> Result<(), Vec<String>> {
+        self.in_front()?;
+        let stack: Vec<OnStack> = self.record().map(|r| r.stack().to_vec()).unwrap_or_default();
+        let t = self.plan.tables();
+        let Some(top) = stack.last().copied() else {
+            return Err(vec![SwipeStill::NoPushedPage(None).to_string()]);
+        };
+        let index = page::bottom(t, &stack, stack.len().saturating_sub(1)).unwrap_or(0);
+        let pushed = stack.get(index).copied().unwrap_or(top);
+        let (route, presentation, swipe) = self
+            .route_shown(pushed.shown)
+            .unwrap_or_else(|| ("?".to_owned(), Presentation::Push, Swipe::Unsaid));
+        if presentation != Presentation::Push {
+            return Err(vec![
+                SwipeStill::NoPushedPage(Some((route, presentation))).to_string(),
+            ]);
+        }
+        if index == 0 {
+            return Err(vec![SwipeStill::FirstPage(route).to_string()]);
+        }
+        match swipe_would(t, &stack, self.view(), index, nux_machine::Gesture::Back) {
+            None | Some(SwipeDoes::Stays) => {
+                let still = match (pushed.shown, swipe) {
+                    (MachineShown::Route(_), _) => SwipeStill::NoPushedPage(Some((route, presentation))),
+                    (MachineShown::Entry(_), Swipe::Control(id)) => SwipeStill::BackDisabled {
+                        route,
+                        control: t.string(id).unwrap_or("?").to_owned(),
+                        page: self
+                            .component_shown(top.shown)
+                            .map_or_else(|| "?".to_owned(), |c| self.component_name(c)),
+                    },
+                    (MachineShown::Entry(_), Swipe::None | Swipe::Unsaid) => {
+                        SwipeStill::CannotSwipeBack(route)
+                    }
+                };
+                Err(vec![still.to_string()])
+            }
+            Some(does) => self.swiped(does),
+        }
+    }
+
+    fn back(&mut self) -> Result<(), Vec<String>> {
+        self.in_front()?;
+        let stack: Vec<OnStack> = self.record().map(|r| r.stack().to_vec()).unwrap_or_default();
+        let t = self.plan.tables();
+        let Some(top) = stack.last().copied() else {
+            return Err(vec![SwipeStill::NoBack(None).to_string()]);
+        };
+        let index = page::bottom(t, &stack, stack.len().saturating_sub(1)).unwrap_or(0);
+        let bottom = stack.get(index).copied().unwrap_or(top);
+        let (route, presentation, _) = self
+            .route_shown(bottom.shown)
+            .unwrap_or_else(|| ("?".to_owned(), Presentation::Push, Swipe::Unsaid));
+        match presentation {
+            Presentation::Push if index > 0 => self.swipe_back(),
+            Presentation::Sheet => self.swipe(),
+            Presentation::Push => Err(vec![SwipeStill::FirstPage(route).to_string()]),
+            _ => Err(vec![
+                SwipeStill::NoBack(Some((route, presentation))).to_string(),
+            ]),
+        }
+    }
+
+    fn navigate(&mut self, address: &str, refused: bool) -> Result<(), Vec<String>> {
+        let t = self.plan.tables();
+        let open = self.device.running();
+        if !open || !nux_machine::takes(t, address) {
+            if refused {
+                return Ok(());
+            }
+            let hears = t.router.is_some_and(|router| router.navigate.is_some());
+            let err = if !hears {
+                NavigateFailed::NoOnNavigate
+            } else if !open {
+                NavigateFailed::NotOpen(address.to_owned())
+            } else if !nux_machine::readable(address) {
+                NavigateFailed::Unreadable(address.to_owned())
+            } else {
+                NavigateFailed::NoMatch(address.to_owned())
+            };
+            return Err(vec![err.to_string()]);
+        }
+        if let Some(event) = self.event_envelope(EventKind::Navigate {
+            address: address.to_owned(),
+        }) {
+            self.deliver(event)?;
+        }
+        if refused {
+            let route = self.top_route().unwrap_or_else(|| "none".to_owned());
+            return Err(vec![
+                NavigateFailed::Taken {
+                    address: address.to_owned(),
+                    route,
+                }
+                .to_string(),
+            ]);
+        }
+        Ok(())
+    }
+
+    fn oldest_out(&self, ext: ExternId) -> Option<nux_machine::CallId> {
+        let record = self.record()?;
+        let sends = record
+            .mutations()
+            .iter()
+            .flat_map(|held| &held.out)
+            .map(|out| (out.id, out.ext));
+        let asks = self.asks.iter().map(|(id, ext)| (*id, *ext));
+        sends
+            .chain(asks)
+            .filter(|(_, at)| one_declaration(self.plan, ext, *at))
+            .min_by_key(|(id, _)| id.counter)
+            .map(|(id, _)| id)
+    }
+
+    fn out_names(&self) -> Vec<String> {
+        let Some(record) = self.record() else {
+            return Vec::new();
+        };
+        let mut out: Vec<_> = record.mutations().iter().flat_map(|held| &held.out).collect();
+        out.sort_by_key(|out| out.id.counter);
+        out.iter().map(|out| extern_name(self.plan, out.ext)).collect()
+    }
+
+    fn reply(&mut self, ext: ExternId, reply: &ReplyParts) -> Result<(), Vec<String>> {
+        let Some(call) = self.oldest_out(ext) else {
+            return Err(self.no_call_lines());
+        };
+        let reply = match reply {
+            ReplyParts::Fields(fields) => Reply::Value(fields.clone()),
+            ReplyParts::One(value) => Reply::Value(vec![value.clone()]),
+            ReplyParts::Written(written) => {
+                let t = self.plan.tables();
+                let record = self.record().ok_or_else(|| self.no_call_lines())?;
+                match waiting_type(t, record, call) {
+                    Some(WaitingTy::Send(ty)) => Reply::Value(
+                        t.reply_taken_as(ty, written).ok_or_else(|| {
+                            vec![format!(
+                                "answer does not fit what `{}` expects",
+                                extern_name(self.plan, ext)
+                            )]
+                        })?,
+                    ),
+                    Some(WaitingTy::Read(ty)) => t
+                        .reply_taken_as(ty, written)
+                        .map_or_else(|| Reply::Failure(MachineFailure::shape()), Reply::Value),
+                    None => Reply::Failure(MachineFailure::shape()),
+                }
+            }
+        };
+        if let Some(event) = self.event_envelope(EventKind::Reply { call, reply }) {
+            self.deliver(event)?;
+        }
+        Ok(())
+    }
+
+    fn fail_call(
+        &mut self,
+        ext: ExternId,
+        code: usize,
+        reason: &str,
+        message: &str,
+    ) -> Result<(), Vec<String>> {
+        let Some(call) = self.oldest_out(ext) else {
+            return Err(self.no_call_lines());
+        };
+        let codes = [
+            FailureCode::Offline,
+            FailureCode::Timeout,
+            FailureCode::Refused,
+            FailureCode::Shape,
+            FailureCode::Error,
+        ];
+        let code = codes.get(code).copied().unwrap_or(FailureCode::Error);
+        let failure = MachineFailure {
+            code,
+            reason: reason.to_owned(),
+            message: message.to_owned(),
+        };
+        if let Some(event) = self.event_envelope(EventKind::Reply {
+            call,
+            reply: Reply::Failure(failure),
+        }) {
+            self.deliver(event)?;
+        }
+        Ok(())
+    }
+
+    fn no_call_lines(&self) -> Vec<String> {
+        if !self.started() {
+            return self.no_experience_lines();
+        }
+        if let Some(ending) = self.ended() {
+            return vec![describe_ending(&ending)];
+        }
+        let out = self.out_names();
+        if out.is_empty() {
+            vec!["no send is out waiting for an answer".to_owned()]
+        } else {
+            vec![format!("the sends out are of {}", listed(&out))]
+        }
+    }
+
+    fn derives_now(&self) -> Option<Record> {
+        let record = self.record()?;
+        let now = record.now()?;
+        if now >= self.clock || record.entry().is_none() || record.ended().is_some() {
+            return None;
+        }
+        let mut saved = record.save();
+        saved.now = Some(self.clock);
+        Record::load(self.plan, saved).ok()
+    }
+
+    fn reach(&self, read: &StateRead, empty: Option<&Value>) -> ReachResult {
+        let Some(record) = self.record() else {
+            return ReachResult::Gone;
+        };
+        let at_clock = match read.row {
+            RootRow::Derive(_) => self.derives_now(),
+            RootRow::Slot(_) | RootRow::Mutation(_) | RootRow::Read(_) => None,
+        };
+        let state = at_clock.as_ref().map_or_else(|| record.state(), Record::state);
+        let held;
+        let root = match read.row {
+            RootRow::Slot(slot) => state.slots().get(slot.index()),
+            RootRow::Derive(derive) => state.derives().get(derive.index()),
+            RootRow::Mutation(mutation) => {
+                held = record.mutations().get(mutation.index()).map(|held| match &held.value {
+                    Some(value) => Value::Some(Box::new(value.clone())),
+                    None => Value::None,
+                });
+                held.as_ref()
+            }
+            RootRow::Read(asked) => {
+                held = record
+                    .reads()
+                    .get(asked.index())
+                    .and_then(|held| held.value.clone().or_else(|| empty.cloned()));
+                held.as_ref()
+            }
+        };
+        let Some(mut value) = root else {
+            return ReachResult::Gone;
+        };
+        for (at, part) in read.path.iter().enumerate() {
+            if let Value::Some(inner) = value {
+                value = inner;
+            }
+            let next = match (part, value) {
+                (_, Value::None) => return ReachResult::NoneAt(at),
+                (ReadPart::Field { at: field, .. } | ReadPart::Key { at: field, .. }, Value::Record(fields)) => {
+                    fields.get(*field as usize)
+                }
+                (ReadPart::Item(item), Value::List(items)) => match items.get(*item as usize) {
+                    Some(next) => Some(next),
+                    None => return ReachResult::PastEnd { at, items: items.len() },
+                },
+                _ => None,
+            };
+            let Some(next) = next else {
+                return ReachResult::Gone;
+            };
+            value = next;
+        }
+        ReachResult::Value(value.clone())
+    }
+
+    fn answered_now(&self, row: HostRow, empty: &Value) -> Value {
+        let known = self.device.known();
+        let value = match row {
+            HostRow::Resource(resource) => match known.resources.get(resource.index()).map(|h| &h.state) {
+                Some(ResourceState::Ready(value)) => Some(value),
+                _ => None,
+            },
+            HostRow::Fact(fact) => known.facts.get(fact.index()).map(|h| &h.value),
+            HostRow::Read(_) => None,
+        };
+        value.unwrap_or(empty).clone()
+    }
+
+    fn still_asked(&self) -> Vec<(String, String, Option<Shown>)> {
+        let Some(record) = self.record() else {
+            return Vec::new();
+        };
+        let tables = self.plan.tables();
+        record
+            .reads()
+            .iter()
+            .enumerate()
+            .filter(|(_, read)| read.out.is_some())
+            .filter_map(|(at, _)| {
+                let id = ReadId(u32::try_from(at).ok()?);
+                let row = tables.read(id)?;
+                let source = tables.externs.get(row.source.index())?;
+                let value = tables
+                    .read_answer(id)
+                    .and_then(|ty| written_value(self.plan, ty));
+                Some((named(self.plan, row.name), named(self.plan, source.name), value))
+            })
+            .collect()
+    }
+
+    fn open_lines(&self) -> Vec<String> {
+        let top = self.top_route();
+        let owed = self.owed_names();
+        let mut lines = vec![match top {
+            Some(route) => format!("the route on top is `{route}`"),
+            None if owed.is_empty() => "nothing is showing, and the Experience owes nothing".to_owned(),
+            None => format!("nothing is showing, and the Experience owes {}", listed(&owed)),
+        }];
+        if !self.device.is_open() {
+            lines.push(
+                "an Experience is open on the person's device and the app is closed, so nothing runs until `app opens`"
+                    .to_owned(),
+            );
+            lines.push("write `app opens` first, then expect what the person sees".to_owned());
+        }
+        lines
+    }
+
+    fn live_top_properties(&self) -> Vec<TestedProperty> {
+        live_top_properties_in(self.plan, self.names, self.view(), &self.engine, self.on_top())
+            .into_iter()
+            .filter_map(|prop| {
+                Some(TestedProperty {
+                    path: prop.path,
+                    component: prop.component,
+                    object: prop.object,
+                    key: prop.key,
+                    value: TestedValue::from_plan(&prop.value)?,
+                })
+            })
+            .collect()
+    }
+}
+
+enum WaitingTy {
+    Send(TypeId),
+    Read(TypeId),
+}
+
+fn waiting_type(t: &primer_plan::Tables, record: &Record, call: nux_machine::CallId) -> Option<WaitingTy> {
+    let sent = record.mutations().iter().enumerate().find_map(|(m, held)| {
+        held.out
+            .iter()
+            .any(|out| out.id == call)
+            .then(|| t.mutations.get(m).map(|row| WaitingTy::Send(row.ty)))
+            .flatten()
+    });
+    sent.or_else(|| {
+        let read = ReadId(u32::try_from(record.reads().iter().position(|held| held.out == Some(call))?).ok()?);
+        Some(WaitingTy::Read(t.read_answer(read)?))
+    })
+}
+
+fn written_value(plan: &Plan, ty: TypeId) -> Option<Shown> {
+    let tables = plan.tables();
+    match tables.types.get(ty.index())? {
+        TypeKind::Enum { values } => values
+            .iter()
+            .next()
+            .and_then(|row| tables.enum_values.get(row.index()))
+            .map(|row| Shown::Enum(named(plan, row.name))),
+        TypeKind::Number => Some(Shown::Number("0".to_owned())),
+        TypeKind::Boolean => Some(Shown::Bool(false)),
+        TypeKind::Text => Some(Shown::Text(String::new())),
+        TypeKind::Optional(_) => Some(Shown::None),
+        _ => None,
+    }
+}
+
+fn known_holds(known: &Known, item: &KnownItem) -> bool {
+    match item {
+        KnownItem::Resource { resource, state, .. } => known
+            .resources
+            .get(resource.index())
+            .is_some_and(|held| held.state == *state),
+        KnownItem::Fact { fact, value, .. } => {
+            let held = match fact {
+                KnownFact::Here => Some(&known.here),
+                KnownFact::Clear => Some(&known.clear),
+                KnownFact::Fact(id) => known.facts.get(id.index()),
+            };
+            held.is_some_and(|held| held.value == *value)
+        }
+    }
+}
+
+fn copy_news_at(
+    kept: Option<&(Known, Vec<(Moment, KnownItem)>)>,
+    now_known: &Known,
+    record: Option<&Record>,
+    at: Moment,
+) -> Vec<KnownItem> {
+    let Some(copy) = record else {
+        return Vec::new();
+    };
+    let mut snapshot = match kept {
+        Some((before, items)) => {
+            let mut k = before.clone();
+            for (when, item) in items {
+                if *when <= at {
+                    k.learn(item.clone());
+                }
+            }
+            k
+        }
+        None => now_known.clone(),
+    };
+    // She is not here during closed-app catch-up.
+    snapshot.here.value = Value::Bool(false);
+    nux_machine::news_of(&snapshot, copy.known())
+}
+
+fn path_of(on: &ElementOn) -> Vec<Step> {
+    on.within
+        .iter()
+        .map(|within| Step {
+            region: within.region,
+            key: Key::Arm(within.arm),
+        })
+        .collect()
+}
+
+fn describe_under(element: &str, side: &IfSide, showing: Option<u32>) -> String {
+    let (condition, file, line, otherwise, case) = if side.chain.is_empty() {
+        (
+            side.condition.as_str(),
+            side.file.as_str(),
+            side.line,
+            side.case.is_none() && side.arm != 0,
+            side.case.as_deref(),
+        )
+    } else {
+        let above = showing
+            .filter(|arm| *arm < side.arm)
+            .and_then(|arm| side.chain.get(usize::try_from(arm).ok()?));
+        let own = usize::try_from(side.arm)
+            .ok()
+            .and_then(|arm| side.chain.get(arm));
+        match (above, own) {
+            (Some((condition, line)), _) | (None, Some((condition, line))) => {
+                (condition.as_str(), side.file.as_str(), *line, above.is_some(), None)
+            }
+            (None, None) => (side.condition.as_str(), side.file.as_str(), side.line, true, None),
+        }
+    };
+    let at = format!("{file}:{line}");
+    if let Some(case) = case {
+        format!("`{element}` is not there: it is under the case `{case}` of `match {condition}` at {at}, and another case holds")
+    } else if otherwise {
+        format!("`{element}` is not there: it is on the `else` of `if {condition}` at {at}, and `{condition}` is true")
+    } else {
+        format!("`{element}` is not there: it is under `if {condition}` at {at}, and `{condition}` is false")
+    }
+}
+
+fn environment_of(now: &Environment, given: &TestSettings) -> Option<Environment> {
+    if given.dark.is_none() && given.text_size.is_none() && given.reduce_motion.is_none() {
+        return None;
+    }
+    let mut told = now.clone();
+    if let Some(dark) = given.dark {
+        told.dark = dark;
+    }
+    if let Some(size) = given.text_size.and_then(Number::new) {
+        told.text_size = size;
+    }
+    if let Some(reduce) = given.reduce_motion {
+        told.reduce_motion = reduce;
+    }
+    (told != *now).then_some(told)
+}
+
+fn set_settings(given: &mut TestSettings, act: &Act) {
+    match act {
+        Act::Size { width, height } => given.size = Some((*width, *height)),
+        Act::Scheme { dark } => given.dark = Some(*dark),
+        Act::Motion { reduce } => given.reduce_motion = Some(*reduce),
+        Act::TextSize(size) => given.text_size = Some(*size),
+        _ => {}
+    }
+}
+
+fn element_of(act: &Act) -> Option<&Element> {
+    match act {
+        Act::Tap(element)
+        | Act::TapTwice(element)
+        | Act::Press(element)
+        | Act::SwipeElement { element, .. }
+        | Act::Type { element, .. }
+        | Act::Slide { element, .. }
+        | Act::Select { element, .. }
+        | Act::ExpectText { element, .. }
+        | Act::ExpectHas(element)
+        | Act::ExpectMissing(element) => Some(element),
+        _ => None,
+    }
+}
+
+fn needs_screen_step(session: &StandaloneSession<'_>, act: &Act) -> Option<&'static str> {
+    match act {
+        Act::Scroll { .. } => Some("scroll"),
+        Act::Flick { .. } => Some("flick"),
+        Act::Drag { .. } => Some("drag"),
+        Act::PullSheet { .. } => Some("pull sheet"),
+        Act::SwipeElement {
+            element,
+            direction: SwipeDirection::Up | SwipeDirection::Down,
+            ..
+        } => {
+            let event = match act {
+                Act::SwipeElement {
+                    direction: SwipeDirection::Up,
+                    ..
+                } => "swipeup",
+                _ => "swipedown",
+            };
+            let t = session.plan.tables();
+            let has_handler = session.there(element).ok().is_some_and(|(on, _)| {
+                t.handlers.iter().any(|h| {
+                    h.component == on.view && h.object == on.object && t.string(h.event) == Some(event)
+                })
+            });
+            if has_handler { None } else { Some("swipe") }
+        }
+        _ => None,
+    }
+}
+
+fn known_item_for(row: HostRow, value: &Value, now: Moment) -> Option<KnownItem> {
+    match row {
+        HostRow::Fact(fact) => Some(KnownItem::Fact {
+            fact: KnownFact::Fact(fact),
+            value: value.clone(),
+            changed: now,
+            became_true: (*value == Value::Bool(true)).then_some(now),
+        }),
+        HostRow::Resource(resource) => Some(KnownItem::Resource {
+            resource,
+            state: ResourceState::Ready(value.clone()),
+            changed: now,
+        }),
+        HostRow::Read(_) => None,
+    }
+}
+
+fn check_sent(
+    session: &StandaloneSession<'_>,
+    looked: &mut Looked,
+    send: ExternId,
+    compared: Option<&[SentValue]>,
+    shapes: &[ShapeName],
+    at: Since,
+) -> Option<Vec<String>> {
+    let plan = session.plan;
+    let made_all = &session.sends_made;
+    let (from, since) = looked.since_at(MadeKey::Send(extern_key(plan, send)), made_all.len(), at);
+    let made: Vec<&Sent> = made_all
+        .iter()
+        .skip(from)
+        .filter(|sent| one_declaration(plan, sent.send, send))
+        .collect();
+    let fields_of = |sent: &Sent| -> Vec<(String, Shown, bool)> {
+        let carried = carried(plan, sent.send, &sent.fields);
+        let cmp = compared.unwrap_or_default();
+        let mut fields: Vec<(String, Shown, bool)> = carried
+            .iter()
+            .map(|at| {
+                let differs = cmp
+                    .iter()
+                    .any(|field| field.parameter == at.name && !holds_field(plan, sent.send, &carried, field));
+                (at.name.clone(), Shown::of(plan, at.ty, shapes, at.value), differs)
+            })
+            .collect();
+        for field in cmp {
+            if !carried.iter().any(|at| at.name == field.parameter)
+                && !fields.iter().any(|(n, ..)| n == &field.parameter)
+                && !holds_field(plan, sent.send, &carried, field)
+            {
+                fields.push((field.parameter.clone(), Shown::Unfit, true));
+            }
+        }
+        fields
+    };
+    let holds = match (compared, made.as_slice()) {
+        (Some(_), [one]) => fields_of(one).iter().all(|(_, _, differs)| !*differs),
+        (Some(_), _) => false,
+        (None, made) => made.is_empty(),
+    };
+    if holds {
+        return None;
+    }
+    if made.is_empty() && !session.started() {
+        return Some(session.no_experience_lines());
+    }
+    let name = extern_name(plan, send);
+    let since_text = match since {
+        Since::Start => "in this test".to_owned(),
+        Since::Line { file, line } => format!("since {file}:{line}"),
+    };
+    let head = match made.len() {
+        0 => format!("no send of `{name}` {since_text}"),
+        1 => format!("1 send of `{name}` {since_text}:"),
+        count => format!("{count} sends of `{name}` {since_text}:"),
+    };
+    let mut lines = vec![head];
+    for sent in made {
+        let fields = fields_of(sent);
+        let written = joined_shown(fields.iter().map(|(n, v, _)| (Some(n.as_str()), v)), " = ");
+        let differ: Vec<String> = fields
+            .iter()
+            .filter(|(_, _, d)| *d)
+            .map(|(n, ..)| n.clone())
+            .collect();
+        let line = match differ.as_slice() {
+            [] => format!("{name}({written})"),
+            [one] => format!("{name}({written}), whose `{one}` differs"),
+            _ => format!("{name}({written}), whose {} differ", listed(&differ)),
+        };
+        lines.push(line);
+    }
+    Some(lines)
+}
+
+fn check_called(
+    session: &StandaloneSession<'_>,
+    looked: &mut Looked,
+    ext: ExternId,
+    compared: Option<&[CalledValue]>,
+    shapes: &[ShapeName],
+    at: Since,
+) -> Option<Vec<String>> {
+    let plan = session.plan;
+    let (from, since) = looked.since_at(MadeKey::Call(extern_key(plan, ext)), session.step_seq, at);
+    let shown = |parameter: &str, path: &[String], value: &Value| match written_type(plan, ext, parameter, path, value) {
+        Some(ty) => Shown::of(plan, ty, shapes, value),
+        None => Shown::Unfit,
+    };
+    let mut wanted: Vec<(&str, &[String], Want<'_>, Option<(&HostRead, Value)>)> = Vec::new();
+    for field in compared.unwrap_or_default() {
+        let path = field.path.as_slice();
+        match &field.value {
+            Compare::Written(value) => wanted.push((field.parameter.as_str(), path, Want::Value(value.clone()), None)),
+            Compare::Stated(stated) => wanted.push((field.parameter.as_str(), path, Want::Stated(stated), None)),
+            Compare::Answer(read) => {
+                let whole = session.answered_now(read.row, &read.empty);
+                let value = read_at(read, &whole, key_at(read)).unwrap_or(Value::None);
+                let equal = same_as(read, &whole, &value);
+                if !equal.is_empty() {
+                    let equal_reads: Vec<String> = equal.iter().map(|key| with_key(read, key)).collect();
+                    let first = equal_reads.first().cloned().unwrap_or_default();
+                    return Some(vec![
+                        format!(
+                            "`{}` is {}, and so is {}, so this test cannot tell which one a call was handed",
+                            read.spelled,
+                            shown(&field.parameter, path, &value),
+                            listed(&equal_reads)
+                        ),
+                        format!("make them differ: give one of them a value of its own, as `given {first} = …`"),
+                    ]);
+                }
+                wanted.push((field.parameter.as_str(), path, Want::Value(value), Some((read, whole))));
+            }
+        }
+    }
+    let made: Vec<(ExternId, &[Value])> = session
+        .calls_made
+        .iter()
+        .filter(|(seq, made, _)| *seq > from && one_declaration(plan, *made, ext))
+        .map(|(_, made, args)| (*made, args.as_slice()))
+        .collect();
+    let held = match (compared, made.as_slice()) {
+        (Some(_), [(row, handed)]) => {
+            let carried = carried(plan, *row, handed);
+            wanted
+                .iter()
+                .all(|(cmp, path, w, _)| holds(plan, *row, &carried, cmp, path, w.as_wanted()))
+        }
+        (Some(_), _) => false,
+        (None, made) => made.is_empty(),
+    };
+    if held {
+        return None;
+    }
+    if made.is_empty() && !session.started() {
+        return Some(session.no_experience_lines());
+    }
+    let name = extern_name(plan, ext);
+    let since_text = match since {
+        Since::Start => "in this test".to_owned(),
+        Since::Line { file, line } => format!("since {file}:{line}"),
+    };
+    let head = match made.len() {
+        0 => format!("no call of `{name}` {since_text}"),
+        1 => format!("1 call of `{name}` {since_text}:"),
+        count => format!("{count} calls of `{name}` {since_text}:"),
+    };
+    let mut lines = vec![head];
+    for (row, handed) in made {
+        let carried = carried(plan, row, handed);
+        let mut params: Vec<(String, Shown, bool, Option<String>)> = Vec::new();
+        for at in &carried {
+            let mut against = wanted.iter().filter(|(cmp, ..)| *cmp == at.name);
+            let differs = against
+                .clone()
+                .any(|(_, path, w, _)| !holds(plan, row, &carried, &at.name, path, w.as_wanted()));
+            let is = match against.find(|(_, path, ..)| path.is_empty()) {
+                Some((_, _, _, Some((read, whole)))) if differs => {
+                    same_as(read, whole, at.value).first().map(|key| with_key(read, key))
+                }
+                _ => None,
+            };
+            params.push((at.name.clone(), Shown::of(plan, at.ty, shapes, at.value), differs, is));
+        }
+        let written = joined_shown(params.iter().map(|(n, v, ..)| (Some(n.as_str()), v)), " = ");
+        let said: Vec<String> = params
+            .iter()
+            .filter(|(_, _, differs, _)| *differs)
+            .map(|(n, _, _, is)| match is {
+                Some(read) => format!("`{n}` is `{read}`"),
+                None => format!("`{n}` differs"),
+            })
+            .collect();
+        let line = if said.is_empty() {
+            format!("{name}({written})")
+        } else {
+            format!("{name}({written}), whose {}", said.join(", "))
+        };
+        lines.push(line);
+    }
+    for (parameter, path, value, read) in &wanted {
+        if let (Want::Value(value), Some((read, _))) = (value, read) {
+            lines.push(format!(
+                "`{}` is {}, as the test's host answers it",
+                read.spelled,
+                shown(parameter, path, value)
+            ));
+        }
+    }
+    Some(lines)
+}
+
+fn run_one(
+    label: &str,
+    files: &[(&str, &str)],
+    plan: &Plan,
+    names: &SceneNames,
+    test: &CompiledTest,
+    collect_properties: bool,
+) -> Tested {
+    let kind = match test.kind {
+        TestKind::Component => "component",
+        TestKind::Take => "take",
+        TestKind::Call { .. } => "call",
+    };
+    let text = files
+        .iter()
+        .find(|(path, _)| *path == test.file)
+        .map_or("", |(_, text)| *text);
+    let test_label = if test.kind == TestKind::Take {
+        format!("take {}", test.name)
+    } else {
+        test.name.clone()
+    };
+    let make_failure = |span: Option<Span>, expected: String, found: Vec<String>| TestFailure {
+        experience: label.to_owned(),
+        test: test_label.clone(),
+        at: Written::at(&test.file, text, span.unwrap_or(test.span)),
+        expected,
+        found,
+        on: None,
+    };
+
+    if let TestKind::Call { at, .. } = test.kind {
+        return Tested {
+            name: test.name.clone(),
+            kind,
+            file: test.file.clone(),
+            failure: Some(make_failure(
+                Some(at),
+                "the machine takes the step in".to_owned(),
+                vec!["server `call` tests require Nuxie Cloud (not supported in standalone `nux`)".to_owned()],
+            )),
+            needs_screen: Vec::new(),
+            properties: Vec::new(),
+        };
+    }
+
+    if !test.unnamed {
+        return Tested {
+            name: test.name.clone(),
+            kind,
+            file: test.file.clone(),
+            failure: Some(make_failure(
+                test.steps.first().map(|s| s.span),
+                "the machine takes the step in".to_owned(),
+                vec!["multi-device `on <device>` tests require Nuxie Cloud (not supported in standalone `nux`)".to_owned()],
+            )),
+            needs_screen: Vec::new(),
+            properties: Vec::new(),
+        };
+    }
+
+    let Some(mut session) = StandaloneSession::new(plan, names, test) else {
+        return Tested {
+            name: test.name.clone(),
+            kind,
+            file: test.file.clone(),
+            failure: Some(make_failure(
+                None,
+                "the machine takes the step in".to_owned(),
+                vec!["the plan cannot make an Experience: its state's starting values cannot be worked out".to_owned()],
+            )),
+            needs_screen: Vec::new(),
+            properties: Vec::new(),
+        };
+    };
+
+    let mut times = NextTimes::at_start(test);
+    let mut initial_items = vec![
+        KnownItem::Fact {
+            fact: KnownFact::Here,
+            value: Value::Bool(true),
+            changed: Moment(0),
+            became_true: Some(Moment(0)),
+        },
+        KnownItem::Fact {
+            fact: KnownFact::Clear,
+            value: Value::Bool(true),
+            changed: Moment(0),
+            became_true: Some(Moment(0)),
+        },
+    ];
+    initial_items.extend(times.initial_items());
+    for answered in &test.answers {
+        if let Some(item) = known_item_for(answered.row, &answered.value, Moment(0)) {
+            initial_items.push(item);
+        }
+    }
+    if let Err(found) = session.update_device_resource() {
+        return Tested {
+            name: test.name.clone(),
+            kind,
+            file: test.file.clone(),
+            failure: Some(make_failure(None, expected_text(plan, None), found)),
+            needs_screen: Vec::new(),
+            properties: Vec::new(),
+        };
+    }
+    if let Err(found) = session.learn_items(initial_items, true) {
+        return Tested {
+            name: test.name.clone(),
+            kind,
+            file: test.file.clone(),
+            failure: Some(make_failure(None, expected_text(plan, None), found)),
+            needs_screen: Vec::new(),
+            properties: Vec::new(),
+        };
+    }
+    if let Some(found) = session
+        .last_step_declined
+        .take()
+        .or_else(|| session.ended().filter(|e| matches!(e, Ending::Fault(_))).map(|e| vec![describe_ending(&e)]))
+    {
+        return Tested {
+            name: test.name.clone(),
+            kind,
+            file: test.file.clone(),
+            failure: Some(make_failure(None, "the machine takes the step in".to_owned(), found)),
+            needs_screen: Vec::new(),
+            properties: Vec::new(),
+        };
+    }
+
+    let mut looked = Looked::default();
+    let mut needs_screen: Vec<NeedsScreen> = Vec::new();
+
+    for written in &test.steps {
+        let span = written.span;
+        let act = &written.act;
+        if let Some(screen_step) = needs_screen_step(&session, act) {
+            needs_screen.push(NeedsScreen {
+                step: screen_step,
+                line: span.start.line,
+            });
+            continue;
+        }
+        if matches!(act, Act::Wait(_)) {
+            continue;
+        }
+        if let Some(StepTiming { from: Some(_), .. }) = written.timing {
+            needs_screen.push(NeedsScreen {
+                step: "from=",
+                line: span.start.line,
+            });
+        }
+
+        // Server-only steps fail cleanly in standalone mode.
+        let server_only_reason: Option<&str> = match act {
+            Act::On(device) if *device > 0 => {
+                Some("multi-device `on <device>` tests require Nuxie Cloud (not supported in standalone `nux`)")
+            }
+            Act::Event { side: Place::Server, .. } => {
+                Some("server events (`event server`) require Nuxie Cloud (not supported in standalone `nux`)")
+            }
+            Act::ExpectHeld(Place::Server) => {
+                Some("server handoff (`expect held server`) requires Nuxie Cloud (not supported in standalone `nux`)")
+            }
+            Act::ExpectSaved { .. } => {
+                Some("server persistence (`expect saved`) requires Nuxie Cloud (not supported in standalone `nux`)")
+            }
+            _ => None,
+        };
+        if let Some(reason) = server_only_reason {
+            return Tested {
+                name: test.name.clone(),
+                kind,
+                file: test.file.clone(),
+                failure: Some(make_failure(
+                    Some(span),
+                    expected_text(plan, Some(act)),
+                    vec![reason.to_owned()],
+                )),
+                needs_screen,
+                properties: Vec::new(),
+            };
+        }
+
+        // Element pre-checks.
+        if let Some(element) = element_of(act) {
+            let found = session.there(element);
+            let elem_err = match (act, found) {
+                (Act::ExpectMissing(_), Err(_))
+                | (
+                    Act::ExpectHas(_)
+                    | Act::Tap(_)
+                    | Act::TapTwice(_)
+                    | Act::Press(_)
+                    | Act::SwipeElement { .. }
+                    | Act::Type { .. }
+                    | Act::Slide { .. }
+                    | Act::Select { .. },
+                    Ok(_),
+                ) => None,
+                (Act::ExpectMissing(_), Ok(_)) => Some(vec![format!("`{}` is there", element.id)]),
+                (Act::ExpectText { words, .. }, Ok((on, instance))) => {
+                    let (said, joined) = session.text_of(instance, on);
+                    if said == *words {
+                        None
+                    } else if joined.len() > 1 {
+                        let lines_list = joined
+                            .iter()
+                            .map(|(file, line)| format!("{file}:{line}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        Some(vec![
+                            format!("`{}` says {}", element.id, Shown::Text(said)),
+                            format!("joined, with a space, from the `text` lines at {lines_list}"),
+                            "give one of them an `id` of its own to check it alone".to_owned(),
+                        ])
+                    } else {
+                        Some(vec![format!("`{}` says {}", element.id, Shown::Text(said))])
+                    }
+                }
+                (_, Err(err)) => Some(err),
+                (_, Ok(_)) => None,
+            };
+            if let Some(err) = elem_err {
+                return Tested {
+                    name: test.name.clone(),
+                    kind,
+                    file: test.file.clone(),
+                    failure: Some(make_failure(Some(span), expected_text(plan, Some(act)), err)),
+                    needs_screen,
+                    properties: Vec::new(),
+                };
+            }
+            if matches!(
+                act,
+                Act::ExpectHas(_) | Act::ExpectMissing(_) | Act::ExpectText { .. }
+            ) {
+                continue;
+            }
+        }
+
+        // Send/call expectations.
+        if matches!(
+            act,
+            Act::ExpectSent { .. }
+                | Act::ExpectNotSent { .. }
+                | Act::ExpectCalled { .. }
+                | Act::ExpectNotCalled { .. }
+        ) {
+            let at = Since::Line {
+                file: test.file.clone(),
+                line: span.start.line,
+            };
+            let err = match act {
+                Act::ExpectSent { send, fields, shapes } => {
+                    check_sent(&session, &mut looked, *send, Some(fields.as_slice()), shapes, at)
+                }
+                Act::ExpectNotSent { send, shapes } => {
+                    check_sent(&session, &mut looked, *send, None, shapes, at)
+                }
+                Act::ExpectCalled { ext, fields, shapes } => {
+                    check_called(&session, &mut looked, *ext, Some(fields.as_slice()), shapes, at)
+                }
+                Act::ExpectNotCalled { ext, shapes } => {
+                    check_called(&session, &mut looked, *ext, None, shapes, at)
+                }
+                _ => None,
+            };
+            if let Some(err) = err {
+                return Tested {
+                    name: test.name.clone(),
+                    kind,
+                    file: test.file.clone(),
+                    failure: Some(make_failure(Some(span), expected_text(plan, Some(act)), err)),
+                    needs_screen,
+                    properties: Vec::new(),
+                };
+            }
+            continue;
+        }
+
+        // Compile-time constant expectations.
+        if let Act::ExpectConstant {
+            name,
+            path,
+            equal,
+            found: actual,
+            expected: want,
+            ty,
+            shapes,
+        } = act
+        {
+            let matches = if *equal { actual == want } else { actual != want };
+            if !matches {
+                let mut written = name.clone();
+                for part in path {
+                    match part {
+                        ReadPart::Field { name, .. } => written.push_str(&format!(".{name}")),
+                        ReadPart::Key { name, .. } => written.push_str(&format!("[{name}]")),
+                        ReadPart::Item(at) => written.push_str(&format!("[{at}]")),
+                    }
+                }
+                return Tested {
+                    name: test.name.clone(),
+                    kind,
+                    file: test.file.clone(),
+                    failure: Some(make_failure(
+                        Some(span),
+                        expected_text(plan, Some(act)),
+                        vec![format!("`{written}` is {}", Shown::of(plan, *ty, shapes, actual))],
+                    )),
+                    needs_screen,
+                    properties: Vec::new(),
+                };
+            }
+            continue;
+        }
+        if let Act::ExpectConstantRead { name, is, not } = act {
+            let actual = matches!(is, ReadIs::Current);
+            let want = !*not;
+            if actual != want {
+                return Tested {
+                    name: test.name.clone(),
+                    kind,
+                    file: test.file.clone(),
+                    failure: Some(make_failure(
+                        Some(span),
+                        expected_text(plan, Some(act)),
+                        vec![format!(
+                            "`pending({name})` is false, `failed({name})` is false and `current({name})` is true"
+                        )],
+                    )),
+                    needs_screen,
+                    properties: Vec::new(),
+                };
+            }
+            continue;
+        }
+
+        // Execute step.
+        session.last_step_declined = None;
+        let step_result: Result<(), Vec<String>> = match act {
+            Act::Given { row, value } => {
+                if let Some(item) = known_item_for(*row, value, session.clock) {
+                    session.learn_items(vec![item], true)
+                } else {
+                    Ok(())
+                }
+            }
+            Act::ClockTo(at) => session.move_clock(&mut times, Moment(*at)),
+            Act::ClockBy(delta) => {
+                let to = session.clock.after(*delta);
+                session.move_clock(&mut times, to)
+            }
+            Act::Event { name, fields, .. } => session.trigger_event(name, fields.clone()),
+            Act::Tap(element) | Act::Press(element) => match session.there(element) {
+                Ok((on, instance)) => {
+                    let path = path_of(on);
+                    let comp = on.view;
+                    let obj = on.object;
+                    session.tapped(instance, comp, path, obj, &element.id, TAP, Vec::new())
+                }
+                Err(err) => Err(err),
+            },
+            Act::TapTwice(element) => {
+                let first = match session.there(element) {
+                    Ok((on, instance)) => {
+                        let path = path_of(on);
+                        session
+                            .tapped(instance, on.view, path, on.object, &element.id, TAP, Vec::new())
+                            .and_then(|()| session.tell_settings())
+                    }
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = first {
+                    Err(err)
+                } else if let Some(declined) = session
+                    .last_step_declined
+                    .take()
+                    .or_else(|| session.ended().filter(|e| matches!(e, Ending::Fault(_))).map(|e| vec![describe_ending(&e)]))
+                {
+                    return Tested {
+                        name: test.name.clone(),
+                        kind,
+                        file: test.file.clone(),
+                        failure: Some(make_failure(
+                            Some(span),
+                            "the machine takes the step in".to_owned(),
+                            declined,
+                        )),
+                        needs_screen,
+                        properties: Vec::new(),
+                    };
+                } else {
+                    match session.there(element) {
+                        Ok((on, instance)) => {
+                            let path = path_of(on);
+                            session.tapped(instance, on.view, path, on.object, &element.id, TAP, Vec::new())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+            }
+            Act::SwipeElement { element, direction, .. } => {
+                let event = match direction {
+                    SwipeDirection::Right => "swiperight",
+                    SwipeDirection::Left => "swipeleft",
+                    SwipeDirection::Up => "swipeup",
+                    SwipeDirection::Down => "swipedown",
+                };
+                match session.there(element) {
+                    Ok((on, instance)) => {
+                        let path = path_of(on);
+                        session.tapped(instance, on.view, path, on.object, &element.id, event, Vec::new())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Act::Type { element, typed } => match session.there(element) {
+                Ok((on, instance)) => {
+                    let path = path_of(on);
+                    session.type_in(instance, path, on.view, on.object, typed)
+                }
+                Err(err) => Err(err),
+            },
+            Act::Slide { element, value } => match session.there(element) {
+                Ok((on, instance)) => {
+                    let path = path_of(on);
+                    session.slide_in(instance, path, on.view, on.object, *value)
+                }
+                Err(err) => Err(err),
+            },
+            Act::Select { element, value } => match session.there(element) {
+                Ok((on, instance)) => {
+                    let path = path_of(on);
+                    session.select_in(instance, path, on.view, on.object, value)
+                }
+                Err(err) => Err(err),
+            },
+            Act::AppCloses => session.app_closes(),
+            Act::AppOpens => session.app_opens(&mut times),
+            Act::Offline => {
+                session.online = false;
+                session.update_device_resource()
+            }
+            Act::Online => {
+                session.online = true;
+                session.update_device_resource()
+            }
+            Act::On(_) => Ok(()),
+            Act::Reply { ext, reply } => session.reply(*ext, reply),
+            Act::Fail { ext, code, reason, message } => {
+                session.fail_call(*ext, *code, reason, message)
+            }
+            Act::Swipe => session.swipe(),
+            Act::SwipeBack => session.swipe_back(),
+            Act::Back => session.back(),
+            Act::Navigate { address, refused } => session.navigate(address, *refused),
+            Act::Size { .. } | Act::Scheme { .. } | Act::Motion { .. } | Act::TextSize(_) => {
+                set_settings(&mut session.settings, act);
+                Ok(())
+            }
+            Act::ExpectRoute(route) => {
+                let want = route.map(|r| {
+                    plan.tables()
+                        .routes
+                        .get(r.index())
+                        .map_or_else(|| "?".to_owned(), |row| named(plan, row.name))
+                });
+                check_route(&session, want.as_deref())
+            }
+            Act::ExpectEntry(route) => {
+                let want = route.map(|r| {
+                    plan.tables()
+                        .stack_routes
+                        .get(r.index())
+                        .map_or_else(|| "?".to_owned(), |row| named(plan, row.name))
+                });
+                check_route(&session, want.as_deref())
+            }
+            Act::ExpectOwed(action) => {
+                let want = plan
+                    .tables()
+                    .actions
+                    .get(action.index())
+                    .map_or_else(|| "?".to_owned(), |row| named(plan, row.name));
+                if !session.started() {
+                    Err(session.no_experience_lines())
+                } else if let Some(ending) = session.ended() {
+                    Err(vec![describe_ending(&ending)])
+                } else {
+                    let owed = session.owed_names();
+                    if owed.iter().any(|name| name == &want) {
+                        Ok(())
+                    } else {
+                        let mut lines = vec![if owed.is_empty() {
+                            "the Experience owes nothing".to_owned()
+                        } else {
+                            format!("the Experience owes {}", listed(&owed))
+                        }];
+                        if !session.device.is_open() {
+                            lines.push("an Experience is open on the person's device and the app is closed, so nothing runs until `app opens`".to_owned());
+                            lines.push("write `app opens` first, then expect what the person sees".to_owned());
+                        }
+                        Err(lines)
+                    }
+                }
+            }
+            Act::ExpectHeld(Place::Client) => {
+                if !session.started() {
+                    Err(session.no_experience_lines())
+                } else if let Some(ending) = session.ended() {
+                    Err(vec![describe_ending(&ending)])
+                } else {
+                    Ok(())
+                }
+            }
+            Act::ExpectEnded => {
+                if !session.started() {
+                    Err(session.no_experience_lines())
+                } else if session.ended().is_some() {
+                    Ok(())
+                } else {
+                    let mut lines = session.open_lines();
+                    for (read, source, val) in session.still_asked() {
+                        let v = val.map_or_else(|| "…".to_owned(), |s| s.to_string());
+                        lines.push(format!(
+                            "`{read}` is still asked of `{source}`, and an Experience that is still asking does not end"
+                        ));
+                        lines.push(format!(
+                            "write `given {read} = {v}` before the first step, or `{source} answers {v}` as a step"
+                        ));
+                    }
+                    Err(lines)
+                }
+            }
+            Act::ExpectState {
+                read,
+                equal,
+                value,
+                ty,
+                shapes,
+                empty,
+            } => {
+                if !session.started() {
+                    Err(session.no_experience_lines())
+                } else {
+                    let whole = spelled_state(read, read.path.len());
+                    match session.reach(read, empty.as_ref()) {
+                        ReachResult::Value(actual) => {
+                            let ok = if *equal { actual == *value } else { actual != *value };
+                            if ok {
+                                Ok(())
+                            } else {
+                                Err(vec![format!(
+                                    "`{whole}` is {}",
+                                    Shown::of(plan, *ty, shapes, &actual)
+                                )])
+                            }
+                        }
+                        ReachResult::NoneAt(at) => Err(vec![format!(
+                            "`{}` is none, so there is no `{whole}`",
+                            spelled_state(read, at)
+                        )]),
+                        ReachResult::PastEnd { at, items } => {
+                            let held = if items == 1 {
+                                "1 item".to_owned()
+                            } else {
+                                format!("{items} items")
+                            };
+                            Err(vec![format!(
+                                "`{}` holds {held}, so there is no `{whole}`",
+                                spelled_state(read, at)
+                            )])
+                        }
+                        ReachResult::Gone => match session.ended() {
+                            Some(ending) => Err(vec![describe_ending(&ending)]),
+                            None => Err(session.open_lines()),
+                        },
+                    }
+                }
+            }
+            Act::ExpectAsked { mutation, name, failed, not } => {
+                if !session.started() {
+                    Err(session.no_experience_lines())
+                } else if let Some(held) = session
+                    .record()
+                    .and_then(|r| r.mutations().get(mutation.index()))
+                {
+                    let pending = !held.out.is_empty() || !held.waiting.is_empty();
+                    let is_failed = held.failure.is_some();
+                    let actual = if *failed { is_failed } else { pending };
+                    if actual == !*not {
+                        Ok(())
+                    } else {
+                        Err(vec![format!(
+                            "`pending({name})` is {pending} and `failed({name})` is {is_failed}"
+                        )])
+                    }
+                } else {
+                    Err(session.no_experience_lines())
+                }
+            }
+            Act::ExpectRead { read, name, is, not } => {
+                if !session.started() {
+                    Err(session.no_experience_lines())
+                } else if let Some(record) = session.record() {
+                    let status = record.state().read_status(*read).unwrap_or_default();
+                    let actual = match is {
+                        ReadIs::Pending => status.pending,
+                        ReadIs::Failed => status.failed,
+                        ReadIs::Current => status.current,
+                    };
+                    if actual == !*not {
+                        Ok(())
+                    } else {
+                        Err(vec![format!(
+                            "`pending({name})` is {}, `failed({name})` is {} and `current({name})` is {}",
+                            status.pending, status.failed, status.current
+                        )])
+                    }
+                } else {
+                    Err(session.no_experience_lines())
+                }
+            }
+            Act::Wait(_)
+            | Act::Flick { .. }
+            | Act::Scroll { .. }
+            | Act::Drag { .. }
+            | Act::PullSheet { .. }
+            | Act::ExpectText { .. }
+            | Act::ExpectHas(_)
+            | Act::ExpectMissing(_)
+            | Act::ExpectSent { .. }
+            | Act::ExpectNotSent { .. }
+            | Act::ExpectCalled { .. }
+            | Act::ExpectNotCalled { .. }
+            | Act::ExpectConstant { .. }
+            | Act::ExpectConstantRead { .. }
+            | Act::ExpectHeld(Place::Server)
+            | Act::ExpectSaved { .. } => Ok(()),
+        };
+
+        let step_result = step_result.and_then(|()| session.tell_settings());
+        if let Err(found) = step_result {
+            return Tested {
+                name: test.name.clone(),
+                kind,
+                file: test.file.clone(),
+                failure: Some(make_failure(Some(span), expected_text(plan, Some(act)), found)),
+                needs_screen,
+                properties: Vec::new(),
+            };
+        }
+        if let Some(declined) = session
+            .last_step_declined
+            .take()
+            .or_else(|| session.ended().filter(|e| matches!(e, Ending::Fault(_))).map(|e| vec![describe_ending(&e)]))
+        {
+            return Tested {
+                name: test.name.clone(),
+                kind,
+                file: test.file.clone(),
+                failure: Some(make_failure(
+                    Some(span),
+                    "the machine takes the step in".to_owned(),
+                    declined,
+                )),
+                needs_screen,
+                properties: Vec::new(),
+            };
+        }
+    }
+
+    let properties = if collect_properties && matches!(test.kind, TestKind::Component | TestKind::Take) {
+        session.live_top_properties()
+    } else {
+        Vec::new()
+    };
+    Tested {
+        name: test.name.clone(),
+        kind,
+        file: test.file.clone(),
+        failure: None,
+        needs_screen,
+        properties,
+    }
+}
+
+fn check_route(session: &StandaloneSession<'_>, want: Option<&str>) -> Result<(), Vec<String>> {
+    if want.is_none() {
+        if session.ended().is_some() || session.top_route().is_none() {
+            return Ok(());
+        }
+        return Err(session.open_lines());
+    }
+    if !session.started() {
+        return Err(session.no_experience_lines());
+    }
+    if let Some(ending) = session.ended() {
+        return Err(vec![describe_ending(&ending)]);
+    }
+    if session.top_route().as_deref() == want {
+        Ok(())
+    } else {
+        Err(session.open_lines())
+    }
+}

@@ -1,0 +1,12 @@
+== 390 nested-arrays-the-app-hands-in (main.pr)
+
+main.pr:31:18 limit.type_nesting
+  31 |   derive cells = screens.cells
+     |                  ^^^^^^^
+  this type is 33 levels deep as `screens`, and a value is at most 32 levels deep; a `resource` is held as an `option` until it is ready, which is 1 of them
+  fix: Take levels out: drop an `option` or a shape that wraps one value.
+
+limit.type_nesting: A value is at most 32 levels deep, and each list, map, shape and `option` around a value is a level: `option<number[]>` is three levels. What a call is handed, an answer and a `resource` each count one more.
+
+1 refusal. Read and checked; refused as the plan was written.
+`nux explain limit.type_nesting` shows a program refused with that id and the same program corrected.

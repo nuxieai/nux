@@ -1,0 +1,13 @@
+== 439 value-if-then (main.pr)
+
+main.pr:44:35 value.if_then
+  44 |   derive offered = (if offer_live then [offer_choice, yearly, monthly_choice] else [yearly, monthly_choice])
+     |                                   ^^^^
+  a choice between two values is written `c ? a : b`
+  write: derive offered = (offer_live ? [offer_choice, yearly, monthly_choice] : [yearly, monthly_choice])
+  fix: Write `offer_live ? [offer_choice, yearly, monthly_choice] : [yearly, monthly_choice]`.
+
+value.if_then: A choice between two values is written `condition ? one : other`: the value before `:` when the condition is true, the value after it when it is false, and both have one type. `if` starts a block, on a line of its own in an action or a view.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain value.if_then` shows a program refused with that id and the same program corrected.

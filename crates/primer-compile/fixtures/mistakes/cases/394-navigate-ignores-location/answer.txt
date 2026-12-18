@@ -1,0 +1,12 @@
+== 394 navigate-ignores-location (main.pr)
+
+main.pr:51:5 navigate.action
+  51 |     follow
+     |     ^^^^^^
+  The action under `on navigate` takes the one `Location` the address matched.
+  fix: Write `action follow(to: Location)` with `nav = go(nav, to)`, and hear it: `on navigate` then `follow`.
+
+navigate.action: The action under `on navigate` takes the one `Location` the address matched.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain navigate.action` shows a program refused with that id and the same program corrected.

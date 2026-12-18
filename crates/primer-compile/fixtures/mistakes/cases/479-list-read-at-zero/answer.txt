@@ -1,0 +1,25 @@
+== 479 list-read-at-zero (paywall.pr)
+
+paywall.pr:80:18 list.index
+  80 |             text plans[0].product.price class=Note id="from_price"
+     |                  ^^^^^^^^
+  a list is read with `first(xs)` or `xs.at(i)`, each an option, and brackets read a map
+  fix: Write `first(plans)` in place of `plans[0]`.
+
+paywall.pr:80:18 optional.unguarded
+  80 |             text plans[0].product.price class=Note id="from_price"
+     |                  ^^^^^^^^
+  this may be `none`: take it apart with `match` before reading `.product`
+  fix: Write `match … { case some(value) => value.product, case none => … }`, with the value to use when it is `none`.
+
+paywall.pr:80:18 optional.unguarded
+  80 |             text plans[0].product.price class=Note id="from_price"
+     |                  ^^^^^^^^^^^^^^^^
+  this may be `none`: take it apart with `match` before reading `.price`
+  fix: Write `match … { case some(value) => value.price, case none => … }`, with the value to use when it is `none`.
+
+list.index: An item of a list may be missing, so it is read as an option: `first(plans)` is the first item, and `plans.at(i)` the item at `i`. Brackets read a map by its key.
+optional.unguarded: An `option<T>` may be `none`, so it stands where a `T` is needed only through a `match`: `case some(x)` reads the value.
+
+3 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain list.index` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

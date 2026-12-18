@@ -1,0 +1,12 @@
+== 502 svg-style-attribute (done.pr)
+
+done.pr:9:33 svg.attribute
+  9 |         circle cx=12 cy=12 r=10 style="fill:#f00"
+    |                                 ^^^^^
+  `style` holds several properties in one, and a part takes each as an attribute of its own
+  fix: Write each property as an attribute of its own, as `fill=#f97316`.
+
+svg.attribute: A part takes its geometry and its paint by SVG's names, `transform`, `rotate`, `scale`, `translate`, `transform-origin`, `transform-box` and `id`, each an attribute of its own. An `svg` takes a box's look, `viewBox`, `preserveAspectRatio` and the paint its parts share.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain svg.attribute` shows a program refused with that id and the same program corrected.
