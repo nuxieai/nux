@@ -91,6 +91,7 @@ nux_player_set_drag_start_distance
 nux_player_set_global_view_model
 nux_player_set_keyed_row_collapsed
 nux_player_set_reduce_motion
+nux_player_set_reduce_transparency
 nux_player_set_row_collapsed
 nux_player_step
 nux_player_step_begin

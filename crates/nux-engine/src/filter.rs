@@ -11,6 +11,7 @@ use nux_render_api::{
     FilterGpuCache, FilterSurfaceState, MAX_FILTER_BLUR_RADIUS_PT, RenderCanvasHandle,
 };
 
+use crate::flight::FlightTable;
 use crate::id::{FilterId, NodeIdx};
 use crate::nxcb::BorrowedValue;
 use crate::tree::{NodeFlags, TreeTable};
@@ -238,6 +239,7 @@ pub struct FilterTable {
     owner_to_filter: HashMap<NodeIdx, FilterId>,
     gpu_cache: FilterGpuCache,
     pixel_ratio: f32,
+    reduce_transparency: bool,
 }
 
 impl Default for FilterTable {
@@ -254,7 +256,30 @@ impl FilterTable {
             owner_to_filter: HashMap::new(),
             gpu_cache: FilterGpuCache::new(),
             pixel_ratio: 1.0,
+            reduce_transparency: false,
         }
+    }
+
+    /// Toggles `prefers-reduced-transparency`. When enabled, all `backdrop-filter:`
+    /// passes are bypassed (zero `SceneTex` promotion and zero split overhead).
+    pub fn set_reduce_transparency(&mut self, on: bool) -> bool {
+        if self.reduce_transparency == on {
+            return false;
+        }
+        self.reduce_transparency = on;
+        if on {
+            for entry in &mut self.entries {
+                if entry.alive {
+                    entry.backdrop_surface.clear();
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub fn reduce_transparency(&self) -> bool {
+        self.reduce_transparency
     }
 
     /// Updates the device pixel ratio used to scale filter blur radii and offsets.
@@ -363,6 +388,62 @@ impl FilterTable {
             return false;
         }
         entry.has_active_element_filter() || entry.has_active_backdrop_filter()
+    }
+
+    /// Returns the awake, non-collapsed `FilterId` for `owner_node` when it has
+    /// an active `backdrop-filter:` (or when a `LiveFlight` overrides `backdropBlur`),
+    /// returning `None` immediately when `prefers-reduced-transparency` is enabled.
+    pub fn active_backdrop_filter_for(
+        &self,
+        owner_node: NodeIdx,
+        tree: &TreeTable,
+        flight_blur_override: Option<f32>,
+    ) -> Option<FilterId> {
+        if self.reduce_transparency {
+            return None;
+        }
+        let id = self.owner_filter(owner_node)?;
+        let entry = self.entry(id)?;
+        let flags = tree.flags(entry.node);
+        if flags.intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0)) {
+            return None;
+        }
+        let active = if let Some(bb) = flight_blur_override {
+            clamp_blur_pt(bb) > 0.01 || !entry.backdrop_color_matrix().is_identity()
+        } else {
+            entry.has_active_backdrop_filter()
+        };
+        active.then_some(id)
+    }
+
+    /// Returns `true` if any awake `BoxFilter` in the scene (or active `LiveFlight`
+    /// override) requires a `backdrop-filter:` pass this frame. Always `false`
+    /// when `prefers-reduced-transparency` is enabled or no `BoxFilter` exists.
+    pub fn has_any_active_backdrop_filter(&self, tree: &TreeTable, flights: &FlightTable) -> bool {
+        if self.reduce_transparency || self.owner_to_filter.is_empty() {
+            return false;
+        }
+        for entry in &self.entries {
+            if !entry.alive {
+                continue;
+            }
+            if !tree.node_is_awake_in_tree(entry.node)
+                || (entry.owner_node.is_some() && !tree.node_is_awake_in_tree(entry.owner_node))
+            {
+                continue;
+            }
+            let flight_bb = flights
+                .render_override(entry.owner_node)
+                .and_then(|o| o.backdrop_blur);
+            if let Some(bb) = flight_bb {
+                if clamp_blur_pt(bb) > 0.01 || !entry.backdrop_color_matrix().is_identity() {
+                    return true;
+                }
+            } else if entry.has_active_backdrop_filter() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns `true` if `owner_node` has an awake, active `backdrop-filter:`.
@@ -525,6 +606,8 @@ impl FilterTable {
     }
 
     /// Executes the ORE `backdrop-filter:` pass for `id` reading `roi_uv` from `scene_canvas`.
+    /// Enforces `min_decimation_k >= 2` (`1/4`-res ROI) on Android Vulkan SPIR-V targets.
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_backdrop_filter(
         &mut self,
         id: FilterId,
@@ -532,14 +615,29 @@ impl FilterTable {
         out_w: u32,
         out_h: u32,
         roi_uv: [f32; 4],
+        capture_scale: f32,
         min_decimation_k: u32,
         flight_blur_override: Option<f32>,
         factory: &mut dyn Factory,
     ) -> Option<RenderCanvasHandle> {
-        let dpi = self.pixel_ratio;
+        if self.reduce_transparency {
+            return None;
+        }
+        let scale = if capture_scale.is_finite() && capture_scale > 0.0 {
+            capture_scale
+        } else {
+            self.pixel_ratio
+        };
+        let is_vulkan = factory.gpu_canvas_shader_profile()
+            == nux_render_api::GpuCanvasShaderProfile::TrustedVulkanSpirV;
+        let effective_min_k = if is_vulkan {
+            min_decimation_k.max(2)
+        } else {
+            min_decimation_k
+        };
         let entry = self.entries.get_mut(id.as_usize()).filter(|e| e.alive)?;
         let spec =
-            entry.build_backdrop_spec(dpi, roi_uv, min_decimation_k, flight_blur_override)?;
+            entry.build_backdrop_spec(scale, roi_uv, effective_min_k, flight_blur_override)?;
         match self.gpu_cache.execute_backdrop_filter(
             factory,
             &mut entry.backdrop_surface,
