@@ -192,7 +192,7 @@ def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", re
         ])
     else:
         lines.extend([
-            '_package_inputs = glob(["**"], exclude = ["**/BUILD.bazel", "target/**", "__pycache__/**", "dist/**"], allow_empty = True)',
+            '_package_inputs = glob(["**"], exclude = ["**/BUILD.bazel", "target/**", "__pycache__/**", "dist/**", "lean/**"], allow_empty = True)',
             'exports_files(_package_inputs)',
             '_sources = glob(["src/**/*.rs"], allow_empty = True)',
             '_compile_data = _package_inputs + ' + quoted(fixtures),

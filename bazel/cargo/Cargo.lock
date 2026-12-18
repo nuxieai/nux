@@ -1117,6 +1117,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nux-bundle-verify"
+version = "0.11.0"
+dependencies = [
+ "base64",
+ "crc32fast",
+ "ed25519-dalek",
+ "flate2",
+ "getrandom 0.2.17",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "nux-capi"
 version = "0.11.0"
 dependencies = [
@@ -1146,6 +1159,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nux-client-host"
+version = "0.11.0"
+dependencies = [
+ "nux-conversation",
+ "nux-machine",
+ "nux-wire",
+ "primer-plan",
+]
+
+[[package]]
 name = "nux-codegen"
 version = "0.11.0"
 dependencies = [
@@ -1154,6 +1177,15 @@ dependencies = [
  "nux-schema",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nux-conversation"
+version = "0.11.0"
+dependencies = [
+ "nux-machine",
+ "nux-wire",
+ "primer-plan",
 ]
 
 [[package]]
@@ -1238,6 +1270,13 @@ dependencies = [
 [[package]]
 name = "nux-luau-vm"
 version = "0.11.0"
+
+[[package]]
+name = "nux-machine"
+version = "0.11.0"
+dependencies = [
+ "primer-plan",
+]
 
 [[package]]
 name = "nux-model3d"
@@ -1441,6 +1480,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nux-wire"
+version = "0.11.0"
+dependencies = [
+ "nux-machine",
+ "primer-plan",
+]
+
+[[package]]
 name = "nuxie-scene-compiler"
 version = "0.1.0"
 dependencies = [
@@ -1601,6 +1648,10 @@ dependencies = [
  "proc-macro2",
  "syn 2.0.118",
 ]
+
+[[package]]
+name = "primer-plan"
+version = "0.11.0"
 
 [[package]]
 name = "proc-macro2"

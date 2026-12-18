@@ -1,0 +1,1115 @@
+//! Strict `manifest.json` parser, policy enforcement, and in-memory file /
+//! shader integrity verification.
+//!
+//! Supports both the current `nuxie.nux-publication.v1` schema and the
+//! standalone `nux.bundle.v2` schema, and enforces signature verification
+//! **before** JSON parsing when invoked through [`verify_signed_manifest`].
+
+use std::collections::HashMap;
+
+use serde_json::{Map, Value as JsonValue};
+
+use crate::VerifyError;
+use crate::archive::{MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES};
+use crate::crypto::{PinnedKey, is_lowercase_sha256_hex, sha256_hex};
+use crate::json_strict::{MAX_SAFE_JSON_INTEGER, validate_strict_json};
+use crate::signature::{VerifiedSignature, verify_manifest_signature};
+
+/// Standalone bundle manifest schema (`nux.bundle.v2`).
+pub const BUNDLE_MANIFEST_SCHEMA_V2: &str = "nux.bundle.v2";
+
+/// Existing Nux publication manifest schema (`nuxie.nux-publication.v1`).
+pub const LEGACY_PUBLICATION_SCHEMA_V1: &str = "nuxie.nux-publication.v1";
+
+/// Maximum accepted byte length of `manifest.json` (`1 MiB`).
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// Maximum per-file byte size in standalone `.nux` bundles (`32 MiB`).
+pub const MAX_STANDALONE_FILE_BYTES: u64 = MAX_ARCHIVE_ENTRY_BYTES as u64;
+
+/// Maximum total declared byte size across a standalone `.nux` bundle (`128 MiB`).
+pub const MAX_STANDALONE_TOTAL_BYTES: u64 = MAX_ARCHIVE_TOTAL_BYTES as u64;
+
+/// Maximum per-media-blob byte size in Nuxie Cloud Delivery publications (`100 MiB`).
+pub const MAX_CLOUD_MEDIA_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Default allowed clock skew when enforcing `expiresAt` (`300` seconds = 5 min).
+pub const DEFAULT_CLOCK_SKEW_SECS: i64 = 300;
+
+/// Schema-/policy-aware size limits enforced on declared manifest file entries
+/// (`32 MiB`/file & `128 MiB` total for standalone `.nux` bundles; `100 MiB`
+/// per media blob for Cloud Delivery).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManifestSizePolicy {
+    pub max_file_bytes: u64,
+    pub max_media_bytes: u64,
+    pub max_total_bytes: Option<u64>,
+}
+
+impl ManifestSizePolicy {
+    /// Standalone `.nux` bundle limits (`32 MiB`/file, `128 MiB` total).
+    pub const fn standalone() -> Self {
+        Self {
+            max_file_bytes: MAX_STANDALONE_FILE_BYTES,
+            max_media_bytes: MAX_STANDALONE_FILE_BYTES,
+            max_total_bytes: Some(MAX_STANDALONE_TOTAL_BYTES),
+        }
+    }
+
+    /// Cloud Delivery publication limits (`32 MiB` non-media, `100 MiB` media).
+    pub const fn cloud_delivery() -> Self {
+        Self {
+            max_file_bytes: MAX_STANDALONE_FILE_BYTES,
+            max_media_bytes: MAX_CLOUD_MEDIA_BYTES,
+            max_total_bytes: None,
+        }
+    }
+
+    /// Returns the default size policy for a manifest schema string.
+    pub fn for_schema(schema: &str) -> Self {
+        if schema == LEGACY_PUBLICATION_SCHEMA_V1 {
+            Self::cloud_delivery()
+        } else {
+            Self::standalone()
+        }
+    }
+
+    /// Returns the per-asset size ceiling for `kind`.
+    pub fn limit_for_asset_kind(&self, kind: &str) -> u64 {
+        match kind {
+            "video" | "audio" | "image" | "picture" | "model3d" => self.max_media_bytes,
+            _ => self.max_file_bytes,
+        }
+    }
+}
+
+/// A content-addressed file reference inside a manifest (`plan.bin` or
+/// `webDom` file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestFile {
+    pub key: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub content_type: Option<String>,
+}
+
+/// An asset entry inside `manifest.json`'s `assets` array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestAsset {
+    pub path: String,
+    pub kind: String,
+    pub key: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub content_type: String,
+}
+
+/// Parsed, strictly validated manifest (`nuxie.nux-publication.v1` or `nux.bundle.v2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedManifest {
+    pub schema: String,
+    pub bundle_id: Option<String>,
+    pub version: Option<u64>,
+    pub mode: Option<String>,
+    pub created_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub min_plan_format: Option<u32>,
+    pub min_engine_api: Option<u32>,
+    pub experience_id: Option<String>,
+    pub experience_version_id: Option<String>,
+    pub app_platform_id: Option<String>,
+    pub environment: Option<String>,
+    pub build_id: Option<String>,
+    pub version_number: Option<u64>,
+    pub program: ManifestFile,
+    pub assets: Vec<ManifestAsset>,
+    pub web_dom_files: Vec<ManifestFile>,
+}
+
+/// Policy checks enforced after Ed25519 signature verification succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyPolicy {
+    pub expected_bundle_id: Option<String>,
+    pub minimum_version: Option<u64>,
+    pub now_unix_secs: Option<i64>,
+    pub enforce_expiration: bool,
+    pub clock_skew_secs: i64,
+    pub supported_plan_format: Option<u32>,
+    pub supported_engine_api: Option<u32>,
+    /// Optional size policy override; when `None`, uses
+    /// [`ManifestSizePolicy::for_schema`].
+    pub size_policy: Option<ManifestSizePolicy>,
+}
+
+impl Default for VerifyPolicy {
+    fn default() -> Self {
+        Self {
+            expected_bundle_id: None,
+            minimum_version: None,
+            now_unix_secs: None,
+            enforce_expiration: true,
+            clock_skew_secs: DEFAULT_CLOCK_SKEW_SECS,
+            supported_plan_format: None,
+            supported_engine_api: None,
+            size_policy: None,
+        }
+    }
+}
+
+impl VerifyPolicy {
+    /// Resolves the effective [`ManifestSizePolicy`] for `schema`.
+    pub fn resolved_size_policy(&self, schema: &str) -> ManifestSizePolicy {
+        self.size_policy.unwrap_or_else(|| ManifestSizePolicy::for_schema(schema))
+    }
+}
+
+/// Output of [`verify_signed_manifest`]: cryptographically verified signature
+/// metadata plus the strictly parsed, policy-checked manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedManifest {
+    pub signature: VerifiedSignature,
+    pub manifest: ParsedManifest,
+}
+
+/// Verifies `signature_json_bytes` against `manifest_bytes` **before** parsing
+/// `manifest_bytes`, then parses `manifest.json` and enforces `policy`.
+pub fn verify_signed_manifest(
+    manifest_bytes: &[u8],
+    signature_json_bytes: &[u8],
+    pinned_keys: &[PinnedKey],
+    policy: &VerifyPolicy,
+) -> Result<VerifiedManifest, VerifyError> {
+    let signature = verify_manifest_signature(manifest_bytes, signature_json_bytes, pinned_keys)?;
+    let manifest = match policy.size_policy {
+        Some(size_policy) => parse_manifest_with_size_policy(manifest_bytes, size_policy)?,
+        None => parse_manifest(manifest_bytes)?,
+    };
+    enforce_policy(&manifest, policy)?;
+    Ok(VerifiedManifest { signature, manifest })
+}
+
+/// Strictly parses `manifest.json` bytes (either `nuxie.nux-publication.v1` or
+/// `nux.bundle.v2`) using the schema's default [`ManifestSizePolicy`].
+pub fn parse_manifest(manifest_bytes: &[u8]) -> Result<ParsedManifest, VerifyError> {
+    parse_manifest_inner(manifest_bytes, None)
+}
+
+/// Strictly parses `manifest.json` bytes enforcing an explicit
+/// [`ManifestSizePolicy`].
+pub fn parse_manifest_with_size_policy(
+    manifest_bytes: &[u8],
+    size_policy: ManifestSizePolicy,
+) -> Result<ParsedManifest, VerifyError> {
+    parse_manifest_inner(manifest_bytes, Some(size_policy))
+}
+
+fn parse_manifest_inner(
+    manifest_bytes: &[u8],
+    size_policy_override: Option<ManifestSizePolicy>,
+) -> Result<ParsedManifest, VerifyError> {
+    if manifest_bytes.is_empty() {
+        return Err(VerifyError::InvalidManifest("manifest.json is empty".to_owned()));
+    }
+    if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(VerifyError::LimitExceeded {
+            what: "manifest.json",
+            limit: MAX_MANIFEST_BYTES as u64,
+            actual: manifest_bytes.len() as u64,
+        });
+    }
+    validate_strict_json(manifest_bytes, true).map_err(VerifyError::InvalidManifest)?;
+    let root: JsonValue = serde_json::from_slice(manifest_bytes)
+        .map_err(|error| VerifyError::InvalidManifest(format!("malformed JSON: {error}")))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| VerifyError::InvalidManifest("root must be a JSON object".to_owned()))?;
+    let schema = obj
+        .get("schema")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| VerifyError::InvalidManifest("missing string `schema`".to_owned()))?;
+    let size_policy = size_policy_override.unwrap_or_else(|| ManifestSizePolicy::for_schema(schema));
+
+    let parsed = match schema {
+        LEGACY_PUBLICATION_SCHEMA_V1 => parse_v1(obj, schema, size_policy)?,
+        BUNDLE_MANIFEST_SCHEMA_V2 => parse_v2(obj, schema, size_policy)?,
+        other => {
+            return Err(VerifyError::InvalidManifest(format!(
+                "unsupported manifest schema `{other}`"
+            )));
+        }
+    };
+    enforce_total_size_limit(&parsed, size_policy)?;
+    Ok(parsed)
+}
+
+fn record_manifest_key<'a>(
+    seen_keys: &mut HashMap<&'a str, (&'a str, u64)>,
+    total: &mut u64,
+    key: &'a str,
+    sha256: &'a str,
+    size_bytes: u64,
+) -> Result<(), VerifyError> {
+    if let Some(&(prev_sha, prev_size)) = seen_keys.get(key) {
+        if prev_sha != sha256 || prev_size != size_bytes {
+            return Err(VerifyError::InvalidManifest(format!(
+                "conflicting manifest declarations for storage key `{key}`"
+            )));
+        }
+        return Ok(());
+    }
+    seen_keys.insert(key, (sha256, size_bytes));
+    *total = total.saturating_add(size_bytes);
+    Ok(())
+}
+
+fn enforce_total_size_limit(
+    manifest: &ParsedManifest,
+    size_policy: ManifestSizePolicy,
+) -> Result<(), VerifyError> {
+    let mut seen_keys: HashMap<&str, (&str, u64)> = HashMap::new();
+    let mut total: u64 = 0;
+
+    record_manifest_key(
+        &mut seen_keys,
+        &mut total,
+        &manifest.program.key,
+        &manifest.program.sha256,
+        manifest.program.size_bytes,
+    )?;
+    for asset in &manifest.assets {
+        record_manifest_key(&mut seen_keys, &mut total, &asset.key, &asset.sha256, asset.size_bytes)?;
+    }
+    for web_file in &manifest.web_dom_files {
+        record_manifest_key(
+            &mut seen_keys,
+            &mut total,
+            &web_file.key,
+            &web_file.sha256,
+            web_file.size_bytes,
+        )?;
+    }
+
+    if let Some(max_total) = size_policy.max_total_bytes
+        && total > max_total
+    {
+        return Err(VerifyError::LimitExceeded {
+            what: "manifest total declared sizeBytes",
+            limit: max_total,
+            actual: total,
+        });
+    }
+    Ok(())
+}
+
+fn required_non_empty_string_when_present(
+    obj: &Map<String, JsonValue>,
+    field: &str,
+) -> Result<Option<String>, VerifyError> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(JsonValue::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(VerifyError::InvalidManifest(format!(
+            "`{field}` must be a non-empty string"
+        ))),
+    }
+}
+
+fn parse_v1(
+    obj: &Map<String, JsonValue>,
+    schema: &str,
+    size_policy: ManifestSizePolicy,
+) -> Result<ParsedManifest, VerifyError> {
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "schema"
+                | "plan"
+                | "assets"
+                | "experienceId"
+                | "experienceVersionId"
+                | "appPlatformId"
+                | "environment"
+                | "buildId"
+                | "versionNumber"
+                | "webBundle"
+        ) {
+            return Err(VerifyError::InvalidManifest(format!(
+                "unexpected v1 manifest field `{key}`"
+            )));
+        }
+    }
+    let program = parse_file_entry(
+        obj.get("plan")
+            .ok_or_else(|| VerifyError::InvalidManifest("missing `plan` entry".to_owned()))?,
+        "plan",
+        size_policy.max_file_bytes,
+    )?;
+    let assets = parse_assets(obj.get("assets"), size_policy)?;
+
+    let has_any_identity = obj.contains_key("experienceId")
+        || obj.contains_key("experienceVersionId")
+        || obj.contains_key("appPlatformId")
+        || obj.contains_key("environment")
+        || obj.contains_key("buildId")
+        || obj.contains_key("versionNumber")
+        || obj.contains_key("webBundle");
+
+    let experience_id = required_non_empty_string_when_present(obj, "experienceId")?;
+    let experience_version_id = required_non_empty_string_when_present(obj, "experienceVersionId")?;
+    let app_platform_id = required_non_empty_string_when_present(obj, "appPlatformId")?;
+    let environment = required_non_empty_string_when_present(obj, "environment")?;
+    let build_id = required_non_empty_string_when_present(obj, "buildId")?;
+    if let Some(env) = &environment
+        && !matches!(env.as_str(), "live" | "test")
+    {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`environment` must be `live` or `test`, found `{env}`"
+        )));
+    }
+    let version_number = match obj.get("versionNumber") {
+        None => None,
+        Some(value) => {
+            let n = value.as_u64().ok_or_else(|| {
+                VerifyError::InvalidManifest(
+                    "`versionNumber` must be a positive integer in 1..=9007199254740991".to_owned(),
+                )
+            })?;
+            if n == 0 || n > MAX_SAFE_JSON_INTEGER {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`versionNumber` must be in 1..={MAX_SAFE_JSON_INTEGER}, found {n}"
+                )));
+            }
+            Some(n)
+        }
+    };
+
+    if has_any_identity
+        && (experience_id.is_none()
+            || experience_version_id.is_none()
+            || app_platform_id.is_none()
+            || environment.is_none()
+            || build_id.is_none())
+    {
+        return Err(VerifyError::InvalidManifest(
+            "identity-bound v1 publication manifest must include `experienceId`, `experienceVersionId`, `appPlatformId`, `environment`, and `buildId`".to_owned(),
+        ));
+    }
+
+    let web_dom_files = match obj.get("webBundle") {
+        None => Vec::new(),
+        Some(value) => parse_v1_web_bundle_files(value, &program, &assets, size_policy)?,
+    };
+
+    Ok(ParsedManifest {
+        schema: schema.to_owned(),
+        bundle_id: None,
+        version: None,
+        mode: None,
+        created_at: None,
+        expires_at: None,
+        min_plan_format: None,
+        min_engine_api: None,
+        experience_id,
+        experience_version_id,
+        app_platform_id,
+        environment,
+        build_id,
+        version_number,
+        program,
+        assets,
+        web_dom_files,
+    })
+}
+
+fn parse_v1_web_bundle_files(
+    value: &JsonValue,
+    top_level_plan: &ManifestFile,
+    top_level_assets: &[ManifestAsset],
+    size_policy: ManifestSizePolicy,
+) -> Result<Vec<ManifestFile>, VerifyError> {
+    let wb = value
+        .as_object()
+        .ok_or_else(|| VerifyError::InvalidManifest("`webBundle` must be an object".to_owned()))?;
+    let wb_schema = wb
+        .get("schema")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| {
+            VerifyError::InvalidManifest("`webBundle` missing string `schema`".to_owned())
+        })?;
+    match wb_schema {
+        "nuxie.nux-web-bundle.v1" => {
+            for key in wb.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "schema"
+                        | "moduleJs"
+                        | "stylesCss"
+                        | "manifestJson"
+                        | "needsWasmIslands"
+                        | "declaredEntryEvents"
+                ) {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "unexpected `webBundle` field `{key}`"
+                    )));
+                }
+            }
+            let module_js = parse_file_entry(
+                wb.get("moduleJs").ok_or_else(|| {
+                    VerifyError::InvalidManifest("`webBundle` missing `moduleJs`".to_owned())
+                })?,
+                "webBundle.moduleJs",
+                size_policy.max_file_bytes,
+            )?;
+            let styles_css = parse_file_entry(
+                wb.get("stylesCss").ok_or_else(|| {
+                    VerifyError::InvalidManifest("`webBundle` missing `stylesCss`".to_owned())
+                })?,
+                "webBundle.stylesCss",
+                size_policy.max_file_bytes,
+            )?;
+            let manifest_json = parse_file_entry(
+                wb.get("manifestJson").ok_or_else(|| {
+                    VerifyError::InvalidManifest("`webBundle` missing `manifestJson`".to_owned())
+                })?,
+                "webBundle.manifestJson",
+                size_policy.max_file_bytes,
+            )?;
+            if !wb.get("needsWasmIslands").is_some_and(JsonValue::is_boolean) {
+                return Err(VerifyError::InvalidManifest(
+                    "`webBundle.needsWasmIslands` must be a boolean".to_owned(),
+                ));
+            }
+            if let Some(entries) = wb.get("declaredEntryEvents")
+                && !entries.is_array()
+            {
+                return Err(VerifyError::InvalidManifest(
+                    "`webBundle.declaredEntryEvents` must be an array".to_owned(),
+                ));
+            }
+            Ok(vec![module_js, styles_css, manifest_json])
+        }
+        "nuxie.nux-web-wasm.v1" => {
+            for key in wb.keys() {
+                if !matches!(key.as_str(), "schema" | "plan" | "assets" | "reason") {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "unexpected `webBundle` field `{key}`"
+                    )));
+                }
+            }
+            let wb_plan = parse_file_entry(
+                wb.get("plan").ok_or_else(|| {
+                    VerifyError::InvalidManifest("`webBundle` missing `plan`".to_owned())
+                })?,
+                "webBundle.plan",
+                size_policy.max_file_bytes,
+            )?;
+            if wb_plan != *top_level_plan {
+                return Err(VerifyError::InvalidManifest(
+                    "`webBundle.plan` must match the publication `plan`".to_owned(),
+                ));
+            }
+            let wb_assets = parse_assets(wb.get("assets"), size_policy)?;
+            if wb_assets != top_level_assets {
+                return Err(VerifyError::InvalidManifest(
+                    "`webBundle.assets` must match the publication `assets`".to_owned(),
+                ));
+            }
+            match wb.get("reason").and_then(JsonValue::as_str) {
+                Some(reason) if !reason.trim().is_empty() => {}
+                _ => {
+                    return Err(VerifyError::InvalidManifest(
+                        "`webBundle.reason` must be a non-empty string".to_owned(),
+                    ));
+                }
+            }
+            Ok(Vec::new())
+        }
+        other => Err(VerifyError::InvalidManifest(format!(
+            "unsupported `webBundle.schema` `{other}`"
+        ))),
+    }
+}
+
+fn parse_v2(
+    obj: &Map<String, JsonValue>,
+    schema: &str,
+    size_policy: ManifestSizePolicy,
+) -> Result<ParsedManifest, VerifyError> {
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "schema"
+                | "bundleId"
+                | "version"
+                | "mode"
+                | "createdAt"
+                | "expiresAt"
+                | "minRuntime"
+                | "compiler"
+                | "program"
+                | "assets"
+                | "webDom"
+                | "capabilities"
+        ) {
+            return Err(VerifyError::InvalidManifest(format!(
+                "unexpected v2 manifest field `{key}`"
+            )));
+        }
+    }
+    let bundle_id = optional_non_empty_string(obj, "bundleId")?;
+    let version = match obj.get("version") {
+        None => None,
+        Some(value) => {
+            let n = value.as_u64().ok_or_else(|| {
+                VerifyError::InvalidManifest(
+                    "`version` must be a positive integer in 1..=9007199254740991".to_owned(),
+                )
+            })?;
+            if n == 0 || n > MAX_SAFE_JSON_INTEGER {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "`version` must be in 1..={MAX_SAFE_JSON_INTEGER}, found {n}"
+                )));
+            }
+            Some(n)
+        }
+    };
+    let mode = optional_non_empty_string(obj, "mode")?;
+    if let Some(m) = &mode
+        && !matches!(m.as_str(), "standalone" | "nuxie")
+    {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`mode` must be `standalone` or `nuxie`, found `{m}`"
+        )));
+    }
+    let created_at = optional_non_empty_string(obj, "createdAt")?;
+    let expires_at = optional_non_empty_string(obj, "expiresAt")?;
+    if let Some(ts) = &expires_at
+        && parse_rfc3339_utc_secs(ts).is_none()
+    {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`expiresAt` must be canonical 20-byte UTC YYYY-MM-DDTHH:MM:SSZ: `{ts}`"
+        )));
+    }
+    let (min_plan_format, min_engine_api) = match obj.get("minRuntime") {
+        None | Some(JsonValue::Null) => (None, None),
+        Some(value) => {
+            let rt = value.as_object().ok_or_else(|| {
+                VerifyError::InvalidManifest("`minRuntime` must be an object".to_owned())
+            })?;
+            let pf = match rt.get("planFormat") {
+                None | Some(JsonValue::Null) => None,
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| {
+                        VerifyError::InvalidManifest(
+                            "`minRuntime.planFormat` must be a non-negative integer".to_owned(),
+                        )
+                    })?;
+                    Some(u32::try_from(n).map_err(|_| {
+                        VerifyError::InvalidManifest("`minRuntime.planFormat` out of range".to_owned())
+                    })?)
+                }
+            };
+            let ea = match rt.get("engineApi") {
+                None | Some(JsonValue::Null) => None,
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| {
+                        VerifyError::InvalidManifest(
+                            "`minRuntime.engineApi` must be a non-negative integer".to_owned(),
+                        )
+                    })?;
+                    Some(u32::try_from(n).map_err(|_| {
+                        VerifyError::InvalidManifest("`minRuntime.engineApi` out of range".to_owned())
+                    })?)
+                }
+            };
+            (pf, ea)
+        }
+    };
+    let program = parse_file_entry(
+        obj.get("program")
+            .ok_or_else(|| VerifyError::InvalidManifest("missing `program` entry".to_owned()))?,
+        "program",
+        size_policy.max_file_bytes,
+    )?;
+    let assets = parse_assets(obj.get("assets"), size_policy)?;
+    let web_dom_files = match obj.get("webDom") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(value) => {
+            let wd = value.as_object().ok_or_else(|| {
+                VerifyError::InvalidManifest("`webDom` must be an object".to_owned())
+            })?;
+            let files = wd
+                .get("files")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| {
+                    VerifyError::InvalidManifest("`webDom.files` must be an array".to_owned())
+                })?;
+            let mut parsed = Vec::with_capacity(files.len());
+            for item in files {
+                parsed.push(parse_file_entry(item, "webDom.files[]", size_policy.max_file_bytes)?);
+            }
+            parsed
+        }
+    };
+    Ok(ParsedManifest {
+        schema: schema.to_owned(),
+        bundle_id,
+        version,
+        mode,
+        created_at,
+        expires_at,
+        min_plan_format,
+        min_engine_api,
+        experience_id: None,
+        experience_version_id: None,
+        app_platform_id: None,
+        environment: None,
+        build_id: None,
+        version_number: None,
+        program,
+        assets,
+        web_dom_files,
+    })
+}
+
+fn optional_non_empty_string(
+    obj: &Map<String, JsonValue>,
+    field: &str,
+) -> Result<Option<String>, VerifyError> {
+    match obj.get(field) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(VerifyError::InvalidManifest(format!(
+            "`{field}` must be a non-empty string or null"
+        ))),
+    }
+}
+
+fn parse_file_entry(
+    value: &JsonValue,
+    label: &str,
+    max_file_bytes: u64,
+) -> Result<ManifestFile, VerifyError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| VerifyError::InvalidManifest(format!("`{label}` must be an object")))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "key" | "sha256" | "sizeBytes" | "contentType") {
+            return Err(VerifyError::InvalidManifest(format!(
+                "unexpected field `{key}` in `{label}`"
+            )));
+        }
+    }
+    let key = obj
+        .get("key")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| VerifyError::InvalidManifest(format!("`{label}.key` must be a string")))?;
+    validate_relative_path(key, label)?;
+    let sha256 = obj
+        .get("sha256")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| {
+            VerifyError::InvalidManifest(format!("`{label}.sha256` must be a string"))
+        })?;
+    if !is_lowercase_sha256_hex(sha256) {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`{label}.sha256` must be 64 lowercase hex characters"
+        )));
+    }
+    let size_bytes = obj
+        .get("sizeBytes")
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| {
+            VerifyError::InvalidManifest(format!(
+                "`{label}.sizeBytes` must be a non-negative integer"
+            ))
+        })?;
+    if size_bytes > max_file_bytes {
+        return Err(VerifyError::LimitExceeded {
+            what: "manifest file sizeBytes",
+            limit: max_file_bytes,
+            actual: size_bytes,
+        });
+    }
+    let content_type = optional_non_empty_string(obj, "contentType")?;
+    Ok(ManifestFile {
+        key: key.to_owned(),
+        sha256: sha256.to_owned(),
+        size_bytes,
+        content_type,
+    })
+}
+
+fn parse_assets(
+    value: Option<&JsonValue>,
+    size_policy: ManifestSizePolicy,
+) -> Result<Vec<ManifestAsset>, VerifyError> {
+    let raw = value
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| VerifyError::InvalidManifest("missing array `assets`".to_owned()))?;
+    let mut assets = Vec::with_capacity(raw.len());
+    for item in raw {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| VerifyError::InvalidManifest("asset entry must be an object".to_owned()))?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "path" | "kind" | "key" | "sha256" | "sizeBytes" | "contentType" | "shaderSpec"
+            ) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "unexpected asset field `{key}`"
+                )));
+            }
+        }
+        let path = obj
+            .get("path")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| VerifyError::InvalidManifest("asset missing `path`".to_owned()))?;
+        validate_relative_path(path, "asset.path")?;
+        let kind = obj
+            .get("kind")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| VerifyError::InvalidManifest("asset missing `kind`".to_owned()))?;
+        let key = obj
+            .get("key")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| VerifyError::InvalidManifest("asset missing `key`".to_owned()))?;
+        validate_relative_path(key, "asset.key")?;
+        let sha256 = obj
+            .get("sha256")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| VerifyError::InvalidManifest("asset missing `sha256`".to_owned()))?;
+        if !is_lowercase_sha256_hex(sha256) {
+            return Err(VerifyError::InvalidManifest(format!(
+                "asset `{path}` has invalid `sha256`"
+            )));
+        }
+        let size_bytes = obj
+            .get("sizeBytes")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| VerifyError::InvalidManifest("asset missing `sizeBytes`".to_owned()))?;
+        let asset_limit = size_policy.limit_for_asset_kind(kind);
+        if size_bytes > asset_limit {
+            return Err(VerifyError::LimitExceeded {
+                what: "asset sizeBytes",
+                limit: asset_limit,
+                actual: size_bytes,
+            });
+        }
+        let content_type = obj
+            .get("contentType")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| VerifyError::InvalidManifest("asset missing `contentType`".to_owned()))?;
+        if kind == "shader" && !content_type.eq_ignore_ascii_case("application/octet-stream") {
+            return Err(VerifyError::InvalidShaderAsset {
+                path: path.to_owned(),
+                reason: format!(
+                    "shader asset must use `application/octet-stream`, found `{content_type}`"
+                ),
+            });
+        }
+        assets.push(ManifestAsset {
+            path: path.to_owned(),
+            kind: kind.to_owned(),
+            key: key.to_owned(),
+            sha256: sha256.to_owned(),
+            size_bytes,
+            content_type: content_type.to_owned(),
+        });
+    }
+    Ok(assets)
+}
+
+/// Enforces anti-substitution, anti-rollback, expiration, and runtime-floor
+/// rules declared by `policy`.
+pub fn enforce_policy(manifest: &ParsedManifest, policy: &VerifyPolicy) -> Result<(), VerifyError> {
+    if let Some(expected_id) = &policy.expected_bundle_id {
+        match manifest.bundle_id.as_deref() {
+            Some(actual) if actual == expected_id => {}
+            Some(actual) => {
+                return Err(VerifyError::PolicyRejected(format!(
+                    "bundleId mismatch (expected `{expected_id}`, found `{actual}`)"
+                )));
+            }
+            None => {
+                return Err(VerifyError::PolicyRejected(format!(
+                    "manifest omits `bundleId`, but policy requires `{expected_id}`"
+                )));
+            }
+        }
+    }
+    if let Some(min_version) = policy.minimum_version {
+        match manifest.version {
+            Some(actual) if actual >= min_version => {}
+            Some(actual) => {
+                return Err(VerifyError::PolicyRejected(format!(
+                    "bundle version {actual} is below minimum required version {min_version}"
+                )));
+            }
+            None => {
+                return Err(VerifyError::PolicyRejected(format!(
+                    "manifest omits `version`, but policy requires >= {min_version}"
+                )));
+            }
+        }
+    }
+    if policy.enforce_expiration
+        && let (Some(expires_str), Some(now_secs)) = (&manifest.expires_at, policy.now_unix_secs)
+    {
+        let expires_secs = parse_rfc3339_utc_secs(expires_str).ok_or_else(|| {
+            VerifyError::InvalidManifest(format!("invalid `expiresAt` timestamp `{expires_str}`"))
+        })?;
+        let deadline = expires_secs.saturating_add(policy.clock_skew_secs.max(0));
+        if now_secs > deadline {
+            return Err(VerifyError::PolicyRejected(format!(
+                "bundle expired at `{expires_str}`"
+            )));
+        }
+    }
+    if let (Some(required), Some(supported)) = (manifest.min_plan_format, policy.supported_plan_format)
+        && required > supported
+    {
+        return Err(VerifyError::PolicyRejected(format!(
+            "bundle requires planFormat {required}, runtime supports {supported}"
+        )));
+    }
+    if let (Some(required), Some(supported)) = (manifest.min_engine_api, policy.supported_engine_api)
+        && required > supported
+    {
+        return Err(VerifyError::PolicyRejected(format!(
+            "bundle requires engineApi {required}, runtime supports {supported}"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies an in-memory file buffer against its declared byte length and
+/// SHA-256 digest.
+pub fn verify_file_bytes(
+    path: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+    bytes: &[u8],
+) -> Result<(), VerifyError> {
+    if bytes.len() as u64 != expected_size {
+        return Err(VerifyError::FileIntegrityMismatch {
+            path: path.to_owned(),
+            reason: format!("expected {expected_size} bytes, got {}", bytes.len()),
+        });
+    }
+    let actual = sha256_hex(bytes);
+    if actual != expected_sha256 {
+        return Err(VerifyError::FileIntegrityMismatch {
+            path: path.to_owned(),
+            reason: format!("expected SHA-256 {expected_sha256}, got {actual}"),
+        });
+    }
+    Ok(())
+}
+
+/// Verifies an in-memory shader payload against `asset` metadata (`kind ==
+/// "shader"`, `contentType == "application/octet-stream"`, `sizeBytes`, and
+/// SHA-256).
+pub fn verify_shader_bytes(asset: &ManifestAsset, bytes: &[u8]) -> Result<(), VerifyError> {
+    if asset.kind != "shader" {
+        return Err(VerifyError::InvalidShaderAsset {
+            path: asset.path.clone(),
+            reason: format!("expected kind `shader`, found `{}`", asset.kind),
+        });
+    }
+    if !asset.content_type.eq_ignore_ascii_case("application/octet-stream") {
+        return Err(VerifyError::InvalidShaderAsset {
+            path: asset.path.clone(),
+            reason: format!(
+                "expected `application/octet-stream`, found `{}`",
+                asset.content_type
+            ),
+        });
+    }
+    verify_file_bytes(&asset.path, &asset.sha256, asset.size_bytes, bytes)
+}
+
+/// Validates that a manifest path/key is a safe, normalized relative path
+/// (rejecting empty paths, leading `/`, `..`, `.`, `\`, and NUL bytes).
+pub fn validate_relative_path(path: &str, label: &str) -> Result<(), VerifyError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.contains("//")
+    {
+        return Err(VerifyError::InvalidManifest(format!(
+            "`{label}` contains unsafe or non-normalized path `{path}`"
+        )));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(VerifyError::InvalidManifest(format!(
+                "`{label}` contains unsafe path segment `{segment}` in `{path}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Parses a canonical 20-byte whole-second RFC 3339 UTC timestamp
+/// (`YYYY-MM-DDTHH:MM:SSZ`) into Unix epoch seconds. Rejects offsets,
+/// fractional seconds, and lowercase `t`/`z`.
+pub fn parse_rfc3339_utc_secs(input: &str) -> Option<i64> {
+    let bytes = input.as_bytes();
+    if bytes.len() != 20 {
+        return None;
+    }
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+        || bytes.get(19) != Some(&b'Z')
+    {
+        return None;
+    }
+    let digit_positions = [0usize, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
+    for pos in digit_positions {
+        if !bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+    }
+    let year: i64 = input.get(0..4)?.parse().ok()?;
+    let month: u32 = input.get(5..7)?.parse().ok()?;
+    let day: u32 = input.get(8..10)?.parse().ok()?;
+    let hour: u32 = input.get(11..13)?.parse().ok()?;
+    let minute: u32 = input.get(14..16)?.parse().ok()?;
+    let second: u32 = input.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour).checked_mul(3_600)?)?
+        .checked_add(i64::from(minute).checked_mul(60)?)?
+        .checked_add(i64::from(second))?;
+    Some(secs)
+}
+
+/// Parses an RFC 3339 timestamp for CLI flags (`--now`, `--signed-at`),
+/// accepting UTC `Z`/`z`, numeric offsets (`±HH:MM`), and optional fractional
+/// seconds (floored to whole Unix epoch seconds, matching JS `toISOString()`).
+pub fn parse_rfc3339_timestamp_secs(input: &str) -> Option<i64> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't'))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let digit_positions = [0usize, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
+    for pos in digit_positions {
+        if !bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+    }
+    let year: i64 = input.get(0..4)?.parse().ok()?;
+    let month: u32 = input.get(5..7)?.parse().ok()?;
+    let day: u32 = input.get(8..10)?.parse().ok()?;
+    let hour: u32 = input.get(11..13)?.parse().ok()?;
+    let minute: u32 = input.get(14..16)?.parse().ok()?;
+    let second: u32 = input.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return None;
+    }
+
+    let mut rest = input.get(19..)?;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
+        }
+        rest = after_dot.get(frac_len..)?;
+    }
+    let offset_secs: i64 = if matches!(rest, "Z" | "z") {
+        0
+    } else {
+        let rest_bytes = rest.as_bytes();
+        if rest_bytes.len() != 6 || rest_bytes.get(3) != Some(&b':') {
+            return None;
+        }
+        let sign: i64 = match rest_bytes.first() {
+            Some(b'+') => 1,
+            Some(b'-') => -1,
+            _ => return None,
+        };
+        for pos in [1usize, 2, 4, 5] {
+            if !rest_bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+        }
+        let off_h: i64 = rest.get(1..3)?.parse().ok()?;
+        let off_m: i64 = rest.get(4..6)?.parse().ok()?;
+        if off_h > 23 || off_m > 59 {
+            return None;
+        }
+        sign.checked_mul(off_h.checked_mul(3_600)?.checked_add(off_m.checked_mul(60)?)?)?
+    };
+
+    let days = days_from_civil(year, month, day)?;
+    let local_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour).checked_mul(3_600)?)?
+        .checked_add(i64::from(minute).checked_mul(60)?)?
+        .checked_add(i64::from(second))?;
+    local_secs.checked_sub(offset_secs)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-date-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let y = if month <= 2 { year.checked_sub(1)? } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let mp = if m > 2 { m.checked_sub(3)? } else { m.checked_add(9)? };
+    let doy = (mp.checked_mul(153)?.checked_add(2)?) / 5 + i64::from(day).checked_sub(1)?;
+    let doe = yoe
+        .checked_mul(365)?
+        .checked_add(yoe / 4)?
+        .checked_sub(yoe / 100)?
+        .checked_add(doy)?;
+    era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)
+}

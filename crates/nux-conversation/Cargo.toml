@@ -1,0 +1,15 @@
+[package]
+name = "nux-conversation"
+version = "0.11.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+nux-machine = { path = "../nux-machine" }
+primer-plan = { path = "../primer-plan" }
+nux-wire = { path = "../nux-wire" }
+
+[package.metadata.bazel]
+test-compile-memory-gib = 2

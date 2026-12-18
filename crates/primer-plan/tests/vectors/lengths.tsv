@@ -1,0 +1,30 @@
+# A text's length in UTF-16 code units, as the web's `maxlength` counts it,
+# and what a field with a `maxlength` of `limit` keeps of the text typed into
+# it: whole code points while they fit, so most emoji count 2 and the cut may
+# split a skin tone or a joined sequence from its emoji. Read by primer-plan's
+# `rules.rs` tests (the length), the Lean model's difftest (the length),
+# primer-compile's `field.rs` tests (what is kept) and nux-scene-driver's headless
+# test, on the engine's own field (what is kept). The columns are separated
+# by tabs, with the length last so an empty text never ends a line. `\\` is
+# a backslash and `\u{hex}` the character of that number.
+# text	limit	kept	length
+a	1	a	1
+\u{e9}	1	\u{e9}	1
+e\u{301}	1	e	2
+e\u{301}	2	e\u{301}	2
+\u{65e5}\u{672c}	1	\u{65e5}	2
+\u{1f600}	1		2
+\u{1f600}	2	\u{1f600}	2
+\u{1f44d}\u{1f3fd}	2	\u{1f44d}	4
+\u{1f44d}\u{1f3fd}	3	\u{1f44d}	4
+\u{1f44d}\u{1f3fd}	4	\u{1f44d}\u{1f3fd}	4
+a\u{1f44d}\u{1f3fd}	2	a	5
+a\u{1f44d}\u{1f3fd}	4	a\u{1f44d}	5
+\u{e9}\u{20ac}\u{1f642}\u{e9}	3	\u{e9}\u{20ac}	5
+\u{e9}\u{20ac}\u{1f642}\u{e9}	4	\u{e9}\u{20ac}\u{1f642}	5
+\u{e9}\u{20ac}\u{1f642}\u{e9}	5	\u{e9}\u{20ac}\u{1f642}\u{e9}	5
+\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}	4	\u{1f468}\u{200d}	8
+\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}	5	\u{1f468}\u{200d}\u{1f469}	8
+\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}	8	\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}	8
+\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}	40	\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}	80
+	1		0

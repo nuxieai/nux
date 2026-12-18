@@ -1,0 +1,26 @@
+[package]
+name = "nux-bundle-verify"
+version = "0.11.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Strict Ed25519 signing, verification, and bounded archive validation for Nux bundles."
+
+[features]
+default = []
+# Enables OS-CSPRNG key generation (`SigningKeyPair::generate`) for CLI/signing tools.
+# Shipping mobile verifiers keep default features (verify-only, no RNG dependency).
+sign = ["dep:getrandom"]
+
+[dependencies]
+base64 = "0.22"
+crc32fast = "1"
+ed25519-dalek = "2"
+flate2 = "1"
+getrandom = { version = "0.2", optional = true }
+serde_json = "1"
+sha2 = "0.10"
+
+[package.metadata.bazel]
+test-compile-memory-gib = 2

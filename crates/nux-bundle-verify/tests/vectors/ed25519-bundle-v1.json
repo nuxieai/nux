@@ -1,0 +1,16 @@
+{
+  "schema": "nux.ed25519-golden-vector.v1",
+  "seedHex": "4242424242424242424242424242424242424242424242424242424242424242",
+  "pkcs8DerBase64": "MC4CAQAwBQYDK2VwBCIEIEJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJC",
+  "publicKeyBase64": "IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=",
+  "publicKeyNuxpub": "nuxpub1:IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=",
+  "spkiDerBase64": "MCowBQYDK2VwAyEAIVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=",
+  "defaultKeyId": "nuxk1_3097e2dee2cb4a34",
+  "keyId": "golden-1",
+  "signedAt": "2026-12-14T00:00:00Z",
+  "domainTagHex": "6e75782d62756e646c652d7369672d763100",
+  "manifestUtf8": "{\"assets\":[],\"bundleId\":\"com.nuxie.golden\",\"mode\":\"standalone\",\"program\":{\"contentType\":\"application/octet-stream\",\"key\":\"plan.bin\",\"sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"sizeBytes\":0},\"schema\":\"nux.bundle.v2\",\"version\":1}\n",
+  "manifestSha256": "f8618c8c3dddea24e1374c994874bfaafaa5b808ae3bfdbd34764fb5f45d4992",
+  "signatureBase64": "U8gblBy98SIHabKIWRlsLHBjtlPhtfE6Fu6+x9BdgdKN/4Jk4j2+0V+nuY6ueujkrrAnvl6CbdPBY5HvoyOeAw==",
+  "signatureEnvelopeJson": "{\"manifestSha256\":\"f8618c8c3dddea24e1374c994874bfaafaa5b808ae3bfdbd34764fb5f45d4992\",\"schema\":\"nux.signature.v1\",\"signatures\":[{\"algorithm\":\"ed25519\",\"keyId\":\"golden-1\",\"signature\":\"U8gblBy98SIHabKIWRlsLHBjtlPhtfE6Fu6+x9BdgdKN/4Jk4j2+0V+nuY6ueujkrrAnvl6CbdPBY5HvoyOeAw==\",\"signedAt\":\"2026-12-14T00:00:00Z\"}]}\n"
+}
