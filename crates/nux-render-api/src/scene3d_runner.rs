@@ -114,11 +114,59 @@ pub struct Scene3dMaterialShader<'a> {
 }
 
 /// One draw submission within a `<scene3d>` render pass.
+/// Color-blending mode for a single `<scene3d>` draw submission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Scene3dBlendMode {
+    #[default]
+    Opaque,
+    AlphaBlend,
+    Additive,
+}
+
+impl Scene3dBlendMode {
+    #[inline]
+    pub const fn from_alpha_mode(alpha_mode: u8) -> Self {
+        match alpha_mode {
+            crate::nxif::Material3dFlags::ALPHA_BLEND => Self::AlphaBlend,
+            crate::nxif::Material3dFlags::ALPHA_ADD => Self::Additive,
+            _ => Self::Opaque,
+        }
+    }
+
+    #[inline]
+    pub const fn is_transparent(self) -> bool {
+        !matches!(self, Self::Opaque)
+    }
+}
+
+fn scene3d_blend_state(blend_mode: Scene3dBlendMode) -> BlendState {
+    match blend_mode {
+        Scene3dBlendMode::Additive => BlendState {
+            srcColor: BlendFactor::srcAlpha,
+            dstColor: BlendFactor::one,
+            colorOp: BlendOp::add,
+            // Preserve destination alpha so additive light/particles over a
+            // transparent <scene3d> stay purely additive under premultiplied SrcOver.
+            srcAlpha: BlendFactor::zero,
+            dstAlpha: BlendFactor::one,
+            alphaOp: BlendOp::add,
+        },
+        Scene3dBlendMode::Opaque | Scene3dBlendMode::AlphaBlend => BlendState {
+            srcColor: BlendFactor::srcAlpha,
+            dstColor: BlendFactor::oneMinusSrcAlpha,
+            colorOp: BlendOp::add,
+            srcAlpha: BlendFactor::one,
+            dstAlpha: BlendFactor::oneMinusSrcAlpha,
+            alphaOp: BlendOp::add,
+        },
+    }
+}
+
 pub struct Scene3dPassDraw<'a> {
     pub geometry: Scene3dGeometryRef<'a>,
     pub ubo_bytes: &'a [u8; SCENE3D_UBO_BYTE_SIZE],
     pub shadow_ubo_bytes: &'a [u8; SCENE3D_SHADOW_UBO_BYTE_SIZE],
-    pub alpha_blend: bool,
+    pub blend_mode: Scene3dBlendMode,
     pub double_sided: bool,
     pub mirrored: bool,
     pub cast_shadow: bool,
@@ -222,24 +270,32 @@ struct PipelineVariantSet {
     blend_cw: AnyResourceHandle,
     blend_double_sided_ccw: AnyResourceHandle,
     blend_double_sided_cw: AnyResourceHandle,
+    add_ccw: AnyResourceHandle,
+    add_cw: AnyResourceHandle,
+    add_double_sided_ccw: AnyResourceHandle,
+    add_double_sided_cw: AnyResourceHandle,
 }
 
 impl PipelineVariantSet {
     fn pipeline_for(
         &self,
-        alpha_blend: bool,
+        blend_mode: Scene3dBlendMode,
         double_sided: bool,
         mirrored: bool,
     ) -> &AnyResourceHandle {
-        match (alpha_blend, double_sided, mirrored) {
-            (false, true, false) => &self.opaque_double_sided_ccw,
-            (false, true, true) => &self.opaque_double_sided_cw,
-            (false, false, false) => &self.opaque_ccw,
-            (false, false, true) => &self.opaque_cw,
-            (true, true, false) => &self.blend_double_sided_ccw,
-            (true, true, true) => &self.blend_double_sided_cw,
-            (true, false, false) => &self.blend_ccw,
-            (true, false, true) => &self.blend_cw,
+        match (blend_mode, double_sided, mirrored) {
+            (Scene3dBlendMode::Opaque, true, false) => &self.opaque_double_sided_ccw,
+            (Scene3dBlendMode::Opaque, true, true) => &self.opaque_double_sided_cw,
+            (Scene3dBlendMode::Opaque, false, false) => &self.opaque_ccw,
+            (Scene3dBlendMode::Opaque, false, true) => &self.opaque_cw,
+            (Scene3dBlendMode::AlphaBlend, true, false) => &self.blend_double_sided_ccw,
+            (Scene3dBlendMode::AlphaBlend, true, true) => &self.blend_double_sided_cw,
+            (Scene3dBlendMode::AlphaBlend, false, false) => &self.blend_ccw,
+            (Scene3dBlendMode::AlphaBlend, false, true) => &self.blend_cw,
+            (Scene3dBlendMode::Additive, true, false) => &self.add_double_sided_ccw,
+            (Scene3dBlendMode::Additive, true, true) => &self.add_double_sided_cw,
+            (Scene3dBlendMode::Additive, false, false) => &self.add_ccw,
+            (Scene3dBlendMode::Additive, false, true) => &self.add_cw,
         }
     }
 }
@@ -365,7 +421,7 @@ pub struct Scene3dGpuCache {
 #[inline]
 fn draw_casts_directional_shadow(draw: &Scene3dPassDraw<'_>) -> bool {
     draw.cast_shadow
-        && !draw.alpha_blend
+        && !draw.blend_mode.is_transparent()
         && !draw
             .custom_material
             .as_ref()
@@ -1597,7 +1653,7 @@ impl Scene3dGpuCache {
                     .unwrap_or(pbr_pipes);
                 let variant_set = pipes.variants(use_inst);
                 let pipeline =
-                    variant_set.pipeline_for(draw.alpha_blend, draw.double_sided, draw.mirrored);
+                    variant_set.pipeline_for(draw.blend_mode, draw.double_sided, draw.mirrored);
                 pass.setPipeline(Some(pipeline));
                 pass.setBindGroup(0, Some(bg0), None, 0);
                 if let Some(bg1) = bg1 {
@@ -2261,19 +2317,11 @@ fn build_color_variant_set(
         (&buffers_single, 1)
     };
 
-    let alpha_blend_state = BlendState {
-        srcColor: BlendFactor::srcAlpha,
-        dstColor: BlendFactor::oneMinusSrcAlpha,
-        colorOp: BlendOp::add,
-        srcAlpha: BlendFactor::one,
-        dstAlpha: BlendFactor::oneMinusSrcAlpha,
-        alphaOp: BlendOp::add,
-    };
-
-    let mut build_variant = |alpha_blend: bool,
+    let mut build_variant = |blend_mode: Scene3dBlendMode,
                              double_sided: bool,
                              winding: FaceWinding|
      -> Result<AnyResourceHandle, String> {
+        let transparent = blend_mode.is_transparent();
         let mut desc = PipelineDesc {
             vertexModule: Some(vs_mod),
             vertexEntryPoint: Some(vs_entry),
@@ -2293,7 +2341,7 @@ fn build_color_variant_set(
             depthStencil: DepthStencilState {
                 format: TextureFormat::depth32float,
                 depthCompare: CompareFunction::less,
-                depthWriteEnabled: !alpha_blend,
+                depthWriteEnabled: !transparent,
                 ..DepthStencilState::default()
             },
             sampleCount: 1,
@@ -2304,8 +2352,8 @@ fn build_color_variant_set(
         };
         desc.colorTargets[0] = ColorTargetState {
             format,
-            blendEnabled: alpha_blend,
-            blend: alpha_blend_state,
+            blendEnabled: transparent,
+            blend: scene3d_blend_state(blend_mode),
             writeMask: ColorWriteMask::all,
         };
         let mut error = String::new();
@@ -2313,14 +2361,25 @@ fn build_color_variant_set(
             .ok_or_else(|| format!("{label} pipeline failed: {error}"))
     };
 
-    let opaque_ccw = build_variant(false, false, FaceWinding::counterClockwise)?;
-    let opaque_cw = build_variant(false, false, FaceWinding::clockwise)?;
-    let opaque_double_sided_ccw = build_variant(false, true, FaceWinding::counterClockwise)?;
-    let opaque_double_sided_cw = build_variant(false, true, FaceWinding::clockwise)?;
-    let blend_ccw = build_variant(true, false, FaceWinding::counterClockwise)?;
-    let blend_cw = build_variant(true, false, FaceWinding::clockwise)?;
-    let blend_double_sided_ccw = build_variant(true, true, FaceWinding::counterClockwise)?;
-    let blend_double_sided_cw = build_variant(true, true, FaceWinding::clockwise)?;
+    let opaque_ccw = build_variant(Scene3dBlendMode::Opaque, false, FaceWinding::counterClockwise)?;
+    let opaque_cw = build_variant(Scene3dBlendMode::Opaque, false, FaceWinding::clockwise)?;
+    let opaque_double_sided_ccw =
+        build_variant(Scene3dBlendMode::Opaque, true, FaceWinding::counterClockwise)?;
+    let opaque_double_sided_cw =
+        build_variant(Scene3dBlendMode::Opaque, true, FaceWinding::clockwise)?;
+    let blend_ccw =
+        build_variant(Scene3dBlendMode::AlphaBlend, false, FaceWinding::counterClockwise)?;
+    let blend_cw = build_variant(Scene3dBlendMode::AlphaBlend, false, FaceWinding::clockwise)?;
+    let blend_double_sided_ccw =
+        build_variant(Scene3dBlendMode::AlphaBlend, true, FaceWinding::counterClockwise)?;
+    let blend_double_sided_cw =
+        build_variant(Scene3dBlendMode::AlphaBlend, true, FaceWinding::clockwise)?;
+    let add_ccw = build_variant(Scene3dBlendMode::Additive, false, FaceWinding::counterClockwise)?;
+    let add_cw = build_variant(Scene3dBlendMode::Additive, false, FaceWinding::clockwise)?;
+    let add_double_sided_ccw =
+        build_variant(Scene3dBlendMode::Additive, true, FaceWinding::counterClockwise)?;
+    let add_double_sided_cw =
+        build_variant(Scene3dBlendMode::Additive, true, FaceWinding::clockwise)?;
 
     Ok(PipelineVariantSet {
         group0_layout,
@@ -2333,6 +2392,10 @@ fn build_color_variant_set(
         blend_cw,
         blend_double_sided_ccw,
         blend_double_sided_cw,
+        add_ccw,
+        add_cw,
+        add_double_sided_ccw,
+        add_double_sided_cw,
     })
 }
 
@@ -2611,8 +2674,10 @@ pub fn sort_scene3d_draw_indices(draws: &[Scene3dPassDraw<'_>]) -> Vec<usize> {
     ordered.sort_by(|&a, &b| {
         let da = &draws[a];
         let db = &draws[b];
-        match da.alpha_blend.cmp(&db.alpha_blend) {
-            Ordering::Equal if da.alpha_blend => db.sort_depth.total_cmp(&da.sort_depth),
+        let ta = da.blend_mode.is_transparent();
+        let tb = db.blend_mode.is_transparent();
+        match ta.cmp(&tb) {
+            Ordering::Equal if ta => db.sort_depth.total_cmp(&da.sort_depth),
             Ordering::Equal => da.sort_depth.total_cmp(&db.sort_depth),
             other => other,
         }
@@ -2834,7 +2899,7 @@ mod tests {
             },
             ubo_bytes: &ubo,
             shadow_ubo_bytes: &shadow_ubo,
-            alpha_blend,
+            blend_mode: if alpha_blend { Scene3dBlendMode::AlphaBlend } else { Scene3dBlendMode::Opaque },
             double_sided: false,
             mirrored: false,
             cast_shadow: true,
@@ -2930,7 +2995,7 @@ mod tests {
                 },
                 ubo_bytes: ubo,
                 shadow_ubo_bytes: shadow_ubo,
-                alpha_blend: false,
+                blend_mode: Scene3dBlendMode::Opaque,
                 double_sided: false,
                 mirrored: false,
                 cast_shadow: true,
@@ -3022,7 +3087,7 @@ mod tests {
             },
             ubo_bytes: &ubo,
             shadow_ubo_bytes: &shadow_ubo,
-            alpha_blend: false,
+            blend_mode: Scene3dBlendMode::Opaque,
             double_sided: false,
             mirrored: false,
             cast_shadow: true,
@@ -3057,5 +3122,48 @@ mod tests {
         assert_eq!(shadow_idx, 128u64 * 128 * 6 * 16_384);
         assert!(main_idx > MAX_SCENE3D_SUBMITTED_INDICES_PER_PASS);
         assert!(main_idx.saturating_add(shadow_idx) > MAX_SCENE3D_SUBMITTED_INDICES_PER_FRAME);
+    }
+
+    #[test]
+    fn additive_blend_mode_contract() {
+        let add_draw = Scene3dPassDraw {
+            geometry: Scene3dGeometryRef::ModelPrimitive {
+                asset_id: 1,
+                primitive_index: 0,
+                dynamic_vertex_bytes: None,
+            },
+            ubo_bytes: &[0u8; SCENE3D_UBO_BYTE_SIZE],
+            shadow_ubo_bytes: &[0u8; SCENE3D_SHADOW_UBO_BYTE_SIZE],
+            blend_mode: Scene3dBlendMode::Additive,
+            double_sided: true,
+            mirrored: false,
+            cast_shadow: true,
+            sort_depth: 1.0,
+            instance_bytes: None,
+            instance_cache_key: None,
+            instance_count: 1,
+            custom_material: None,
+            texture_asset_id: None,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            use_contact_shadow_texture: false,
+        };
+        assert!(!draw_casts_directional_shadow(&add_draw));
+        assert_eq!(
+            Scene3dBlendMode::from_alpha_mode(crate::nxif::Material3dFlags::ALPHA_ADD),
+            Scene3dBlendMode::Additive
+        );
+        // Additive blending preserves destination alpha so dark additive fragments
+        // never darken 2D UI beneath a transparent <scene3d>.
+        let add_blend = scene3d_blend_state(Scene3dBlendMode::Additive);
+        assert_eq!(add_blend.srcColor, BlendFactor::srcAlpha);
+        assert_eq!(add_blend.dstColor, BlendFactor::one);
+        assert_eq!(add_blend.colorOp, BlendOp::add);
+        assert_eq!(add_blend.srcAlpha, BlendFactor::zero);
+        assert_eq!(add_blend.dstAlpha, BlendFactor::one);
+        assert_eq!(add_blend.alphaOp, BlendOp::add);
     }
 }

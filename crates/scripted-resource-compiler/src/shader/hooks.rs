@@ -83,7 +83,7 @@ pub struct InputFieldAnnotation {
     pub range: Option<(f32, f32)>,
 }
 
-/// Parsed options from `/// @hook material3d [alpha=opaque|mask|blend] [double_sided] [unlit]`.
+/// Parsed options from `/// @hook material3d [alpha=opaque|mask|blend|add] [double_sided] [unlit]`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ParsedMaterial3dDirective {
     pub saw_directive: bool,
@@ -2013,7 +2013,7 @@ pub(crate) fn has_material3d_hook_directive(source: &str) -> bool {
     false
 }
 
-/// Parse an optional `/// @hook material3d [alpha=opaque|mask|blend] [double_sided] [unlit]`
+/// Parse an optional `/// @hook material3d [alpha=opaque|mask|blend|add] [double_sided] [unlit]`
 /// directive outside block comments and `struct Inputs`.
 pub(crate) fn parse_material3d_hook_directive(
     source: &str,
@@ -2077,9 +2077,10 @@ pub(crate) fn parse_material3d_hook_directive(
                             "opaque" => 0,
                             "mask" => 1,
                             "blend" => 2,
+                            "add" => 3,
                             other => {
                                 return Err(ShaderAssemblyError(format!(
-                                    "unknown @hook material3d alpha mode '{other}' (expected 'opaque', 'mask', or 'blend')"
+                                    "unknown @hook material3d alpha mode '{other}' (expected 'opaque', 'mask', 'blend', or 'add')"
                                 )));
                             }
                         };
@@ -2089,7 +2090,7 @@ pub(crate) fn parse_material3d_hook_directive(
                         parsed.unlit = true;
                     } else {
                         return Err(ShaderAssemblyError(format!(
-                            "unknown @hook material3d option '{tok}' (expected 'alpha=opaque|mask|blend', 'double_sided', or 'unlit')"
+                            "unknown @hook material3d option '{tok}' (expected 'alpha=opaque|mask|blend|add', 'double_sided', or 'unlit')"
                         )));
                     }
                 }

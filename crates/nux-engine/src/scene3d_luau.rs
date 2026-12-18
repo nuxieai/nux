@@ -2294,6 +2294,7 @@ fn build_material_metatable(
                 Some("opaque") => Some(0),
                 Some("mask") => Some(1),
                 Some("blend") => Some(2),
+                Some("add") => Some(3),
                 _ => None,
             };
             w.dirty_render = true;

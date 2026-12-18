@@ -121,7 +121,7 @@ impl ShaderReadFlags {
 /// - bit 2: `reads_shadow`
 /// - bit 3: `unlit`
 /// - bit 4: `double_sided`
-/// - bits 5..=6: `alpha_mode` (`0 = Opaque`, `1 = Mask`, `2 = Blend`; `3` rejected)
+/// - bits 5..=6: `alpha_mode` (`0 = Opaque`, `1 = Mask`, `2 = Blend`, `3 = Add`)
 /// - bit 7: reserved `0`
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,6 +139,7 @@ impl Material3dFlags {
     pub const ALPHA_OPAQUE: u8 = 0;
     pub const ALPHA_MASK: u8 = 1;
     pub const ALPHA_BLEND: u8 = 2;
+    pub const ALPHA_ADD: u8 = 3;
 
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -158,7 +159,7 @@ impl Material3dFlags {
             return None;
         }
         let alpha_mode = (bits >> 5) & 0x03;
-        if alpha_mode > Self::ALPHA_BLEND {
+        if alpha_mode > Self::ALPHA_ADD {
             return None;
         }
         Some(Self {
@@ -1731,7 +1732,7 @@ pub(crate) fn encode_shader_interface(
         validate_multipass_dag(&interface.passes)?;
     }
     if interface.hook_kind == ShaderHookKind::Material3d
-        && interface.material_flags.alpha_mode > Material3dFlags::ALPHA_BLEND
+        && interface.material_flags.alpha_mode > Material3dFlags::ALPHA_ADD
     {
         return Err(ShaderAssemblyError(
             "NXIF invalid material3d alpha_mode".into(),

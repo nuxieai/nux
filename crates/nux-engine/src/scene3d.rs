@@ -34,7 +34,7 @@ use nux_render_api::{
     Model3dFilterMode, Model3dImageData, Model3dMeshPrimitiveData, Model3dSamplerSpec,
     Model3dTextureData, RenderImage, Renderer, SCENE3D_INSTANCE_STRIDE,
     SCENE3D_SHADOW_UBO_BYTE_SIZE, SCENE3D_UBO_BYTE_SIZE, Scene3dAssetUpload, Scene3dGeometryRef,
-    Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw, Scene3dPassParams,
+    Scene3dBlendMode, Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw, Scene3dPassParams,
     Scene3dSurfaceState, ShaderHookKind, ShaderHookTextureBinding, ShaderUniformValue,
     SharedModel3dAssetCache, estimate_scene3d_target_bytes,
     material3d_artifact_supports_instancing,
@@ -6570,7 +6570,7 @@ impl Scene3dTable {
             dyn_vert_slot: Option<usize>,
             ubo: [u8; SCENE3D_UBO_BYTE_SIZE],
             shadow_ubo: [u8; SCENE3D_SHADOW_UBO_BYTE_SIZE],
-            alpha_blend: bool,
+            blend_mode: Scene3dBlendMode,
             double_sided: bool,
             mirrored: bool,
             cast_shadow: bool,
@@ -6726,7 +6726,7 @@ impl Scene3dTable {
                     if !reserve_draw_ubo(
                         mat_slot,
                         dir_cast_shadow,
-                        alpha_mode == 2,
+                        alpha_mode >= 2,
                         owned_draws.len(),
                         &mut remaining_extra_bytes,
                         &mut remaining_dynamic_vertices,
@@ -6735,7 +6735,7 @@ impl Scene3dTable {
                     }
                     if use_directional_shadow {
                         let (bmin, bmax) = w.world_aabb[i];
-                        if dir_cast_shadow && alpha_mode != 2 {
+                        if dir_cast_shadow && alpha_mode < 2 {
                             expand_shadow_aabb(bmin, bmax);
                         }
                         if receive_shadow {
@@ -6796,7 +6796,7 @@ impl Scene3dTable {
                         dyn_vert_slot: None,
                         ubo,
                         shadow_ubo,
-                        alpha_blend: alpha_mode == 2,
+                        blend_mode: Scene3dBlendMode::from_alpha_mode(alpha_mode),
                         double_sided,
                         mirrored: entity_mirrored,
                         cast_shadow: dir_cast_shadow,
@@ -6904,7 +6904,7 @@ impl Scene3dTable {
                         if !reserve_draw_ubo(
                             mat_slot,
                             draw_dir_cast_shadow,
-                            alpha_mode == 2,
+                            alpha_mode >= 2,
                             owned_draws.len(),
                             &mut remaining_extra_bytes,
                             &mut remaining_dynamic_vertices,
@@ -7187,7 +7187,7 @@ impl Scene3dTable {
                                     ent_has_bounds = true;
                                     if use_directional_shadow
                                         && draw_dir_cast_shadow
-                                        && alpha_mode != 2
+                                        && alpha_mode < 2
                                     {
                                         expand_shadow_aabb(wbmin, wbmax);
                                     }
@@ -7277,7 +7277,7 @@ impl Scene3dTable {
                             dyn_vert_slot: dyn_slot,
                             ubo,
                             shadow_ubo,
-                            alpha_blend: alpha_mode == 2,
+                            blend_mode: Scene3dBlendMode::from_alpha_mode(alpha_mode),
                             double_sided,
                             mirrored: draw_mirrored,
                             cast_shadow: draw_dir_cast_shadow,
@@ -7387,7 +7387,7 @@ impl Scene3dTable {
                         dyn_vert_slot: None,
                         ubo,
                         shadow_ubo,
-                        alpha_blend: true,
+                        blend_mode: Scene3dBlendMode::AlphaBlend,
                         double_sided: false,
                         mirrored: false,
                         cast_shadow: false,
@@ -7425,7 +7425,7 @@ impl Scene3dTable {
             alpha_draw_count: u32,
         }
         let mut batch_prep: Vec<Option<BatchPrep>> = Vec::with_capacity(w.batches.len());
-        let entity_alpha_count = owned_draws.iter().filter(|d| d.alpha_blend).count();
+        let entity_alpha_count = owned_draws.iter().filter(|d| d.blend_mode.is_transparent()).count();
         let mut next_alpha_source_id: u32 = 1;
         let mut total_alpha_sources = entity_alpha_count;
         let mut draw_budget_probe = MAX_SCENE3D_DRAWS_PER_FRAME.saturating_sub(owned_draws.len());
@@ -7453,7 +7453,7 @@ impl Scene3dTable {
             match b.source {
                 EntityGeometrySource::Mesh(mh) if w.mesh_alive(mh) => {
                     draw_budget_probe = draw_budget_probe.saturating_sub(1);
-                    if resolve_material_flags(&w, mat_slot, 0, false, 0.5).0 == 2 {
+                    if resolve_material_flags(&w, mat_slot, 0, false, 0.5).0 >= 2 {
                         alpha_draw_count = 1;
                     }
                 }
@@ -7468,7 +7468,7 @@ impl Scene3dTable {
                                 draw.double_sided,
                                 draw.alpha_cutoff,
                             )
-                            .0 == 2
+                            .0 >= 2
                             {
                                 alpha_draw_count = alpha_draw_count.saturating_add(1);
                             }
@@ -7495,7 +7495,7 @@ impl Scene3dTable {
         if total_alpha_sources > 1 {
             all_alpha_depths.reserve(entity_alpha_count.min(MAX_ALPHA_SPLIT_DEPTHS));
             for d in &owned_draws {
-                if d.alpha_blend {
+                if d.blend_mode.is_transparent() {
                     if all_alpha_depths.len() >= MAX_ALPHA_SPLIT_DEPTHS {
                         break;
                     }
@@ -7556,7 +7556,7 @@ impl Scene3dTable {
                                     draw.double_sided,
                                     draw.alpha_cutoff,
                                 )
-                                .0 == 2
+                                .0 >= 2
                                 {
                                     let draw_model = model_math::multiply(&norm_mat, &draw.world);
                                     let prim_local = asset
@@ -7663,7 +7663,7 @@ impl Scene3dTable {
                     let subdraws = batch_cache.subdraws_tagged(
                         &b.data,
                         bi,
-                        alpha_mode == 2,
+                        alpha_mode >= 2,
                         &all_alpha_depths,
                         alpha_source_base,
                         remaining_draws,
@@ -7676,7 +7676,7 @@ impl Scene3dTable {
                         if !reserve_draw_ubo(
                             mat_slot,
                             batch_dir_cast_shadow,
-                            alpha_mode == 2,
+                            alpha_mode >= 2,
                             owned_draws.len(),
                             &mut remaining_extra_bytes,
                             &mut remaining_dynamic_vertices,
@@ -7692,7 +7692,7 @@ impl Scene3dTable {
                             dyn_vert_slot: None,
                             ubo,
                             shadow_ubo,
-                            alpha_blend: alpha_mode == 2,
+                            blend_mode: Scene3dBlendMode::from_alpha_mode(alpha_mode),
                             double_sided,
                             mirrored: sub.mirrored_flip,
                             cast_shadow: batch_dir_cast_shadow,
@@ -7801,7 +7801,7 @@ impl Scene3dTable {
                         );
                         let remaining_draws =
                             MAX_SCENE3D_DRAWS_PER_FRAME.saturating_sub(owned_draws.len());
-                        let subdraws = if alpha_mode == 2 {
+                        let subdraws = if alpha_mode >= 2 {
                             let my_src_id = next_prim_src_id;
                             next_prim_src_id = next_prim_src_id.saturating_add(1);
                             // Compute primitive-specific transformed center so distinct
@@ -7842,7 +7842,7 @@ impl Scene3dTable {
                             if !reserve_draw_ubo(
                                 mat_slot,
                                 batch_dir_cast_shadow,
-                                alpha_mode == 2,
+                                alpha_mode >= 2,
                                 owned_draws.len(),
                                 &mut remaining_extra_bytes,
                                 &mut remaining_dynamic_vertices,
@@ -7858,7 +7858,7 @@ impl Scene3dTable {
                                 dyn_vert_slot: None,
                                 ubo,
                                 shadow_ubo,
-                                alpha_blend: alpha_mode == 2,
+                                blend_mode: Scene3dBlendMode::from_alpha_mode(alpha_mode),
                                 double_sided,
                                 mirrored: draw.mirrored ^ sub.mirrored_flip,
                                 cast_shadow: batch_dir_cast_shadow,
@@ -7885,7 +7885,7 @@ impl Scene3dTable {
             // shadow-receiving batch instances.
             let batch_has_opaque_shadow = owned_draws[batch_draws_before..]
                 .iter()
-                .any(|d| d.cast_shadow && !d.alpha_blend);
+                .any(|d| d.cast_shadow && !d.blend_mode.is_transparent());
             let batch_emitted_any = owned_draws.len() > batch_draws_before;
             if use_directional_shadow && batch_emitted_any {
                 let batch_casts = b.cast_shadow && batch_has_opaque_shadow;
@@ -7912,7 +7912,7 @@ impl Scene3dTable {
                                         draw.double_sided,
                                         draw.alpha_cutoff,
                                     )
-                                    .0 == 2
+                                    .0 >= 2
                                     {
                                         continue;
                                     }
@@ -8067,7 +8067,7 @@ impl Scene3dTable {
                         dyn_vert_slot: None,
                         ubo,
                         shadow_ubo,
-                        alpha_blend: true,
+                        blend_mode: Scene3dBlendMode::AlphaBlend,
                         double_sided: false,
                         mirrored: false,
                         cast_shadow: false,
@@ -8297,7 +8297,7 @@ impl Scene3dTable {
                     geometry,
                     ubo_bytes: &d.ubo,
                     shadow_ubo_bytes: &d.shadow_ubo,
-                    alpha_blend: d.alpha_blend,
+                    blend_mode: d.blend_mode,
                     double_sided: d.double_sided,
                     mirrored: d.mirrored,
                     cast_shadow: d.cast_shadow,
