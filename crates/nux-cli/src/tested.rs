@@ -37,12 +37,44 @@ pub(crate) fn failures(tested: &[Tested]) -> impl Iterator<Item = &Written> {
     tested.iter().filter_map(|test| test.failure.as_ref()).map(|failure| &failure.at)
 }
 
+/// Controls test filtering and per-test listing in [`text`] and [`json`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ReportOptions {
+    /// Active `--filter <pattern>` substring filter, if any.
+    pub(crate) filter: Option<String>,
+    /// Total compiled tests and takes before filtering.
+    pub(crate) total_tests: usize,
+    /// When `true` (`nux test`), prints per-test status lines (`ok` / `FAIL`).
+    pub(crate) list_tests: bool,
+}
+
+fn test_label(test: &Tested) -> String {
+    match test.kind {
+        "take" => format!("take {}", test.name),
+        "call" => format!("call {}", test.name),
+        _ => format!("test \"{}\"", test.name),
+    }
+}
+
 /// The text form: each test's failure, followed by an empty line, the
 /// warnings, and the line that counts, which keeps the facts of a clean
 /// compile, `files` the files read; then the line naming `nux explain`
 /// for a warning, when its id has a kind.
-pub(crate) fn text(files: &[(&str, &str)], tested: &[Tested], warnings: &Warnings, media: &[MediaSummaryRow]) -> String {
+pub(crate) fn text(
+    files: &[(&str, &str)],
+    tested: &[Tested],
+    warnings: &Warnings,
+    media: &[MediaSummaryRow],
+    options: &ReportOptions,
+) -> String {
     let mut out = String::new();
+    if options.list_tests && !tested.is_empty() {
+        for test in tested {
+            let status = if test.failure.is_some() { "FAIL" } else { "ok  " };
+            let _ = writeln!(out, "{status}  {}", test_label(test));
+        }
+        out.push('\n');
+    }
     for test in tested {
         if let Some(failure) = &test.failure {
             let _ = write!(out, "{failure}\n\n");
@@ -51,7 +83,7 @@ pub(crate) fn text(files: &[(&str, &str)], tested: &[Tested], warnings: &Warning
     out.push_str(&warnings.text(files));
     for test in tested {
         if test.failure.is_none() && !test.needs_screen.is_empty() {
-            let label = if test.kind == "take" { format!("take {}", test.name) } else { format!("test \"{}\"", test.name) };
+            let label = test_label(test);
             let count = if test.needs_screen.len() == 1 {
                 "1 step needs a screen".to_string()
             } else {
@@ -62,6 +94,22 @@ pub(crate) fn text(files: &[(&str, &str)], tested: &[Tested], warnings: &Warning
         }
     }
     let read = if files.len() == 1 { "1 file".to_string() } else { format!("{} files", files.len()) };
+    let warned = warnings.count().map(|count| format!(" {count}")).unwrap_or_default();
+    if let Some(pattern) = &options.filter
+        && tested.is_empty()
+    {
+        let available = match options.total_tests {
+            0 => "the Experience has no tests".to_string(),
+            1 => "1 test available".to_string(),
+            total => format!("{total} tests available"),
+        };
+        let _ = writeln!(out, "no test matched --filter \"{pattern}\" ({available}).{warned}");
+        out.push_str(&warnings.explain().unwrap_or_default());
+        if !media.is_empty() {
+            out.push_str(&format_media_summary(media));
+        }
+        return out;
+    }
     let tests_all = tested.iter().filter(|test| test.kind != "take").count();
     let tests_failed = tested.iter().filter(|test| test.kind != "take" && test.failure.is_some()).count();
     let takes_all = tested.iter().filter(|test| test.kind == "take").count();
@@ -72,8 +120,14 @@ pub(crate) fn text(files: &[(&str, &str)], tested: &[Tested], warnings: &Warning
         (0, all) => format!("and {}", count_kind(all, takes_failed, "take", "takes")),
         (tests, takes) => format!("{}, and {}", count_kind(tests, tests_failed, "test", "tests"), count_kind(takes, takes_failed, "take", "takes")),
     };
-    let warned = warnings.count().map(|count| format!(" {count}")).unwrap_or_default();
-    let _ = writeln!(out, "{read} read; the program compiles, {summary}.{warned}");
+    let filter_note = match &options.filter {
+        Some(pattern) => {
+            let skipped = options.total_tests.saturating_sub(tested.len());
+            format!(" (filtered by `{pattern}`, {skipped} skipped)")
+        }
+        None => String::new(),
+    };
+    let _ = writeln!(out, "{read} read; the program compiles, {summary}{filter_note}.{warned}");
     out.push_str(&warnings.explain().unwrap_or_default());
     if !media.is_empty() {
         out.push_str(&format_media_summary(media));
@@ -95,7 +149,12 @@ fn count_kind(all: usize, failed: usize, one: &str, many: &str) -> String {
 /// warnings and how many more were found, then `tests`, followed by a line
 /// break. A failure gives where it is written, what it expected as text,
 /// what was found as a list of lines, and its whole text.
-pub(crate) fn json(tested: &[Tested], warnings: &Warnings, media: &[MediaSummaryRow]) -> String {
+pub(crate) fn json(
+    tested: &[Tested],
+    warnings: &Warnings,
+    media: &[MediaSummaryRow],
+    options: &ReportOptions,
+) -> String {
     let tests: Vec<String> = tested
         .iter()
         .map(|test| {
@@ -183,8 +242,20 @@ pub(crate) fn json(tested: &[Tested], warnings: &Warnings, media: &[MediaSummary
             .collect();
         format!(",\"media\":[{}]", rows.join(","))
     };
+    let filter_fields = match &options.filter {
+        Some(pattern) => {
+            let filtered_out = options.total_tests.saturating_sub(tested.len());
+            format!(
+                ",\"filter\":{},\"total_tests\":{},\"filtered_out\":{}",
+                json_string(pattern),
+                options.total_tests,
+                filtered_out
+            )
+        }
+        None => String::new(),
+    };
     format!(
-        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}}}\n",
+        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}{filter_fields}}}\n",
         json_string(warnings::FIELD),
         warnings.json(),
         json_string(warnings::MORE_FIELD),
@@ -215,7 +286,7 @@ mod tests {
     use primer_compile::warnings::Warnings;
     use primer_folder::{NeedsScreen, Tested};
 
-    use super::{json, text};
+    use super::{ReportOptions, json, text};
 
     #[test]
     fn screen_needed_steps_are_reported_in_text_and_json() {
@@ -240,7 +311,8 @@ mod tests {
                 properties: Vec::new(),
             },
         ];
-        let out = text(&[("main.pr", "")], &tested, &Warnings::default(), &[]);
+        let options = ReportOptions { filter: None, total_tests: 2, list_tests: false };
+        let out = text(&[("main.pr", "")], &tested, &Warnings::default(), &[], &options);
         assert_eq!(
             out,
             "\
@@ -249,7 +321,7 @@ test \"reads feed\" passes; 2 steps need a screen (scroll, line 10; flick, line 
 1 file read; the program compiles, its 1 test passes, and its 1 take passes.
 "
         );
-        let j = json(&tested, &Warnings::default(), &[]);
+        let j = json(&tested, &Warnings::default(), &[], &options);
         assert!(j.contains("\"name\":\"departure\",\"kind\":\"take\",\"failure\":null,\"needs_screen\":[{\"step\":\"swipe\",\"line\":22}]"));
         assert!(j.contains(
             "\"name\":\"reads feed\",\"kind\":\"component\",\"failure\":null,\"needs_screen\":[{\"step\":\"scroll\",\"line\":10},{\"step\":\"flick\",\"line\":12}]"

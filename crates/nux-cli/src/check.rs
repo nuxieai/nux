@@ -41,13 +41,15 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use nux_bundle_verify::sha256_hex;
 use primer_compile::library::{is_reserved_package_prefix, is_valid_package_prefix};
 use primer_compile::refusals::Refused;
 use primer_compile::warnings::Warnings;
-use primer_compile::{Asset, AssetKind, ExternalPackages, Header, MediaSummaryRow};
+use primer_compile::{Asset, AssetKind, ExternalPackages, Header, MediaSummaryRow, ResolvedMedia, ResolvedPoster};
 use primer_folder::{
-    CompileOptions, Compiled, Folder, HEADER_BYTES, ROOT, SCRIPT, SHADER, SOURCE, TestRunner,
-    Tested, asset_kind, asset_kind_from_offset, reads_header, video_tail_offset,
+    CompileOptions, Compiled, Folder, HEADER_BYTES, MEDIA_LOCK_PATH, ROOT, SCRIPT, SHADER, SOURCE,
+    TestRunner, Tested, asset_kind, asset_kind_from_offset, media_asset_hash, media_asset_path,
+    media_video_poster_hash, reads_header, video_tail_offset,
 };
 
 use crate::manifest_config::{CompileProfile, TargetPlatform};
@@ -56,15 +58,18 @@ use crate::tested;
 use crate::{CLEAN, JSON, REFUSED, asks_help, json_asked, lossy, usage};
 
 pub(crate) const USAGE: &str = concat!(
-    "  nux check <folder> [--json] [--root <name>] [--lib <pkg>=<dir>]...
+    "  nux check <folder> [--json] [--root <name>] [--filter <pattern>] [--lib <pkg>=<dir>]...
             [--standalone | --platform <standalone|nuxie>]
       Compiles every .pr file under the folder, in the folders under it
       too, runs its tests, and prints what the compiler and the tests say:
       as text, or with --json as one JSON value. Tests are written in test
-      files beside the root's file, named like main.test.pr. Every other
-      file under the folder is handed in beside them, for an image to
-      show. Symbolic links are not followed. The root is the file --root names, by its
-      path in the folder without .pr, or main. External pure-Primer declaration
+      files beside the root's file, named like main.test.pr. Use --filter
+      <pattern> to run only tests or takes whose name matches the substring
+      (case-insensitive). Every other file under the folder is handed in
+      beside them, for an image to show, and media.lock resolves any chosen
+      generated media present under .nuxie/media/. Symbolic links are not
+      followed. The root is the file --root names, by its path in the
+      folder without .pr, or main. External pure-Primer declaration
       libraries configured in nux.toml `[libraries]` or passed via repeatable
       `--lib <pkg>=<dir>` resolve `<pkg>/<module>` imports.
       With --standalone or --platform standalone (or `platform = \"standalone\"`
@@ -76,9 +81,20 @@ pub(crate) const USAGE: &str = concat!(
       printed with its fix, and the exit code is the same with it or
       without.
       Exits 0 when the program compiles and its tests pass, 1 when it is
-      refused or a test fails, and 2 when the command itself is wrong.
+      refused, a test fails, or --filter matches no test, and 2 when the
+      command itself is wrong.
 "
 );
+
+pub(crate) const TEST_USAGE: &str = "  nux test <folder> [--json] [--root <name>] [--filter <pattern>] [--lib <pkg>=<dir>]...
+           [--standalone | --platform <standalone|nuxie>]
+      Compiles the folder as nux check does (resolving media.lock assets under
+      .nuxie/media/ when present), runs its tests and takes (filtered by
+      --filter <pattern> when given), and lists each test's outcome.
+      Exits 0 when the program compiles and all selected tests pass, 1 when it
+      is refused, a test fails, or --filter matches no test, and 2 when the
+      command itself is wrong.
+";
 
 /// What names the plan the check compiles. The plan is never written, and
 /// nothing the compiler says depends on it.
@@ -90,6 +106,8 @@ pub const STUCK: &str = "Left without the next thing to write? Record it: `nux n
 
 /// The flag that names the root.
 pub(crate) const ROOT_FLAG: &str = "--root";
+/// The flag that filters tests and takes by case-insensitive name substring.
+pub(crate) const FILTER_FLAG: &str = "--filter";
 /// The repeatable flag binding an external `.pr` declaration library (`<pkg>=<dir>`).
 pub(crate) const LIB_FLAG: &str = "--lib";
 /// Shorthand flag targeting standalone compilation (`--platform standalone`).
@@ -331,11 +349,12 @@ fn walk_library(folder: &Path, inside: &mut Found, found: &mut Vec<Found>, refus
     }
 }
 
-/// What the arguments of `check` ask for.
+/// What the arguments of `check` or `test` ask for.
 struct Asked {
     folder: PathBuf,
     json: bool,
     root: Option<String>,
+    filter: Option<String>,
     libs: Vec<(String, PathBuf)>,
     platform: Option<TargetPlatform>,
 }
@@ -344,12 +363,30 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     run_with_runner(args, out, &nux_standalone_harness::StandaloneTestRunner)
 }
 
+pub(crate) fn run_test(args: &[OsString], out: &mut dyn Write) -> i32 {
+    run_test_with_runner(args, out, &nux_standalone_harness::StandaloneTestRunner)
+}
+
 pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &dyn TestRunner) -> i32 {
+    run_command_with_runner(args, out, runner, false, "nux check")
+}
+
+pub(crate) fn run_test_with_runner(args: &[OsString], out: &mut dyn Write, runner: &dyn TestRunner) -> i32 {
+    run_command_with_runner(args, out, runner, true, "nux test")
+}
+
+fn run_command_with_runner(
+    args: &[OsString],
+    out: &mut dyn Write,
+    runner: &dyn TestRunner,
+    list_tests: bool,
+    command_name: &str,
+) -> i32 {
     if asks_help(args) {
         usage(out);
         return CLEAN;
     }
-    let asked = match asked(args) {
+    let asked = match asked(args, command_name) {
         Ok(asked) => asked,
         Err(said) => return said::say(out, json_asked(args), &[said]),
     };
@@ -402,6 +439,8 @@ pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &d
         app_profile,
         &host_modules,
         asked.json,
+        asked.filter.as_deref(),
+        list_tests,
         runner,
     );
     let (written, code) = said_of(&checked, asked.json);
@@ -432,7 +471,7 @@ pub(crate) struct Checked {
 /// tests found and what the compiler warns about, which fails nothing.
 enum Outcome {
     Refused(Refused),
-    Tested(Vec<Tested>, Warnings, Vec<MediaSummaryRow>),
+    Tested(Vec<Tested>, Warnings, Vec<MediaSummaryRow>, tested::ReportOptions),
 }
 
 /// A line of a file the check points at: a refusal's, a compiler fault's
@@ -445,11 +484,17 @@ pub(crate) struct Pointed {
 }
 
 impl Checked {
-    /// Whether the program compiles and every test passes.
+    /// Whether the program compiles and every selected test passes.
     pub(crate) fn passed(&self) -> bool {
         match &self.outcome {
             Outcome::Refused(_) => false,
-            Outcome::Tested(tested, _, _) => primer_folder::passed(tested),
+            Outcome::Tested(tested, _, _, options) => {
+                if options.filter.is_some() && tested.is_empty() {
+                    false
+                } else {
+                    primer_folder::passed(tested)
+                }
+            }
         }
     }
 
@@ -457,7 +502,7 @@ impl Checked {
     pub(crate) fn text(&self) -> String {
         match &self.outcome {
             Outcome::Refused(refused) => refused.text(&self.handed_with_libraries()),
-            Outcome::Tested(tested, warnings, media) => tested::text(&self.handed(), tested, warnings, media),
+            Outcome::Tested(tested, warnings, media, options) => tested::text(&self.handed(), tested, warnings, media, options),
         }
     }
 
@@ -465,7 +510,7 @@ impl Checked {
     pub(crate) fn json(&self) -> String {
         match &self.outcome {
             Outcome::Refused(refused) => format!("{}\n", refused.json()),
-            Outcome::Tested(tested, warnings, media) => tested::json(tested, warnings, media),
+            Outcome::Tested(tested, warnings, media, options) => tested::json(tested, warnings, media, options),
         }
     }
 
@@ -479,7 +524,7 @@ impl Checked {
                 let faults = refused.faults.iter().filter_map(|fault| fault.place.as_ref()).map(|spot| self.pointed_at(&spot.file, spot.at.start.line));
                 refusals.chain(faults).collect()
             }
-            Outcome::Tested(tested, _, _) => tested::failures(tested).map(|at| Pointed { file: at.file.clone(), line: at.line }).collect(),
+            Outcome::Tested(tested, _, _, _) => tested::failures(tested).map(|at| Pointed { file: at.file.clone(), line: at.line }).collect(),
         };
         let mut pointed: Vec<Pointed> = Vec::new();
         for one in found {
@@ -573,8 +618,225 @@ pub(crate) fn compiled_with_libraries(
         app_profile,
         host_modules,
         collect_properties,
+        None,
+        false,
         &nux_standalone_harness::StandaloneTestRunner,
     )
+}
+
+/// Owned poster picture metadata resolved from a local asset under `.nuxie/media/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnedResolvedPoster {
+    pub(crate) path: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bytes: u64,
+}
+
+/// Owned form of [`ResolvedMedia`] resolved from `media.lock` against verified
+/// local assets under `.nuxie/media/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnedResolvedMedia {
+    pub(crate) recipe: String,
+    pub(crate) chosen: String,
+    pub(crate) path: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bytes: u64,
+    pub(crate) poster: Option<OwnedResolvedPoster>,
+}
+
+impl OwnedResolvedMedia {
+    pub(crate) fn as_resolved(&self) -> ResolvedMedia<'_> {
+        ResolvedMedia {
+            recipe: self.recipe.as_str(),
+            chosen: self.chosen.as_str(),
+            path: self.path.as_str(),
+            width: self.width,
+            height: self.height,
+            bytes: self.bytes,
+            poster: self.poster.as_ref().map(|poster| ResolvedPoster {
+                path: poster.path.as_str(),
+                width: poster.width,
+                height: poster.height,
+                bytes: poster.bytes,
+            }),
+        }
+    }
+}
+
+fn is_hex64(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn strip_sha256(digest: &str) -> Option<&str> {
+    digest.strip_prefix("sha256:").filter(|hash| is_hex64(hash))
+}
+
+/// Upper bound on local generated media blob size read for SHA-256 verification
+/// (matches the compiler's 32 MiB per-asset ceiling so oversized files never
+/// allocate unbounded memory during `media.lock` resolution).
+const MAX_MEDIA_VERIFY_BYTES: u64 = 32 * 1024 * 1024;
+
+fn bytes_match_media_extension(path: &str, bytes: &[u8]) -> bool {
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => bytes.get(0..8) == Some(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => bytes.get(0..3) == Some(&[0xFF, 0xD8, 0xFF]),
+        "webp" => bytes.get(0..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        "mp4" | "mov" => bytes.get(4..8) == Some(b"ftyp"),
+        "webm" => bytes.get(0..4) == Some(&[0x1A, 0x45, 0xDF, 0xA3]),
+        _ => false,
+    }
+}
+
+fn verify_media_asset(
+    folder: &Path,
+    asset_path: &str,
+    expected_hash: Option<&str>,
+    cache: &mut BTreeMap<(String, Option<String>), bool>,
+) -> bool {
+    let key = (asset_path.to_owned(), expected_hash.map(str::to_owned));
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
+    }
+    let ok = (|| {
+        let disk_path = asset_path
+            .split('/')
+            .fold(folder.to_path_buf(), |at, part| at.join(part));
+        let Ok(meta) = fs::symlink_metadata(&disk_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > MAX_MEDIA_VERIFY_BYTES {
+            return false;
+        }
+        let Ok(bytes) = fs::read(&disk_path) else {
+            return false;
+        };
+        if !bytes_match_media_extension(asset_path, &bytes) {
+            return false;
+        }
+        expected_hash.is_none_or(|hash| sha256_hex(&bytes) == hash)
+    })();
+    cache.insert(key, ok);
+    ok
+}
+
+/// Reads optional `media.lock` at the root of `folder` (without following
+/// symlinks) and resolves every valid entry whose chosen media blob exists in
+/// `assets` under `.nuxie/media/`, passes header & format validation, and
+/// matches its declared SHA-256 digest on disk. Missing, malformed, or
+/// digest-mismatched entries are never refused and fall back cleanly to
+/// compiler stand-ins.
+pub(crate) fn load_resolved_media(folder: &Path, assets: &[(String, AssetKind, u64)]) -> Vec<OwnedResolvedMedia> {
+    let lock_path = folder.join(MEDIA_LOCK_PATH);
+    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let Ok(bytes) = fs::read(&lock_path) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    let Some(serde_json::Value::Object(entries)) = root.get("entries") else {
+        return Vec::new();
+    };
+    let mut verified_cache: BTreeMap<(String, Option<String>), bool> = BTreeMap::new();
+    let mut resolved = Vec::new();
+    for (recipe, raw) in entries {
+        if !is_hex64(recipe) {
+            continue;
+        }
+        let Some(chosen) = raw.get("chosen").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(chosen_hash) = strip_sha256(chosen) else {
+            continue;
+        };
+        let preferred_path = raw
+            .get("contentType")
+            .and_then(serde_json::Value::as_str)
+            .filter(|ct| !ct.is_empty())
+            .map(|ct| media_asset_path(chosen_hash, ct));
+        let matching_asset = preferred_path
+            .as_deref()
+            .and_then(|preferred| {
+                assets.iter().find(|(path, kind, _)| {
+                    path == preferred
+                        && matches!(kind, AssetKind::Picture { .. } | AssetKind::Video { .. })
+                        && verify_media_asset(folder, path, Some(chosen_hash), &mut verified_cache)
+                })
+            })
+            .or_else(|| {
+                assets.iter().find(|(path, kind, _)| {
+                    media_asset_hash(path) == Some(chosen_hash)
+                        && matches!(kind, AssetKind::Picture { .. } | AssetKind::Video { .. })
+                        && verify_media_asset(folder, path, Some(chosen_hash), &mut verified_cache)
+                })
+            });
+        let Some((asset_path, asset_kind, asset_bytes)) = matching_asset else {
+            continue;
+        };
+        let (width, height, is_video) = match *asset_kind {
+            AssetKind::Picture { width, height } => (width, height, false),
+            AssetKind::Video { width, height } => (width, height, true),
+            _ => continue,
+        };
+        let poster = if is_video {
+            let poster_hash = raw
+                .get("poster")
+                .and_then(serde_json::Value::as_str)
+                .and_then(strip_sha256)
+                .or_else(|| {
+                    raw.get("posters")
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|map| map.get(chosen))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(strip_sha256)
+                });
+            let poster_asset = match poster_hash {
+                Some(hash) => assets.iter().find(|(path, kind, _)| {
+                    media_asset_hash(path) == Some(hash)
+                        && matches!(kind, AssetKind::Picture { .. })
+                        && verify_media_asset(folder, path, Some(hash), &mut verified_cache)
+                }),
+                None => assets.iter().find(|(path, kind, _)| {
+                    media_video_poster_hash(path) == Some(chosen_hash)
+                        && matches!(kind, AssetKind::Picture { .. })
+                        && verify_media_asset(folder, path, None, &mut verified_cache)
+                }),
+            };
+            poster_asset.and_then(|(path, kind, bytes)| match *kind {
+                AssetKind::Picture { width, height } => Some(OwnedResolvedPoster {
+                    path: path.clone(),
+                    width,
+                    height,
+                    bytes: *bytes,
+                }),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        resolved.push(OwnedResolvedMedia {
+            recipe: recipe.clone(),
+            chosen: chosen.to_owned(),
+            path: asset_path.clone(),
+            width,
+            height,
+            bytes: *asset_bytes,
+            poster,
+        });
+    }
+    resolved.sort_by(|left, right| left.recipe.cmp(&right.recipe));
+    resolved
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -587,20 +849,25 @@ pub(crate) fn compiled_with_libraries_and_runner(
     app_profile: bool,
     host_modules: &[String],
     collect_properties: bool,
+    filter: Option<&str>,
+    list_tests: bool,
     runner: &dyn TestRunner,
 ) -> Checked {
     let Loaded { files, assets } = loaded;
     let handed: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
     let rows: Vec<Asset<'_>> = assets.iter().map(|(path, kind, bytes)| Asset { path: path.as_str(), kind: *kind, bytes: *bytes }).collect();
+    let owned_media = load_resolved_media(folder, &assets);
+    let resolved_media: Vec<ResolvedMedia<'_>> = owned_media.iter().map(OwnedResolvedMedia::as_resolved).collect();
     let drawings = crate::symbols::symbol_drawings();
     let lib_prefixes: Vec<&str> = libraries.prefixes.iter().map(String::as_str).collect();
     let lib_modules: Vec<(&str, &str)> = libraries.modules.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
     let module_tags: Vec<&str> = host_modules.iter().map(String::as_str).collect();
     let external = ExternalPackages { prefixes: &lib_prefixes, modules: &lib_modules };
+    let folder_input = Folder { root: root_name, header: HEADER, files: &handed, assets: &rows, drawings: &drawings };
     let outcome = match primer_folder::compile_with_options(
-        &Folder { root: root_name, header: HEADER, files: &handed, assets: &rows, drawings: &drawings },
+        &folder_input,
         CompileOptions {
-            media: &[],
+            media: &resolved_media,
             packages: external,
             standalone,
             app_profile,
@@ -611,12 +878,49 @@ pub(crate) fn compiled_with_libraries_and_runner(
             if let Some(refused) = validate_model3d_assets(folder, &built) {
                 Outcome::Refused(refused)
             } else {
-                let tested = if collect_properties {
-                    primer_folder::test_with_properties_and_runner(&built, &handed, &label(folder), runner)
+                // Keep `.test.pr` execution deterministic and identical to hosted
+                // publication checks (`nuxie-experience-authority/src/repo/nux.rs`):
+                // validate resolved `media.lock` assets above, then run tests on the
+                // stand-in build whenever any media step resolved to a chosen blob.
+                let for_tests = if built.media_steps.iter().any(|step| step.chosen.is_some()) {
+                    primer_folder::compile_with_options(
+                        &folder_input,
+                        CompileOptions {
+                            media: &[],
+                            packages: external,
+                            standalone,
+                            app_profile,
+                            host_modules: &module_tags,
+                        },
+                    )
                 } else {
-                    primer_folder::test_with_runner(&built, &handed, &label(folder), runner)
+                    Compiled::Built(built)
                 };
-                Outcome::Tested(tested, built.warnings, built.media_summary)
+                match for_tests {
+                    Compiled::Refused(refused) => Outcome::Refused(refused),
+                    Compiled::Built(mut built) => {
+                        let total_tests = built.tests.len();
+                        if let Some(pattern) = filter {
+                            let needle = pattern.to_lowercase();
+                            built.tests.retain(|test| {
+                                test.name.contains(pattern) || test.name.to_lowercase().contains(&needle)
+                            });
+                        }
+                        let tested = if built.tests.is_empty() {
+                            Vec::new()
+                        } else if collect_properties {
+                            primer_folder::test_with_properties_and_runner(&built, &handed, &label(folder), runner)
+                        } else {
+                            primer_folder::test_with_runner(&built, &handed, &label(folder), runner)
+                        };
+                        let report = tested::ReportOptions {
+                            filter: filter.map(str::to_owned),
+                            total_tests,
+                            list_tests,
+                        };
+                        Outcome::Tested(tested, built.warnings, built.media_summary, report)
+                    }
+                }
             }
         }
         Compiled::Refused(refused) => Outcome::Refused(refused),
@@ -684,10 +988,11 @@ pub(crate) fn label(folder: &Path) -> String {
     own(folder).or_else(|| fs::canonicalize(folder).ok().and_then(|path| own(&path))).unwrap_or_else(|| lossy(folder.as_os_str()))
 }
 
-/// The arguments of `check`: one folder, `--json`, `--root <name>`,
-/// repeatable `--lib <pkg>=<dir>`, and `--standalone` / `--platform`, in any order.
-fn asked(args: &[OsString]) -> Result<Asked, Said> {
-    let (mut folder, mut json, mut root): (Option<PathBuf>, bool, Option<String>) = (None, false, None);
+/// The arguments of `check` or `test`: one folder, `--json`, `--root <name>`,
+/// `--filter <pattern>`, repeatable `--lib <pkg>=<dir>`, and
+/// `--standalone` / `--platform`, in any order.
+fn asked(args: &[OsString], command_name: &str) -> Result<Asked, Said> {
+    let (mut folder, mut json, mut root, mut filter): (Option<PathBuf>, bool, Option<String>, Option<String>) = (None, false, None, None);
     let mut libs: Vec<(String, PathBuf)> = Vec::new();
     let mut standalone_flag = false;
     let mut platform_flag: Option<TargetPlatform> = None;
@@ -726,6 +1031,28 @@ fn asked(args: &[OsString]) -> Result<Asked, Said> {
                     return Err(Said::about_line(&said::NO_VALUE, format!("`{ROOT_FLAG}` has no name after it")));
                 }
             }
+        } else if arg == FILTER_FLAG {
+            if filter.is_some() {
+                return Err(twice(FILTER_FLAG));
+            }
+            match rest.next().filter(|pattern| !is_flag(pattern)) {
+                Some(pattern) => {
+                    let pattern = lossy(pattern);
+                    if pattern.trim().is_empty() {
+                        return Err(Said::about_line(
+                            &said::BAD_VALUE,
+                            format!("`{FILTER_FLAG}` takes a non-empty test name pattern"),
+                        ));
+                    }
+                    filter = Some(pattern);
+                }
+                None => {
+                    return Err(Said::about_line(
+                        &said::NO_VALUE,
+                        format!("`{FILTER_FLAG}` has no test name pattern after it"),
+                    ));
+                }
+            }
         } else if arg == LIB_FLAG {
             match rest.next().filter(|value| !is_flag(value)) {
                 Some(value) => {
@@ -743,7 +1070,7 @@ fn asked(args: &[OsString]) -> Result<Asked, Said> {
                 }
             }
         } else if is_flag(arg) {
-            return Err(Said::about_line(&said::UNKNOWN_FLAG, format!("`{}` is not a flag of `nux check`", lossy(arg))));
+            return Err(Said::about_line(&said::UNKNOWN_FLAG, format!("`{}` is not a flag of `{command_name}`", lossy(arg))));
         } else if let Some(first) = &folder {
             let message = format!("`{}` is named after the folder `{}`", lossy(arg), lossy(first.as_os_str()));
             return Err(Said::about_line(&said::EXTRA_ARGUMENT, message));
@@ -755,7 +1082,7 @@ fn asked(args: &[OsString]) -> Result<Asked, Said> {
     let Some(folder) = folder else {
         return Err(Said::about_line(&said::NO_FOLDER, "no folder is named".to_string()));
     };
-    Ok(Asked { folder, json, root, libs, platform })
+    Ok(Asked { folder, json, root, filter, libs, platform })
 }
 
 /// Whether an argument is written as a flag: it starts with `-` and is
@@ -997,7 +1324,16 @@ mod tests {
 
     fn checked(warnings: Warnings) -> Checked {
         let saves = Tested { name: "saves".to_string(), kind: "component", file: "main.test.pr".to_string(), failure: None, needs_screen: Vec::new(), properties: Vec::new() };
-        Checked { files: vec![("main.pr".to_string(), MAIN.to_string())], library_files: Vec::new(), outcome: Outcome::Tested(vec![saves], warnings, Vec::new()) }
+        Checked {
+            files: vec![("main.pr".to_string(), MAIN.to_string())],
+            library_files: Vec::new(),
+            outcome: Outcome::Tested(
+                vec![saves],
+                warnings,
+                Vec::new(),
+                tested::ReportOptions { filter: None, total_tests: 1, list_tests: false },
+            ),
+        }
     }
 
     #[test]
