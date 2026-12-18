@@ -130,17 +130,34 @@ const RESERVED_CALLBACK_NAMES: &[&str] = &[
     "scene",
 ];
 
+#[cfg(test)]
+thread_local! {
+    static SCENE3D_VALIDATE_VM_BOOTS: Cell<usize> = const { Cell::new(0) };
+    static SCENE3D_INSTANTIATE_VM_BOOTS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_scene3d_vm_boot_counts() {
+    SCENE3D_VALIDATE_VM_BOOTS.with(|c| c.set(0));
+    SCENE3D_INSTANTIATE_VM_BOOTS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn scene3d_vm_boot_counts() -> (usize, usize) {
+    (
+        SCENE3D_VALIDATE_VM_BOOTS.with(Cell::get),
+        SCENE3D_INSTANTIATE_VM_BOOTS.with(Cell::get),
+    )
+}
+
 impl Scene3dVmState {
-    /// Returns `true` iff raw Luau `bytecode` parses as a valid Luau chunk in a
-    /// hardened VM without executing it.
+    /// Returns `true` iff raw Luau `bytecode` passes structural bytecode validation
+    /// within the hardened size ceiling — zero Luau VM allocations.
     pub(super) fn can_load_bytecode(bytecode: &[u8]) -> bool {
-        if bytecode.is_empty() {
+        if bytecode.is_empty() || bytecode.len() > hardened_luau_limits().max_bytecode_bytes {
             return false;
         }
-        let Ok(mut vm) = Vm::with_limits(hardened_luau_limits()) else {
-            return false;
-        };
-        vm.load(b"probe", bytecode).is_ok()
+        nux_luau_vm::validate_bytecode(bytecode).is_ok()
     }
 
     /// Returns `true` iff raw Luau `bytecode` executes cleanly at module scope inside a
@@ -148,9 +165,20 @@ impl Scene3dVmState {
     /// installed) and returns either a factory function `function(scene)` or a
     /// Scene3D handler table (without a `<canvas>` `draw` method).
     pub(super) fn validate_module(name: &str, bytecode: &[u8]) -> bool {
-        if bytecode.is_empty() {
+        if bytecode.is_empty() || bytecode.len() > hardened_luau_limits().max_bytecode_bytes {
             return false;
         }
+        let Ok(summary) = nux_luau_vm::validate_bytecode_summary(bytecode) else {
+            return false;
+        };
+        // A validated module whose top-level main proto only constructs and returns
+        // a zero-upvalue closure unconditionally evaluates to `Value::Function(_)`
+        // with zero module-scope side effects — no throwaway probe VM is needed.
+        if summary.main_returns_pure_closure {
+            return true;
+        }
+        #[cfg(test)]
+        SCENE3D_VALIDATE_VM_BOOTS.with(|c| c.set(c.get().saturating_add(1)));
         let Ok(mut vm) = Vm::with_limits(hardened_luau_limits()) else {
             return false;
         };
@@ -223,6 +251,8 @@ impl Scene3dVmState {
                 clock_micros: 0,
             };
         }
+        #[cfg(test)]
+        SCENE3D_INSTANTIATE_VM_BOOTS.with(|c| c.set(c.get().saturating_add(1)));
         let mut vm = Vm::with_limits(limits).map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
 
         let step_counter = Rc::new(Cell::new(0u64));

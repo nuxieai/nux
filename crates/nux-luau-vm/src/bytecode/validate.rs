@@ -7,7 +7,9 @@
 
 use std::{error::Error, fmt};
 
-use super::{Opcode, VERSION_MAX, VERSION_MIN, op, tag};
+use super::{
+    Opcode, VERSION_MAX, VERSION_MIN, insn_a, insn_b, insn_d, insn_op, op, tag,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BytecodeValidationError {
@@ -30,15 +32,28 @@ impl fmt::Display for BytecodeValidationError {
 
 impl Error for BytecodeValidationError {}
 
+/// Static summary collected during structural bytecode validation with zero VM
+/// allocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BytecodeModuleSummary {
+    /// True iff the main prototype unconditionally constructs and returns a
+    /// zero-upvalue closure with no global reads, calls, or side effects
+    /// (e.g. `return function(scene) ... end`).
+    pub main_returns_pure_closure: bool,
+    /// True iff any prototype reads a Scene3D-exclusive global (`Quat` or
+    /// `Mesh3D`) via `GETIMPORT` or `GETGLOBAL`.
+    pub references_scene3d_globals: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConstantKind {
+enum ConstantKind<'a> {
     Nil,
     Boolean,
     Number,
-    String,
+    String(&'a [u8]),
     Import,
     Table,
-    Closure,
+    Closure(u8),
     Vector,
     Integer,
 }
@@ -54,6 +69,14 @@ fn unsupported_version_note(version: u8) -> &'static str {
 /// Validates a Luau bytecode chunk structurally against the versions, constant
 /// tags, and opcode set admitted by this VM.
 pub fn validate_bytecode(bytecode: &[u8]) -> Result<(), BytecodeValidationError> {
+    validate_bytecode_summary(bytecode).map(|_| ())
+}
+
+/// Validates a Luau bytecode chunk structurally and returns a static module
+/// summary without allocating a VM heap.
+pub fn validate_bytecode_summary(
+    bytecode: &[u8],
+) -> Result<BytecodeModuleSummary, BytecodeValidationError> {
     let mut cursor = Cursor::new(bytecode);
     let version = cursor.read_u8("bytecode version")?;
 
@@ -83,9 +106,11 @@ pub fn validate_bytecode(bytecode: &[u8]) -> Result<(), BytecodeValidationError>
     }
 
     let string_count = cursor.read_count("string count", 1)?;
+    let mut strings = Vec::with_capacity(string_count);
     for _ in 0..string_count {
         let length = cursor.read_count("string length", 1)?;
-        cursor.skip(length, "string bytes")?;
+        let bytes = cursor.take(length, "string bytes")?;
+        strings.push(bytes);
     }
 
     if types_version == 3 {
@@ -106,16 +131,21 @@ pub fn validate_bytecode(bytecode: &[u8]) -> Result<(), BytecodeValidationError>
     }
 
     let mut proto_nups = Vec::with_capacity(proto_count);
+    let mut proto_pure_closure = Vec::with_capacity(proto_count);
+    let mut references_scene3d_globals = false;
     for proto_index in 0..proto_count {
-        let nups = validate_proto(
+        let info = validate_proto(
             &mut cursor,
             version,
             types_version,
-            string_count,
+            &strings,
+            &proto_nups,
             proto_count,
             proto_index,
         )?;
-        proto_nups.push(nups);
+        proto_nups.push(info.nups);
+        proto_pure_closure.push(info.returns_pure_closure);
+        references_scene3d_globals |= info.references_scene3d_globals;
     }
 
     let main_id = cursor.read_count("main proto id", 0)?;
@@ -136,17 +166,28 @@ pub fn validate_bytecode(bytecode: &[u8]) -> Result<(), BytecodeValidationError>
         )));
     }
 
-    Ok(())
+    Ok(BytecodeModuleSummary {
+        main_returns_pure_closure: proto_pure_closure.get(main_id).copied().unwrap_or(false),
+        references_scene3d_globals,
+    })
 }
 
-fn validate_proto(
-    cursor: &mut Cursor<'_>,
+struct ValidatedProtoInfo {
+    nups: u8,
+    returns_pure_closure: bool,
+    references_scene3d_globals: bool,
+}
+
+fn validate_proto<'a>(
+    cursor: &mut Cursor<'a>,
     version: u8,
     types_version: u8,
-    string_count: usize,
+    strings: &[&'a [u8]],
+    proto_nups: &[u8],
     proto_count: usize,
     proto_index: usize,
-) -> Result<u8, BytecodeValidationError> {
+) -> Result<ValidatedProtoInfo, BytecodeValidationError> {
+    let string_count = strings.len();
     let max_stack_size = cursor.read_u8("proto maxstacksize")?;
     let num_params = cursor.read_u8("proto numparams")?;
     let nups = cursor.read_u8("proto nups")?;
@@ -207,7 +248,8 @@ fn validate_proto(
     for _ in 0..size_k {
         constants.push(validate_constant(
             cursor,
-            string_count,
+            strings,
+            proto_nups,
             proto_count,
             proto_index,
             size_k,
@@ -215,13 +257,18 @@ fn validate_proto(
         )?);
     }
 
-    validate_instruction_stream(&code, &constants)?;
+    let references_scene3d_globals = validate_instruction_stream(&code, &constants)?;
 
     let size_p = cursor.read_count("child proto count", 1)?;
+    let mut child_nups = Vec::with_capacity(size_p);
     for _ in 0..size_p {
         let fid = cursor.read_count("child proto id", 0)?;
         validate_prior_proto(fid, proto_count, proto_index, "child proto id")?;
+        child_nups.push(proto_nups.get(fid).copied().unwrap_or(u8::MAX));
     }
+
+    let returns_pure_closure =
+        is_pure_closure_return(&code, max_stack_size, &constants, &child_nups);
 
     cursor.read_var_u32("line defined")?;
     cursor.read_string_id(string_count, "debug name", false)?;
@@ -289,17 +336,23 @@ fn validate_proto(
         }
     }
 
-    Ok(nups)
+    Ok(ValidatedProtoInfo {
+        nups,
+        returns_pure_closure,
+        references_scene3d_globals,
+    })
 }
 
-fn validate_constant(
-    cursor: &mut Cursor<'_>,
-    string_count: usize,
+fn validate_constant<'a>(
+    cursor: &mut Cursor<'a>,
+    strings: &[&'a [u8]],
+    proto_nups: &[u8],
     proto_count: usize,
     proto_index: usize,
     size_k: usize,
-    previous_constants: &[ConstantKind],
-) -> Result<ConstantKind, BytecodeValidationError> {
+    previous_constants: &[ConstantKind<'a>],
+) -> Result<ConstantKind<'a>, BytecodeValidationError> {
+    let string_count = strings.len();
     let constant_tag = cursor.read_u8("constant tag")?;
     match constant_tag {
         tag::CONSTANT_NIL => Ok(ConstantKind::Nil),
@@ -316,8 +369,12 @@ fn validate_constant(
             Ok(ConstantKind::Vector)
         }
         tag::CONSTANT_STRING => {
-            cursor.read_string_id(string_count, "string constant", true)?;
-            Ok(ConstantKind::String)
+            let sid = cursor.read_string_id(string_count, "string constant", true)?;
+            let bytes = sid
+                .checked_sub(1)
+                .and_then(|idx| strings.get(idx).copied())
+                .unwrap_or_default();
+            Ok(ConstantKind::String(bytes))
         }
         tag::CONSTANT_IMPORT => {
             let id = cursor.read_u32("import constant")?;
@@ -368,7 +425,8 @@ fn validate_constant(
         tag::CONSTANT_CLOSURE => {
             let fid = cursor.read_count("closure proto id", 0)?;
             validate_prior_proto(fid, proto_count, proto_index, "closure proto id")?;
-            Ok(ConstantKind::Closure)
+            let nups = proto_nups.get(fid).copied().unwrap_or(u8::MAX);
+            Ok(ConstantKind::Closure(nups))
         }
         tag::CONSTANT_CLASS_SHAPE => Err(BytecodeValidationError::new(
             "class shape constants (user-defined classes) are not supported",
@@ -387,10 +445,56 @@ fn validate_constant(
     }
 }
 
+fn is_scene3d_exclusive_global(name: &[u8]) -> bool {
+    matches!(name, b"Quat" | b"Mesh3D")
+}
+
+fn is_pure_closure_return(
+    code: &[u32],
+    max_stack_size: u8,
+    constants: &[ConstantKind<'_>],
+    child_nups: &[u8],
+) -> bool {
+    let mut rest = code;
+    while let Some(&word) = rest.first() {
+        if matches!(insn_op(word), op::PREPVARARGS | op::NOP) {
+            let Some((_, after)) = rest.split_first() else {
+                return false;
+            };
+            rest = after;
+        } else {
+            break;
+        }
+    }
+    let [create_insn, ret_insn] = *rest else {
+        return false;
+    };
+    let target_reg = insn_a(create_insn);
+    if target_reg >= max_stack_size {
+        return false;
+    }
+    let creates_zero_upval_closure = match insn_op(create_insn) {
+        op::DUPCLOSURE => usize::try_from(insn_d(create_insn))
+            .ok()
+            .and_then(|idx| constants.get(idx))
+            .is_some_and(|kind| matches!(kind, ConstantKind::Closure(0))),
+        op::NEWCLOSURE => usize::try_from(insn_d(create_insn))
+            .ok()
+            .and_then(|idx| child_nups.get(idx))
+            .is_some_and(|&nups| nups == 0),
+        _ => false,
+    };
+    creates_zero_upval_closure
+        && insn_op(ret_insn) == op::RETURN
+        && insn_a(ret_insn) == target_reg
+        && insn_b(ret_insn) == 2
+}
+
 fn validate_instruction_stream(
     code: &[u32],
-    constants: &[ConstantKind],
-) -> Result<(), BytecodeValidationError> {
+    constants: &[ConstantKind<'_>],
+) -> Result<bool, BytecodeValidationError> {
+    let mut references_scene3d_globals = false;
     let mut rest = code;
     let mut pc = 0usize;
     while let Some(&word) = rest.first() {
@@ -429,6 +533,24 @@ fn validate_instruction_stream(
         {
             validate_string_constant_key(*aux as usize, constants)?;
         }
+        if opcode.number() == op::GETGLOBAL
+            && let [_, aux, ..] = instruction
+            && let Some(ConstantKind::String(name)) = constants.get(*aux as usize)
+            && is_scene3d_exclusive_global(name)
+        {
+            references_scene3d_globals = true;
+        }
+        if opcode.number() == op::GETIMPORT
+            && let [_, aux, ..] = instruction
+            && (*aux >> 30) >= 1
+        {
+            let root_key = ((*aux >> 20) & 1023) as usize;
+            if let Some(ConstantKind::String(name)) = constants.get(root_key)
+                && is_scene3d_exclusive_global(name)
+            {
+                references_scene3d_globals = true;
+            }
+        }
         if opcode.number() == op::FORGLOOP
             && let [_, aux, ..] = instruction
             && (*aux & 0x7fff_ff00) != 0
@@ -441,15 +563,15 @@ fn validate_instruction_stream(
         rest = after;
         pc = pc.saturating_add(op_len);
     }
-    Ok(())
+    Ok(references_scene3d_globals)
 }
 
 fn validate_string_constant_key(
     key: usize,
-    constants: &[ConstantKind],
+    constants: &[ConstantKind<'_>],
 ) -> Result<(), BytecodeValidationError> {
     validate_constant_index(key, constants.len(), "userdata direct-access key")?;
-    if constants.get(key) != Some(&ConstantKind::String) {
+    if !matches!(constants.get(key), Some(ConstantKind::String(_))) {
         return Err(BytecodeValidationError::new(format!(
             "userdata direct-access key constant {key} is not a string"
         )));
@@ -595,7 +717,7 @@ impl<'a> Cursor<'a> {
         string_count: usize,
         what: &str,
         nonzero: bool,
-    ) -> Result<(), BytecodeValidationError> {
+    ) -> Result<usize, BytecodeValidationError> {
         let string_id = self.read_count(what, 0)?;
         if string_id == 0 {
             if nonzero {
@@ -603,14 +725,14 @@ impl<'a> Cursor<'a> {
                     "{what} cannot be string id 0"
                 )));
             }
-            return Ok(());
+            return Ok(0);
         }
         if string_id > string_count {
             return Err(BytecodeValidationError::new(format!(
                 "{what} string id {string_id} out of bounds for {string_count} strings"
             )));
         }
-        Ok(())
+        Ok(string_id)
     }
 
     fn ensure_min_remaining(
@@ -643,11 +765,16 @@ impl<'a> Cursor<'a> {
         self.rest.get(..len).ok_or_else(|| self.eof(len, what))
     }
 
-    fn skip(&mut self, len: usize, what: &str) -> Result<(), BytecodeValidationError> {
-        let Some((_, rest)) = self.rest.split_at_checked(len) else {
+    fn take(&mut self, len: usize, what: &str) -> Result<&'a [u8], BytecodeValidationError> {
+        let Some((bytes, rest)) = self.rest.split_at_checked(len) else {
             return Err(self.eof(len, what));
         };
         self.rest = rest;
+        Ok(bytes)
+    }
+
+    fn skip(&mut self, len: usize, what: &str) -> Result<(), BytecodeValidationError> {
+        let _ = self.take(len, what)?;
         Ok(())
     }
 }

@@ -152,6 +152,18 @@ fn audio_cmd_bytes(cmd: &Scene3dAudioCommand) -> usize {
     cmd.path.len().saturating_add(32)
 }
 
+/// Static structural summary of an enveloped Luau script module, computed with
+/// zero Luau VM heap allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scene3dScriptModuleSummary {
+    /// True iff the module's main proto unconditionally constructs and returns
+    /// a zero-upvalue closure with no module-scope calls or global reads.
+    pub main_returns_pure_closure: bool,
+    /// True iff any proto in the module reads Scene3D-exclusive globals
+    /// (`Quat` or `Mesh3D`).
+    pub references_scene3d_globals: bool,
+}
+
 /// Shadow mode on `<scene3d>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -3314,27 +3326,68 @@ impl Scene3dTable {
     }
 
     /// Decodes either a `SignedContent`-enveloped script payload (including nonzero
-    /// envelope versions and signed envelopes) or raw Luau bytecode into raw Luau
-    /// bytecode for the Scene3D VM.
-    pub fn decode_script_bytecode(data: &[u8]) -> Vec<u8> {
+    /// envelope versions and signed envelopes) or raw Luau bytecode into a borrowed
+    /// slice of raw Luau bytecode without allocating a throwaway Luau VM.
+    pub fn decode_script_bytecode_slice(data: &[u8]) -> &[u8] {
         #[cfg(feature = "scripting-luau")]
         {
             if let Some(inner) = Self::parse_signed_content_envelope(data)
                 && luau_bindings::Scene3dVmState::can_load_bytecode(inner)
             {
-                return inner.to_vec();
+                return inner;
             }
             if luau_bindings::Scene3dVmState::can_load_bytecode(data) {
-                return data.to_vec();
+                return data;
             }
         }
         if let Some(inner) = Self::parse_signed_content_envelope(data)
             && !inner.is_empty()
             && (data[0] == 0 || (data[0] & 0x80 != 0))
         {
-            return inner.to_vec();
+            return inner;
         }
-        data.to_vec()
+        data
+    }
+
+    /// Decodes either a `SignedContent`-enveloped script payload (including nonzero
+    /// envelope versions and signed envelopes) or raw Luau bytecode into raw Luau
+    /// bytecode for the Scene3D VM.
+    pub fn decode_script_bytecode(data: &[u8]) -> Vec<u8> {
+        Self::decode_script_bytecode_slice(data).to_vec()
+    }
+
+    /// Structurally validates a `SignedContent`-enveloped Luau script payload and
+    /// returns its static module summary without allocating a Luau VM.
+    pub fn inspect_enveloped_script_bytecode(
+        payload: &[u8],
+    ) -> Result<Scene3dScriptModuleSummary, String> {
+        let Some(inner) = Self::parse_signed_content_envelope(payload) else {
+            return Err("invalid SignedContent envelope".to_owned());
+        };
+        #[cfg(feature = "scripting-luau")]
+        {
+            let max_bytes = crate::script::hardened_luau_limits().max_bytecode_bytes;
+            if inner.is_empty() {
+                return Err("empty Luau bytecode payload".to_owned());
+            }
+            if inner.len() > max_bytes {
+                return Err(format!(
+                    "bytecode size {} exceeds limit {max_bytes}",
+                    inner.len()
+                ));
+            }
+            let summary =
+                nux_luau_vm::validate_bytecode_summary(inner).map_err(|e| e.to_string())?;
+            Ok(Scene3dScriptModuleSummary {
+                main_returns_pure_closure: summary.main_returns_pure_closure,
+                references_scene3d_globals: summary.references_scene3d_globals,
+            })
+        }
+        #[cfg(not(feature = "scripting-luau"))]
+        {
+            let _ = inner;
+            Err("Luau scripting disabled".to_owned())
+        }
     }
 
     /// Strictly validates a `SignedContent`-enveloped script payload (as passed to
@@ -3362,8 +3415,8 @@ impl Scene3dTable {
     pub fn validate_scene3d_module(name: &str, bytecode: &[u8]) -> bool {
         #[cfg(feature = "scripting-luau")]
         {
-            let decoded = Self::decode_script_bytecode(bytecode);
-            luau_bindings::Scene3dVmState::validate_module(name, &decoded)
+            let decoded = Self::decode_script_bytecode_slice(bytecode);
+            luau_bindings::Scene3dVmState::validate_module(name, decoded)
         }
         #[cfg(not(feature = "scripting-luau"))]
         {
@@ -17152,5 +17205,224 @@ mod tests {
                 "replaced Material3D #30 ('old') must still detach"
             );
         }
+    }
+
+    #[test]
+    fn glb_bakes_once_across_validated_registration_multiple_scenes_and_skips_2d_scenes() {
+        use crate::model3d::{
+            PROP_MODEL3D_ASSET_ID, TYPE_MODEL3D, glb_bake_count, reset_glb_bake_count,
+        };
+        use crate::player::{EngineFile, EngineStepInput};
+
+        let glb = minimal_test_glb();
+        let mut file = EngineFile::new_empty(400.0, 400.0).expect("empty file");
+        reset_glb_bake_count();
+
+        // Invalid bytes fail validation cleanly and mutate nothing.
+        assert!(file.register_model3d_validated("bad.glb", b"not-a-glb".to_vec()).is_err());
+        assert!(!file.has_model3d("bad.glb"));
+
+        // Validated registration parses & bakes the GLB once.
+        reset_glb_bake_count();
+        let (asset_id, is_new) = file
+            .register_model3d_validated("hero.glb", glb.clone())
+            .expect("register hero.glb");
+        assert!(is_new);
+        assert_eq!(
+            glb_bake_count(),
+            1,
+            "register_model3d_validated must bake GLB exactly once"
+        );
+
+        // Re-registering identical bytes reuses the cached bake without re-baking.
+        let (same_id, is_new_again) = file
+            .register_model3d_validated("hero.glb", glb.clone())
+            .expect("re-register identical hero.glb");
+        assert_eq!(same_id, asset_id);
+        assert!(!is_new_again);
+        assert_eq!(
+            glb_bake_count(),
+            1,
+            "re-registering identical GLB bytes must reuse cached bake"
+        );
+
+        // Scene 1: pure 2D scene with no <model3d> or <scene3d> skips model sync entirely.
+        let mut player_2d = file.instantiate(0).expect("2d scene");
+        let _ = player_2d.step(&EngineStepInput::default()).expect("2d step");
+        assert!(
+            player_2d.scene.models.registered_asset(asset_id).is_none(),
+            "2D-only scene must skip syncing GLB models"
+        );
+        assert_eq!(glb_bake_count(), 1);
+
+        // Scene 2: mounts <model3d> via NXCB after instantiate -> lazily syncs cached Arc<BakedModel3d>.
+        let mut model3d_batch = NxcbBuilder::new();
+        model3d_batch.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        model3d_batch.create(2, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None);
+        model3d_batch.set_asset(ObjectRef::Id(2), PROP_MODEL3D_ASSET_ID, "hero.glb");
+        let model3d_nxcb = model3d_batch.finish();
+
+        let mut player_model = file.instantiate(0).expect("model3d scene");
+        player_model
+            .apply_command_buffer(&model3d_nxcb)
+            .expect("apply model3d");
+        let _ = player_model
+            .step(&EngineStepInput::default())
+            .expect("model3d step");
+        let reg_a = player_model
+            .scene
+            .models
+            .registered_asset(asset_id)
+            .expect("model3d scene synced asset")
+            .clone();
+
+        // Scene 3: mounts <scene3d> that spawns hero.glb -> shares exact same Arc<Model> & Arc<BakedScene>.
+        let luau = r#"
+            return function(scene)
+                return {
+                    init = function(self)
+                        local m = scene:model("hero.glb")
+                        assert(m ~= nil, "hero.glb must be available in Scene3D")
+                        scene:spawn(m)
+                        scene:emit("mounted", 1)
+                    end,
+                }
+            end
+        "#;
+        let mut enveloped = vec![0u8];
+        enveloped.extend_from_slice(&compile_luau(luau));
+        let (script_id, _) = file.register_script("s3d.luau", enveloped);
+
+        let mut player_s3d = file.instantiate(0).expect("scene3d scene");
+        player_s3d
+            .apply_command_buffer(&build_scene3d_box_batch(script_id, false))
+            .expect("apply scene3d");
+        let step_out = player_s3d
+            .step(&EngineStepInput::default())
+            .expect("scene3d step");
+        assert!(
+            step_out.script_events.iter().any(|e| e.name == "mounted"),
+            "Scene3D controller must see lazily synced cached GLB on init"
+        );
+        let reg_b = player_s3d
+            .scene
+            .models
+            .registered_asset(asset_id)
+            .expect("scene3d scene synced asset")
+            .clone();
+
+        // Scene 4: second <model3d> scene (simulating a subscene / sibling screen).
+        let mut player_sub = file.instantiate(0).expect("subscene");
+        player_sub
+            .apply_command_buffer(&model3d_nxcb)
+            .expect("apply subscene");
+        let reg_c = player_sub
+            .scene
+            .models
+            .registered_asset(asset_id)
+            .expect("subscene synced asset")
+            .clone();
+
+        assert_eq!(
+            glb_bake_count(),
+            1,
+            "GLB baking must execute exactly once across registration + multiple scenes/subscenes"
+        );
+        assert!(std::sync::Arc::ptr_eq(&reg_a.model, &reg_b.model));
+        assert!(std::sync::Arc::ptr_eq(&reg_a.baked, &reg_b.baked));
+        assert!(std::sync::Arc::ptr_eq(&reg_a.baked_bytes, &reg_b.baked_bytes));
+        assert!(std::sync::Arc::ptr_eq(&reg_a.baked, &reg_c.baked));
+    }
+
+    #[test]
+    fn scene3d_script_loading_avoids_throwaway_probe_vms_while_preserving_refusals() {
+        use luau_bindings::{reset_scene3d_vm_boot_counts, scene3d_vm_boot_counts};
+
+        let pure_s3d = compile_luau(
+            r#"
+            return function(scene)
+                local e = scene:spawn(Mesh3D.box(1, 1, 1))
+                return {
+                    init = function(self)
+                        e:setPosition(0, 1, 0)
+                        scene:emit("ready", true)
+                    end,
+                }
+            end
+            "#,
+        );
+        let mut pure_enveloped = vec![0u8];
+        pure_enveloped.extend_from_slice(&pure_s3d);
+
+        reset_scene3d_vm_boot_counts();
+        let summary = Scene3dTable::inspect_enveloped_script_bytecode(&pure_enveloped)
+            .expect("pure Scene3D summary");
+        assert!(summary.main_returns_pure_closure);
+        assert!(summary.references_scene3d_globals);
+        assert!(Scene3dTable::validate_scene3d_enveloped_module(
+            "pure.luau",
+            &pure_enveloped
+        ));
+        assert!(crate::script::ScriptTable::validate_bytecode(&pure_enveloped));
+        assert_eq!(
+            Scene3dTable::decode_script_bytecode(&pure_enveloped),
+            pure_s3d
+        );
+        assert_eq!(
+            scene3d_vm_boot_counts(),
+            (0, 0),
+            "inspect/validate/decode for pure-closure Scene3D script must boot zero throwaway VMs"
+        );
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        scene.register_script_bytecode(1, "pure.luau", pure_enveloped);
+        scene
+            .apply_command_buffer(&build_scene3d_box_batch(1, false))
+            .expect("apply");
+        let rep = scene.step(0.0);
+        assert!(rep.script_events.iter().any(|e| e.name == "ready"));
+        assert_eq!(
+            scene3d_vm_boot_counts(),
+            (0, 1),
+            "mounting one pure-closure Scene3D node must boot exactly 1 Luau VM total"
+        );
+
+        // Invalid bytecode & truncated signed envelopes fail with zero VM boots.
+        reset_scene3d_vm_boot_counts();
+        assert!(Scene3dTable::inspect_enveloped_script_bytecode(&[]).is_err());
+        assert!(Scene3dTable::inspect_enveloped_script_bytecode(&[0, 0xff, 0xfe]).is_err());
+        assert!(Scene3dTable::inspect_enveloped_script_bytecode(&[0x80, 0x01, 0x02]).is_err());
+        assert!(!Scene3dTable::validate_scene3d_enveloped_module(
+            "bad.luau",
+            &[0, 0xff, 0xfe]
+        ));
+        assert!(!crate::script::ScriptTable::validate_bytecode(&[0, 0xff, 0xfe]));
+        assert_eq!(
+            scene3d_vm_boot_counts(),
+            (0, 0),
+            "invalid bytecode refusals must require zero Luau VM boots"
+        );
+
+        // Non-trivial module-scope code (e.g. `Quat` at module scope or throwing module)
+        // still validates/rejects faithfully.
+        let throwing = compile_luau(r#"local _ = Quat; error("module boom")"#);
+        let mut throwing_env = vec![0u8];
+        throwing_env.extend_from_slice(&throwing);
+        let throwing_summary =
+            Scene3dTable::inspect_enveloped_script_bytecode(&throwing_env).expect("parses");
+        assert!(!throwing_summary.main_returns_pure_closure);
+        assert!(throwing_summary.references_scene3d_globals);
+        assert!(!Scene3dTable::validate_scene3d_enveloped_module(
+            "throw.luau",
+            &throwing_env
+        ));
+
+        let canvas_table = compile_luau(r#"return { draw = function() end }"#);
+        let mut canvas_table_env = vec![0u8];
+        canvas_table_env.extend_from_slice(&canvas_table);
+        assert!(!Scene3dTable::validate_scene3d_enveloped_module(
+            "canvas_tbl.luau",
+            &canvas_table_env
+        ));
     }
 }

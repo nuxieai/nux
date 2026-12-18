@@ -67,8 +67,8 @@ pub use input::{InputTable, PointerOutcome, PressedLook, TextInputEntry};
 pub use layout::{CursorStyle, LayoutRect, LayoutSolveStats, LayoutTable, LeavingLayoutState};
 pub use media::{ImageFit, MediaTable};
 pub use model3d::{
-    Model3dAdvanceStats, Model3dEntry, Model3dEnvironmentPreset, Model3dTable, Model3dToneMapping,
-    RegisteredModel3dAsset,
+    BakedModel3d, Model3dAdvanceStats, Model3dEntry, Model3dEnvironmentPreset, Model3dTable,
+    Model3dToneMapping, RegisteredModel3dAsset,
 };
 pub use motion::{
     ActiveStateMachineState, FOLLOW_AXIS_PRESENTATION, InterpolatorDef, LoopMode,
@@ -103,7 +103,8 @@ pub use scene::{
 };
 pub use scene3d::{
     Scene3dAdvanceStats, Scene3dAudioCommand, Scene3dEntry, Scene3dReduceMotionPolicy,
-    Scene3dShadowMode, Scene3dTable, ScriptEventPayload, ScriptEventReport,
+    Scene3dScriptModuleSummary, Scene3dShadowMode, Scene3dTable, ScriptEventPayload,
+    ScriptEventReport,
 };
 pub use script::{
     DEFAULT_SCRIPT_STEP_BUDGET, ExternalScriptBackend, ExternalScriptInstance, ScriptAdvanceStats,

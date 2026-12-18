@@ -429,6 +429,7 @@ pub struct EngineScriptHost {
     pixel_ratio: std::cell::Cell<f32>,
     shaders: HashMap<String, (Vec<u8>, Option<GpuCanvasShaderProvenance>)>,
     programs: HashMap<String, nux_scripting::vm::ScriptProgram>,
+    pending_scripts: HashMap<String, Vec<u8>>,
 }
 
 impl EngineScriptHost {
@@ -438,7 +439,13 @@ impl EngineScriptHost {
             pixel_ratio: std::cell::Cell::new(1.0),
             shaders: HashMap::new(),
             programs: HashMap::new(),
+            pending_scripts: HashMap::new(),
         }
+    }
+
+    /// Returns `true` when the `<canvas>` `ScriptVm` has been initialized.
+    pub fn has_canvas_vm(&self) -> bool {
+        self.vm.is_some()
     }
 
     /// Return the current display pixel ratio reported by `context:pixelRatio()`.
@@ -485,16 +492,7 @@ impl EngineScriptHost {
         Ok(())
     }
 
-    /// Lazily initialize the `ScriptVm`, replay registered shaders with their
-    /// exact per-name provenance, compile/validate the protocol script module,
-    /// and store its generator program under `name`.
-    /// Fails without mutating `self.programs` or `self.shaders` if bytecode is invalid.
-    pub fn register_script(
-        &mut self,
-        name: &str,
-        bytes: &[u8],
-        factory: &mut dyn Factory,
-    ) -> std::result::Result<(), ScriptError> {
+    fn ensure_vm(&mut self, factory: &mut dyn Factory) -> std::result::Result<(), ScriptError> {
         if self.vm.is_none() {
             let vm = ScriptVm::new_with_execution_limits(ScriptExecutionLimits::new())
                 .map_err(|e| ScriptError::new(e.to_string()))?;
@@ -505,25 +503,93 @@ impl EngineScriptHost {
             }
             self.vm = Some(Rc::new(vm));
         }
+        Ok(())
+    }
+
+    fn compile_pending_script(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        factory: &mut dyn Factory,
+    ) -> std::result::Result<nux_scripting::vm::ScriptProgram, ScriptError> {
+        self.ensure_vm(factory)?;
+        let vm = self
+            .vm
+            .as_ref()
+            .ok_or_else(|| ScriptError::new("script VM unavailable"))?;
+        let program = vm.register_protocol_script_with_factory(name, bytes, factory)?;
+        self.pending_scripts.remove(name);
+        self.programs.insert(name.to_owned(), program.clone());
+        Ok(program)
+    }
+
+    /// Validate a `SignedContent`-enveloped script module and register it under `name`.
+    ///
+    /// Uses zero-VM structural bytecode inspection to reject invalid envelopes/bytecode
+    /// immediately and to avoid booting the `<canvas>` `ScriptVm` for `<scene3d>`
+    /// controllers or pure factory-closure modules until a `<canvas>` node actually
+    /// instantiates them. Fails without mutating `self.programs`, `self.pending_scripts`,
+    /// or `self.shaders` if validation fails.
+    pub fn register_script(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        factory: &mut dyn Factory,
+    ) -> std::result::Result<(), ScriptError> {
+        let summary = nux_engine::scene3d::Scene3dTable::inspect_enveloped_script_bytecode(bytes)
+            .map_err(|e| ScriptError::new(format!("ScriptAsset '{name}': {e}")))?;
+
+        // 1. Pure factory closure (`return function(...) ... end`):
+        //    Module scope has zero global accesses or side effects and unconditionally
+        //    returns a function. Avoid eagerly booting the `<canvas>` ScriptVm:
+        //    - If the chunk references Scene3D-exclusive globals (`Quat` / `Mesh3D`),
+        //      it belongs exclusively to `Scene3dTable`.
+        //    - Otherwise keep bytes pending and compile into the `<canvas>` ScriptVm
+        //      lazily only if a `<canvas>` node instantiates it.
+        if summary.main_returns_pure_closure {
+            self.programs.remove(name);
+            if summary.references_scene3d_globals {
+                self.pending_scripts.remove(name);
+            } else {
+                self.pending_scripts.insert(name.to_owned(), bytes.to_vec());
+            }
+            return Ok(());
+        }
+
+        // 2. Non-trivial module scope referencing Scene3D-exclusive globals
+        //    (`Quat` / `Mesh3D`): validate directly as a Scene3D module without
+        //    booting a `<canvas>` ScriptVm that would fail on missing 3D globals.
+        if summary.references_scene3d_globals {
+            if nux_engine::scene3d::Scene3dTable::validate_scene3d_enveloped_module(name, bytes) {
+                self.programs.remove(name);
+                self.pending_scripts.remove(name);
+                return Ok(());
+            }
+            return Err(ScriptError::new(format!(
+                "ScriptAsset '{name}': invalid Scene3D controller module"
+            )));
+        }
+
+        // 3. Non-trivial module scope without Scene3D-exclusive globals:
+        //    register in `<canvas>` ScriptVm, falling back to Scene3D module
+        //    validation only for Scene3D handler tables (which return a table
+        //    without `draw` rather than a `<canvas>` factory function).
+        self.ensure_vm(factory)?;
         let vm = self
             .vm
             .as_ref()
             .ok_or_else(|| ScriptError::new("script VM unavailable"))?;
         match vm.register_protocol_script_with_factory(name, bytes, factory) {
             Ok(program) => {
+                self.pending_scripts.remove(name);
                 self.programs.insert(name.to_owned(), program);
                 Ok(())
             }
             Err(err) => {
-                // `<scene3d>` controllers execute in `nux-engine`'s dedicated
-                // `Scene3dTable` VM with `Vec3`/`Quat`/`Mat4`/`Mesh3D` globals
-                // that the `<canvas>` protocol VM intentionally omits. Only
-                // accept a failed protocol registration when the module actually
-                // executes cleanly as a Scene3D controller (so broken `<canvas>`
-                // scripts still surface their registration error immediately).
                 if nux_engine::scene3d::Scene3dTable::validate_scene3d_enveloped_module(name, bytes)
                 {
                     self.programs.remove(name);
+                    self.pending_scripts.remove(name);
                     Ok(())
                 } else {
                     Err(err)
@@ -579,15 +645,38 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
     ) -> std::result::Result<Box<dyn nux_engine::ExternalScriptInstance>, nux_engine::ScriptError>
     {
         let (vm, program) = {
-            let host = self.host.borrow();
-            host.set_pixel_ratio(pixel_ratio);
-            let vm = host.vm.as_ref().map(Rc::clone).ok_or_else(|| {
-                nux_engine::ScriptError::VmInit("script VM not initialized".into())
-            })?;
-            let program = host.programs.get(name).cloned().ok_or_else(|| {
-                nux_engine::ScriptError::Runtime(format!("missing registered script '{name}'"))
-            })?;
-            (vm, program)
+            let existing = {
+                let host = self.host.borrow();
+                host.set_pixel_ratio(pixel_ratio);
+                match (host.vm.as_ref(), host.programs.get(name)) {
+                    (Some(vm), Some(program)) => Some((Rc::clone(vm), program.clone())),
+                    _ => None,
+                }
+            };
+            if let Some(pair) = existing {
+                pair
+            } else {
+                let pending = self.host.borrow().pending_scripts.get(name).cloned();
+                let Some(pending_bytes) = pending else {
+                    return Err(nux_engine::ScriptError::Runtime(format!(
+                        "missing registered script '{name}'"
+                    )));
+                };
+                let persistent = self.factory.borrow().persistent_context();
+                let mut host = self.host.borrow_mut();
+                host.set_pixel_ratio(pixel_ratio);
+                let program = if let Some(mut ctx) = persistent {
+                    host.compile_pending_script(name, &pending_bytes, &mut ctx)
+                } else {
+                    let mut factory = self.factory.borrow_mut();
+                    host.compile_pending_script(name, &pending_bytes, factory.as_mut())
+                }
+                .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))?;
+                let vm = host.vm.as_ref().map(Rc::clone).ok_or_else(|| {
+                    nux_engine::ScriptError::VmInit("script VM not initialized".into())
+                })?;
+                (vm, program)
+            }
         };
         let mut script_host = nux_runtime::NoopScriptHost;
         // Release `self.factory` before invoking Luau so nested `Input<Component>`
@@ -1049,6 +1138,11 @@ impl EngineScriptArtboard {
         }
         for batch in &template.init_batches {
             let _ = scene.apply_command_buffer(batch);
+        }
+        if (!scene.models.is_empty() || !scene.scene3d.is_empty())
+            && let Some(init) = scene_init.as_ref()
+        {
+            init(&mut scene);
         }
         scene.advance(0.0);
         scene.refresh_layout();
