@@ -32,6 +32,7 @@ impl StreamBuilder {
             begin,
             end: self.bytes.len() as u32,
             starts_frame: false,
+            preserve_contents: false,
         });
     }
     fn schedule(&self) -> CanvasSchedule {
@@ -52,6 +53,7 @@ impl StreamBuilder {
             begin,
             end: self.bytes.len() as u32,
             starts_frame: false,
+            preserve_contents: false,
         });
     }
 }
@@ -244,6 +246,7 @@ fn unwritten_id_adds_no_edge() {
         begin,
         end: b.bytes.len() as u32,
         starts_frame: false,
+        preserve_contents: false,
     });
     b.canvas_range(2, &[]);
     let s = b.schedule();
@@ -277,6 +280,7 @@ fn image_mesh_creates_edges() {
         begin,
         end: b.bytes.len() as u32,
         starts_frame: false,
+        preserve_contents: false,
     });
     b.canvas_range(1, &[]);
     assert_eq!(b.schedule().order, [1, 2]);

@@ -85,6 +85,23 @@ pub trait DeferredCanvasHost {
         clear_color: ColorInt,
     ) -> Option<Box<dyn Renderer>>;
     fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle);
+
+    /// Returns `true` when this host preserves target pixels across
+    /// [`Self::resume_canvas_content`] and executes [`Self::flush_interleaved_ore`]
+    /// in chronological recording order.
+    fn supports_interleaved_ore(&self) -> bool {
+        false
+    }
+
+    /// Re-opens `canvas` for 2D vector drawing while preserving its existing
+    /// pixels (`LoadAction::preserveRenderTarget`).
+    fn resume_canvas_content(&mut self, _canvas: RenderCanvasHandle) -> Option<Box<dyn Renderer>> {
+        None
+    }
+
+    /// Marks an interleaved ORE synchronization boundary so subsequent canvas
+    /// or screen draws sample ORE outputs written before this call.
+    fn flush_interleaved_ore(&mut self) {}
 }
 
 #[cfg(test)]

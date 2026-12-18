@@ -3,7 +3,7 @@ use super::{
     canvas_schedule::{live_segments, schedule_canvases},
     deferred_cmd::replay_render_commands_with_optional_factory,
     deferred_session::{DeferredSegment, DeferredSession, SegmentTarget},
-    gpu_census::{take_gpu_census, GpuCensus},
+    gpu_census::{GpuCensus, take_gpu_census},
     render_handle::{CANVAS_HANDLE_FLAG, CANVAS_HANDLE_MASK, INVALID_RENDER_HANDLE},
     render_replay::*,
 };
@@ -12,7 +12,7 @@ use nux_ore_metal::context::{RenderTargetInfo, ReplayCaps};
 use nux_ore_metal::gpu_resource::AnyResourceHandle;
 use nux_ore_metal::ore_cmd::{
     ore_command_buffer::OreCommandReader,
-    ore_commands::{packTargetSize, CommandType, DestroyResourcePOD},
+    ore_commands::{CommandType, DestroyResourcePOD, packTargetSize},
 };
 use nux_render_api::*;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
@@ -56,6 +56,15 @@ pub trait DeferredFrameSink {
         _clear_color: u32,
     ) -> Option<RendererOwner> {
         None
+    }
+    /// Re-opens `canvas` preserving its existing pixels (`LoadAction::preserveRenderTarget`).
+    /// Sinks that support offscreen preserve-resume override this to pass
+    /// `mode.preserve_render_target = true` to `begin_frame_with_mode`.
+    fn begin_canvas_content_preserving(
+        &mut self,
+        canvas: RenderCanvasHandle,
+    ) -> Option<RendererOwner> {
+        self.begin_canvas_content(canvas, 0)
     }
     fn end_canvas_content(&mut self) {}
     /// HostFrameSink's open frame command buffer and retirement serials.
@@ -236,6 +245,7 @@ impl DeferredReplayer {
         let content_canvas = RefCell::new(content_canvas);
         let open_content = RefCell::new((INVALID_RENDER_HANDLE, None::<RendererOwner>));
         let open_saves = Rc::new(RefCell::new(HashMap::new()));
+        let preserve_next_canvas = std::cell::Cell::new(false);
         let mut hooks = ReplayHooks {
             filter: ReplayFilter::Resources,
             prep_image: Some(Box::new(|image| {
@@ -254,8 +264,14 @@ impl DeferredReplayer {
                 if id == open.0 {
                     return open.1.clone();
                 }
-                open.1 = resolve_canvas(id, &content_canvas, &sink)
-                    .and_then(|canvas| sink.borrow_mut().begin_canvas_content(canvas, clear_color));
+                let preserve = preserve_next_canvas.get();
+                open.1 = resolve_canvas(id, &content_canvas, &sink).and_then(|canvas| {
+                    if preserve {
+                        sink.borrow_mut().begin_canvas_content_preserving(canvas)
+                    } else {
+                        sink.borrow_mut().begin_canvas_content(canvas, clear_color)
+                    }
+                });
                 open.0 = id;
                 open.1.clone()
             })),
@@ -270,100 +286,224 @@ impl DeferredReplayer {
             &mut hooks,
         );
         hooks.filter = ReplayFilter::Draws;
-        let live = live_segments(segments);
-        let mut screens = Vec::new();
-        let mut canvas_ranges: HashMap<u64, Vec<&DeferredSegment>> = HashMap::new();
-        for segment in &live {
-            if segment.target == SegmentTarget::Screen {
-                screens.push(segment);
-            } else {
-                canvas_ranges
-                    .entry(segment.target_id)
-                    .or_default()
-                    .push(segment);
+        let has_interleaved = segments
+            .iter()
+            .any(|s| s.target == SegmentTarget::Ore || s.preserve_contents);
+        if has_interleaved {
+            let mut ore_cursor = 0usize;
+            let mut open_screens: HashMap<u64, Option<RendererOwner>> = HashMap::new();
+            let empty_canvas_bracket_bytes =
+                2 + super::render_commands::payload_size_of(
+                    super::render_commands::RenderCmd::CanvasContentBegin,
+                ) + super::render_commands::payload_size_of(
+                    super::render_commands::RenderCmd::CanvasContentEnd,
+                );
+            for segment in segments {
+                match segment.target {
+                    SegmentTarget::Canvas => {
+                        let preserve = segment.preserve_contents || !segment.starts_frame;
+                        if preserve
+                            && (segment.end.saturating_sub(segment.begin) as usize)
+                                == empty_canvas_bracket_bytes
+                        {
+                            continue;
+                        }
+                        preserve_next_canvas.set(preserve);
+                        replay_render_commands(
+                            &mut factory,
+                            None,
+                            &commands[segment.begin as usize..segment.end as usize],
+                            blobs,
+                            &mut self.table,
+                            &mut hooks,
+                        );
+                        preserve_next_canvas.set(false);
+                        let content_renderer = open_content.borrow().1.clone();
+                        if let Some(renderer) = content_renderer {
+                            let id =
+                                (&**renderer.borrow() as *const dyn Renderer as *const ()) as usize;
+                            sink.borrow_mut().end_canvas_content();
+                            open_saves.borrow_mut().remove(&id);
+                        }
+                        *open_content.borrow_mut() = (INVALID_RENDER_HANDLE, None);
+                    }
+                    SegmentTarget::Ore => {
+                        let end = (segment.end as usize).min(ore_commands.len());
+                        if end > ore_cursor {
+                            replay_ore_slice(
+                                &sink,
+                                &ore_commands[ore_cursor..end],
+                                ore_blobs,
+                                &mut self.ore,
+                                &self.table,
+                                ore_reals,
+                                &content_canvas,
+                                &canvas_image,
+                                ore_caps,
+                            );
+                            ore_cursor = end;
+                        }
+                    }
+                    SegmentTarget::Screen => {
+                        let screen = open_screens
+                            .entry(segment.target_id)
+                            .or_insert_with(|| {
+                                sink.borrow_mut().begin_screen_frame(segment.target_id)
+                            })
+                            .clone();
+                        if screen.is_some() && ore_cursor < ore_commands.len() {
+                            replay_ore_slice(
+                                &sink,
+                                &ore_commands[ore_cursor..],
+                                ore_blobs,
+                                &mut self.ore,
+                                &self.table,
+                                ore_reals,
+                                &content_canvas,
+                                &canvas_image,
+                                ore_caps,
+                            );
+                            ore_cursor = ore_commands.len();
+                        }
+                        if let Some(screen) = screen {
+                            replay_render_commands(
+                                &mut factory,
+                                Some(screen.borrow_mut().as_mut()),
+                                &commands[segment.begin as usize..segment.end as usize],
+                                blobs,
+                                &mut self.table,
+                                &mut hooks,
+                            );
+                        } else {
+                            replay_render_commands(
+                                &mut factory,
+                                None,
+                                &commands[segment.begin as usize..segment.end as usize],
+                                blobs,
+                                &mut self.table,
+                                &mut hooks,
+                            );
+                        }
+                    }
+                }
             }
-        }
-        let schedule = schedule_canvases(commands, &live);
-        if schedule.had_cycle {
-            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120 == 0 {
-                eprintln!(
-                    "rive deferred: canvas sample cycle, the back edge samples the previous frame"
+            if ore_cursor < ore_commands.len() {
+                if open_screens.is_empty() {
+                    let target = sink.borrow_mut().default_screen_target();
+                    let _ = open_screens
+                        .entry(target)
+                        .or_insert_with(|| sink.borrow_mut().begin_screen_frame(target));
+                }
+                replay_ore_slice(
+                    &sink,
+                    &ore_commands[ore_cursor..],
+                    ore_blobs,
+                    &mut self.ore,
+                    &self.table,
+                    ore_reals,
+                    &content_canvas,
+                    &canvas_image,
+                    ore_caps,
                 );
             }
-        }
-        for canvas_id in schedule.order {
-            for segment in &canvas_ranges[&canvas_id] {
-                replay_render_commands(
-                    &mut factory,
-                    None,
-                    &commands[segment.begin as usize..segment.end as usize],
-                    blobs,
-                    &mut self.table,
-                    &mut hooks,
+            self.ore.releaseFrameTargets();
+        } else {
+            let live = live_segments(segments);
+            let mut screens = Vec::new();
+            let mut canvas_ranges: HashMap<u64, Vec<&DeferredSegment>> = HashMap::new();
+            for segment in &live {
+                if segment.target == SegmentTarget::Screen {
+                    screens.push(segment);
+                } else {
+                    canvas_ranges
+                        .entry(segment.target_id)
+                        .or_default()
+                        .push(segment);
+                }
+            }
+            let schedule = schedule_canvases(commands, &live);
+            if schedule.had_cycle {
+                static COUNT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120 == 0 {
+                    eprintln!(
+                        "rive deferred: canvas sample cycle, the back edge samples the previous frame"
+                    );
+                }
+            }
+            for canvas_id in schedule.order {
+                for segment in &canvas_ranges[&canvas_id] {
+                    replay_render_commands(
+                        &mut factory,
+                        None,
+                        &commands[segment.begin as usize..segment.end as usize],
+                        blobs,
+                        &mut self.table,
+                        &mut hooks,
+                    );
+                }
+                let content_renderer = open_content.borrow().1.clone();
+                if let Some(renderer) = content_renderer {
+                    let id = (&**renderer.borrow() as *const dyn Renderer as *const ()) as usize;
+                    sink.borrow_mut().end_canvas_content();
+                    open_saves.borrow_mut().remove(&id);
+                }
+                *open_content.borrow_mut() = (INVALID_RENDER_HANDLE, None);
+            }
+            let mut ore_replayed = false;
+            let mut open_screens: HashMap<u64, Option<RendererOwner>> = HashMap::new();
+            for segment in screens {
+                let screen = open_screen_and_ore(
+                    segment.target_id,
+                    &sink,
+                    &mut open_screens,
+                    &mut ore_replayed,
+                    ore_commands,
+                    ore_blobs,
+                    &mut self.ore,
+                    &self.table,
+                    ore_reals,
+                    &content_canvas,
+                    &canvas_image,
+                    ore_caps,
+                );
+                if let Some(screen) = screen {
+                    replay_render_commands(
+                        &mut factory,
+                        Some(screen.borrow_mut().as_mut()),
+                        &commands[segment.begin as usize..segment.end as usize],
+                        blobs,
+                        &mut self.table,
+                        &mut hooks,
+                    );
+                } else {
+                    replay_render_commands(
+                        &mut factory,
+                        None,
+                        &commands[segment.begin as usize..segment.end as usize],
+                        blobs,
+                        &mut self.table,
+                        &mut hooks,
+                    );
+                }
+            }
+            if open_screens.is_empty() && (!ore_commands.is_empty() || !canvas_ranges.is_empty()) {
+                let target = sink.borrow_mut().default_screen_target();
+                open_screen_and_ore(
+                    target,
+                    &sink,
+                    &mut open_screens,
+                    &mut ore_replayed,
+                    ore_commands,
+                    ore_blobs,
+                    &mut self.ore,
+                    &self.table,
+                    ore_reals,
+                    &content_canvas,
+                    &canvas_image,
+                    ore_caps,
                 );
             }
-            let content_renderer = open_content.borrow().1.clone();
-            if let Some(renderer) = content_renderer {
-                let id = (&**renderer.borrow() as *const dyn Renderer as *const ()) as usize;
-                sink.borrow_mut().end_canvas_content();
-                open_saves.borrow_mut().remove(&id);
-            }
-            *open_content.borrow_mut() = (INVALID_RENDER_HANDLE, None);
-        }
-        let mut ore_replayed = false;
-        let mut open_screens: HashMap<u64, Option<RendererOwner>> = HashMap::new();
-        for segment in screens {
-            let screen = open_screen_and_ore(
-                segment.target_id,
-                &sink,
-                &mut open_screens,
-                &mut ore_replayed,
-                ore_commands,
-                ore_blobs,
-                &mut self.ore,
-                &self.table,
-                ore_reals,
-                &content_canvas,
-                &canvas_image,
-                ore_caps,
-            );
-            if let Some(screen) = screen {
-                replay_render_commands(
-                    &mut factory,
-                    Some(screen.borrow_mut().as_mut()),
-                    &commands[segment.begin as usize..segment.end as usize],
-                    blobs,
-                    &mut self.table,
-                    &mut hooks,
-                );
-            } else {
-                replay_render_commands(
-                    &mut factory,
-                    None,
-                    &commands[segment.begin as usize..segment.end as usize],
-                    blobs,
-                    &mut self.table,
-                    &mut hooks,
-                );
-            }
-        }
-        if open_screens.is_empty() && (!ore_commands.is_empty() || !canvas_ranges.is_empty()) {
-            let target = sink.borrow_mut().default_screen_target();
-            open_screen_and_ore(
-                target,
-                &sink,
-                &mut open_screens,
-                &mut ore_replayed,
-                ore_commands,
-                ore_blobs,
-                &mut self.ore,
-                &self.table,
-                ore_reals,
-                &content_canvas,
-                &canvas_image,
-                ore_caps,
-            );
         }
         hooks.filter = ReplayFilter::Destroys;
         replay_render_commands(
@@ -398,6 +538,68 @@ fn resolve_canvas(
     }
     let backed = canvas.borrow().is_backed();
     backed.then_some(canvas)
+}
+
+fn replay_ore_slice(
+    sink: &RefCell<&mut dyn DeferredFrameSink>,
+    commands: &[u8],
+    blobs: &[u8],
+    ore: &mut OreResident,
+    table: &ResourceTable,
+    reals: &[AnyResourceHandle],
+    content_canvas: &RefCell<&mut dyn FnMut(u32) -> Option<RenderCanvasHandle>>,
+    canvas_image: &RefCell<&mut dyn FnMut(u32) -> Option<Rc<dyn RenderImage>>>,
+    ore_caps: &ReplayCaps,
+) {
+    if commands.is_empty() {
+        return;
+    }
+    let real = sink.borrow_mut().ore_context();
+    if let Some(real) = real {
+        if ore_caps.featuresKnown && !ore_caps.matchesReplayDevice(&*real.borrow()) {
+            eprintln!(
+                "rive deferred: TRIPWIRE replay device disagrees with the declared ReplayCaps"
+            );
+            debug_assert!(false, "replay device does not match declared caps");
+        }
+        sink.borrow_mut().begin_ore_frame();
+        real.borrow()
+            .setRenderTarget(sink.borrow_mut().target_render_target());
+        replayOreStream(
+            &mut *real.borrow_mut(),
+            commands,
+            blobs,
+            ore,
+            &mut |id| reals.get((id & 0x7fffffff) as usize).cloned(),
+            &mut |id| {
+                resolve_canvas(id, content_canvas, sink).map(|canvas| canvas_texture_info(&canvas))
+            },
+            &mut |id| {
+                if id & CANVAS_HANDLE_FLAG != 0 {
+                    let foreign = canvas_image.borrow_mut()(id & CANVAS_HANDLE_MASK)?;
+                    return sink
+                        .borrow_mut()
+                        .prep_foreign_image(foreign)
+                        .and_then(|image| image.ore_texture_info());
+                }
+                table
+                    .images
+                    .get(id)
+                    .and_then(|image| image.ore_texture_info())
+            },
+        );
+        real.borrow().setRenderTarget(None);
+        sink.borrow_mut().end_ore_frame();
+        sink.borrow_mut().after_ore_frame();
+    } else {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120 == 0 {
+            eprintln!(
+                "rive deferred: no ore context, dropping {} ore command bytes (canvas content will be lost)",
+                commands.len()
+            );
+        }
+    }
 }
 
 fn open_screen_and_ore(

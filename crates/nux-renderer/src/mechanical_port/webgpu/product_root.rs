@@ -24,10 +24,10 @@ use super::webgpu_cpp_decl::{
     SurfaceConfiguration, SurfaceTexture, TextureViewDimension,
 };
 use super::webgpu_decl::{
-    WGPUBufferDescriptor, WGPUExtent3D, WGPUFeatureLevel_Undefined, WGPUFuture, WGPUFutureWaitInfo,
-    WGPULimits, WGPUOrigin3D, WGPURequestAdapterOptions, WGPUStringView, WGPUTexelCopyBufferInfo,
-    WGPUTexelCopyBufferLayout, WGPUTexelCopyTextureInfo, WGPUTextureAspect_All,
-    WGPUTextureDescriptor, WGPU_LIMIT_U32_UNDEFINED, WGPU_STRLEN,
+    WGPU_LIMIT_U32_UNDEFINED, WGPU_STRLEN, WGPUBufferDescriptor, WGPUExtent3D,
+    WGPUFeatureLevel_Undefined, WGPUFuture, WGPUFutureWaitInfo, WGPULimits, WGPUOrigin3D,
+    WGPURequestAdapterOptions, WGPUStringView, WGPUTexelCopyBufferInfo, WGPUTexelCopyBufferLayout,
+    WGPUTexelCopyTextureInfo, WGPUTextureAspect_All, WGPUTextureDescriptor,
 };
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use super::webgpu_decl::{WGPUSurfaceDescriptor, WGPUTextureViewDescriptor};
@@ -45,8 +45,8 @@ use crate::mechanical_port::source::renderer::include::rive::renderer::rive_rend
 use crate::mechanical_port::source::renderer::include::rive::renderer::texture_hpp::Texture as RiveTexture;
 use crate::{RenderMode, RendererError};
 use nux_render_api::{
-    GpuCanvasError, GpuCanvasPipelineShaders, GpuCanvasPlan, GpuCanvasShaderArtifact,
-    GpuCanvasShaderProfile, RenderGpuCanvasShader, GUARANTEED_TEXTURE_SIZE,
+    GUARANTEED_TEXTURE_SIZE, GpuCanvasError, GpuCanvasPipelineShaders, GpuCanvasPlan,
+    GpuCanvasShaderArtifact, GpuCanvasShaderProfile, RenderGpuCanvasShader,
 };
 
 const WAIT_FOREVER: u64 = u64::MAX;
@@ -766,15 +766,10 @@ impl ExactSourceBackend for WebGpuProductBackend {
                 "finish suspended WebGPU screen pass".into(),
             ));
         }
-        if let Err(error) = self.submit_and_wait(&command_buffer) {
-            self.active_frame = false;
-            self.screen_suspended = false;
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            {
-                self.target_texture = Texture::default();
-            }
-            return Err(error);
-        }
+        // Submit the suspended pass asynchronously to preserve WebGPU FIFO queue
+        // ordering without introducing a synchronous mid-frame CPU/GPU stall.
+        let raw = command_buffer.Get();
+        unsafe { self.queue.Submit(1, &raw) };
         self.screen_suspended = true;
         Ok(true)
     }
