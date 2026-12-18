@@ -51,9 +51,10 @@ pub struct BytecodeModuleSummary {
     /// True iff any prototype reads a Scene3D-exclusive global (`Quat` or
     /// `Mesh3D`) via `GETIMPORT` or `GETGLOBAL`.
     pub references_scene3d_globals: bool,
-    /// True iff the top-level main prototype directly reads a Scene3D-exclusive
-    /// global (`Quat` or `Mesh3D`) at module load scope.
-    pub main_references_scene3d_globals: bool,
+    /// True iff the top-level main prototype unconditionally indexes a
+    /// Scene3D-exclusive global (`Quat` or `Mesh3D`) in its straight-line entry
+    /// block before any branch or call (proving `<canvas>` VM load would fail).
+    pub main_requires_scene3d_at_load: bool,
     /// True iff any table template key or typed instruction operand reads a
     /// `CONSTANT_IMPORT` whose type/non-nil validity depends on the runtime
     /// environment (e.g. `math.pi` in `ADDK`).
@@ -221,7 +222,7 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
         budget.reserve_vec::<u8>(proto_count, "proto upvalue table")?;
     let (mut proto_pure_closure, _proto_pure_bytes) =
         budget.reserve_vec::<bool>(proto_count, "proto summary table")?;
-    let (mut proto_scene3d_globals, _proto_scene3d_bytes) =
+    let (mut proto_requires_scene3d, _proto_scene3d_bytes) =
         budget.reserve_vec::<bool>(proto_count, "proto globals table")?;
     let mut references_scene3d_globals = false;
     let mut has_env_dependent_constants = false;
@@ -238,7 +239,7 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
         )?;
         proto_nups.push(info.nups);
         proto_pure_closure.push(info.returns_pure_closure);
-        proto_scene3d_globals.push(info.references_scene3d_globals);
+        proto_requires_scene3d.push(info.requires_scene3d_at_load);
         references_scene3d_globals |= info.references_scene3d_globals;
         has_env_dependent_constants |= info.has_env_dependent_constants;
         estimated_load_heap_bytes =
@@ -266,7 +267,7 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
     Ok(BytecodeModuleSummary {
         main_returns_pure_closure: proto_pure_closure.get(main_id).copied().unwrap_or(false),
         references_scene3d_globals,
-        main_references_scene3d_globals: proto_scene3d_globals
+        main_requires_scene3d_at_load: proto_requires_scene3d
             .get(main_id)
             .copied()
             .unwrap_or(false),
@@ -279,6 +280,7 @@ struct ValidatedProtoInfo {
     nups: u8,
     returns_pure_closure: bool,
     references_scene3d_globals: bool,
+    requires_scene3d_at_load: bool,
     has_env_dependent_constants: bool,
     estimated_load_heap_bytes: usize,
 }
@@ -399,6 +401,8 @@ fn validate_proto(
 
     let returns_pure_closure =
         is_pure_closure_return(&code, max_stack_size, &constants, &child_nups);
+    let requires_scene3d_at_load =
+        references_scene3d_globals && proto_unconditionally_requires_scene3d(&code, &constants);
 
     drop(child_nups);
     budget.release(child_nups_bytes);
@@ -480,9 +484,91 @@ fn validate_proto(
         nups,
         returns_pure_closure,
         references_scene3d_globals,
+        requires_scene3d_at_load,
         has_env_dependent_constants,
         estimated_load_heap_bytes,
     })
+}
+
+fn proto_unconditionally_requires_scene3d(code: &[u32], constants: &[ConstantKind]) -> bool {
+    let mut pc = 0usize;
+    let mut scene3d_global_reg: Option<usize> = None;
+    while let Some(&insn) = code.get(pc) {
+        let o = insn_op(insn);
+        let a = usize::from(insn_a(insn));
+        let b = usize::from(insn_b(insn));
+        let cc = usize::from(insn_c(insn));
+        let next = pc.saturating_add(if op::has_aux(o) { 2 } else { 1 });
+        match o {
+            op::PREPVARARGS | op::NOP | op::COVERAGE => {}
+            op::LOADNIL
+            | op::LOADN
+            | op::LOADK
+            | op::LOADKX
+            | op::NEWTABLE
+            | op::DUPTABLE
+            | op::NEWCLOSURE
+            | op::DUPCLOSURE => {
+                if scene3d_global_reg == Some(a) {
+                    scene3d_global_reg = None;
+                }
+            }
+            op::CAPTURE => {}
+            op::LOADB => {
+                if cc != 0 {
+                    return false;
+                }
+                if scene3d_global_reg == Some(a) {
+                    scene3d_global_reg = None;
+                }
+            }
+            op::MOVE => {
+                if scene3d_global_reg == Some(b) {
+                    scene3d_global_reg = Some(a);
+                } else if scene3d_global_reg == Some(a) {
+                    scene3d_global_reg = None;
+                }
+            }
+            op::GETGLOBAL => {
+                let Some(&aux) = code.get(pc.saturating_add(1)) else {
+                    return false;
+                };
+                if constants.get(aux as usize)
+                    == Some(&ConstantKind::String(StringTag::Scene3dExclusive))
+                {
+                    scene3d_global_reg = Some(a);
+                } else if scene3d_global_reg == Some(a) {
+                    scene3d_global_reg = None;
+                }
+            }
+            op::GETIMPORT => {
+                let Some(&aux) = code.get(pc.saturating_add(1)) else {
+                    return false;
+                };
+                let count = aux >> 30;
+                let root_id = ((aux >> 20) & 1023) as usize;
+                let is_scene3d_root = constants.get(root_id)
+                    == Some(&ConstantKind::String(StringTag::Scene3dExclusive));
+                if is_scene3d_root {
+                    if count >= 2 {
+                        return true;
+                    }
+                    scene3d_global_reg = Some(a);
+                } else if scene3d_global_reg == Some(a) {
+                    scene3d_global_reg = None;
+                }
+            }
+            op::GETTABLEKS | op::NAMECALL => {
+                if scene3d_global_reg == Some(b) {
+                    return true;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+        pc = next;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]

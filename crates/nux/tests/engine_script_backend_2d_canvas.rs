@@ -1143,7 +1143,9 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
     let seeded_host = Rc::new(RefCell::new(EngineScriptHost::new()));
     let seeder_script = compile_luau_envelope(
         br#"
-        math.randomseed(42)
+        if Quat == nil then
+            math.randomseed(42)
+        end
         return function(ctx)
             local _has_quat = (Quat ~= nil)
             return { draw = function(self, r) end }

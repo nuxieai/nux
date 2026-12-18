@@ -1603,6 +1603,29 @@ impl Scene {
         model
     }
 
+    /// Bulk-sync variant of [`Self::register_baked_model3d_asset_revision`] that
+    /// defers per-node `<model3d>` binding scans until the caller invokes
+    /// `self.models.rebind_live_models_after_bulk_sync` once at the end.
+    pub(crate) fn register_baked_model3d_asset_revision_deferred(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        baked: std::sync::Arc<crate::model3d::BakedModel3d>,
+        revision: u64,
+    ) -> bool {
+        let (_, changed) = self
+            .models
+            .register_baked_asset_revision_deferred(asset_id, name, baked, revision);
+        if changed {
+            if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
+                self.scene3d.sync_model_asset(reg);
+            }
+            self.draw_order.mark_all_dirty();
+            self.revision = self.revision.saturating_add(1);
+        }
+        changed
+    }
+
     /// Evaluate a `ScriptedTransitionCondition` node's `evaluate(self) -> bool`.
     pub fn evaluate_script_condition(
         &mut self,

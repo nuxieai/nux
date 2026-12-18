@@ -347,6 +347,7 @@ pub struct ScriptEntry {
     pending_reinit: bool,
     pub solved_width: f32,
     pub solved_height: f32,
+    staged_size: Option<(f32, f32)>,
     pub pixel_ratio_dirty: bool,
     pub last_owes_time: bool,
     pub needs_advance: bool,
@@ -372,6 +373,7 @@ impl ScriptEntry {
             pending_reinit: false,
             solved_width: 0.0,
             solved_height: 0.0,
+            staged_size: None,
             pixel_ratio_dirty: false,
             last_owes_time: false,
             needs_advance: false,
@@ -1325,11 +1327,19 @@ impl ScriptTable {
 
     /// Seed the solved logical dimensions onto an uninitialized script entry so
     /// `context:size()` returns the real box dimensions inside `init(self, context)`.
+    /// For live scripts undergoing a staged reload (`pending_reinit`), keep the
+    /// prior `solved_width`/`solved_height` intact until replacement succeeds so
+    /// a failed reload still dispatches `resize` to the surviving instance.
     pub fn sync_initial_size(&mut self, id: ScriptId, width: f32, height: f32) {
         if let Some(s) = self.scripts.get_mut(id.as_usize()).filter(|s| s.alive) {
-            s.solved_width = width;
-            s.solved_height = height;
-            s.size_cell.set((width, height));
+            if s.has_any_instance() {
+                s.staged_size = Some((width, height));
+            } else {
+                s.solved_width = width;
+                s.solved_height = height;
+                s.staged_size = None;
+                s.size_cell.set((width, height));
+            }
         }
     }
 
@@ -2264,15 +2274,28 @@ impl ScriptTable {
             return Err(ScriptError::Unsupported);
         }
 
-        let (asset_id, protocol, solved_w, solved_h, size_cell, inputs_snapshot, video_snapshot) = {
+        let (
+            asset_id,
+            protocol,
+            prev_w,
+            prev_h,
+            solved_w,
+            solved_h,
+            size_cell,
+            inputs_snapshot,
+            video_snapshot,
+        ) = {
             let Some(s) = self.scripts.get(id.as_usize()).filter(|s| s.alive) else {
                 return Ok(());
             };
+            let (init_w, init_h) = s.staged_size.unwrap_or((s.solved_width, s.solved_height));
             (
                 s.asset_id,
                 s.protocol,
                 s.solved_width,
                 s.solved_height,
+                init_w,
+                init_h,
                 Rc::clone(&s.size_cell),
                 s.inputs.clone(),
                 s.video_inputs.clone(),
@@ -2339,6 +2362,10 @@ impl ScriptTable {
                         s.initialized = true;
                         s.init_attempted = true;
                         s.pending_reinit = false;
+                        s.solved_width = solved_w;
+                        s.solved_height = solved_h;
+                        s.staged_size = None;
+                        s.size_cell.set((solved_w, solved_h));
                         s.pixel_ratio_dirty = false;
                         s.needs_advance = s.can_advance();
                         s.last_error = None;
@@ -2359,6 +2386,7 @@ impl ScriptTable {
                         s.initialized = false;
                         s.init_attempted = true;
                         s.pending_reinit = false;
+                        s.staged_size = None;
                         s.pixel_ratio_dirty = false;
                         s.last_error = None;
                     }
@@ -2374,6 +2402,8 @@ impl ScriptTable {
                         s.initialized = false;
                         s.init_attempted = true;
                         s.pending_reinit = false;
+                        s.staged_size = None;
+                        s.size_cell.set((prev_w, prev_h));
                         s.last_error = Some(err.clone());
                     }
                     Err(err)
@@ -2386,6 +2416,8 @@ impl ScriptTable {
             let _ = (
                 name,
                 bytecode,
+                prev_w,
+                prev_h,
                 solved_w,
                 solved_h,
                 size_cell,
@@ -2397,6 +2429,7 @@ impl ScriptTable {
                 s.initialized = false;
                 s.init_attempted = true;
                 s.pending_reinit = false;
+                s.staged_size = None;
                 s.last_error = Some(err.clone());
             }
             Err(err)
@@ -2504,6 +2537,10 @@ impl ScriptTable {
                         s.initialized = true;
                         s.init_attempted = true;
                         s.pending_reinit = false;
+                        s.solved_width = solved_w;
+                        s.solved_height = solved_h;
+                        s.staged_size = None;
+                        s.size_cell.set((solved_w, solved_h));
                         s.pixel_ratio_dirty = false;
                         s.needs_advance = s.can_advance();
                         s.last_error = None;
@@ -2514,6 +2551,8 @@ impl ScriptTable {
                     if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                         s.init_attempted = true;
                         s.pending_reinit = false;
+                        s.staged_size = None;
+                        s.size_cell.set((prev_w, prev_h));
                         s.last_error = Some(err.clone());
                     }
                     Err(err)
