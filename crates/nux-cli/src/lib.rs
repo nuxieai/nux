@@ -76,6 +76,7 @@ pub const COMMANDS: &[Command] =
     &[
         Command { name: "init", usage: init::USAGE, run: init::run },
         Command { name: "check", usage: check::USAGE, run: check::run },
+        Command { name: "test", usage: check::TEST_USAGE, run: check::run_test },
         Command { name: "build", usage: build::USAGE, run: build::run },
         Command { name: "keygen", usage: signing::KEYGEN_USAGE, run: signing::run_keygen },
         Command { name: "sign", usage: signing::SIGN_USAGE, run: signing::run_sign },
@@ -105,8 +106,8 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     run_with_runner(args, out, &nux_standalone_harness::StandaloneTestRunner)
 }
 
-/// Like [`run`], running `.test.pr` and `take` blocks in `check` and `note`
-/// through `runner` instead of the default standalone runner.
+/// Like [`run`], running `.test.pr` and `take` blocks in `check`, `test`,
+/// and `note` through `runner` instead of the default standalone runner.
 pub fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &dyn primer_folder::TestRunner) -> i32 {
     // No command: nothing is written, or only the flag that asks for JSON.
     if args.iter().all(|arg| arg == JSON) {
@@ -122,6 +123,9 @@ pub fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &dyn prim
     }
     if first == "check" {
         return check::run_with_runner(rest, out, runner);
+    }
+    if first == "test" {
+        return check::run_test_with_runner(rest, out, runner);
     }
     if first == "note" {
         return note::run_with_runner(rest, out, runner);

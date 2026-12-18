@@ -54,14 +54,14 @@ pub const NO_COMMAND: Mistake = Mistake {
 
 pub const UNKNOWN_FLAG: Mistake = Mistake {
     id: "command.unknown_flag",
-    rule: "`nux check` takes the flags `--json` and `--root <name>`; `nux build` takes `--json`, `--root <name>`, `--experience <id>`, `--format <bundle|delivery>`, `--bundle-id <id>`, `--version <n>`, `--created-at <rfc3339>`, `--expires-at <rfc3339>`, `--expires-in <duration>`, `--recordings`, `--web-dom`, `--archive`, `--sign-key <key>`, `--key-id <id>` and `--signed-at <rfc3339>`; `nux note` takes `--json`, `--root <name>`, `--to <dir>`, `--needed <text>`, `--rounds <n>` and `--answer <answer>`.",
+    rule: "`nux check` and `nux test` take the flags `--json`, `--root <name>`, `--filter <pattern>`, `--lib <pkg>=<dir>`, `--standalone`, and `--platform <standalone|nuxie>`; `nux build` takes `--json`, `--root <name>`, `--experience <id>`, `--format <bundle|delivery>`, `--bundle-id <id>`, `--version <n>`, `--created-at <rfc3339>`, `--expires-at <rfc3339>`, `--expires-in <duration>`, `--recordings`, `--web-dom`, `--archive`, `--sign-key <key>`, `--key-id <id>` and `--signed-at <rfc3339>`; `nux note` takes `--json`, `--root <name>`, `--to <dir>`, `--needed <text>`, `--rounds <n>` and `--answer <answer>`.",
     fix: "Leave the flag out, or write one the command takes. A folder whose name starts with `-` is written `./-name`.",
 };
 
 pub const NO_FOLDER: Mistake = Mistake {
     id: "command.no_folder",
-    rule: "`nux check`, `nux build` and `nux note` read the folder named after them.",
-    fix: "Name the folder that holds the program's `.pr` files: `nux check <folder>`, `nux build <folder> <out>`, or `nux note <folder> \"<what happened>\"`.",
+    rule: "`nux check`, `nux test`, `nux build` and `nux note` read the folder named after them.",
+    fix: "Name the folder that holds the program's `.pr` files: `nux check <folder>`, `nux test <folder>`, `nux build <folder> <out>`, or `nux note <folder> \"<what happened>\"`.",
 };
 
 pub const NO_SENTENCE: Mistake = Mistake {
@@ -78,13 +78,13 @@ pub const NO_OUT: Mistake = Mistake {
 
 pub const EXTRA_ARGUMENT: Mistake = Mistake {
     id: "command.extra_argument",
-    rule: "`nux check` takes one folder, `nux build` one folder and the output path it writes into, and `nux note` one folder and one sentence.",
+    rule: "`nux check` and `nux test` take one folder, `nux build` one folder and the output path it writes into, and `nux note` one folder and one sentence.",
     fix: "Name one folder, the one that holds every file of the program. For `nux build`, name the output path after it. For `nux note`, put the sentence in quotes, so it is one argument.",
 };
 
 pub const NO_VALUE: Mistake = Mistake {
     id: "command.no_value",
-    rule: "A flag that takes a value is followed by it: `--root <name>`, `--experience <id>`, `--to <dir>`, `--needed <text>`, `--rounds <n>`, `--answer <answer>`.",
+    rule: "A flag that takes a value is followed by it: `--root <name>`, `--filter <pattern>`, `--experience <id>`, `--to <dir>`, `--needed <text>`, `--rounds <n>`, `--answer <answer>`.",
     fix: "Write the value after the flag, as `--root main`.",
 };
 

@@ -34,10 +34,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use primer_compile::refusals::Refused;
-use primer_compile::{Asset, ExternalPackages, json_string};
+use primer_compile::{Asset, ExternalPackages, ResolvedMedia, json_string};
 use primer_folder::{
-    BundleManifestOptions, CompileOptions, Compiled, DrawnKind, Folder, Publication, ROOT, Role,
-    Stored, WebDomFile,
+    BundleManifestOptions, CompileOptions, Compiled, DrawnKind, Folder, MEDIA_ASSET_PREFIX,
+    Publication, ROOT, Role, Stored, WebDomFile, media_asset_hash,
 };
 
 use crate::check::{
@@ -438,6 +438,8 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
 
     let handed: Vec<(&str, &str)> = loaded.files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
     let rows: Vec<Asset<'_>> = loaded.assets.iter().map(|(path, kind, bytes)| Asset { path: path.as_str(), kind: *kind, bytes: *bytes }).collect();
+    let owned_media = check::load_resolved_media(&asked.folder, &loaded.assets);
+    let resolved_media: Vec<ResolvedMedia<'_>> = owned_media.iter().map(check::OwnedResolvedMedia::as_resolved).collect();
     let drawings = crate::symbols::symbol_drawings();
     let experience = match output_format {
         OutputFormat::Delivery => asked.experience.clone().unwrap_or_else(|| check::label(&asked.folder)),
@@ -458,7 +460,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     let built = match primer_folder::compile_with_options(
         &Folder { root: &root_name, header, files: &handed, assets: &rows, drawings: &drawings },
         CompileOptions {
-            media: &[],
+            media: &resolved_media,
             packages: external,
             standalone,
             app_profile,
@@ -472,7 +474,34 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
             return refused_said(out, &refused, &all_texts, asked.json);
         }
     };
-    let publication = primer_folder::publication(&built, |path| fs::read(on_disk(&asked.folder, path)).map_err(|error| error.to_string()));
+    let resolved_media_paths: BTreeSet<&str> = owned_media
+        .iter()
+        .flat_map(|item| {
+            std::iter::once(item.path.as_str())
+                .chain(item.poster.iter().map(|poster| poster.path.as_str()))
+        })
+        .collect();
+    let publication = primer_folder::publication(&built, |path| {
+        if path.starts_with(MEDIA_ASSET_PREFIX) && !resolved_media_paths.contains(path) {
+            return Err(format!(
+                "generated media asset `{path}` was not resolved and verified from `media.lock`"
+            ));
+        }
+        let disk_path = on_disk(&asked.folder, path);
+        let meta = fs::symlink_metadata(&disk_path).map_err(|error| error.to_string())?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("it is not a regular file".to_owned());
+        }
+        let bytes = fs::read(&disk_path).map_err(|error| error.to_string())?;
+        if let Some(expected_hash) = media_asset_hash(path)
+            && nux_bundle_verify::sha256_hex(&bytes) != expected_hash
+        {
+            return Err(format!(
+                "generated media asset `{path}` changed on disk and no longer matches its SHA-256 digest"
+            ));
+        }
+        Ok(bytes)
+    });
     let publication = match publication {
         Ok(publication) => publication,
         Err(unread) => return said::say(out, asked.json, &[check::unreadable(unread.path, &unread.error)]),

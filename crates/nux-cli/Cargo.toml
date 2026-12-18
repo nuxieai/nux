@@ -31,8 +31,14 @@ serde_json = "1"
 outputs = [{ argument = 0, directory = true }]
 
 [package.metadata.bazel.run.bin.nux.commands.check]
-options = { "--json" = 0, "--root" = 1, "--standalone" = 0, "--platform" = 1, "--help" = 0, "-h" = 0 }
-local_options = ["--lib"]
+options = { "--json" = 0, "--root" = 1, "--filter" = 1, "--standalone" = 0, "--platform" = 1, "--help" = 0, "-h" = 0 }
+local_options = ["--lib", "--filter"]
+local_if_nux_libraries = true
+inputs = [{ position = 0 }]
+
+[package.metadata.bazel.run.bin.nux.commands.test]
+options = { "--json" = 0, "--root" = 1, "--filter" = 1, "--standalone" = 0, "--platform" = 1, "--help" = 0, "-h" = 0 }
+local_options = ["--lib", "--filter"]
 local_if_nux_libraries = true
 inputs = [{ position = 0 }]
 
