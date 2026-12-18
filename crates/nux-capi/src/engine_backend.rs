@@ -841,6 +841,7 @@ pub(crate) struct EngineStepConverted {
     pub(crate) taken_pointers: Vec<i32>,
     pub(crate) presses: Vec<OwnedPlayerPress>,
     pub(crate) swipes: Vec<OwnedPlayerSwipe>,
+    pub(crate) presentation_drags: Vec<super::OwnedPlayerPresentationDrag>,
     pub(crate) focus_input_results: Vec<u32>,
     pub(crate) runtime_dirty: bool,
 }
@@ -1208,6 +1209,24 @@ pub(crate) fn run_engine_step(
         })
         .collect();
 
+    let presentation_drags: Vec<super::OwnedPlayerPresentationDrag> = out
+        .presentation_drags
+        .iter()
+        .filter_map(|pd| {
+            let obj = match pd.object? {
+                EngineObjectRef::Loaded(idx) => LegacyObjectRef::Loaded(idx),
+                EngineObjectRef::Id(id) => LegacyObjectRef::Id(id),
+            };
+            Some(super::OwnedPlayerPresentationDrag {
+                object: obj,
+                phase: pd.phase as u32,
+                progress: pd.progress,
+                velocity: pd.velocity,
+                commit: pd.commit,
+            })
+        })
+        .collect();
+
     let rev_after = occ.player.scene.revision();
     let runtime_dirty = rev_after != rev_before
         || out.driver_wrote
@@ -1226,6 +1245,7 @@ pub(crate) fn run_engine_step(
         taken_pointers,
         presses,
         swipes,
+        presentation_drags,
         focus_input_results,
         runtime_dirty,
     })

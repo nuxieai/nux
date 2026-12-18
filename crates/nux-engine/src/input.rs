@@ -1,6 +1,8 @@
 //! Reverse paint-order hit-testing, pressable state + pressed look overrides,
 //! keyboard focus management, and flat `TextInput` editing (`InputTable`).
 
+use std::collections::HashMap;
+
 use nux_kernels::css_layout::paint::overflow_clip_contains;
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, vec2d::Vec2D};
 use nux_render_api::ColorInt;
@@ -10,8 +12,10 @@ use crate::id::{BoxId, DragId, NodeIdx, ScrollId, TextId, TextInputId};
 use crate::layout::LayoutTable;
 use crate::nxcb::BorrowedValue;
 use crate::scroll::{
-    IOS_SINGLE_AXIS_ANGLE_TAN, ImpulseVelocityTracker, ScrollPlatform, ScrollTable, SwipeReport,
-    VelocityEstimator, held_displacement,
+    DEFAULT_EDGE_POP_INSET, IOS_SINGLE_AXIS_ANGLE_TAN, ImpulseVelocityTracker, LIFT_STILL_S,
+    PresentationDragPhase, PresentationDragReport, SWIPE_PAST_RESISTANCE, ScrollPlatform,
+    ScrollTable, SwipeReport, TransitionDragConfig, TransitionDragMode, VelocityEstimator,
+    held_displacement, rubberband_displacement,
 };
 use crate::semantics::SemanticsTable;
 use crate::shader::ShaderTable;
@@ -53,6 +57,7 @@ pub struct PointerOutcome {
     pub scroll_just_started: bool,
     pub drag_active: Option<DragId>,
     pub swipe: Option<SwipeReport>,
+    pub presentation_drag: Option<PresentationDragReport>,
     pub slide: Option<(NodeIdx, f32)>,
     pub orbit_active: Option<NodeIdx>,
     pub script_captured: Option<NodeIdx>,
@@ -60,7 +65,7 @@ pub struct PointerOutcome {
 
 impl PointerOutcome {
     /// Returns `true` when the pointer event landed on or engaged an interactive
-    /// target (pressable, text input, scroll container, drag source, slider, orbit 3D model, captured script/scene3d, or swipe)
+    /// target (pressable, text input, scroll container, drag source, presentation drag, slider, orbit 3D model, captured script/scene3d, or swipe)
     /// rather than an inert background node.
     #[inline]
     pub fn is_interactive_hit(&self) -> bool {
@@ -70,6 +75,7 @@ impl PointerOutcome {
             || self.scroll_active.is_some()
             || self.drag_active.is_some()
             || self.swipe.is_some()
+            || self.presentation_drag.is_some()
             || self.slide.is_some()
             || self.orbit_active.is_some()
             || self.script_captured.is_some()
@@ -587,6 +593,8 @@ pub struct InputTable {
     scroll_chain: Vec<ScrollId>,
     /// Active drag source latched on `pointer_down` / `pointer_move`.
     active_drag: Option<DragId>,
+    /// True once `active_drag` won ownership after touch slop (mutually exclusive with scroll/presentation drag).
+    drag_started: bool,
     pointer_down_pos: Vec2D,
     last_pointer_pos: Vec2D,
     scroll_drag_started: bool,
@@ -598,9 +606,23 @@ pub struct InputTable {
     /// Single-axis scrollers in `scroll_chain` that refused this gesture via UIKit's 60° gate.
     scroll_rejected: Vec<ScrollId>,
 
+    /// Per-route interactive presentation drag constraints (`PROP_TRANSITION_DRAG_MODE`/`TRAVEL`).
+    transition_drags: HashMap<NodeIdx, TransitionDragConfig>,
+    /// Candidate presentation drag latched on `pointer_down`: `(node, config, resolved_travel)`.
+    candidate_presentation_drag: Option<(NodeIdx, TransitionDragConfig, f32)>,
+    /// True once the candidate presentation drag crossed slop and owns the pointer.
+    presentation_drag_active: bool,
+    /// Latest normalized presentation progress (`1.0` = on top, `0.0` = dismissed).
+    presentation_drag_progress: f32,
+    /// Raw velocity trackers for presentation drag release velocity.
+    presentation_drag_vel: VelocityEstimator,
+    presentation_drag_impulse: ImpulseVelocityTracker,
+    /// Accumulated idle duration (seconds) since last non-zero movement on active presentation drag.
+    presentation_drag_idle_s: f32,
+
     /// Active slider box captured on `pointer_down` (`(box_node, pointer_id)`).
     active_slider: Option<(NodeIdx, i32)>,
-    /// Pointer ID currently owning `press_origin`/`scroll_chain`/`active_drag`.
+    /// Pointer ID currently owning `press_origin`/`scroll_chain`/`active_drag`/`presentation_drag`.
     gesture_pointer_id: Option<i32>,
 
     /// Currently focused node (`TextInput` or focusable box).
@@ -619,16 +641,63 @@ impl InputTable {
             active_scroll: None,
             scroll_chain: Vec::new(),
             active_drag: None,
+            drag_started: false,
             pointer_down_pos: Vec2D::default(),
             last_pointer_pos: Vec2D::default(),
             scroll_drag_started: false,
             pre_drag_velocity: VelocityEstimator::default(),
             pre_drag_impulse: ImpulseVelocityTracker::new(),
             scroll_rejected: Vec::new(),
+            transition_drags: HashMap::new(),
+            candidate_presentation_drag: None,
+            presentation_drag_active: false,
+            presentation_drag_progress: 1.0,
+            presentation_drag_vel: VelocityEstimator::default(),
+            presentation_drag_impulse: ImpulseVelocityTracker::new(),
+            presentation_drag_idle_s: 0.0,
             active_slider: None,
             gesture_pointer_id: None,
             focused_node: None,
             blur_committed_text_inputs: Vec::new(),
+        }
+    }
+
+    /// Configure interactive presentation drag mode & RTL flag for `node`.
+    pub fn set_transition_drag_mode(&mut self, node: NodeIdx, raw_mode: u32) -> bool {
+        let (mode, rtl) = TransitionDragMode::decode_property(raw_mode);
+        if mode == TransitionDragMode::None {
+            return self.transition_drags.remove(&node).is_some();
+        }
+        let entry = self.transition_drags.entry(node).or_default();
+        let changed = entry.mode != mode || entry.rtl != rtl;
+        entry.mode = mode;
+        entry.rtl = rtl;
+        changed
+    }
+
+    /// Configure interactive presentation drag travel distance (points) for `node`.
+    pub fn set_transition_drag_travel(&mut self, node: NodeIdx, travel: f32) -> bool {
+        let clamped = if travel.is_finite() && travel > 0.0 {
+            travel
+        } else {
+            0.0
+        };
+        let entry = self.transition_drags.entry(node).or_default();
+        let changed = entry.travel.to_bits() != clamped.to_bits();
+        entry.travel = clamped;
+        changed
+    }
+
+    /// Remove any interactive presentation drag constraint attached to `node`.
+    pub fn remove_transition_drag(&mut self, node: NodeIdx) {
+        self.transition_drags.remove(&node);
+        if self
+            .candidate_presentation_drag
+            .is_some_and(|(n, _, _)| n == node)
+        {
+            self.candidate_presentation_drag = None;
+            self.presentation_drag_active = false;
+            self.presentation_drag_progress = 1.0;
         }
     }
 
@@ -650,13 +719,13 @@ impl InputTable {
         self.has_active_press() && self.gesture_pointer_id == Some(pointer_id)
     }
 
-    /// True while a scroll drag has latched or a drag source/constraint owns the gesture.
+    /// True while a scroll drag has latched, a drag source/constraint, or a presentation drag owns the gesture.
     #[inline]
     pub fn has_active_scroll_or_drag(&self) -> bool {
-        self.scroll_drag_started || self.active_drag.is_some()
+        self.scroll_drag_started || self.drag_started || self.presentation_drag_active
     }
 
-    /// True while `pointer_id` owns an active latched scroll drag or drag source.
+    /// True while `pointer_id` owns an active latched scroll drag, drag source, or presentation drag.
     #[inline]
     pub fn has_active_scroll_or_drag_for(&self, pointer_id: i32) -> bool {
         self.has_active_scroll_or_drag() && self.gesture_pointer_id == Some(pointer_id)
@@ -667,7 +736,10 @@ impl InputTable {
         self.pressed_node = None;
         self.press_origin = None;
         self.active_slider = None;
-        if self.scroll_chain.is_empty() && self.active_drag.is_none() {
+        if self.scroll_chain.is_empty()
+            && self.active_drag.is_none()
+            && self.candidate_presentation_drag.is_none()
+        {
             self.gesture_pointer_id = None;
         }
     }
@@ -804,10 +876,12 @@ impl InputTable {
         if self.active_slider.is_some_and(|(n, _)| n == node) {
             self.active_slider = None;
         }
+        self.remove_transition_drag(node);
         if self.pressed_node.is_none()
             && self.press_origin.is_none()
             && self.scroll_chain.is_empty()
             && self.active_drag.is_none()
+            && self.candidate_presentation_drag.is_none()
         {
             self.gesture_pointer_id = None;
         }
@@ -973,6 +1047,7 @@ impl InputTable {
             && (self.scroll_drag_started
                 || !self.scroll_chain.is_empty()
                 || self.active_drag.is_some()
+                || self.candidate_presentation_drag.is_some()
                 || self.press_origin.is_some())
     }
 
@@ -991,15 +1066,83 @@ impl InputTable {
             d.raw_delta = 0.0;
             d.presented = 0.0;
         }
+        self.drag_started = false;
         self.scroll_drag_started = false;
         self.active_scroll = None;
         self.scroll_chain.clear();
         self.pre_drag_velocity.reset();
         self.pre_drag_impulse.reset();
         self.scroll_rejected.clear();
+        self.candidate_presentation_drag = None;
+        self.presentation_drag_active = false;
+        self.presentation_drag_progress = 1.0;
+        self.presentation_drag_vel.reset();
+        self.presentation_drag_impulse.reset();
+        self.presentation_drag_idle_s = 0.0;
         self.pressed_node = None;
         self.press_origin = None;
         self.gesture_pointer_id = None;
+    }
+
+    fn cancel_scroll_and_drag_for_presentation(&mut self, scrolls: &mut ScrollTable) {
+        for &sid in &self.scroll_chain {
+            if let Some(s) = scrolls.scroll_mut(sid) {
+                s.active_drag = false;
+                s.touch_holding = false;
+                s.resume_bounce_if_overscrolled();
+            }
+        }
+        self.active_scroll = None;
+        self.scroll_chain.clear();
+        self.scroll_drag_started = false;
+        self.scroll_rejected.clear();
+        if let Some(did) = self.active_drag.take()
+            && let Some(d) = scrolls.drag_mut(did)
+        {
+            d.active = false;
+            d.raw_delta = 0.0;
+            d.presented = 0.0;
+            d.offset_x = 0.0;
+            d.offset_y = 0.0;
+        }
+        self.drag_started = false;
+        self.pressed_node = None;
+        self.press_origin = None;
+    }
+
+    fn compute_presentation_progress(
+        cfg: TransitionDragConfig,
+        travel: f32,
+        total_dx: f32,
+        total_dy: f32,
+        slop: f32,
+    ) -> f32 {
+        let raw_axis = match cfg.mode {
+            TransitionDragMode::ContentLeft | TransitionDragMode::EdgeLeft => {
+                if cfg.rtl {
+                    -total_dx
+                } else {
+                    total_dx
+                }
+            }
+            TransitionDragMode::Down => total_dy,
+            TransitionDragMode::None => 0.0,
+        };
+        let dist = if raw_axis > slop {
+            raw_axis - slop
+        } else if raw_axis < 0.0 {
+            // Rubberband opposite-direction pull cleanly without snapping.
+            rubberband_displacement(0.0, raw_axis, 0.0, SWIPE_PAST_RESISTANCE)
+        } else {
+            0.0
+        };
+        let t = travel.max(1.0);
+        let eff = if dist > t {
+            t + SWIPE_PAST_RESISTANCE * (dist - t)
+        } else {
+            dist
+        };
+        1.0 - (eff / t)
     }
 
     /// Move focus to the next (or previous) focusable node (`HAS_FOCUS` or `TextInput`).
@@ -1153,6 +1296,7 @@ impl InputTable {
                 scroll_just_started: false,
                 drag_active: None,
                 swipe: None,
+                presentation_drag: None,
                 slide: None,
                 orbit_active: None,
                 script_captured: None,
@@ -1186,6 +1330,7 @@ impl InputTable {
                 scroll_just_started: false,
                 drag_active: None,
                 swipe: None,
+                presentation_drag: None,
                 slide: Some((slider, value)),
                 orbit_active: None,
                 script_captured: None,
@@ -1198,7 +1343,8 @@ impl InputTable {
         self.press_origin = pressable;
         self.pressed_node = pressable;
 
-        // Latch ancestor chain of interactive scroll containers (innermost -> outermost) & nearest drag source.
+        // Latch ancestor chain of interactive scroll containers (innermost -> outermost),
+        // nearest drag source, and nearest enabled presentation drag constraint.
         let mut caught_moving_scroll = false;
         if let Some(hit_node) = hit {
             let mut cursor = hit_node;
@@ -1228,6 +1374,46 @@ impl InputTable {
                         d.presented = 0.0;
                     }
                 }
+                if self.candidate_presentation_drag.is_none()
+                    && let Some(&cfg) = self.transition_drags.get(&cursor)
+                    && cfg.mode != TransitionDragMode::None
+                    && !tree
+                        .flags(cursor)
+                        .intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0))
+                {
+                    let (rx, rw, rh) = if tree.kind(cursor).is_layout_box() {
+                        let r = layout.solved_rect(BoxId(tree.payload(cursor)));
+                        let world = transforms
+                            .world
+                            .get(cursor.as_usize())
+                            .copied()
+                            .unwrap_or_else(Mat2D::identity);
+                        (world.tx(), r.width, r.height)
+                    } else {
+                        (0.0, 320.0, 640.0)
+                    };
+                    let in_edge = if cfg.mode == TransitionDragMode::EdgeLeft {
+                        if cfg.rtl {
+                            (rx + rw) - pos.x <= DEFAULT_EDGE_POP_INSET
+                        } else {
+                            pos.x - rx <= DEFAULT_EDGE_POP_INSET
+                        }
+                    } else {
+                        true
+                    };
+                    if in_edge {
+                        let travel = if cfg.travel > 0.0 {
+                            cfg.travel
+                        } else if cfg.mode == TransitionDragMode::Down {
+                            if rh > 1.0 { rh } else { 400.0 }
+                        } else if rw > 1.0 {
+                            rw
+                        } else {
+                            320.0
+                        };
+                        self.candidate_presentation_drag = Some((cursor, cfg, travel));
+                    }
+                }
                 cursor = tree.parent(cursor);
             }
         }
@@ -1239,6 +1425,7 @@ impl InputTable {
         if self.press_origin.is_some()
             || !self.scroll_chain.is_empty()
             || self.active_drag.is_some()
+            || self.candidate_presentation_drag.is_some()
         {
             self.gesture_pointer_id = Some(pointer_id);
         }
@@ -1285,6 +1472,7 @@ impl InputTable {
             scroll_just_started: false,
             drag_active: self.active_drag,
             swipe: None,
+            presentation_drag: None,
             slide: None,
             orbit_active: None,
             script_captured: None,
@@ -1348,6 +1536,7 @@ impl InputTable {
                     scroll_just_started: false,
                     drag_active: None,
                     swipe: None,
+                    presentation_drag: None,
                     slide: Some((slider, value)),
                     orbit_active: None,
                     script_captured: None,
@@ -1368,6 +1557,7 @@ impl InputTable {
                 scroll_just_started: false,
                 drag_active: None,
                 swipe: None,
+                presentation_drag: None,
                 slide: None,
                 orbit_active: None,
                 script_captured: None,
@@ -1376,21 +1566,167 @@ impl InputTable {
         let dx = pos.x - self.last_pointer_pos.x;
         let dy = pos.y - self.last_pointer_pos.y;
         self.last_pointer_pos = pos;
+        let total_dx = pos.x - self.pointer_down_pos.x;
+        let total_dy = pos.y - self.pointer_down_pos.y;
+        let abs_dx = total_dx.abs();
+        let abs_dy = total_dy.abs();
+        let platform = scrolls.platform();
+        let presentation_slop = if platform == ScrollPlatform::Android {
+            8.0
+        } else {
+            10.0
+        };
+
+        if self.candidate_presentation_drag.is_some() {
+            if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+                self.presentation_drag_idle_s = 0.0;
+            } else {
+                self.presentation_drag_idle_s += dt.max(0.0);
+            }
+            let _ = self.presentation_drag_vel.record_pan_sample(
+                f64::from(dx),
+                f64::from(dy),
+                f64::from(dt),
+            );
+            self.presentation_drag_impulse.record_sample(
+                f64::from(dx),
+                f64::from(dy),
+                f64::from(dt),
+            );
+        }
+
+        // 1. Active presentation drag owns the pointer exclusively until lift/cancel.
+        if self.presentation_drag_active
+            && let Some((node, cfg, travel)) = self.candidate_presentation_drag
+        {
+            let progress = Self::compute_presentation_progress(
+                cfg,
+                travel,
+                total_dx,
+                total_dy,
+                presentation_slop,
+            );
+            self.presentation_drag_progress = progress;
+            return PointerOutcome {
+                hit: Some(node),
+                pressed_node: None,
+                clicked_node: None,
+                focused_node: self.focused_node,
+                tapped_text_input: None,
+                scroll_active: None,
+                scroll_just_started: false,
+                drag_active: None,
+                swipe: None,
+                presentation_drag: Some(PresentationDragReport {
+                    node,
+                    object: None,
+                    phase: PresentationDragPhase::Scrub,
+                    progress,
+                    velocity: 0.0,
+                    commit: false,
+                }),
+                slide: None,
+                orbit_active: None,
+                script_captured: None,
+            };
+        }
+
+        let presentation_matches_direction = |cfg: TransitionDragConfig| -> bool {
+            match cfg.mode {
+                TransitionDragMode::ContentLeft | TransitionDragMode::EdgeLeft => {
+                    let pop_dx = if cfg.rtl { -total_dx } else { total_dx };
+                    if pop_dx < presentation_slop {
+                        return false;
+                    }
+                    if platform == ScrollPlatform::Ios {
+                        f64::from(abs_dy) <= IOS_SINGLE_AXIS_ANGLE_TAN * f64::from(abs_dx)
+                    } else {
+                        abs_dx >= abs_dy
+                    }
+                }
+                TransitionDragMode::Down => {
+                    if total_dy < presentation_slop {
+                        return false;
+                    }
+                    if platform == ScrollPlatform::Ios {
+                        f64::from(abs_dx) <= IOS_SINGLE_AXIS_ANGLE_TAN * f64::from(abs_dy)
+                    } else {
+                        abs_dy >= abs_dx
+                    }
+                }
+                TransitionDragMode::None => false,
+            }
+        };
+
+        // 2. Leading-edge horizontal pop (`EdgeLeft`) takes precedence over inner scrollers.
+        if !self.scroll_drag_started
+            && !self.drag_started
+            && let Some((node, cfg, travel)) = self.candidate_presentation_drag
+            && cfg.mode == TransitionDragMode::EdgeLeft
+            && presentation_matches_direction(cfg)
+        {
+            self.cancel_scroll_and_drag_for_presentation(scrolls);
+            self.presentation_drag_active = true;
+            let progress = Self::compute_presentation_progress(
+                cfg,
+                travel,
+                total_dx,
+                total_dy,
+                presentation_slop,
+            );
+            self.presentation_drag_progress = progress;
+            return PointerOutcome {
+                hit: Some(node),
+                pressed_node: None,
+                clicked_node: None,
+                focused_node: self.focused_node,
+                tapped_text_input: None,
+                scroll_active: None,
+                scroll_just_started: false,
+                drag_active: None,
+                swipe: None,
+                presentation_drag: Some(PresentationDragReport {
+                    node,
+                    object: None,
+                    phase: PresentationDragPhase::Begin,
+                    progress,
+                    velocity: 0.0,
+                    commit: false,
+                }),
+                slide: None,
+                orbit_active: None,
+                script_captured: None,
+            };
+        }
+
+        // Helper: whether the latched inner drag source/constraint competes on axis (0=Y, 1=X).
+        let (inner_drag_competes_x, inner_drag_competes_y) = self
+            .active_drag
+            .and_then(|did| scrolls.drag(did))
+            .map_or((false, false), |d| {
+                if d.is_drag_source {
+                    (d.axis == 1, d.axis == 0)
+                } else {
+                    (d.direction.allows_x(), d.direction.allows_y())
+                }
+            });
+        let inner_drag_competes_axis = |axis: u8| -> bool {
+            if axis == 1 {
+                inner_drag_competes_x
+            } else {
+                inner_drag_competes_y
+            }
+        };
 
         let mut scroll_just_started = false;
-        if !self.scroll_chain.is_empty() {
-            let total_dx = pos.x - self.pointer_down_pos.x;
-            let total_dy = pos.y - self.pointer_down_pos.y;
-            let abs_dx = total_dx.abs();
-            let abs_dy = total_dy.abs();
-            let platform = scrolls.platform();
+        if !self.scroll_chain.is_empty() && !self.drag_started {
             let mut just_started = false;
             if !self.scroll_drag_started {
                 // Find whether any eligible scroll ancestor exceeded its per-axis slop
                 // threshold (and on iOS, passed UIKit's SDK 27 60° single-axis angle gate),
                 // then latch ONE scroll owner for the whole gesture: innermost scroller with
                 // scroll room in the drag direction, or outermost scrollable ancestor on
-                // that axis. Scrollers whose content fits (`!can_scroll_*`) stay still.
+                // that axis (unless a parent presentation drag claims the boundary pull).
                 let mut axis_hint: Option<u8> = None;
                 let mut exceeded_slop = false;
                 for &sid in &self.scroll_chain {
@@ -1482,6 +1818,53 @@ impl InputTable {
                             break;
                         }
                     }
+                    // When every scroll ancestor on this axis is already at its boundary
+                    // (no scroll room), yield to a matching parent `ContentLeft` or `Down`
+                    // presentation drag instead of rubber-banding the inner scroller.
+                    if picked.is_none()
+                        && let Some((node, cfg, travel)) = self.candidate_presentation_drag
+                    {
+                        let mode_matches_axis = (axis == 1
+                            && cfg.mode == TransitionDragMode::ContentLeft)
+                            || (axis == 0 && cfg.mode == TransitionDragMode::Down);
+                        if mode_matches_axis
+                            && presentation_matches_direction(cfg)
+                            && !inner_drag_competes_axis(axis)
+                        {
+                            self.cancel_scroll_and_drag_for_presentation(scrolls);
+                            self.presentation_drag_active = true;
+                            let progress = Self::compute_presentation_progress(
+                                cfg,
+                                travel,
+                                total_dx,
+                                total_dy,
+                                presentation_slop,
+                            );
+                            self.presentation_drag_progress = progress;
+                            return PointerOutcome {
+                                hit: Some(node),
+                                pressed_node: None,
+                                clicked_node: None,
+                                focused_node: self.focused_node,
+                                tapped_text_input: None,
+                                scroll_active: None,
+                                scroll_just_started: false,
+                                drag_active: None,
+                                swipe: None,
+                                presentation_drag: Some(PresentationDragReport {
+                                    node,
+                                    object: None,
+                                    phase: PresentationDragPhase::Begin,
+                                    progress,
+                                    velocity: 0.0,
+                                    commit: false,
+                                }),
+                                slide: None,
+                                orbit_active: None,
+                                script_captured: None,
+                            };
+                        }
+                    }
                     if picked.is_none() {
                         for &sid in self.scroll_chain.iter().rev() {
                             if self.scroll_rejected.contains(&sid) {
@@ -1503,6 +1886,18 @@ impl InputTable {
                         self.active_scroll = Some(sid);
                         just_started = true;
                         scroll_just_started = true;
+                        // Mutually exclusive: winning scroll cancels inner drag & presentation drag.
+                        if let Some(did) = self.active_drag.take()
+                            && let Some(d) = scrolls.drag_mut(did)
+                        {
+                            d.active = false;
+                            d.raw_delta = 0.0;
+                            d.presented = 0.0;
+                            d.offset_x = 0.0;
+                            d.offset_y = 0.0;
+                        }
+                        self.drag_started = false;
+                        self.candidate_presentation_drag = None;
                         if let Some(s) = scrolls.scroll_mut(sid) {
                             s.begin_drag_for_platform(
                                 platform,
@@ -1599,29 +1994,137 @@ impl InputTable {
             }
         }
 
-        if let Some(did) = self.active_drag
-            && let Some(d) = scrolls.drag_mut(did)
+        // 3. Element drag (`DragSource` / `DraggableConstraint`) runs only when scroll has not claimed.
+        if !self.scroll_drag_started
+            && let Some(did) = self.active_drag
         {
-            if d.is_drag_source {
-                let axis_delta = if d.axis == 1 { dx } else { dy };
-                d.raw_delta += axis_delta;
-                d.presented = held_displacement(d.raw_delta);
-                if d.axis == 1 {
-                    d.offset_x = d.presented;
+            let drag_info = scrolls
+                .drag(did)
+                .map(|d| (d.is_drag_source, d.axis, d.direction));
+            if let Some((is_drag_source, d_axis, d_dir)) = drag_info {
+                if is_drag_source {
+                    let axis_delta = if d_axis == 1 { dx } else { dy };
+                    let axis_total = if d_axis == 1 { abs_dx } else { abs_dy };
+                    let cross_total = if d_axis == 1 { abs_dy } else { abs_dx };
+                    if self.drag_started || (axis_total >= 4.0 && axis_total >= cross_total) {
+                        let was_started = self.drag_started;
+                        self.drag_started = true;
+                        if !was_started {
+                            // Mutually exclusive: winning element drag cancels pending scroll & presentation drag.
+                            for &sid in &self.scroll_chain {
+                                if let Some(s) = scrolls.scroll_mut(sid) {
+                                    s.touch_holding = false;
+                                    s.resume_bounce_if_overscrolled();
+                                }
+                            }
+                            self.scroll_chain.clear();
+                            self.active_scroll = None;
+                            self.candidate_presentation_drag = None;
+                            self.pressed_node = None;
+                            self.press_origin = None;
+                        }
+                        if let Some(d) = scrolls.drag_mut(did) {
+                            if !was_started {
+                                d.raw_delta = if d.axis == 1 { total_dx } else { total_dy };
+                            } else {
+                                d.raw_delta += axis_delta;
+                            }
+                            d.presented = held_displacement(d.raw_delta);
+                            if d.axis == 1 {
+                                d.offset_x = d.presented;
+                            } else {
+                                d.offset_y = d.presented;
+                            }
+                        }
+                    }
                 } else {
-                    d.offset_y = d.presented;
+                    let matches_x = d_dir.allows_x() && abs_dx >= 4.0;
+                    let matches_y = d_dir.allows_y() && abs_dy >= 4.0;
+                    let can_move =
+                        self.drag_started || self.scroll_chain.is_empty() || matches_x || matches_y;
+                    if can_move {
+                        if !self.drag_started && (matches_x || matches_y) {
+                            self.drag_started = true;
+                            for &sid in &self.scroll_chain {
+                                if let Some(s) = scrolls.scroll_mut(sid) {
+                                    s.touch_holding = false;
+                                    s.resume_bounce_if_overscrolled();
+                                }
+                            }
+                            self.scroll_chain.clear();
+                            self.active_scroll = None;
+                            self.candidate_presentation_drag = None;
+                            self.pressed_node = None;
+                            self.press_origin = None;
+                        }
+                        if let Some(d) = scrolls.drag_mut(did) {
+                            if d.direction.allows_x() {
+                                d.offset_x += dx;
+                            }
+                            if d.direction.allows_y() {
+                                d.offset_y += dy;
+                            }
+                        }
+                    }
                 }
-                if d.raw_delta.abs() >= 4.0 {
-                    self.pressed_node = None;
-                    self.press_origin = None;
-                }
+            }
+        }
+
+        // 4. `ContentLeft` / `Down` presentation drag when no scroll or inner drag claimed.
+        if !self.scroll_drag_started
+            && !self.drag_started
+            && let Some((node, cfg, travel)) = self.candidate_presentation_drag
+            && matches!(
+                cfg.mode,
+                TransitionDragMode::ContentLeft | TransitionDragMode::Down
+            )
+            && presentation_matches_direction(cfg)
+        {
+            let axis = if cfg.mode == TransitionDragMode::Down {
+                0
             } else {
-                if d.direction.allows_x() {
-                    d.offset_x += dx;
-                }
-                if d.direction.allows_y() {
-                    d.offset_y += dy;
-                }
+                1
+            };
+            let delta_offset = if axis == 1 { -total_dx } else { -total_dy };
+            let scroll_has_room = self.scroll_chain.iter().any(|&sid| {
+                !self.scroll_rejected.contains(&sid)
+                    && scrolls
+                        .scroll(sid)
+                        .is_some_and(|s| s.has_scroll_room(axis, delta_offset))
+            });
+            if !scroll_has_room && !inner_drag_competes_axis(axis) {
+                self.cancel_scroll_and_drag_for_presentation(scrolls);
+                self.presentation_drag_active = true;
+                let progress = Self::compute_presentation_progress(
+                    cfg,
+                    travel,
+                    total_dx,
+                    total_dy,
+                    presentation_slop,
+                );
+                self.presentation_drag_progress = progress;
+                return PointerOutcome {
+                    hit: Some(node),
+                    pressed_node: None,
+                    clicked_node: None,
+                    focused_node: self.focused_node,
+                    tapped_text_input: None,
+                    scroll_active: None,
+                    scroll_just_started: false,
+                    drag_active: None,
+                    swipe: None,
+                    presentation_drag: Some(PresentationDragReport {
+                        node,
+                        object: None,
+                        phase: PresentationDragPhase::Begin,
+                        progress,
+                        velocity: 0.0,
+                        commit: false,
+                    }),
+                    slide: None,
+                    orbit_active: None,
+                    script_captured: None,
+                };
             }
         }
 
@@ -1646,6 +2149,7 @@ impl InputTable {
             scroll_just_started,
             drag_active: self.active_drag,
             swipe: None,
+            presentation_drag: None,
             slide: None,
             orbit_active: None,
             script_captured: None,
@@ -1736,6 +2240,7 @@ impl InputTable {
                 scroll_just_started: false,
                 drag_active: None,
                 swipe: None,
+                presentation_drag: None,
                 slide,
                 orbit_active: None,
                 script_captured: None,
@@ -1754,13 +2259,83 @@ impl InputTable {
                 scroll_just_started: false,
                 drag_active: None,
                 swipe: None,
+                presentation_drag: None,
                 slide: None,
                 orbit_active: None,
                 script_captured: None,
             };
         }
+
+        if self.presentation_drag_active
+            && let Some((node, cfg, travel)) = self.candidate_presentation_drag.take()
+        {
+            let platform = scrolls.platform();
+            let idle_s = release_idle_dt.max(self.presentation_drag_idle_s);
+            let v_progress = if idle_s >= LIFT_STILL_S {
+                0.0
+            } else {
+                let (vx_pts_s, vy_pts_s) = if platform == ScrollPlatform::Android {
+                    self.presentation_drag_impulse
+                        .release_velocity(f64::from(release_idle_dt))
+                } else {
+                    let (vx_ms, vy_ms, _) = self
+                        .presentation_drag_vel
+                        .release_velocity(false, f64::from(release_idle_dt));
+                    (vx_ms * 1000.0, vy_ms * 1000.0)
+                };
+                let pop_vel_pts_s =
+                    match cfg.mode {
+                        TransitionDragMode::ContentLeft | TransitionDragMode::EdgeLeft => {
+                            if cfg.rtl { -vx_pts_s } else { vx_pts_s }
+                        }
+                        TransitionDragMode::Down => vy_pts_s,
+                        TransitionDragMode::None => 0.0,
+                    };
+                (-pop_vel_pts_s / f64::from(travel.max(1.0))) as f32
+            };
+            let progress = self.presentation_drag_progress;
+            let projected = progress + v_progress * 0.15;
+            let commit = progress <= 0.5 || projected <= 0.35 || v_progress <= -1.2;
+            self.presentation_drag_active = false;
+            self.presentation_drag_progress = 1.0;
+            self.presentation_drag_vel.reset();
+            self.presentation_drag_impulse.reset();
+            self.presentation_drag_idle_s = 0.0;
+            self.gesture_pointer_id = None;
+            return PointerOutcome {
+                hit,
+                pressed_node: None,
+                clicked_node: None,
+                focused_node: self.focused_node,
+                tapped_text_input: None,
+                scroll_active: None,
+                scroll_just_started: false,
+                drag_active: None,
+                swipe: None,
+                presentation_drag: Some(PresentationDragReport {
+                    node,
+                    object: None,
+                    phase: PresentationDragPhase::Release,
+                    progress,
+                    velocity: v_progress,
+                    commit,
+                }),
+                slide: None,
+                orbit_active: None,
+                script_captured: None,
+            };
+        }
+
+        self.candidate_presentation_drag = None;
+        self.presentation_drag_active = false;
+        self.presentation_drag_progress = 1.0;
+        self.presentation_drag_vel.reset();
+        self.presentation_drag_impulse.reset();
+        self.presentation_drag_idle_s = 0.0;
+
         let clicked = self.press_origin.filter(|&origin| {
             !self.scroll_drag_started
+                && !self.drag_started
                 && hit
                     .and_then(|n| find_ancestor_with_flag(tree, n, NodeFlags::PRESSABLE))
                     .is_some_and(|p| p == origin)
@@ -1808,6 +2383,7 @@ impl InputTable {
         self.pressed_node = None;
         self.press_origin = None;
         self.scroll_drag_started = false;
+        self.drag_started = false;
         self.gesture_pointer_id = None;
 
         PointerOutcome {
@@ -1820,6 +2396,7 @@ impl InputTable {
             scroll_just_started: false,
             drag_active: None,
             swipe,
+            presentation_drag: None,
             slide: None,
             orbit_active: None,
             script_captured: None,
@@ -1877,12 +2454,34 @@ impl InputTable {
             d.offset_x = 0.0;
             d.offset_y = 0.0;
         }
+        let cancelled_presentation = if self.presentation_drag_active {
+            self.candidate_presentation_drag
+                .take()
+                .map(|(node, _, _)| PresentationDragReport {
+                    node,
+                    object: None,
+                    phase: PresentationDragPhase::Cancel,
+                    progress: self.presentation_drag_progress,
+                    velocity: 0.0,
+                    commit: false,
+                })
+        } else {
+            self.candidate_presentation_drag = None;
+            None
+        };
+        self.presentation_drag_active = false;
+        self.presentation_drag_progress = 1.0;
+        self.presentation_drag_vel.reset();
+        self.presentation_drag_impulse.reset();
+        self.presentation_drag_idle_s = 0.0;
         self.pressed_node = None;
         self.press_origin = None;
         self.scroll_drag_started = false;
+        self.drag_started = false;
         self.gesture_pointer_id = None;
         PointerOutcome {
             focused_node: self.focused_node,
+            presentation_drag: cancelled_presentation,
             ..PointerOutcome::default()
         }
     }

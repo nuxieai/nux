@@ -26,8 +26,8 @@ use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 use crate::media::MediaTable;
 use crate::model3d::{Model3dAdvanceStats, Model3dTable};
 use crate::motion::{
-    InterpolatorDef, MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PropertyWrite,
-    StateChangeReport, TransitionValue,
+    FOLLOW_AXIS_PRESENTATION, InterpolatorDef, MotionAdvanceStats, MotionPart, MotionTable,
+    MotionValue, PROP_PRESENTATION_PROGRESS, PropertyWrite, StateChangeReport, TransitionValue,
 };
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
 use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TYPE_ROOT_BONE};
@@ -40,6 +40,7 @@ use crate::script::{
     TYPE_SCRIPT_INPUT_VIDEO,
 };
 use crate::scroll::{
+    PROP_TRANSITION_DRAG_MODE, PROP_TRANSITION_DRAG_TRAVEL, PresentationDragReport,
     ScrollAdvanceStats, ScrollPhysicsKind, ScrollTable, SwipeReport, TYPE_DRAG_SOURCE,
     TYPE_ELASTIC_SCROLL_PHYSICS,
 };
@@ -230,6 +231,7 @@ pub struct StepReport {
     pub advance: AdvanceStats,
     pub presses: Vec<PressReport>,
     pub swipes: Vec<SwipeReport>,
+    pub presentation_drags: Vec<PresentationDragReport>,
     pub focus_changed: bool,
     pub focused_node: Option<NodeIdx>,
     pub state_changes: Vec<StateChangeReport>,
@@ -577,6 +579,25 @@ fn validate_property_value(
             }
         }
     }
+    if matches!(tk, 1 | TYPE_LAYOUT_COMPONENT) {
+        if matches!(
+            property,
+            PROP_PRESENTATION_PROGRESS | PROP_TRANSITION_DRAG_TRAVEL
+        ) {
+            return if matches!(value, BorrowedValue::Number(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if property == PROP_TRANSITION_DRAG_MODE {
+            return if matches!(value, BorrowedValue::Unsigned(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+    }
     let Some((_, prop)) = nux_schema::property_by_key_in_hierarchy(tk, property) else {
         return Err(BatchProblem::PropertyNotOnKind { kind: tk, property });
     };
@@ -713,6 +734,8 @@ pub struct Scene {
     next_internal_motion_id: CommandId,
     /// Optional manual follow-source overrides `(pos_x, travel_x, pos_y, travel_y)` keyed by source `NodeIdx`.
     follow_sources: FastMap<NodeIdx, (f32, f32, f32, f32)>,
+    /// Per-route presentation progress (`0.0` away -> `1.0` resting on top), keyed by route root `NodeIdx`.
+    presentation_progress: FastMap<NodeIdx, f32>,
     /// Sparse component names (`Component.name`, key 4) keyed by `NodeIdx`.
     node_names: FastMap<NodeIdx, String>,
     walk_scratch: Vec<(NodeIdx, bool, bool)>,
@@ -724,6 +747,7 @@ pub struct Scene {
     newly_created_epoch: u32,
     pending_presses: Vec<PressReport>,
     pending_swipes: Vec<SwipeReport>,
+    pending_presentation_drags: Vec<PresentationDragReport>,
     pending_ordered_reports: Vec<crate::player::EngineOrderedReport>,
     pending_script_event_count: usize,
     pending_script_event_bytes: usize,
@@ -854,6 +878,7 @@ impl Scene {
             reduce_motion: false,
             next_internal_motion_id: 1u64 << 62,
             follow_sources: FastMap::default(),
+            presentation_progress: FastMap::default(),
             node_names: FastMap::default(),
             walk_scratch: Vec::new(),
             retire_scratch: Vec::new(),
@@ -864,6 +889,7 @@ impl Scene {
             newly_created_epoch: 0,
             pending_presses: Vec::new(),
             pending_swipes: Vec::new(),
+            pending_presentation_drags: Vec::new(),
             pending_ordered_reports: Vec::new(),
             pending_script_event_count: 0,
             pending_script_event_bytes: 0,
@@ -3548,6 +3574,11 @@ impl Scene {
                 value,
             });
         }
+        if let Some(mut pd) = outcome.presentation_drag {
+            pd.object = self.object_ref_for_node(pd.node);
+            outcome.presentation_drag = Some(pd);
+            self.pending_presentation_drags.push(pd);
+        }
         outcome
     }
 
@@ -3838,6 +3869,11 @@ impl Scene {
             outcome.swipe = Some(swipe);
             self.pending_swipes.push(swipe);
         }
+        if let Some(mut pd) = outcome.presentation_drag {
+            pd.object = self.object_ref_for_node(pd.node);
+            outcome.presentation_drag = Some(pd);
+            self.pending_presentation_drags.push(pd);
+        }
         self.scene3d.clear_pointer_history(pointer_id);
         self.scripts.clear_pointer_history(pointer_id);
         outcome
@@ -3853,7 +3889,13 @@ impl Scene {
             self.drain_scene3d_events_ordered();
             self.revision = self.revision.saturating_add(1);
         }
-        self.input.pointer_cancel(&mut self.scrolls)
+        let mut outcome = self.input.pointer_cancel(&mut self.scrolls);
+        if let Some(mut pd) = outcome.presentation_drag {
+            pd.object = self.object_ref_for_node(pd.node);
+            outcome.presentation_drag = Some(pd);
+            self.pending_presentation_drags.push(pd);
+        }
+        outcome
     }
 
     /// Cancel an active pointer gesture for `pointer_id`.
@@ -3892,8 +3934,15 @@ impl Scene {
         if was_script_captured {
             return PointerOutcome::default();
         }
-        self.input
-            .pointer_cancel_with_id(&mut self.scrolls, Some(pointer_id))
+        let mut outcome = self
+            .input
+            .pointer_cancel_with_id(&mut self.scrolls, Some(pointer_id));
+        if let Some(mut pd) = outcome.presentation_drag {
+            pd.object = self.object_ref_for_node(pd.node);
+            outcome.presentation_drag = Some(pd);
+            self.pending_presentation_drags.push(pd);
+        }
+        outcome
     }
 
     /// Dispatch a wheel scroll delta `(dx, dy)` at `(x, y)` with nested scroll arbitration:
@@ -4164,6 +4213,7 @@ impl Scene {
             advance,
             presses: std::mem::take(&mut self.pending_presses),
             swipes: std::mem::take(&mut self.pending_swipes),
+            presentation_drags: std::mem::take(&mut self.pending_presentation_drags),
             focus_changed,
             focused_node: self.input.focused_node(),
             state_changes,
@@ -5959,6 +6009,7 @@ impl Scene {
 
         self.motions.unbind_dead_follow_sources(&self.tree);
         let follow_sources = &self.follow_sources;
+        let presentation_progress = &self.presentation_progress;
         let scrolls_ref = &self.scrolls;
         let tree_ref = &self.tree;
         let motion = self.motions.advance(
@@ -5968,6 +6019,12 @@ impl Scene {
                     || tree_ref.flags(src_node).intersects(NodeFlags::ASLEEP)
                 {
                     return None;
+                }
+                if axis == FOLLOW_AXIS_PRESENTATION {
+                    return Some((
+                        presentation_progress.get(&src_node).copied().unwrap_or(1.0),
+                        1.0,
+                    ));
                 }
                 if let Some(sample) = scrolls_ref.sample_follow_source(src_node, axis) {
                     return Some(sample);
@@ -6097,7 +6154,9 @@ impl Scene {
         // running the takeoff size barrier.
         if self.flights.has_active() {
             let mut saved_css: Vec<(BoxId, u16, f32)> = Vec::new();
-            if self.motions.has_active_time_motions() {
+            if self.motions.has_active_time_motions()
+                || self.motions.has_active_presentation_follows()
+            {
                 let mut pending_to = Vec::new();
                 self.flights.pending_layout_to_nodes(&mut pending_to);
                 if !pending_to.is_empty() {
@@ -7910,6 +7969,7 @@ impl Scene {
         }
         for &(r_idx, maybe_cid) in &self.retire_scratch {
             self.follow_sources.remove(&r_idx);
+            self.presentation_progress.remove(&r_idx);
             self.node_names.remove(&r_idx);
             self.input.on_node_retired(r_idx);
             self.motions.cancel_transitions_for_node(r_idx);
@@ -8258,6 +8318,25 @@ impl Scene {
             } else if self.node_names.get(&idx).map(String::as_str) != Some(name) {
                 self.node_names.insert(idx, name.to_owned());
                 name_changed = true;
+            }
+        }
+        if matches!(self.tree.kind(idx), NodeKind::Root | NodeKind::Box) {
+            if property == PROP_PRESENTATION_PROGRESS
+                && let BorrowedValue::Number(v) = value
+            {
+                let next = if v.is_finite() { v } else { 1.0 };
+                let prev = self.presentation_progress.insert(idx, next);
+                return prev.is_none_or(|p| p.to_bits() != next.to_bits());
+            }
+            if property == PROP_TRANSITION_DRAG_MODE
+                && let BorrowedValue::Unsigned(raw) = value
+            {
+                return self.input.set_transition_drag_mode(idx, raw);
+            }
+            if property == PROP_TRANSITION_DRAG_TRAVEL
+                && let BorrowedValue::Number(travel) = value
+            {
+                return self.input.set_transition_drag_travel(idx, travel);
             }
         }
         match self.tree.kind(idx) {
@@ -23929,5 +24008,238 @@ mod tests {
         assert!(clamped.scroll_region_by(c_sid, 0.0, -120.0));
         assert!((clamped.scrolls.scroll(c_sid).unwrap().offset_y - 120.0).abs() < 1e-3);
         assert!(!clamped.advance(0.0).owes_time);
+    }
+
+    #[test]
+    fn unclamped_live_flight_allows_overshoot_with_clamped_alpha_and_non_negative_size() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::{NxcbBuilder, SurfaceFlightRef};
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // From box at (0, 0, 100, 100), To box at (100, 0, 200, 200)
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_left_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(4), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(4), inset_left_kind + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 1.25)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 1.0)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(20),
+                element: ObjectRef::Id(3),
+                from: ObjectRef::Id(1),
+                to: ObjectRef::Id(3),
+                anchor: ObjectRef::Id(3),
+                from_row_root: None,
+                to_row_root: None,
+            }]);
+        let bytes = b.finish();
+        scene.apply_command_buffer(&bytes).unwrap();
+        scene.advance(0.016);
+
+        let elem = scene.resolve_ref(ObjectRef::Id(3)).unwrap();
+        let world = scene.transforms.world[elem.as_usize()];
+        // Overshoot p=1.25 -> x = 125, target_w = 225 (sx = 225/200 = 1.125)
+        assert!((world.tx() - 125.0).abs() < 1e-2, "got tx={}", world.tx());
+        assert!((world.xx() - 1.125).abs() < 1e-2, "got sx={}", world.xx());
+        let ro = scene.flights.render_override(elem).unwrap();
+        assert!(ro.opacity.unwrap() <= 1.0 && ro.opacity.unwrap() >= 0.0);
+
+        // Extreme negative undershoot must clamp dimensions >= 0 and opacity in [0, 1].
+        let mut b2 = NxcbBuilder::new();
+        b2.set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, -2.0);
+        let bytes2 = b2.finish();
+        scene.apply_command_buffer(&bytes2).unwrap();
+        scene.advance(0.016);
+        let world2 = scene.transforms.world[elem.as_usize()];
+        assert!(world2.xx() >= 0.0 && world2.yy() >= 0.0);
+        let ro2 = scene.flights.render_override(elem).unwrap();
+        assert!(ro2.opacity.unwrap() <= 1.0 && ro2.opacity.unwrap() >= 0.0);
+    }
+
+    #[test]
+    fn presentation_progress_drives_follow_animation_and_arbitrates_scroll_drag() {
+        use crate::motion::{
+            FOLLOW_AXIS_PRESENTATION, PROP_ANIM_FPS, PROP_ANIM_WORK_END, PROP_ANIM_WORK_START,
+            PROP_FOLLOW_AXIS, PROP_FOLLOW_RANGE_END, PROP_FOLLOW_RANGE_START,
+            PROP_FOLLOW_RANGE_UNIT, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME, PROP_PRESENTATION_PROGRESS,
+            TYPE_ANIMATION_FOLLOW, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE,
+            TYPE_LINEAR_ANIMATION,
+        };
+        use crate::nxcb::NxcbBuilder;
+        use crate::scroll::{
+            PROP_TRANSITION_DRAG_MODE, PROP_TRANSITION_DRAG_TRAVEL, PresentationDragPhase,
+            swipe_displacement,
+        };
+
+        // 1. Inverse-resistance re-catch past 64pt knee has zero discontinuity.
+        let past = swipe_displacement(0.0, 104.0); // 64 + 0.2 * 40 = 72
+        assert!((past - 72.0).abs() < 1e-4);
+        assert!((swipe_displacement(past, 0.0) - past).abs() < 1e-4);
+        assert!((swipe_displacement(past, 10.0) - 74.0).abs() < 1e-4);
+
+        // 2. FollowRef::Presentation (axis = 2) scrubs an element's opacity 1:1 with range 0..0.5.
+        let mut scene = Scene::with_size(320.0, 640.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None) // route root
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 320.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 640.0)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None) // child box
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 50.0)
+            // Animation: opacity 0 -> 1 over 1s, range 0.0..0.5 on FOLLOW_AXIS_PRESENTATION
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_WORK_START, 0)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_WORK_END, 60)
+            .create(11, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(
+                ObjectRef::Id(11),
+                PROP_FOLLOW_AXIS,
+                FOLLOW_AXIS_PRESENTATION as u32,
+            )
+            .set_unsigned(ObjectRef::Id(11), PROP_FOLLOW_RANGE_UNIT, 1)
+            .set_number(ObjectRef::Id(11), PROP_FOLLOW_RANGE_START, 0.0)
+            .set_number(ObjectRef::Id(11), PROP_FOLLOW_RANGE_END, 0.5)
+            .create(12, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_OBJECT_ID, 0)
+            .create(13, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYED_PROPERTY_KEY, 18) // Node opacity
+            .create(14, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(13)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(14), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            .create(15, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(13)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_KEYFRAME_FRAME, 60)
+            .set_number(ObjectRef::Id(15), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .play_follow(
+                20,
+                Some(ObjectRef::Id(1)),
+                ObjectRef::Id(10),
+                &[Some(ObjectRef::Id(3))],
+            )
+            .set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.25)
+            .set_unsigned(ObjectRef::Id(1), PROP_TRANSITION_DRAG_MODE, 1) // ContentLeft
+            .set_number(ObjectRef::Id(1), PROP_TRANSITION_DRAG_TRAVEL, 200.0);
+        let bytes = b.finish();
+        scene.apply_command_buffer(&bytes).unwrap();
+        scene.advance(0.016);
+        let child = scene.resolve_ref(ObjectRef::Id(3)).unwrap();
+        assert!((scene.transforms.opacity[child.as_usize()] - 0.5).abs() < 0.05);
+
+        // 3. ContentLeft drag emits Begin -> Scrub -> Release, and LIFT_STILL >= 40ms zeros velocity.
+        scene.pointer_down(150.0, 200.0);
+        let out_begin = scene.pointer_move(175.0, 200.0, 0.016);
+        assert_eq!(
+            out_begin.presentation_drag.map(|d| d.phase),
+            Some(PresentationDragPhase::Begin)
+        );
+        let out_scrub = scene.pointer_move(260.0, 200.0, 0.016);
+        assert_eq!(
+            out_scrub.presentation_drag.map(|d| d.phase),
+            Some(PresentationDragPhase::Scrub)
+        );
+        let out_rel = scene.pointer_up_with_id_and_idle(260.0, 200.0, 0, 0.05);
+        let rel = out_rel.presentation_drag.expect("expected release report");
+        assert_eq!(rel.phase, PresentationDragPhase::Release);
+        assert_eq!(rel.velocity, 0.0, "idle >= 40ms must zero release velocity");
+        assert!(rel.progress < 0.6);
+    }
+
+    #[test]
+    fn down_presentation_drag_yields_to_vertical_scroll_until_top_and_android_edge_catches_tap() {
+        use crate::nxcb::NxcbBuilder;
+        use crate::scroll::{
+            PROP_TRANSITION_DRAG_MODE, PROP_TRANSITION_DRAG_TRAVEL, PresentationDragPhase,
+            ScrollPlatform,
+        };
+
+        // Vertical scroll inside a Down-dismissible route root:
+        // when scrolled down (offset_y > 0), downward drag scrolls; at offset_y == 0, Down wins!
+        let mut scene = build_vertical_scroll_scene(200.0, 1000.0, true);
+        let mut b = NxcbBuilder::new();
+        b.set_unsigned(ObjectRef::Id(1), PROP_TRANSITION_DRAG_MODE, 3) // Down
+            .set_number(ObjectRef::Id(1), PROP_TRANSITION_DRAG_TRAVEL, 200.0);
+        let bytes = b.finish();
+        scene.apply_command_buffer(&bytes).unwrap();
+        let owner = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let sid = scene.scrolls.scroll_for_node(owner).unwrap();
+
+        // Scroll down to offset_y > 50 via real upward drag first.
+        scene.advance(0.016);
+        scene.pointer_down(100.0, 160.0);
+        scene.pointer_move(100.0, 140.0, 0.016);
+        scene.pointer_move(100.0, 40.0, 0.016);
+        scene.pointer_up(100.0, 40.0);
+        scene.advance(0.016);
+        assert!(scene.scrolls.scroll(sid).unwrap().offset_y > 50.0);
+
+        // Downward drag while offset_y > 0 must scroll, NOT start presentation drag.
+        scene.pointer_down(100.0, 50.0);
+        let mv_scroll = scene.pointer_move(100.0, 80.0, 0.016);
+        assert!(mv_scroll.presentation_drag.is_none());
+        assert!(mv_scroll.scroll_active.is_some());
+        scene.pointer_up(100.0, 80.0);
+
+        // Reset scroll to top (offset_y == 0): downward drag must now claim PresentationDrag::Begin!
+        scene.scroll_region_by(sid, 0.0, 500.0);
+        for _ in 0..30 {
+            scene.advance(0.016);
+        }
+        assert!(scene.scrolls.scroll(sid).unwrap().offset_y <= 0.1);
+        scene.pointer_down(100.0, 50.0);
+        let mv_down = scene.pointer_move(100.0, 80.0, 0.016);
+        assert_eq!(
+            mv_down.presentation_drag.map(|d| d.phase),
+            Some(PresentationDragPhase::Begin)
+        );
+        scene.pointer_cancel();
+
+        // Android EdgeEffect receding stretch caught on pointer_down cancels tap (UNIV-8728).
+        let mut android = build_vertical_scroll_scene(200.0, 1000.0, true);
+        android.set_scroll_platform(ScrollPlatform::Android);
+        let a_owner = android.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let a_sid = android.scrolls.scroll_for_node(a_owner).unwrap();
+        // Pull past top edge on Android to engage EdgeEffect, release so it recedes.
+        android.pointer_down(100.0, 50.0);
+        android.pointer_move(100.0, 70.0, 0.016);
+        android.pointer_move(100.0, 130.0, 0.016);
+        android.pointer_up(100.0, 130.0);
+        android.advance(0.016);
+        assert!(
+            android
+                .scrolls
+                .scroll(a_sid)
+                .unwrap()
+                .has_active_android_edge()
+        );
+        assert!(android.scrolls.scroll(a_sid).unwrap().is_moving());
     }
 }

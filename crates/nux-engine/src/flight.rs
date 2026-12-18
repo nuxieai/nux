@@ -941,7 +941,7 @@ impl FlightTable {
                 continue;
             }
             let box_id = BoxId(tree.payload(f.element));
-            let p = rec.progress.clamp(0.0, 1.0);
+            let p = rec.progress;
             if rec.size_mode == 1 && f.has_from && f.has_to {
                 let w = lerp(f.last_from.width, f.last_to.width, p).max(0.0);
                 let h = lerp(f.last_from.height, f.last_to.height, p).max(0.0);
@@ -1118,11 +1118,11 @@ impl FlightTable {
                 continue;
             }
 
-            let p = rec.progress.clamp(0.0, 1.0);
+            let p = rec.progress;
             let target_x = lerp(f.last_from.x, f.last_to.x, p) + rec.path_x;
             let target_y = lerp(f.last_from.y, f.last_to.y, p) + rec.path_y;
-            let target_w = lerp(f.last_from.width, f.last_to.width, p);
-            let target_h = lerp(f.last_from.height, f.last_to.height, p);
+            let target_w = lerp(f.last_from.width, f.last_to.width, p).max(0.0);
+            let target_h = lerp(f.last_from.height, f.last_to.height, p).max(0.0);
 
             let elem_rect = node_size(f.element, tree, layout);
             if rec.size_mode == 0 && (elem_rect.0 <= 1e-4 || elem_rect.1 <= 1e-4) {
@@ -1143,7 +1143,8 @@ impl FlightTable {
             if !was_lifted {
                 lift_set_changed = true;
             }
-            let ancestor_opacity = lerp(f.last_from.opacity, f.last_to.opacity, p);
+            let ancestor_opacity =
+                lerp(f.last_from.opacity, f.last_to.opacity, p.clamp(0.0, 1.0)).clamp(0.0, 1.0);
             f.live_end = Some(WorldRect {
                 x: target_x,
                 y: target_y,
@@ -1198,8 +1199,8 @@ impl FlightTable {
                 if let Some(to_rect) = sample_world_rect(kf.node, tree, layout, transforms) {
                     let cur_x = lerp(kf.from_rect.x, to_rect.x, eased);
                     let cur_y = lerp(kf.from_rect.y, to_rect.y, eased);
-                    let cur_w = lerp(kf.from_rect.width, to_rect.width, eased);
-                    let cur_h = lerp(kf.from_rect.height, to_rect.height, eased);
+                    let cur_w = lerp(kf.from_rect.width, to_rect.width, eased).max(0.0);
+                    let cur_h = lerp(kf.from_rect.height, to_rect.height, eased).max(0.0);
                     let sx = if to_rect.width > 1e-4 {
                         cur_w / to_rect.width
                     } else {

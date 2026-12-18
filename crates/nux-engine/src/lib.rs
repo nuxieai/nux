@@ -57,9 +57,11 @@ pub use model3d::{
     RegisteredModel3dAsset,
 };
 pub use motion::{
-    ActiveStateMachineState, InterpolatorDef, LoopMode, MotionAdvanceStats, MotionPart,
-    MotionTable, MotionValue, PropertyTransitionSpec, PropertyWrite, SmInputError,
-    SpringTransition, StateChangeReport, TransitionValue,
+    ActiveStateMachineState, FOLLOW_AXIS_PRESENTATION, InterpolatorDef, LoopMode,
+    MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PROP_PRESENTATION_PROGRESS,
+    PropertyTransitionSpec, PropertyWrite, SPRING_MAX_SETTLE_S, SmInputError, SpringTransition,
+    StateChangeReport, TransitionValue, spring_eval_ivp, spring_ivp_rest_time,
+    spring_params_from_bounce, spring_params_from_physics,
 };
 pub use nux_kernels::text::font_hb::HbFont;
 pub use nux_render_api::GpuCanvasShaderProvenance;
@@ -103,17 +105,19 @@ pub use scroll::{
     ANDROID_MIN_FLING_VELOCITY_DP_S, ANDROID_PHYSICAL_COEFF_DP, ANDROID_SCROLL_FRICTION,
     ANDROID_SPLINE_END_TENSION, ANDROID_SPLINE_INFLEXION, ANDROID_SPLINE_P1, ANDROID_SPLINE_P2,
     ANDROID_SPLINE_START_TENSION, ANDROID_TOUCH_SLOP_DP, ANDROID_VISCOUS_FLUID_SCALE,
-    ANDROID_VT_ASSUME_STOPPED_S, ANDROID_VT_HISTORY_SIZE, ANDROID_VT_HORIZON_S, DragEntry,
-    IOS_BOUNCE_DECAY_RATE, IOS_BOUNCE_SETTLE_BAND_PT, IOS_CAN_SCROLL_EPSILON,
-    IOS_CONTENT_OFFSET_ANIM_DURATION_S, IOS_DECEL_STOP_SPEED_PT_PER_MS_SQ,
+    ANDROID_VT_ASSUME_STOPPED_S, ANDROID_VT_HISTORY_SIZE, ANDROID_VT_HORIZON_S,
+    DEFAULT_EDGE_POP_INSET, DragEntry, IOS_BOUNCE_DECAY_RATE, IOS_BOUNCE_SETTLE_BAND_PT,
+    IOS_CAN_SCROLL_EPSILON, IOS_CONTENT_OFFSET_ANIM_DURATION_S, IOS_DECEL_STOP_SPEED_PT_PER_MS_SQ,
     IOS_DECELERATION_RATE_FAST, IOS_DECELERATION_RATE_NORMAL, IOS_FAST_FLICK_CHAIN_WINDOW_S,
     IOS_FAST_FLICK_MAX_MULTIPLIER, IOS_RELEASE_MIN_SPEED_PT_PER_MS_SQ, IOS_RUBBER_BAND_COEFF_TOUCH,
-    IOS_SINGLE_AXIS_ANGLE_TAN, ImpulseVelocityTracker, SWIPE_PAST_RESISTANCE,
-    SWIPE_THRESHOLD_POINTS, ScrollAdvanceStats, ScrollDirection, ScrollEntry, ScrollPhysicsKind,
-    ScrollPlatform, ScrollTable, SwipeDirection, SwipeReport, VelocityEstimator,
-    android_damp_stretch_vector, android_spline_fling_distance, android_spline_fling_duration_s,
-    android_viscous_fluid_curve, held_displacement, inverse_rubber_band, ios_content_offset_curve,
-    ios_exp_decay, round_px, rubber_band, snap_ios_deceleration_rate,
+    IOS_SINGLE_AXIS_ANGLE_TAN, ImpulseVelocityTracker, LIFT_STILL_S, PROP_TRANSITION_DRAG_MODE,
+    PROP_TRANSITION_DRAG_TRAVEL, PresentationDragPhase, PresentationDragReport,
+    SWIPE_PAST_RESISTANCE, SWIPE_THRESHOLD_POINTS, ScrollAdvanceStats, ScrollDirection,
+    ScrollEntry, ScrollPhysicsKind, ScrollPlatform, ScrollTable, SwipeDirection, SwipeReport,
+    TransitionDragConfig, TransitionDragMode, VelocityEstimator, android_damp_stretch_vector,
+    android_spline_fling_distance, android_spline_fling_duration_s, android_viscous_fluid_curve,
+    held_displacement, inverse_rubber_band, ios_content_offset_curve, ios_exp_decay, round_px,
+    rubber_band, rubberband_displacement, snap_ios_deceleration_rate, swipe_displacement,
 };
 pub use semantics::{SemanticEntry, SemanticNodeSnapshot, SemanticsTable};
 pub use shader::{

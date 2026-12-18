@@ -1399,6 +1399,11 @@ pub struct NuxPlayerStepInfo {
     /// caller whose `struct_size` ends before this field does not receive
     /// it.
     pub press_count: usize,
+    /// How many interactive presentation drag events (`Begin` / `Scrub` /
+    /// `Release` / `Cancel`) engine-owned route drag constraints emitted in
+    /// this step, read with `nux_player_step_result_presentation_drag`.
+    /// A caller whose `struct_size` ends before this field does not receive it.
+    pub presentation_drag_count: usize,
 }
 
 pub const NUX_PLAYER_STEP_INFO_V3_MIN_SIZE: usize =
@@ -1419,6 +1424,7 @@ impl Default for NuxPlayerStepInfo {
             taken_pointer_count: 0,
             swipe_count: 0,
             press_count: 0,
+            presentation_drag_count: 0,
         }
     }
 }
@@ -1828,6 +1834,14 @@ impl OwnedPlayerPress {
     }
 }
 
+pub(crate) struct OwnedPlayerPresentationDrag {
+    pub(crate) object: nux::page_player::ObjectRef,
+    pub(crate) phase: u32,
+    pub(crate) progress: f32,
+    pub(crate) velocity: f32,
+    pub(crate) commit: bool,
+}
+
 /// Bounded library-owned result of one player step.
 pub struct NuxPlayerStepResult {
     occurrence: std::rc::Weak<ArtboardOccurrence>,
@@ -1840,6 +1854,7 @@ pub struct NuxPlayerStepResult {
     taken_pointers: Vec<i32>,
     swipes: Vec<OwnedPlayerSwipe>,
     presses: Vec<OwnedPlayerPress>,
+    presentation_drags: Vec<OwnedPlayerPresentationDrag>,
     focus_input_results: Vec<u32>,
     state_changes: Vec<OwnedPlayerStateChange>,
     events: Vec<OwnedPlayerEvent>,
@@ -4058,6 +4073,7 @@ fn player_step_failure(status: NuxStatus, message: impl AsRef<[u8]>) -> NuxPlaye
         taken_pointers: Vec::new(),
         swipes: Vec::new(),
         presses: Vec::new(),
+        presentation_drags: Vec::new(),
         focus_input_results: Vec::new(),
         state_changes: Vec::new(),
         events: Vec::new(),
@@ -4581,6 +4597,7 @@ fn player_operation_body(
                 taken_pointers: converted.taken_pointers,
                 swipes: converted.swipes,
                 presses: converted.presses,
+                presentation_drags: converted.presentation_drags,
                 focus_input_results: converted.focus_input_results,
                 state_changes: converted
                     .out
@@ -4702,6 +4719,7 @@ pub unsafe extern "C" fn nux_player_step_result_info(
             taken_pointer_count: result.taken_pointers.len(),
             swipe_count: result.swipes.len(),
             press_count: result.presses.len(),
+            presentation_drag_count: result.presentation_drags.len(),
         };
         unsafe { write_caller_struct(out_info, &value, NUX_PLAYER_STEP_INFO_V3_MIN_SIZE) }
             .map_or_else(|status| status, |()| NuxStatus::Ok)
@@ -5067,6 +5085,61 @@ pub unsafe extern "C" fn nux_player_step_result_swipe(
             row_key_count: swipe.row_keys.len(),
         };
         unsafe { write_caller_struct(out_swipe, &value, NUX_PLAYER_SWIPE_MIN_SIZE) }
+            .map_or_else(|status| status, |()| NuxStatus::Ok)
+    })
+}
+
+/// Interactive presentation drag phase codes in `NuxPlayerPresentationDrag::phase`.
+pub const NUX_PLAYER_PRESENTATION_DRAG_BEGIN: u32 = 0;
+pub const NUX_PLAYER_PRESENTATION_DRAG_SCRUB: u32 = 1;
+pub const NUX_PLAYER_PRESENTATION_DRAG_RELEASE: u32 = 2;
+pub const NUX_PLAYER_PRESENTATION_DRAG_CANCEL: u32 = 3;
+
+/// One interactive presentation drag event emitted by an engine-owned route
+/// drag constraint (`PROP_TRANSITION_DRAG_MODE`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NuxPlayerPresentationDrag {
+    pub struct_size: u32,
+    pub phase: u32,
+    pub object: NuxSceneCommandObject,
+    pub progress: f32,
+    pub velocity: f32,
+    pub commit: bool,
+}
+
+pub const NUX_PLAYER_PRESENTATION_DRAG_MIN_SIZE: usize =
+    std::mem::offset_of!(NuxPlayerPresentationDrag, commit) + std::mem::size_of::<bool>();
+
+/// Read the `index`th interactive presentation drag report emitted in this step
+/// (see `NuxPlayerStepInfo::presentation_drag_count`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_step_result_presentation_drag(
+    result: *const NuxPlayerStepResult,
+    index: usize,
+    out_drag: *mut NuxPlayerPresentationDrag,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if out_drag.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        let _result_call = enter_status_handle!(result, HandleKind::PlayerStepResult);
+        let Some(result) = (unsafe { result.as_ref() }) else {
+            return NuxStatus::NullArgument;
+        };
+        let Some(drag) = result.presentation_drags.get(index) else {
+            return NuxStatus::NotFound;
+        };
+        let value = NuxPlayerPresentationDrag {
+            struct_size: u32::try_from(std::mem::size_of::<NuxPlayerPresentationDrag>())
+                .unwrap_or(u32::MAX),
+            phase: drag.phase,
+            object: player_driver::command_object(&drag.object),
+            progress: drag.progress,
+            velocity: drag.velocity,
+            commit: drag.commit,
+        };
+        unsafe { write_caller_struct(out_drag, &value, NUX_PLAYER_PRESENTATION_DRAG_MIN_SIZE) }
             .map_or_else(|status| status, |()| NuxStatus::Ok)
     })
 }

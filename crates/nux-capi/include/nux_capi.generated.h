@@ -121,6 +121,17 @@
 
 
 
+/**
+ * Interactive presentation drag phase codes in `NuxPlayerPresentationDrag::phase`.
+ */
+#define NUX_PLAYER_PRESENTATION_DRAG_BEGIN 0
+
+#define NUX_PLAYER_PRESENTATION_DRAG_CANCEL 3
+
+#define NUX_PLAYER_PRESENTATION_DRAG_RELEASE 2
+
+#define NUX_PLAYER_PRESENTATION_DRAG_SCRUB 1
+
 #define NUX_PLAYER_PRESS_CHANGE 1
 
 #define NUX_PLAYER_PRESS_SLIDE 4
@@ -1860,6 +1871,13 @@ typedef struct NuxPlayerStepInfo {
    * it.
    */
   size_t press_count;
+  /**
+   * How many interactive presentation drag events (`Begin` / `Scrub` /
+   * `Release` / `Cancel`) engine-owned route drag constraints emitted in
+   * this step, read with `nux_player_step_result_presentation_drag`.
+   * A caller whose `struct_size` ends before this field does not receive it.
+   */
+  size_t presentation_drag_count;
 } NuxPlayerStepInfo;
 
 /**
@@ -1875,6 +1893,19 @@ typedef struct NuxSceneCommandObject {
   uint32_t reserved;
   uint64_t value;
 } NuxSceneCommandObject;
+
+/**
+ * One interactive presentation drag event emitted by an engine-owned route
+ * drag constraint (`PROP_TRANSITION_DRAG_MODE`).
+ */
+typedef struct NuxPlayerPresentationDrag {
+  uint32_t struct_size;
+  uint32_t phase;
+  struct NuxSceneCommandObject object;
+  float progress;
+  float velocity;
+  bool commit;
+} NuxPlayerPresentationDrag;
 
 /**
  * One press a pressable element took in a step (docs/page-player.md,
@@ -4264,6 +4295,14 @@ NuxStatus nux_player_step_result_info(const struct NuxPlayerStepResult *result,
 NuxStatus nux_player_step_result_pointer(const struct NuxPlayerStepResult *result,
                                          size_t index,
                                          uint32_t *out_hit);
+
+/**
+ * Read the `index`th interactive presentation drag report emitted in this step
+ * (see `NuxPlayerStepInfo::presentation_drag_count`).
+ */
+NuxStatus nux_player_step_result_presentation_drag(const struct NuxPlayerStepResult *result,
+                                                   size_t index,
+                                                   struct NuxPlayerPresentationDrag *out_drag);
 
 /**
  * Read the `index`th press a pressable element took in this step (see
