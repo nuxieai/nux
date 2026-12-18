@@ -2002,11 +2002,6 @@ fn is_positioned_box(tree: &TreeTable, layout: &LayoutTable, node: NodeIdx) -> b
     tree.kind(node) == NodeKind::Box && layout.is_positioned(BoxId(tree.payload(node)))
 }
 
-#[inline]
-fn is_viewport_box(tree: &TreeTable, layout: &LayoutTable, node: NodeIdx) -> bool {
-    tree.kind(node) == NodeKind::Box && layout.is_viewport(BoxId(tree.payload(node)))
-}
-
 /// Geometric box-clipping predicate for pointer containment (includes
 /// `HAS_SCROLL` viewports); stacking isolation uses `DrawOrder::node_isolation`.
 #[inline]
@@ -2056,6 +2051,7 @@ fn collect_hoisted_layers(
     draw_order: &DrawOrder,
     shaders: &ShaderTable,
     parent: NodeIdx,
+    point: Vec2D,
     skip_zero_opacity: bool,
     collect_nonzero: bool,
     collect_z0: bool,
@@ -2126,6 +2122,7 @@ fn collect_hoisted_layers(
                                 draw_order,
                                 shaders,
                                 child,
+                                point,
                                 skip_zero_opacity,
                                 false,
                                 false,
@@ -2139,7 +2136,9 @@ fn collect_hoisted_layers(
                         }
                     }
                     NodeIsolation::None => {
-                        if collect_nonzero || collect_above {
+                        let child_clip_ok = box_clip_allows(tree, transforms, layout, child, point);
+                        let recurse_nonzero = collect_nonzero && child_clip_ok;
+                        if recurse_nonzero || collect_above {
                             collect_hoisted_layers(
                                 tree,
                                 transforms,
@@ -2147,8 +2146,9 @@ fn collect_hoisted_layers(
                                 draw_order,
                                 shaders,
                                 child,
+                                point,
                                 skip_zero_opacity,
-                                collect_nonzero,
+                                recurse_nonzero,
                                 false,
                                 collect_above,
                                 order,
@@ -2172,6 +2172,7 @@ fn collect_hoisted_layers(
                                 draw_order,
                                 shaders,
                                 child,
+                                point,
                                 skip_zero_opacity,
                                 false,
                                 false,
@@ -2185,23 +2186,46 @@ fn collect_hoisted_layers(
                         }
                     }
                     NodeIsolation::None => {
-                        collect_hoisted_layers(
-                            tree,
-                            transforms,
-                            layout,
-                            draw_order,
-                            shaders,
-                            child,
-                            skip_zero_opacity,
-                            collect_nonzero,
-                            collect_z0,
-                            collect_above,
-                            order,
-                            pos_above,
-                            pos_gt0,
-                            pos_z0,
-                            neg_ctxs,
-                        );
+                        let child_clip_ok = box_clip_allows(tree, transforms, layout, child, point);
+                        if child_clip_ok {
+                            collect_hoisted_layers(
+                                tree,
+                                transforms,
+                                layout,
+                                draw_order,
+                                shaders,
+                                child,
+                                point,
+                                skip_zero_opacity,
+                                collect_nonzero,
+                                collect_z0,
+                                collect_above,
+                                order,
+                                pos_above,
+                                pos_gt0,
+                                pos_z0,
+                                neg_ctxs,
+                            );
+                        } else if collect_above {
+                            collect_hoisted_layers(
+                                tree,
+                                transforms,
+                                layout,
+                                draw_order,
+                                shaders,
+                                child,
+                                point,
+                                skip_zero_opacity,
+                                false,
+                                false,
+                                true,
+                                order,
+                                pos_above,
+                                pos_gt0,
+                                pos_z0,
+                                neg_ctxs,
+                            );
+                        }
                     }
                 }
             }
@@ -2305,6 +2329,7 @@ fn hit_test_positioned_auto(
         draw_order,
         shaders,
         node,
+        point,
         false,
         false,
         true,
@@ -2426,7 +2451,8 @@ fn hit_test_subtree(
         return None;
     }
     let clip_ok = box_clip_allows(tree, transforms, layout, node, point);
-    let node_is_viewport = node != NodeIdx::ROOT && is_viewport_box(tree, layout, node);
+    let node_is_full = node != NodeIdx::ROOT
+        && draw_order.node_isolation(tree, layout, shaders, node) == NodeIsolation::Full;
 
     // Collect hoisted child stacking layers in forward tree order across
     // non-stacking, non-isolating wrappers (matching draw_order.rs / CSS 2.1
@@ -2438,7 +2464,7 @@ fn hit_test_subtree(
     let mut order = 0usize;
 
     if !clip_ok {
-        if collect_above && !node_is_viewport && draw_order.has_above_ctxs() {
+        if collect_above && !node_is_full && draw_order.has_above_ctxs() {
             collect_hoisted_layers(
                 tree,
                 transforms,
@@ -2446,6 +2472,7 @@ fn hit_test_subtree(
                 draw_order,
                 shaders,
                 node,
+                point,
                 false,
                 false,
                 false,
@@ -2482,6 +2509,7 @@ fn hit_test_subtree(
         draw_order,
         shaders,
         node,
+        point,
         false,
         true,
         true,
@@ -2730,6 +2758,7 @@ fn collect_hits_positioned_auto(
         draw_order,
         shaders,
         node,
+        point,
         true,
         false,
         true,
@@ -2789,7 +2818,8 @@ fn collect_hits_subtree(
     }
 
     let clip_ok = box_clip_allows(tree, transforms, layout, node, point);
-    let node_is_viewport = node != NodeIdx::ROOT && is_viewport_box(tree, layout, node);
+    let node_is_full = node != NodeIdx::ROOT
+        && draw_order.node_isolation(tree, layout, shaders, node) == NodeIsolation::Full;
     let mut pos_above: Vec<(i32, f32, usize, NodeIdx)> = Vec::new();
     let mut pos_gt0: Vec<(i32, usize, NodeIdx)> = Vec::new();
     let mut pos_z0: Vec<HitZ0Node> = Vec::new();
@@ -2797,7 +2827,7 @@ fn collect_hits_subtree(
     let mut order = 0usize;
 
     if !clip_ok {
-        if collect_above && !node_is_viewport && draw_order.has_above_ctxs() {
+        if collect_above && !node_is_full && draw_order.has_above_ctxs() {
             collect_hoisted_layers(
                 tree,
                 transforms,
@@ -2805,6 +2835,7 @@ fn collect_hits_subtree(
                 draw_order,
                 shaders,
                 node,
+                point,
                 true,
                 false,
                 false,
@@ -2839,6 +2870,7 @@ fn collect_hits_subtree(
         draw_order,
         shaders,
         node,
+        point,
         true,
         true,
         true,

@@ -850,16 +850,33 @@ impl LayoutTable {
         }
     }
 
+    /// Decode a CSS enum choice property identically to `CssValues::choice`
+    /// (rounding in-range finite values and falling back to `default` otherwise).
+    #[inline]
+    fn css_enum_choice(&self, id: BoxId, key: u16) -> u8 {
+        let value = self.css_slot_value(id, key);
+        match keys::field(key) {
+            Some(nux_kernels::css_layout::keys::Field::Enum { max, default }) => {
+                if value.is_finite() && value >= 0.0 && value <= f32::from(max) {
+                    value.round() as u8
+                } else {
+                    default
+                }
+            }
+            _ => 0,
+        }
+    }
+
     /// Whether this box is CSS-positioned (`position: relative` or `position: absolute`).
     #[inline]
     pub fn is_positioned(&self, id: BoxId) -> bool {
-        matches!(self.css_slot_value(id, keys::POSITION) as u8, 1 | 2)
+        matches!(self.css_enum_choice(id, keys::POSITION), 1 | 2)
     }
 
     /// Whether this box is a CSS viewport (`position: viewport`, `docs/CSS_LAYOUT.md §4.4`).
     #[inline]
     pub fn is_viewport(&self, id: BoxId) -> bool {
-        self.css_slot_value(id, keys::POSITION) as u8 == 3
+        self.css_enum_choice(id, keys::POSITION) == 3
     }
 
     /// CSS `fadeOutside` mode (`0=in-screen, 1=outside-faded, 2=outside-own, 3=above-list`).
