@@ -150,14 +150,40 @@ pub(crate) fn scene3d_vm_boot_counts() -> (usize, usize) {
     )
 }
 
+/// Conservative upper bound on estimated `Vm::load` heap bytes for taking the
+/// zero-VM validation fast path inside the 32 MiB hardened Luau VM (leaves 16 MiB
+/// of headroom for VM startup/stdlib and falls back to an actual bounded
+/// `Vm::load` check for oversized chunks or environment-dependent import keys).
+const SAFE_ZERO_VM_LOAD_HEAP_BYTES: usize = crate::script::DEFAULT_SCRIPT_VM_MEMORY_BYTES / 2;
+
+pub(super) fn summary_fits_hardened_vm_zero_boot(
+    summary: &nux_luau_vm::BytecodeModuleSummary,
+) -> bool {
+    !summary.has_import_table_keys
+        && summary.estimated_load_heap_bytes <= SAFE_ZERO_VM_LOAD_HEAP_BYTES
+}
+
 impl Scene3dVmState {
     /// Returns `true` iff raw Luau `bytecode` passes structural bytecode validation
-    /// within the hardened size ceiling — zero Luau VM allocations.
+    /// within the hardened size and memory ceilings — avoiding a throwaway Luau VM
+    /// whenever the static load-heap upper bound fits cleanly inside the hardened VM.
     pub(super) fn can_load_bytecode(bytecode: &[u8]) -> bool {
-        if bytecode.is_empty() || bytecode.len() > hardened_luau_limits().max_bytecode_bytes {
+        let limits = hardened_luau_limits();
+        if bytecode.is_empty() || bytecode.len() > limits.max_bytecode_bytes {
             return false;
         }
-        nux_luau_vm::validate_bytecode(bytecode).is_ok()
+        let Ok(summary) = nux_luau_vm::validate_bytecode_summary(bytecode) else {
+            return false;
+        };
+        if summary_fits_hardened_vm_zero_boot(&summary) {
+            return true;
+        }
+        #[cfg(test)]
+        SCENE3D_VALIDATE_VM_BOOTS.with(|c| c.set(c.get().saturating_add(1)));
+        let Ok(mut vm) = Vm::with_limits(limits) else {
+            return false;
+        };
+        vm.load(b"validate", bytecode).is_ok()
     }
 
     /// Returns `true` iff raw Luau `bytecode` executes cleanly at module scope inside a
@@ -173,8 +199,10 @@ impl Scene3dVmState {
         };
         // A validated module whose top-level main proto only constructs and returns
         // a zero-upvalue closure unconditionally evaluates to `Value::Function(_)`
-        // with zero module-scope side effects — no throwaway probe VM is needed.
-        if summary.main_returns_pure_closure {
+        // with zero module-scope side effects — no throwaway probe VM is needed as
+        // long as its estimated load heap fits cleanly inside the hardened VM and it
+        // has no environment-dependent import table template keys.
+        if summary.main_returns_pure_closure && summary_fits_hardened_vm_zero_boot(&summary) {
             return true;
         }
         #[cfg(test)]

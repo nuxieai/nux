@@ -492,7 +492,7 @@ impl EngineAssetStore {
         self.sync_into_scene_with_models(scene, true);
     }
 
-    fn sync_into_scene_with_models(&self, scene: &mut Scene, sync_models: bool) {
+    fn sync_assets_without_instantiating(&self, scene: &mut Scene, sync_models: bool) {
         if let Some(default_font) = self.default_font.as_ref() {
             scene.set_default_font(Arc::clone(default_font));
         }
@@ -552,6 +552,10 @@ impl EngineAssetStore {
         if sync_models {
             self.sync_models3d_into_scene(scene);
         }
+    }
+
+    fn sync_into_scene_with_models(&self, scene: &mut Scene, sync_models: bool) {
+        self.sync_assets_without_instantiating(scene, sync_models);
         // Instantiate pending script / Scene3D controllers AFTER scripts, shaders,
         // and models have all been synchronized so `init(self)` sees every asset.
         scene.instantiate_pending_scripts();
@@ -934,32 +938,37 @@ impl EngineFile {
             scene.scripts.set_external_backend(backend);
             scene.scripts.sync_interactive_flags(&mut scene.tree);
         }
+        let synced_asset_revision = Rc::new(Cell::new(0u64));
         let synced_models3d_revision = Rc::new(Cell::new(0u64));
         scene.set_lazy_model3d_sync(make_lazy_model3d_sync(
             Rc::clone(&self.assets),
+            Rc::clone(&synced_asset_revision),
             Rc::clone(&synced_models3d_revision),
         ));
         let assets_for_subscenes = Rc::clone(&self.assets);
         scene
             .scripts
             .set_scene_initializer(Rc::new(move |sub_scene| {
+                let sub_synced_asset_rev = Rc::new(Cell::new(0u64));
                 let sub_synced_models3d_rev = Rc::new(Cell::new(0u64));
                 sub_scene.set_lazy_model3d_sync(make_lazy_model3d_sync(
                     Rc::clone(&assets_for_subscenes),
+                    Rc::clone(&sub_synced_asset_rev),
                     Rc::clone(&sub_synced_models3d_rev),
                 ));
                 let store = assets_for_subscenes.borrow();
-                let sync_models = !sub_scene.models.is_empty() || !sub_scene.scene3d.is_empty();
+                let sync_models = sub_scene.has_live_3d_nodes();
                 store.sync_into_scene_with_models(sub_scene, sync_models);
+                sub_synced_asset_rev.set(store.revision);
                 if sync_models {
                     sub_synced_models3d_rev.set(store.models3d_revision);
                 }
             }));
-        let synced_asset_revision = {
+        {
             let store = self.assets.borrow();
             store.sync_into_scene_with_models(&mut scene, false);
-            store.revision
-        };
+            synced_asset_revision.set(store.revision);
+        }
         if !def.init_nxcb.is_empty() {
             scene
                 .apply_command_buffer(&def.init_nxcb)
@@ -1233,7 +1242,7 @@ pub struct EnginePlayer {
     id: u64,
     pub scene: Scene,
     assets: Rc<RefCell<EngineAssetStore>>,
-    synced_asset_revision: u64,
+    synced_asset_revision: Rc<Cell<u64>>,
     synced_models3d_revision: Rc<Cell<u64>>,
     driver: Option<Box<dyn EngineDriver>>,
     undelivered_events: VecDeque<EnginePlayerEvent>,
@@ -1468,10 +1477,10 @@ impl EnginePlayer {
     /// Pull any late-arriving asset registrations from the owning [`EngineFile`].
     pub fn sync_assets(&mut self) {
         let store = self.assets.borrow();
-        let scene_uses_3d = !self.scene.models.is_empty() || !self.scene.scene3d.is_empty();
-        if store.revision != self.synced_asset_revision {
+        let scene_uses_3d = self.scene.has_live_3d_nodes();
+        if store.revision != self.synced_asset_revision.get() {
             store.sync_into_scene_with_models(&mut self.scene, scene_uses_3d);
-            self.synced_asset_revision = store.revision;
+            self.synced_asset_revision.set(store.revision);
             if scene_uses_3d {
                 self.synced_models3d_revision.set(store.models3d_revision);
             }
@@ -1887,11 +1896,21 @@ impl EnginePlayer {
 
 fn make_lazy_model3d_sync(
     assets: Rc<RefCell<EngineAssetStore>>,
+    synced_asset_revision: Rc<Cell<u64>>,
     synced_models3d_revision: Rc<Cell<u64>>,
 ) -> Rc<dyn Fn(&mut Scene)> {
     Rc::new(move |scene: &mut Scene| {
         let store = assets.borrow();
-        if !store.models3d.is_empty() && store.models3d_revision != synced_models3d_revision.get() {
+        if store.revision != synced_asset_revision.get() {
+            // Synchronize the complete outstanding asset revision (including any
+            // replacement scripts or shaders) before `apply_command_buffer`
+            // instantiates pending controllers so superseded controllers never run.
+            store.sync_assets_without_instantiating(scene, true);
+            synced_asset_revision.set(store.revision);
+            synced_models3d_revision.set(store.models3d_revision);
+        } else if !store.models3d.is_empty()
+            && store.models3d_revision != synced_models3d_revision.get()
+        {
             store.sync_models3d_into_scene(scene);
             synced_models3d_revision.set(store.models3d_revision);
         }

@@ -1402,7 +1402,67 @@ fn validate_bytecode_summary_matches_loader_verifier_on_child_protos() -> TestRe
         "vm.load must also reject nil table template key",
     )?;
 
-    // 5. Scratch memory budget enforcement rejects chunks exceeding the configured scratch limit.
+    // 5. NaN vector constant as table template key rejected by both validator and loader.
+    let mut bad_vec_table_key = vec![
+        3u8, 0, 1, // v3, 0 strings, 1 proto
+        2, 0, 0, 0,
+        1, // sizecode
+    ];
+    bad_vec_table_key.extend_from_slice(&ret0.to_le_bytes());
+    bad_vec_table_key.push(2); // sizek = 2
+    bad_vec_table_key.push(tag::CONSTANT_VECTOR);
+    bad_vec_table_key.extend_from_slice(&f32::NAN.to_le_bytes());
+    bad_vec_table_key.extend_from_slice(&0.0f32.to_le_bytes());
+    bad_vec_table_key.extend_from_slice(&0.0f32.to_le_bytes());
+    bad_vec_table_key.extend_from_slice(&0.0f32.to_le_bytes());
+    bad_vec_table_key.extend_from_slice(&[
+        tag::CONSTANT_TABLE,
+        1, // 1 key
+        0, // key = k0 (Vector with NaN!)
+        0, 0, 0, 0, 0, 0,
+    ]);
+    check(
+        crate::validate_bytecode_summary(&bad_vec_table_key).is_err(),
+        "validate_bytecode_summary must reject NaN vector table template key",
+    )?;
+    check(
+        vm.load(b"bad_vec_table_key", &bad_vec_table_key).is_err(),
+        "vm.load must also reject NaN vector table template key",
+    )?;
+
+    // 6. Import constant used as table template key sets `has_import_table_keys`
+    //    so callers conservatively verify against the bounded VM environment.
+    let mut import_table_key = vec![
+        3u8, 1, // v3, 1 string
+        3, b'f', b'o', b'o', // string 1 = "foo"
+        1, // 1 proto
+        2, 0, 0, 0,
+        1, // sizecode
+    ];
+    import_table_key.extend_from_slice(&ret0.to_le_bytes());
+    import_table_key.push(3); // sizek = 3
+    import_table_key.extend_from_slice(&[tag::CONSTANT_STRING, 1]); // k0 = "foo"
+    import_table_key.push(tag::CONSTANT_IMPORT);
+    let import_id: u32 = 1u32 << 30; // 1 segment, key = k0
+    import_table_key.extend_from_slice(&import_id.to_le_bytes()); // k1 = import("foo")
+    import_table_key.extend_from_slice(&[
+        tag::CONSTANT_TABLE,
+        1, // 1 key
+        1, // key = k1 (CONSTANT_IMPORT)
+        0, 0, 0, 0, 0, 0,
+    ]);
+    let import_summary = crate::validate_bytecode_summary(&import_table_key)
+        .map_err(|e| Error::Host(e.to_string()))?;
+    check(
+        import_summary.has_import_table_keys,
+        "import constant table template key must set has_import_table_keys",
+    )?;
+    check(
+        vm.load(b"import_table_key", &import_table_key).is_err(),
+        "vm.load must reject unresolved nil import constant as table template key",
+    )?;
+
+    // 7. Scratch memory budget enforcement rejects chunks exceeding the configured scratch limit.
     check(
         crate::bytecode::validate::validate_bytecode_summary_with_scratch_limit(&valid, 4).is_err(),
         "validator must reject chunk when scratch allocations exceed budget",
@@ -1411,8 +1471,8 @@ fn validate_bytecode_summary_matches_loader_verifier_on_child_protos() -> TestRe
         crate::bytecode::validate::validate_bytecode_summary_with_scratch_limit(&valid, 1024)
             .map_err(|e| Error::Host(e.to_string()))?;
     check(
-        under_budget.main_returns_pure_closure,
-        "validator must accept chunk within scratch budget",
+        under_budget.main_returns_pure_closure && under_budget.estimated_load_heap_bytes > 0,
+        "validator must accept chunk within scratch budget and estimate load heap",
     )
 }
 

@@ -51,6 +51,12 @@ pub struct BytecodeModuleSummary {
     /// True iff any prototype reads a Scene3D-exclusive global (`Quat` or
     /// `Mesh3D`) via `GETIMPORT` or `GETGLOBAL`.
     pub references_scene3d_globals: bool,
+    /// True iff any table template constant uses a `CONSTANT_IMPORT` key whose
+    /// validity (`nil` rejection) depends on the runtime environment.
+    pub has_import_table_keys: bool,
+    /// Conservative upper bound in bytes on the VM heap memory required by
+    /// `Vm::load` for this chunk.
+    pub estimated_load_heap_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +74,7 @@ enum ConstantKind {
     Import,
     Table,
     Closure(u8),
-    Vector,
+    Vector { has_nan: bool },
     Integer,
 }
 
@@ -170,9 +176,17 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
     let string_count = cursor.read_count("string count", 1)?;
     let (mut strings, _strings_bytes) =
         budget.reserve_vec::<StringTag>(string_count, "string table")?;
+    // Conservative upper bound on VM heap charges in `bytecode::load::load`:
+    // main closure (48) + string table reserve (string_count * 16) + per-string
+    // heap/intern overhead (40 + len) + proto table reserve.
+    let mut estimated_load_heap_bytes: usize = 48usize
+        .saturating_add(string_count.saturating_mul(16));
     for _ in 0..string_count {
         let length = cursor.read_count("string length", 1)?;
         let bytes = cursor.take(length, "string bytes")?;
+        estimated_load_heap_bytes = estimated_load_heap_bytes
+            .saturating_add(40)
+            .saturating_add(length);
         strings.push(if is_scene3d_exclusive_global(bytes) {
             StringTag::Scene3dExclusive
         } else {
@@ -196,12 +210,15 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
             "proto table is empty; main proto would be out of bounds",
         ));
     }
+    estimated_load_heap_bytes =
+        estimated_load_heap_bytes.saturating_add(proto_count.saturating_mul(16));
 
     let (mut proto_nups, _proto_nups_bytes) =
         budget.reserve_vec::<u8>(proto_count, "proto upvalue table")?;
     let (mut proto_pure_closure, _proto_pure_bytes) =
         budget.reserve_vec::<bool>(proto_count, "proto summary table")?;
     let mut references_scene3d_globals = false;
+    let mut has_import_table_keys = false;
     for proto_index in 0..proto_count {
         let info = validate_proto(
             &mut cursor,
@@ -216,6 +233,9 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
         proto_nups.push(info.nups);
         proto_pure_closure.push(info.returns_pure_closure);
         references_scene3d_globals |= info.references_scene3d_globals;
+        has_import_table_keys |= info.has_import_table_keys;
+        estimated_load_heap_bytes =
+            estimated_load_heap_bytes.saturating_add(info.estimated_load_heap_bytes);
     }
 
     let main_id = cursor.read_count("main proto id", 0)?;
@@ -239,6 +259,8 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
     Ok(BytecodeModuleSummary {
         main_returns_pure_closure: proto_pure_closure.get(main_id).copied().unwrap_or(false),
         references_scene3d_globals,
+        has_import_table_keys,
+        estimated_load_heap_bytes,
     })
 }
 
@@ -246,6 +268,8 @@ struct ValidatedProtoInfo {
     nups: u8,
     returns_pure_closure: bool,
     references_scene3d_globals: bool,
+    has_import_table_keys: bool,
+    estimated_load_heap_bytes: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -318,8 +342,14 @@ fn validate_proto(
     let size_k = cursor.read_count("constant count", 1)?;
     let (mut constants, constants_bytes) =
         budget.reserve_vec::<ConstantKind>(size_k, "proto constants")?;
+    let mut has_import_table_keys = false;
+    // Upper-bound proto fixed cost (128) + code/ic (16/word incl. loader reserves) +
+    // constants (32/entry incl. Value reserve) + child slots (24/child).
+    let mut estimated_load_heap_bytes: usize = 128usize
+        .saturating_add(size_code.saturating_mul(16))
+        .saturating_add(size_k.saturating_mul(32));
     for _ in 0..size_k {
-        constants.push(validate_constant(
+        let (kind, extra_heap) = validate_constant(
             cursor,
             strings,
             proto_nups,
@@ -327,10 +357,15 @@ fn validate_proto(
             proto_index,
             size_k,
             &constants,
-        )?);
+            &mut has_import_table_keys,
+        )?;
+        estimated_load_heap_bytes = estimated_load_heap_bytes.saturating_add(extra_heap);
+        constants.push(kind);
     }
 
     let size_p = cursor.read_count("child proto count", 1)?;
+    estimated_load_heap_bytes =
+        estimated_load_heap_bytes.saturating_add(size_p.saturating_mul(24));
     let (mut child_nups, child_nups_bytes) =
         budget.reserve_vec::<u8>(size_p, "proto children")?;
     for _ in 0..size_p {
@@ -383,6 +418,9 @@ fn validate_proto(
                 .checked_add(1)
                 .ok_or_else(|| BytecodeValidationError::new("abslineinfo size overflow"))?,
         };
+        estimated_load_heap_bytes = estimated_load_heap_bytes
+            .saturating_add(size_code)
+            .saturating_add(intervals.saturating_mul(8));
         cursor.skip(size_code, "lineinfo byte deltas")?;
         cursor.skip(
             intervals
@@ -430,9 +468,12 @@ fn validate_proto(
         nups,
         returns_pure_closure,
         references_scene3d_globals,
+        has_import_table_keys,
+        estimated_load_heap_bytes,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_constant(
     cursor: &mut Cursor<'_>,
     strings: &[StringTag],
@@ -441,24 +482,36 @@ fn validate_constant(
     proto_index: usize,
     size_k: usize,
     previous_constants: &[ConstantKind],
-) -> Result<ConstantKind, BytecodeValidationError> {
+    has_import_table_keys: &mut bool,
+) -> Result<(ConstantKind, usize), BytecodeValidationError> {
     let string_count = strings.len();
     let constant_tag = cursor.read_u8("constant tag")?;
     match constant_tag {
-        tag::CONSTANT_NIL => Ok(ConstantKind::Nil),
+        tag::CONSTANT_NIL => Ok((ConstantKind::Nil, 0)),
         tag::CONSTANT_BOOLEAN => {
             cursor.read_u8("boolean constant")?;
-            Ok(ConstantKind::Boolean)
+            Ok((ConstantKind::Boolean, 0))
         }
         tag::CONSTANT_NUMBER => {
             let value = f64::from_le_bytes(cursor.read_array::<8>("number constant")?);
-            Ok(ConstantKind::Number {
-                is_nan: value.is_nan(),
-            })
+            Ok((
+                ConstantKind::Number {
+                    is_nan: value.is_nan(),
+                },
+                0,
+            ))
         }
         tag::CONSTANT_VECTOR => {
-            cursor.skip(16, "vector constant")?;
-            Ok(ConstantKind::Vector)
+            let x = f32::from_le_bytes(cursor.read_array::<4>("vector x")?);
+            let y = f32::from_le_bytes(cursor.read_array::<4>("vector y")?);
+            let z = f32::from_le_bytes(cursor.read_array::<4>("vector z")?);
+            let _w = cursor.read_array::<4>("vector w")?;
+            Ok((
+                ConstantKind::Vector {
+                    has_nan: x.is_nan() || y.is_nan() || z.is_nan(),
+                },
+                0,
+            ))
         }
         tag::CONSTANT_STRING => {
             let sid = cursor.read_string_id(string_count, "string constant", true)?;
@@ -466,7 +519,7 @@ fn validate_constant(
                 .checked_sub(1)
                 .and_then(|idx| strings.get(idx).copied())
                 .unwrap_or(StringTag::Other);
-            Ok(ConstantKind::String(tag))
+            Ok((ConstantKind::String(tag), 0))
         }
         tag::CONSTANT_IMPORT => {
             let id = cursor.read_u32("import constant")?;
@@ -488,15 +541,25 @@ fn validate_constant(
                     )));
                 }
             }
-            Ok(ConstantKind::Import)
+            Ok((ConstantKind::Import, 0))
         }
         tag::CONSTANT_TABLE => {
             let keys = cursor.read_count("table constant key count", 1)?;
             for _ in 0..keys {
                 let key = cursor.read_count("table constant key", 0)?;
-                validate_table_template_key(key, previous_constants, "table constant key")?;
+                validate_table_template_key(
+                    key,
+                    previous_constants,
+                    "table constant key",
+                    has_import_table_keys,
+                )?;
             }
-            Ok(ConstantKind::Table)
+            let table_heap = 64usize.saturating_add(
+                keys.checked_next_power_of_two()
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(48),
+            );
+            Ok((ConstantKind::Table, table_heap))
         }
         tag::CONSTANT_TABLE_WITH_CONSTANTS => {
             let keys = cursor.read_count("table-with-constants key count", 5)?;
@@ -506,6 +569,7 @@ fn validate_constant(
                     key,
                     previous_constants,
                     "table-with-constants key",
+                    has_import_table_keys,
                 )?;
                 let constant_idx = cursor.read_i32("table-with-constants value")?;
                 if let Ok(constant_idx) = usize::try_from(constant_idx) {
@@ -516,13 +580,19 @@ fn validate_constant(
                     )?;
                 }
             }
-            Ok(ConstantKind::Table)
+            let table_heap = 64usize.saturating_add(
+                keys.checked_next_power_of_two()
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(48),
+            );
+            Ok((ConstantKind::Table, table_heap))
         }
         tag::CONSTANT_CLOSURE => {
             let fid = cursor.read_count("closure proto id", 0)?;
             validate_prior_proto(fid, proto_count, proto_index, "closure proto id")?;
             let nups = proto_nups.get(fid).copied().unwrap_or(u8::MAX);
-            Ok(ConstantKind::Closure(nups))
+            let closure_heap = 48usize.saturating_add(usize::from(nups).saturating_mul(16));
+            Ok((ConstantKind::Closure(nups), closure_heap))
         }
         tag::CONSTANT_CLASS_SHAPE => Err(BytecodeValidationError::new(
             "class shape constants (user-defined classes) are not supported",
@@ -533,7 +603,7 @@ fn validate_constant(
         tag::CONSTANT_INTEGER => {
             cursor.read_u8("integer constant sign")?;
             cursor.read_var_u64("integer constant magnitude")?;
-            Ok(ConstantKind::Integer)
+            Ok((ConstantKind::Integer, 0))
         }
         other => Err(BytecodeValidationError::new(format!(
             "unknown constant tag {other}"
@@ -545,15 +615,23 @@ fn validate_table_template_key(
     key: usize,
     previous_constants: &[ConstantKind],
     what: &str,
+    has_import_table_keys: &mut bool,
 ) -> Result<(), BytecodeValidationError> {
     validate_constant_index(key, previous_constants.len(), what)?;
-    if matches!(
-        previous_constants.get(key),
-        Some(ConstantKind::Nil | ConstantKind::Number { is_nan: true })
-    ) {
-        return Err(BytecodeValidationError::new(format!(
-            "{what} {key} is not a valid table key"
-        )));
+    match previous_constants.get(key) {
+        Some(
+            ConstantKind::Nil
+            | ConstantKind::Number { is_nan: true }
+            | ConstantKind::Vector { has_nan: true },
+        ) => {
+            return Err(BytecodeValidationError::new(format!(
+                "{what} {key} is not a valid table key"
+            )));
+        }
+        Some(ConstantKind::Import) => {
+            *has_import_table_keys = true;
+        }
+        _ => {}
     }
     Ok(())
 }

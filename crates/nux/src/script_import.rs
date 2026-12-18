@@ -426,6 +426,7 @@ fn mint_shader_provenance(
 /// trusted native Metal MSL / Android Vulkan WGSL shaders, and `Input<Artboard>`).
 pub struct EngineScriptHost {
     vm: Option<Rc<ScriptVm>>,
+    bound_render_context: Option<nux_render_api::PersistentFactoryContext>,
     pixel_ratio: std::cell::Cell<f32>,
     shaders: HashMap<String, (Vec<u8>, Option<GpuCanvasShaderProvenance>)>,
     programs: HashMap<String, nux_scripting::vm::ScriptProgram>,
@@ -436,6 +437,7 @@ impl EngineScriptHost {
     pub fn new() -> Self {
         Self {
             vm: None,
+            bound_render_context: None,
             pixel_ratio: std::cell::Cell::new(1.0),
             shaders: HashMap::new(),
             programs: HashMap::new(),
@@ -523,6 +525,23 @@ impl EngineScriptHost {
         Ok(program)
     }
 
+    fn validate_render_factory(
+        &self,
+        factory: &mut dyn Factory,
+    ) -> std::result::Result<nux_render_api::PersistentFactoryContext, ScriptError> {
+        let candidate = factory.persistent_context().ok_or_else(|| {
+            ScriptError::new("scripted files require a PersistentFactory renderer context")
+        })?;
+        if let Some(current) = self.bound_render_context.as_ref()
+            && current.identity() != candidate.identity()
+        {
+            return Err(ScriptError::new(
+                "scripting VM is already bound to a different persistent render context",
+            ));
+        }
+        Ok(candidate)
+    }
+
     /// Validate a `SignedContent`-enveloped script module and register it under `name`.
     ///
     /// Uses zero-VM structural bytecode inspection to reject invalid envelopes/bytecode
@@ -536,32 +555,38 @@ impl EngineScriptHost {
         bytes: &[u8],
         factory: &mut dyn Factory,
     ) -> std::result::Result<(), ScriptError> {
+        let candidate_context = self.validate_render_factory(factory)?;
         let summary = nux_engine::scene3d::Scene3dTable::inspect_enveloped_script_bytecode(bytes)
             .map_err(|e| ScriptError::new(format!("ScriptAsset '{name}': {e}")))?;
 
-        // 1. Pure factory closure (`return function(...) ... end`):
-        //    Module scope has zero global accesses or side effects and unconditionally
-        //    returns a function. Keep the bytecode pending so `<canvas>` nodes compile
-        //    it lazily on demand (including scripts that guard optional 3D globals like
-        //    `if Quat ~= nil then ... end`), without booting `<canvas>` `ScriptVm`
-        //    upfront for `<scene3d>` controllers.
-        if summary.main_returns_pure_closure {
+        // 1. Pure factory closure (`return function(...) ... end`) that fits
+        //    within the hardened VM load-heap ceiling without import-keyed
+        //    table templates: module scope has zero global accesses or side
+        //    effects and unconditionally returns a function. Keep the bytecode
+        //    pending so `<canvas>` nodes compile it lazily on demand (including
+        //    scripts that guard optional 3D globals like `if Quat ~= nil`),
+        //    without booting `<canvas>` `ScriptVm` upfront for `<scene3d>`
+        //    controllers.
+        if summary.main_returns_pure_closure && summary.fits_hardened_vm_zero_boot {
+            self.bound_render_context = Some(candidate_context);
             self.programs.remove(name);
             self.pending_scripts.insert(name.to_owned(), bytes.to_vec());
             return Ok(());
         }
 
-        // 2. Non-trivial module scope referencing Scene3D-exclusive globals
-        //    (`Quat` / `Mesh3D`): try Scene3D validation first to avoid booting a
-        //    `<canvas>` `ScriptVm` that would error on missing 3D globals. Retain
-        //    `pending_scripts` if valid so a canvas module probing `Quat ~= nil` at
-        //    module scope can still compile lazily if mounted on `<canvas>`. If
-        //    Scene3D validation rejects it (e.g. a canvas module using both
-        //    `Path.new()` and `if Quat ~= nil`), fall through to `<canvas>` `ScriptVm`.
+        // 2. Non-trivial module scope (or oversized/import-table-keyed chunk)
+        //    referencing Scene3D-exclusive globals (`Quat` / `Mesh3D`): try
+        //    Scene3D validation first to avoid booting a `<canvas>` `ScriptVm`
+        //    that would error on missing 3D globals. Retain `pending_scripts`
+        //    if valid so a canvas module probing `Quat ~= nil` at module scope
+        //    can still compile lazily if mounted on `<canvas>`. If Scene3D
+        //    validation rejects it (e.g. a canvas module using both `Path.new()`
+        //    and `if Quat ~= nil`), fall through to `<canvas>` `ScriptVm`.
         let mut tried_scene3d = false;
         if summary.references_scene3d_globals {
             tried_scene3d = true;
             if nux_engine::scene3d::Scene3dTable::validate_scene3d_enveloped_module(name, bytes) {
+                self.bound_render_context = Some(candidate_context);
                 self.programs.remove(name);
                 self.pending_scripts.insert(name.to_owned(), bytes.to_vec());
                 return Ok(());
@@ -579,6 +604,7 @@ impl EngineScriptHost {
             .ok_or_else(|| ScriptError::new("script VM unavailable"))?;
         match vm.register_protocol_script_with_factory(name, bytes, factory) {
             Ok(program) => {
+                self.bound_render_context = Some(candidate_context);
                 self.pending_scripts.remove(name);
                 self.programs.insert(name.to_owned(), program);
                 Ok(())
@@ -589,6 +615,7 @@ impl EngineScriptHost {
                         name, bytes,
                     )
                 {
+                    self.bound_render_context = Some(candidate_context);
                     self.programs.remove(name);
                     self.pending_scripts.remove(name);
                     Ok(())

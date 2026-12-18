@@ -284,6 +284,13 @@ impl Model3dTable {
         self.models.is_empty()
     }
 
+    /// Returns `true` iff at least one live `<model3d>` node currently exists in
+    /// the scene (ignoring retired slots retained for reuse).
+    #[inline]
+    pub fn has_live_models(&self) -> bool {
+        !self.node_to_model.is_empty()
+    }
+
     #[inline]
     pub fn pixel_ratio(&self) -> f32 {
         self.pixel_ratio
