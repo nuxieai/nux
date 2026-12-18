@@ -1428,6 +1428,37 @@ impl DrawOrder {
         }
     }
 
+    /// Dirty stacking contexts of any live `ClippingShape` owners whose clip
+    /// source (direct shape or container holding a shape child) is retired.
+    pub fn mark_clip_owners_dirty_for_retired_node(&mut self, tree: &TreeTable, retired: NodeIdx) {
+        if self.clips.is_empty() {
+            return;
+        }
+        let retired_parent = tree.parent(retired);
+        let mut to_dirty: Vec<StackingCtxId> = Vec::new();
+        for clip in &self.clips {
+            if !clip.alive || !clip.is_visible {
+                continue;
+            }
+            let Some(src) = clip.source_node else {
+                continue;
+            };
+            if src == retired || (retired_parent.is_some() && src == retired_parent) {
+                let owner = clip.owner_node;
+                if tree.is_idx_alive(owner) {
+                    to_dirty.push(tree.stacking_ctx(owner));
+                    let owner_parent = tree.parent(owner);
+                    if owner_parent.is_some() {
+                        to_dirty.push(tree.stacking_ctx(owner_parent));
+                    }
+                }
+            }
+        }
+        for ctx in to_dirty {
+            self.mark_dirty(ctx);
+        }
+    }
+
     pub fn set_clip_property(
         &mut self,
         id: u32,
