@@ -481,14 +481,14 @@ pub fn decode_image_rgba_unbounded(data: &[u8]) -> Option<DecodedImageRgba> {
     decode_image_rgba_internal(data, None)
 }
 
-/// Fully decode using baseline safety ceilings, then apply stricter
+/// Validate an encoded image against baseline safety ceilings and a stricter
 /// caller-owned admission policy.
 ///
-/// The policy is checked against baseline-safe header dimensions before the
-/// pixel allocation, then acceptance is proven by strict single-pass portable
-/// decoding on all platforms so truncated or partially corrupt compressed
-/// streams (which platform display decoders such as Apple ImageIO may conceal
-/// with zero-filled pixels) are deterministically rejected before publication.
+/// The policy is checked against baseline-safe header dimensions before pixel
+/// allocation, then acceptance is proven by single-pass structural validation
+/// (streaming PNG validation with bounded metadata/window limits and portable
+/// JPEG/WebP decoding) plus Apple ImageIO dimension/materialization agreement
+/// on Apple hosts.
 #[must_use]
 pub fn validate_encoded_image_with_policy(
     data: &[u8],
@@ -954,7 +954,9 @@ fn validate_portable_png(
     options.set_skip_ancillary_crc_failures(false);
     let mut decoder = png::StreamingDecoder::new_with_options(options);
     decoder.set_ignore_text_chunk(true);
-    #[cfg(not(feature = "icc"))]
+    // Skip ICC profile inflation during structural validation (the `StreamingDecoder`
+    // uses `Limits { bytes: usize::MAX }` internally); chunk CRC and raw chunk
+    // buffer budget under `feature = "icc"` are still verified below.
     decoder.set_ignore_iccp_chunk(true);
     let mut scratch = zeroed_buffer(SCRATCH_BYTES)?;
     let mut region = png::UnfilterRegion::default();
@@ -1086,14 +1088,6 @@ fn validate_portable_png(
                 expected = Some(dims);
                 current_scanlines = Some(validator);
                 frame_decompressed = 0;
-            }
-            #[cfg(feature = "icc")]
-            png::Decoded::ChunkComplete(png::chunk::iCCP) => {
-                if let Some(profile) = decoder.info().and_then(|info| info.icc_profile.as_ref())
-                    && let Some(next_limit) = remaining_limit.checked_sub(profile.len())
-                {
-                    remaining_limit = next_limit;
-                }
             }
             png::Decoded::ChunkComplete(png::chunk::fcTL) => {
                 let info = decoder.info()?;
@@ -1299,15 +1293,7 @@ fn parse_vp8l_header_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
-/// Verify that inner `VP8 ` / `VP8L` frame headers inside a `VP8X` container
-/// match their declared canvas or `ANMF` frame dimensions before calling
-/// `image_webp::WebPDecoder::read_image` (whose `Vp8Decoder` allocates YUV
-/// planes from the inner frame header before checking canvas bounds).
-fn verify_webp_inner_frame_dimensions(
-    data: &[u8],
-    canvas_width: u32,
-    canvas_height: u32,
-) -> Option<()> {
+fn webp_riff_slice(data: &[u8]) -> Option<&[u8]> {
     let riff_header: &[u8; 12] = data.get(..12)?.try_into().ok()?;
     let [
         b'R',
@@ -1326,12 +1312,25 @@ fn verify_webp_inner_frame_dimensions(
     else {
         return None;
     };
-    let riff_end = usize::try_from(u32::from_le_bytes([s0, s1, s2, s3]))
-        .ok()?
-        .checked_add(8)?;
-    if riff_end > data.len() {
+    let riff_size = usize::try_from(u32::from_le_bytes([s0, s1, s2, s3])).ok()?;
+    if riff_size < 4 {
         return None;
     }
+    let riff_end = riff_size.checked_add(8)?;
+    data.get(..riff_end)
+}
+
+/// Verify that inner `VP8 ` / `VP8L` frame headers inside a `VP8X` container
+/// match their declared canvas or `ANMF` frame dimensions before calling
+/// `image_webp::WebPDecoder::read_image` (whose `Vp8Decoder` allocates YUV
+/// planes from the inner frame header before checking canvas bounds).
+fn verify_webp_inner_frame_dimensions(
+    data: &[u8],
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<()> {
+    let data = webp_riff_slice(data)?;
+    let riff_end = data.len();
     let first_chunk: &[u8; 8] = data.get(12..20)?.try_into().ok()?;
     let [c0, c1, c2, c3, n0, n1, n2, n3] = *first_chunk;
     let first_size = usize::try_from(u32::from_le_bytes([n0, n1, n2, n3])).ok()?;
@@ -1894,7 +1893,8 @@ fn decode_portable_webp_rgba(
     max_decoded_bytes: Option<usize>,
     policy: Option<ImageAdmissionPolicy>,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).ok()?;
+    let bounded = webp_riff_slice(data)?;
+    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bounded)).ok()?;
     decoder.set_memory_limit(max_decoded_bytes.unwrap_or(usize::MAX));
     let (width, height) = decoder.dimensions();
     let expected = DecodedImageDimensions { width, height };
@@ -1904,10 +1904,10 @@ fn decode_portable_webp_rgba(
     {
         return None;
     }
-    if !is_complete_webp_container(data) {
+    if !is_complete_webp_container(bounded) {
         return None;
     }
-    verify_webp_inner_frame_dimensions(data, width, height)?;
+    verify_webp_inner_frame_dimensions(bounded, width, height)?;
     let has_alpha = decoder.has_alpha();
     // Always read/validate the ICCP chunk extent independently of `feature = "icc"`
     // so truncated ICCP chunks are rejected consistently across feature cuts.
@@ -2028,11 +2028,12 @@ fn preflight_jpeg_with_limit(data: &[u8], max_decoded_bytes: Option<usize>) -> O
 }
 
 fn preflight_webp_with_limit(data: &[u8], max_decoded_bytes: Option<usize>) -> Option<(u32, u32)> {
-    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).ok()?;
+    let bounded = webp_riff_slice(data)?;
+    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bounded)).ok()?;
     decoder.set_memory_limit(max_decoded_bytes.unwrap_or(usize::MAX));
     let dimensions = decoder.dimensions();
     decoded_rgba_len_with_limit(dimensions.0, dimensions.1, max_decoded_bytes)?;
-    verify_webp_inner_frame_dimensions(data, dimensions.0, dimensions.1)?;
+    verify_webp_inner_frame_dimensions(bounded, dimensions.0, dimensions.1)?;
     Some(dimensions)
 }
 
@@ -3322,6 +3323,29 @@ mod tests {
         let decoded_small_idat =
             decode_image_rgba(&small_idat_png).expect("small-IDAT PNG decodes");
         assert_eq!((decoded_small_idat.width, decoded_small_idat.height), (256, 100));
+
+        // Valid VP8X WebP with trailing bytes outside the RIFF extent (e.g. an
+        // incomplete ICCP header after `riff_end`) must be inspected identically
+        // across preflight, strict admission, and runtime decode on all platforms.
+        let mut vp8x_trailing_garbage = static_alph_vp8_exif.clone();
+        vp8x_trailing_garbage.extend_from_slice(b"ICCP\x34\x00\x00\x00\x00\x00");
+        assert_eq!(
+            preflight_encoded_image(&vp8x_trailing_garbage),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 2,
+            })
+        );
+        assert_eq!(
+            validate_encoded_image(&vp8x_trailing_garbage),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 2,
+            })
+        );
+        let decoded_trailing =
+            decode_image_rgba(&vp8x_trailing_garbage).expect("VP8X with trailing bytes decodes");
+        assert_eq!((decoded_trailing.width, decoded_trailing.height), (2, 2));
     }
 
     fn test_png_crc32(bytes: &[u8]) -> u32 {
