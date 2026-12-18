@@ -712,6 +712,12 @@ pub(crate) trait GLExecutionProvider {
         GL_NONE
     }
 
+    /// Non-blocking browser `WebGL2RenderingContext.isContextLost()` check
+    /// without invoking `gl.finish()` or `gl.getError()`.
+    fn isContextLost(&mut self) -> bool {
+        false
+    }
+
     fn contextLost(&mut self, nextGeneration: u64);
 }
 
@@ -1272,6 +1278,10 @@ impl GLExecutionDomain {
 
     pub(crate) fn finishAndGetError(&self) -> GLenum {
         self.withProvider(|provider| provider.finishAndGetError())
+    }
+
+    pub(crate) fn isContextLost(&self) -> bool {
+        self.withProvider(|provider| provider.isContextLost())
     }
 
     pub(crate) fn markContextLost(&self) {

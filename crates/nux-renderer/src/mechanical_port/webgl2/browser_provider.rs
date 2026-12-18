@@ -1570,6 +1570,12 @@ impl GLExecutionProvider for BrowserWebGl2Provider {
         self.call("getError", &[]).as_f64().unwrap_or(0.0) as GLenum
     }
 
+    fn isContextLost(&mut self) -> bool {
+        self.call("isContextLost", &[])
+            .as_bool()
+            .unwrap_or(false)
+    }
+
     fn contextLost(&mut self, _nextGeneration: u64) {
         self.names.clear();
         self.extensions.clear();
