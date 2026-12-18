@@ -1,14 +1,13 @@
-#![cfg(feature = "renderer-metal")]
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use nux_engine::MAX_BACKDROP_SPLITS_PER_FRAME;
 use nux_engine::filter::{PROP_BACKDROP_BLUR, PROP_BACKDROP_SATURATE, TYPE_BOX_FILTER};
 use nux_engine::id::ObjectRef;
 use nux_engine::nxcb::NxcbBuilder;
 use nux_engine::scene::{Scene, TYPE_LAYOUT_COMPONENT};
 use nux_engine::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+use nux_engine::transform::PROP_OPACITY;
+use nux_engine::{MAX_BACKDROP_NESTING_DEPTH, MAX_BACKDROP_SPLITS_PER_FRAME};
 
 mod css_keys {
     pub const LAYOUT_CSS_STYLE: u16 = 61000;
@@ -165,51 +164,50 @@ impl Factory for SessionFactory {
 fn add_box(
     b: &mut NxcbBuilder,
     base_id: u64,
+    parent: ObjectRef,
+    after: Option<ObjectRef>,
     left: f32,
     top: f32,
     w: f32,
     h: f32,
-    color: u32,
+    color: Option<u32>,
     backdrop_blur: Option<f32>,
 ) {
-    b.create(
-        base_id,
-        TYPE_LAYOUT_COMPONENT,
-        Some(ObjectRef::Loaded(0)),
-        None,
-    )
-    .create(
-        base_id + 1,
-        css_keys::LAYOUT_CSS_STYLE,
-        Some(ObjectRef::Id(base_id)),
-        None,
-    )
-    .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::DISPLAY, 1)
-    .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::POSITION, 2)
-    .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::INSET_TOP_KIND, 1)
-    .set_number(
-        ObjectRef::Id(base_id + 1),
-        css_keys::INSET_TOP_KIND + 1,
-        top,
-    )
-    .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::INSET_TOP_KIND + 9, 1)
-    .set_number(
-        ObjectRef::Id(base_id + 1),
-        css_keys::INSET_TOP_KIND + 10,
-        left,
-    )
-    .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::WIDTH_KIND, 1)
-    .set_number(ObjectRef::Id(base_id + 1), css_keys::WIDTH_KIND + 1, w)
-    .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::HEIGHT_KIND, 1)
-    .set_number(ObjectRef::Id(base_id + 1), css_keys::HEIGHT_KIND + 1, h)
-    .create(base_id + 2, TYPE_FILL, Some(ObjectRef::Id(base_id)), None)
-    .create(
-        base_id + 3,
-        TYPE_SOLID_COLOR,
-        Some(ObjectRef::Id(base_id + 2)),
-        None,
-    )
-    .set_color(ObjectRef::Id(base_id + 3), PROP_SOLID_COLOR_VALUE, color);
+    b.create(base_id, TYPE_LAYOUT_COMPONENT, Some(parent), after)
+        .create(
+            base_id + 1,
+            css_keys::LAYOUT_CSS_STYLE,
+            Some(ObjectRef::Id(base_id)),
+            None,
+        )
+        .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::DISPLAY, 1)
+        .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::POSITION, 2)
+        .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::INSET_TOP_KIND, 1)
+        .set_number(
+            ObjectRef::Id(base_id + 1),
+            css_keys::INSET_TOP_KIND + 1,
+            top,
+        )
+        .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::INSET_TOP_KIND + 9, 1)
+        .set_number(
+            ObjectRef::Id(base_id + 1),
+            css_keys::INSET_TOP_KIND + 10,
+            left,
+        )
+        .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(base_id + 1), css_keys::WIDTH_KIND + 1, w)
+        .set_unsigned(ObjectRef::Id(base_id + 1), css_keys::HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(base_id + 1), css_keys::HEIGHT_KIND + 1, h);
+    if let Some(c) = color {
+        b.create(base_id + 2, TYPE_FILL, Some(ObjectRef::Id(base_id)), None)
+            .create(
+                base_id + 3,
+                TYPE_SOLID_COLOR,
+                Some(ObjectRef::Id(base_id + 2)),
+                None,
+            )
+            .set_color(ObjectRef::Id(base_id + 3), PROP_SOLID_COLOR_VALUE, c);
+    }
     if let Some(blur) = backdrop_blur {
         b.create(
             base_id + 4,
@@ -249,7 +247,18 @@ fn phase3_backdrop_filter_scene_tex_coalescing_budget_and_reduce_transparency() 
     // 1. No backdrop-filter: zero SceneTex allocation, zero splits.
     let mut plain = Scene::with_size(400.0, 400.0);
     let mut b = NxcbBuilder::new();
-    add_box(&mut b, 10, 0.0, 0.0, 400.0, 400.0, 0xFF20_3040, None);
+    add_box(
+        &mut b,
+        10,
+        ObjectRef::Loaded(0),
+        None,
+        0.0,
+        0.0,
+        400.0,
+        400.0,
+        Some(0xFF20_3040),
+        None,
+    );
     plain.apply_command_buffer(&b.finish()).unwrap();
     plain.advance(0.0);
     let (session, mut factory, allocs) = make_session_factory(ShaderTarget::msl);
@@ -263,19 +272,43 @@ fn phase3_backdrop_filter_scene_tex_coalescing_budget_and_reduce_transparency() 
     assert_eq!(stats.draw.backdrop_splits, 0);
     assert_eq!(stats.draw.backdrop_filters_applied, 0);
 
-    // 2. Two non-overlapping sibling glass cards coalesce into ONE single split!
+    // 2. Two non-overlapping sibling glass cards seated AFTER background coalesce into ONE split!
     let mut coalesced = Scene::with_size(400.0, 400.0);
     let mut b = NxcbBuilder::new();
-    add_box(&mut b, 10, 0.0, 0.0, 400.0, 400.0, 0xFF20_3040, None);
-    add_box(&mut b, 20, 10.0, 10.0, 100.0, 80.0, 0x40FF_FFFF, Some(12.0));
+    add_box(
+        &mut b,
+        10,
+        ObjectRef::Loaded(0),
+        None,
+        0.0,
+        0.0,
+        400.0,
+        400.0,
+        Some(0xFF20_3040),
+        None,
+    );
+    add_box(
+        &mut b,
+        20,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(10)),
+        10.0,
+        10.0,
+        100.0,
+        80.0,
+        Some(0x40FF_FFFF),
+        Some(12.0),
+    );
     add_box(
         &mut b,
         30,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(20)),
         220.0,
         10.0,
         100.0,
         80.0,
-        0x40FF_FFFF,
+        None, // Unpainted transparent glass box must still emit BoxPaint and apply backdrop-filter
         Some(12.0),
     );
     coalesced.apply_command_buffer(&b.finish()).unwrap();
@@ -288,15 +321,25 @@ fn phase3_backdrop_filter_scene_tex_coalescing_budget_and_reduce_transparency() 
         stats.draw.backdrop_splits, 1,
         "two non-overlapping sibling glass cards must coalesce into 1 split"
     );
-    assert_eq!(stats.draw.backdrop_filters_applied, 2);
+    assert_eq!(
+        stats.draw.backdrop_filters_applied, 2,
+        "both filled and unpainted transparent glass boxes must apply backdrop-filter"
+    );
     assert!(session.ore_context.borrow().lastError().is_empty());
     let frame = take_frame(&mut session);
+    let first_canvas_idx = frame
+        .segments
+        .iter()
+        .position(|s| s.target == SegmentTarget::Canvas && !s.preserve_contents)
+        .expect("initial SceneTex background canvas segment");
+    let first_ore_idx = frame
+        .segments
+        .iter()
+        .position(|s| s.target == SegmentTarget::Ore)
+        .expect("interleaved ORE segment must be emitted");
     assert!(
-        frame
-            .segments
-            .iter()
-            .any(|s| s.target == SegmentTarget::Ore),
-        "interleaved ORE segment must be emitted"
+        first_canvas_idx < first_ore_idx,
+        "background SceneTex draw must precede first ORE backdrop split"
     );
     assert!(
         frame
@@ -319,22 +362,51 @@ fn phase3_backdrop_filter_scene_tex_coalescing_budget_and_reduce_transparency() 
     assert_eq!(stats_rt.draw.backdrop_splits, 0);
     assert_eq!(stats_rt.draw.backdrop_filters_applied, 0);
 
-    // 4. Five overlapping glass cards hit MAX_BACKDROP_SPLITS_PER_FRAME (= 4) gracefully,
-    // also exercised on Android Vulkan SPIR-V target (`min_decimation_k = 2`).
+    // 4. Five overlapping glass cards (+ 1 zero-opacity card that must NOT burn budget)
+    // hit MAX_BACKDROP_SPLITS_PER_FRAME (= 4) gracefully on Android Vulkan SPIR-V (`min_decimation_k = 2`).
     let mut stacked = Scene::with_size(400.0, 400.0);
     let mut b = NxcbBuilder::new();
-    add_box(&mut b, 10, 0.0, 0.0, 400.0, 400.0, 0xFF10_2030, None);
+    add_box(
+        &mut b,
+        10,
+        ObjectRef::Loaded(0),
+        None,
+        0.0,
+        0.0,
+        400.0,
+        400.0,
+        Some(0xFF10_2030),
+        None,
+    );
+    add_box(
+        &mut b,
+        15,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(10)),
+        20.0,
+        20.0,
+        120.0,
+        120.0,
+        Some(0x30FF_FFFF),
+        Some(16.0),
+    );
+    b.set_number(ObjectRef::Id(15), PROP_OPACITY, 0.0);
+    let mut prev = 15u64;
     for i in 0..5u64 {
+        let id = 20 + i * 10;
         add_box(
             &mut b,
-            20 + i * 10,
+            id,
+            ObjectRef::Loaded(0),
+            Some(ObjectRef::Id(prev)),
             40.0 + i as f32 * 8.0,
             40.0 + i as f32 * 8.0,
             120.0,
             120.0,
-            0x30FF_FFFF,
+            Some(0x30FF_FFFF),
             Some(16.0),
         );
+        prev = id;
     }
     stacked.apply_command_buffer(&b.finish()).unwrap();
     stacked.advance(0.0);
@@ -350,4 +422,79 @@ fn phase3_backdrop_filter_scene_tex_coalescing_budget_and_reduce_transparency() 
         MAX_BACKDROP_SPLITS_PER_FRAME
     );
     assert!(session_vk.ore_context.borrow().lastError().is_empty());
+
+    // 5. Four nested backdrop-filter boxes enforce MAX_BACKDROP_NESTING_DEPTH (= 2).
+    let mut nested = Scene::with_size(400.0, 400.0);
+    let mut b = NxcbBuilder::new();
+    add_box(
+        &mut b,
+        10,
+        ObjectRef::Loaded(0),
+        None,
+        0.0,
+        0.0,
+        400.0,
+        400.0,
+        Some(0xFF10_2030),
+        None,
+    );
+    add_box(
+        &mut b,
+        20,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(10)),
+        20.0,
+        20.0,
+        300.0,
+        300.0,
+        Some(0x40FF_FFFF),
+        Some(12.0),
+    );
+    add_box(
+        &mut b,
+        30,
+        ObjectRef::Id(20),
+        None,
+        20.0,
+        20.0,
+        240.0,
+        240.0,
+        Some(0x40FF_FFFF),
+        Some(10.0),
+    );
+    add_box(
+        &mut b,
+        40,
+        ObjectRef::Id(30),
+        None,
+        20.0,
+        20.0,
+        180.0,
+        180.0,
+        Some(0x40FF_FFFF),
+        Some(8.0),
+    );
+    add_box(
+        &mut b,
+        50,
+        ObjectRef::Id(40),
+        None,
+        20.0,
+        20.0,
+        120.0,
+        120.0,
+        Some(0x40FF_FFFF),
+        Some(6.0),
+    );
+    nested.apply_command_buffer(&b.finish()).unwrap();
+    nested.advance(0.0);
+    let (session_nest, mut factory_nest, _) = make_session_factory(ShaderTarget::msl);
+    let screen_nest = session_nest.screen_renderer(0);
+    let stats_nest = nested.draw(screen_nest.borrow_mut().as_mut(), &mut factory_nest);
+    assert_eq!(
+        stats_nest.draw.backdrop_filters_applied,
+        usize::from(MAX_BACKDROP_NESTING_DEPTH),
+        "nested backdrop-filter boxes must enforce MAX_BACKDROP_NESTING_DEPTH"
+    );
+    assert!(session_nest.ore_context.borrow().lastError().is_empty());
 }
