@@ -139,11 +139,7 @@ struct MechanicalBitmapDecoder;
 #[cfg(feature = "rive-decoders")]
 impl BitmapDecoderContract for MechanicalBitmapDecoder {
     fn decodeBitmap(&mut self, encoded: &[u8]) -> Option<BitmapDecodeResult> {
-        let dimensions = nux_image_codec::preflight_encoded_image(encoded)?;
         let decoded = nux_image_codec::decode_image_rgba(encoded)?;
-        if decoded.width != dimensions.width || decoded.height != dimensions.height {
-            return None;
-        }
         Some(BitmapDecodeResult {
             width: decoded.width,
             height: decoded.height,

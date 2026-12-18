@@ -7,10 +7,11 @@ repository.workspace = true
 
 [features]
 default = []
-# Optional software ICC-to-sRGB conversion via moxcms on non-macOS targets.
-# macOS decodes through ImageIO/CoreGraphics with native system color
-# management, while SDK builds on iOS/Android/Wasm omit moxcms (~225 KB) by
-# default, matching the pinned C++ runtime which ships no CMS (UNIV-1647).
+# Optional software ICC-to-sRGB conversion via moxcms on non-Apple targets.
+# Apple targets (macOS and iOS) decode through ImageIO/CoreGraphics with native
+# system color management, while SDK builds on Android/Wasm omit moxcms
+# (~225 KB) by default, matching the pinned C++ runtime which ships no CMS
+# (UNIV-1647).
 icc = ["dep:moxcms"]
 
 [dependencies]
