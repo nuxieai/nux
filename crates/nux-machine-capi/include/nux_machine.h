@@ -790,7 +790,7 @@ enum {
   NUX_MACHINE_PRESENTATION_COVER = 2,
   NUX_MACHINE_PRESENTATION_FADE = 3,
   NUX_MACHINE_PRESENTATION_NONE = 4,
-  NUX_MACHINE_PRESENTATION_MOVE = 5,
+  NUX_MACHINE_PRESENTATION_CUSTOM = 5,
 };
 
 // Heights a sheet may rest at. POINTS and PERCENT carry a number: a height
@@ -2442,18 +2442,43 @@ uint32_t nux_machine_video_events_armed(const NuxMachineSession *session, uint64
                                         uint64_t instance, const NuxMachineSceneObject *object,
                                         uint32_t *out_flags);
 
-// Drive an active `move` transition interactively at finger `progress` in
-// `[0.0, 1.0]` (`FadeClock::Interactive`). Non-finite values are refused with
-// NUX_MACHINE_REPLY_DOES_NOT_FIT.
-uint32_t nux_machine_move_scrub(NuxMachineSession *session, uint64_t journey, uint64_t instance,
-                                   float progress);
+// Begin (or re-catch mid-settle) a Wake-Beneath Lazy-Commit interactive back
+// or dismiss gesture on an in-scene `"custom"` or `"fade"` route for `gesture`
+// (`NUX_MACHINE_GESTURE_BACK` or `NUX_MACHINE_GESTURE_DOWN`). Writes whether
+// the gesture was admitted to `*out_started` with zero `Record` mutation.
+uint32_t nux_machine_presentation_begin_interactive(NuxMachineSession *session, uint64_t journey,
+                                                    uint64_t instance, uint32_t gesture,
+                                                    bool *out_started);
 
-// Release an interactively scrubbed `move` transition to settle toward `1.0`
-// (`commit == true`) or back to `0.0` (`commit == false`) with release
-// `velocity` (progress units per second). Non-finite velocity is refused with
+// Drive an active interactive presentation (`InteractiveBack` or active
+// `SurfaceFade`) at finger `progress` (`1.0` resting on top -> `0.0` dismissed
+// for `InteractiveBack`). Non-finite values are refused with
 // NUX_MACHINE_REPLY_DOES_NOT_FIT.
-uint32_t nux_machine_move_release(NuxMachineSession *session, uint64_t journey, uint64_t instance,
-                                     bool commit, float velocity);
+uint32_t nux_machine_presentation_scrub(NuxMachineSession *session, uint64_t journey,
+                                        uint64_t instance, float progress);
+
+// Release an interactively scrubbed presentation to settle via the analytical
+// 3-regime damped spring toward commit (`0.0` for `InteractiveBack`, `1.0` for
+// entering fade) or cancel (`1.0` for `InteractiveBack`, `0.0` for entering
+// fade) with release `velocity` (progress units per second). Non-finite
+// velocity is refused with NUX_MACHINE_REPLY_DOES_NOT_FIT.
+uint32_t nux_machine_presentation_release(NuxMachineSession *session, uint64_t journey,
+                                          uint64_t instance, bool commit, float velocity);
+
+// Force-settle any active interactive presentation (app backgrounding or host
+// teardown): commits immediately if settling toward commit, otherwise cancels
+// and re-sleeps the underlying route, then flushes queued external events.
+uint32_t nux_machine_presentation_force_settle_interactive(NuxMachineSession *session);
+
+// Begin a native platform interactive transition fence (UIKit pop/sheet or
+// Android predictive back) so external events queue FIFO behind the gesture.
+uint32_t nux_machine_presentation_begin_native_interactive(NuxMachineSession *session,
+                                                           uint64_t journey, uint64_t instance);
+
+// End a native platform interactive transition fence and flush queued external
+// events in FIFO order.
+uint32_t nux_machine_presentation_end_native_interactive(NuxMachineSession *session,
+                                                         uint64_t journey, uint64_t instance);
 
 // A pinned Ed25519 public key handed to
 // `nux_machine_verify_manifest_signature`.
