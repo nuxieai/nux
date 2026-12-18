@@ -352,6 +352,82 @@ impl VulkanContext {
         self.cacheDataSize(self.m_pipelineCache)
     }
 
+    /// Status-preserving size query for C-API persistence exports: distinguishes
+    /// an unavailable cache (`Ok(0)`) from a Vulkan driver error (`Err(result)`).
+    pub(crate) fn tryPipelineCacheDataSize(&self) -> Result<usize, vk::Result> {
+        if self.m_pipelineCache == vk::PipelineCache::null() {
+            return Ok(0);
+        }
+        let mut size = 0;
+        let result = unsafe {
+            self.GetPipelineCacheData.expect("vkGetPipelineCacheData")(
+                self.device,
+                self.m_pipelineCache,
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        };
+        if result == vk::Result::SUCCESS {
+            Ok(size)
+        } else {
+            Err(result)
+        }
+    }
+
+    /// Status-preserving bounded read of the pipeline cache for C-API export.
+    /// Returns `Ok(Ok(bytes))` when the full cache fits within `capacity`,
+    /// `Ok(Err(required_len))` without allocating past `capacity` when the
+    /// cache exceeds `capacity`, and `Err((last_size, result))` on a Vulkan
+    /// driver failure or exhausted `VK_INCOMPLETE` retries while still within
+    /// `capacity` (preserving the last successfully queried byte length).
+    pub(crate) fn tryPipelineCacheDataUpTo(
+        &self,
+        capacity: usize,
+    ) -> Result<Result<Vec<u8>, usize>, (usize, vk::Result)> {
+        if self.m_pipelineCache == vk::PipelineCache::null() {
+            return Ok(Ok(Vec::new()));
+        }
+        const MAX_ATTEMPTS: usize = 4;
+        let mut last_size = 0usize;
+        for _ in 0..MAX_ATTEMPTS {
+            let mut size = self
+                .tryPipelineCacheDataSize()
+                .map_err(|result| (last_size, result))?;
+            last_size = size;
+            if size == 0 {
+                return Ok(Ok(Vec::new()));
+            }
+            if size > capacity {
+                return Ok(Err(size));
+            }
+            let mut data = vec![0u8; size];
+            let result = unsafe {
+                self.GetPipelineCacheData.expect("vkGetPipelineCacheData")(
+                    self.device,
+                    self.m_pipelineCache,
+                    &mut size,
+                    data.as_mut_ptr().cast(),
+                )
+            };
+            if result == vk::Result::SUCCESS {
+                data.truncate(size);
+                return Ok(Ok(data));
+            }
+            if result == vk::Result::INCOMPLETE {
+                continue;
+            }
+            return Err((last_size, result));
+        }
+        let final_size = self
+            .tryPipelineCacheDataSize()
+            .map_err(|result| (last_size, result))?;
+        if final_size > capacity {
+            Ok(Err(final_size))
+        } else {
+            Err((final_size, vk::Result::INCOMPLETE))
+        }
+    }
+
     fn cacheDataSize(&self, cache: vk::PipelineCache) -> usize {
         let mut size = 0;
         if cache == vk::PipelineCache::null()

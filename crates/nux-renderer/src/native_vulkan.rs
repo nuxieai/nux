@@ -88,6 +88,26 @@ impl NativeVulkanFactory {
             .with_backend_mut(VulkanProductBackend::pipeline_cache_data_size)
     }
 
+    /// Status-preserving pipeline cache size query, distinguishing an
+    /// unavailable cache (`Ok(0)`) from a Vulkan driver failure (`Err`).
+    pub fn try_pipeline_cache_data_size(&self) -> Result<usize, RendererError> {
+        self.core
+            .with_backend_mut(VulkanProductBackend::try_pipeline_cache_data_size)
+    }
+
+    /// Status-preserving bounded pipeline cache read, never allocating more
+    /// than `capacity` bytes. Returns `Ok(Ok(bytes))` when the complete cache
+    /// fits within `capacity`, `Ok(Err(required_len))` when the cache exceeds
+    /// `capacity`, and `Err((last_size, error))` on a Vulkan driver failure or
+    /// exhausted `VK_INCOMPLETE` retries while still within `capacity`.
+    pub fn try_pipeline_cache_data_up_to(
+        &self,
+        capacity: usize,
+    ) -> Result<Result<Vec<u8>, usize>, (usize, RendererError)> {
+        self.core
+            .with_backend_mut(|backend| backend.try_pipeline_cache_data_up_to(capacity))
+    }
+
     /// Export cache bytes, first merging compatible bytes another writer saved.
     /// A failed compatible merge returns empty bytes; callers must not replace
     /// their existing persisted cache with that failed result.

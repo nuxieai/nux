@@ -429,11 +429,35 @@ fn centered_contain_transform(
     Ok(Mat2D([scale, 0.0, 0.0, scale, offset_x, offset_y]))
 }
 
-/// Creates a headless Vulkan renderer at the requested pixel extent.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_renderer_new_android_vulkan(
+/// Vulkan `VkPipelineCacheHeaderVersionOne` is required to have `headerSize == 32`
+/// (`VUID-VkPipelineCacheHeaderVersionOne-headerSize-04967`). Rejecting seeds with
+/// shorter buffers or any other declared header size prevents malformed persisted
+/// blobs from reaching `vkCreatePipelineCache`.
+const VK_PIPELINE_CACHE_HEADER_V1_SIZE: usize = 32;
+
+fn sanitize_vk_pipeline_cache_seed(cache: &[u8]) -> &[u8] {
+    let Some(header_size_bytes) = cache
+        .get(0..4)
+        .filter(|_| cache.len() >= VK_PIPELINE_CACHE_HEADER_V1_SIZE)
+    else {
+        return &[];
+    };
+    let Ok(header_size_array): Result<[u8; 4], _> = header_size_bytes.try_into() else {
+        return &[];
+    };
+    let header_size = u32::from_ne_bytes(header_size_array) as usize;
+    if header_size == VK_PIPELINE_CACHE_HEADER_V1_SIZE {
+        cache
+    } else {
+        &[]
+    }
+}
+
+fn create_android_vulkan_renderer(
     pixel_width: u32,
     pixel_height: u32,
+    cache_bytes: *const u8,
+    cache_len: usize,
     out_renderer: *mut *mut NuxAndroidVulkanRenderer,
     out_result: *mut *mut NuxCapiResult,
 ) -> NuxStatus {
@@ -453,6 +477,18 @@ pub unsafe extern "C" fn nux_renderer_new_android_vulkan(
                 publish_result(out_result, failure.status, failure.message);
                 return failure.status;
             }
+            let cache = match unsafe { super::borrowed_byte_slice(cache_bytes, cache_len) } {
+                Ok(slice) => slice,
+                Err(status) => {
+                    let message = if status == NuxStatus::NullArgument {
+                        "cache_bytes is null with non-zero cache_len"
+                    } else {
+                        "cache_len exceeds isize::MAX"
+                    };
+                    publish_result(out_result, status, message);
+                    return status;
+                }
+            };
             let domain = match allocate_renderer_domain() {
                 Ok(domain) => domain,
                 Err(failure) => {
@@ -460,7 +496,11 @@ pub unsafe extern "C" fn nux_renderer_new_android_vulkan(
                     return failure.status;
                 }
             };
-            let factory = match NativeVulkanFactory::new(pixel_width, pixel_height) {
+            let factory = match NativeVulkanFactory::new_with_pipeline_cache(
+                pixel_width,
+                pixel_height,
+                sanitize_vk_pipeline_cache_seed(cache),
+            ) {
                 Ok(factory) => factory,
                 Err(error) => {
                     let failure = renderer_failure(error);
@@ -492,6 +532,144 @@ pub unsafe extern "C" fn nux_renderer_new_android_vulkan(
             NuxStatus::Ok
         },
     )
+}
+
+/// Creates a headless Vulkan renderer at the requested pixel extent.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_renderer_new_android_vulkan(
+    pixel_width: u32,
+    pixel_height: u32,
+    out_renderer: *mut *mut NuxAndroidVulkanRenderer,
+    out_result: *mut *mut NuxCapiResult,
+) -> NuxStatus {
+    create_android_vulkan_renderer(
+        pixel_width,
+        pixel_height,
+        ptr::null(),
+        0,
+        out_renderer,
+        out_result,
+    )
+}
+
+/// Creates a headless Vulkan renderer at the requested pixel extent, seeding
+/// its `VkPipelineCache` with unmodified bytes previously exported by
+/// `nux_renderer_android_vulkan_pipeline_cache_copy`.
+///
+/// Incompatible cache headers (from a different Vulkan device, driver, or
+/// cache header version) or buffers shorter than the Vulkan cache header are
+/// discarded and an empty cache is created. Callers persisting cache bytes to
+/// disk should ensure atomic, integrity-checked storage because Vulkan header
+/// validation verifies device/driver identity rather than payload checksums.
+/// Passing `NULL` with `cache_len == 0` is equivalent to
+/// `nux_renderer_new_android_vulkan`; passing `NULL` with `cache_len != 0`
+/// fails with `NUX_STATUS_NULL_ARGUMENT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_renderer_new_android_vulkan_with_cache(
+    pixel_width: u32,
+    pixel_height: u32,
+    cache_bytes: *const u8,
+    cache_len: usize,
+    out_renderer: *mut *mut NuxAndroidVulkanRenderer,
+    out_result: *mut *mut NuxCapiResult,
+) -> NuxStatus {
+    create_android_vulkan_renderer(
+        pixel_width,
+        pixel_height,
+        cache_bytes,
+        cache_len,
+        out_renderer,
+        out_result,
+    )
+}
+
+/// Copies the renderer's `VkPipelineCache` bytes for persistence across runs.
+///
+/// Always writes the required byte length to `*out_len` (0 if the Vulkan
+/// driver does not expose a pipeline cache). Pass `out_buf == NULL` with
+/// `capacity == 0` to query the required byte length (`NUX_STATUS_OK`).
+/// Passing `out_buf == NULL` with `capacity != 0` returns
+/// `NUX_STATUS_NULL_ARGUMENT`. If `out_buf` is non-null and
+/// `capacity < *out_len`, returns `NUX_STATUS_LIMIT_EXCEEDED` without copying
+/// partial data while leaving the required byte length in `*out_len`.
+/// Returns `NUX_STATUS_RUNTIME_ERROR` if the Vulkan driver reports a read
+/// failure while exporting a non-empty cache.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_renderer_android_vulkan_pipeline_cache_copy(
+    renderer: *const NuxAndroidVulkanRenderer,
+    out_buf: *mut u8,
+    capacity: usize,
+    out_len: *mut usize,
+    out_result: *mut *mut NuxCapiResult,
+) -> NuxStatus {
+    with_result(out_result, || {
+        if out_len.is_null() {
+            return Err(ApiFailure::new(NuxStatus::NullArgument, "out_len is null"));
+        }
+        if out_len.cast::<c_void>() == out_result.cast::<c_void>() {
+            return Err(ApiFailure::new(
+                NuxStatus::InvalidArgument,
+                "out_len aliases out_result",
+            ));
+        }
+        unsafe { *out_len = 0 };
+        if out_buf.is_null() && capacity != 0 {
+            return Err(ApiFailure::new(
+                NuxStatus::NullArgument,
+                "out_buf is null with non-zero capacity",
+            ));
+        }
+        if capacity > isize::MAX as usize {
+            return Err(ApiFailure::new(
+                NuxStatus::InvalidArgument,
+                "capacity exceeds isize::MAX",
+            ));
+        }
+        let _renderer_call = enter_handle(renderer, HandleKind::AndroidVulkanRenderer)
+            .map_err(|status| ApiFailure::new(status, "renderer handle is unavailable"))?;
+        let renderer = unsafe { renderer.as_ref() }
+            .ok_or_else(|| ApiFailure::new(NuxStatus::NullArgument, "renderer is null"))?;
+        let state = renderer
+            .state
+            .try_borrow()
+            .map_err(|_| ApiFailure::new(NuxStatus::ReentrantCall, "renderer is active"))?;
+        if out_buf.is_null() {
+            let size = state
+                .factory
+                .borrow()
+                .native
+                .borrow()
+                .try_pipeline_cache_data_size()
+                .map_err(renderer_failure)?;
+            unsafe { *out_len = size };
+            return Ok(());
+        }
+        let data = match state
+            .factory
+            .borrow()
+            .native
+            .borrow()
+            .try_pipeline_cache_data_up_to(capacity)
+        {
+            Ok(Ok(data)) => data,
+            Ok(Err(required_len)) => {
+                unsafe { *out_len = required_len };
+                return Err(ApiFailure::new(
+                    NuxStatus::LimitExceeded,
+                    "pipeline cache buffer capacity is smaller than cache size",
+                ));
+            }
+            Err((last_size, error)) => {
+                unsafe { *out_len = last_size };
+                return Err(renderer_failure(error));
+            }
+        };
+        unsafe { *out_len = data.len() };
+        if !data.is_empty() {
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), out_buf, data.len()) };
+        }
+        Ok(())
+    })
 }
 
 /// Recreates the headless target at a new non-zero extent. The durable domain
@@ -1099,6 +1277,11 @@ pub unsafe extern "C" fn nux_android_vulkan_frame_free(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Serialize live Vulkan instance/device probes within the unit test binary
+    // so MoltenVK on macOS does not spuriously fail concurrent initializations.
+    static LIVE_VULKAN_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn unsupported_surface_is_distinct_from_driver_and_argument_failures() {
@@ -1127,6 +1310,9 @@ mod tests {
 
     #[test]
     fn surface_admission_and_pending_completion_preserve_exact_revision() {
+        let _vk_guard = LIVE_VULKAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         use crate::*;
         fn varint(bytes: &mut Vec<u8>, mut value: u64) {
             while value >= 128 {
@@ -1486,6 +1672,9 @@ mod tests {
 
     #[test]
     fn solid_clear_frame_is_rgba8_with_premultiplied_alpha() {
+        let _vk_guard = LIVE_VULKAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let Ok(factory) = NativeVulkanFactory::new(2, 2) else {
             assert_ne!(
                 std::env::var_os("NUXIE_REQUIRE_LIVE_VULKAN_TESTS").as_deref(),
@@ -1500,6 +1689,364 @@ mod tests {
         let pixels = frame.finish().expect("read solid clear frame");
         assert_eq!(pixels.len(), 2 * 2 * 4);
         assert_eq!(&pixels[..4], &[32, 16, 8, 128]);
+    }
+
+    #[test]
+    fn pipeline_cache_capi_validates_arguments() {
+        use crate::nux_capi_result_free;
+        unsafe {
+            let mut renderer = ptr::null_mut();
+            let mut result = ptr::null_mut();
+            assert_eq!(
+                nux_renderer_new_android_vulkan_with_cache(
+                    2,
+                    2,
+                    ptr::null(),
+                    0,
+                    &mut renderer,
+                    ptr::null_mut(),
+                ),
+                NuxStatus::NullArgument
+            );
+            assert_eq!(
+                nux_renderer_new_android_vulkan_with_cache(
+                    2,
+                    2,
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    &mut result,
+                ),
+                NuxStatus::NullArgument
+            );
+            nux_capi_result_free(result);
+
+            result = ptr::null_mut();
+            assert_eq!(
+                nux_renderer_new_android_vulkan_with_cache(
+                    0,
+                    2,
+                    ptr::null(),
+                    0,
+                    &mut renderer,
+                    &mut result,
+                ),
+                NuxStatus::InvalidArgument
+            );
+            nux_capi_result_free(result);
+
+            result = ptr::null_mut();
+            assert_eq!(
+                nux_renderer_new_android_vulkan_with_cache(
+                    2,
+                    2,
+                    ptr::null(),
+                    16,
+                    &mut renderer,
+                    &mut result,
+                ),
+                NuxStatus::NullArgument
+            );
+            assert!(renderer.is_null());
+            nux_capi_result_free(result);
+
+            let dummy = 0u8;
+            result = ptr::null_mut();
+            assert_eq!(
+                nux_renderer_new_android_vulkan_with_cache(
+                    2,
+                    2,
+                    &dummy,
+                    (isize::MAX as usize) + 1,
+                    &mut renderer,
+                    &mut result,
+                ),
+                NuxStatus::InvalidArgument
+            );
+            assert!(renderer.is_null());
+            nux_capi_result_free(result);
+
+            let mut out_len = 123usize;
+            assert_eq!(
+                nux_renderer_android_vulkan_pipeline_cache_copy(
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                    &mut out_len,
+                    ptr::null_mut(),
+                ),
+                NuxStatus::NullArgument
+            );
+
+            result = ptr::null_mut();
+            assert_eq!(
+                nux_renderer_android_vulkan_pipeline_cache_copy(
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut result,
+                ),
+                NuxStatus::NullArgument
+            );
+            nux_capi_result_free(result);
+
+            result = ptr::null_mut();
+            out_len = 99;
+            assert_eq!(
+                nux_renderer_android_vulkan_pipeline_cache_copy(
+                    ptr::null(),
+                    ptr::null_mut(),
+                    8,
+                    &mut out_len,
+                    &mut result,
+                ),
+                NuxStatus::NullArgument
+            );
+            assert_eq!(out_len, 0);
+            nux_capi_result_free(result);
+
+            let mut buf = [0u8; 4];
+            result = ptr::null_mut();
+            out_len = 99;
+            assert_eq!(
+                nux_renderer_android_vulkan_pipeline_cache_copy(
+                    ptr::null(),
+                    buf.as_mut_ptr(),
+                    (isize::MAX as usize) + 1,
+                    &mut out_len,
+                    &mut result,
+                ),
+                NuxStatus::InvalidArgument
+            );
+            assert_eq!(out_len, 0);
+            nux_capi_result_free(result);
+
+            result = ptr::null_mut();
+            out_len = 99;
+            assert_eq!(
+                nux_renderer_android_vulkan_pipeline_cache_copy(
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                    &mut out_len,
+                    &mut result,
+                ),
+                NuxStatus::NullArgument
+            );
+            assert_eq!(out_len, 0);
+            nux_capi_result_free(result);
+        }
+    }
+
+    #[test]
+    fn pipeline_cache_capi_round_trip_and_two_pass_copy() {
+        let _vk_guard = LIVE_VULKAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        use crate::*;
+        unsafe {
+            // Probe live Vulkan availability independently with the baseline
+            // unseeded constructor so cache-constructor regressions never mask
+            // themselves as an unavailable Vulkan environment.
+            let mut probe = ptr::null_mut();
+            let mut probe_result = ptr::null_mut();
+            let probe_status =
+                nux_renderer_new_android_vulkan(2, 2, &mut probe, &mut probe_result);
+            nux_capi_result_free(probe_result);
+            if probe_status != NuxStatus::Ok {
+                assert_ne!(
+                    std::env::var_os("NUXIE_REQUIRE_LIVE_VULKAN_TESTS").as_deref(),
+                    Some(std::ffi::OsStr::new("1")),
+                    "required live Vulkan test resource is unavailable"
+                );
+                return;
+            }
+            assert_eq!(nux_renderer_android_vulkan_free(probe), NuxStatus::Ok);
+
+            // Incompatible cache headers must be discarded without failing.
+            let foreign_header = b"not-a-valid-vk-pipeline-cache-blob";
+            let mut renderer = ptr::null_mut();
+            let mut result = ptr::null_mut();
+            assert_eq!(
+                nux_renderer_new_android_vulkan_with_cache(
+                    2,
+                    2,
+                    foreign_header.as_ptr(),
+                    foreign_header.len(),
+                    &mut renderer,
+                    &mut result,
+                ),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+            assert!(
+                !(&*renderer)
+                    .state
+                    .borrow()
+                    .factory
+                    .borrow()
+                    .native
+                    .borrow()
+                    .pipeline_cache_seeded()
+            );
+
+            // Render a frame so the Vulkan pipeline cache populates.
+            let mut file = ptr::null_mut();
+            result = ptr::null_mut();
+            assert_eq!(
+                nux_file_new_empty_android_vulkan(renderer, 2.0, 2.0, &mut file, &mut result),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+            let mut artboard = ptr::null_mut();
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut artboard),
+                NuxStatus::Ok
+            );
+            let mut player = ptr::null_mut();
+            assert_eq!(nux_player_new_default(artboard, &mut player), NuxStatus::Ok);
+            let mut cpu_frame = ptr::null_mut();
+            assert_eq!(
+                nux_renderer_android_vulkan_render_player(
+                    renderer,
+                    player,
+                    0xff112233,
+                    NUX_ANDROID_VULKAN_RENDERER_FIT_NONE,
+                    0.0,
+                    &mut cpu_frame,
+                    ptr::null_mut(),
+                ),
+                NuxStatus::Ok
+            );
+            nux_android_vulkan_frame_free(cpu_frame);
+            nux_player_free(player);
+            nux_artboard_instance_free(artboard);
+            nux_file_free(file);
+
+            // Pass 1: query required length with out_buf == NULL, capacity == 0.
+            let mut required_len = usize::MAX;
+            result = ptr::null_mut();
+            assert_eq!(
+                nux_renderer_android_vulkan_pipeline_cache_copy(
+                    renderer,
+                    ptr::null_mut(),
+                    0,
+                    &mut required_len,
+                    &mut result,
+                ),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+
+            let native_size = (&*renderer)
+                .state
+                .borrow()
+                .factory
+                .borrow()
+                .native
+                .borrow()
+                .pipeline_cache_data_size();
+            assert_eq!(required_len, native_size);
+
+            if required_len > 0 {
+                // Insufficient capacity returns LimitExceeded without touching buffer.
+                let mut short_buf = vec![0xAAu8; required_len - 1];
+                let mut needed = 0usize;
+                result = ptr::null_mut();
+                assert_eq!(
+                    nux_renderer_android_vulkan_pipeline_cache_copy(
+                        renderer,
+                        short_buf.as_mut_ptr(),
+                        short_buf.len(),
+                        &mut needed,
+                        &mut result,
+                    ),
+                    NuxStatus::LimitExceeded
+                );
+                nux_capi_result_free(result);
+                assert!(needed >= required_len);
+                assert!(short_buf.iter().all(|&b| b == 0xAA));
+
+                // Pass 2: copy into sized buffer.
+                let mut cache_buf = vec![0u8; needed];
+                let mut copied_len = 0usize;
+                result = ptr::null_mut();
+                assert_eq!(
+                    nux_renderer_android_vulkan_pipeline_cache_copy(
+                        renderer,
+                        cache_buf.as_mut_ptr(),
+                        cache_buf.len(),
+                        &mut copied_len,
+                        &mut result,
+                    ),
+                    NuxStatus::Ok
+                );
+                nux_capi_result_free(result);
+                assert!(copied_len > 0 && copied_len <= cache_buf.len());
+
+                // Seed a new renderer with the exported cache bytes.
+                let mut seeded = ptr::null_mut();
+                result = ptr::null_mut();
+                assert_eq!(
+                    nux_renderer_new_android_vulkan_with_cache(
+                        2,
+                        2,
+                        cache_buf.as_ptr(),
+                        copied_len,
+                        &mut seeded,
+                        &mut result,
+                    ),
+                    NuxStatus::Ok
+                );
+                nux_capi_result_free(result);
+                assert!(
+                    (&*seeded)
+                        .state
+                        .borrow()
+                        .factory
+                        .borrow()
+                        .native
+                        .borrow()
+                        .pipeline_cache_seeded()
+                );
+                assert_eq!(nux_renderer_android_vulkan_free(seeded), NuxStatus::Ok);
+
+                // A persisted blob with matching device/UUID but an invalid
+                // declared v1 header size (> 32, even > cache_len) must be
+                // discarded rather than passed to vkCreatePipelineCache.
+                let mut oversized_header = cache_buf[..copied_len].to_vec();
+                let bogus_header_size = (copied_len as u32).saturating_add(64);
+                oversized_header[0..4].copy_from_slice(&bogus_header_size.to_ne_bytes());
+                let mut rejected = ptr::null_mut();
+                result = ptr::null_mut();
+                assert_eq!(
+                    nux_renderer_new_android_vulkan_with_cache(
+                        2,
+                        2,
+                        oversized_header.as_ptr(),
+                        oversized_header.len(),
+                        &mut rejected,
+                        &mut result,
+                    ),
+                    NuxStatus::Ok
+                );
+                nux_capi_result_free(result);
+                assert!(
+                    !(&*rejected)
+                        .state
+                        .borrow()
+                        .factory
+                        .borrow()
+                        .native
+                        .borrow()
+                        .pipeline_cache_seeded()
+                );
+                assert_eq!(nux_renderer_android_vulkan_free(rejected), NuxStatus::Ok);
+            }
+
+            assert_eq!(nux_renderer_android_vulkan_free(renderer), NuxStatus::Ok);
+        }
     }
 }
 

@@ -80,7 +80,7 @@ grep -Eo 'nux_[A-Za-z0-9_]+[[:space:]]*\(' \
 # Compare only the selected extension while keeping each family exact enough
 # that a new symbol fails its own feature inventory closed.
 apple_extension='^(nux_player_video_present_metal(_pixel_buffer)?|nux_file_(import|new_empty)_metal|nux_renderer_(copy_metal_device|detach|free|info|new_metal|reattach|render_player|resize))$'
-android_extension='^(nux_player_video_present_android_(vulkan|hardware_buffer)$|nux_file_(import|new_empty)_android_vulkan|nux_android_vulkan_frame_|nux_renderer_(android_vulkan_|new_android_vulkan$))'
+android_extension='^(nux_player_video_present_android_(vulkan|hardware_buffer)$|nux_file_(import|new_empty)_android_vulkan|nux_android_vulkan_frame_|nux_renderer_(android_vulkan_|new_android_vulkan(_with_cache)?$))'
 android_authored_wgsl_extension='^nux_file_(import_android_vulkan|register_shader)_with_trusted_wgsl$'
 case "$features" in
     apple-metal|apple-metal,scripting)
