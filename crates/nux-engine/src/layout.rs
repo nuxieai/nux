@@ -856,6 +856,12 @@ impl LayoutTable {
         matches!(self.css_slot_value(id, keys::POSITION) as u8, 1 | 2)
     }
 
+    /// Whether this box is a CSS viewport (`position: viewport`, `docs/CSS_LAYOUT.md §4.4`).
+    #[inline]
+    pub fn is_viewport(&self, id: BoxId) -> bool {
+        self.css_slot_value(id, keys::POSITION) as u8 == 3
+    }
+
     /// CSS `fadeOutside` mode (`0=in-screen, 1=outside-faded, 2=outside-own, 3=above-list`).
     #[inline]
     pub fn fade_outside(&self, id: BoxId) -> u8 {
