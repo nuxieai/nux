@@ -94,17 +94,19 @@ fn deferred_ore_replay_scrubs_the_concrete_factory_before_2d_resumes() {
     use nux_ore_metal::{context::ContextApi, types::*};
 
     let mut session = DeferredSession::with_caps(Default::default());
-    assert!(session
-        .ore_context
-        .borrow_mut()
-        .makeBuffer(&BufferDesc {
-            usage: BufferUsage::vertex,
-            size: 16,
-            data: None,
-            immutable: false,
-            label: Some("scrub probe"),
-        })
-        .is_some());
+    assert!(
+        session
+            .ore_context
+            .borrow_mut()
+            .makeBuffer(&BufferDesc {
+                usage: BufferUsage::vertex,
+                size: 16,
+                data: None,
+                immutable: false,
+                label: Some("scrub probe"),
+            })
+            .is_some()
+    );
     let frame = snapshot_frame(&mut session);
     let mut sink = CountingSink::default();
     let scrub_count = sink.factory.borrow().scrub_count.clone();
@@ -127,6 +129,7 @@ fn frame(factory: &DeferredFactory, begin: u32, end: u32, canvas: u64) -> Deferr
                 begin: 0,
                 end: begin,
                 starts_frame: false,
+                preserve_contents: false,
             },
             DeferredSegment {
                 target: SegmentTarget::Canvas,
@@ -134,6 +137,7 @@ fn frame(factory: &DeferredFactory, begin: u32, end: u32, canvas: u64) -> Deferr
                 begin,
                 end,
                 starts_frame: false,
+                preserve_contents: false,
             },
             DeferredSegment {
                 target: SegmentTarget::Screen,
@@ -141,6 +145,7 @@ fn frame(factory: &DeferredFactory, begin: u32, end: u32, canvas: u64) -> Deferr
                 begin: end,
                 end: b.command_bytes().len() as u32,
                 starts_frame: false,
+                preserve_contents: false,
             },
         ],
         ..Default::default()
@@ -266,18 +271,22 @@ fn image_reuse_is_scoped_to_its_factory_and_exact_bytes() {
     let mut second_factory = DeferredFactory::new();
     let _second = second_factory.decode_image(bytes).unwrap();
     // Each replay stream must receive its own image creation command.
-    assert!(!second_factory
-        .buffer
-        .lock()
-        .unwrap()
-        .command_bytes()
-        .is_empty());
-    assert!(first_factory
-        .buffer
-        .lock()
-        .unwrap()
-        .command_bytes()
-        .is_empty());
+    assert!(
+        !second_factory
+            .buffer
+            .lock()
+            .unwrap()
+            .command_bytes()
+            .is_empty()
+    );
+    assert!(
+        first_factory
+            .buffer
+            .lock()
+            .unwrap()
+            .command_bytes()
+            .is_empty()
+    );
 
     // A valid PNG may carry trailing bytes; dimensions alone are not an identity.
     let mut different_bytes = bytes.to_vec();
@@ -288,12 +297,14 @@ fn image_reuse_is_scoped_to_its_factory_and_exact_bytes() {
         (different.width(), different.height())
     );
     assert_ne!(first.image_identity(), different.image_identity());
-    assert!(!first_factory
-        .buffer
-        .lock()
-        .unwrap()
-        .command_bytes()
-        .is_empty());
+    assert!(
+        !first_factory
+            .buffer
+            .lock()
+            .unwrap()
+            .command_bytes()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -511,6 +522,7 @@ fn a_replayed_restore_past_its_renderers_saves_is_dropped() {
             begin: 0,
             end: split,
             starts_frame: false,
+            preserve_contents: false,
         },
         DeferredSegment {
             target: SegmentTarget::Screen,
@@ -518,6 +530,7 @@ fn a_replayed_restore_past_its_renderers_saves_is_dropped() {
             begin: split,
             end: frame.commands.len() as u32,
             starts_frame: false,
+            preserve_contents: false,
         },
     ];
     let mut sink = DepthSink {

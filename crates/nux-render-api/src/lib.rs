@@ -3101,6 +3101,9 @@ pub struct RenderCanvasFrameMode {
     pub clockwise_fill_override: bool,
     /// Analytic stroke coverage, effective only with one depth/stencil sample.
     pub inkbleed: bool,
+    /// Preserve existing render-target pixels (`LoadAction::preserveRenderTarget`)
+    /// instead of clearing on frame begin (used for mid-canvas preserve-resume).
+    pub preserve_render_target: bool,
 }
 
 /// A texture-backed 2D canvas that is also exposed as a normal render image.

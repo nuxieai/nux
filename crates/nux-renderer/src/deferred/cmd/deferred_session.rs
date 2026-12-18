@@ -21,6 +21,7 @@ use std::{
 pub enum SegmentTarget {
     Canvas,
     Screen,
+    Ore,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeferredSegment {
@@ -30,6 +31,9 @@ pub struct DeferredSegment {
     pub end: u32,
     // Opened by begin_canvas_content. Replay keeps a canvas's last frame only.
     pub starts_frame: bool,
+    // Opened by resume_canvas_content (or resumed after an interleaved ORE
+    // segment). Replay preserves existing pixels (`LoadAction::preserveRenderTarget`).
+    pub preserve_contents: bool,
 }
 
 pub struct PendingDestroyBytes {
@@ -70,10 +74,13 @@ pub struct SessionRouting {
     active_routed: bool,
     active_begin: u32,
     active_starts_frame: bool,
+    active_preserve_contents: bool,
     open_screen: u64,
     has_open_screen: bool,
     canvas_stack: Vec<u64>,
+    ore_stream_offset: u32,
     pub has_ore_marker: bool,
+    pub has_interleaved_ore: bool,
 }
 impl SessionRouting {
     pub fn new(
@@ -90,10 +97,13 @@ impl SessionRouting {
             active_routed: false,
             active_begin: 0,
             active_starts_frame: false,
+            active_preserve_contents: false,
             open_screen: 0,
             has_open_screen: false,
             canvas_stack: Vec::new(),
+            ore_stream_offset: 0,
             has_ore_marker: false,
+            has_interleaved_ore: false,
         }
     }
     fn stream_size(&self) -> u32 {
@@ -129,6 +139,7 @@ impl SessionRouting {
                     begin: self.active_begin,
                     end: self.stream_size(),
                     starts_frame: false,
+                    preserve_contents: false,
                 });
             }
             return;
@@ -146,6 +157,7 @@ impl SessionRouting {
             begin: self.active_begin,
             end: self.stream_size(),
             starts_frame: self.active_starts_frame,
+            preserve_contents: self.active_preserve_contents,
         });
     }
     pub fn close_open_range(&mut self) {
@@ -185,7 +197,56 @@ impl SessionRouting {
         }
         self.route_to(u64::from(id));
         self.active_starts_frame = true;
+        self.active_preserve_contents = false;
         id
+    }
+    pub fn resume_canvas_content(&mut self, canvas: RenderCanvasHandle) -> u32 {
+        let id = self.register_canvas(canvas);
+        assert!(
+            !self.canvas_stack.contains(&u64::from(id)),
+            "a canvas frame cannot resume inside itself"
+        );
+        self.canvas_stack.push(u64::from(id));
+        if self.active_routed && self.active_target == u64::from(id) {
+            self.close_active_range();
+            self.active_routed = false;
+        }
+        self.route_to(u64::from(id));
+        self.active_starts_frame = false;
+        self.active_preserve_contents = true;
+        self.has_interleaved_ore = true;
+        id
+    }
+    pub fn flush_interleaved_ore(&mut self, ore_stream_len: u32) {
+        if ore_stream_len <= self.ore_stream_offset {
+            return;
+        }
+        let reopen_canvas = if self.active_routed && !is_screen_target(self.active_target) {
+            Some(self.active_target)
+        } else {
+            None
+        };
+        let was_open_screen = self.active_routed && is_screen_target(self.active_target);
+        self.close_active_range();
+        self.active_routed = false;
+        self.segments.push(DeferredSegment {
+            target: SegmentTarget::Ore,
+            target_id: 0,
+            begin: self.ore_stream_offset,
+            end: ore_stream_len,
+            starts_frame: false,
+            preserve_contents: false,
+        });
+        self.ore_stream_offset = ore_stream_len;
+        self.has_ore_marker = true;
+        self.has_interleaved_ore = true;
+        if let Some(canvas_id) = reopen_canvas {
+            self.route_to(canvas_id);
+            self.active_starts_frame = false;
+            self.active_preserve_contents = true;
+        } else if was_open_screen {
+            self.reopen_unrouted_range();
+        }
     }
     pub fn scheduler_segments(&self) -> Vec<DeferredSegment> {
         let mut all = self.segments.clone();
@@ -199,6 +260,7 @@ impl SessionRouting {
                 begin: self.active_begin,
                 end: self.stream_size(),
                 starts_frame: false,
+                preserve_contents: false,
             });
         }
         all
@@ -210,10 +272,14 @@ impl SessionRouting {
         self.active_target = SCREEN_TARGET;
         self.active_routed = false;
         self.active_begin = 0;
+        self.active_starts_frame = false;
+        self.active_preserve_contents = false;
         self.open_screen = 0;
         self.has_open_screen = false;
         self.canvas_stack.clear();
+        self.ore_stream_offset = 0;
         self.has_ore_marker = false;
+        self.has_interleaved_ore = false;
         self.segments.clear();
     }
 }
@@ -240,6 +306,7 @@ impl DeferredRouteHost for SessionRouting {
             },
         );
         self.active_starts_frame = false;
+        self.active_preserve_contents = true;
     }
 }
 
@@ -740,6 +807,45 @@ impl DeferredCanvasHost for DeferredSession {
             controller.end_content();
         }
         self.routing.borrow_mut().end_canvas_content();
+    }
+    fn supports_interleaved_ore(&self) -> bool {
+        true
+    }
+    fn resume_canvas_content(&mut self, canvas: RenderCanvasHandle) -> Option<Box<dyn Renderer>> {
+        let id = self.routing.borrow_mut().resume_canvas_content(canvas);
+        let (renderer, shadow, controller) = self
+            .canvas_renderers
+            .borrow_mut()
+            .entry(u64::from(id))
+            .or_insert_with(|| {
+                let renderer = DeferredRenderer::new(
+                    self.command_buffer(),
+                    Some(self.canvases()),
+                    Some(self.routing.clone()),
+                    u64::from(id),
+                );
+                let shadow = renderer.shadow();
+                let controller = renderer.clone();
+                (
+                    Rc::new(RefCell::new(Box::new(renderer) as Box<dyn Renderer>)),
+                    shadow,
+                    controller,
+                )
+            })
+            .clone();
+        reset_shadow(&shadow);
+        controller.begin_content();
+        Some(Box::new(ScopedRenderer(renderer)))
+    }
+    fn flush_interleaved_ore(&mut self) {
+        let ore_len = self
+            .ore_context
+            .borrow()
+            .stream()
+            .borrow()
+            .command_bytes()
+            .len() as u32;
+        self.routing.borrow_mut().flush_interleaved_ore(ore_len);
     }
 }
 impl Factory for DeferredSession {

@@ -1059,6 +1059,28 @@ impl DeferredFrameSink for AppleMetalFrameSink<'_> {
         )))))
     }
 
+    fn begin_canvas_content_preserving(
+        &mut self,
+        canvas: RenderCanvasHandle,
+    ) -> Option<RendererOwner> {
+        if self.failure.is_some() {
+            return None;
+        }
+        let mut mode = self.canvas_mode(&canvas);
+        mode.preserve_render_target = true;
+        let frame = canvas.borrow_mut().begin_frame_with_mode(0, mode);
+        match frame {
+            Ok(frame) => *self.canvas.borrow_mut() = Some(ReplayFrame::Canvas(frame)),
+            Err(error) => {
+                self.failure = Some(ApiFailure::new(NuxStatus::RuntimeError, error.to_string()));
+                return None;
+            }
+        }
+        Some(Rc::new(RefCell::new(Box::new(ReplayFrameRenderer(
+            self.canvas.clone(),
+        )))))
+    }
+
     fn end_canvas_content(&mut self) {
         let frame = self.canvas.borrow_mut().take();
         if let Some(ReplayFrame::Canvas(frame)) = frame {

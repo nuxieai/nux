@@ -1207,6 +1207,11 @@ impl<B: ExactSourceBackend> RenderCanvasContract for ExactSourceCanvasBacking<B>
                 renderTargetWidth: self.width(),
                 renderTargetHeight: self.height(),
                 clearColor: clear_color,
+                loadAction: if mode.preserve_render_target {
+                    crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::LoadAction::preserveRenderTarget
+                } else {
+                    crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::LoadAction::clear
+                },
                 msaaSampleCount: mode.msaa_sample_count,
                 disableRasterOrdering: mode.disable_raster_ordering,
                 clockwiseFillOverride: mode.clockwise_fill_override,

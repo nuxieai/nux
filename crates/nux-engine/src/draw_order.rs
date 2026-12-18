@@ -3605,6 +3605,10 @@ impl DrawOrder {
                 // group target when effective opacity is strictly in (0, 1) and the subtree
                 // contains >= 2 painted primitives (with no `fade_outside == 2` escape and
                 // no ORE-dependent draws before Phase 2 interleaved ORE replay).
+                let host_opt = factory.canvas_content_host();
+                let allow_nested_filters = host_opt
+                    .as_ref()
+                    .is_some_and(|h| h.borrow().supports_interleaved_ore());
                 if needs_isolation_opacity
                     && composite_opacity > 0.0
                     && subtree_needs_opacity_isolation(
@@ -3617,8 +3621,9 @@ impl DrawOrder {
                         filters,
                         node,
                         owner_is_full,
+                        allow_nested_filters,
                     )
-                    && let Some(host) = factory.canvas_content_host()
+                    && let Some(host) = host_opt
                 {
                     let owner_clip_axes = box_clip_axes(tree, layout, node);
                     let raw_bounds = compute_subtree_local_painted_bounds(
@@ -3784,17 +3789,23 @@ impl DrawOrder {
                 let mut world = transforms.world(node);
                 let allow_capture = !interleaved || factory.ore().is_some();
                 let inside_active_capture = effect_stack.iter().any(|c| c.canvas.is_some());
-                // Before Phase 2 interleaved ORE replay lands, DeferredReplayer executes
-                // all canvas content segments before `open_screen_and_ore`. Bypass capture
-                // when nested inside another active capture or when any descendant relies on
-                // ORE outputs so we never sample unexecuted ORE textures.
-                let can_capture_without_interleaved_ore = !inside_active_capture
-                    && !subtree_has_active_ore_dependency(tree, shaders, filters, node);
+                let host_opt = factory.canvas_content_host();
+                let supports_interleaved = host_opt
+                    .as_ref()
+                    .is_some_and(|h| h.borrow().supports_interleaved_ore());
+                let can_capture = (!inside_active_capture || supports_interleaved)
+                    && !subtree_has_active_ore_dependency(
+                        tree,
+                        shaders,
+                        filters,
+                        node,
+                        supports_interleaved,
+                    );
                 if allow_capture
-                    && can_capture_without_interleaved_ore
+                    && can_capture
                     && composite_opacity > 0.0
                     && let Some(entry) = filters.entry(filter_id)
-                    && let Some(host) = factory.canvas_content_host()
+                    && let Some(host) = host_opt
                 {
                     let (pad_l, pad_t, pad_r, pad_b) = entry.element_halo_outset_pt(flight_blur);
                     let max_pad = pad_l.max(pad_t).max(pad_r).max(pad_b);
@@ -3900,6 +3911,11 @@ impl DrawOrder {
                     let Some(source_canvas) = capture.canvas.as_ref() else {
                         return;
                     };
+                    let outer_capture_host = effect_stack
+                        .iter()
+                        .rev()
+                        .find(|c| c.canvas.is_some())
+                        .and_then(|c| c.host.clone());
                     let renderer: &mut dyn Renderer = match effect_stack
                         .iter_mut()
                         .rev()
@@ -3917,6 +3933,12 @@ impl DrawOrder {
                         flight_blur,
                         factory,
                     ) {
+                        if let Some(outer_host) = outer_capture_host {
+                            // Flush the ORE filter segment before compositing into the
+                            // enclosing offscreen canvas so deferred replay executes the
+                            // filter pass before the outer canvas samples its output.
+                            outer_host.borrow_mut().flush_interleaved_ore();
+                        }
                         composite_captured_canvas(&capture, &filtered_canvas, renderer);
                         stats.filters_applied = stats.filters_applied.saturating_add(1);
                     } else {
@@ -6804,6 +6826,7 @@ fn subtree_has_active_ore_dependency(
     shaders: &ShaderTable,
     filters: &FilterTable,
     owner: NodeIdx,
+    allow_nested_filters: bool,
 ) -> bool {
     if shaders.owner_paint_awake(owner, tree).is_some()
         || !collect_direct_shader_effects(tree, shaders, owner).is_empty()
@@ -6835,9 +6858,10 @@ fn subtree_has_active_ore_dependency(
             NodeKind::Box => {
                 if shaders.owner_paint_awake(node, tree).is_some()
                     || !collect_direct_shader_effects(tree, shaders, node).is_empty()
-                    || filters
-                        .active_element_filter_for(node, tree, None)
-                        .is_some()
+                    || (!allow_nested_filters
+                        && filters
+                            .active_element_filter_for(node, tree, None)
+                            .is_some())
                 {
                     return true;
                 }
@@ -6911,6 +6935,7 @@ fn subtree_needs_opacity_isolation(
     filters: &FilterTable,
     owner: NodeIdx,
     owner_is_full: bool,
+    allow_nested_filters: bool,
 ) -> bool {
     let mut painted = 0u32;
     let mut stack = vec![owner];
@@ -6954,9 +6979,10 @@ fn subtree_needs_opacity_isolation(
             // output. Bypass opacity capture for subtrees with ORE-dependent draws.
             if shaders.owner_paint_awake(node, tree).is_some()
                 || !collect_direct_shader_effects(tree, shaders, node).is_empty()
-                || filters
-                    .active_element_filter_for(node, tree, None)
-                    .is_some()
+                || (!allow_nested_filters
+                    && filters
+                        .active_element_filter_for(node, tree, None)
+                        .is_some())
             {
                 return false;
             }

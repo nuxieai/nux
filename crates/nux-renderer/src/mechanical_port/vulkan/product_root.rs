@@ -117,6 +117,8 @@ pub(crate) struct VulkanProductBackend {
     context: Option<Pin<Box<RenderContext>>>,
     #[cfg(feature = "native-ore-vulkan-experimental")]
     gpu_canvas: Option<ExactGpuCanvas<super::ContextVulkan>>,
+    #[cfg(feature = "native-ore-vulkan-experimental")]
+    standalone_ore_command: Option<NonNull<c_void>>,
     target: rcp<RenderTargetVulkanImpl>,
     resources: TargetResources,
     width: u32,
@@ -238,6 +240,8 @@ impl VulkanProductBackend {
             context: Some(context),
             #[cfg(feature = "native-ore-vulkan-experimental")]
             gpu_canvas: None,
+            #[cfg(feature = "native-ore-vulkan-experimental")]
+            standalone_ore_command: None,
             target,
             resources,
             width,
@@ -1225,8 +1229,64 @@ fn gpu_canvas_frame_numbers(frame_number: &mut u64, active_frame: bool) -> (u64,
     (current_frame_number.saturating_sub(1), current_frame_number)
 }
 
+impl VulkanProductBackend {
+    /// Opens a standalone Vulkan ORE command buffer when no main screen frame is
+    /// active (used by interleaved ORE segments between offscreen canvas passes).
+    pub(crate) fn begin_standalone_ore_frame(&mut self) -> Result<(), RendererError> {
+        #[cfg(feature = "native-ore-vulkan-experimental")]
+        {
+            if self.active_frame || self.standalone_ore_command.is_some() {
+                return Ok(());
+            }
+            self.wait_surface_submission()?;
+            let command = {
+                let context = unsafe { Pin::get_unchecked_mut(self.context_pin()) };
+                let implementation =
+                    unsafe { &mut *context.static_impl_cast::<RenderContextVulkanImpl>() };
+                super::render_context_vulkan_impl::makeCommandBuffer(implementation)
+            };
+            let command = NonNull::new(command).ok_or_else(|| {
+                RendererError::Device(
+                    "exact Vulkan failed to create standalone ORE command buffer".into(),
+                )
+            })?;
+            let (safe_frame_number, current_frame_number) =
+                gpu_canvas_frame_numbers(&mut self.frame_number, false);
+            let gpu_canvas = self
+                .gpu_canvas_mut()
+                .map_err(|error| RendererError::Device(error.to_string()))?;
+            unsafe {
+                gpu_canvas.begin_frame_external(safe_frame_number, current_frame_number, command);
+            }
+            self.standalone_ore_command = Some(command);
+        }
+        Ok(())
+    }
+
+    /// Commits and releases a standalone Vulkan ORE command buffer opened by
+    /// [`Self::begin_standalone_ore_frame`].
+    pub(crate) fn end_standalone_ore_frame(&mut self) {
+        #[cfg(feature = "native-ore-vulkan-experimental")]
+        if let Some(command) = self.standalone_ore_command.take() {
+            if let Ok(gpu_canvas) = self.gpu_canvas_mut() {
+                gpu_canvas.end_frame();
+            }
+            let context = unsafe { Pin::get_unchecked_mut(self.context_pin()) };
+            let implementation =
+                unsafe { &mut *context.static_impl_cast::<RenderContextVulkanImpl>() };
+            unsafe {
+                super::render_context_vulkan_impl::commitCommandBuffer(
+                    implementation,
+                    command.as_ptr(),
+                );
+            }
+        }
+    }
+}
+
 impl Drop for VulkanProductBackend {
     fn drop(&mut self) {
+        self.end_standalone_ore_frame();
         self.abort_frame();
         #[cfg(target_os = "android")]
         self.retire_surface();

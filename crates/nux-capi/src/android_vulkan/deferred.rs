@@ -533,10 +533,23 @@ impl DeferredFrameSink for AndroidVulkanFrameSink {
     }
 
     fn begin_ore_frame(&mut self) {
-        // Vulkan's native frame owns the external command buffer and brackets
-        // ORE itself. Open it before replay, not with Metal's standalone ORE
-        // descriptor (which has no Vulkan command buffer).
-        self.begin_screen_frame(0);
+        if self.failure.is_some() {
+            return;
+        }
+        if self.screen.borrow().is_none() {
+            // Interleaved ORE segment before the screen frame opens: execute on
+            // a standalone Vulkan command buffer so subsequent offscreen canvas
+            // passes can open cleanly without nesting inside a screen frame.
+            if let Err(error) = self.native.borrow().begin_standalone_ore_frame() {
+                self.failure = Some(renderer_failure(error));
+            }
+        }
+    }
+
+    fn end_ore_frame(&mut self) {
+        if self.screen.borrow().is_none() {
+            self.native.borrow().end_standalone_ore_frame();
+        }
     }
 
     fn begin_canvas_content(
@@ -549,6 +562,28 @@ impl DeferredFrameSink for AndroidVulkanFrameSink {
         }
         let mode = self.canvas_mode(&canvas);
         let frame = canvas.borrow_mut().begin_frame_with_mode(clear_color, mode);
+        match frame {
+            Ok(frame) => *self.canvas.borrow_mut() = Some(ReplayFrame::Canvas(frame)),
+            Err(error) => {
+                self.failure = Some(ApiFailure::new(NuxStatus::RuntimeError, error.to_string()));
+                return None;
+            }
+        }
+        Some(Rc::new(RefCell::new(Box::new(ReplayFrameRenderer(
+            self.canvas.clone(),
+        )))))
+    }
+
+    fn begin_canvas_content_preserving(
+        &mut self,
+        canvas: RenderCanvasHandle,
+    ) -> Option<RendererOwner> {
+        if self.failure.is_some() {
+            return None;
+        }
+        let mut mode = self.canvas_mode(&canvas);
+        mode.preserve_render_target = true;
+        let frame = canvas.borrow_mut().begin_frame_with_mode(0, mode);
         match frame {
             Ok(frame) => *self.canvas.borrow_mut() = Some(ReplayFrame::Canvas(frame)),
             Err(error) => {

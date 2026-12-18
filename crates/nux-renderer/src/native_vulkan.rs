@@ -167,6 +167,20 @@ impl NativeVulkanFactory {
             .map(|core| NativeVulkanFrame { core })
     }
 
+    /// Opens a standalone Vulkan ORE frame when no main screen frame is active
+    /// (for interleaved ORE segments between offscreen canvas passes).
+    pub fn begin_standalone_ore_frame(&self) -> Result<(), RendererError> {
+        self.core
+            .with_backend_mut(VulkanProductBackend::begin_standalone_ore_frame)
+    }
+
+    /// Ends and submits a standalone Vulkan ORE frame opened by
+    /// [`Self::begin_standalone_ore_frame`].
+    pub fn end_standalone_ore_frame(&self) {
+        self.core
+            .with_backend_mut(VulkanProductBackend::end_standalone_ore_frame);
+    }
+
     /// Convert a decoded video frame held in an AHardwareBuffer into one of
     /// `textures` and return it as an image the ordinary image paint draws.
     /// The buffer is imported with no copy and converted from YUV to RGBA with
@@ -646,7 +660,7 @@ mod tests {
     #[test]
     #[ignore = "requires configured Vulkan test host"]
     fn a_scoped_opaque_paint_blends_on_an_msaa_frame() {
-        use crate::scoped_fade_frame::{draw, make_picture, wrong_reads, CLEAR, SIZE};
+        use crate::scoped_fade_frame::{CLEAR, SIZE, draw, make_picture, wrong_reads};
         let _live_vulkan_test = lock_live_vulkan_test();
         let mut factory = NativeVulkanFactory::new(SIZE, SIZE).expect("MoltenVK Vulkan device");
         let (version, dynamic_state) = factory
