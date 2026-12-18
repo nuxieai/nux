@@ -14,12 +14,13 @@ use nux_render_api::{
 };
 
 use crate::draw_order::{DrawOp, DrawOrder, DrawStats, InterleavedDrawOp};
+use crate::filter::{FilterTable, TYPE_BOX_FILTER};
 use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
 use crate::id::{
-    BoneId, BoxId, CommandId, ConstraintId, DragId, FastMap, FastSet, ImageId, Model3dId, NodeId,
-    NodeIdx, ObjectRef, PaintId, PathId, Scene3dId, ScriptId, ScrollId, SemanticId, ShaderId,
-    ShapeId, SkinId, StackingCtxId, TendonId, TextId, TextInputId, TextRunId, TextStyleId,
-    VertexId, VideoId,
+    BoneId, BoxId, CommandId, ConstraintId, DragId, FastMap, FastSet, FilterId, ImageId, Model3dId,
+    NodeId, NodeIdx, ObjectRef, PaintId, PathId, Scene3dId, ScriptId, ScrollId, SemanticId,
+    ShaderId, ShapeId, SkinId, StackingCtxId, TendonId, TextId, TextInputId, TextRunId,
+    TextStyleId, VertexId, VideoId,
 };
 use crate::input::{InputTable, PointerOutcome};
 use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
@@ -457,6 +458,7 @@ fn classify_create_kind(kind: u16) -> Result<NodeKind, BatchProblem> {
         css_keys::BOX_GRADIENT => return Ok(NodeKind::BoxGradient),
         css_keys::BOX_SHADOW => return Ok(NodeKind::BoxShadow),
         61005 => return Ok(NodeKind::TextCssText),
+        TYPE_BOX_FILTER => return Ok(NodeKind::BoxFilter),
         62001 => return Ok(NodeKind::LiveStep),
         62002 => return Ok(NodeKind::LiveStepUnit),
         62003 => return Ok(NodeKind::LiveFlight),
@@ -717,6 +719,7 @@ pub struct Scene {
     pub videos: VideoTable,
     pub scripts: ScriptTable,
     pub shaders: ShaderTable,
+    pub filters: FilterTable,
     pub models: Model3dTable,
     pub scene3d: Scene3dTable,
     pub motions: MotionTable,
@@ -862,6 +865,7 @@ impl Scene {
             videos: VideoTable::new(),
             scripts: ScriptTable::new(),
             shaders: ShaderTable::new(),
+            filters: FilterTable::new(),
             models: Model3dTable::new_with_shared_gpu_assets(shared_model3d_gpu_assets.clone()),
             scene3d: Scene3dTable::new_with_shared_gpu_assets(shared_model3d_gpu_assets),
             motions: MotionTable::new(),
@@ -1110,8 +1114,14 @@ impl Scene {
         let scene3d_changed = self.scene3d.set_pixel_ratio(pixel_ratio);
         let scripts_changed = self.scripts.set_pixel_ratio(pixel_ratio);
         let shaders_changed = self.shaders.set_pixel_ratio(pixel_ratio);
+        let filters_changed = self.filters.set_pixel_ratio(pixel_ratio);
         let draw_order_changed = self.draw_order.set_pixel_ratio(pixel_ratio);
-        if scene3d_changed || scripts_changed || shaders_changed || draw_order_changed {
+        if scene3d_changed
+            || scripts_changed
+            || shaders_changed
+            || filters_changed
+            || draw_order_changed
+        {
             self.revision = self.revision.saturating_add(1);
             true
         } else {
@@ -1716,6 +1726,7 @@ impl Scene {
                 | NodeKind::ShaderEffect
                 | NodeKind::ShaderPaint
                 | NodeKind::ShaderInput
+                | NodeKind::BoxFilter
                 | NodeKind::Model3d
                 | NodeKind::Scene3d
                 | NodeKind::ScriptInput
@@ -1944,6 +1955,14 @@ impl Scene {
             }
         }
         match self.tree.kind(idx) {
+            NodeKind::BoxFilter => {
+                if let Some(v) = self
+                    .filters
+                    .read_number(FilterId(self.tree.payload(idx)), property)
+                {
+                    return Some(v);
+                }
+            }
             NodeKind::ShaderDrawable | NodeKind::ShaderEffect | NodeKind::ShaderPaint => {
                 if let Some(s) = self.shaders.shader(ShaderId(self.tree.payload(idx))) {
                     let v = match property {
@@ -2084,6 +2103,9 @@ impl Scene {
 
     fn read_property_color(&self, idx: NodeIdx, property: u16) -> Option<u32> {
         match self.tree.kind(idx) {
+            NodeKind::BoxFilter => self
+                .filters
+                .read_color(FilterId(self.tree.payload(idx)), property),
             NodeKind::Paint | NodeKind::PaintColor => {
                 let paint_id = PaintId(self.tree.payload(idx));
                 self.shapes.paint(paint_id).map(|p| p.color)
@@ -2125,6 +2147,7 @@ impl Scene {
         self.tree.set_sleep(idx, asleep);
         if asleep {
             self.shaders.release_asleep_targets(&self.tree);
+            self.filters.release_asleep_targets(&self.tree);
             self.draw_order.clear_target_pool();
             if self.scene3d.release_sleeping_targets(&self.tree) {
                 self.drain_scene3d_events_ordered();
@@ -5785,6 +5808,7 @@ impl Scene {
             &self.videos,
             &mut self.scripts,
             &mut self.shaders,
+            &mut self.filters,
             &mut self.models,
             &mut self.scene3d,
             &self.input,
@@ -5863,6 +5887,7 @@ impl Scene {
             &self.layout,
             &self.flights,
             &self.shaders,
+            &self.filters,
             marker_nodes,
         )
     }
@@ -5885,6 +5910,7 @@ impl Scene {
             &self.videos,
             &mut self.scripts,
             &mut self.shaders,
+            &mut self.filters,
             &mut self.models,
             &mut self.scene3d,
             &self.input,
@@ -7421,6 +7447,23 @@ impl Scene {
                                     .mark_dirty(self.tree.stacking_ctx(parent_idx));
                             }
                         }
+                        NodeKind::BoxFilter => {
+                            let owner_node = if parent_idx.is_some()
+                                && matches!(
+                                    self.tree.kind(parent_idx),
+                                    NodeKind::Box | NodeKind::Root
+                                ) {
+                                parent_idx
+                            } else {
+                                NodeIdx::NONE
+                            };
+                            let fid = self.filters.alloc_filter(node_id.idx, owner_node);
+                            self.tree.set_payload(node_id.idx, fid.0);
+                            if owner_node.is_some() {
+                                self.draw_order
+                                    .mark_dirty(self.tree.stacking_ctx(owner_node));
+                            }
+                        }
                         NodeKind::ShaderInput => {
                             let owner_shader = if matches!(
                                 self.tree.kind(parent_idx),
@@ -7898,6 +7941,7 @@ impl Scene {
                     }
                     if any_node_slept {
                         self.shaders.release_asleep_targets(&self.tree);
+                        self.filters.release_asleep_targets(&self.tree);
                         self.draw_order.clear_target_pool();
                         if self.scene3d.release_sleeping_targets(&self.tree) {
                             self.drain_scene3d_events_ordered();
@@ -8262,6 +8306,13 @@ impl Scene {
                 NodeKind::Clip => {
                     self.draw_order.retire_clip(self.tree.payload(r_idx));
                 }
+                NodeKind::BoxFilter => {
+                    self.filters
+                        .retire_filter(FilterId(self.tree.payload(r_idx)));
+                    if r_idx == idx {
+                        resync_parent_ctx = true;
+                    }
+                }
                 NodeKind::PropertyTransition => {
                     let pt_id = self.tree.payload(r_idx);
                     self.motions.retire_property_transition(pt_id);
@@ -8343,7 +8394,11 @@ impl Scene {
                 .has_property_transition_for(owner_node, PROP_SCALE_Y);
         let has_transform = self.layout.has_css_style(owner_box)
             && (self.transforms.has_transform_stacking_ctx(owner_node) || has_transform_transition);
-        let needs_ctx = z_opt.is_some() || fade_outside > 0 || is_translucent || has_transform;
+        let has_filter = self
+            .filters
+            .owner_has_any_active_filter(owner_node, &self.tree);
+        let needs_ctx =
+            z_opt.is_some() || fade_outside > 0 || is_translucent || has_transform || has_filter;
         let z_index = z_opt.unwrap_or(0);
 
         let parent = self.tree.parent(owner_node);
@@ -9012,6 +9067,37 @@ impl Scene {
                     }
                     return true;
                 }
+            }
+            NodeKind::BoxFilter => {
+                let fid = FilterId(self.tree.payload(idx));
+                let owner_node = self
+                    .filters
+                    .entry(fid)
+                    .map(|e| e.owner_node)
+                    .unwrap_or(NodeIdx::NONE);
+                let was_active = owner_node.is_some()
+                    && self
+                        .filters
+                        .owner_has_any_active_filter(owner_node, &self.tree);
+                let changed = self.filters.set_property(fid, property, value);
+                if changed && owner_node.is_some() && self.tree.is_idx_alive(owner_node) {
+                    let is_active = self
+                        .filters
+                        .owner_has_any_active_filter(owner_node, &self.tree);
+                    if owner_node != NodeIdx::ROOT && self.tree.kind(owner_node) == NodeKind::Box {
+                        if was_active != is_active {
+                            self.sync_box_stacking_ctx(
+                                owner_node,
+                                BoxId(self.tree.payload(owner_node)),
+                            );
+                        } else {
+                            self.dirty_node_and_parent_ctx(owner_node);
+                        }
+                    } else {
+                        self.mark_stacking_ctx_dirty(self.tree.stacking_ctx(owner_node));
+                    }
+                }
+                return changed;
             }
             NodeKind::SemanticData => {
                 let sem_id = SemanticId(self.tree.payload(idx));
@@ -17034,6 +17120,7 @@ mod tests {
             &scene.layout,
             &scene.flights,
             &scene.shaders,
+            &scene.filters,
             &[],
         );
         let pos_z = ops
@@ -25089,5 +25176,234 @@ mod tests {
             s3.draw.isolations_applied, 1,
             "visibility:hidden translucent owner must still isolate visible descendants"
         );
+    }
+
+    #[test]
+    fn phase1_box_filter_stacking_ctx_halo_bounds_elision_and_flight() {
+        use crate::filter::{
+            PROP_BACKDROP_BLUR, PROP_FILTER_BLUR, PROP_FILTER_BRIGHTNESS,
+            PROP_FILTER_DROP_SHADOW_BLUR, PROP_FILTER_DROP_SHADOW_COLOR,
+            PROP_FILTER_DROP_SHADOW_OFFSET_X, PROP_FILTER_DROP_SHADOW_OFFSET_Y, TYPE_BOX_FILTER,
+        };
+        use crate::flight::{PROP_LIVE_FLIGHT_BACKDROP_BLUR, PROP_LIVE_FLIGHT_FILTER_BLUR};
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use nux_render_api::{
+            ColorInt, DeferredCanvasHost, DeferredCanvasHostHandle, RecordingFactory, RenderCanvas,
+            RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode, RenderCanvasHandle,
+        };
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct SpyCanvas(u32, u32, Rc<dyn RenderImage>);
+        impl RenderCanvas for SpyCanvas {
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.2)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+        struct SpyHost {
+            last_dims: Rc<Cell<(u32, u32)>>,
+            allocs: Rc<Cell<usize>>,
+            inner: RecordingFactory,
+        }
+        impl DeferredCanvasHost for SpyHost {
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                self.last_dims.set((w, h));
+                self.allocs.set(self.allocs.get() + 1);
+                let img: Rc<dyn RenderImage> = Rc::from(
+                    nux_render_api::NullFactory::new()
+                        .decode_image(&[])
+                        .expect("null image"),
+                );
+                Some(Rc::new(RefCell::new(Box::new(SpyCanvas(w, h, img)))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                Some(Box::new(self.inner.make_renderer()))
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+        }
+        struct SpyFactory {
+            inner: RecordingFactory,
+            host: DeferredCanvasHostHandle,
+        }
+        impl Factory for SpyFactory {
+            fn make_render_buffer(
+                &mut self,
+                ty: nux_render_api::RenderBufferType,
+                flags: nux_render_api::RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn nux_render_api::RenderBuffer> {
+                self.inner.make_render_buffer(ty, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                raw: nux_render_api::RawPath,
+                rule: nux_render_api::FillRule,
+            ) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_render_path(raw, rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+            fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+                Some(Rc::clone(&self.host))
+            }
+        }
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 80.0)
+            .set_number(ObjectRef::Id(1), PROP_NODE_X, 50.0)
+            .set_number(ObjectRef::Id(1), PROP_NODE_Y, 50.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFFFF_FFFF)
+            .create(5, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None)
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FILTER_BLUR, 6.0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_BACKDROP_BLUR, 12.0);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let filter_idx = scene.resolve_ref(ObjectRef::Id(5)).unwrap();
+        // Default BoxFilter (identity) must elide capture cleanly.
+        let last_dims = Rc::new(Cell::new((0u32, 0u32)));
+        let allocs = Rc::new(Cell::new(0usize));
+        let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(SpyHost {
+            last_dims: Rc::clone(&last_dims),
+            allocs: Rc::clone(&allocs),
+            inner: RecordingFactory::new(),
+        }));
+        let mut factory = SpyFactory {
+            inner: RecordingFactory::new(),
+            host,
+        };
+        let mut r0 = factory.inner.make_renderer();
+        let _ = scene.draw(&mut r0, &mut factory);
+        assert_eq!(allocs.get(), 0, "identity BoxFilter must not allocate");
+
+        // Activate blur(4pt) at 2x DPI: 100x80 + 2*12pt halo = 124x104pt -> 248x208px.
+        scene.set_pixel_ratio(2.0);
+        let mut b2 = NxcbBuilder::new();
+        b2.set_number(ObjectRef::Id(5), PROP_FILTER_BLUR, 4.0)
+            .set_number(ObjectRef::Id(5), PROP_FILTER_BRIGHTNESS, 1.2)
+            .set_number(ObjectRef::Id(5), PROP_FILTER_DROP_SHADOW_OFFSET_X, 0.0)
+            .set_number(ObjectRef::Id(5), PROP_FILTER_DROP_SHADOW_OFFSET_Y, 0.0)
+            .set_number(ObjectRef::Id(5), PROP_FILTER_DROP_SHADOW_BLUR, 0.0)
+            .set_color(ObjectRef::Id(5), PROP_FILTER_DROP_SHADOW_COLOR, 0x0000_0000);
+        scene.apply_command_buffer(&b2.finish()).expect("set blur");
+        scene.advance(0.0);
+        assert!(
+            scene
+                .tree
+                .flags(box_idx)
+                .contains(NodeFlags::IS_STACKING_CTX),
+            "active BoxFilter must create a stacking context"
+        );
+        assert_eq!(
+            scene.read_property_number(filter_idx, PROP_FILTER_BLUR),
+            Some(4.0)
+        );
+        let mut r1 = factory.inner.make_renderer();
+        let _ = scene.draw(&mut r1, &mut factory);
+        assert_eq!(allocs.get(), 1);
+        assert_eq!(
+            last_dims.get(),
+            (248, 208),
+            "PushFilter must expand capture bounds by 3*blur halo and scale by DPI"
+        );
+
+        // Clamping > 64pt + drop-shadow color readback + backdropBlur stacking ctx check.
+        let mut b3 = NxcbBuilder::new();
+        b3.set_number(ObjectRef::Id(5), PROP_FILTER_BLUR, 200.0)
+            .set_color(ObjectRef::Id(5), PROP_FILTER_DROP_SHADOW_COLOR, 0x80FF_0000)
+            .set_number(ObjectRef::Id(5), PROP_BACKDROP_BLUR, 16.0);
+        scene.apply_command_buffer(&b3.finish()).expect("clamp");
+        assert_eq!(
+            scene.read_property_number(filter_idx, PROP_FILTER_BLUR),
+            Some(64.0),
+            "blur radius must clamp to 64pt"
+        );
+        assert_eq!(
+            scene.read_property_color(filter_idx, PROP_FILTER_DROP_SHADOW_COLOR),
+            Some(0x80FF_0000)
+        );
+        assert!(
+            scene
+                .filters
+                .owner_has_active_backdrop_filter(box_idx, &scene.tree)
+        );
+
+        // Verify LiveFlight filterBlur / backdropBlur decoded properly.
+        let flight_idx = scene.resolve_ref(ObjectRef::Id(20)).unwrap();
+        let flight_slot = scene.tree.payload(flight_idx);
+        assert!(scene.flights.set_flight_property(
+            flight_slot,
+            PROP_LIVE_FLIGHT_FILTER_BLUR,
+            BorrowedValue::Number(8.0),
+        ));
     }
 }

@@ -76,6 +76,7 @@ pub enum NodeKind {
     Model3d = 63,
     Scene3d = 64,
     Scene3dEventSlot = 65,
+    BoxFilter = 66,
 }
 
 impl NodeKind {
@@ -138,6 +139,7 @@ impl NodeKind {
             nux_kernels::css_layout::keys::BOX_GRADIENT => return Some(Self::BoxGradient),
             nux_kernels::css_layout::keys::BOX_SHADOW => return Some(Self::BoxShadow),
             61005 => return Some(Self::TextCssText),
+            61006 => return Some(Self::BoxFilter),
             62001 => return Some(Self::LiveStep),
             62002 => return Some(Self::LiveStepUnit),
             62003 => return Some(Self::LiveFlight),

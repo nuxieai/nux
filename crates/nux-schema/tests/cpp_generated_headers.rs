@@ -259,6 +259,7 @@ fn nuxie_definitions_stay_out_of_the_cpp_registry() {
             ("BoxShadow", 61003),
             ("BoxPaint", 61004),
             ("TextStyleCssText", 61005),
+            ("BoxFilter", 61006),
             ("LiveStep", 62001),
             ("LiveStepUnit", 62002),
             ("LiveFlight", 62003),

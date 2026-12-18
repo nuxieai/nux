@@ -1,0 +1,187 @@
+{
+  "name": "BoxFilter",
+  "key": {
+    "int": 61006,
+    "string": "boxfilter"
+  },
+  "extends": "component.json",
+  "description": "CSS element `filter` and `backdrop-filter` parameters attached under a CSS LayoutComponent or Artboard (at most one per parent). Boxes without filters emit zero records.",
+  "properties": {
+    "filterBlur": {
+      "type": "double",
+      "key": {
+        "int": 61120
+      },
+      "initialValue": "0",
+      "description": "Element Gaussian blur radius in points (clamped to 0..=64).",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "filterBrightness": {
+      "type": "double",
+      "key": {
+        "int": 61121
+      },
+      "initialValue": "1",
+      "description": "Element brightness multiplier (1 = identity, 0 = black).",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "filterContrast": {
+      "type": "double",
+      "key": {
+        "int": 61122
+      },
+      "initialValue": "1",
+      "description": "Element contrast multiplier (1 = identity, 0 = mid-gray).",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "filterSaturate": {
+      "type": "double",
+      "key": {
+        "int": 61123
+      },
+      "initialValue": "1",
+      "description": "Element saturation multiplier (1 = identity, 0 = grayscale).",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "filterGrayscale": {
+      "type": "double",
+      "key": {
+        "int": 61124
+      },
+      "initialValue": "0",
+      "description": "Element grayscale amount in 0..=1.",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "filterHueRotate": {
+      "type": "double",
+      "key": {
+        "int": 61125
+      },
+      "initialValue": "0",
+      "description": "Element hue rotation angle in degrees.",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "filterSepia": {
+      "type": "double",
+      "key": {
+        "int": 61126
+      },
+      "initialValue": "0",
+      "description": "Element sepia tone amount in 0..=1.",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "filterInvert": {
+      "type": "double",
+      "key": {
+        "int": 61127
+      },
+      "initialValue": "0",
+      "description": "Element color inversion amount in 0..=1.",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "filterDropShadowOffsetX": {
+      "type": "double",
+      "key": {
+        "int": 61128
+      },
+      "initialValue": "0",
+      "description": "Element drop-shadow horizontal offset in points.",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "filterDropShadowOffsetY": {
+      "type": "double",
+      "key": {
+        "int": 61129
+      },
+      "initialValue": "0",
+      "description": "Element drop-shadow vertical offset in points.",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "filterDropShadowBlur": {
+      "type": "double",
+      "key": {
+        "int": 61130
+      },
+      "initialValue": "0",
+      "description": "Element drop-shadow blur radius in points (clamped to 0..=64).",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "filterDropShadowColor": {
+      "type": "Color",
+      "key": {
+        "int": 61131
+      },
+      "initialValue": "0x00000000",
+      "description": "Element drop-shadow ARGB color (alpha 0 disables drop-shadow).",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "backdropBlur": {
+      "type": "double",
+      "key": {
+        "int": 61132
+      },
+      "initialValue": "0",
+      "description": "Backdrop Gaussian blur radius in points (clamped to 0..=64).",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "backdropBrightness": {
+      "type": "double",
+      "key": {
+        "int": 61133
+      },
+      "initialValue": "1",
+      "description": "Backdrop brightness multiplier (1 = identity).",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "backdropContrast": {
+      "type": "double",
+      "key": {
+        "int": 61134
+      },
+      "initialValue": "1",
+      "description": "Backdrop contrast multiplier (1 = identity).",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    },
+    "backdropSaturate": {
+      "type": "double",
+      "key": {
+        "int": 61135
+      },
+      "initialValue": "1",
+      "description": "Backdrop saturation multiplier (1 = identity).",
+      "bindable": true,
+      "animates": true,
+      "keyable": true
+    }
+  }
+}
