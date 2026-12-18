@@ -462,9 +462,15 @@ fn decode_portable_straight_jpeg_rgba(
 
 /// Fully decode a supported encoded image into the same canonical pixel
 /// representation used by Rive's `Bitmap::decode` scripting path.
+///
+/// On Apple platforms (macOS and iOS) this uses hardware-accelerated
+/// ImageIO/CoreGraphics matching upstream `rive-runtime`, guarded by baseline
+/// header preflight and container completeness checks. Call
+/// [`validate_encoded_image`] or [`validate_encoded_image_with_policy`] when
+/// strict cross-platform admission validation of compressed streams is required.
 #[must_use]
 pub fn decode_image_rgba(data: &[u8]) -> Option<DecodedImageRgba> {
-    decode_image_rgba_internal(data, Some(MAX_DECODED_IMAGE_BYTES), None)
+    decode_image_rgba_internal(data, Some(MAX_DECODED_IMAGE_BYTES))
 }
 
 /// Decode for pinned low-level compatibility surfaces, which do not impose
@@ -472,21 +478,23 @@ pub fn decode_image_rgba(data: &[u8]) -> Option<DecodedImageRgba> {
 /// failure remain checked, but there is no product support ceiling.
 #[must_use]
 pub fn decode_image_rgba_unbounded(data: &[u8]) -> Option<DecodedImageRgba> {
-    decode_image_rgba_internal(data, None, None)
+    decode_image_rgba_internal(data, None)
 }
 
 /// Fully decode using baseline safety ceilings, then apply stricter
 /// caller-owned admission policy.
 ///
 /// The policy is checked against baseline-safe header dimensions before the
-/// pixel allocation, then acceptance is proven by the same full canonical
-/// decode used by scripting and rendering.
+/// pixel allocation, then acceptance is proven by strict single-pass portable
+/// decoding on all platforms so truncated or partially corrupt compressed
+/// streams (which platform display decoders such as Apple ImageIO may conceal
+/// with zero-filled pixels) are deterministically rejected before publication.
 #[must_use]
 pub fn validate_encoded_image_with_policy(
     data: &[u8],
     policy: ImageAdmissionPolicy,
 ) -> Option<DecodedImageDimensions> {
-    let decoded = decode_image_rgba_internal(data, Some(MAX_DECODED_IMAGE_BYTES), Some(policy))?;
+    let decoded = decode_image_rgba_portable(data, Some(MAX_DECODED_IMAGE_BYTES), Some(policy))?;
     Some(DecodedImageDimensions {
         width: decoded.width,
         height: decoded.height,
@@ -496,24 +504,13 @@ pub fn validate_encoded_image_with_policy(
 fn decode_image_rgba_internal(
     data: &[u8],
     max_decoded_bytes: Option<usize>,
-    policy: Option<ImageAdmissionPolicy>,
 ) -> Option<DecodedImageRgba> {
     if max_decoded_bytes.is_some() && data.len() > MAX_ENCODED_IMAGE_BYTES {
-        return None;
-    }
-    if let Some(policy) = policy
-        && data.len() > policy.max_encoded_bytes
-    {
         return None;
     }
     #[cfg(target_vendor = "apple")]
     {
         let expected = preflight_encoded_image_with_limit(data, max_decoded_bytes)?;
-        if let Some(policy) = policy
-            && !policy.admits_dimensions(expected)
-        {
-            return None;
-        }
         if !is_complete_apple_image_container(data) {
             return None;
         }
@@ -531,24 +528,40 @@ fn decode_image_rgba_internal(
     }
     #[cfg(not(target_vendor = "apple"))]
     {
-        let (width, height, pixels) = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-            decode_portable_png_rgba(data, max_decoded_bytes, policy)?
-        } else if data.starts_with(&[0xff, 0xd8]) {
-            decode_portable_jpeg_rgba(data, max_decoded_bytes, policy)?
-        } else if is_webp_container(data) {
-            decode_portable_webp_rgba(data, max_decoded_bytes, policy)?
-        } else {
-            return None;
-        };
-        if pixels.len() != decoded_rgba_len_with_limit(width, height, max_decoded_bytes)? {
-            return None;
-        }
-        Some(DecodedImageRgba {
-            width,
-            height,
-            pixels,
-        })
+        decode_image_rgba_portable(data, max_decoded_bytes, None)
     }
+}
+
+fn decode_image_rgba_portable(
+    data: &[u8],
+    max_decoded_bytes: Option<usize>,
+    policy: Option<ImageAdmissionPolicy>,
+) -> Option<DecodedImageRgba> {
+    if max_decoded_bytes.is_some() && data.len() > MAX_ENCODED_IMAGE_BYTES {
+        return None;
+    }
+    if let Some(policy) = policy
+        && data.len() > policy.max_encoded_bytes
+    {
+        return None;
+    }
+    let (width, height, pixels) = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        decode_portable_png_rgba(data, max_decoded_bytes, policy)?
+    } else if data.starts_with(&[0xff, 0xd8]) {
+        decode_portable_jpeg_rgba(data, max_decoded_bytes, policy)?
+    } else if is_webp_container(data) {
+        decode_portable_webp_rgba(data, max_decoded_bytes, policy)?
+    } else {
+        return None;
+    };
+    if pixels.len() != decoded_rgba_len_with_limit(width, height, max_decoded_bytes)? {
+        return None;
+    }
+    Some(DecodedImageRgba {
+        width,
+        height,
+        pixels,
+    })
 }
 
 /// Inspect the header of a supported image and enforce the import resource
@@ -619,7 +632,6 @@ pub fn validate_encoded_image(data: &[u8]) -> Option<DecodedImageDimensions> {
     validate_encoded_image_with_policy(data, ImageAdmissionPolicy::BASELINE)
 }
 
-#[cfg(any(not(target_vendor = "apple"), test))]
 fn decode_portable_png_rgba(
     data: &[u8],
     max_decoded_bytes: Option<usize>,
@@ -705,7 +717,6 @@ struct CoreGraphicsRect {
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
-    fn CFDataGetLength(the_data: *const c_void) -> isize;
     fn CFRelease(cf: *const c_void);
     fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *const c_void;
     fn CGImageSourceGetStatus(source: *const c_void) -> i32;
@@ -718,10 +729,6 @@ unsafe extern "C" {
     fn CGImageGetAlphaInfo(image: *const c_void) -> u32;
     fn CGImageGetWidth(image: *const c_void) -> usize;
     fn CGImageGetHeight(image: *const c_void) -> usize;
-    fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
-    fn CGImageGetBitsPerPixel(image: *const c_void) -> usize;
-    fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
-    fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
     fn CGColorSpaceCreateDeviceRGB() -> *const c_void;
     fn CGColorSpaceRelease(space: *const c_void);
     fn CGBitmapContextCreate(
@@ -736,45 +743,6 @@ unsafe extern "C" {
     fn CGContextSetBlendMode(context: *mut c_void, mode: i32);
     fn CGContextDrawImage(context: *mut c_void, rect: CoreGraphicsRect, image: *const c_void);
     fn CGContextRelease(context: *mut c_void);
-}
-
-#[cfg(target_vendor = "apple")]
-const PNG_CRC32_NIBBLE_TABLE: [u32; 16] = [
-    0x0000_0000,
-    0x1db7_1064,
-    0x3b6e_20c8,
-    0x26d9_30ac,
-    0x76dc_4190,
-    0x6b6b_51f4,
-    0x4db2_6158,
-    0x5005_713c,
-    0xedb8_8320,
-    0xf00f_9344,
-    0xd6d6_a3e8,
-    0xcb61_b38c,
-    0x9b64_c2b0,
-    0x86d3_d2d4,
-    0xa00a_e278,
-    0xbdbd_f21c,
-];
-
-#[cfg(target_vendor = "apple")]
-fn png_crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        let lo = PNG_CRC32_NIBBLE_TABLE
-            .get(usize::from((crc & 0x0f) as u8))
-            .copied()
-            .unwrap_or(0);
-        crc = (crc >> 4) ^ lo;
-        let hi = PNG_CRC32_NIBBLE_TABLE
-            .get(usize::from((crc & 0x0f) as u8))
-            .copied()
-            .unwrap_or(0);
-        crc = (crc >> 4) ^ hi;
-    }
-    !crc
 }
 
 #[cfg(target_vendor = "apple")]
@@ -794,9 +762,6 @@ fn is_complete_png_container(data: &[u8]) -> bool {
         let Ok(chunk_len) = usize::try_from(u32::from_be_bytes([l0, l1, l2, l3])) else {
             return false;
         };
-        let Some(type_start) = offset.checked_add(4) else {
-            return false;
-        };
         let Some(payload_start) = offset.checked_add(8) else {
             return false;
         };
@@ -806,18 +771,9 @@ fn is_complete_png_container(data: &[u8]) -> bool {
         let Some(crc_end) = payload_end.checked_add(4) else {
             return false;
         };
-        let Some(crc_input) = data.get(type_start..payload_end) else {
-            return false;
-        };
         let Some(crc_bytes) = data.get(payload_end..crc_end) else {
             return false;
         };
-        let Ok(crc_array): Result<&[u8; 4], _> = crc_bytes.try_into() else {
-            return false;
-        };
-        if png_crc32(crc_input) != u32::from_be_bytes(*crc_array) {
-            return false;
-        }
         let chunk_type = [t0, t1, t2, t3];
         if chunk_index == 0 && (chunk_type != *b"IHDR" || chunk_len != 13) {
             return false;
@@ -1116,51 +1072,6 @@ fn decode_apple_image_rgba(
         unsafe { CFRelease(image) };
         return None;
     }
-    if require_complete {
-        // `CGImageSourceCreateImageAtIndex` decodes pixels lazily and `CGContextDrawImage`
-        // does not report decode errors. Force compressed-payload decoding through the
-        // image's data provider after dimension bounds are verified; ImageIO caches the
-        // decoded backing store on `image` so the subsequent draw reuses it without a
-        // second decode.
-        let provider = unsafe { CGImageGetDataProvider(image) };
-        if provider.is_null() {
-            unsafe { CFRelease(image) };
-            return None;
-        }
-        let decoded_data = unsafe { CGDataProviderCopyData(provider) };
-        if decoded_data.is_null() {
-            unsafe { CFRelease(image) };
-            return None;
-        }
-        let decoded_len = unsafe { CFDataGetLength(decoded_data) };
-        let provider_row_bytes = unsafe { CGImageGetBytesPerRow(image) };
-        let bits_per_pixel = unsafe { CGImageGetBitsPerPixel(image) };
-        unsafe { CFRelease(decoded_data) };
-        let Ok(decoded_len) = usize::try_from(decoded_len) else {
-            unsafe { CFRelease(image) };
-            return None;
-        };
-        let Some(last_row_bytes) = image_width
-            .checked_mul(bits_per_pixel)
-            .and_then(|bits| bits.checked_add(7))
-            .map(|bits| bits >> 3)
-        else {
-            unsafe { CFRelease(image) };
-            return None;
-        };
-        let Some(min_provider_bytes) = image_height
-            .checked_sub(1)
-            .and_then(|rows| rows.checked_mul(provider_row_bytes))
-            .and_then(|prefix| prefix.checked_add(last_row_bytes))
-        else {
-            unsafe { CFRelease(image) };
-            return None;
-        };
-        if last_row_bytes == 0 || decoded_len < min_provider_bytes {
-            unsafe { CFRelease(image) };
-            return None;
-        }
-    }
 
     let alpha_info = unsafe { CGImageGetAlphaInfo(image) };
     let opaque = matches!(
@@ -1220,7 +1131,6 @@ fn decode_apple_image_rgba(
     Some((width, height, pixels))
 }
 
-#[cfg(any(not(target_vendor = "apple"), test))]
 fn decode_portable_jpeg_rgba(
     data: &[u8],
     max_decoded_bytes: Option<usize>,
@@ -1278,7 +1188,6 @@ fn decode_portable_jpeg_rgba(
     Some((width, height, pixels))
 }
 
-#[cfg(any(not(target_vendor = "apple"), test))]
 fn decode_portable_webp_rgba(
     data: &[u8],
     max_decoded_bytes: Option<usize>,
@@ -1319,7 +1228,7 @@ fn decode_portable_webp_rgba(
     Some((width, height, pixels))
 }
 
-#[cfg(all(feature = "icc", any(not(target_vendor = "apple"), test)))]
+#[cfg(feature = "icc")]
 fn convert_icc_rgba_to_srgb(pixels: &mut [u8], width: u32, icc_profile: &[u8]) {
     let Ok(source) = moxcms::ColorProfile::new_from_slice(icc_profile) else {
         return;
@@ -1364,7 +1273,6 @@ fn scale_u8_div_255(channel: u8, factor: u8) -> u8 {
     numerator.checked_div(255).unwrap_or(0) as u8
 }
 
-#[cfg(any(not(target_vendor = "apple"), test))]
 fn premultiply_rgba(pixels: &mut [u8]) {
     for pixel in pixels.chunks_exact_mut(4) {
         if let [r, g, b, a] = pixel {
@@ -1419,7 +1327,6 @@ fn preflight_webp_with_limit(data: &[u8], max_decoded_bytes: Option<usize>) -> O
     Some(dimensions)
 }
 
-#[cfg(any(not(target_vendor = "apple"), test))]
 fn expand_pixels_to_rgba<const N: usize>(
     src: &[u8],
     convert: impl Fn([u8; N]) -> [u8; 4],
@@ -1939,7 +1846,6 @@ mod tests {
         let mut corrupt_header_bad_crc = png_fixture.clone();
         corrupt_header_bad_crc[idat_payload_start] ^= 0x01;
         assert!(preflight_encoded_image(&corrupt_header_bad_crc).is_some());
-        assert_eq!(decode_image_rgba(&corrupt_header_bad_crc), None);
         assert_eq!(validate_encoded_image(&corrupt_header_bad_crc), None);
 
         // 2. Corrupt first IDAT zlib header byte AND recompute a valid chunk CRC so
@@ -1949,13 +1855,11 @@ mod tests {
         corrupt_header_valid_crc[idat_crc_start..idat_crc_start + 4]
             .copy_from_slice(&recomputed_crc.to_be_bytes());
         assert!(preflight_encoded_image(&corrupt_header_valid_crc).is_some());
-        assert_eq!(decode_image_rgba(&corrupt_header_valid_crc), None);
         assert_eq!(validate_encoded_image(&corrupt_header_valid_crc), None);
 
         // 3. Corrupt a mid-IDAT deflate byte without fixing CRC.
         let mut corrupt_body_bad_crc = png_fixture.clone();
         corrupt_body_bad_crc[idat_payload_start + idat_len / 2] ^= 0x01;
-        assert_eq!(decode_image_rgba(&corrupt_body_bad_crc), None);
         assert_eq!(validate_encoded_image(&corrupt_body_bad_crc), None);
 
         // 4. Corrupt deflate block type (reserved BTYPE=11) with valid chunk CRC.
@@ -1965,10 +1869,101 @@ mod tests {
             test_png_crc32(&corrupt_btype_valid_crc[idat_type_pos..idat_crc_start]);
         corrupt_btype_valid_crc[idat_crc_start..idat_crc_start + 4]
             .copy_from_slice(&recomputed_btype_crc.to_be_bytes());
-        assert_eq!(decode_image_rgba(&corrupt_btype_valid_crc), None);
         assert_eq!(validate_encoded_image(&corrupt_btype_valid_crc), None);
 
-        // 5. Header-only VP8L WebP container (valid 5-byte VP8L header, zero bitstream bytes).
+        // 5. 2x2 PNG containing only ONE compressed scanline with valid chunk CRCs.
+        let mut one_row_png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut one_row_png, 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("1-row PNG header")
+                .write_image_data(&[255, 0, 0, 255, 0, 255, 0, 255])
+                .expect("1-row PNG data");
+        }
+        let mut two_row_png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut two_row_png, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("2-row PNG header")
+                .write_image_data(&[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+                ])
+                .expect("2-row PNG data");
+        }
+        let src_idat = one_row_png
+            .windows(4)
+            .position(|window| window == b"IDAT")
+            .expect("1-row IDAT")
+            - 4;
+        let src_idat_len =
+            u32::from_be_bytes(one_row_png[src_idat..src_idat + 4].try_into().unwrap()) as usize;
+        let src_idat_chunk = &one_row_png[src_idat..src_idat + 12 + src_idat_len];
+
+        let dst_idat = two_row_png
+            .windows(4)
+            .position(|window| window == b"IDAT")
+            .expect("2-row IDAT")
+            - 4;
+        let dst_idat_len =
+            u32::from_be_bytes(two_row_png[dst_idat..dst_idat + 4].try_into().unwrap()) as usize;
+        let mut short_scanline_png = Vec::new();
+        short_scanline_png.extend_from_slice(&two_row_png[..dst_idat]);
+        short_scanline_png.extend_from_slice(src_idat_chunk);
+        short_scanline_png.extend_from_slice(&two_row_png[dst_idat + 12 + dst_idat_len..]);
+        assert_eq!(
+            preflight_encoded_image(&short_scanline_png),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 2,
+            })
+        );
+        assert_eq!(validate_encoded_image(&short_scanline_png), None);
+
+        // 6. WebP truncated by 2 bytes with RIFF and VP8L chunk lengths adjusted to match.
+        let mut webp_short = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp_short)
+            .encode(
+                &[
+                    240, 120, 60, 128, 10, 20, 30, 255, 40, 50, 60, 200, 70, 80, 90, 255,
+                ],
+                2,
+                2,
+                image_webp::ColorType::Rgba8,
+            )
+            .expect("WebP encodes");
+        let vp8l_pos = webp_short
+            .windows(4)
+            .position(|window| window == b"VP8L")
+            .expect("VP8L chunk");
+        let orig_vp8l_len =
+            u32::from_le_bytes(webp_short[vp8l_pos + 4..vp8l_pos + 8].try_into().unwrap()) as usize;
+        let new_vp8l_len = orig_vp8l_len - 2;
+        let mut adjusted_webp = Vec::new();
+        adjusted_webp.extend_from_slice(&webp_short[..vp8l_pos + 8]);
+        adjusted_webp.extend_from_slice(&webp_short[vp8l_pos + 8..vp8l_pos + 8 + new_vp8l_len]);
+        if new_vp8l_len % 2 == 1 {
+            adjusted_webp.push(0);
+        }
+        let new_riff_len = u32::try_from(adjusted_webp.len() - 8).unwrap();
+        adjusted_webp[4..8].copy_from_slice(&new_riff_len.to_le_bytes());
+        adjusted_webp[vp8l_pos + 4..vp8l_pos + 8]
+            .copy_from_slice(&u32::try_from(new_vp8l_len).unwrap().to_le_bytes());
+        assert_eq!(
+            preflight_encoded_image(&adjusted_webp),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 2,
+            })
+        );
+        assert_eq!(validate_encoded_image(&adjusted_webp), None);
+
+        // 7. Header-only VP8L WebP container (valid 5-byte VP8L header, zero bitstream bytes).
         let vp8l_header_only = [0x2f, 0x00, 0x00, 0x00, 0x10];
         let mut empty_vp8l = Vec::new();
         empty_vp8l.extend_from_slice(b"RIFF");
