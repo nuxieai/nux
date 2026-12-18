@@ -1,0 +1,12 @@
+== 346 problem-compared-with-a-message (done.pr)
+
+done.pr:17:40 problem.rule
+  17 |       if problem(signup.email) == some("invalid_string")
+     |                                        ^^^^^^^^^^^^^^^^
+  `problem(signup.email) == some("invalid_string")`: `email` has the rules `"required"` and `"format"`. Write one of them.
+  fix: Compare with one of the field's rules.
+
+problem.rule: `problem` gives the rule a field breaks, as an option: `some("required")`, `some("format")`, `some("min")` or `some("max")`, or `none`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain problem.rule` shows a program refused with that id and the same program corrected.

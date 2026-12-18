@@ -1,0 +1,6 @@
+tag canvas  engine="ScriptedDrawable"
+tag shader  engine="ShaderDrawable"
+tag shader-effect  engine="ShaderEffect"
+tag shader-paint  engine="ShaderPaint"
+tag model3d  engine="Model3d"
+tag scene3d  engine="Scene3d"

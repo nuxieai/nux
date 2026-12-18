@@ -1,0 +1,9 @@
+component Bound
+  state wide = false
+
+  action widen
+    wide = not wide
+
+  view
+    button press=widen width=(wide ? 140 : 90) height=20 id="face"
+      text "Bound"

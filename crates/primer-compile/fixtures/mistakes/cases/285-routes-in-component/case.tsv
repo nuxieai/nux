@@ -1,0 +1,1 @@
+285	routes-in-component	main	Vue, Angular	The routes table is written inside the root component, as a router is configured inside an app.	refused	routes.place	15:3	15:13

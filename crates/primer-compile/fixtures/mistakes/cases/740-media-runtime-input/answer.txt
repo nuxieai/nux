@@ -1,0 +1,12 @@
+== 740 media-runtime-input (main.pr)
+
+main.pr:41:70 media.runtime_input
+  41 |   resource hero = picture(model="xai/grok-imagine-image-2.0", prompt=wish)
+     |                                                                      ^^^^
+  `wish` is known only while the Experience runs, and a `resource` is asked again each time the Experience opens and each time `wish` changes, so this would make a new picture each time. Make it once, with a send: `send server make_picture(wish: string): Picture`, then `let made = picture(…)` and `made` as its last line. In the root write `mutation made: Picture`, and in an action `send made = make_picture(wish=wish)`.
+  fix: Move the `picture(…)` call beneath a `send server` line, declare a `mutation` in the root, and send it from an action.
+
+media.runtime_input: A `resource` is asked again each time the Experience opens and each time its input changes, so a `picture(…)` beneath a `source server` line or in a `resource` takes only inputs known at publish (written-out values, enums, and `boolean`s). A picture made from a value known only while the Experience runs goes beneath a `send server` line.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain media.runtime_input` shows a program refused with that id and the same program corrected.

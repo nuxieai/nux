@@ -1,0 +1,1 @@
+725	text-decoration-on-column	done	CSS	Putting `text-decoration="underline"` on a `column` expecting its child texts to inherit it.	refused	style.text_only	6:118	6:145

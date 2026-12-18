@@ -1,0 +1,12 @@
+== 323 once-on-a-state-task (main.pr)
+
+main.pr:113:12 once.inside
+  113 |     change(once(offer_ready))
+      |            ^^^^
+  `offer_time`'s `when` reads only what an Experience holds, so it never starts one, and `once` limits how often one starts
+  fix: Inside an Experience, keep a state: `state offered = false`, and `if not offered` in the action.
+
+once.inside: `once` limits how often an Experience starts. It goes around the action beneath an `on` line, or in `change` on a root task whose `when` reads something known with no Experience open.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain once.inside` shows a program refused with that id and the same program corrected.

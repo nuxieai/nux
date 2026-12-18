@@ -1,0 +1,8 @@
+use picture, Picture from "nuxie/media"
+
+shape Cutout
+  transparent: boolean
+
+send server sticker(wish: string): Picture
+  let made = picture(model="xai/grok-imagine-image-2.0", prompt=`A single flat sticker of ${wish}, thick white outline, no lettering.`, settings=Cutout(transparent=true))
+  made

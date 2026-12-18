@@ -1,0 +1,13 @@
+tag text-motion  engine="TextModifierGroup"
+  target: id
+  opacity: option<number>  property="opacity"  keyable
+  x: option<number>  property="x"  keyable
+  y: option<number>  property="y"  keyable
+
+tag text-range  engine="TextModifierRange"  inside="text-motion"
+  unit: enum<"word", "letter", "letter-no-spaces", "line">  property="unitsValue"
+  modify-from: option<number>  property="modifyFrom"  keyable
+  modify-to: option<number>  property="modifyTo"  keyable
+  falloff-from: option<number>  property="falloffFrom"  keyable
+  falloff-to: option<number>  property="falloffTo"  keyable
+  offset: option<number>  property="offset"  keyable

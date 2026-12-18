@@ -1,0 +1,12 @@
+== 166 top-test-taps (main.pr, main.test.pr)
+
+main.test.pr:82:3 test.place
+  82 |   tap "close"
+     |   ^^^^^^^^^^^
+  this step plays a person: a test that starts with `call` answers the calls a send's steps make, with `answers` and `fails`, and checks what they send, with `expect sent` and `expect not sent`
+  fix: Move the step to the kind of test that takes it.
+
+test.place: A test that plays a person runs the root component, with `event`, `tap`, `expect state` and the rest. A test that starts with `call` runs a send's steps: it names the send, then answers the calls those steps make with `answers` and `fails`, and checks what they send with `expect sent` and `expect not sent`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.place` shows a program refused with that id and the same program corrected.

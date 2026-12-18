@@ -1,0 +1,1 @@
+618	given-device-reduced-motion	main+main.test	JavaScript, Swift	A test turns Reduce Motion on with `given device.prefersReducedMotion = true`, as a test of other code sets a mocked flag.	refused	test.given_preference	28:9	28:36

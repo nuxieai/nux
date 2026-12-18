@@ -1,0 +1,28 @@
+use Card from "card"
+use Badge from "badge"
+
+component Plans
+  state chosen = 0
+  state first_on = false
+  state shown = true
+
+  action pick(n: number)
+    chosen = n
+
+  action light
+    first_on = not first_on
+
+  action toggle
+    shown = not shown
+
+  view
+    column gap=12 padding=16 id="page"
+      Card(title="Monthly", count=chosen, on=first_on, choose=pick(1)) id="first"
+      Card(title="Yearly", count=chosen, on=false, choose=pick(2)) id="second"
+      if shown
+        Card(title="Offer", count=chosen, on=false, choose=pick(3)) id="offer"
+      button press=light id="light" height=40
+        text "Light"
+      button press=toggle id="toggle" height=40
+        text "Toggle"
+      Badge(count=chosen, tap=pick(9)) id="total"

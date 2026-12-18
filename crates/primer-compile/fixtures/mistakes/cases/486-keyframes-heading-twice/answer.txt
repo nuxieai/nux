@@ -1,0 +1,13 @@
+== 486 keyframes-heading-twice (done.pr)
+
+done.pr:5:3 keyframes.heading_twice
+  5 |   "close"
+    |   ^^^^^^^
+  `"close"` heads another part of `arrive` already: a block names each element once
+  fix: Move these frames under the first heading of that `id`, and remove this one.
+  done.pr:2:3 the first `"close"` is here
+
+keyframes.heading_twice: A block names each element once: every frame of that element goes under its one heading.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.heading_twice` shows a program refused with that id and the same program corrected.

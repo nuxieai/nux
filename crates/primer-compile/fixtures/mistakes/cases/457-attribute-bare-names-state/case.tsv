@@ -1,0 +1,1 @@
+457	attribute-bare-names-state	main	SwiftUI	A state `sheet` that says whether the paywall is up, as SwiftUI names a sheet's flag, and the paywall's row written `presentation=sheet` with the word bare.	refused	type.mismatch	149:195	149:200

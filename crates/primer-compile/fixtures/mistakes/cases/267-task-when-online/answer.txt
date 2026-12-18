@@ -1,0 +1,12 @@
+== 267 task-when-online (main.pr)
+
+main.pr:116:38 task.here
+  116 |   task evening_offer  when ready and device.onLine
+      |                                      ^^^^^^^^^^^^^
+  this task's `when` reads `device`, which only the person's device knows, and it can hold while they are away
+  fix: Add `and here` to the task's `when`: `when ready and here`.
+
+task.here: A task that needs the person's device is one whose action shows a component or makes a `send client`, or whose `when` or action reads what only their device knows, such as a product's `owned` or `device.onLine`. Its `when` cannot hold while they are away. Reading `here` is not enough: `ready or here` and `not here` can both hold while they are away, and a `derive` is not looked into.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain task.here` shows a program refused with that id and the same program corrected.

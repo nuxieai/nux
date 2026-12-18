@@ -1,0 +1,12 @@
+== 303 badge-over-an-input (done.pr)
+
+done.pr:15:9 island.covered
+  15 |         text "Required" top=4 right=8
+     |         ^^^^
+  this `text` is drawn over a platform control written before it in the `stack`
+  fix: In a `stack`, write the platform control last.
+
+island.covered: A platform control (`input` by default, or `button`, `toggle`, `slider` or `select` with `appearance="platform"`) is drawn over everything else on its component. Nothing is drawn over it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain island.covered` shows a program refused with that id and the same program corrected.

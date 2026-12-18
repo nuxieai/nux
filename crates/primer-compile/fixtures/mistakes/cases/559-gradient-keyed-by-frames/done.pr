@@ -1,0 +1,13 @@
+keyframes dusk
+  from background-image="linear-gradient(180deg, #2f7d63, #0d1214)"
+  to background-image="linear-gradient(180deg, #0d1214, #2f7d63)"
+
+component Done
+  props
+    close: action
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)" animation="dusk 4s infinite alternate"
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

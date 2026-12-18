@@ -1,0 +1,12 @@
+component Welcome
+  props
+    buy: action
+    close: action
+
+  view
+    column
+      text "Welcome." id="title"
+      button id="buy" press=buy
+        text "Go yearly"
+      button id="close" press=close
+        text "Close"

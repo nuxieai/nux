@@ -1,0 +1,12 @@
+== 256 persist-before-name (main.pr)
+
+main.pr:27:9 persist.place
+  27 |   state persist plan = "annual"
+     |         ^^^^^^^
+  `persist` is written before the state's name
+  fix: Write the value on the state's line, then `persist`: `state goal = "" persist`.
+
+persist.place: `persist` is the last word on a state's line, after its value.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain persist.place` shows a program refused with that id and the same program corrected.

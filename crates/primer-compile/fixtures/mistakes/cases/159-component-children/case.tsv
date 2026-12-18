@@ -1,0 +1,1 @@
+159	component-children	screens	React, SwiftUI	A component given children on the lines beneath its use, as a JSX element wraps them.	refused	view.use_content	26:9	26:22

@@ -1,0 +1,31 @@
+use Product from "nux/store"
+
+component Offer
+  props
+    product: Product
+    busy: boolean
+    buy: action
+    close: action
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      text "A year of quiet minutes, for less."
+      text product.price id="price"
+      match product.trial_days
+        case some(days)
+          text `${days} days free` id="trial"
+        case none
+      button id="buy" disabled=busy press=buy
+        text "Claim the offer"
+      button id="close" press=close
+        text "No thanks"
+
+component Thanks
+  props
+    close: action
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      text "Stillwater Pro is already yours."
+      button id="close" press=close
+        text "Done"

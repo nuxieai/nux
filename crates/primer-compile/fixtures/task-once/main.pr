@@ -1,0 +1,21 @@
+use Tour from "tour"
+
+routes nav
+  tour "/"
+
+component FirstVisit
+  state toured = false
+
+  task show_tour  when here
+    change(once(begin))
+
+  action begin
+    toured = true
+    nav = push(nav, path("tour"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Tour(close=close)  presentation="sheet" swipe="close"

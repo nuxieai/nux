@@ -1,0 +1,6 @@
+shape Year
+  minutes: number
+  sessions: number
+  streak: number
+
+source server year_in_review(): Year

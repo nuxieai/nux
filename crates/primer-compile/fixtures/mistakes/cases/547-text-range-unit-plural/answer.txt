@@ -1,0 +1,12 @@
+== 547 text-range-unit-plural (done.pr)
+
+done.pr:11:25 text-range.unit
+  11 |         text-range unit="words" modify-from=0.5
+     |                         ^^^^^^^
+  `unit=` takes `"word"`, `"letter"`, `"letter-no-spaces"` or `"line"`, and this is `"words"`; `"word"` is spelled near it
+  fix: Write one of the units in quotes, such as `unit="word"`.
+
+text-range.unit: A `text-range`'s `unit=` is what it counts the words of its `text` by: `"word"`, `"letter"`, `"letter-no-spaces"` or `"line"`. A space is a letter; `"letter-no-spaces"` skips the spaces.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain text-range.unit` shows a program refused with that id and the same program corrected.

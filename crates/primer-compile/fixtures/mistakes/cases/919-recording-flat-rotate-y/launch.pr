@@ -1,0 +1,22 @@
+use recording-device from "nux/recording"
+
+take departure
+  given who.plan = "free"
+  given pro = false
+  given headline = "calm"
+  given annual_product.id = "stillwater.pro.yearly"
+  given monthly_product.id = "stillwater.pro.monthly"
+  given offer_product.id = "stillwater.pro.yearly.offer"
+  clock to 09:00
+  event onboarding_completed
+  tap "close"
+
+keyframes launch
+  "phone"
+    0s rotate-y=-18
+    2s rotate-y=0
+
+component Launch
+  view
+    column width=360 height=640 animation="launch"
+      recording-device id="phone" take=departure look="flat"

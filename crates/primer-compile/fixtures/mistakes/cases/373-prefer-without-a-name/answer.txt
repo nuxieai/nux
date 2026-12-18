@@ -1,0 +1,12 @@
+== 373 prefer-without-a-name (main.test.pr)
+
+main.test.pr:4:10 test.prefer
+  4 |   prefer dark
+    |          ^^^^
+  `prefer` names what the device prefers before its value: `prefer prefers-color-scheme dark`
+  fix: Write `prefers-color-scheme` with `dark` or `light`, or `prefers-reduced-motion` with `reduce` or `no-preference`.
+
+test.prefer: `prefer` names what the device prefers and its value: `prefer prefers-color-scheme dark` (or `light`), or `prefer prefers-reduced-motion reduce` (or `no-preference`).
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.prefer` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,36 @@
+use access from "nuxie/person"
+use Purchase, product, purchase from "nux/store"
+use Welcome from "welcome"
+
+routes nav
+  welcome "/"
+
+event client week_started()
+
+component Weekly
+  resource pro = access("pro")
+  resource yearly = product(ios="app.pro.yearly", android="pro:yearly")
+
+  mutation bought: Purchase  refreshes pro
+
+  on week_started
+    once(begin, per=7d)
+
+  task done  when pro
+    change(stop)
+
+  action begin
+    nav = push(nav, path("welcome"))
+
+  action buy
+    send bought = purchase(yearly)
+
+  action stop
+    exit
+
+  action close
+    nav = empty(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      Welcome(buy=buy, close=close)  presentation="sheet" swipe="close"

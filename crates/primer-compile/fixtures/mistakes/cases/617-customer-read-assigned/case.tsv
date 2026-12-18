@@ -1,0 +1,1 @@
+617	customer-read-assigned	main	JavaScript, Swift	Updating the person's plan by assigning to a field of `who = customer()`, `who.plan = some("annual")`, as JavaScript mutates a user object's field.	refused	line.not_a_call	97:5	97:13

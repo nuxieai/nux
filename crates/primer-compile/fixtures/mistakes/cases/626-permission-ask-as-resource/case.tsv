@@ -1,0 +1,1 @@
+626	permission-ask-as-resource	main	Nux	Writing `requestNotificationPermission()` in a `resource` line where only a `source` read (`notificationStatus()`) is allowed.	refused	send.read	27:28	27:59

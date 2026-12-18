@@ -1,0 +1,1 @@
+570	transition-colon	plan-card	CSS	The plan card's border eases to mint when it is chosen, written `transition: border-color 200ms ease` in its style, with a colon, as a stylesheet writes it.	refused	syntax.expected	4:3	4:13

@@ -1,0 +1,1 @@
+714	overflow-clip	done	CSS	Clipping written `overflow="clip"`, as CSS Overflow 3 clips without establishing a scroll container.	refused	enum.not_member	7:40	7:46

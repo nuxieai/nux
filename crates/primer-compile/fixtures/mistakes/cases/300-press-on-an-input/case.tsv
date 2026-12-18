@@ -1,0 +1,1 @@
+300	press-on-an-input	done	HTML, React	A tap on the field marks the form started, as `onClick` on an `<input>` runs before typing.	refused	view.event	18:62	18:67

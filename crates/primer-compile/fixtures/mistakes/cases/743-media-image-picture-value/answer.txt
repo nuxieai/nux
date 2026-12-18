@@ -1,0 +1,12 @@
+== 743 media-image-picture-value (done.pr)
+
+done.pr:11:13 image.source
+  11 |       image still width=40 height=40
+     |             ^^^^^
+  `image` takes a file's path in quotes or a text value that holds an address. `still` is a `Picture`: write `image still.address`.
+  fix: Name a file in the folder in quotes, or pass the `.address` of a picture a model made. To show one of several pictures, write an `image` for each under an `if`.
+
+image.source: An `image` shows a file in the Experience's folder named in quotes by its path (`image "assets/hero.jpg"`), or the address of a picture a model made (`image lake.address`).
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain image.source` shows a program refused with that id and the same program corrected.

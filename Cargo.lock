@@ -1011,6 +1011,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "nux-cli"
+version = "0.12.0"
+dependencies = [
+ "nux",
+ "nux-bundle-verify",
+ "nux-kernels",
+ "nux-machine",
+ "nux-model3d",
+ "nux-render-api",
+ "nux-scene-driver",
+ "nux-standalone-harness",
+ "primer-compile",
+ "primer-folder",
+ "primer-plan",
+ "primer-web-dom",
+ "serde_json",
+]
+
+[[package]]
 name = "nux-client-host"
 version = "0.11.0"
 dependencies = [
@@ -1127,6 +1146,32 @@ version = "0.11.0"
 name = "nux-machine"
 version = "0.11.0"
 dependencies = [
+ "primer-plan",
+]
+
+[[package]]
+name = "nux-machine-capi"
+version = "0.11.0"
+dependencies = [
+ "nux-bundle-verify",
+ "nux-machine",
+ "nux-machine-session",
+ "nux-scene-driver",
+ "primer-compile",
+ "primer-folder",
+ "primer-plan",
+]
+
+[[package]]
+name = "nux-machine-session"
+version = "0.11.0"
+dependencies = [
+ "nux-client-host",
+ "nux-conversation",
+ "nux-machine",
+ "nux-scene-driver",
+ "primer-compile",
+ "primer-folder",
  "primer-plan",
 ]
 
@@ -1274,6 +1319,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nux-scene-driver"
+version = "0.11.0"
+dependencies = [
+ "nux",
+ "nux-machine",
+ "nux-render-api",
+ "nux-scripting",
+ "primer-compile",
+ "primer-folder",
+ "primer-plan",
+]
+
+[[package]]
 name = "nux-schema"
 version = "0.11.0"
 dependencies = [
@@ -1316,6 +1374,17 @@ dependencies = [
 [[package]]
 name = "nux-sriv"
 version = "0.11.0"
+
+[[package]]
+name = "nux-standalone-harness"
+version = "0.11.0"
+dependencies = [
+ "nux-client-host",
+ "nux-machine",
+ "primer-compile",
+ "primer-folder",
+ "primer-plan",
+]
 
 [[package]]
 name = "nux-video-host"
@@ -1502,8 +1571,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "primer-compile"
+version = "0.11.0"
+dependencies = [
+ "nux-machine",
+ "nux-machine-session",
+ "primer-plan",
+ "rive-compiler-core",
+ "rive-compiler-svg",
+]
+
+[[package]]
+name = "primer-folder"
+version = "0.11.0"
+dependencies = [
+ "nux-machine",
+ "nux-model3d",
+ "primer-compile",
+ "primer-plan",
+ "scripted-resource-compiler",
+ "sha2",
+]
+
+[[package]]
 name = "primer-plan"
 version = "0.11.0"
+
+[[package]]
+name = "primer-web-dom"
+version = "0.11.0"
+dependencies = [
+ "primer-compile",
+ "primer-plan",
+]
 
 [[package]]
 name = "proc-macro2"

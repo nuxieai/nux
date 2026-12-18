@@ -1,0 +1,19 @@
+shape Device
+  onLine: boolean
+  prefersReducedMotion: boolean
+  platform: string
+
+shape PermissionStatus
+  state: enum<"unknown", "prompt", "granted", "denied">
+
+resource client device: Device
+event client app_opened()
+event client app_installed()
+event client app_updated()
+event client app_backgrounded()
+event client navigate(to: Location)
+source client notificationStatus(): PermissionStatus
+send client requestNotificationPermission(): PermissionStatus
+source client trackingStatus(): PermissionStatus
+send client requestTrackingPermission(): PermissionStatus
+send client open_link(url: string)

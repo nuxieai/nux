@@ -1,0 +1,30 @@
+use Counter from "counter"
+
+component Page
+  state shown = true
+  state open = true
+
+  action hide
+    shown = not shown
+
+  action close
+    open = not open
+
+  view
+    column gap=12 padding=16 id="page"
+      if shown
+        column id="box"
+          Counter id="inner"
+          row id="line"
+            Counter id="sib"
+      if open
+        column id="outer"
+          if shown
+            column id="deep_box"
+              Counter id="deep"
+          if shown
+            Counter id="side"
+      button press=hide height=40 id="hide"
+        text "Hide"
+      button press=close height=40 id="close"
+        text "Close"

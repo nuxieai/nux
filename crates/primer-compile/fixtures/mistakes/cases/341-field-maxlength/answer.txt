@@ -1,0 +1,12 @@
+== 341 field-maxlength (done.pr)
+
+done.pr:2:44 shape.attribute
+  2 |   email: string  required  format="email"  maxlength=80
+    |                                            ^^^^^^^^^^^^
+  On a field write `max=` and `min=`: `email: string  max=80`. `maxlength=` is the word on an `input`.
+  fix: Use one of the four rules, or move the word to where it belongs.
+
+shape.attribute: After a field's type come its rules: `required`, `min=`, `max=` and `format=`. A shape's own line ends at its name.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain shape.attribute` shows a program refused with that id and the same program corrected.

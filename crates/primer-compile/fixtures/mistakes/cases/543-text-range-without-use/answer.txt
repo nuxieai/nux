@@ -1,0 +1,13 @@
+== 543 text-range-without-use (done.pr)
+
+done.pr:11:9 use.missing
+  11 |         text-range unit="word" modify-from=0.5
+     |         ^^^^^^^^^^
+  `text-range` is a tag from `"nux/text"`, and this file does not bring it in
+  write: use text-range from "nux/text"
+  nux/text.pr:7:5 `text-range` is declared here
+
+use.missing: A file reads what it declares and what its `use` lines bring in; a name another file declares at its top is brought in with `use Name from "path"`, the path without `.pr`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain use.missing` shows a program refused with that id and the same program corrected.

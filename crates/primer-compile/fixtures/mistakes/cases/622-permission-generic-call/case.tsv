@@ -1,0 +1,1 @@
+622	permission-generic-call	main	Nuxie	Calling `request_permission("notifications")` instead of sending `requestNotificationPermission()` from `nux/app`.	refused	name.unknown	149:5	149:23

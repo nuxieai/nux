@@ -1,0 +1,35 @@
+style Edge
+  border-width=1 border-color=#232c30
+style Bare
+  border-width=1
+style Buy
+  background-color=#9fcdb9
+  :disabled
+    color=#4f665e
+
+component Page
+  props
+    close: action
+
+  state on = true
+  state busy = false
+  state c = "#ff0000"
+
+  view
+    column id="page" color=#eef3f1
+      text "Hi" id="hi"
+      box id="ring" border-width=1
+      text "Own" id="own" color=#111111
+      column id="inner" color=#222222
+        text "In" id="in"
+        box id="inner_ring" border-width=2
+      column id="bound" color=c
+        text "B" id="b_text"
+        box id="b_ring" border-width=1
+        text "Own" id="b_own" color=#333333
+        box id="b_edged" border-width=1 border-color=#444444
+      box id="chosen" class=(on ? Edge : Bare)
+      button class=Buy disabled=busy press=close id="buy"
+        text "Buy" id="buy_words"
+      column id="lonely" color=c
+        box

@@ -1,0 +1,19 @@
+== 386 refresh-a-count (main.pr)
+
+main.pr:129:13 count.not_asked
+  129 |     refresh shown
+      |             ^^^^^
+  `shown` is a count, and nothing asks a count again: the next step reads the number with this action's tracks in it
+  fix: Remove `refresh shown`. Read `shown` in a later step, or act on it in a task: `task enough  when shown >= 3`.
+
+main.pr:130:8 count.after_track
+  130 |     if shown < 3
+      |        ^^^^^
+  `show_offer` reads `shown` after `track("offer_shown")`; `shown` is `count("offer_shown")` from before the action ran, so it does not hold that track
+  fix: Read it first, then track: `if shown < 3`, with `track("offer_shown")` beneath it.
+
+count.not_asked: A count is told to her device as she tracks and as the server counts. Nothing asks it, so it takes no `when`, `transient`, `refresh`, `refreshes`, `pending`, `failed`, `failure` or `current`.
+count.after_track: A count read in the root holds the number from before the action ran, so a `track` written earlier in the same action is not in it.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain count.not_asked` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

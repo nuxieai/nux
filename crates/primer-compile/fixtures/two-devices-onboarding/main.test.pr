@@ -1,0 +1,43 @@
+test "onboarding opens on her iPad while it is open on her phone"
+  event app_opened
+  expect route ask_first
+  on ipad
+  app opens
+  event app_opened
+  expect route ask_first
+
+test "finished on her phone, her iPad does not ask"
+  event app_opened
+  tap "calm"
+  tap "done"
+  expect ended
+  on ipad
+  app opens
+  event app_opened
+  expect route none
+
+test "the survey shows nothing when her iPad opens, and opens when she closes the paywall there"
+  on ipad
+  app opens
+  expect route none
+  event paywall_closed
+  expect route survey
+
+test "answered on her phone, her iPad opens on the second question"
+  event app_opened
+  tap "calm"
+  expect saved first == "calm"
+  on ipad
+  app opens
+  event app_opened
+  expect route ask_second
+
+test "answered on her phone with no connection, her iPad asks the first question"
+  event app_opened
+  offline
+  tap "calm"
+  expect saved first == ""
+  on ipad
+  app opens
+  event app_opened
+  expect route ask_first

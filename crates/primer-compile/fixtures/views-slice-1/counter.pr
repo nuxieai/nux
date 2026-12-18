@@ -1,0 +1,43 @@
+fn twice(x: number): number = x * 2
+
+component Counter
+  props
+    close: action
+
+  state count = 0
+  state noted = false
+  state shade = "#11223380"
+  state way = "row"
+
+  action bump
+    count = count + 1
+    noted = true
+
+  action hide_note
+    noted = false
+
+  view
+    column height="100%" padding="calc(env(safe-area-inset-top) + 24) 24 24" gap=12 background-color=#0d1214
+      text `Tapped ${count} times` color=#eef3f1 font-size="1.41rem" id="count"
+      if noted
+        text "You have counted at least once." color=#9fcdb9 font-size="0.94rem" id="note"
+      text "This line sits below the note." color=#8a9794 font-size="0.82rem" id="below"
+      button padding="0.71rem" background-color=#232c30 press=bump id="bump"
+        text "Count" color=#eef3f1 font-size="0.94rem"
+      button padding="0.71rem" background-color=#232c30 press=hide_note id="hide"
+        text "Hide the note" color=#eef3f1 font-size="0.94rem"
+      button padding="0.71rem" press=close id="close"
+        text "Close" color=#8a9794 font-size="0.94rem"
+      text `Total: ${1}` id="total" color=#8a9794
+      text `Doubled: ${twice(21)}` id="doubled" color=#8a9794
+      text `${40 + 2}` id="sum" color=#8a9794
+      box padding=(8 + 4) id="padded"
+        text "Padded" id="inside" color=#8a9794
+      box padding=twice(5) id="twice"
+        text "Twice" id="within" color=#8a9794
+      box padding=12 id="literal"
+        text "Literal" id="beside" color=#8a9794
+      box background-color=#11223380 id="painted"
+      box background-color=shade id="shaded"
+      column flex-direction="row" id="across"
+      column flex-direction=way id="along"

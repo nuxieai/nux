@@ -1,0 +1,1 @@
+543	text-range-without-use	done	JavaScript	The welcome line's last words lowered and faded, with `text-motion` brought in and `text-range` not, as one import of a module is taken to bring its other names along.	refused	use.missing	11:9	11:19

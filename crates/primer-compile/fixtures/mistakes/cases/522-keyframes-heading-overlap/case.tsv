@@ -1,0 +1,1 @@
+522	keyframes-heading-overlap	done	CSS	The welcome line fades in with the done page's column, its block naming the line by its `id`, while the line glows by an animation of its own that keys `opacity` too, as CSS lets two animations key one property and the later one win.	refused	keyframes.heading_overlap	15:22	15:30

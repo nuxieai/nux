@@ -1,0 +1,1 @@
+482	translate-percent	done	CSS	The welcome line sits half its own height lower, `translate="0 50%"`, as CSS reads a percent of `translate` against the element's own box.	refused	style.value	7:51	7:58

@@ -1,0 +1,12 @@
+== 184 picture-not-in-folder (paywall.pr)
+
+paywall.pr:69:17 asset.missing
+  69 |           image "assets/logo.png" width=40 height=40
+     |                 ^^^^^^^^^^^^^^^^^
+  no file of the folder is `assets/logo.png`
+  fix: Put the file in the folder at that path, or write the path of one that is there.
+
+asset.missing: A file a program names is in the Experience's folder, written as its path from the folder: `assets/hero.jpg`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain asset.missing` shows a program refused with that id and the same program corrected.

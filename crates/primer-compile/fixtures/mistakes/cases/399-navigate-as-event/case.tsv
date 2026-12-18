@@ -1,0 +1,1 @@
+399	navigate-as-event	main+main.test	Jest, XCTest	A test that opens a link by raising the `navigate` event with its address, as a test fires an event by its name.	refused	test.navigate_event	200:9	200:17

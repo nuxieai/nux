@@ -1,0 +1,25 @@
+routes nav
+  paywall "/"
+
+event client onboarding_completed()
+
+component Onboarding
+  state closes = 0
+
+  on onboarding_completed
+    show_paywall
+
+  action show_paywall
+    nav = push(nav, path("paywall"))
+
+  action close
+    closes = closes + 1
+    nav = empty(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      Paywall(close=close)  presentation="sheet" swipe=none
+
+component Paywall
+  props
+    close: action

@@ -1,0 +1,1 @@
+576	transition-negative-delay	plan-card	CSS	The plan card's border eases to mint when it is chosen, already partway along, written with a delay below 0, `-100ms`, as CSS starts a transition partway through.	refused	transition.delay	4:43	4:49

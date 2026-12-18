@@ -1,0 +1,22 @@
+test "a tap books once"
+  event offer_requested
+  tap "book"
+  tap "book"
+  book_call answers id="c_1"
+  expect state booked != none
+
+test "offline says so and can be tried again"
+  event offer_requested
+  offline
+  tap "book"
+  expect state failed(booked)
+
+test "booking makes the contact, then tells sales"
+  call book_call email="ana@example.com"
+  create_contact answers id="c_1"
+  expect sent post_message channel="#sales"
+
+test "no contact, no message"
+  call book_call email="ana@example.com"
+  create_contact fails
+  expect not sent post_message

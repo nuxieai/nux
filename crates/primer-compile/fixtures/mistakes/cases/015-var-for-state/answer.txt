@@ -1,0 +1,12 @@
+== 015 var-for-state (main.pr)
+
+main.pr:32:3 foreign.var_keyword
+  32 |   var purchase_failed: Bool = false
+     |   ^^^
+  Nux has no `var`; a value an action changes is a `state`
+  fix: Write `state purchase_failed = …`, in a component.
+
+foreign.var_keyword: A value an action changes is a `state`, declared in a component with the value it starts with; a value worked out from others is a `derive`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.var_keyword` shows a program refused with that id and the same program corrected.

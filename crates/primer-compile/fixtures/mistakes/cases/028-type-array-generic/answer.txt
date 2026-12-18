@@ -1,0 +1,12 @@
+== 028 type-array-generic (paywall.pr)
+
+paywall.pr:64:17 foreign.angle_type
+  64 |     plans: Array<Choice>
+     |                 ^
+  Nux has no `<` after a type; a list's type is `T[]`, and a map's is `map(K, V)`
+  fix: Write a list as `T[]`, a value that may be `none` as `option<T>`, and a map as `map(K, V)`.
+
+foreign.angle_type: Only `enum<…>` and `option<…>` take `<` and `>`: a list's type is the type it holds followed by `[]`, as `string[]`, a value that may be `none` is an `option<T>`, and a map is `map(enum<"low", "high">, Product)`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.angle_type` shows a program refused with that id and the same program corrected.

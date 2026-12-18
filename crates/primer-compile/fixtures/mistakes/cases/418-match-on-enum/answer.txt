@@ -1,0 +1,13 @@
+== 418 match-on-enum (main.pr)
+
+main.pr:40:11 match.subject
+  40 |     match plan
+     |           ^^^^
+  a `match` takes a value that may be `none`, and `plan` is an `enum<"annual", "monthly", "annual_offer">`
+  write: plan == "annual" ? annual_product : plan == "monthly" ? monthly_product : offer_product
+  fix: Choose with `?` and `:`: `plan == "annual" ? annual_product : plan == "monthly" ? monthly_product : offer_product`.
+
+match.subject: A `match` takes apart a value that may be missing: its subject is an `option<T>`, with `case some(v)` and `case none`. To choose by a value, compare it: `if plan == "annual"` and `else if` in an action or a view, `plan == "annual" ? annual_product : monthly_product` inside a value, and beneath the root's `for` over the stack, a line `if e.name == "paywall"` for each page.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain match.subject` shows a program refused with that id and the same program corrected.

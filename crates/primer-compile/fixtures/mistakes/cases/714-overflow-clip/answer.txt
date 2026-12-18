@@ -1,0 +1,12 @@
+== 714 overflow-clip (done.pr)
+
+done.pr:7:40 enum.not_member
+  7 |       box width=200 height=80 overflow="clip"
+    |                                        ^^^^^^
+  `overflow` is one of "visible" and "hidden", in quotes, and `"clip"` is none of them
+  fix: Write one of them, such as `overflow="visible"`.
+
+enum.not_member: A value of an `enum<…>` is one of its values, quoted and written exactly as listed; an attribute or a style property that takes words, such as `presentation=` or `align-items=`, takes one of its own, and a color names a token of the `theme`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain enum.not_member` shows a program refused with that id and the same program corrected.

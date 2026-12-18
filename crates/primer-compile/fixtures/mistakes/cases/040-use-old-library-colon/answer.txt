@@ -1,0 +1,19 @@
+== 040 use-old-library-colon (main.pr)
+
+main.pr:2:41 use.not_found
+  2 | use customer, access, count, event from "nuxie:person"
+    |                                         ^^^^^^^^^^^^^^
+  no file handed in, and no library the compiler ships, is `nuxie:person`
+  fix: Correct the path. Paths start at the Experience's folder and leave out `.pr`; `nux/…` or `nuxie/…` names a library the compiler ships.
+
+main.pr:86:5 use.missing
+  86 |     track("paywall_closed")
+     |     ^^^^^
+  `track` is a send with no answer type from `"nuxie/person"`, and this file does not bring it in
+  write: use track from "nuxie/person"
+
+use.not_found: A `use` names a file of the Experience by its path from the Experience's folder, without `.pr`, or a library shipped under `nux/` or `nuxie/`.
+use.missing: A file reads what it declares and what its `use` lines bring in; a name another file declares at its top is brought in with `use Name from "path"`, the path without `.pr`.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain use.not_found` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

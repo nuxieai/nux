@@ -1,0 +1,12 @@
+== 690 border-top-shorthand (done.pr)
+
+done.pr:6:118 style.property
+  6 |     column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)" border-top="1 solid #ddcdbc"
+    |                                                                                                                      ^^^^^^^^^^
+  `border-top` is not among the properties a view's look is written with: write that side with `border-top-width`, `border-top-style` and `border-top-color`
+  fix: Write the look with properties Nux accepts; `nux explain look` names `references/look.md`, which lists them (for a border, use `border-width`, `border-style` and `border-color`; for a background, `background-color` and `background-image`).
+
+style.property: A view's look takes Nux's CSS-named layout, box, border, paint, transform and text properties, not every property CSS has. The accepted names are listed in `references/look.md` (`nux explain look`).
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.property` shows a program refused with that id and the same program corrected.

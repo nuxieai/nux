@@ -1,0 +1,15 @@
+keyframes draw
+  from stroke-dashoffset=24
+  to stroke-dashoffset=0
+
+component Done
+  props
+    close: action
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      svg viewBox="0 0 24 24" width=48
+        path d="M5 12 L10 17 M10 17 L19 7" fill="none" stroke="currentColor" stroke-width=2 stroke-dasharray=24 animation="draw 600ms ease-out"
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

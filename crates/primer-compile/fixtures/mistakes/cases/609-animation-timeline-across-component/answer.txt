@@ -1,0 +1,12 @@
+== 609 animation-timeline-across-component (paywall.pr, plan-card.pr)
+
+plan-card.pr:27:68 animation-timeline.unknown
+  27 |       box class=Radio animation="shrink linear" animation-timeline="--plans"
+     |                                                                    ^^^^^^^^^
+  no `scroll` or swipeable element in this component declares `scroll-timeline` or `-primer-drag-timeline` named `--plans`
+  fix: Declare that `--name` with `scroll-timeline=` on a `scroll` or `-primer-drag-timeline=` on a swipeable element in this component and match it in `animation-timeline=`.
+
+animation-timeline.unknown: `animation-timeline=` names a scroll or drag timeline declared by `scroll-timeline=` on a `scroll` or `-primer-drag-timeline=` on a swipeable element in the same component.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animation-timeline.unknown` shows a program refused with that id and the same program corrected.

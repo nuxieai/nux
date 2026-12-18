@@ -1,0 +1,12 @@
+== 815 text-overflow-in-transition (done.pr)
+
+done.pr:7:63 transition.property
+  7 |       text "Welcome to Stillwater Pro." width=140 transition="text-overflow 200ms ease"
+    |                                                               ^^^^^^^^^^^^^
+  `text-overflow` changes from one value to the next at once, so a transition of it does nothing: a transition eases a property with values between two, such as `opacity`, a size or a color
+  fix: Name a property that eases, or `all`; for CSS's `transform`, name `translate`, `scale` or `rotate`, each on its own.
+
+transition.property: A transition names a property of the look with values between two: `opacity`, a size, a padding or margin, a color, `border-radius`, `border-width`, `font-size`, `line-height`, `letter-spacing`, `translate`, `scale` or `rotate`; or `all`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain transition.property` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+556	gradient-stop-in-px	done	CSS	The done page's fade ending 240 points down, its last stop placed `240px`, as CSS places a stop by a length.	refused	style.gradient	6:179	6:184

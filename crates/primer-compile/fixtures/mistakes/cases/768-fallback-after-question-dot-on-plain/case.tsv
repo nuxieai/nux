@@ -1,0 +1,1 @@
+768	fallback-after-question-dot-on-plain	main	JavaScript, TypeScript	Optional chaining and a fallback on a customer that is never `none`, `who?.plan ?? "free"`, where the field `plan` is optional.	refused	option.fallback	58:9	58:28

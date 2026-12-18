@@ -1,0 +1,12 @@
+== 024 prop-default-value (paywall.pr)
+
+paywall.pr:67:21 syntax.after_end
+  67 |     failed: boolean = false
+     |                     ^
+  expected the end of the line, found `=`
+  fix: Remove what follows, or put it on a line of its own.
+
+syntax.after_end: A line ends where its form ends: nothing follows the last name, value or mark it takes.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain syntax.after_end` shows a program refused with that id and the same program corrected.

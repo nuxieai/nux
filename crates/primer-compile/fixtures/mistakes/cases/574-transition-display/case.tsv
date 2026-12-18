@@ -1,0 +1,1 @@
+574	transition-display	plan-card	CSS	The chosen plan's dot fades in, written `transition="display 200ms"` on the dot, as if showing it could ease.	refused	transition.property	25:86	25:93

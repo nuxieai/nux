@@ -1,0 +1,1 @@
+692	border-style-bare	done	CSS	A dashed border on the done page with `border-style=dashed` written bare, as CSS writes a keyword without quotes.	refused	value.unquoted	6:146	6:152

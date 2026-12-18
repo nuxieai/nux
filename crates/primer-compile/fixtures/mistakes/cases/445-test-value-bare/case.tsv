@@ -1,0 +1,1 @@
+445	test-value-bare	main.test	Swift, Kotlin	A test that expects the annual plan written bare, `expect state plan == annual`, as an enum case is compared.	refused	value.unquoted	58:24	58:30

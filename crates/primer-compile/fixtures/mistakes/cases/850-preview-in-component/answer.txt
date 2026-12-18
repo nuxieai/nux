@@ -1,0 +1,12 @@
+== 850 preview-in-component (plan-card.pr)
+
+plan-card.pr:29:3 preview.place
+  29 |   preview "Checked"
+     |   ^^^^^^^^^^^^^^^^^
+  a `preview` is written at the top of a file, not inside a component
+  fix: Move the `preview` to the top of the component's file, with no indentation.
+
+preview.place: A `preview` is written at the top of the file that declares its component, never inside a component, an action, a view or another block.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain preview.place` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 034 use-relative-path-extension (main.pr)
+
+main.pr:7:15 use.not_found
+  7 | use Done from "./done.pr"
+    |               ^^^^^^^^^^^
+  no file handed in, and no library the compiler ships, is `./done.pr`
+  fix: Correct the path. Paths start at the Experience's folder and leave out `.pr`; `nux/…` or `nuxie/…` names a library the compiler ships.
+
+use.not_found: A `use` names a file of the Experience by its path from the Experience's folder, without `.pr`, or a library shipped under `nux/` or `nuxie/`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain use.not_found` shows a program refused with that id and the same program corrected.

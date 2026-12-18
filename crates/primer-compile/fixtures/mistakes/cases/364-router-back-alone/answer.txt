@@ -1,0 +1,12 @@
+== 364 router-back-alone (main.pr)
+
+main.pr:87:5 router.line
+  87 |     back
+     |     ^^^^
+  `back` gives a router and changes nothing by itself.
+  fix: Store what it gives: `nav = back(nav)`.
+
+router.line: `push` gives a router and changes nothing by itself.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain router.line` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,55 @@
+use Offer from "offer"
+
+routes nav
+  offer "/"
+  again "/again"
+
+event client tapped()
+
+send server push(text: string)
+
+component PhoneStarts
+  state due = false
+  state ready = false
+
+  on tapped
+    begin
+
+  action begin
+    nav = push(nav, path("offer"))
+
+  action close
+    due = true
+    nav = empty(nav)
+
+  task later  when due
+    after(1d, nudge)
+
+  task show  when ready and here
+    change(show_again)
+
+  task lapse  when ready and not here
+    after(6h, give_up)
+
+  action nudge
+    due = false
+    ready = true
+    push(text="again")
+
+  action show_again
+    ready = false
+    nav = push(nav, path("again"))
+
+  action give_up
+    ready = false
+    exit
+
+  action decline
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "offer"
+        Offer(close=close)  presentation="sheet" swipe="close"
+      if e.name == "again"
+        Offer(close=decline)  presentation="sheet" swipe="close"

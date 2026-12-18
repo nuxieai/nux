@@ -1,0 +1,12 @@
+== 465 keyframes-percent-and-time (done.pr)
+
+done.pr:3:3 keyframes.mixed
+  3 |   300ms opacity=1 margin-top=0
+    |   ^^^^^
+  this block's first frame is a percent, and this one is a time: a block's frames are all percents or all times
+  fix: Write every frame of the block as a percent, or every frame as a time.
+
+keyframes.mixed: A block's frames, under every heading, are all percents of its length or all times from its start, never both; `from` is `0%` and `to` is `100%`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.mixed` shows a program refused with that id and the same program corrected.

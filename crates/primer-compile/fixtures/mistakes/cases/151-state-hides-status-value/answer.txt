@@ -1,0 +1,19 @@
+== 151 state-hides-status-value (main.pr)
+
+main.pr:78:17 type.mismatch
+  78 |         else if bought.status == failed
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^
+  `==` compares two values of one type, and these are an `enum<"completed", "canceled", "failed", "pending">` and a `boolean`
+  fix: Write `"failed"` in quotes for the value: bare, `failed` is the name in reach, not the value.
+
+main.test.pr:77:16 name.unknown
+  77 |   expect state purchase_failed == true
+     |                ^^^^^^^^^^^^^^^
+  the root has no `state`, `derive` or `mutation` named `purchase_failed`; the states, derives and mutations of `Stillwater` are `nav`, `plan`, `offer_due`, `ready`, `offer_ahead`, `offer_live`, `failed`, `headline_text`, `chosen`, `yearly`, `monthly_choice`, `offer_choice` and 2 more
+  fix: Declare `state purchase_failed = …` in the root, or expect a state or a derive of the root.
+
+type.mismatch: Every value has one type, and stands only where that type is taken: a `T` where a `T` is wanted; where an `option<T>` is wanted, write `some(…)` or `none`. Numbers, text, booleans, enum values, shapes and actions never stand for one another, and nothing turns one into another on its own: an element's content is a `string`, and a number shows in a template, `` `${count}` ``.
+name.unknown: A name is read only where something of that name is in reach: a value the action receives, a member of the component, or a declaration at the top of the file or brought in from another with `use`; a `use` brings in only what its file declares.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain type.mismatch` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

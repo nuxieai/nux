@@ -1,0 +1,12 @@
+== 204 for-key-reads-state (paywall.pr)
+
+paywall.pr:72:103 for.key_reads
+  72 |           for perk in ["Guided sessions every day", "Sleep stories", "Listen offline"] key=`${perk}-${details_open}`
+     |                                                                                                       ^^^^^^^^^^^^
+  this key reads a state, and a `for`'s key reads only `perk` and values written out
+  fix: Read the key from the item alone, such as `key=plan.id`.
+
+for.key_reads: A `for`'s key reads only the item and values written out: the same item gives the same key, whatever the component's state is and wherever the item stands in the list.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain for.key_reads` shows a program refused with that id and the same program corrected.

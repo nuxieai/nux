@@ -1,0 +1,1 @@
+721	text-decoration-strikethrough	done	SwiftUI	Writing `text-decoration="strikethrough"` instead of CSS's `"line-through"`.	refused	enum.not_member	7:57	7:72

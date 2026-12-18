@@ -1,0 +1,568 @@
+header level=1 app=s0 experience=s1 version=1 needs_server=no
+string 0 "app"
+string 1 "x"
+string 2 "nav"
+string 3 "id"
+string 4 "route"
+string 5 "params"
+string 6 "query"
+string 7 "entries"
+string 8 "next"
+string 9 "name"
+string 10 ""
+string 11 "asked"
+string 12 "taken"
+string 13 "check_username"
+string 14 "check"
+string 15 "checking"
+string 16 "answered"
+string 17 "problem"
+string 18 "Pick"
+string 19 "0"
+string 20 "rename"
+string 21 "again"
+string 22 "done"
+string 23 "font-size"
+string 24 "value"
+string 25 "control label"
+string 26 "Username"
+string 27 "platform controls"
+string 28 "change"
+string 29 "tap"
+string 30 "pick"
+string 31 "/"
+string 32 "begin"
+string 33 "ask"
+string 34 "text"
+string 35 "settle"
+string 36 "signup_started"
+string 37 "column"
+string 38 "title"
+string 39 "Pick a username"
+string 40 "System"
+string 41 "Checking."
+string 42 "That name is taken."
+string 43 "free"
+string 44 "That name is free."
+string 45 "We could not check the name."
+string 46 "Check again"
+string 47 "Done"
+data 0 {false}
+type 0 number
+type 1 text
+type 2 list of=t1
+type 3 shape fields=0+4
+type 4 list of=t3
+type 5 shape fields=4+2
+type 6 boolean
+type 7 shape fields=6+1
+type 8 shape fields=7+1
+type 9 optional of=t7
+type 10 shape fields=8+1
+type 11 shape fields=9+0
+type 12 shape fields=9+0
+type 13 shape fields=9+1
+type 14 shape fields=10+0
+type 15 shape fields=10+0
+type 16 shape fields=10+0
+type 17 shape fields=10+0
+type 18 shape fields=10+1
+type 19 shape fields=11+0
+type 20 shape fields=11+0
+type 21 shape fields=11+3
+field 0 shape=t3 name=s3 type=t0
+field 1 shape=t3 name=s4 type=t0
+field 2 shape=t3 name=s5 type=t2
+field 3 shape=t3 name=s6 type=t1
+field 4 shape=t5 name=s7 type=t4
+field 5 shape=t5 name=s8 type=t0
+field 6 shape=t7 name=s12 type=t6
+field 7 shape=t8 name=s9 type=t1
+field 8 shape=t10 name=s19 type=t1
+field 9 shape=t13 name=s19 type=t1
+field 10 shape=t18 name=s34 type=t1
+field 11 shape=t21 name=s4 type=t0
+field 12 shape=t21 name=s5 type=t2
+field 13 shape=t21 name=s6 type=t1
+slot 0 name=s2 type=t5 start=0+2/0 record=yes
+slot 1 name=s9 type=t1 start=2+2/0 record=yes saved=yes
+slot 2 name=s11 type=t1 start=4+2/0 record=yes saved=yes
+derive 0 name=s15 type=t6 body=6+2/0 fact=no
+derive 1 name=s16 type=t6 body=8+8/0 fact=no
+derive 2 name=s12 type=t6 body=16+6/0 fact=no
+derive 3 name=s17 type=t6 body=22+2/0 fact=no
+action 0 name=s32 params=t16 writes=0+1 body=60+6/0 home=client
+action 1 name=s33 params=t17 writes=1+1 body=66+4/0 home=either
+action 2 name=s20 params=t18 writes=2+1 body=70+4/0 home=either
+action 3 name=s21 params=t19 writes=3+0 body=74+3/0 home=either
+action 4 name=s22 params=t20 writes=3+0 body=77+3/0 home=either
+write 0 action=a0 slot=v0
+write 1 action=a1 slot=v2
+write 2 action=a2 slot=v1
+component 0 name=s18 props=0+8 slots=0+0 actions=0+0 bindings=0+4 objects=10 root=o0
+component_view 0 regions=0+4 inputs=0+0 engine_events=0+0
+component_canvas 0 argb=ffffffff
+prop 0 component=c0 name=s9 type=value t1
+prop 1 component=c0 name=s15 type=value t6
+prop 2 component=c0 name=s16 type=value t6
+prop 3 component=c0 name=s12 type=value t6
+prop 4 component=c0 name=s17 type=value t6
+prop 5 component=c0 name=s20 type=action t10
+prop 6 component=c0 name=s21 type=action t11
+prop 7 component=c0 name=s22 type=action t12
+binding 0 component=c0 object=o0 key=s23 value=31+4/0 when=changes
+binding 1 component=c0 object=o3 key=s24 value=35+2/0 when=changes
+binding 2 component=c0 object=o3 key=s25 value=37+2/0 when=changes
+binding 3 component=c0 object=o3 key=s27 value=39+2/0 when=changes
+region 0 component=c0 kind=if subject=43+2/0 key=none item=none object=o1 reset=true arms=0+1 seat=after:o3,order:2
+region 1 component=c0 kind=if subject=45+6/0 key=none item=none object=o1 reset=true arms=1+1 seat=after:o3,order:3
+region 2 component=c0 kind=if subject=51+7/0 key=none item=none object=o1 reset=true arms=2+1 seat=after:o3,order:4
+region 3 component=c0 kind=if subject=58+2/0 key=none item=none object=o1 reset=true arms=3+1 seat=after:o3,order:5
+arm 0 region=r0 route=created shows=object o4 site=0+0
+arm 1 region=r1 route=created shows=object o5 site=0+0
+arm 2 region=r2 route=created shows=object o6 site=0+0
+arm 3 region=r3 route=created shows=object o7 site=0+0
+element 0 component=c0 objects=0+3 at=instance holder=o0 seat=after:none,order:0
+element 1 component=c0 objects=3+11 at=under e0 position=0
+element 2 component=c0 objects=14+27 at=under e0 position=0
+element 3 component=c0 objects=41+11 at=arm m0
+element 4 component=c0 objects=52+11 at=arm m1
+element 5 component=c0 objects=63+11 at=arm m2
+element 6 component=c0 objects=74+11 at=arm m3
+element 7 component=c0 objects=85+4 at=under e0 position=0
+element 8 component=c0 objects=89+11 at=under e7 position=0
+element 9 component=c0 objects=100+4 at=under e0 position=0
+element 10 component=c0 objects=104+11 at=under e9 position=0
+element_object 0 kind=409 parent=none object=o1 constants=0+2
+element_object 1 kind=61000 parent=0 object=none constants=2+3
+element_object 2 kind=420 parent=0 object=none constants=5+0
+element_object 3 kind=409 parent=none object=o2 constants=5+2
+element_object 4 kind=61000 parent=0 object=none constants=7+2
+element_object 5 kind=134 parent=0 object=none constants=9+1
+element_object 6 kind=135 parent=2 object=none constants=10+2
+element_object 7 kind=137 parent=2 object=none constants=12+4
+element_object 8 kind=20 parent=4 object=none constants=16+0
+element_object 9 kind=18 parent=5 object=none constants=16+1
+element_object 10 kind=144 parent=4 object=none constants=17+2
+element_object 11 kind=144 parent=4 object=none constants=19+2
+element_object 12 kind=668 parent=2 object=none constants=21+0
+element_object 13 kind=420 parent=0 object=none constants=21+0
+element_object 14 kind=409 parent=none object=o3 constants=21+2
+element_object 15 kind=61000 parent=0 object=none constants=23+6
+element_object 16 kind=409 parent=0 object=none constants=29+1
+element_object 17 kind=61000 parent=2 object=none constants=30+8
+element_object 18 kind=525 parent=2 object=none constants=38+0
+element_object 19 kind=521 parent=2 object=none constants=38+3
+element_object 20 kind=409 parent=2 object=none constants=41+1
+element_object 21 kind=61000 parent=6 object=none constants=42+4
+element_object 22 kind=569 parent=6 object=none constants=46+4
+element_object 23 kind=61000 parent=8 object=none constants=50+1
+element_object 24 kind=653 parent=8 object=none constants=51+0
+element_object 25 kind=137 parent=8 object=none constants=51+4
+element_object 26 kind=144 parent=11 object=none constants=55+2
+element_object 27 kind=144 parent=11 object=none constants=57+2
+element_object 28 kind=572 parent=8 object=none constants=59+0
+element_object 29 kind=20 parent=14 object=none constants=59+0
+element_object 30 kind=18 parent=15 object=none constants=59+1
+element_object 31 kind=574 parent=8 object=none constants=60+0
+element_object 32 kind=20 parent=17 object=none constants=60+0
+element_object 33 kind=18 parent=18 object=none constants=60+1
+element_object 34 kind=571 parent=8 object=none constants=61+0
+element_object 35 kind=20 parent=20 object=none constants=61+0
+element_object 36 kind=18 parent=21 object=none constants=61+1
+element_object 37 kind=668 parent=0 object=none constants=62+3
+element_object 38 kind=420 parent=0 object=none constants=65+0
+element_object 39 kind=420 parent=2 object=none constants=65+0
+element_object 40 kind=420 parent=6 object=none constants=65+0
+element_object 41 kind=409 parent=none object=o4 constants=65+2
+element_object 42 kind=61000 parent=0 object=none constants=67+2
+element_object 43 kind=134 parent=0 object=none constants=69+1
+element_object 44 kind=135 parent=2 object=none constants=70+2
+element_object 45 kind=137 parent=2 object=none constants=72+4
+element_object 46 kind=20 parent=4 object=none constants=76+0
+element_object 47 kind=18 parent=5 object=none constants=76+1
+element_object 48 kind=144 parent=4 object=none constants=77+2
+element_object 49 kind=144 parent=4 object=none constants=79+2
+element_object 50 kind=668 parent=2 object=none constants=81+0
+element_object 51 kind=420 parent=0 object=none constants=81+0
+element_object 52 kind=409 parent=none object=o5 constants=81+2
+element_object 53 kind=61000 parent=0 object=none constants=83+2
+element_object 54 kind=134 parent=0 object=none constants=85+1
+element_object 55 kind=135 parent=2 object=none constants=86+2
+element_object 56 kind=137 parent=2 object=none constants=88+4
+element_object 57 kind=20 parent=4 object=none constants=92+0
+element_object 58 kind=18 parent=5 object=none constants=92+1
+element_object 59 kind=144 parent=4 object=none constants=93+2
+element_object 60 kind=144 parent=4 object=none constants=95+2
+element_object 61 kind=668 parent=2 object=none constants=97+0
+element_object 62 kind=420 parent=0 object=none constants=97+0
+element_object 63 kind=409 parent=none object=o6 constants=97+2
+element_object 64 kind=61000 parent=0 object=none constants=99+2
+element_object 65 kind=134 parent=0 object=none constants=101+1
+element_object 66 kind=135 parent=2 object=none constants=102+2
+element_object 67 kind=137 parent=2 object=none constants=104+4
+element_object 68 kind=20 parent=4 object=none constants=108+0
+element_object 69 kind=18 parent=5 object=none constants=108+1
+element_object 70 kind=144 parent=4 object=none constants=109+2
+element_object 71 kind=144 parent=4 object=none constants=111+2
+element_object 72 kind=668 parent=2 object=none constants=113+0
+element_object 73 kind=420 parent=0 object=none constants=113+0
+element_object 74 kind=409 parent=none object=o7 constants=113+2
+element_object 75 kind=61000 parent=0 object=none constants=115+2
+element_object 76 kind=134 parent=0 object=none constants=117+1
+element_object 77 kind=135 parent=2 object=none constants=118+2
+element_object 78 kind=137 parent=2 object=none constants=120+4
+element_object 79 kind=20 parent=4 object=none constants=124+0
+element_object 80 kind=18 parent=5 object=none constants=124+1
+element_object 81 kind=144 parent=4 object=none constants=125+2
+element_object 82 kind=144 parent=4 object=none constants=127+2
+element_object 83 kind=668 parent=2 object=none constants=129+0
+element_object 84 kind=420 parent=0 object=none constants=129+0
+element_object 85 kind=409 parent=none object=o8 constants=129+3
+element_object 86 kind=61000 parent=0 object=none constants=132+4
+element_object 87 kind=668 parent=0 object=none constants=136+2
+element_object 88 kind=420 parent=0 object=none constants=138+0
+element_object 89 kind=409 parent=none object=none constants=138+2
+element_object 90 kind=61000 parent=0 object=none constants=140+2
+element_object 91 kind=134 parent=0 object=none constants=142+1
+element_object 92 kind=135 parent=2 object=none constants=143+2
+element_object 93 kind=137 parent=2 object=none constants=145+4
+element_object 94 kind=20 parent=4 object=none constants=149+0
+element_object 95 kind=18 parent=5 object=none constants=149+1
+element_object 96 kind=144 parent=4 object=none constants=150+2
+element_object 97 kind=144 parent=4 object=none constants=152+2
+element_object 98 kind=668 parent=2 object=none constants=154+0
+element_object 99 kind=420 parent=0 object=none constants=154+0
+element_object 100 kind=409 parent=none object=o9 constants=154+3
+element_object 101 kind=61000 parent=0 object=none constants=157+4
+element_object 102 kind=668 parent=0 object=none constants=161+2
+element_object 103 kind=420 parent=0 object=none constants=163+0
+element_object 104 kind=409 parent=none object=none constants=163+2
+element_object 105 kind=61000 parent=0 object=none constants=165+2
+element_object 106 kind=134 parent=0 object=none constants=167+1
+element_object 107 kind=135 parent=2 object=none constants=168+2
+element_object 108 kind=137 parent=2 object=none constants=170+4
+element_object 109 kind=20 parent=4 object=none constants=174+0
+element_object 110 kind=18 parent=5 object=none constants=174+1
+element_object 111 kind=144 parent=4 object=none constants=175+2
+element_object 112 kind=144 parent=4 object=none constants=177+2
+element_object 113 kind=668 parent=2 object=none constants=179+0
+element_object 114 kind=420 parent=0 object=none constants=179+0
+constant 0 property=4 value=text s37
+constant 1 property=494 value=object 2
+constant 2 property=61000 value=unsigned 1
+constant 3 property=61001 value=unsigned 1
+constant 4 property=61006 value=unsigned 2
+constant 5 property=4 value=text s38
+constant 6 property=494 value=object 10
+constant 7 property=61000 value=unsigned 0
+constant 8 property=61001 value=unsigned 1
+constant 9 property=281 value=unsigned 0
+constant 10 property=272 value=object 4
+constant 11 property=268 value=text s39
+constant 12 property=279 value=asset s40
+constant 13 property=274 value=number 16.0#41800000
+constant 14 property=370 value=number -1.0#bf800000
+constant 15 property=390 value=number 0.0#00000000
+constant 16 property=37 value=color 0xff000000
+constant 17 property=289 value=unsigned 2003265652
+constant 18 property=288 value=number 400.0#43c80000
+constant 19 property=289 value=unsigned 1869640570
+constant 20 property=288 value=number 16.0#41800000
+constant 21 property=4 value=text s9
+constant 22 property=494 value=object 24
+constant 23 property=61000 value=unsigned 1
+constant 24 property=61001 value=unsigned 1
+constant 25 property=61006 value=unsigned 2
+constant 26 property=61002 value=unsigned 1
+constant 27 property=61003 value=unsigned 3
+constant 28 property=61018 value=unsigned 5
+constant 29 property=494 value=object 25
+constant 30 property=61000 value=unsigned 1
+constant 31 property=61001 value=unsigned 1
+constant 32 property=61021 value=unsigned 7
+constant 33 property=61023 value=number 100.0#42c80000
+constant 34 property=61024 value=unsigned 7
+constant 35 property=61026 value=number 100.0#42c80000
+constant 36 property=61006 value=unsigned 2
+constant 37 property=61018 value=unsigned 5
+constant 38 property=722 value=unsigned 0
+constant 39 property=894 value=number 10.0#41200000
+constant 40 property=726 value=object 4
+constant 41 property=494 value=object 26
+constant 42 property=61000 value=unsigned 0
+constant 43 property=61001 value=unsigned 1
+constant 44 property=61021 value=unsigned 3
+constant 45 property=61065 value=number 1.0#3f800000
+constant 46 property=817 value=text s10
+constant 47 property=979 value=bool false
+constant 48 property=489 value=unsigned 16383
+constant 49 property=222 value=unsigned 0
+constant 50 property=61110 value=unsigned 1
+constant 51 property=279 value=asset s40
+constant 52 property=274 value=number 16.0#41800000
+constant 53 property=370 value=number -1.0#bf800000
+constant 54 property=390 value=number 0.0#00000000
+constant 55 property=289 value=unsigned 2003265652
+constant 56 property=288 value=number 400.0#43c80000
+constant 57 property=289 value=unsigned 1869640570
+constant 58 property=288 value=number 16.0#41800000
+constant 59 property=37 value=color 0xff000000
+constant 60 property=37 value=color 0x55000000
+constant 61 property=37 value=color 0xff000000
+constant 62 property=982 value=unsigned 6
+constant 63 property=983 value=text s26
+constant 64 property=987 value=unsigned 32
+constant 65 property=4 value=text s15
+constant 66 property=494 value=object 10
+constant 67 property=61000 value=unsigned 0
+constant 68 property=61001 value=unsigned 1
+constant 69 property=281 value=unsigned 0
+constant 70 property=272 value=object 4
+constant 71 property=268 value=text s41
+constant 72 property=279 value=asset s40
+constant 73 property=274 value=number 16.0#41800000
+constant 74 property=370 value=number -1.0#bf800000
+constant 75 property=390 value=number 0.0#00000000
+constant 76 property=37 value=color 0xff000000
+constant 77 property=289 value=unsigned 2003265652
+constant 78 property=288 value=number 400.0#43c80000
+constant 79 property=289 value=unsigned 1869640570
+constant 80 property=288 value=number 16.0#41800000
+constant 81 property=4 value=text s12
+constant 82 property=494 value=object 10
+constant 83 property=61000 value=unsigned 0
+constant 84 property=61001 value=unsigned 1
+constant 85 property=281 value=unsigned 0
+constant 86 property=272 value=object 4
+constant 87 property=268 value=text s42
+constant 88 property=279 value=asset s40
+constant 89 property=274 value=number 16.0#41800000
+constant 90 property=370 value=number -1.0#bf800000
+constant 91 property=390 value=number 0.0#00000000
+constant 92 property=37 value=color 0xff000000
+constant 93 property=289 value=unsigned 2003265652
+constant 94 property=288 value=number 400.0#43c80000
+constant 95 property=289 value=unsigned 1869640570
+constant 96 property=288 value=number 16.0#41800000
+constant 97 property=4 value=text s43
+constant 98 property=494 value=object 10
+constant 99 property=61000 value=unsigned 0
+constant 100 property=61001 value=unsigned 1
+constant 101 property=281 value=unsigned 0
+constant 102 property=272 value=object 4
+constant 103 property=268 value=text s44
+constant 104 property=279 value=asset s40
+constant 105 property=274 value=number 16.0#41800000
+constant 106 property=370 value=number -1.0#bf800000
+constant 107 property=390 value=number 0.0#00000000
+constant 108 property=37 value=color 0xff000000
+constant 109 property=289 value=unsigned 2003265652
+constant 110 property=288 value=number 400.0#43c80000
+constant 111 property=289 value=unsigned 1869640570
+constant 112 property=288 value=number 16.0#41800000
+constant 113 property=4 value=text s17
+constant 114 property=494 value=object 10
+constant 115 property=61000 value=unsigned 0
+constant 116 property=61001 value=unsigned 1
+constant 117 property=281 value=unsigned 0
+constant 118 property=272 value=object 4
+constant 119 property=268 value=text s45
+constant 120 property=279 value=asset s40
+constant 121 property=274 value=number 16.0#41800000
+constant 122 property=370 value=number -1.0#bf800000
+constant 123 property=390 value=number 0.0#00000000
+constant 124 property=37 value=color 0xff000000
+constant 125 property=289 value=unsigned 2003265652
+constant 126 property=288 value=number 400.0#43c80000
+constant 127 property=289 value=unsigned 1869640570
+constant 128 property=288 value=number 16.0#41800000
+constant 129 property=4 value=text s21
+constant 130 property=129 value=unsigned 8
+constant 131 property=494 value=object 3
+constant 132 property=61000 value=unsigned 1
+constant 133 property=61001 value=unsigned 1
+constant 134 property=61110 value=unsigned 1
+constant 135 property=61006 value=unsigned 2
+constant 136 property=982 value=unsigned 1
+constant 137 property=987 value=unsigned 32
+constant 138 property=4 value=text s34
+constant 139 property=494 value=object 10
+constant 140 property=61000 value=unsigned 0
+constant 141 property=61001 value=unsigned 1
+constant 142 property=281 value=unsigned 0
+constant 143 property=272 value=object 4
+constant 144 property=268 value=text s46
+constant 145 property=279 value=asset s40
+constant 146 property=274 value=number 16.0#41800000
+constant 147 property=370 value=number -1.0#bf800000
+constant 148 property=390 value=number 0.0#00000000
+constant 149 property=37 value=color 0xff000000
+constant 150 property=289 value=unsigned 2003265652
+constant 151 property=288 value=number 400.0#43c80000
+constant 152 property=289 value=unsigned 1869640570
+constant 153 property=288 value=number 16.0#41800000
+constant 154 property=4 value=text s22
+constant 155 property=129 value=unsigned 8
+constant 156 property=494 value=object 3
+constant 157 property=61000 value=unsigned 1
+constant 158 property=61001 value=unsigned 1
+constant 159 property=61110 value=unsigned 1
+constant 160 property=61006 value=unsigned 2
+constant 161 property=982 value=unsigned 1
+constant 162 property=987 value=unsigned 32
+constant 163 property=4 value=text s34
+constant 164 property=494 value=object 10
+constant 165 property=61000 value=unsigned 0
+constant 166 property=61001 value=unsigned 1
+constant 167 property=281 value=unsigned 0
+constant 168 property=272 value=object 4
+constant 169 property=268 value=text s47
+constant 170 property=279 value=asset s40
+constant 171 property=274 value=number 16.0#41800000
+constant 172 property=370 value=number -1.0#bf800000
+constant 173 property=390 value=number 0.0#00000000
+constant 174 property=37 value=color 0xff000000
+constant 175 property=289 value=unsigned 2003265652
+constant 176 property=288 value=number 400.0#43c80000
+constant 177 property=289 value=unsigned 1869640570
+constant 178 property=288 value=number 16.0#41800000
+binding_target 0 binding=b0 element=e1 position=4 property=274 kind=size
+binding_target 1 binding=b0 element=e1 position=8 property=288 kind=size
+binding_target 2 binding=b0 element=e2 position=11 property=274 kind=size
+binding_target 3 binding=b0 element=e2 position=13 property=288 kind=size
+binding_target 4 binding=b0 element=e3 position=4 property=274 kind=size
+binding_target 5 binding=b0 element=e3 position=8 property=288 kind=size
+binding_target 6 binding=b0 element=e4 position=4 property=274 kind=size
+binding_target 7 binding=b0 element=e4 position=8 property=288 kind=size
+binding_target 8 binding=b0 element=e5 position=4 property=274 kind=size
+binding_target 9 binding=b0 element=e5 position=8 property=288 kind=size
+binding_target 10 binding=b0 element=e6 position=4 property=274 kind=size
+binding_target 11 binding=b0 element=e6 position=8 property=288 kind=size
+binding_target 12 binding=b0 element=e8 position=4 property=274 kind=size
+binding_target 13 binding=b0 element=e8 position=8 property=288 kind=size
+binding_target 14 binding=b0 element=e10 position=4 property=274 kind=size
+binding_target 15 binding=b0 element=e10 position=8 property=288 kind=size
+binding_target 16 binding=b1 element=e2 position=8 property=817 kind=text
+binding_target 17 binding=b1 element=e2 position=23 property=984 kind=text
+binding_target 18 binding=b3 element=e2 position=10 property=1033 kind=focus_flags
+binding_target 19 binding=b3 element=e2 position=6 property=18 kind=platform_opacity
+router slot=v0 location=t21
+stack_route 0 name=s30 path=s31 params=0+0 component=c0 presentation=cover detents=0+0 swipe=unsaid props=0+8
+stack_prop 0 route=w0 fill=value 80+2/0
+stack_prop 1 route=w0 fill=value 82+2/0
+stack_prop 2 route=w0 fill=value 84+2/0
+stack_prop 3 route=w0 fill=value 86+2/0
+stack_prop 4 route=w0 fill=value 88+2/0
+stack_prop 5 route=w0 fill=action a2 leading=1+0
+stack_prop 6 route=w0 fill=action a3 leading=1+0
+stack_prop 7 route=w0 fill=action a4 leading=1+0
+island 0 component=c0 object=o3 control_kind=0 appearance=0 input_kind=0 maxlength=16383
+handler 0 component=c0 object=o3 event=s28 values=t13 does=prop 5 arguments=0+1
+handler 1 component=c0 object=o8 event=s29 values=t14 does=prop 6 arguments=1+0
+handler 2 component=c0 object=o9 event=s29 values=t15 does=prop 7 arguments=1+0
+argument 0 handler=h0 body=41+2/0
+entry 0 starts=client on=event(s36) if=none frequency=always action=a0 exits=0+0 within=none else=none
+extern 0 name=s13 params=t8 place=server answer=t7 source=yes
+read 0 name=s14 source=x0 arguments=24+3/0 when=27+4/0 position=0
+task 0 name=s35 when=90+4/0 key=94+2/0 after=300 action=a1 waits=96+4/0
+code 0 router_new
+code 1 return
+code 2 text s10
+code 3 return
+code 4 text s10
+code 5 return
+code 6 read_pending q0
+code 7 return
+code 8 read_current q0
+code 9 jump_if_false 6
+code 10 slot v2
+code 11 slot v1
+code 12 equal
+code 13 jump 7
+code 14 boolean false
+code 15 return
+code 16 read q0
+code 17 jump_if_none 3
+code 18 jump 4
+code 19 const d0
+code 20 field 0
+code 21 return
+code 22 read_failed q0
+code 23 return
+code 24 slot v2
+code 25 record 1
+code 26 return
+code 27 slot v2
+code 28 text s10
+code 29 not_equal
+code 30 return
+code 31 env text-size
+code 32 number 1.0#3ff0000000000000
+code 33 multiply
+code 34 return
+code 35 prop 0
+code 36 return
+code 37 text s26
+code 38 return
+code 39 env platform-controls
+code 40 return
+code 41 param 0
+code 42 return
+code 43 prop 1
+code 44 return
+code 45 prop 2
+code 46 jump_if_false 4
+code 47 prop 3
+code 48 jump 5
+code 49 boolean false
+code 50 return
+code 51 prop 2
+code 52 jump_if_false 5
+code 53 prop 3
+code 54 not
+code 55 jump 6
+code 56 boolean false
+code 57 return
+code 58 prop 4
+code 59 return
+code 60 slot v0
+code 61 path w0 0
+code 62 router_push
+code 63 store_slot v0
+code 64 none
+code 65 return
+code 66 slot v1
+code 67 store_slot v2
+code 68 none
+code 69 return
+code 70 param 0
+code 71 store_slot v1
+code 72 none
+code 73 return
+code 74 refresh q0
+code 75 none
+code 76 return
+code 77 exit
+code 78 none
+code 79 return
+code 80 slot v1
+code 81 return
+code 82 derive r0
+code 83 return
+code 84 derive r1
+code 85 return
+code 86 derive r2
+code 87 return
+code 88 derive r3
+code 89 return
+code 90 slot v1
+code 91 slot v2
+code 92 not_equal
+code 93 return
+code 94 slot v1
+code 95 return
+code 96 slot v1
+code 97 slot v2
+code 98 not_equal
+code 99 return

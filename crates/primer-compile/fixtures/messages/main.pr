@@ -1,0 +1,56 @@
+use push, email, sms from "nuxie/messages"
+
+routes nav
+  offer "/"
+
+event client upgrade_tapped()
+
+shape OfferData
+  discount: number
+  code: string
+
+component WinbackMessages
+  state reminded = false persist
+
+  on upgrade_tapped
+    open_offer
+
+  task follow_up  when reminded
+    after(1d, send_followup)
+
+  action open_offer
+    nav = push(nav, path("offer"))
+
+  action send_push_now
+    push("instant_nudge")
+
+  action send_sms_now
+    sms("vip_code", data=OfferData(discount=20, code="SAVE20"))
+
+  action not_now
+    reminded = true
+    nav = empty(nav)
+
+  action send_followup
+    reminded = false
+    email("come_back", data=OfferData(discount=25, code="COMEBACK25"))
+
+  view
+    for e in stack(nav) key=e.id
+      OfferCard(send_push_now=send_push_now, send_sms_now=send_sms_now, not_now=not_now)  presentation="sheet" swipe="not_now"
+
+component OfferCard
+  props
+    send_push_now: action
+    send_sms_now: action
+    not_now: action
+
+  view
+    column
+      text "Special offer"
+      button id="push_btn" press=send_push_now
+        text "Remind via push"
+      button id="sms_btn" press=send_sms_now
+        text "Send SMS code"
+      button id="not_now" press=not_now
+        text "Not now"

@@ -1,0 +1,5 @@
+shape Contact
+  id: string
+
+send server create_contact(email: string, source: string): Contact
+send server post_message(channel: string, text: string)

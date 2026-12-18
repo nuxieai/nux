@@ -1,0 +1,12 @@
+== 362 submit-an-object-literal (main.pr)
+
+main.pr:138:12 submit.value
+  138 |     submit(Feedback(reason="Too expensive"))
+      |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `submit(Feedback(reason="Too expensive"))`: `submit` takes its value by a name, so the check above it reads the same value. Put it in a `let` first, `let answers = Feedback(reason="Too expensive")`, then `if valid(answers)` with `submit(answers)` indented beneath it.
+  fix: Hand it the value by its name: `submit(answers)`. A shape written out goes in a `let` first: `let answers = Intake(…)`.
+
+submit.value: `submit` takes one value of a declared shape, written as a name or a path.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain submit.value` shows a program refused with that id and the same program corrected.

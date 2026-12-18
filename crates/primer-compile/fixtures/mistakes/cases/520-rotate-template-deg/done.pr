@@ -1,0 +1,11 @@
+component Done
+  props
+    close: action
+
+  state tilt = 4
+
+  view
+    column
+      text "Welcome to Stillwater Pro." rotate=`${tilt}deg`
+      button id="close" press=close
+        text "Start listening"

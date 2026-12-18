@@ -1,0 +1,12 @@
+== 961 goal-outside-root (paywall.pr)
+
+paywall.pr:1:1 goal.place
+  1 | goal "$purchase_completed" within 14d
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  a `goal` line belongs at the top of the root file `main.pr`, not in this file
+  fix: Move this `goal` line to the top of `main.pr`.
+
+goal.place: An Experience has at most one `goal` line, written at the top of the root file.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain goal.place` shows a program refused with that id and the same program corrected.

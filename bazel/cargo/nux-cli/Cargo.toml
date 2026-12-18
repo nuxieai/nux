@@ -1,0 +1,28 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "nux-cli"
+version = "0.12.0"
+edition = "2024"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+"nux-bundle-verify" = { "path" = "../nux-bundle-verify", "features" = ["sign"] }
+"nux-kernels" = { "path" = "../nux-kernels" }
+"nux" = { "path" = "../nux", "default-features" = false, "features" = ["scripting-luau"] }
+"nux-model3d" = { "path" = "../nux-model3d" }
+"nux-render-api" = { "path" = "../nux-render-api" }
+"primer-compile" = { "path" = "../primer-compile" }
+"primer-folder" = { "path" = "../primer-folder" }
+"nux-machine" = { "path" = "../nux-machine" }
+"nux-standalone-harness" = { "path" = "../nux-standalone-harness" }
+"primer-plan" = { "path" = "../primer-plan" }
+"nux-scene-driver" = { "path" = "../nux-scene-driver" }
+"primer-web-dom" = { "path" = "../primer-web-dom" }
+"serde_json" = { "version" = "1" }

@@ -1,0 +1,12 @@
+== 091 plus-plus (main.pr)
+
+main.pr:65:10 foreign.double_plus
+  65 |     tries++
+     |          ^^
+  Nux has no `++`; a state is changed by writing its new value: `n = n + 1`
+  fix: Write the state's new value: `count = count + 1`.
+
+foreign.double_plus: An action changes a state by writing its new value with `=`, worked out from the values the action started with: `count = count + 1`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.double_plus` shows a program refused with that id and the same program corrected.

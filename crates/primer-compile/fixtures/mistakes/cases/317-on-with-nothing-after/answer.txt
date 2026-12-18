@@ -1,0 +1,12 @@
+== 317 on-with-nothing-after (main.test.pr)
+
+main.test.pr:148:3 test.on_alone
+  148 |   on tablet
+      |   ^^^^^^^^^
+  nothing acts on `tablet` after this line
+  fix: Write what happens on that device after the line, such as `app opens`, or remove the line.
+
+test.on_alone: `on` names the device the steps after it act on, so a step that acts on that device or expects something of it follows before the next `on` or the end of the test. `clock` moves the person's clock, not a device.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.on_alone` shows a program refused with that id and the same program corrected.

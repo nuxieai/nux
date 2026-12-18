@@ -1,0 +1,12 @@
+== 380 read-a-form-without-none (main.pr)
+
+main.pr:37:21 response.shape
+  37 |   resource earlier: Feedback = response()
+     |                     ^^^^^^^^
+  `resource earlier: Feedback = response()`: the person may not have submitted a `Feedback` yet, so the read is an `option<Feedback>`. Write `resource earlier: option<Feedback> = response()`.
+  fix: Write the read's type as an option of the shape: `resource earlier: option<Intake> = response()`.
+
+response.shape: A read of `response` states the form as its type: an optional of a shape.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain response.shape` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 120 onpress-attribute (done.pr)
+
+done.pr:8:25 foreign.on_press
+  8 |       button id="close" onPress=close
+    |                         ^^^^^^^
+  Nux has no `onPress`; a press is `press`, which names the action it runs
+  write: button id="close" press=close
+
+foreign.on_press: An element's events are attributes named for the event: `press` names the action that runs when the element is pressed, `press=close`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.on_press` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,18 @@
+== 129 css-property-lines (done.pr)
+
+done.pr:7:16 number.into_word
+  7 |       padding: 24px;
+    |                ^^^^
+  a length is a bare number of points, with no unit: `24px` is `24`
+  fix: Put a space between the number and the word, write the unit of time it means, or write a length as a bare number of points or, in quotes, in `rem`.
+
+done.pr:8:12 number.into_word
+  8 |       gap: 12px;
+    |            ^^^^
+  a length is a bare number of points, with no unit: `12px` is `12`
+  fix: Put a space between the number and the word, write the unit of time it means, or write a length as a bare number of points or, in quotes, in `rem`.
+
+number.into_word: A number stands apart from the words around it. Only a unit of time is written straight after one, `14d`, and, in quotes, `rem` after a length that follows the person's text size, `"1.5rem"`. A length in points is a bare number: `24`, not `24px`.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain number.into_word` shows a program refused with that id and the same program corrected.

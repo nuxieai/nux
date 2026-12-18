@@ -1,0 +1,12 @@
+== 284 router-compared (main.pr)
+
+main.pr:141:8 router.value
+  141 |     if nav == saved
+      |        ^^^^^^^^^^^^
+  A router is read by `top`, `stack` and `depth`, changed by `push`, `back`, `replace`, `go`, `open` and `empty`, and handed on as a `Router`. It is not compared, saved or sent: the root's router is the one that shows.
+  fix: Compare what it shows: `match top(nav) { case some(entry) => entry.name == "paywall", case none => false }`, `depth(nav) > 1`.
+
+router.value: A router is read by `top`, `stack` and `depth`, changed by `push`, `back`, `replace`, `go`, `open` and `empty`, and handed on as a `Router`. It is not compared, saved or sent: the root's router is the one that shows.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain router.value` shows a program refused with that id and the same program corrected.

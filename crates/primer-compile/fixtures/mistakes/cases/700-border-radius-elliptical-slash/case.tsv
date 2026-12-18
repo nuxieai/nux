@@ -1,0 +1,1 @@
+700	border-radius-elliptical-slash	done	CSS	The done page's corners written as an elliptical pair with a slash, `border-radius="24 / 12"`, as CSS writes horizontal and vertical radii.	refused	style.value	6:132	6:141

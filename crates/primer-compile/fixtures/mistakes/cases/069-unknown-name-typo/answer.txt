@@ -1,0 +1,12 @@
+== 069 unknown-name-typo (main.pr)
+
+main.pr:85:5 name.unknown
+  85 |     offer_duee = true
+     |     ^^^^^^^^^^
+  nothing in reach is named `offer_duee`; `offer_due` is a state of `Stillwater`
+  write: offer_due = true
+
+name.unknown: A name is read only where something of that name is in reach: a value the action receives, a member of the component, or a declaration at the top of the file or brought in from another with `use`; a `use` brings in only what its file declares.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain name.unknown` shows a program refused with that id and the same program corrected.

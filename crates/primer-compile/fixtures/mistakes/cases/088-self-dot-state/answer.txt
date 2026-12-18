@@ -1,0 +1,12 @@
+== 088 self-dot-state (main.pr)
+
+main.pr:79:11 foreign.self_dot
+  79 |           self.purchase_failed = true
+     |           ^^^^^
+  Nux has no `self.`; a state of the component is named on its own
+  fix: Leave out `self.`.
+
+foreign.self_dot: Inside a component, its own states, derives, props and actions are named on their own, `failed`; nothing names the component itself.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.self_dot` shows a program refused with that id and the same program corrected.

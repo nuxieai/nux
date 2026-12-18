@@ -1,0 +1,12 @@
+== 379 read-a-form-nothing-submits (main.pr)
+
+main.pr:37:21 response.not_submitted
+  37 |   resource earlier: option<Feedback> = response()
+     |                     ^^^^^^^^^^^^^^^^
+  `resource earlier: option<Feedback> = response()`: nothing in this Experience submits a `Feedback`, so there is nothing to read back. Write `submit(answers)` for a `Feedback` in this Experience, or state the shape it does submit.
+  fix: Submit the shape in this Experience with `submit`, or state the shape this Experience does submit.
+
+response.not_submitted: `response` reads back a form this Experience submits.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain response.not_submitted` shows a program refused with that id and the same program corrected.

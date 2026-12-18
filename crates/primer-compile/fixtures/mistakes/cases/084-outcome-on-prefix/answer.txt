@@ -1,0 +1,12 @@
+== 084 outcome-on-prefix (main.pr)
+
+main.pr:63:5 send.no_mutation
+  63 |     purchase(chosen, onCompleted=finish, onFailed=purchased)
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `purchase` has an answer type, so its answer lands in a mutation: `send name = purchase(…)`
+  fix: Declare `mutation name: Answer` in the root and write `send name = call(…)`.
+
+send.no_mutation: A send with an answer type is sent into a `mutation` of the root, which holds its answer: `send bought = purchase(product)`. Only a send with no answer type is written as a line of its own.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain send.no_mutation` shows a program refused with that id and the same program corrected.

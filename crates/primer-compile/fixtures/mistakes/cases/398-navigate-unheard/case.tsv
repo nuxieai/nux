@@ -1,0 +1,1 @@
+398	navigate-unheard	main.test	Jest, XCTest	A test that opens a link to the paywall, though the Experience does not hear opened links, as a test drives a deep link into any app.	refused	test.navigate_unheard	200:3	200:22

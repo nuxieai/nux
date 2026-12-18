@@ -1,0 +1,1 @@
+640	assigned-option-match-bare	main	Nux	A `match` over a read with a holdout (`option<enum<...>>`) written with bare `"calm"` and `"sleep"` cases without handling `none`.	refused	option.value_needed	38:38	38:44

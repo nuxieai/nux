@@ -1,0 +1,12 @@
+== 497 svg-part-outside (done.pr)
+
+done.pr:8:7 svg.outside
+  8 |       path d="M5 12 L10 17 L19 7" fill="none" stroke="currentColor" stroke-width=2
+    |       ^^^^
+  `path` is a part of a drawing, and this one is outside any `svg`
+  fix: Put the part inside an `svg` with a `viewBox`, as `svg viewBox="0 0 24 24" width=24` with the part indented under it; to show an icon by its name, write `symbol "close"`.
+
+svg.outside: A drawing's parts, `g`, `path`, `circle`, `ellipse`, `rect`, `line`, `polyline` and `polygon`, are written inside an `svg`, whose `viewBox` gives the numbers they are drawn in.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain svg.outside` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 265 given-device-online (main.pr, main.test.pr)
+
+main.test.pr:147:9 test.given_connection
+  147 |   given device.onLine = false
+      |         ^^^^^^^^^^^^^
+  `device.onLine` is set by the steps `offline` and `online`, not by a `given`
+  fix: Write `offline` or `online` as its own step in place of `given device.onLine = …`.
+
+test.given_connection: Whether the person's device has a connection is set in a test by the steps `offline` and `online`, which also cut and restore what the device can send.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.given_connection` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+593	run-font-size	done	CSS	A bold run inside a paragraph on the done page given `font-size=20`, as CSS sizes a `span` on its own.	refused	run.property	9:32	9:41

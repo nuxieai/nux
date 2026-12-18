@@ -1,0 +1,10 @@
+local Done = {}
+
+function Done.view(props)
+  return column {
+    text("Welcome to Stillwater Pro."),
+    button { id = "close", press = props.close, text("Start listening") },
+  }
+end
+
+return Done

@@ -1,0 +1,12 @@
+== 013 const-for-derive (main.pr)
+
+main.pr:37:3 foreign.const_keyword
+  37 |   const headline_text = headline == "calm" ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."
+     |   ^^^^^
+  Nux has no `const`; a value worked out from others is a `derive`, kept up to date as they change
+  fix: Write `derive headline_text = …`, in a component or at the top of a file.
+
+foreign.const_keyword: A value worked out from others is a `derive`: it is kept up to date as they change, and nothing writes it. A value an action changes is a `state`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.const_keyword` shows a program refused with that id and the same program corrected.

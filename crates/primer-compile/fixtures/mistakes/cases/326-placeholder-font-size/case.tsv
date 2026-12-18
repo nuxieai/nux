@@ -1,0 +1,1 @@
+326	placeholder-font-size	done	CSS	The email field's hint gray and a size smaller, sized in its `::placeholder` block as CSS lets `::placeholder` set `font-size`.	refused	placeholder.property	16:11	16:20

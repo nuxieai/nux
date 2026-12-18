@@ -1,0 +1,21 @@
+test "not now closes the paywall"
+  given yearly.id = "fieldnote.pro.yearly"
+  given monthly.id = "fieldnote.pro.monthly"
+  given weekly.id = "fieldnote.pro.weekly"
+  event onboarding_completed
+  tap "close"
+  expect ended
+
+test "the paywall shows its plans and buys nothing before one is picked"
+  given yearly.id = "fieldnote.pro.yearly"
+  given monthly.id = "fieldnote.pro.monthly"
+  given weekly.id = "fieldnote.pro.weekly"
+  event onboarding_completed
+  expect route paywall
+  expect text "title" == "Write a little,\nevery day."
+  expect has "plans"
+  tap "buy"
+  expect not called purchase
+  expect state purchase_failed == false
+  expect missing "error"
+  expect route paywall

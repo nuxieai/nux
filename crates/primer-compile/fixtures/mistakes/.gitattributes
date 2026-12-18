@@ -1,0 +1,2 @@
+# Each case is the bytes of a mistake, tabs and all: keep them as written.
+cases/**/*.pr -text -whitespace

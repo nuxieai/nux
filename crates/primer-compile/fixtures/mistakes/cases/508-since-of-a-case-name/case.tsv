@@ -1,0 +1,1 @@
+508	since-of-a-case-name	main	Swift	How long the person has been back in the app, with `here` bound first by `case some(h)`, as Swift's `if let` binds a value before it is used, and the bound name handed to `since`.	refused	since.argument	38:62	38:63

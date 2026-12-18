@@ -1,0 +1,1 @@
+136	view-jsx-conditional	paywall	React	`cond && element` to show an element.	refused	foreign.double_ampersand	100:18	100:20

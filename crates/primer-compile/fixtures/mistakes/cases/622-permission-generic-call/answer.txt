@@ -1,0 +1,12 @@
+== 622 permission-generic-call (main.pr)
+
+main.pr:149:5 name.unknown
+  149 |     request_permission("notifications")
+      |     ^^^^^^^^^^^^^^^^^^
+  nothing in reach is named `request_permission`
+  fix: Declare `action request_permission` in this component, or run an action in reach.
+
+name.unknown: A name is read only where something of that name is in reach: a value the action receives, a member of the component, or a declaration at the top of the file or brought in from another with `use`; a `use` brings in only what its file declares.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain name.unknown` shows a program refused with that id and the same program corrected.

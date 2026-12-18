@@ -1,0 +1,12 @@
+== 824 white-space-on-input (done.pr)
+
+done.pr:13:73 input.white_space
+  13 |       input id="note" value=note change=set_note label="Note" height=44 white-space="nowrap"
+     |                                                                         ^^^^^^^^^^^^^^^^^^^^
+  `white-space` does nothing on an `input`: a text field is always one line that scrolls sideways
+  fix: Remove `white-space` from the `input` or its style, and put it on a `text` instead.
+
+input.white_space: An `input` is always one line that scrolls sideways and never wraps; `white-space` belongs on a `text`.
+
+1 refusal. Read and checked; refused as the plan was written.
+`nux explain input.white_space` shows a program refused with that id and the same program corrected.

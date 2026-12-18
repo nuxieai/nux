@@ -1,0 +1,22 @@
+use device from "nux/app"
+use Paywall from "paywall"
+
+routes nav
+  paywall "/"
+
+event client upgrade_tapped()
+
+component Offer
+  on upgrade_tapped
+    once(open)
+
+  action open
+    if device.onLine
+      nav = push(nav, path("paywall"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Paywall(offline=not device.onLine, close=close)  presentation="sheet" swipe="close"

@@ -1,0 +1,12 @@
+== 330 font-for-the-family (paywall.pr)
+
+paywall.pr:73:42 enum.not_member
+  73 |           text headline class=Title font="Brand" id="title"
+     |                                          ^^^^^^^
+  `font` takes one of the phone's text styles, such as `"title1"`, and `"Brand"` is none of them: to draw this text in the font "Brand", write `font-family="Brand"`
+  fix: Write one of the values the place takes.
+
+enum.not_member: A value of an `enum<…>` is one of its values, quoted and written exactly as listed; an attribute or a style property that takes words, such as `presentation=` or `align-items=`, takes one of its own, and a color names a token of the `theme`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain enum.not_member` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 499 svg-smil-animate (done.pr)
+
+done.pr:10:11 svg.tag
+  10 |           animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="1s"
+     |           ^^^^^^^^^^^^^^^^
+  `animateTransform` is not among the tags a drawing holds
+  fix: A drawing is drawn as written: leave out `animateTransform` and draw the part where it rests.
+
+svg.tag: An `svg` and a `g` hold `g`, `path`, `circle`, `ellipse`, `rect`, `line`, `polyline` and `polygon`, which draw, and `title` and `desc`, which are read and not drawn.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain svg.tag` shows a program refused with that id and the same program corrected.

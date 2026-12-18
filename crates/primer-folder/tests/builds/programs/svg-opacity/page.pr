@@ -1,0 +1,10 @@
+component Page
+  props
+    close: action
+
+  view
+    column
+      svg viewBox="0 0 24 24" width=24
+        g id="pair" opacity=0.5
+          rect id="one" width=10 height=10
+          rect id="two" x=5 y=5 width=10 height=10

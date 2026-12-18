@@ -1,0 +1,1 @@
+767	question-dot-on-plain-value	main	JavaScript, TypeScript	Optional chaining on a product that is never `none`, `annual_product?.owned`.	refused	option.question_dot	59:10	59:31

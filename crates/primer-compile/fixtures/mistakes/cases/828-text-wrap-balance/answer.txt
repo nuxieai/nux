@@ -1,0 +1,12 @@
+== 828 text-wrap-balance (done.pr)
+
+done.pr:7:41 style.property
+  7 |       text "Welcome to Stillwater Pro." text-wrap="balance"
+    |                                         ^^^^^^^^^
+  `text-wrap` is not among the properties a view's look is written with: keep a text on one line with `white-space="nowrap"`
+  fix: Write the look with properties Nux accepts; `nux explain look` names `references/look.md`, which lists them (for a border, use `border-width`, `border-style` and `border-color`; for a background, `background-color` and `background-image`).
+
+style.property: A view's look takes Nux's CSS-named layout, box, border, paint, transform and text properties, not every property CSS has. The accepted names are listed in `references/look.md` (`nux explain look`).
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.property` shows a program refused with that id and the same program corrected.

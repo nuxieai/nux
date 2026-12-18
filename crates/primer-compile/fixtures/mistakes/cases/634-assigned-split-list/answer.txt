@@ -1,0 +1,20 @@
+== 634 assigned-split-list (main.pr)
+
+main.pr:37:73 assigned.not_fixed
+  37 |   resource headline: enum<"calm", "sleep"> = assigned("headline", split=[80, 20])
+     |                                                                         ^^^^^^^^
+  `split=` is fixed when the plan is made: write quoted numbers separated by spaces, such as `split="80 20"`
+  fix: Write the name and `split=` as quoted text and `holdout=` as a whole number: `assigned("headline", split="72 18", holdout=10)`.
+
+main.pr:37:73 type.mismatch
+  37 |   resource headline: enum<"calm", "sleep"> = assigned("headline", split=[80, 20])
+     |                                                                         ^^^^^^^^
+  `assigned` takes `split` as an `option<string>`, and this is a `number[]`
+  fix: Hand `assigned` an `option<string>` for `split`.
+  nuxie/experiments.pr:1:38 `split` is declared here
+
+assigned.not_fixed: An experiment's name, `split=` and `holdout=` are fixed when the plan is made: write literals, never state or expressions.
+type.mismatch: Every value has one type, and stands only where that type is taken: a `T` where a `T` is wanted; where an `option<T>` is wanted, write `some(…)` or `none`. Numbers, text, booleans, enum values, shapes and actions never stand for one another, and nothing turns one into another on its own: an element's content is a `string`, and a number shows in a template, `` `${count}` ``.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain assigned.not_fixed` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

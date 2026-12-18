@@ -1,0 +1,12 @@
+== 463 at-keyframes (done.pr)
+
+done.pr:1:1 foreign.at_keyframes
+  1 | @keyframes breathe
+    | ^^^^^^^^^^
+  Nux has no `@keyframes`; a block of keys is `keyframes` and its name at the top of a file, its frames indented beneath it
+  fix: Write `keyframes` and the block's name, and beneath it each frame on a line of its own, as `50% opacity=0.4`.
+
+foreign.at_keyframes: A `keyframes` block is a declaration at the top of a file: the word `keyframes` and the block's name, then each frame on a line of its own beneath it, as `50% opacity=0.4`, or the quoted `id` of each element it moves, with that element's frames beneath it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.at_keyframes` shows a program refused with that id and the same program corrected.

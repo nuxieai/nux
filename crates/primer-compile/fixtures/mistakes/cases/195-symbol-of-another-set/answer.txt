@@ -1,0 +1,12 @@
+== 195 symbol-of-another-set (done.pr)
+
+done.pr:7:14 symbol.unknown
+  7 |       symbol "feather:check-circle"
+    |              ^^^^^^^^^^^^^^^^^^^^^^
+  `feather` is not an icon set.
+  fix: Write the name of an icon the set has.
+
+symbol.unknown: A `symbol` names an icon: a bare name such as `close`, or a set and a name it has, such as `lucide:x`. The sets are `heroicons`, `lucide`, `material-symbols`, `ph`, `solar` and `tabler`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain symbol.unknown` shows a program refused with that id and the same program corrected.

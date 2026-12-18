@@ -1,0 +1,1 @@
+200	change-action-takes-nothing	done	React	The field marks itself touched on each edit, with an action that takes no value, as `onChange={() => setTouched(true)}` ignores the event.	refused	event.action	14:43	14:48

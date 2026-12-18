@@ -1,0 +1,1 @@
+530	dash-offset-carried-below-zero	done	CSS	A check mark on the done page that draws itself and then draws away, forever, `stroke-dashoffset` keyed from 24 through 0 to -24, as CSS tutorials draw a line on and off.	refused	keyframes.dash_not_keyable	13:116	13:148

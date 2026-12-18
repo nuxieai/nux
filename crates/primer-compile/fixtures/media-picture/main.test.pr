@@ -1,0 +1,11 @@
+test "shows the generated hero picture using its test stand-in"
+  event opened
+  expect route home
+  expect has "hero"
+  expect text "title" == "Welcome"
+  expect state lake.address == "media/lake/still"
+  expect state lake.width == 0
+  expect state lake.height == 0
+  expect state not pending(lake)
+  expect state not failed(lake)
+  expect state current(lake)

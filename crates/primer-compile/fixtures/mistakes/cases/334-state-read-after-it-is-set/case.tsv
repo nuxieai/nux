@@ -1,0 +1,1 @@
+334	state-read-after-it-is-set	main	JavaScript	The 18:00 offer works out the plan it moves her to in a state, then reads that state on the next line, as JavaScript keeps a working value in a field and reads it back.	refused	persist.missing	103:12	103:18

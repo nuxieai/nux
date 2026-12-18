@@ -1,0 +1,12 @@
+== 899 active-duplicate-block (paywall.pr)
+
+paywall.pr:37:3 syntax.twice
+  37 |   :active
+     |   ^^^^^^^
+  this holds one `:active` part, and this is a second
+  fix: Keep one, and put what both say into it.
+
+syntax.twice: A block takes each of its own lines once: one `props` and `view` in a component, one `:disabled` in a `style`, and one `theme` in a program.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain syntax.twice` shows a program refused with that id and the same program corrected.

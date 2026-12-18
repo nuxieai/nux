@@ -1,0 +1,1 @@
+623	permission-missing-use	main	Nux	Sending `requestNotificationPermission()` without bringing it in with `use` from `"nux/app"`.	refused	use.missing	151:32	151:61

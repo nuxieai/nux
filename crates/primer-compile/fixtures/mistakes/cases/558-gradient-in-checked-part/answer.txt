@@ -1,0 +1,12 @@
+== 558 gradient-in-checked-part (plan-card.pr)
+
+plan-card.pr:22:36 style.gradient
+  22 |     button role="radio" checked=on class=Card press=press
+     |                                    ^^^^^^^^^^
+  this `class=` chooses between styles that give `background-image` different gradients as the view runs, and a gradient is drawn as it is written: show one of two elements, each with its own style, with `if`
+  fix: Write one gradient in quotes, such as `background-image="linear-gradient(90deg, #ff8a00, #e52e71)"`: each stop a color with a percent or none, a clear color as `#` and eight hex digits, and one color alone as `background-color`.
+
+style.gradient: `background-image` takes one `linear-gradient(..)` or `radial-gradient(..)` in quotes, drawn over `background-color` inside `border-radius`. A linear one takes an angle or `to` a side or a corner; a radial one `circle` or `ellipse`, a size and `at` a center. Each stop is a hex color, a theme token or `light-dark()`, with up to two percents.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.gradient` shows a program refused with that id and the same program corrected.

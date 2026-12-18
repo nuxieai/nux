@@ -1,0 +1,12 @@
+== 007 comment-hash (main.pr)
+
+main.pr:27:3 foreign.hash_comment
+  27 |   # the plan she picked
+     |   ^^^^^^^^^^^^^^^^^^^^^
+  Nux has no `#` comment; a comment is a line of its own that starts with `//`
+  write: // the plan she picked
+
+foreign.hash_comment: A comment is a line of its own that starts with `//`, kept with the line below it; `#` starts a color.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.hash_comment` shows a program refused with that id and the same program corrected.

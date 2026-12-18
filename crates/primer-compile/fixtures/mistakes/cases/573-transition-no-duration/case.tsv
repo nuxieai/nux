@@ -1,0 +1,1 @@
+573	transition-no-duration	plan-card	CSS	The plan card's border eases to mint when it is chosen, written `transition="border-color ease-out"` with no duration, as if a curve gave one.	refused	transition.duration	4:15	4:36

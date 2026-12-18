@@ -1,0 +1,12 @@
+== 248 every-time-of-day (main.pr)
+
+main.pr:113:11 task.every_time
+  113 |     every(next 18:00, offer_ready)
+      |           ^^^^^^^^^^
+  `every` takes a length of time, and this is a time of day
+  fix: Write `every(1d, <action>)`, or `after(next 18:00, <action>)` and arm the task again each day.
+
+task.every_time: `every` takes a length of time. A time of day is written in `after`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain task.every_time` shows a program refused with that id and the same program corrected.

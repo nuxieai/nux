@@ -1,0 +1,12 @@
+== 366 products-table (main.pr)
+
+main.pr:26:20 name.unknown
+  26 |   derive catalog = products(Plan, annual=store(ios="stillwater.pro.yearly"))
+     |                    ^^^^^^^^
+  nothing in reach is named `products`; `product`, spelled near it, is a `source` from `"nux/store"`. A `resource` of the root asks a source and holds its answer
+  fix: Ask it from a resource of the root, `resource free = product(ios=…, android=…, web=…)`, and read the resource here.
+
+name.unknown: A name is read only where something of that name is in reach: a value the action receives, a member of the component, or a declaration at the top of the file or brought in from another with `use`; a `use` brings in only what its file declares.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain name.unknown` shows a program refused with that id and the same program corrected.

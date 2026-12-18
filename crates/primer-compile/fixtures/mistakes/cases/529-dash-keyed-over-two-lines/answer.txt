@@ -1,0 +1,12 @@
+== 529 dash-keyed-over-two-lines (done.pr)
+
+done.pr:12:123 keyframes.dash_not_keyable
+  12 |         path d="M5 12 L10 17 M10 17 L19 7" fill="none" stroke="currentColor" stroke-width=2 stroke-dasharray=24 animation="draw 600ms ease-out"
+     |                                                                                                                           ^^^^^^^^^^^^^^^^^^^^^
+  `draw` keys `stroke-dashoffset` on this `path`, and this part draws 2 lines, where keyed dashes draw one line on from its start
+  fix: Write `stroke-dasharray` as one length at least the line's, and key `stroke-dashoffset` from it to 0, as `from stroke-dashoffset=24` and `to stroke-dashoffset=0`. Draw each line as a part of its own.
+
+keyframes.dash_not_keyable: A keyed `stroke-dasharray` or `stroke-dashoffset` draws one line on from its start: at every frame one dash and one gap, the offset from 0 to the dash's length, the gap reaching past the line's end.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.dash_not_keyable` shows a program refused with that id and the same program corrected.

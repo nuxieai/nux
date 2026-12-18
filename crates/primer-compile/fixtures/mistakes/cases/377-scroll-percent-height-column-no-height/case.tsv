@@ -1,0 +1,1 @@
+377	scroll-percent-height-column-no-height	done	CSS, SwiftUI	The welcome page put in a `scroll` with `height=100%` inside a `column` with no height, as a full-height view fills its parent.	refused	scroll.unbounded	7:7	7:13

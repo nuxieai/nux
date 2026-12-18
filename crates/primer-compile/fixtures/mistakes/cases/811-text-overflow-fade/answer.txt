@@ -1,0 +1,12 @@
+== 811 text-overflow-fade (done.pr)
+
+done.pr:7:65 enum.not_member
+  7 |       text "Welcome to Stillwater Pro." width=140 text-overflow="fade"
+    |                                                                 ^^^^^^
+  `text-overflow` is one of "clip" and "ellipsis", in quotes, and `"fade"` is none of them
+  fix: Write one of them, such as `text-overflow="clip"`.
+
+enum.not_member: A value of an `enum<…>` is one of its values, quoted and written exactly as listed; an attribute or a style property that takes words, such as `presentation=` or `align-items=`, takes one of its own, and a color names a token of the `theme`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain enum.not_member` shows a program refused with that id and the same program corrected.

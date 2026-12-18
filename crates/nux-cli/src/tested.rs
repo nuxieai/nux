@@ -1,0 +1,258 @@
+//! What `nux check` says once the program compiles and its tests have run
+//! ([`primer_folder::test`]): every test that plays a person, run on the
+//! machine, then every test that starts with `call`, run over the server
+//! program. Tests are written in the test files beside the root's file,
+//! `main.test.pr` first and the others in the order of their names, and,
+//! until every source has moved there, in the root and at the top of
+//! other files.
+//!
+//! The text form prints, for each test that failed, the runner's failure
+//! followed by an empty line; then the compiler's warnings as it writes
+//! them ([`Warnings::text`]); then one line that counts, which, when there
+//! is a warning, says how many and that they fail nothing
+//! ([`Warnings::count`]); then, when a warning's id has a kind, the line
+//! naming `nux explain` ([`Warnings::explain`]). With no warning it is the
+//! failures and the count alone. The JSON form is the compiler's form of a
+//! compile with nothing refused, with three more fields: the warnings
+//! ([`Warnings::json`]) and how many more were found and not listed
+//! ([`warnings::FIELD`], [`warnings::MORE_FIELD`]), then `tests`: one
+//! value for each test, its name, its kind (`component`, a test that plays
+//! a person, or `call`, a test that starts with `call`) and its failure or
+//! `null`. A failure there carries what it expected and what was found as
+//! fields of their own, beside its whole text.
+//!
+//! Each test names the file it is written in, and the runner is given
+//! that file's text, or every file for a test that starts with `call`, so
+//! a failure names the file and line where its step is written.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use primer_compile::{MediaSummaryRow, format_media_summary, json_string};
+use primer_compile::warnings::{self, Warnings};
+use primer_folder::{Tested, TestedValue, Written};
+
+/// Where each failing step is written, in the order of the tests.
+pub(crate) fn failures(tested: &[Tested]) -> impl Iterator<Item = &Written> {
+    tested.iter().filter_map(|test| test.failure.as_ref()).map(|failure| &failure.at)
+}
+
+/// The text form: each test's failure, followed by an empty line, the
+/// warnings, and the line that counts, which keeps the facts of a clean
+/// compile, `files` the files read; then the line naming `nux explain`
+/// for a warning, when its id has a kind.
+pub(crate) fn text(files: &[(&str, &str)], tested: &[Tested], warnings: &Warnings, media: &[MediaSummaryRow]) -> String {
+    let mut out = String::new();
+    for test in tested {
+        if let Some(failure) = &test.failure {
+            let _ = write!(out, "{failure}\n\n");
+        }
+    }
+    out.push_str(&warnings.text(files));
+    for test in tested {
+        if test.failure.is_none() && !test.needs_screen.is_empty() {
+            let label = if test.kind == "take" { format!("take {}", test.name) } else { format!("test \"{}\"", test.name) };
+            let count = if test.needs_screen.len() == 1 {
+                "1 step needs a screen".to_string()
+            } else {
+                format!("{} steps need a screen", test.needs_screen.len())
+            };
+            let steps: Vec<String> = test.needs_screen.iter().map(|item| format!("{}, line {}", item.step, item.line)).collect();
+            let _ = writeln!(out, "{label} passes; {count} ({})", steps.join("; "));
+        }
+    }
+    let read = if files.len() == 1 { "1 file".to_string() } else { format!("{} files", files.len()) };
+    let tests_all = tested.iter().filter(|test| test.kind != "take").count();
+    let tests_failed = tested.iter().filter(|test| test.kind != "take" && test.failure.is_some()).count();
+    let takes_all = tested.iter().filter(|test| test.kind == "take").count();
+    let takes_failed = tested.iter().filter(|test| test.kind == "take" && test.failure.is_some()).count();
+    let summary = match (tests_all, takes_all) {
+        (0, 0) => "and it has no test: write one for every story the Experience tells".to_string(),
+        (all, 0) => format!("and {}", count_kind(all, tests_failed, "test", "tests")),
+        (0, all) => format!("and {}", count_kind(all, takes_failed, "take", "takes")),
+        (tests, takes) => format!("{}, and {}", count_kind(tests, tests_failed, "test", "tests"), count_kind(takes, takes_failed, "take", "takes")),
+    };
+    let warned = warnings.count().map(|count| format!(" {count}")).unwrap_or_default();
+    let _ = writeln!(out, "{read} read; the program compiles, {summary}.{warned}");
+    out.push_str(&warnings.explain().unwrap_or_default());
+    if !media.is_empty() {
+        out.push_str(&format_media_summary(media));
+    }
+    out
+}
+
+fn count_kind(all: usize, failed: usize, one: &str, many: &str) -> String {
+    match (all, failed) {
+        (1, 0) => format!("its 1 {one} passes"),
+        (all, 0) => format!("its {all} {many} pass"),
+        (1, _) => format!("its 1 {one} fails"),
+        (all, 1) => format!("1 of its {all} {many} fails"),
+        (all, failed) => format!("{failed} of its {all} {many} fail"),
+    }
+}
+
+/// The JSON form: the fields of a compile with nothing refused, then the
+/// warnings and how many more were found, then `tests`, followed by a line
+/// break. A failure gives where it is written, what it expected as text,
+/// what was found as a list of lines, and its whole text.
+pub(crate) fn json(tested: &[Tested], warnings: &Warnings, media: &[MediaSummaryRow]) -> String {
+    let tests: Vec<String> = tested
+        .iter()
+        .map(|test| {
+            let failure = test.failure.as_ref().map_or_else(
+                || "null".to_string(),
+                |failure| {
+                    let found: Vec<String> = failure.found.iter().map(|line| json_string(line)).collect();
+                    format!(
+                        "{{{},\"expected\":{},\"found\":[{}],\"text\":{}}}",
+                        place(&failure.at),
+                        json_string(&failure.expected),
+                        found.join(","),
+                        json_string(&failure.to_string())
+                    )
+                },
+            );
+            let screen = if test.needs_screen.is_empty() {
+                String::new()
+            } else {
+                let items: Vec<String> = test
+                    .needs_screen
+                    .iter()
+                    .map(|item| format!("{{\"step\":{},\"line\":{}}}", json_string(item.step), item.line))
+                    .collect();
+                format!(",\"needs_screen\":[{}]", items.join(","))
+            };
+            let instances = if test.properties.is_empty() {
+                String::new()
+            } else {
+                let mut grouped: BTreeMap<(&str, &str), BTreeMap<&str, BTreeMap<&str, String>>> = BTreeMap::new();
+                for prop in &test.properties {
+                    if let Some(encoded) = json_value(&prop.value) {
+                        grouped
+                            .entry((prop.path.as_str(), prop.component.as_str()))
+                            .or_default()
+                            .entry(prop.object.as_str())
+                            .or_default()
+                            .insert(prop.key.as_str(), encoded);
+                    }
+                }
+                if grouped.is_empty() {
+                    String::new()
+                } else {
+                    let entries: Vec<String> = grouped
+                        .into_iter()
+                        .map(|((path, component), objects)| {
+                            let obj_fields: Vec<String> = objects
+                                .into_iter()
+                                .map(|(object, props)| {
+                                    let fields: Vec<String> = props
+                                        .into_iter()
+                                        .map(|(key, val)| format!("{}:{val}", json_string(key)))
+                                        .collect();
+                                    format!("{}:{{{}}}", json_string(object), fields.join(","))
+                                })
+                                .collect();
+                            format!(
+                                "{{\"path\":{},\"component\":{},\"objects\":{{{}}}}}",
+                                json_string(path),
+                                json_string(component),
+                                obj_fields.join(",")
+                            )
+                        })
+                        .collect();
+                    format!(",\"instances\":[{}]", entries.join(","))
+                }
+            };
+            format!("{{\"name\":{},\"kind\":{},\"failure\":{failure}{screen}{instances}}}", json_string(&test.name), json_string(test.kind))
+        })
+        .collect();
+    let media_field = if media.is_empty() {
+        String::new()
+    } else {
+        let rows: Vec<String> = media
+            .iter()
+            .map(|row| {
+                format!(
+                    "{{\"owner\":{},\"subject\":{},\"when\":{},\"pictures\":{}}}",
+                    json_string(&row.owner),
+                    json_string(&row.subject),
+                    json_string(row.when.word()),
+                    row.pictures
+                )
+            })
+            .collect();
+        format!(",\"media\":[{}]", rows.join(","))
+    };
+    format!(
+        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}}}\n",
+        json_string(warnings::FIELD),
+        warnings.json(),
+        json_string(warnings::MORE_FIELD),
+        warnings.more,
+        tests.join(",")
+    )
+}
+
+fn json_value(value: &TestedValue) -> Option<String> {
+    match value {
+        TestedValue::Number(n) => {
+            if n.is_finite() { Some(format!("{n}")) } else { None }
+        }
+        TestedValue::Bool(flag) => Some(if *flag { "true".to_owned() } else { "false".to_owned() }),
+        TestedValue::Text(text) => Some(json_string(text)),
+        TestedValue::Null => Some("null".to_owned()),
+    }
+}
+
+/// Where a step is written, as JSON fields: its file, its line and the
+/// line's text.
+fn place(at: &Written) -> String {
+    format!("\"file\":{},\"line\":{},\"source\":{}", json_string(&at.file), at.line, json_string(&at.source))
+}
+
+#[cfg(test)]
+mod tests {
+    use primer_compile::warnings::Warnings;
+    use primer_folder::{NeedsScreen, Tested};
+
+    use super::{json, text};
+
+    #[test]
+    fn screen_needed_steps_are_reported_in_text_and_json() {
+        let tested = vec![
+            Tested {
+                name: "departure".to_string(),
+                kind: "take",
+                file: "main.pr".to_string(),
+                failure: None,
+                needs_screen: vec![NeedsScreen { step: "swipe", line: 22 }],
+                properties: Vec::new(),
+            },
+            Tested {
+                name: "reads feed".to_string(),
+                kind: "component",
+                file: "main.test.pr".to_string(),
+                failure: None,
+                needs_screen: vec![
+                    NeedsScreen { step: "scroll", line: 10 },
+                    NeedsScreen { step: "flick", line: 12 },
+                ],
+                properties: Vec::new(),
+            },
+        ];
+        let out = text(&[("main.pr", "")], &tested, &Warnings::default(), &[]);
+        assert_eq!(
+            out,
+            "\
+take departure passes; 1 step needs a screen (swipe, line 22)
+test \"reads feed\" passes; 2 steps need a screen (scroll, line 10; flick, line 12)
+1 file read; the program compiles, its 1 test passes, and its 1 take passes.
+"
+        );
+        let j = json(&tested, &Warnings::default(), &[]);
+        assert!(j.contains("\"name\":\"departure\",\"kind\":\"take\",\"failure\":null,\"needs_screen\":[{\"step\":\"swipe\",\"line\":22}]"));
+        assert!(j.contains(
+            "\"name\":\"reads feed\",\"kind\":\"component\",\"failure\":null,\"needs_screen\":[{\"step\":\"scroll\",\"line\":10},{\"step\":\"flick\",\"line\":12}]"
+        ));
+    }
+}

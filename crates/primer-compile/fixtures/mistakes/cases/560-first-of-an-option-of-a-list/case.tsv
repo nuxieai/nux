@@ -1,0 +1,1 @@
+560	first-of-an-option-of-a-list	main	Clojure, JavaScript	The first plan the customer saw, read `first(plans_seen)` from a list that may be missing, as Clojure's `first` of `nil` is `nil`.	refused	optional.unguarded	47:29	47:39

@@ -1,0 +1,9 @@
+component Welcome
+  props
+    close: action
+
+  view
+    column
+      text "Good to see you again." id="title"
+      button id="close" press=close
+        text "Close"

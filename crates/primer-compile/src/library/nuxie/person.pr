@@ -1,0 +1,10 @@
+resource server last_seen: option<moment>
+derive away = match last_seen { case some(last_seen) => since(last_seen), case none => 0s }
+source server customer()
+source server access(name: string): boolean
+source server count(event: string, within: option<duration>): number
+source server sum(event: string, property: string, within: option<duration>): number
+source server last(event: string): option<moment>
+send server track(name: string, props?)
+send server update_customer(attributes)
+send server unset_customer(names: string[])

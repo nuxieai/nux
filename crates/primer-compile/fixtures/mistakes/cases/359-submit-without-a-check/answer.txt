@@ -1,0 +1,12 @@
+== 359 submit-without-a-check (main.pr)
+
+main.pr:139:5 submit.unchecked
+  139 |     submit(feedback)
+      |     ^^^^^^^^^^^^^^^^
+  `Feedback` has rules, and `submit(feedback)` is not beneath a check of `feedback` in this action. Write `if valid(feedback)` on the line above, with `submit(feedback)` indented beneath it.
+  fix: Write `if valid(answers)` on the line above, with `submit(answers)` indented beneath it.
+
+submit.unchecked: A value of a shape with rules is submitted beneath `if valid(` the same value `)`, in the same action.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain submit.unchecked` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 244 setinterval (main.pr)
+
+main.pr:88:5 foreign.set_interval
+  88 |     setInterval(end_offer, 1h)
+     |     ^^^^^^^^^^^
+  Nux has no `setInterval`; an action that runs again and again is run by a task with `every`
+  fix: `task tick  when running` with `every(1m, end_offer)` beneath it.
+
+foreign.set_interval: An action that runs again and again is run by a task with `every`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.set_interval` shows a program refused with that id and the same program corrected.

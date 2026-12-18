@@ -1,0 +1,16 @@
+shape Streak
+  days: number
+
+source server streak(): Streak
+
+component Done
+  props
+    close: action
+
+  resource days = streak()
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

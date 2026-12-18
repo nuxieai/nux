@@ -1,0 +1,18 @@
+== 697 border-width-sides-in-frame (done.pr)
+
+done.pr:2:21 style.value
+  2 |   from border-width="1 2"
+    |                     ^^^^^
+  `border-width` in a frame keys one value across all four sides, and this has 2 parts: key each side instead, as `border-top-width=2`
+  fix: Write a value the property takes: `24` for `24px`, 0 or more for a size, a color as a token of the theme in quotes or `#` and hex digits, or one of the property's words in quotes.
+
+done.pr:3:19 style.value
+  3 |   to border-width="2 4"
+    |                   ^^^^^
+  `border-width` in a frame keys one value across all four sides, and this has 2 parts: key each side instead, as `border-top-width=2`
+  fix: Write a value the property takes: `24` for `24px`, 0 or more for a size, a color as a token of the theme in quotes or `#` and hex digits, or one of the property's words in quotes.
+
+style.value: Each style property takes its own kind of value. A number is bare: points such as `24`, a weight such as `700`; so is a hex color. Anything else is quoted: a percent, a length in `rem`, `env()` or `calc()`, such as `"50%"`, a token of the `theme`, `"ink"`, one of its words, `"center"`, or several parts, `padding="24 16"`. A size is at least 0; a margin and `letter-spacing` go below it.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain style.value` shows a program refused with that id and the same program corrected.

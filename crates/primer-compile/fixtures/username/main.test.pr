@@ -1,0 +1,118 @@
+test "two names fast are one question"
+  event signup_started
+  type "name" "ada"
+  type "name" "bea"
+  expect missing "checking"
+  clock +300ms
+  expect text "checking" == "Checking."
+  check_username answers taken=true
+  expect text "name" == "bea"
+  expect text "taken" == "That name is taken."
+  expect missing "checking"
+
+test "an old answer cannot say free"
+  event signup_started
+  type "name" "ada"
+  clock +300ms
+  type "name" "bea"
+  check_username answers taken=false
+  expect missing "free"
+  clock +300ms
+  expect text "checking" == "Checking."
+  check_username answers taken=false
+  expect text "free" == "That name is free."
+
+test "a changed name asks again"
+  event signup_started
+  expect missing "checking"
+  expect missing "taken"
+  expect missing "free"
+  expect missing "problem"
+  type "name" "ada"
+  clock +300ms
+  expect text "checking" == "Checking."
+  expect missing "free"
+  check_username answers taken=true
+  expect text "taken" == "That name is taken."
+  expect missing "checking"
+  type "name" "bea"
+  clock +300ms
+  expect text "checking" == "Checking."
+  expect missing "taken"
+  check_username answers taken=false
+  expect text "free" == "That name is free."
+  expect missing "checking"
+
+test "an older answer arriving late is dropped"
+  event signup_started
+  type "name" "ada"
+  clock +300ms
+  type "name" "bea"
+  clock +300ms
+  check_username answers taken=true
+  expect state taken == false
+  expect text "checking" == "Checking."
+  expect missing "taken"
+  check_username answers taken=false
+  expect text "free" == "That name is free."
+  expect missing "checking"
+
+test "a failed ask keeps the earlier answer"
+  event signup_started
+  type "name" "ada"
+  clock +300ms
+  check_username answers taken=true
+  type "name" "bea"
+  clock +300ms
+  check_username fails
+  expect text "problem" == "We could not check the name."
+  expect missing "checking"
+  expect missing "taken"
+  expect state taken == true
+
+test "refresh asks again"
+  event signup_started
+  type "name" "ada"
+  clock +300ms
+  check_username answers taken=false
+  expect text "free" == "That name is free."
+  tap "again"
+  expect text "checking" == "Checking."
+  expect text "free" == "That name is free."
+  check_username answers taken=true
+  expect text "taken" == "That name is taken."
+  expect missing "checking"
+
+test "offline the check fails, and asks again once back"
+  event signup_started
+  offline
+  type "name" "ada"
+  clock +300ms
+  expect text "problem" == "We could not check the name."
+  expect missing "checking"
+  online
+  tap "again"
+  expect missing "problem"
+  expect text "checking" == "Checking."
+  check_username answers taken=false
+  expect text "free" == "That name is free."
+
+test "the resource says what it holds"
+  event signup_started
+  expect state not pending(check)
+  type "name" "ada"
+  clock +300ms
+  expect state pending(check)
+  expect state not current(check)
+  expect state check.taken == false
+  check_username answers taken=true
+  expect state not pending(check)
+  expect state current(check)
+  expect state check.taken == true
+  type "name" "bea"
+  clock +300ms
+  expect state not current(check)
+  check_username fails
+  expect state failed(check)
+  expect state not pending(check)
+  expect state check.taken == true

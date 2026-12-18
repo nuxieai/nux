@@ -1,0 +1,20 @@
+== 381 theme-color-in-a-bracketed-value (paywall.pr)
+
+paywall.pr:97:132 value.unquoted
+  97 |                 text (liked ? "Saved" : "Save for later") font-size="0.82rem" font-weight=500 line-height="1.18rem" color=(liked ? rose : quiet)
+     |                                                                                                                                    ^^^^
+  `color` takes this value in quotes, and `rose` is written bare
+  write: text (liked ? "Saved" : "Save for later") font-size="0.82rem" font-weight=500 line-height="1.18rem" color=(liked ? "rose" : quiet)
+  fix: Write `color="rose"`.
+
+paywall.pr:97:139 value.unquoted
+  97 |                 text (liked ? "Saved" : "Save for later") font-size="0.82rem" font-weight=500 line-height="1.18rem" color=(liked ? rose : quiet)
+     |                                                                                                                                           ^^^^^
+  `color` takes this value in quotes, and `quiet` is written bare
+  write: text (liked ? "Saved" : "Save for later") font-size="0.82rem" font-weight=500 line-height="1.18rem" color=(liked ? rose : "quiet")
+  fix: Write `color="quiet"`.
+
+value.unquoted: A word a place takes as text is written in quotes, `"annual"`, in a value, an attribute, a style, a rule, a test and a failure's code: a bare word is a name. So is a look's unit or function, `"100%"`, `"1.5rem"`, and a token's `"light-dark(#fff, #000)"`.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain value.unquoted` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,23 @@
+use Welcome from "welcome"
+
+routes nav
+  welcome "/"
+
+event client signed_up(plan: string, seats: number, referrer: option<string>)
+
+component Values
+  state chosen = ""
+
+  on signed_up
+    begin
+
+  action begin(plan: string)
+    chosen = plan
+    nav = push(nav, path("welcome"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Welcome(close=close)  presentation="sheet" swipe="close"

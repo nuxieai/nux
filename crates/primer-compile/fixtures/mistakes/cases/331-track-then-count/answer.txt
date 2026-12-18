@@ -1,0 +1,12 @@
+== 331 track-then-count (main.pr)
+
+main.pr:129:8 count.after_track
+  129 |     if shown < 3
+      |        ^^^^^
+  `show_offer` reads `shown` after `track("offer_shown")`; `shown` is `count("offer_shown")` from before the action ran, so it does not hold that track
+  fix: Read it first, then track: `if shown < 3`, with `track("offer_shown")` beneath it.
+
+count.after_track: A count read in the root holds the number from before the action ran, so a `track` written earlier in the same action is not in it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain count.after_track` shows a program refused with that id and the same program corrected.

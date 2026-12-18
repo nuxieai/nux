@@ -1,0 +1,1 @@
+359	submit-without-a-check	main	HTML, React	The reason the person declined sent as the offer closes, with no check of its rules, as an HTML form's submit sends what it holds.	refused	submit.unchecked	139:5	139:21

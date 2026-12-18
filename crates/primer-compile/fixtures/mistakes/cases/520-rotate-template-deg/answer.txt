@@ -1,0 +1,12 @@
+== 520 rotate-template-deg (done.pr)
+
+done.pr:9:48 style.value
+  9 |       text "Welcome to Stillwater Pro." rotate=`${tilt}deg`
+    |                                                ^^^^^^^^^^^^
+  `rotate` takes an angle: a number of degrees, such as `-30`, or quoted with its unit, such as `"-30deg"` or `"0.25turn"`, and this is a `string`: a turn worked out as the view runs is a number of degrees, as `rotate=(tilt * 2)`
+  fix: Write a value the property takes: `24` for `24px`, 0 or more for a size, a color as a token of the theme in quotes or `#` and hex digits, or one of the property's words in quotes.
+
+style.value: Each style property takes its own kind of value. A number is bare: points such as `24`, a weight such as `700`; so is a hex color. Anything else is quoted: a percent, a length in `rem`, `env()` or `calc()`, such as `"50%"`, a token of the `theme`, `"ink"`, one of its words, `"center"`, or several parts, `padding="24 16"`. A size is at least 0; a margin and `letter-spacing` go below it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.value` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+820	white-space-bare-nowrap	done	CSS	Writing `white-space=nowrap` bare on a `text`, as CSS leaves keywords unquoted.	refused	value.unquoted	7:53	7:59

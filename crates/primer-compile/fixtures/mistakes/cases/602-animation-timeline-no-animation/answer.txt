@@ -1,0 +1,12 @@
+== 602 animation-timeline-no-animation (paywall.pr)
+
+paywall.pr:69:26 animation-timeline.no_animation
+  69 |           box class=Mark animation-timeline="--plans"
+     |                          ^^^^^^^^^^^^^^^^^^
+  this element plays no animation: `animation-timeline=` drives the element's own `animation=` from a scroll or drag timeline
+  fix: Add `animation=` naming the `keyframes` block to drive, or remove `animation-timeline=`.
+
+animation-timeline.no_animation: `animation-timeline=` drives an element's `animation=` from a scroll or drag timeline, so it goes beside `animation=`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animation-timeline.no_animation` shows a program refused with that id and the same program corrected.

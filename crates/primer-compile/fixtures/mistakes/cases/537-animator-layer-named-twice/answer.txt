@@ -1,0 +1,13 @@
+== 537 animator-layer-named-twice (done.pr)
+
+done.pr:20:11 animator.name_twice
+  20 |     layer main
+     |           ^^^^
+  `main` names another `layer` of this `animator`: each has a name of its own
+  fix: Rename one of the two.
+  done.pr:16:11 the first `main` is here
+
+animator.name_twice: Each layer of an `animator` has a name of its own, and so does each state of a layer: a `to` line names the state it moves to.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animator.name_twice` shows a program refused with that id and the same program corrected.

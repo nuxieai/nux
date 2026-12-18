@@ -1,0 +1,1 @@
+418	match-on-enum	main	Swift, Rust, Kotlin	The product to buy chosen by the plan with a `match` on the plan, a case for each of its values, as a Swift `switch` or a Rust `match` chooses by an enum.	refused	match.subject	40:11	40:15

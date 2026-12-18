@@ -1,0 +1,13 @@
+keyframes glow
+  0% fill=#16a34a
+  100% fill=#14532d
+
+component Done
+  props
+    close: action
+
+  view
+    column animation="glow 1s infinite alternate"
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

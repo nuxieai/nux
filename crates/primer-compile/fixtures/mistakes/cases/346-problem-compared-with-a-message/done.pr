@@ -1,0 +1,20 @@
+shape Signup
+  email: string  required  format="email"
+
+component Done
+  props
+    close: action
+
+  state signup: Signup = Signup(email="")
+
+  action keep(text: string)
+    signup = Signup(email=text)
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      input id="email" value=signup.email change=keep label="Email" type="email"
+      if problem(signup.email) == some("invalid_string")
+        text "That email does not look right." id="email_problem"
+      button id="close" press=close disabled=(not valid(signup))
+        text "Start listening"

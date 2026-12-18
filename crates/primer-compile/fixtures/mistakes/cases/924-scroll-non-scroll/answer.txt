@@ -1,0 +1,13 @@
+== 924 scroll-non-scroll (main.pr)
+
+main.pr:172:10 step.scroll_target
+  172 |   scroll "buy" by 0 -200
+      |          ^^^^^
+  `buy` is a `button`, not a `scroll`
+  fix: Target a `scroll` element's `id`, or change the element's tag to `scroll`.
+  paywall.pr:78:13 `buy` is written here
+
+step.scroll_target: `scroll "<id>" by <x> <y>` scrolls a `scroll` element.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain step.scroll_target` shows a program refused with that id and the same program corrected.

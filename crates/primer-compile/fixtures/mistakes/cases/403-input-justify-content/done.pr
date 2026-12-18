@@ -1,0 +1,15 @@
+component Done
+  props
+    close: action
+
+  state name = ""
+
+  action keep(text: string)
+    name = text
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      input id="name" value=name change=keep label="Your name" height=44 justify-content="center"
+      button id="close" press=close
+        text "Start listening"

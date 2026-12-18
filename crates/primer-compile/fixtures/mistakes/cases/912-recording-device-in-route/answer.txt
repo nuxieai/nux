@@ -1,0 +1,12 @@
+== 912 recording-device-in-route (done.pr)
+
+done.pr:21:7 recording.ships
+  21 |       recording-device id="phone" take=departure
+     |       ^^^^^^^^^^^^^^^^
+  `Done` is presented by a route of the Experience and writes `recording-device`; a recording never ships
+  fix: Remove `recording-device` from `Done`, or move the recording into its own component that no route presents.
+
+recording.ships: A recording never ships with the Experience: the root component, any route-presented component, and any shipped component cannot write `nux/recording` tags.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain recording.ships` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 196 input-without-change (done.pr)
+
+done.pr:13:7 input.change
+  13 |       input id="email" value=email label="Email"
+     |       ^^^^^
+  this `input` has no `change=`: what the person types reaches no state
+  fix: Give it `change=` with an action whose last value is a `string`, and write that value to the state `value=` reads: `change=rename`, with `action rename(text: string)` and `name = text` beneath it.
+
+input.change: An `input` runs its `change=` action on every edit, with the text now in it. That action is how typed text reaches a state.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain input.change` shows a program refused with that id and the same program corrected.

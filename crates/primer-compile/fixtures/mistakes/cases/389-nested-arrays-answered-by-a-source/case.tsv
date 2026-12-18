@@ -1,0 +1,1 @@
+389	nested-arrays-answered-by-a-source	main	JavaScript, Python	A layout the app answers as arrays inside arrays in a shape, as deep as a value may be, as a JSON response nests.	refused	limit.type_nesting	31:3	31:30

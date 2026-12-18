@@ -1,0 +1,12 @@
+== 748 media-send-as-resource (main.pr)
+
+main.pr:45:19 send.read
+  45 |   resource made = sticker(wish=wish)
+     |                   ^^^^^^^^^^^^^^^^^^
+  `sticker` is a send with an answer type, which makes something happen, and a `resource` asks a `source`, which answers without changing anything
+  fix: Declare what the resource asks with `source` in place of `send`, or send it into a mutation from an action.
+
+send.read: A `resource` asks a `source`, which answers without changing anything, and asks again each time an argument changes. A `send` makes something happen, so no resource asks one: an action sends it into a mutation.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain send.read` shows a program refused with that id and the same program corrected.

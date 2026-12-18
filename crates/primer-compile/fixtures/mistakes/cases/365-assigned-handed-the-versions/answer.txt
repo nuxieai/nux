@@ -1,0 +1,12 @@
+== 365 assigned-handed-the-versions (main.pr)
+
+main.pr:36:21 call.arguments
+  36 |   derive headline = assigned("headline", Headline, fallback="calm")
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `assigned` takes the experiment's name, with optional `split=` and `holdout=`. Say the versions where the answer is read, `resource headline: enum<"calm", "sleep"> = assigned("headline")`, or `option<enum<"calm", "sleep">>` with `holdout=`.
+  fix: Ask it from a resource of the root, `resource headline: enum<"calm", "sleep"> = assigned("headline")`, and read the resource here.
+
+call.arguments: A call, and a row of the stack, hand over exactly what is declared: values in order, then each other by its name, each once, with none that is needed left out.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain call.arguments` shows a program refused with that id and the same program corrected.

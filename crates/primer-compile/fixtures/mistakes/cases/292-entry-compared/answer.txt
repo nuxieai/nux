@@ -1,0 +1,12 @@
+== 292 entry-compared (main.pr)
+
+main.pr:145:63 entry.compared
+  145 |         Offer(product=offer_product, busy=pending(bought) and e == top(nav), buy=buy_offer, close=decline)  presentation="sheet" swipe="close"
+      |                                                               ^^^^^^^^^^^^^
+  An entry is not compared with another: compare what identifies it.
+  fix: Compare ids or names: `e.id == other.id`.
+
+entry.compared: An entry is not compared with another: compare what identifies it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain entry.compared` shows a program refused with that id and the same program corrected.

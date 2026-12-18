@@ -1,0 +1,12 @@
+== 326 placeholder-font-size (done.pr)
+
+done.pr:16:11 placeholder.property
+  16 |           font-size=13
+     |           ^^^^^^^^^
+  `font-size` is not given in a `::placeholder` block: it takes only `color`
+  fix: Keep `color` in the block, and write the font and size on the `input`.
+
+placeholder.property: A `::placeholder` block takes only `color`; the placeholder's font, size and weight are the field's.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain placeholder.property` shows a program refused with that id and the same program corrected.

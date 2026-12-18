@@ -1,0 +1,8 @@
+use picture, Picture from "nuxie/media"
+
+shape StillSettings
+  aspect_ratio: string
+
+source server hero(topic: string): Picture
+  let still = picture(model="xai/grok-imagine-image-2.0", prompt=`${topic}, crisp morning mist, soft natural light`, settings=StillSettings(aspect_ratio="16:9"))
+  still

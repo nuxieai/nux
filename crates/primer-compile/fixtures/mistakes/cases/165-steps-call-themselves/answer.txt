@@ -1,0 +1,12 @@
+== 165 steps-call-themselves (done.pr)
+
+done.pr:2:3 steps.cycle
+  2 |   sync_library(page=page + 1)
+    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `sync_library`'s steps call `sync_library` again, and a send's steps never reach it again
+  fix: Call a send whose steps do not lead back to this one, or do the work in place.
+
+steps.cycle: A send's steps never reach the same send again, directly or through the steps of the sends they call.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain steps.cycle` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 636 assigned-split-not-hundred (main.pr)
+
+main.pr:37:73 assigned.split
+  37 |   resource headline: enum<"calm", "sleep"> = assigned("headline", split="60 30")
+     |                                                                         ^^^^^^^
+  `split="60 30"` totals 90, not 100: the shares across the versions must total 100
+  fix: Write one positive whole number per version in enum order so `split=` and `holdout=` total 100, such as `split="80 20"` or `split="72 18", holdout=10`, or omit `split=` to share evenly.
+
+assigned.split: `split=` lists one positive whole number for each version of the enum, separated by spaces; together with `holdout=`, the numbers total 100.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain assigned.split` shows a program refused with that id and the same program corrected.

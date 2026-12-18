@@ -1,0 +1,12 @@
+test "first open shows the welcome"
+  event app_opened
+  expect route welcome
+
+test "the push opens the offer"
+  event offer_push_opened
+  expect route offer
+
+test "a second way in starts nothing while an Experience is live"
+  event app_opened
+  event offer_push_opened
+  expect route welcome

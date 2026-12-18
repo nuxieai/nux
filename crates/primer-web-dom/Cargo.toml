@@ -1,0 +1,19 @@
+[package]
+name = "primer-web-dom"
+version = "0.11.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+primer-plan = { path = "../primer-plan" }
+
+[dev-dependencies]
+primer-compile = { path = "../primer-compile" }
+
+[package.metadata.bazel.run.example.emit_fixtures]
+outputs = [{ argument = 0, directory = true }]
+
+[package.metadata.bazel]
+test-compile-memory-gib = 2

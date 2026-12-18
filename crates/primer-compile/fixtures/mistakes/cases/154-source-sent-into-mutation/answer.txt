@@ -1,0 +1,12 @@
+== 154 source-sent-into-mutation (main.pr)
+
+main.pr:66:18 source.sent
+  66 |     send seats = seats_left(plan=picked)
+     |                  ^^^^^^^^^^^^^^^^^^^^^^^
+  `seats_left` is a `source`, which a `resource` of the root asks and asks again as what it reads changes; no line sends it
+  fix: Ask the source with `resource name = source(…)` in the root and read the resource, or declare what makes something happen with `send`.
+
+source.sent: A `source` is read, never sent: a `resource` of the root asks it, `resource taken = check(name=name)`, and reads as its latest answer. What is sent into a mutation, or made on a line, is a `send`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain source.sent` shows a program refused with that id and the same program corrected.

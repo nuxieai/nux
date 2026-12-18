@@ -1,0 +1,53 @@
+use create_contact, post_message, Contact from "crm"
+
+routes nav
+  demo "/"
+
+event client offer_requested()
+
+send server book_call(email: string): Contact
+  let contact = create_contact(email=email, source="coach_offer")
+  post_message(channel="#sales", text=`New coach call: ${contact.id}`)
+  contact
+
+component Offer
+  on offer_requested
+    begin
+
+  mutation booked: Contact
+
+  action begin
+    nav = push(nav, path("demo"))
+
+  action book
+    if not pending(booked)
+      send booked = book_call(email="ana@example.com")
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Demo(busy=pending(booked), booked=booked != none, failed=failed(booked), book=book, close=close)  presentation="sheet" swipe="close"
+
+component Demo
+  props
+    busy: boolean
+    booked: boolean
+    failed: boolean
+    book: action
+    close: action
+
+  view
+    column
+      text "Talk to a coach" id="title"
+      if busy
+        text "Booking your call." id="busy"
+      if booked
+        text "Booked. Sales will be in touch." id="booked"
+      if failed
+        text "We could not book the call. Try again in a moment." id="error"
+      button id="book" press=book
+        text "Book a call"
+      button id="close" press=close
+        text "Not now"

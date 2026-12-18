@@ -1,0 +1,1 @@
+438	stack-else-row	main	Swift, JavaScript	The last page of the stack shown beneath an `else` after the page lines, in place of its own `if e.name == "done"`, as an `if` chain ends with a branch for whatever is left.	refused	stack.row	151:7	152:27

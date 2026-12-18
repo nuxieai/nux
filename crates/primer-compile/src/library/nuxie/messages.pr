@@ -1,0 +1,3 @@
+send server push(template: string, data?)
+send server email(template: string, data?)
+send server sms(template: string, data?)

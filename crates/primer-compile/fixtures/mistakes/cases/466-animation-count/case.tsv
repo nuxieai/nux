@@ -1,0 +1,1 @@
+466	animation-count	done	CSS	The welcome line breathes three times, `animation="breathe 1.6s ease-in-out 3"`, as `animation-iteration-count` writes a count.	refused	animation.count	10:77	10:78

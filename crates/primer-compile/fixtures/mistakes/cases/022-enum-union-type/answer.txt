@@ -1,0 +1,12 @@
+== 022 enum-union-type (main.pr)
+
+main.pr:21:3 foreign.type_keyword
+  21 |   type Headline = "calm" | "sleep"
+     |   ^^^^
+  Nux has no `type` declaration; a set of text values is written where it is used, inside `enum<` and `>`, and a record of named fields is a `shape`
+  fix: Write `enum<"calm", "sleep">` as the type of each place that holds one of these values, and remove this line.
+
+foreign.type_keyword: A set of text values is written where it is used, `enum<"low", "high">`, and a record of named fields is a `shape`; no type is declared as another's name.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.type_keyword` shows a program refused with that id and the same program corrected.

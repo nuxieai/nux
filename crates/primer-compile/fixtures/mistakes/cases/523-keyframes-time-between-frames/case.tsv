@@ -1,0 +1,1 @@
+523	keyframes-time-between-frames	done	CSS	The welcome line wobbles at 12 drawings a second, its middle frame at `100ms`, as CSS keys a timeline at any millisecond.	compiles

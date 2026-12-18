@@ -1,0 +1,1 @@
+553	gradient-fades-to-transparent	done	CSS	The done page fades from the theme's mint to nothing, written `linear-gradient(180deg, #2f7d63, transparent)`, as CSS names a clear color.	refused	style.gradient	6:169	6:180

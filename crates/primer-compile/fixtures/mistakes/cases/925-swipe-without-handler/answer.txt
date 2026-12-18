@@ -1,0 +1,13 @@
+== 925 swipe-without-handler (main.pr)
+
+main.pr:172:9 step.swipe_target
+  172 |   swipe "buy" right
+      |         ^^^^^
+  `buy` has no `swiperight=`, so swiping it right runs nothing
+  fix: Add `swiperight=<action>` to `buy` or remove this swipe step.
+  paywall.pr:78:13 `buy` is written here
+
+step.swipe_target: `swipe "<id>" right` runs that element's `swiperight=`, and `swipe "<id>" left` runs its `swipeleft=`; the named element must have that handler.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain step.swipe_target` shows a program refused with that id and the same program corrected.

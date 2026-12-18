@@ -1,0 +1,1 @@
+222	use-from-test-file	main	JavaScript, Python	The root brings in a helper kept in the test file, as a module imports a fixture from a spec file.	refused	use.test_file	8:26	8:37

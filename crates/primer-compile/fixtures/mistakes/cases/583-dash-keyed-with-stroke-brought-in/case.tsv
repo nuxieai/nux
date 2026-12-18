@@ -1,0 +1,1 @@
+583	dash-keyed-with-stroke-brought-in	done	CSS	A check mark on the done page that draws itself, its stroke keyed in from `stroke="none"` in the same block as `stroke-dashoffset`, so nothing shows before it draws, as a CSS animation hides a line before drawing it.	refused	keyframes.dash_stroke_keyed	12:108	12:129

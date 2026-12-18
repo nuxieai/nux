@@ -1,0 +1,18 @@
+component Page
+  props
+    close: action
+
+  state name = ""
+  state secret = ""
+
+  action rename(text: string)
+    name = text
+
+  action hide(text: string)
+    secret = text
+
+  view
+    column
+      input id="name" value=name change=rename label="Username"
+      input id="secret" value=secret change=hide label="Password" type="password"
+      input id="plain" value=name change=rename label="Plain"

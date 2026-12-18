@@ -1,0 +1,1 @@
+758	take-declared-twice	main	Nux	Two takes in `main.pr` given the same name `departure`.	refused	name.declared_twice	168:6	168:15

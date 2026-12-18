@@ -1,0 +1,1 @@
+fn price(code: string): number  from server

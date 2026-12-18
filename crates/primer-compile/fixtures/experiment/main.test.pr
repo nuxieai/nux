@@ -1,0 +1,28 @@
+test "the first version shows before the server answers"
+  event onboarding_completed
+  expect route welcome
+  expect text "title" == "Ten quiet minutes, every day."
+  expect state pending(headline)
+  expect not sent exposed
+  assigned answers "calm"
+  expect sent exposed name="headline"
+
+test "the version the server assigned shows once it answers"
+  event onboarding_completed
+  assigned answers "sleep"
+  expect text "title" == "Fall asleep in ten minutes."
+  expect state not failed(headline)
+
+test "an answer that is no version shows the first, and the read failed"
+  event onboarding_completed
+  assigned answers "loud"
+  expect text "title" == "Ten quiet minutes, every day."
+  expect state failed(headline)
+
+test "a version assigned before she arrives shows from the first screen"
+  given headline = "sleep"
+  event onboarding_completed
+  expect route welcome
+  expect text "title" == "Fall asleep in ten minutes."
+  expect state not pending(headline)
+  expect sent exposed name="headline"

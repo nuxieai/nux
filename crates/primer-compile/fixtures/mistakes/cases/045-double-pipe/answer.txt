@@ -1,0 +1,12 @@
+== 045 double-pipe (main.pr)
+
+main.pr:51:31 foreign.double_pipe
+  51 |       if annual_product.owned || monthly_product.owned
+     |                               ^^
+  Nux has no `||`; `or` joins two conditions, and a `match` gives a value for when one is `none`
+  fix: Where `||` joins two conditions, write `or` in its place: `if closed or done`. Where it gives a value to use when the first is `none`, take it apart with `match`: `match name { case some(written) => written, case none => "Guest" }`.
+
+foreign.double_pipe: Two conditions are joined with the words `and` and `or`, and `or` binds looser than `and`. A value to use when another is `none` is given in a `match`'s `case none`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.double_pipe` shows a program refused with that id and the same program corrected.

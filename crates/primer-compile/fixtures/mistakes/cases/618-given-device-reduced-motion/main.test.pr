@@ -1,0 +1,30 @@
+test "the offer waits for her to come back"
+  given who.plan = "free"
+  given pro = false
+  given headline = "calm"
+  given annual_product.id = "stillwater.pro.yearly"
+  given monthly_product.id = "stillwater.pro.monthly"
+  given offer_product.id = "stillwater.pro.yearly.offer"
+  clock to 09:00
+  event onboarding_completed
+  expect text "title" == "Ten quiet minutes,\nevery day."
+  tap "close"
+  app closes
+  clock to 18:00
+  expect route none
+  expect held server
+  clock to 20:00
+  app opens
+  expect route offer
+  expect text "buy" == "Claim the offer"
+
+test "with reduced motion the paywall still opens"
+  given who.plan = "free"
+  given pro = false
+  given headline = "calm"
+  given annual_product.id = "stillwater.pro.yearly"
+  given monthly_product.id = "stillwater.pro.monthly"
+  given offer_product.id = "stillwater.pro.yearly.offer"
+  given device.prefersReducedMotion = true
+  event onboarding_completed
+  expect route paywall

@@ -1,0 +1,9 @@
+component Done
+  props
+    close: action
+
+  view
+    VStack {
+      Text("Welcome to Stillwater Pro.")
+      Button("Start listening") { close() }
+    }

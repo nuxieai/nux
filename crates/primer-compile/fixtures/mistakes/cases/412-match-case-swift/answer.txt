@@ -1,0 +1,12 @@
+== 412 match-case-swift (main.pr)
+
+main.pr:74:15 match.subject
+  74 |         match bought.status
+     |               ^^^^^^^^^^^^^
+  a `match` takes a value that may be `none`, and `bought.status` is an `enum<"completed", "canceled", "failed", "pending">`
+  fix: Write `if bought.status == "completed"` in place of `match bought.status`, `else if bought.status == "failed"` in place of the next case, an `else if` for each case after it but the last, and `else` in place of the last, each with its lines beneath it.
+
+match.subject: A `match` takes apart a value that may be missing: its subject is an `option<T>`, with `case some(v)` and `case none`. To choose by a value, compare it: `if plan == "annual"` and `else if` in an action or a view, `plan == "annual" ? annual_product : monthly_product` inside a value, and beneath the root's `for` over the stack, a line `if e.name == "paywall"` for each page.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain match.subject` shows a program refused with that id and the same program corrected.

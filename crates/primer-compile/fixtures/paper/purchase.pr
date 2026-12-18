@@ -1,0 +1,53 @@
+routes nav
+  paywall "/"
+  done "/done"
+
+event client purchase_opened()
+
+shape Bought
+  status: enum<"completed", "failed", "canceled">
+
+send client purchase(plan: string): Bought
+
+component Purchase
+  state declined = false
+  derive busy = pending(bought)
+
+  mutation bought: Bought  then landed
+
+  on purchase_opened
+    open
+
+  action open
+    nav = push(nav, path("paywall"))
+
+  action landed
+    match bought
+      case some(bought)
+        if bought.status == "completed"
+          nav = replace(nav, path("done"))
+        else if bought.status == "failed"
+          declined = true
+      case none
+
+  action buy
+    declined = false
+    send bought = purchase("pro")
+
+  action finish
+    nav = empty(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(buy=buy)  presentation="sheet" swipe=none
+      if e.name == "done"
+        Done(finish=finish)
+
+component Paywall
+  props
+    buy: action
+
+component Done
+  props
+    finish: action

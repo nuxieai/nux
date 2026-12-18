@@ -1,0 +1,1 @@
+396	query-name-bare	main	JavaScript	The friend code an opened link carries, its name written bare, as a query parameter is read as a property, `params.code`.	refused	query.name	68:40	68:44

@@ -1,0 +1,13 @@
+== 261 server-event-reads-owns (main.pr)
+
+main.pr:68:12 event.reads_device
+  68 |     if not annual_product.owned
+     |            ^^^^^^^^^^^^^^^^^^^^
+  the server runs this when `win_back_sent` arrives, and is never told `annual_product`, which only her device knows: set a state here, and read `annual_product` in the action a task runs `when` that state `and here`, or in an action an `event client` starts
+  fix: Set a state in the action, and read it where her device runs: `asked = true` in the action, `task check  when asked and here` with `change(open)`, and `if not pro.owned` in `open`.
+  main.pr:53:5 `win_back` is run on the server when `win_back_sent` arrives
+
+event.reads_device: An event the server receives is run on the server, and the server is never told what only her device knows: a `resource client`, such as `device`, or a read of a `source client`, such as `product`. What its `on` line runs reads none of these.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain event.reads_device` shows a program refused with that id and the same program corrected.

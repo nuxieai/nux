@@ -1,0 +1,1 @@
+185	picture-by-a-name	paywall	SwiftUI, React Native	The paywall's mark by a name, as `Image("mark")` or `<Image source={mark}>` names a picture.	refused	image.source	69:17	69:21

@@ -1,0 +1,12 @@
+== 299 entry-from-a-host (main.pr)
+
+main.pr:22:17 entry.value
+  22 |   resource who: Customer = customer()
+     |                 ^^^^^^^^
+  An entry is read by its `id`, `name` and `params`, and handed on as an `Entry`. It is not joined into text, saved or sent.
+  fix: Hand the value the host needs: `e.name`, `e.params.id`.
+
+entry.value: An entry is read by its `id`, `name` and `params`, and handed on as an `Entry`. It is not joined into text, saved or sent.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain entry.value` shows a program refused with that id and the same program corrected.

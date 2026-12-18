@@ -1,0 +1,1 @@
+336	read-without-its-type	main	TypeScript, Python	A read of the app's own source that does not say what it answers, as an untyped fetch takes whatever comes back.	refused	resource.shape_missing	25:12	25:19

@@ -1,0 +1,12 @@
+== 029 type-swift-array (paywall.pr)
+
+paywall.pr:64:12 foreign.bracketed_type
+  64 |     plans: [Choice]
+     |            ^
+  Nux has no `[` around a type; a list's type is the type it holds followed by `[]`
+  fix: Write `Choice[]`.
+
+foreign.bracketed_type: A list's type is the type of what it holds followed by `[]`, as `string[]` or `Product[]`; no brackets go around a type.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.bracketed_type` shows a program refused with that id and the same program corrected.

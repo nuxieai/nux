@@ -1,0 +1,12 @@
+== 174 em-units (paywall.pr)
+
+paywall.pr:28:39 number.into_word
+  28 |   margin-top=28 color="ink" font-size=2em font-weight=700 line-height="2.24rem" letter-spacing=-0.4
+     |                                       ^^^
+  `2em` is not a length here: a length is a number of points, `24`, or a number of the person's text size in quotes, `"2rem"`
+  fix: Put a space between the number and the word, write the unit of time it means, or write a length as a bare number of points or, in quotes, in `rem`.
+
+number.into_word: A number stands apart from the words around it. Only a unit of time is written straight after one, `14d`, and, in quotes, `rem` after a length that follows the person's text size, `"1.5rem"`. A length in points is a bare number: `24`, not `24px`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain number.into_word` shows a program refused with that id and the same program corrected.

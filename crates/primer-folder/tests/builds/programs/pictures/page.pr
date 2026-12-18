@@ -1,0 +1,10 @@
+component Page
+  props
+    close: action
+
+  view
+    column
+      text "Hello"
+      image "assets/hero.png" id="plain" width=320
+      image "assets/hero.png" id="covered" width=320 height=120 fit="cover"
+      image "assets/wide.png" id="contained" height=40 fit="contain"

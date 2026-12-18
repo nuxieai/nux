@@ -1,0 +1,49 @@
+use product, purchase, Product, Purchase from "nux/store"
+use Paywall from "paywall"
+
+routes nav
+  paywall "/"
+
+event client onboarding_completed()
+
+component Fieldnote
+  resource yearly = product(ios="fieldnote.pro.yearly", android="pro:yearly")
+  resource monthly = product(ios="fieldnote.pro.monthly", android="pro:monthly")
+  resource weekly = product(ios="fieldnote.pro.weekly", android="pro:weekly")
+
+  state picked: option<Product> = none
+  state purchase_failed = false
+
+  mutation bought: Purchase  then purchased
+
+  on onboarding_completed
+    begin
+
+  action begin
+    nav = push(nav, path("paywall"))
+
+  action choose(plan: Product)
+    picked = some(plan)
+
+  action buy
+    match picked
+      case some(picked)
+        purchase_failed = false
+        send bought = purchase(picked)
+      case none
+
+  action purchased
+    match bought
+      case some(bought)
+        if bought.status == "completed"
+          exit
+        else if bought.status == "failed"
+          purchase_failed = true
+      case none
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Paywall(headline="Write a little,\nevery day.", plans=[yearly, monthly, weekly], selected=(match picked { case some(picked) => picked.id, case none => "" }), busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, close=close)  presentation="sheet" swipe="close"

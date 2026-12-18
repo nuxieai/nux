@@ -1,0 +1,12 @@
+== 368 product-typed-plan (main.pr)
+
+main.pr:23:28 type.unknown
+  23 |   resource annual_product: Plan = product(ios="stillwater.pro.yearly", android="pro:yearly")
+     |                            ^^^^
+  `Plan` is not a type; expected `number`, `boolean`, `string`, `duration` or `moment`, a `shape` in reach, or an `enum<…>`
+  fix: Use a built-in type, write the values it holds where it is used, inside `enum<` and `>`, each in quotes, or declare `shape Plan` with its fields.
+
+type.unknown: A type is `number`, `boolean`, `string`, `duration` or `moment`, a `shape` in reach, a set of text values written in place, `enum<"low", "high">`, or one built from them with `T[]`, `option<T>` and `map(…)` keyed by an `enum<…>`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain type.unknown` shows a program refused with that id and the same program corrected.

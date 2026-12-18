@@ -1,0 +1,1 @@
+353	offer-nested-never-opened	main	Vue, Angular	The offer route is written under the paywall route, as child routes nest under a parent, and the offer is pushed as before.	refused	routes.nesting_unused	11:5	11:27

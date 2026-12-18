@@ -1,0 +1,12 @@
+== 137 view-if-two-elements (paywall.pr)
+
+paywall.pr:100:11 view.if_one_element
+  100 |           if failed
+      |           ^^^^^^^^^
+  each side of an `if` in a view shows one element, and this side holds 2 lines
+  fix: Put what each side or case shows inside one element, such as a `column` or a `box`.
+
+view.if_one_element: Each side of an `if` and each case of a `match` in a view is one element: what a side or a case shows together sits inside one `column`, `row` or `box`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain view.if_one_element` shows a program refused with that id and the same program corrected.

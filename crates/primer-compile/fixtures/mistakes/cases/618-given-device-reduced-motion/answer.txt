@@ -1,0 +1,12 @@
+== 618 given-device-reduced-motion (main.pr, main.test.pr)
+
+main.test.pr:28:9 test.given_preference
+  28 |   given device.prefersReducedMotion = true
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `device.prefersReducedMotion` is set by `prefer prefers-reduced-motion reduce` and `prefer prefers-reduced-motion no-preference`, not by a `given`
+  fix: Write `prefer prefers-reduced-motion reduce` or `prefer prefers-reduced-motion no-preference` in place of `given device.prefersReducedMotion = …`.
+
+test.given_preference: Whether the person asked the device for less motion is set in a test by `prefer prefers-reduced-motion reduce` and `prefer prefers-reduced-motion no-preference`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.given_preference` shows a program refused with that id and the same program corrected.

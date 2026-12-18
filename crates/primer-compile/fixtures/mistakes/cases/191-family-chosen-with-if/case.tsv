@@ -1,0 +1,1 @@
+191	family-chosen-with-if	paywall	SwiftUI, CSS	The buy button's label in the display font for the offer alone, its `font-family` chosen with `if` as SwiftUI's `.font` takes a value worked out.	refused	font.runs	80:95	80:157

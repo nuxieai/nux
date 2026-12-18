@@ -1,0 +1,10 @@
+component Done
+  props
+    close: action
+
+  view
+    scroll height="100%" padding=24 gap=16
+      text "Welcome to Stillwater Pro."
+      text "Every session, every sleep story, and every course is open to you now. Download any of them to listen offline."
+      button id="close" press=close
+        text "Start listening"

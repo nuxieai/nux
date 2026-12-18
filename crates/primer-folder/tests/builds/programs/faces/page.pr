@@ -1,0 +1,19 @@
+font "Brand"
+  400 = "assets/brand.ttf"
+  400 italic = "assets/brand-italic.ttf"
+  700 = "assets/brand-bold.ttf"
+
+component Page
+  props
+    close: action
+
+  state heavy = false
+  state slanted = false
+
+  view
+    column
+      text "Hello" id="plain"
+      text "Plans" id="weighted" font-family="Brand" font-weight=(heavy ? 700 : 400)
+      text "Terms" id="heavier" font-family="Brand" font-weight=(heavy ? 900 : 700)
+      text "Aside" id="slanted" font-family="Brand" font-style=(slanted ? "italic" : "normal")
+      text "Note" id="own" font-style=(slanted ? "italic" : "normal")

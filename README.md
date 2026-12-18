@@ -20,6 +20,52 @@ commands, a public Rust API, and a C ABI for embedded SDK integrations.
   C API plus narrow Apple Metal and headless Android Vulkan extensions
 - `nux-project-data`: authoring/project conversion kept outside baseline
   runtime closures and composed only into product distribution roots
+- `primer-compile`, `primer-plan`, `primer-folder`, `primer-web-dom`:
+  open-core Primer experience language compiler, bytecode plan format, folder
+  packager, and Web DOM emitter
+- `nux-machine`, `nux-client-host`, `nux-scene-driver`, `nux-machine-session`,
+  `nux-machine-capi`: deterministic experience state machine, client host,
+  scene driver, and C ABI (plus the Lean 4 formal model and proofs in
+  `crates/nux-machine/lean/`)
+- `nux-bundle-verify`: strict cofactorless Ed25519 signing/verification and
+  bounded `.nux` archive verifier
+- `nux-standalone-harness`, `nux-cli`: standalone test runner and `nux` CLI
+  for authoring, checking, testing, building, signing, and verifying Primer
+  bundles completely offline without a cloud backend
+
+## Primer & `nux` CLI
+
+Install the `nux` CLI from prebuilt releases or build it directly from source:
+
+```sh
+# Prebuilt binary (verifies SHA256SUMS.txt):
+curl -fsSL https://raw.githubusercontent.com/nuxieai/nux/main/install.sh | sh
+
+# Or build from source with Rust 1.94+:
+cargo install --git https://github.com/nuxieai/nux nux-cli
+```
+
+Author, verify, build, and sign standalone Primer bundles locally with zero
+cloud account or network access:
+
+```sh
+nux init ./my-experience --bundle-id com.example.welcome
+nux check ./my-experience --standalone
+nux keygen ./signing.pem --key-id prod-2026
+nux build ./my-experience ./welcome.nux --standalone --archive --version 1 \
+  --sign-key ./signing.pem --key-id prod-2026
+nux verify ./welcome.nux --public-key "prod-2026=<base64-pubkey>"
+```
+
+## Formal Model (Lean 4)
+
+The formal specification and proofs for `nux-machine` live in
+`crates/nux-machine/lean/`. With Lean 4 installed (matching
+`crates/nux-machine/lean/lean-toolchain`), check the proofs via:
+
+```sh
+cd crates/nux-machine/lean && lake build
+```
 
 ## Development
 

@@ -1,0 +1,1 @@
+873	customer-unset-many-names	main	JavaScript, Python	Removing two properties in one call, `unset_customer("plan", "goal")`, as a variadic remove helper takes several names.	refused	call.arguments	97:20	97:34

@@ -1,0 +1,12 @@
+== 221 use-in-test-file (main.test.pr)
+
+main.test.pr:1:1 test_file.holds
+  1 | use Choice from "paywall"
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^
+  `main.test.pr` is a test file, and a `use` line is not written in one
+  fix: Take the line out: the test finds the name as `main.pr` does.
+
+test_file.holds: A test file holds its tests and the lines that set what every test in it starts with: `size`, `prefer` and `text-size`. What they run is declared in the Experience's other files, and a test finds every name as the root's file does, so a test file has no `use` line.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test_file.holds` shows a program refused with that id and the same program corrected.

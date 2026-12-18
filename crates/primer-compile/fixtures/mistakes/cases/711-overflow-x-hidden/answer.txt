@@ -1,0 +1,12 @@
+== 711 overflow-x-hidden (done.pr)
+
+done.pr:7:31 style.property
+  7 |       box width=200 height=80 overflow-x="hidden"
+    |                               ^^^^^^^^^^
+  `overflow-x` is not among the properties a view's look is written with: write `overflow="hidden"` to clip a box, or use a `scroll` element to scroll
+  fix: Write `overflow="hidden"` to clip what spills past a box, or use a `scroll` element to scroll.
+
+style.property: A view's look takes Nux's CSS-named layout, box, border, paint, transform and text properties, not every property CSS has. The accepted names are listed in `references/look.md` (`nux explain look`).
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.property` shows a program refused with that id and the same program corrected.

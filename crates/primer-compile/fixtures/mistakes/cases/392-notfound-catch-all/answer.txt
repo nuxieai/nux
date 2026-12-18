@@ -1,0 +1,12 @@
+== 392 notfound-catch-all (main.pr)
+
+main.pr:15:12 notfound.parameters
+  15 |   notfound "/notfound/:rest"
+     |            ^^^^^^^^^^^^^^^^^
+  The `notfound` row is shown for an address that matches no route, so its path has no parameters.
+  fix: Write it without one: `notfound "/notfound"`.
+
+notfound.parameters: The `notfound` row is shown for an address that matches no route, so its path has no parameters.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain notfound.parameters` shows a program refused with that id and the same program corrected.

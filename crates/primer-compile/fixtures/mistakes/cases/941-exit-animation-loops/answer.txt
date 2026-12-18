@@ -1,0 +1,12 @@
+== 941 exit-animation-loops (paywall.pr)
+
+paywall.pr:97:178 exit-animation.loops
+  97 |                 text "Billed through the store after the trial. Cancel any time." class=Note color="faint" font-size="0.76rem" id="terms" -primer-exit-animation="fade_out 300ms infinite"
+     |                                                                                                                                                                                  ^^^^^^^^
+  `infinite` does not apply on `-primer-exit-animation=`: an exit animation plays once as the element leaves
+  fix: Remove `infinite` or `alternate` from `-primer-exit-animation=` so the exit plays once.
+
+exit-animation.loops: An exit animation plays once as the element leaves and never repeats or reverses: `-primer-exit-animation=` does not take `infinite` or `alternate`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain exit-animation.loops` shows a program refused with that id and the same program corrected.

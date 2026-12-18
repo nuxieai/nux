@@ -1,0 +1,1 @@
+319	on-event-in-a-test	main.test	Nux	The test starts the Experience with the root's own `on` line, `on onboarding_completed`, copied into the test.	refused	test.on_event	147:3	147:26

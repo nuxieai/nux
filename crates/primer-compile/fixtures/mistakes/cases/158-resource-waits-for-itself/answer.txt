@@ -1,0 +1,12 @@
+== 158 resource-waits-for-itself (main.pr)
+
+main.pr:40:60 resource.cycle
+  40 |   resource seats = seats_left(plan=plan)  when not pending(seats)
+     |                                                            ^^^^^
+  `seats` reads itself through this, and a resource's `when` and arguments are worked out before anything that reads the resource
+  fix: Make the `when` and the arguments read values that do not lead back to the resource. A resource asks once for each change of its arguments by itself, so it needs no `when` to wait for its own answer.
+
+resource.cycle: A `resource`'s `when` and arguments are worked out before anything that reads the resource, so they never read it, directly or through derives: not its answer, and not `pending`, `current` or `failed` of it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain resource.cycle` shows a program refused with that id and the same program corrected.

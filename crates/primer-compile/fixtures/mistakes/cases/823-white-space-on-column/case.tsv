@@ -1,0 +1,1 @@
+823	white-space-on-column	done	CSS	Setting `white-space="nowrap"` on a `column` container instead of on its `text`.	refused	style.text_only	6:118	6:138

@@ -1,0 +1,1 @@
+585	keyframes-heading-player-unfinished	done	CSS	The done page's column fades in with a badge inside it, its block naming both by `id`, the column's heading leaving its last frame to an opacity worked out from a state, as a stylesheet lets the element's own value finish the animation.	refused	keyframes.missing_frame	15:57	15:65

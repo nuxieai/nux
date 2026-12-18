@@ -1,0 +1,19 @@
+style Centered
+  align-items="center"
+
+component Done
+  props
+    close: action
+
+  state name = ""
+
+  action keep(text: string)
+    name = text
+
+  view
+    column
+      row class=Centered gap=8
+        text "Name"
+        input id="name" value=name change=keep label="Your name" height=44 flex=1 class=Centered
+      button id="close" press=close
+        text "Start listening"

@@ -1,0 +1,331 @@
+//! Integration tests for [`nux_standalone_harness::StandaloneTestRunner`]:
+//! pure-client tests, takes, timers, form controls, live properties, screen-needed
+//! steps, failure reporting, and clean refusal of server-only cloud test steps.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use nux_standalone_harness::{test_folder, test_folder_with_properties};
+use primer_compile::{Asset, AssetKind, ExternalPackages, Header};
+use primer_folder::{CompileOptions, Compiled, Folder, ROOT, compile, compile_with_options, passed};
+
+const HEADER: Header<'static> = Header { app: "app", experience: "standalone", version: 1 };
+
+fn crates_dir() -> PathBuf {
+    let manifest = PathBuf::from(option_env!("BAZEL_CARGO_MANIFEST_DIR").unwrap_or(env!("CARGO_MANIFEST_DIR")));
+    manifest.parent().expect("crates dir").to_path_buf()
+}
+
+#[test]
+fn standalone_reference_tests_pass_and_report_live_properties() {
+    let fixture_dir = crates_dir().join("nux-cli/fixtures/standalone-reference");
+    let main_pr = fs::read_to_string(fixture_dir.join("main.pr")).unwrap();
+    let test_pr = fs::read_to_string(fixture_dir.join("main.test.pr")).unwrap();
+    let shader = fs::read_to_string(fixture_dir.join("shaders/aurora.wgsl")).unwrap();
+    let account_lib = fs::read_to_string(fixture_dir.join("libs/acme/account.pr")).unwrap();
+    let shader_len = shader.len() as u64;
+    let files = [
+        ("main.pr", main_pr.as_str()),
+        ("main.test.pr", test_pr.as_str()),
+        ("shaders/aurora.wgsl", shader.as_str()),
+    ];
+    let assets = [Asset {
+        path: "shaders/aurora.wgsl",
+        kind: AssetKind::Shader,
+        bytes: shader_len,
+    }];
+    let lib_modules = [("acme/account", account_lib.as_str())];
+    let built = match compile_with_options(
+        &Folder {
+            root: ROOT,
+            header: HEADER,
+            files: &files,
+            assets: &assets,
+            drawings: &[],
+        },
+        CompileOptions {
+            standalone: true,
+            packages: ExternalPackages {
+                prefixes: &["acme"],
+                modules: &lib_modules,
+            },
+            ..CompileOptions::default()
+        },
+    ) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("standalone-reference refused:\n{}", refused.text(&files)),
+    };
+
+    let tested = test_folder_with_properties(&built, &files, "standalone-reference");
+    assert_eq!(tested.len(), 3, "{tested:?}");
+    let failures: Vec<String> = tested
+        .iter()
+        .filter_map(|t| t.failure.as_ref().map(ToString::to_string))
+        .collect();
+    assert!(passed(&tested), "failures:\n{}", failures.join("\n\n"));
+}
+
+#[test]
+fn client_component_tests_and_takes_pass_and_snapshot_live_properties() {
+    let main = "\
+use Welcome from \"welcome\"
+
+routes nav
+  welcome \"/\"
+
+event client signed_up(plan: string)
+
+component Hello
+  on signed_up
+    start
+
+  action start(plan: string)
+    nav = push(nav, path(\"welcome\"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Welcome(close=close)  presentation=\"sheet\" swipe=\"close\"
+
+take departure
+  event signed_up plan=\"free\"
+  expect route welcome
+  expect text \"title\" == \"Ten quiet minutes, every day.\"
+  tap \"close\"
+  expect ended
+";
+    let welcome = "\
+component Welcome
+  props
+    close: action
+
+  view
+    column
+      text \"Ten quiet minutes, every day.\" id=\"title\"
+      button id=\"close\" press=close
+        text \"Begin\"
+";
+    let test_file = "\
+test \"a tap closes the welcome\"
+  event signed_up plan=\"free\"
+  expect route welcome
+  expect has \"title\"
+  tap \"close\"
+  expect route none
+  expect ended
+
+test \"stays on welcome for live properties\"
+  event signed_up plan=\"pro\"
+  expect route welcome
+  expect text \"title\" == \"Ten quiet minutes, every day.\"
+";
+    let files = [
+        ("main.pr", main),
+        ("welcome.pr", welcome),
+        ("main.test.pr", test_file),
+    ];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("folder compiles");
+    };
+
+    let tested = test_folder_with_properties(&built, &files, "hello");
+    assert!(passed(&tested), "{tested:?}");
+    assert_eq!(tested.len(), 3);
+    assert_eq!(tested.iter().filter(|t| t.kind == "take").count(), 1);
+    assert_eq!(tested.iter().filter(|t| t.kind == "component").count(), 2);
+
+    let live_test = tested
+        .iter()
+        .find(|t| t.name == "stays on welcome for live properties")
+        .expect("live test");
+    assert!(
+        !live_test.properties.is_empty(),
+        "passing test ending on a presented screen snapshots live properties"
+    );
+}
+
+#[test]
+fn timers_controls_and_closed_app_catchup_work_standalone() {
+    let main = "\
+routes nav
+  form \"/\"
+
+event client opened()
+send client submitted(note: string, enabled: boolean)
+
+component App
+  state note: string = \"\"
+  state enabled: boolean = false
+  state expired: boolean = false
+  state armed: boolean = false
+
+  on opened
+    start
+
+  task expire  when armed
+    after(5m, mark_expired)
+
+  action start
+    armed = true
+    nav = push(nav, path(\"form\"))
+
+  action mark_expired
+    expired = true
+    armed = false
+
+  action set_note(v: string)
+    note = v
+
+  action set_enabled(v: boolean)
+    enabled = v
+
+  action finish
+    submitted(note=note, enabled=enabled)
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Form(note=note, enabled=enabled, expired=expired, on_note=set_note, on_enabled=set_enabled, on_finish=finish)
+
+component Form
+  props
+    note: string
+    enabled: boolean
+    expired: boolean
+    on_note: action(string)
+    on_enabled: action(boolean)
+    on_finish: action
+
+  view
+    column
+      input id=\"note\" label=\"Note\" value=note change=on_note
+      toggle id=\"opt\" label=\"Enable\" checked=enabled change=on_enabled
+      if expired
+        text \"Timed out\" id=\"status_expired\"
+      else
+        text \"Active\" id=\"status_active\"
+      button id=\"send\" press=on_finish
+        text \"Send\"
+";
+    let test_file = "\
+test \"controls, sends, and closed-app catch-up\"
+  event opened
+  expect route form
+  expect text \"status_active\" == \"Active\"
+  type \"note\" \"hello\"
+  tap \"opt\"
+  expect state note == \"hello\"
+  expect state enabled == true
+  app closes
+  clock +6m
+  app opens
+  expect state expired == true
+  expect text \"status_expired\" == \"Timed out\"
+  tap \"send\"
+  expect sent submitted note=\"hello\" enabled=true
+  expect ended
+";
+    let files = [("main.pr", main), ("main.test.pr", test_file)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("form refused:\n{}", refused.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "form");
+    assert!(passed(&tested), "{tested:?}");
+}
+
+#[test]
+fn failing_assertion_reports_written_location_and_formatted_text() {
+    let main = "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      text \"Hello\" id=\"greeting\"
+";
+    let test_file = "\
+test \"wrong greeting\"
+  event opened
+  expect text \"greeting\" == \"Goodbye\"
+";
+    let files = [("main.pr", main), ("main.test.pr", test_file)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("compiles");
+    };
+    let tested = test_folder(&built, &files, "demo");
+    assert!(!passed(&tested));
+    let failure = tested[0].failure.as_ref().expect("fails");
+    assert_eq!(failure.at.file, "main.test.pr");
+    assert_eq!(failure.at.line, 3);
+    assert_eq!(failure.at.source, "expect text \"greeting\" == \"Goodbye\"");
+    assert_eq!(failure.expected, "`greeting` says \"Goodbye\"");
+    assert_eq!(failure.found, vec!["`greeting` says \"Hello\""]);
+    assert!(failure.to_string().contains("demo: wrong greeting\nmain.test.pr:3"));
+}
+
+#[test]
+fn server_only_tests_fail_cleanly_in_standalone_runner() {
+    let connector_dir = crates_dir().join("primer-compile/fixtures/connector");
+    let main_pr = fs::read_to_string(connector_dir.join("main.pr")).unwrap();
+    let crm_pr = fs::read_to_string(connector_dir.join("crm.pr")).unwrap();
+    let test_pr = fs::read_to_string(connector_dir.join("main.test.pr")).unwrap();
+    let files = [
+        ("crm.pr", crm_pr.as_str()),
+        ("main.pr", main_pr.as_str()),
+        ("main.test.pr", test_pr.as_str()),
+    ];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("connector compiles");
+    };
+
+    let tested = test_folder(&built, &files, "connector");
+    let call_tests: Vec<_> = tested.iter().filter(|t| t.kind == "call").collect();
+    assert_eq!(call_tests.len(), 2);
+    for call_test in call_tests {
+        let failure = call_test.failure.as_ref().expect("call test cleanly refused");
+        assert!(
+            failure.found.iter().any(|line| line.contains("Nuxie Cloud")),
+            "expected Nuxie Cloud explanation, got: {failure}"
+        );
+    }
+}

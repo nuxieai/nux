@@ -1,0 +1,3 @@
+component Full
+  view
+    column width=120 height=30 min-width=100 min-height=20 max-width=160 max-height=60 margin=10 flex-grow=0 flex-shrink=0 align-self="flex-start" background-color="#9fcdb9" id="face"

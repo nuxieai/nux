@@ -1,0 +1,12 @@
+== 053 string-concat-lua (screens.pr)
+
+screens.pr:13:21 foreign.double_dot
+  13 |       text ("Only " .. product.price) id="price"
+     |                     ^^
+  Nux has no `..`; text is joined in a template: `` `Hi ${name}` ``
+  fix: Write the text as a template between backticks, each value inside `${ }`: `` `Hi ${name}` ``.
+
+foreign.double_dot: Text is joined by writing it as a template between backticks, with each value inside `${ }`; no mark joins two texts.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.double_dot` shows a program refused with that id and the same program corrected.

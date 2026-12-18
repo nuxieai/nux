@@ -1,0 +1,2578 @@
+//! The option forms: `option<T>`, `some(v)` and `none`, a `match` that
+//! takes an option apart with `case some(v)` and `case none`, `first(xs)`
+//! and `xs.at(i)`, and the forms they replaced, each refused with an edit
+//! that writes it the way it is written now.
+//!
+//! The oracle of the first test is the compiler itself on the forms it
+//! takes: one program is written the old way, a part at a time, refused,
+//! and its edits followed, and must compile to the plan bytes of the same
+//! program written the new way by hand. The others hold each form to what
+//! it alone decides: which programs compile, and the id and place of each
+//! refusal, found in the program's own text.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+mod support;
+
+use primer_compile::checked::{ExprKind, Read};
+use primer_compile::refusals::{Refusal, Written};
+use primer_compile::syntax::{Pos, Span};
+use primer_compile::{Header, check, checks_run, compile, compile_with_server, emit};
+use nux_machine::{State, run_action};
+use primer_plan::{ActionId, DeriveId, Instr, Plan, SlotId, Value, encode_plan};
+
+const HEADER: Header<'static> = Header { app: "app", experience: "x", version: 1 };
+
+/// The root of every program here: it opens the one page, `panel`, which
+/// the file `panel.pr` draws.
+const MAIN: &str = "\
+use Panel from \"panel\"
+
+routes nav
+  panel \"/\"
+
+event client opened()
+
+component Root
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"panel\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Panel()  presentation=\"cover\"
+";
+
+/// A page with a part left open in each of five places: `{type}`, the
+/// type of `picked`; `{value}`, what follows `derive label =`; `{lines}`,
+/// the lines of an action; `{view}`, an element of the view; and
+/// `{compare}`, what follows `derive told =`.
+const PROGRAM: &str = "\
+component Panel
+  state picked: {type} = none
+  state beta: option<boolean> = none
+  state plan: option<enum<\"free\", \"pro\">> = none
+  state names: string[] = [\"a\", \"b\"]
+  state n: number = 0
+  state shown: string = \"\"
+  derive label ={value}
+  derive told ={compare}
+  action act
+    {lines}
+  view
+    column
+      {view}
+      text label
+      text told
+      button press=act
+        text \"Go\"
+";
+
+/// What each open place holds when a row leaves it alone.
+const PLAIN: [(&str, &str); 5] = [
+    ("{type}", "option<string>"),
+    ("{value}", " match picked { case some(p) => p, case none => \"nothing\" }"),
+    ("{compare}", " picked == none ? \"none\" : \"some\""),
+    ("{lines}", "n = n + 1"),
+    ("{view}", "text \"here\""),
+];
+
+/// One part written the old way and the new way: the place it fills, a
+/// name for the row, the two spellings, and the id the old spelling is
+/// refused with, each time with an edit.
+struct Row {
+    place: &'static str,
+    name: &'static str,
+    old: &'static str,
+    new: &'static str,
+    id: &'static str,
+}
+
+const ROWS: &[Row] = &[
+    Row { place: "{type}", name: "the type", old: "string?", new: "option<string>", id: "option.question_mark" },
+    Row {
+        place: "{value}",
+        name: "a value match, `none` first",
+        old: "\n    match picked\n      none -> \"nothing\"\n      else -> picked",
+        new: " match picked { case none => \"nothing\", case some(p) => p }",
+        id: "match.case_form",
+    },
+    Row {
+        place: "{value}",
+        name: "a value match, `some` first",
+        old: "\n    match picked\n      else -> picked\n      none -> \"nothing\"",
+        new: " match picked { case some(p) => p, case none => \"nothing\" }",
+        id: "match.case_form",
+    },
+    Row {
+        place: "{value}",
+        name: "a value match binding the subject's own name",
+        old: "\n    match picked\n      none -> \"nothing\"\n      else -> `${picked}!`",
+        new: " match picked { case none => \"nothing\", case some(picked) => `${picked}!` }",
+        id: "match.case_form",
+    },
+    Row {
+        place: "{value}",
+        name: "a value match on the line beneath `=`",
+        old: "\n    match picked\n      none -> \"nothing\"\n      else -> picked",
+        new: "\n    match picked { case none => \"nothing\", case some(p) => p }",
+        id: "match.case_form",
+    },
+    Row {
+        place: "{value}",
+        name: "a value match on an enum, its other case quoted text",
+        old: "\n    match plan\n      none -> \"free\"\n      else -> plan",
+        new: " match plan { case none => \"free\", case some(p) => p }",
+        id: "match.case_form",
+    },
+    Row {
+        place: "{value}",
+        name: "a value match on an enum, its case name compared with quoted text",
+        old: "\n    match plan\n      none -> \"no\"\n      else -> \"pro\" == plan ? \"yes\" : \"no\"",
+        new: " match plan { case none => \"no\", case some(p) => \"pro\" == p ? \"yes\" : \"no\" }",
+        id: "match.case_form",
+    },
+    Row {
+        place: "{view}",
+        name: "a match in a view",
+        old: "match picked\n        none -> text \"nothing\"\n        else -> text \"something\"",
+        new: "match picked\n        case none => text \"nothing\"\n        case some(p) => text \"something\"",
+        id: "match.case_form",
+    },
+    Row {
+        place: "{compare}",
+        name: "a string option compared with `some`",
+        old: " picked == \"free\" ? \"free\" : \"other\"",
+        new: " picked == some(\"free\") ? \"free\" : \"other\"",
+        id: "option.value_needed",
+    },
+    Row {
+        place: "{compare}",
+        name: "an enum option compared with `some`",
+        old: " plan == \"free\" ? \"free\" : \"other\"",
+        new: " plan == some(\"free\") ? \"free\" : \"other\"",
+        id: "option.value_needed",
+    },
+    Row {
+        place: "{compare}",
+        name: "a boolean option compared with `some`",
+        old: " beta == true ? \"on\" : \"off\"",
+        new: " beta == some(true) ? \"on\" : \"off\"",
+        id: "option.value_needed",
+    },
+    Row {
+        place: "{compare}",
+        name: "an option told apart from `some` with `!=`",
+        old: " picked != \"free\" ? \"other\" : \"free\"",
+        new: " picked != some(\"free\") ? \"other\" : \"free\"",
+        id: "option.value_needed",
+    },
+    Row {
+        place: "{compare}",
+        name: "a comparison with `some` inside `not`",
+        old: " not (picked == \"free\") ? \"other\" : \"free\"",
+        new: " not (picked == some(\"free\")) ? \"other\" : \"free\"",
+        id: "option.value_needed",
+    },
+    Row {
+        place: "{value}",
+        name: "the first item",
+        old: " match names[0] { case some(x) => x, case none => \"nothing\" }",
+        new: " match first(names) { case some(x) => x, case none => \"nothing\" }",
+        id: "list.index",
+    },
+    Row {
+        place: "{value}",
+        name: "an item at a place",
+        old: " match names[n] { case some(x) => x, case none => \"nothing\" }",
+        new: " match names.at(n) { case some(x) => x, case none => \"nothing\" }",
+        id: "list.index",
+    },
+];
+
+/// `PROGRAM` with `place` holding `part` and every other place its plain
+/// part.
+fn program(place: &str, part: &str) -> String {
+    PLAIN.iter().fold(PROGRAM.to_owned(), |text, (open, plain)| text.replace(open, if *open == place { part } else { plain }))
+}
+
+/// The plan of the program whose root is [`MAIN`] and whose page is
+/// `source`.
+fn panel_plan(name: &str, source: &str) -> Plan {
+    compile(&[("main.pr", MAIN), ("panel.pr", source)], "main", &HEADER).unwrap_or_else(|refused| panic!("{name}:\n{source}\n{refused:#?}"))
+}
+
+fn bytes(name: &str, source: &str) -> Vec<u8> {
+    encode_plan(panel_plan(name, source).tables()).unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
+/// A read of a state: of the root's, or of a component's own.
+fn state_read(instr: &Instr) -> bool {
+    matches!(instr, Instr::Slot(_) | Instr::Own(_))
+}
+
+/// Each part written the old way is refused with its row's id alone, each
+/// refusal with an edit; with every edit in place the program compiles,
+/// to the plan bytes of the same program written the new way by hand. A
+/// case name changes no plan, so the name an edit gives a case, the
+/// value matched's own, gives the bytes of the one written by hand.
+#[test]
+fn each_old_form_is_refused_with_edits_that_give_the_new_forms_bytes() {
+    let mut failures = Vec::new();
+    for row in ROWS {
+        let old = program(row.place, row.old);
+        let refused = match check(&[("main.pr", MAIN), ("panel.pr", &old)], "main") {
+            Ok(_) => {
+                failures.push(format!("{}: the old spelling compiles", row.name));
+                continue;
+            }
+            Err(refused) => refused.refusals,
+        };
+        if refused.is_empty() || refused.iter().any(|refusal| refusal.id != row.id || refusal.write.is_none() || refusal.file != "panel") {
+            failures.push(format!("{}: refused {:?}", row.name, refused.iter().map(|refusal| (refusal.id, refusal.write.is_some())).collect::<Vec<_>>()));
+            continue;
+        }
+        let mut edits: Vec<_> = refused.iter().filter_map(|refusal| refusal.write.clone()).collect();
+        edits.sort_by_key(|edit| (edit.at.start.line, edit.at.start.column));
+        let edited = edits.iter().rev().fold(old, |text, edit| support::with_edit(&text, edit));
+        let edited = std::panic::catch_unwind(|| bytes(row.name, &edited));
+        let new = std::panic::catch_unwind(|| bytes(row.name, &program(row.place, row.new)));
+        match (edited, new) {
+            (Ok(edited), Ok(new)) if edited == new => {}
+            (Ok(_), Ok(_)) => failures.push(format!("{}: the edited spelling and the new one give different plans", row.name)),
+            (edited, new) => failures.push(format!("{}: the edited spelling compiles {}, the new one {}", row.name, edited.is_ok(), new.is_ok())),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// `some(v)` on each side of `==` is two options compared, and gives the
+/// plan of the plain values compared; `some(v)` beside a plain value is
+/// an option compared with one, refused with the edit that writes the
+/// plain value in `some( )`.
+#[test]
+fn some_on_each_side_is_the_plain_comparison() {
+    let plain = bytes("plain", &program("{compare}", " shown == \"free\" ? \"free\" : \"other\""));
+    let both = bytes("both", &program("{compare}", " some(shown) == some(\"free\") ? \"free\" : \"other\""));
+    assert!(plain == both, "`some` on each side changed the plan");
+    let one = program("{compare}", " some(shown) == \"free\" ? \"free\" : \"other\"");
+    let refused = check(&[("main.pr", MAIN), ("panel.pr", &one)], "main").expect_err("an option compared with a plain value").refusals;
+    let written: Vec<(&str, Option<&str>)> = refused.iter().map(|refusal| (refusal.id, refusal.write.as_ref().map(|edit| edit.text.as_str()))).collect();
+    assert_eq!(written, [("option.value_needed", Some("some(\"free\")"))]);
+}
+
+/// Where the `nth` (from 0) `needle` starts in `source`: its line and its
+/// column, counted in characters from one.
+fn place(source: &str, needle: &str, nth: usize) -> (u32, u32) {
+    let (offset, _) = source.match_indices(needle).nth(nth).unwrap_or_else(|| panic!("{needle:?} is not in the program"));
+    let before = &source[..offset];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    (u32::try_from(line).unwrap(), u32::try_from(column).unwrap())
+}
+
+/// `source` is refused with `id`, only, and once at the `nth` `needle`.
+fn refused_at(source: &str, id: &str, needle: &str, nth: usize) {
+    let refusals: Vec<Refusal> = support::refused(&[("main.pr", source)], "main");
+    let (line, column) = place(source, needle, nth);
+    assert!(refusals.iter().all(|refusal| refusal.id == id), "expected only {id}, found {refusals:#?}");
+    assert!(
+        refusals.iter().any(|refusal| refusal.at.start.line == line && refusal.at.start.column == column),
+        "expected {id} at {line}:{column}, found {refusals:#?}"
+    );
+}
+
+fn compiles(source: &str) {
+    support::clean(&[("main.pr", source)], "main");
+}
+
+/// A map holds a value for every key, so it has no `.at`: `m.at(k)` is
+/// refused where it is written, and `m[k]` gives the value itself.
+#[test]
+fn a_map_has_no_at() {
+    let at = "resource client prices: map(enum<\"small\", \"large\">, number)\ncomponent App\n  derive small = prices.at(\"small\") + 1\n";
+    refused_at(at, "map.no_at", "prices.at", 0);
+    compiles("resource client prices: map(enum<\"small\", \"large\">, number)\ncomponent App\n  derive small = prices[\"small\"] + 1\n");
+}
+
+/// The maps every program below reads: one of plain values and one of
+/// values that may be `none`, keyed by the state `size`.
+const MAPS: &str = "\
+resource client prices: map(enum<\"small\", \"large\">, number)
+resource client offers: map(enum<\"small\", \"large\">, option<number>)
+component App
+  state size: enum<\"small\", \"large\"> = \"small\"
+";
+
+/// The `map.no_at` refusals of `MAPS` with `members` beneath it, which is
+/// refused with that id alone.
+fn map_at(members: &str) -> (String, Vec<Refusal>) {
+    let source = format!("{MAPS}{members}");
+    let refusals = support::refused(&[("main.pr", &source)], "main");
+    assert!(refusals.iter().all(|refusal| refusal.id == "map.no_at"), "expected only map.no_at, found {refusals:#?}");
+    (source, refusals)
+}
+
+/// Where the program with `m.at(k)` written `m[k]` checks clean, the
+/// refusal carries that edit, and the program with it in place compiles:
+/// the value read is no option, and nothing around it needs one; or the
+/// map holds options, so `m[k]` is the option `.at` was meant to give.
+/// Two reads in one program each carry their own edit, as the other's
+/// refusal was there before.
+#[test]
+fn a_map_read_with_at_is_given_the_edit_where_the_program_with_it_checks() {
+    let rows: [(&str, &[&str]); 5] = [
+        ("  derive small = prices.at(\"small\") + 1\n", &["prices[\"small\"]"]),
+        ("  derive chosen = prices.at(size)\n", &["prices[size]"]),
+        ("  derive label = `${prices.at(size)}`\n", &["prices[size]"]),
+        ("  derive missing = offers.at(size) == none\n", &["offers[size]"]),
+        ("  derive both = prices.at(\"small\") + prices.at(\"large\")\n", &["prices[\"small\"]", "prices[\"large\"]"]),
+    ];
+    for (members, edits) in rows {
+        let (source, refusals) = map_at(members);
+        let written: Vec<&str> = refusals.iter().filter_map(|refusal| refusal.write.as_ref()).map(|edit| edit.text.as_str()).collect();
+        assert_eq!(written, edits, "{members}: {refusals:#?}");
+        let edited = refusals.iter().rev().fold(source, |text, refusal| support::with_edit(&text, refusal.write.as_ref().unwrap()));
+        compiles(&edited);
+    }
+}
+
+/// Where the program with `m.at(k)` written `m[k]` would be refused, no
+/// edit is offered, and the refusal keeps its fix: where the option it
+/// was meant to give is compared with `none`, taken apart with `match`,
+/// or named and read as one elsewhere. The oracle is the checker on the
+/// program with `m[k]` written by hand. Written with spaces inside its
+/// parentheses, `m.at( k )` is given no edit either.
+#[test]
+fn a_map_read_with_at_is_given_no_edit_where_the_program_with_it_is_refused() {
+    let rows: [(&str, &str, &str); 3] = [
+        ("  derive missing = prices.at(\"small\") == none\n", "prices.at(\"small\")", "prices[\"small\"]"),
+        ("  derive price = match prices.at(size) { case some(p) => p, case none => 0 }\n", "prices.at(size)", "prices[size]"),
+        ("  derive small = prices.at(\"small\")\n  derive missing = small == none\n", "prices.at(\"small\")", "prices[\"small\"]"),
+    ];
+    for (members, wrong, right) in rows {
+        let (_, refusals) = map_at(members);
+        assert!(refusals.len() == 1 && refusals[0].write.is_none() && !refusals[0].general(), "{members}: {refusals:#?}");
+        let by_hand = format!("{MAPS}{}", members.replace(wrong, right));
+        let again = check(&[("main.pr", &by_hand)], "main").expect_err("the program with `m[k]` is refused");
+        assert!(again.refusals.iter().all(|refusal| refusal.id != "map.no_at"), "{again:#?}");
+    }
+    let (_, refusals) = map_at("  derive small = prices.at( \"small\" ) + 1\n");
+    assert!(refusals.len() == 1 && refusals[0].write.is_none(), "{refusals:#?}");
+}
+
+/// A program of `count` maps, `p0` on, each read with `.at` by a derive of
+/// its own, `d0` on, as `read` writes it from the map's name.
+fn many_maps(count: usize, read: impl Fn(usize) -> String) -> String {
+    let maps: String = (0..count).map(|n| format!("resource client p{n}: map(enum<\"small\", \"large\">, number)\n")).collect();
+    let derives: String = (0..count).map(|n| format!("  derive d{n} = {}\n", read(n))).collect();
+    format!("{maps}component App\n{derives}")
+}
+
+/// One check of `source`, which is refused: how many checks of a whole
+/// program it ran, itself and each it tried with edits in place, and what
+/// it was refused with.
+fn checks_of(source: &str) -> (u64, primer_compile::refusals::Refused) {
+    let before = checks_run();
+    let refused = check(&[("main.pr", source)], "main").expect_err("the program is refused");
+    (checks_run() - before, refused)
+}
+
+/// Reads whose edits all hold are tried together, in one more check, and
+/// each is offered.
+#[test]
+fn reads_with_at_whose_edits_all_hold_are_tried_in_one_check() {
+    let source = many_maps(6, |n| format!("p{n}.at(\"small\") + {n}"));
+    let (checks, refused) = checks_of(&source);
+    assert_eq!(checks, 2, "{refused:#?}");
+    assert_eq!(refused.refusals.len(), 6, "{refused:#?}");
+    assert!(refused.refusals.iter().all(|refusal| refusal.id == "map.no_at" && refusal.write.is_some()), "{refused:#?}");
+}
+
+/// Where the edits put in place together are refused, each is tried
+/// alone, and only the one whose program is refused goes without.
+#[test]
+fn reads_with_at_are_tried_one_at_a_time_when_together_they_do_not_hold() {
+    let source = many_maps(5, |n| if n == 2 { format!("p{n}.at(\"small\") == none") } else { format!("p{n}.at(\"small\") + 1") });
+    let (checks, refused) = checks_of(&source);
+    assert_eq!(checks, 1 + 1 + 5, "{refused:#?}");
+    let offered: Vec<bool> = refused.refusals.iter().map(|refusal| refusal.write.is_some()).collect();
+    assert_eq!(offered, [true, true, false, true, true], "{refused:#?}");
+}
+
+/// Past the refusals one check lists, every read still gets its edit:
+/// the listed ones carry theirs, and once they are put in place the rest
+/// are listed with theirs, until the program compiles.
+#[test]
+fn more_reads_with_at_than_are_listed_each_get_their_edit() {
+    let mut source = many_maps(25, |n| format!("p{n}.at(\"large\") * 2"));
+    let mut edited = 0;
+    for _ in 0..3 {
+        let Err(refused) = check(&[("main.pr", &source)], "main") else { break };
+        assert!(refused.refusals.iter().all(|refusal| refusal.id == "map.no_at" && refusal.write.is_some()), "{refused:#?}");
+        edited += refused.refusals.len();
+        source = refused.refusals.iter().rev().fold(source, |text, refusal| support::with_edit(&text, refusal.write.as_ref().unwrap()));
+    }
+    assert_eq!(edited, 25);
+    compiles(&source);
+}
+
+/// `case some(v)` on a value that is no path, such as an item of a list,
+/// gives `v` the value it holds, which today's `else` after `none` does
+/// not: that `match` has no spelling today, so it is held to compiling.
+#[test]
+fn some_names_what_a_value_that_is_no_path_holds() {
+    let panel = PLAIN.iter().fold(PROGRAM.to_owned(), |text, (open, plain)| {
+        text.replace(open, if *open == "{value}" { " match names.at(n) { case some(name) => name, case none => \"nothing\" }" } else { plain })
+    });
+    support::clean(&[("main.pr", MAIN), ("panel.pr", &panel)], "main");
+}
+
+/// An option of an option is refused where its inner option is written,
+/// in a type and in `some`.
+#[test]
+fn an_option_inside_an_option_is_refused() {
+    refused_at("component App\n  state picked: option<option<string>> = none\n", "option.nested", "option<string>", 0);
+    refused_at(
+        "component App\n  state maybe: option<string> = none\n  state picked: option<string> = none\n  action a\n    picked = some(maybe)\n",
+        "option.nested",
+        "maybe",
+        1,
+    );
+}
+
+/// `option<T>` with a `?` after it is refused: the type is said once.
+#[test]
+fn an_option_written_with_a_question_mark_is_refused() {
+    let refusals = support::refused(&[("main.pr", "component App\n  state picked: option<string>? = none\n")], "main");
+    assert!(!refusals.is_empty());
+}
+
+/// A `match` with `case some(v)` covers both cases, each once, and takes
+/// apart only an option.
+#[test]
+fn a_match_on_an_option_has_both_cases_once() {
+    let some_only = "component App\n  state picked: option<string> = none\n  derive d = match picked { case some(p) => p }\n";
+    refused_at(some_only, "match.not_exhaustive", "match", 0);
+    let none_only = "component App\n  state picked: option<string> = none\n  state n = 0\n  action a\n    match picked\n      case none => n = 1\n      case none => n = 2\n      case some(p) => n = 3\n";
+    refused_at(none_only, "syntax.twice", "none", 2);
+    let plain = "component App\n  state picked = \"a\"\n  derive d = match picked { case some(p) => p, case none => \"b\" }\n";
+    refused_at(plain, "match.subject", "picked", 1);
+    let other = "component App\n  state picked: option<string> = none\n  derive d = match picked { case some(p) => p, case \"a\" => \"b\" }\n";
+    refused_at(other, "match.case_form", "\"a\" =>", 0);
+    let unworded = "component App\n  state picked: option<string> = none\n  state n = 0\n  action a\n    match picked\n      case some(p) => n = 1\n      none -> n = 2\n";
+    refused_at(unworded, "match.case_form", "none", 1);
+}
+
+/// A library function's option parameter takes a plain value, and one
+/// left out is `none`: `product` of `nux/store` called each way gives
+/// the same plan.
+#[test]
+fn a_library_option_parameter_takes_a_plain_value_and_is_none_when_left_out() {
+    let plan = |call: &str| {
+        let source = format!("use product from \"nux/store\"\n\ncomponent App\n  resource pro = {call}\n  derive title = pro.title\n");
+        let plan = compile(&[("main.pr", source.as_str())], "main", &HEADER).unwrap_or_else(|refused| panic!("{source}\n{refused:#?}"));
+        encode_plan(plan.tables()).unwrap_or_else(|error| panic!("{call}: {error}"))
+    };
+    let plain = plan("product(ios=\"app.pro\")");
+    let none = plan("product(ios=\"app.pro\", android=none)");
+    let some = plan("product(ios=some(\"app.pro\"), android=none)");
+    assert!(plain == none, "a left-out option parameter is not `none`");
+    assert!(plain == some, "a plain value is not the option holding it");
+}
+
+/// A case of a `match` that takes an option apart may hold nothing, in
+/// lines and in a view.
+#[test]
+fn an_option_case_may_hold_nothing() {
+    let panel = "component Panel\n  state picked: option<string> = none\n  state shown = \"\"\n  action a\n    match picked\n      case none\n      case some(p) => shown = p\n  view\n    column\n      match picked\n        case some(p) => text p\n        case none\n      button press=a\n        text \"Go\"\n";
+    support::clean(&[("main.pr", MAIN), ("panel.pr", panel)], "main");
+}
+
+/// `first` takes a list.
+#[test]
+fn first_takes_a_list() {
+    compiles("component App\n  state names: string[] = []\n  derive d = match first(names) { case some(name) => name, case none => \"nobody\" }\n");
+    refused_at("component App\n  state n = 1\n  derive d = first(n)\n", "type.mismatch", "n)", 0);
+    refused_at("component App\n  state n: option<number> = none\n  derive d = first(n)\n", "type.mismatch", "n)", 0);
+}
+
+/// An option of a list is taken apart with `match` before an item of it
+/// is read: `first(xs)`, `xs.at(0)` and `xs[0]` on it are each refused
+/// once, at `xs`, with the `match` that reads the list inside and no edit,
+/// since the value to use when it is `none` is the author's.
+#[test]
+fn an_item_of_an_option_of_a_list_is_read_after_a_match() {
+    for (read, inside) in [("first(xs)", "first(xs)"), ("xs.at(0)", "xs.at(…)"), ("xs[0]", "xs.at(…)")] {
+        let source = format!("component App\n  state xs: option<string[]> = none\n  derive d = {read}\n");
+        refused_at(&source, "optional.unguarded", "xs", 1);
+        let refusals: Vec<Refusal> = support::refused(&[("main.pr", source.as_str())], "main");
+        assert_eq!(refusals.len(), 1, "{read}: {refusals:#?}");
+        let refusal = &refusals[0];
+        assert!(refusal.write.is_none(), "{read}: an edit was offered: {refusal:#?}");
+        let way = format!("Write `match xs {{ case some(xs) => {inside}, case none => none }}`.");
+        assert_eq!(refusal.fix, way, "{read}");
+        assert!(refusal.message.contains("take it apart with `match`"), "{read}: {}", refusal.message);
+    }
+}
+
+/// An author's own function named `first` is called as written.
+#[test]
+fn an_authors_own_function_keeps_its_name() {
+    compiles("fn first(x: number): number = x + 1\ncomponent App\n  derive d = first(2)\n");
+}
+
+/// An author's own shape named `first` is written out as written; `some`
+/// is a word of the language, and no shape takes it.
+#[test]
+fn an_authors_own_shape_keeps_its_name() {
+    compiles("shape first\n  amount: number\ncomponent App\n  derive d = first(amount=1).amount\n");
+    refused_at("shape some\n  amount: number\ncomponent App\n", "name.reserved", "some\n", 0);
+}
+
+/// The name `case some(v)` gives is taken in its case: a `let` there may
+/// not have it, as it may not have a `let`'s in reach.
+#[test]
+fn a_let_in_a_case_may_not_take_the_case_name() {
+    let source = "component App\n  state picked: option<string> = none\n  state shown = \"\"\n  action a\n    match picked\n      case some(p)\n        let p = \"x\"\n        shown = p\n      case none\n        shown = \"\"\n";
+    refused_at(source, "name.declared_twice", "p =", 0);
+}
+
+/// A `let` in a case may not take the name of the value matched, which
+/// the case name hides there, either.
+#[test]
+fn a_let_in_a_case_may_not_take_the_subjects_name() {
+    let source = "component App\n  state picked: option<string> = none\n  state shown = \"\"\n  action a\n    match picked\n      case some(picked)\n        let picked = \"x\"\n        shown = picked\n      case none\n        shown = \"\"\n";
+    refused_at(source, "name.declared_twice", "picked = \"x\"", 0);
+}
+
+/// The plan bytes of the program `source`, all in `main.pr`.
+fn main_bytes(source: &str) -> Vec<u8> {
+    let plan = compile(&[("main.pr", source)], "main", &HEADER).unwrap_or_else(|refused| panic!("{source}\n{refused:#?}"));
+    encode_plan(plan.tables()).unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+/// The name `case some(v)` gives hides, for its case, whatever else has
+/// it: a prop, a `derive` of the component or of the file, a `let`
+/// before it, another case's name, the value an outer `match` reads, and
+/// the `derive` it is written in. The oracle is the same program with
+/// the case name changed to one nothing has: both give the same plan.
+#[test]
+fn a_case_name_hides_what_else_has_its_name() {
+    let pairs: [(&str, String, String); 7] = [
+        (
+            "a prop, in a value and in a view",
+            "routes nav\n  home \"/\"\n\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      Home\n\ncomponent Home\n  view\n    Card(title=\"a\")\n\ncomponent Card\n  props\n    title: string\n  state picked: option<string> = none\n  derive d = match picked { case some(title) => title, case none => title }\n  view\n    column\n      text d\n      match picked\n        case some(title) => text title\n        case none => text title\n".into(),
+            "routes nav\n  home \"/\"\n\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      Home\n\ncomponent Home\n  view\n    Card(title=\"a\")\n\ncomponent Card\n  props\n    title: string\n  state picked: option<string> = none\n  derive d = match picked { case some(t) => t, case none => title }\n  view\n    column\n      text d\n      match picked\n        case some(t) => text t\n        case none => text title\n".into(),
+        ),
+        (
+            "a derive of the component and one of the file",
+            "derive greeting = \"hi\"\n\ncomponent App\n  state picked: option<string> = none\n  derive label = \"x\"\n  derive d = match picked { case some(label) => label, case none => label }\n  derive e = match picked { case some(greeting) => greeting, case none => greeting }\n".into(),
+            "derive greeting = \"hi\"\n\ncomponent App\n  state picked: option<string> = none\n  derive label = \"x\"\n  derive d = match picked { case some(l) => l, case none => label }\n  derive e = match picked { case some(g) => g, case none => greeting }\n".into(),
+        ),
+        (
+            "a let before it, in reach again after its case",
+            "component App\n  state picked: option<string> = none\n  state shown = \"\"\n  state after = \"\"\n  action a\n    let p = \"x\"\n    match picked\n      case some(p) => shown = p\n      case none => shown = p\n    after = p\n".into(),
+            "component App\n  state picked: option<string> = none\n  state shown = \"\"\n  state after = \"\"\n  action a\n    let p = \"x\"\n    match picked\n      case some(q) => shown = q\n      case none => shown = p\n    after = p\n".into(),
+        ),
+        (
+            "an outer case's name",
+            "component App\n  state a: option<string> = none\n  state c: option<string> = none\n  derive d = match a { case some(p) => match c { case some(p) => p, case none => p }, case none => \"x\" }\n".into(),
+            "component App\n  state a: option<string> = none\n  state c: option<string> = none\n  derive d = match a { case some(p) => match c { case some(q) => q, case none => p }, case none => \"x\" }\n".into(),
+        ),
+        (
+            "the value an outer match reads",
+            "component App\n  state a: option<string> = none\n  state c: option<string> = none\n  derive d = match a { case some(x) => match c { case some(a) => x, case none => x }, case none => \"m\" }\n".into(),
+            "component App\n  state a: option<string> = none\n  state c: option<string> = none\n  derive d = match a { case some(x) => match c { case some(y) => x, case none => x }, case none => \"m\" }\n".into(),
+        ),
+        (
+            "the derive it is written in",
+            "component App\n  state picked: option<string> = none\n  derive label = match picked { case some(label) => label, case none => \"nothing\" }\n".into(),
+            "component App\n  state picked: option<string> = none\n  derive label = match picked { case some(l) => l, case none => \"nothing\" }\n".into(),
+        ),
+        (
+            "the derive of the file it is written in",
+            "derive names = [\"a\"]\nderive label = match first(names) { case some(label) => label, case none => \"nothing\" }\n\ncomponent App\n".into(),
+            "derive names = [\"a\"]\nderive label = match first(names) { case some(l) => l, case none => \"nothing\" }\n\ncomponent App\n".into(),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, hiding, renamed) in &pairs {
+        let hiding = std::panic::catch_unwind(|| main_bytes(hiding));
+        let renamed = std::panic::catch_unwind(|| main_bytes(renamed));
+        match (hiding, renamed) {
+            (Ok(hiding), Ok(renamed)) if hiding == renamed => {}
+            (Ok(_), Ok(_)) => failures.push(format!("{name}: the two give different plans")),
+            (hiding, renamed) => failures.push(format!("{name}: hiding compiles {}, renamed {}", hiding.is_ok(), renamed.is_ok())),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A case name is a value the action reads, not a state, also where it
+/// hides the state it matched: a line may not write it.
+#[test]
+fn a_line_may_not_write_a_case_name() {
+    let source = "component App\n  state picked: option<string> = none\n  state shown = \"\"\n  action a\n    match picked\n      case some(p)\n        p = \"new\"\n        shown = p\n      case none\n        shown = \"\"\n";
+    refused_at(source, "action.not_state", "p =", 0);
+    let own = "component App\n  state picked: option<string> = none\n  state shown = \"\"\n  action a\n    match picked\n      case some(picked)\n        picked = \"new\"\n        shown = picked\n      case none\n        shown = \"\"\n";
+    refused_at(own, "action.not_state", "picked =", 0);
+}
+
+/// A word of Nux is no case name.
+#[test]
+fn a_case_name_is_no_word_of_nux() {
+    for word in ["none", "true", "here"] {
+        let source = format!("component App\n  state picked: option<string> = none\n  derive d = match picked {{ case some({word}) => \"yes\", case none => \"no\" }}\n");
+        refused_at(&source, "name.reserved", &format!("{word})"), 0);
+    }
+}
+
+/// `some(v)` compared with `none` is an option compared with `none`, on
+/// either side.
+#[test]
+fn some_compared_with_none_compiles() {
+    compiles("component App\n  derive d = some(\"x\") == none\n");
+    compiles("component App\n  derive d = none != some(\"x\")\n");
+}
+
+/// A `match` takes its cases in braces only when a `{` follows its whole
+/// value: a value that holds a `match` in braces is read past, and the
+/// braces of a `match` read inside an argument, a list or brackets close
+/// there.
+#[test]
+fn a_match_in_braces_is_found_past_the_value_it_matches() {
+    let component = |lines: &str| format!("fn twice(x: number): number = x * 2\ncomponent App\n  state picked: option<string> = none\n  state count: option<number> = none\n{lines}");
+    compiles(&component(
+        "  derive label =\n    match (match picked { case some(p) => some(p), case none => none })\n      case none => \"nothing\"\n      case some(q) => \"something\"\n",
+    ));
+    compiles(&component(
+        "  derive label = match (match picked { case some(p) => some(p), case none => none }) { case some(q) => q, case none => \"nothing\" }\n",
+    ));
+    compiles(&component("  derive d = twice(match count { case some(v) => v, case none => 0 })\n"));
+    compiles(&component("  derive xs = [match picked { case some(p) => p, case none => \"x\" }, \"y\"]\n"));
+    let panel = "component Panel\n  state picked: option<string> = none\n  view\n    column\n      text (match picked { case some(p) => p, case none => \"nothing\" })\n";
+    support::clean(&[("main.pr", MAIN), ("panel.pr", panel)], "main");
+}
+
+/// Quoted text in `some( )` compared with an option of an enum is held
+/// to the enum's values: refused at the text.
+#[test]
+fn quoted_text_in_some_compared_with_an_enum_is_one_of_its_values() {
+    let program = |compared: &str| format!("component App\n  state plan: option<enum<\"free\", \"pro\">> = none\n  derive told = plan == {compared}\n");
+    refused_at(&program("some(\"typo\")"), "enum.not_member", "\"typo\"", 0);
+}
+
+/// A rule's name in `some( )` compared with `problem` is held to the
+/// field's rules: refused at the text, on either side, and a rule the
+/// field carries compiles.
+#[test]
+fn a_rule_in_some_compared_with_problem_is_one_of_the_fields_rules() {
+    let program = |compared: &str| {
+        format!("shape Intake\n  email: string  required  format=\"email\"\n\ncomponent App\n  state intake: Intake = Intake(email=\"\")\n  derive mistyped = {compared}\n")
+    };
+    refused_at(&program("problem(intake.email) == some(\"fromat\")"), "problem.rule", "\"fromat\"", 0);
+    refused_at(&program("some(\"fromat\") == problem(intake.email)"), "problem.rule", "\"fromat\"", 0);
+    compiles(&program("problem(intake.email) == some(\"format\")"));
+}
+
+/// The one `optional.unguarded` refusal of `source`.
+fn unguarded(source: &str) -> Refusal {
+    let mut refusals: Vec<Refusal> = support::refused(&[("main.pr", source)], "main");
+    assert_eq!(refusals.len(), 1, "{refusals:#?}");
+    let refusal = refusals.remove(0);
+    assert_eq!(refusal.id, "optional.unguarded", "{refusal:#?}");
+    refusal
+}
+
+/// An option of a map read with `[ ]` is taken apart first, and the map
+/// inside is read with `[ ]`: the fix names the program's own option and
+/// never sends a map to `.at`.
+#[test]
+fn an_option_of_a_map_read_by_key_is_taken_apart_and_read_with_brackets() {
+    let refusal = unguarded("component App\n  state prices: option<map(enum<\"small\", \"large\">, number)> = none\n  derive cost = prices[\"small\"]\n");
+    assert!(refusal.fix.contains("match prices { case some(m) => m[…], case none => … }"), "{}", refusal.fix);
+    assert!(!refusal.fix.contains(".at("), "{}", refusal.fix);
+}
+
+/// An option of a list read with `[ ]` is taken apart first, and the list
+/// inside is read with `.at`: the fix names the program's own option.
+#[test]
+fn an_option_of_a_list_read_by_place_is_taken_apart_and_read_with_at() {
+    let refusal = unguarded("component App\n  state week: option<number[]> = none\n  derive monday = week[0]\n");
+    assert!(refusal.fix.contains("match week { case some(xs) => xs.at(…), case none => none }"), "{}", refusal.fix);
+}
+
+/// A `match` in a view whose every case shows nothing shows nothing: the
+/// plan is the one of the view without it.
+#[test]
+fn a_view_match_that_shows_nothing_is_no_part_of_the_view() {
+    let panel = |shown: &str| format!("component Panel\n  state picked: option<string> = none\n  view\n    column\n{shown}      text \"here\"\n");
+    let without = bytes("without", &panel(""));
+    let with = bytes("with", &panel("      match picked\n        case some(p)\n        case none\n"));
+    assert!(with == without, "a match that shows nothing changed the plan");
+}
+
+/// A `match` written as a value inside a template's `${ }` keeps its
+/// braces: the template ends after them.
+#[test]
+fn a_value_match_reads_inside_a_template() {
+    compiles("component App\n  state picked: option<string> = none\n  derive label = `${match picked { case some(p) => p, case none => \"nothing\" }}!`\n");
+}
+
+/// In lines, the name `case some(v)` gives reads the value matched,
+/// whichever way its case is written: each program compiles to the plan
+/// of the same lines with the case name changed to one nothing has. A
+/// line of the case that
+/// writes what was matched leaves the name as it was: it still reads the
+/// value matched, never `none`, so `shown = p` after `picked = none`
+/// compiles.
+#[test]
+fn a_case_name_in_lines_reads_the_value_matched() {
+    let lines = [
+        ("each case on its line", "match picked\n      case some(NAME) => shown = NAME\n      case none => n = 0"),
+        ("each case's lines beneath it", "match picked\n      case none\n        n = 0\n      case some(NAME)\n        shown = NAME\n        n = 1"),
+        ("what was matched written in the case", "match picked\n      case some(NAME)\n        picked = none\n        shown = NAME\n      case none => n = 0"),
+    ];
+    let mut failures = Vec::new();
+    for (name, written) in lines {
+        let named = |case: &str| std::panic::catch_unwind(|| bytes(name, &program("{lines}", &written.replace("NAME", case))));
+        match (named("p"), named("q")) {
+            (Ok(p), Ok(q)) if p == q => {}
+            (Ok(_), Ok(_)) => failures.push(format!("{name}: the case name changed the plan")),
+            (p, q) => failures.push(format!("{name}: compiles {} {}", p.is_ok(), q.is_ok())),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The ids and places of what `source` is refused, or none.
+fn outcome(source: &str) -> Vec<(String, u32, u32)> {
+    outcome_of(&[("main.pr", source)])
+}
+
+/// The ids and places of what the program of `files`, its root in
+/// `main.pr`, is refused, or none.
+fn outcome_of(files: &[(&str, &str)]) -> Vec<(String, u32, u32)> {
+    match compile(files, "main", &HEADER) {
+        Ok(_) => Vec::new(),
+        Err(refused) => {
+            let mut said: Vec<(String, u32, u32)> = refused.refusals.iter().map(|refusal| (refusal.id.to_string(), refusal.at.start.line, refusal.at.start.column)).collect();
+            said.sort();
+            said
+        }
+    }
+}
+
+/// What is known of a name outside a case, that it or a field of it is
+/// not `none`, is not known of the case name that hides it: a guard of
+/// `a.value` says nothing of the case's `a.value`. The oracle is the
+/// same program with the case name changed to one of the same length
+/// that nothing has, refused alike, at the same places.
+#[test]
+fn a_case_name_hides_what_is_known_of_the_name() {
+    let tops = "shape Item\n  value: option<string>\n\nfn shout(s: string): string = s\n\ncomponent App\n  state a: Item = Item(value=none)\n  state b: option<Item> = none\n  state shown = \"\"\n";
+    let value = |name: &str| format!("{tops}  derive d = a.value != none ? match b {{ case some({name}) => shout({name}.value), case none => \"\" }} : \"\"\n");
+    let lines = |name: &str| format!("{tops}  action go\n    if a.value != none\n      match b\n        case some({name}) => shown = shout({name}.value)\n        case none => shown = \"\"\n");
+    for (place, program) in [("a value", &value as &dyn Fn(&str) -> String), ("lines", &lines)] {
+        let hiding = outcome(&program("a"));
+        assert!(!hiding.is_empty(), "{place}: the outer guard reached the case name's field");
+        assert_eq!(hiding, outcome(&program("z")), "{place}: hiding and renamed are refused differently");
+    }
+}
+
+/// What the case knows of the value matched, that it is not `none`, is
+/// not known of the case name's own field of the same path: in
+/// `match parent.child { case some(parent) => … }` the case's
+/// `parent.child` is the matched child's `child`, which may be `none`,
+/// in a value, in lines and in a view. The oracle is the same program
+/// with the case name changed to one of the same length that nothing
+/// has, refused alike, at the same places.
+#[test]
+fn a_case_name_is_not_known_by_what_its_match_knows() {
+    let tops = "shape Child\n  child: option<string>\n\nshape Parent\n  child: option<Child>\n\nfn shout(s: string): string = s\n\n";
+    let value = |name: &str| {
+        format!("{tops}component App\n  state parent: Parent = Parent(child=none)\n  derive d = match parent.child {{ case some({name}) => shout({name}.child), case none => \"\" }}\n")
+    };
+    let lines = |name: &str| {
+        format!(
+            "{tops}component App\n  state parent: Parent = Parent(child=none)\n  state shown = \"\"\n  action go\n    match parent.child\n      case some({name}) => shown = shout({name}.child)\n      case none => shown = \"\"\n"
+        )
+    };
+    for (place, program) in [("a value", &value as &dyn Fn(&str) -> String), ("lines", &lines)] {
+        let hiding = outcome(&program("parent"));
+        assert!(!hiding.is_empty(), "{place}: the match's knowledge reached the case name's field");
+        assert_eq!(hiding, outcome(&program("qarent")), "{place}: hiding and renamed are refused differently");
+    }
+    let view = |name: &str| {
+        format!(
+            "{tops}component Panel\n  state parent: Parent = Parent(child=none)\n  view\n    column\n      match parent.child\n        case some({name}) => text shout({name}.child)\n        case none => text \"\"\n"
+        )
+    };
+    let (hiding, renamed) = (view("parent"), view("qarent"));
+    let hiding = outcome_of(&[("main.pr", MAIN), ("panel.pr", &hiding)]);
+    assert!(!hiding.is_empty(), "a view: the match's knowledge reached the case name's field");
+    assert_eq!(hiding, outcome_of(&[("main.pr", MAIN), ("panel.pr", &renamed)]), "a view: hiding and renamed are refused differently");
+}
+
+/// A case name reads the value matched as the `match` read it, whatever
+/// its case knows when the name is read: a guard of `picked` inside the
+/// case of `match (picked == none ? none : picked)` leaves `p` the value
+/// matched, in a value and in a view.
+#[test]
+fn a_case_name_reads_the_value_its_match_read() {
+    compiles(
+        "component App\n  state picked: option<string> = none\n  derive d = match (picked == none ? none : picked) { case some(p) => picked != none ? p : \"\", case none => \"\" }\n",
+    );
+    let panel = "component Panel\n  state picked: option<string> = none\n  view\n    column\n      match (picked == none ? none : picked)\n        case some(p) => text (picked != none ? p : \"\")\n        case none => text \"\"\n";
+    support::clean(&[("main.pr", MAIN), ("panel.pr", panel)], "main");
+}
+
+/// In a view, a case name that hides the value an outer `match` reads
+/// leaves the outer case name reading that value. The oracle is the same
+/// view with the inner case name changed to one nothing has: both give
+/// the same plan.
+#[test]
+fn a_view_case_name_hides_the_value_an_outer_match_reads() {
+    let panel = |name: &str| {
+        format!(
+            "component Panel\n  state a: option<string> = none\n  state c: option<string> = none\n  view\n    column\n      match a\n        case some(x)\n          column\n            match c\n              case some({name}) => text x\n              case none => text x\n        case none => text \"m\"\n"
+        )
+    };
+    assert!(bytes("hiding", &panel("a")) == bytes("renamed", &panel("y")), "the inner case name changed what the outer one reads");
+}
+
+/// `match`es written as values one inside another, each matching
+/// `some(x + x)` of the case name around it and naming its own case `x`:
+/// each read of a case name reads a local, so each level adds the same
+/// code. The oracle is the plan's size at three depths: its growth from
+/// ten levels to twenty is its growth from twenty to thirty, give or take
+/// the wider numbers a longer body's jumps take. Were the value matched
+/// written again at each read, each level would double the plan.
+#[test]
+fn nested_case_names_grow_the_plan_linearly() {
+    let panel = |depth: usize| {
+        let mut value = "x".to_string();
+        for _ in 0..depth {
+            value = format!("match some(x + x) {{ case some(x) => {value}, case none => 0 }}");
+        }
+        format!("component Panel\n  state s: option<number> = none\n  derive d = match s {{ case some(x) => {value}, case none => 0 }}\n  view\n    column\n      text `${{d}}`\n")
+    };
+    let size = |depth: usize| bytes(&format!("{depth} levels"), &panel(depth)).len();
+    let (ten, twenty, thirty) = (size(10), size(20), size(30));
+    let (first, second) = (twenty.saturating_sub(ten), thirty.saturating_sub(twenty));
+    assert!(first > 0 && second.abs_diff(first) <= first / 4, "the plan is {ten}, {twenty} and {thirty} bytes at 10, 20 and 30 levels");
+}
+
+/// How many instructions of each kind all the plan's code holds.
+fn kinds(plan: &Plan) -> std::collections::HashMap<std::mem::Discriminant<Instr>, usize> {
+    let mut counted = std::collections::HashMap::new();
+    for instr in &plan.tables().code {
+        *counted.entry(std::mem::discriminant(instr)).or_insert(0) += 1;
+    }
+    counted
+}
+
+/// The value matched is worked out once however many times the case name
+/// is read: read four times, the plan holds three reads of a local, three
+/// unwrappings and three sums more than read once, and every other
+/// instruction as often, the reads of the list and the taking of its
+/// item among them.
+#[test]
+fn a_case_name_reads_the_value_matched_once() {
+    let panel = |value: &str| {
+        format!("component Panel\n  state names: number[] = [1, 2]\n  derive d = match first(names) {{ case some(v) => {value}, case none => 0 }}\n  view\n    column\n      text `${{d}}`\n")
+    };
+    let once = kinds(&panel_plan("once", &panel("v")));
+    let four = kinds(&panel_plan("four times", &panel("v + v + v + v")));
+    let mut expected = once;
+    for instr in [Instr::Local(0), Instr::Unwrap, Instr::Add] {
+        *expected.entry(std::mem::discriminant(&instr)).or_insert(0) += 3;
+    }
+    assert_eq!(four, expected);
+}
+
+/// The code of each binding of the plan that works out a value matched
+/// into a local.
+fn hoisting_bindings(plan: &Plan) -> Vec<Vec<Instr>> {
+    let tables = plan.tables();
+    tables
+        .bindings
+        .iter()
+        .map(|binding| {
+            let start = binding.value.start as usize;
+            tables.code[start..start + binding.value.len as usize].to_vec()
+        })
+        .filter(|code| code.iter().any(|instr| matches!(instr, Instr::SetLocal(_))))
+        .collect()
+}
+
+/// A view's text under three `match`es, reading the outermost case name:
+/// it compiles, its plan is the plan with that name renamed to one of the
+/// same length, and the one body that reads it works out `a`, the value
+/// the outermost `match` matched, and nothing else of the state.
+#[test]
+fn a_view_body_reads_the_outermost_of_three_case_names() {
+    let panel = |name: &str| {
+        format!(
+            "component Panel\n  state a: option<string> = none\n  state b: option<string> = none\n  state c: option<string> = none\n  view\n    column\n      match a\n        case some({name})\n          column\n            match b\n              case some(y)\n                column\n                  match c\n                    case some(z) => text {name}\n                    case none => text \"c\"\n              case none => text \"b\"\n        case none => text \"a\"\n"
+        )
+    };
+    assert!(bytes("x", &panel("x")) == bytes("w", &panel("w")), "renaming the outermost case name changed the plan");
+    let plan = panel_plan("x", &panel("x"));
+    let [body] = hoisting_bindings(&plan).try_into().unwrap_or_else(|bodies: Vec<_>| panic!("{bodies:?}"));
+    let states: Vec<&Instr> = body.iter().filter(|instr| state_read(instr)).collect();
+    assert_eq!(states, [&Instr::Own(0)], "{body:?}");
+}
+
+/// A view's text under three `match`es, each matching a value made of the
+/// case name around it, reading the innermost: its body works out each
+/// value matched once, the outermost first, each before the one that
+/// reads it. The oracle is the order of the body's instructions, and the
+/// plan of the same view with every case name renamed.
+#[test]
+fn a_view_body_works_out_the_outermost_value_matched_first() {
+    let panel = |[x, y, z]: [&str; 3]| {
+        format!(
+            "component Panel\n  state a: option<string> = none\n  view\n    column\n      match a\n        case some({x})\n          column\n            match some(`${{{x}}}!`)\n              case some({y})\n                column\n                  match some(`${{{y}}}?`)\n                    case some({z}) => text {z}\n                    case none => text \"c\"\n              case none => text \"b\"\n        case none => text \"a\"\n"
+        )
+    };
+    assert!(bytes("xyz", &panel(["x", "y", "z"])) == bytes("uvw", &panel(["u", "v", "w"])), "renaming the case names changed the plan");
+    let plan = panel_plan("xyz", &panel(["x", "y", "z"]));
+    let bodies = hoisting_bindings(&plan);
+    let body = bodies.iter().find(|code| code.iter().filter(|instr| matches!(instr, Instr::SetLocal(_))).count() == 3).unwrap_or_else(|| panic!("{bodies:?}"));
+    let set: Vec<(usize, u16)> = body.iter().enumerate().filter_map(|(at, instr)| if let Instr::SetLocal(local) = instr { Some((at, *local)) } else { None }).collect();
+    let first_read = |local: u16| body.iter().position(|instr| *instr == Instr::Local(local)).unwrap_or_else(|| panic!("local {local} is never read: {body:?}"));
+    let state = body.iter().position(state_read).unwrap_or_else(|| panic!("`a` is never read: {body:?}"));
+    // `a` is read first, then each value is set and read by the next.
+    assert!(state < set[0].0, "{body:?}");
+    assert!(set[0].0 < first_read(set[0].1) && first_read(set[0].1) < set[1].0, "{body:?}");
+    assert!(set[1].0 < first_read(set[1].1) && first_read(set[1].1) < set[2].0, "{body:?}");
+    assert!(set[2].0 < first_read(set[2].1), "{body:?}");
+}
+
+/// A case name whose `match` is not around it is a fault of the emitter,
+/// never code that reads another body's local: a checked tree made by
+/// hand, its one read given an id no `match` gives, is not written.
+#[test]
+fn a_case_name_read_out_of_reach_is_a_fault() {
+    let panel = "component Panel\n  state picked: option<string> = none\n  derive d = match picked { case some(p) => p, case none => \"x\" }\n  view\n    column\n      text d\n";
+    let mut checked = check(&[("main.pr", MAIN), ("panel.pr", panel)], "main").unwrap_or_else(|refused| panic!("{refused:#?}"));
+    let component = checked.components.iter_mut().find(|component| component.name.text == "Panel").expect("the panel");
+    let value = &mut component.derives[0].value;
+    let ExprKind::Match { cases, .. } = &mut value.kind else { panic!("{value:?}") };
+    let mut moved = 0;
+    for case in cases.iter_mut() {
+        if let ExprKind::Read(Read::Matched(id)) = &mut case.value.kind {
+            *id += 1000;
+            moved += 1;
+        }
+    }
+    assert_eq!(moved, 1, "the case name's one read");
+    let refused = emit(&checked, &HEADER).expect_err("a read out of reach is written");
+    assert!(refused.faults.iter().any(|fault| fault.detail.contains("out of reach")), "{refused:#?}");
+}
+
+/// `submit` beneath a check, inside `case some(v)`, by the rules of
+/// `submit.unchecked` and `submit.changed`: `v` is checked and no line
+/// sets it, so `submit(v)` stands though a line sets what was matched;
+/// and `answers` itself, an option, is never submitted: `submit(answers)`
+/// is refused `submit.value`, whose message says to take it apart with
+/// `match` (as `valid(answers)` is refused).
+#[test]
+fn a_case_name_is_checked_and_submitted_as_itself() {
+    let program = |lines: &str| {
+        format!(
+            "use app_opened from \"nux/app\"\nuse submit from \"nuxie/responses\"\n\nshape Intake\n  email: string  required  format=\"email\"\n\ncomponent App\n  state answers: option<Intake> = none\n\n  on app_opened\n    finish\n\n  action finish\n    match answers\n      case some(v)\n{lines}      case none\n"
+        )
+    };
+    compiles(&program("        if valid(v)\n          answers = some(Intake(email=\"\"))\n          submit(v)\n"));
+    let other = program("        if valid(v)\n          answers = some(Intake(email=\"\"))\n          submit(answers)\n");
+    refused_at(&other, "submit.value", "answers)", 0);
+}
+
+/// Steps that wait inside a case whose name hides a `let` of the steps:
+/// after the wait the case reads its name, and after the case the steps
+/// read the `let`. The oracle is the server program of the same steps
+/// with the case name changed to one of the same length that nothing
+/// has.
+#[test]
+fn steps_that_wait_inside_a_case_read_both_names_after() {
+    let program = |name: &str| {
+        format!(
+            "shape Contact\n  id: string\n\nsend server create_contact(email: string, source: string): Contact\nsend server keep_text(t: string)\n\nsend server probe(email: string, note: option<string>)\n  let tag = \"plain\"\n  match note\n    case some({name})\n      let made = create_contact(email=email, source={name})\n      keep_text(t=`${{made.id}} ${{{name}}}`)\n    case none\n      keep_text(t=tag)\n  keep_text(t=tag)\n\nevent client started()\n\ncomponent App\n  on started\n    leave\n  action leave\n    exit\n"
+        )
+    };
+    let server = |source: &str| {
+        let (_, server, _) = compile_with_server(&[("main.pr", source)], "main", &HEADER).unwrap_or_else(|refused| panic!("{source}\n{refused:#?}"));
+        let server = server.expect("a server program");
+        encode_plan(server.tables()).expect("the server program encodes")
+    };
+    assert!(server(&program("tag")) == server(&program("tog")), "a case name that hides a `let` changed what the steps read");
+}
+
+/// What compiling `source` as the program `main` gives: nothing when it
+/// compiles, and otherwise the ids of what was refused, a fault as
+/// `fault`, in order.
+fn compiled(source: &str) -> Result<(), Vec<&'static str>> {
+    compile(&[("main.pr", source)], "main", &HEADER).map(|_| ()).map_err(|refused| {
+        let mut ids: Vec<&'static str> = refused.refusals.iter().map(|refusal| refusal.id).collect();
+        ids.extend(refused.faults.iter().map(|_| "fault"));
+        ids.sort_unstable();
+        ids
+    })
+}
+
+/// A program whose root opens `Home`, a page of plans, with `{home}` the
+/// lines of `Home`'s view and `{state}` a member line of `Card`, which
+/// `Home` shows once with the prop `p` given.
+const ANALYSED: &str = "\
+routes nav
+  home \"/\"
+
+shape Plan
+  id: string
+  title: string
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home(plans=[Plan(id=\"y\", title=\"Yearly\")])
+
+component Home
+  props
+    plans: Plan[]
+  state picked: option<string> = none
+  view
+    column
+      Card(p=some(\"b\"))
+{home}
+component Card
+  props
+    p: option<string>
+  {state}
+  view
+    column
+      text \"card\"
+
+component Row
+  props
+    title: string
+  view
+    text title
+";
+
+/// [`ANALYSED`] with its open places filled.
+fn analysed(home: &str, state: &str) -> String {
+    ANALYSED.replace("{home}", home).replace("{state}", state)
+}
+
+/// A read of a case name has every property of what its `match` matched:
+/// each analysis that walks a value says of it what it says of that
+/// value. The oracle is not the compiler's rule but the same program with
+/// what was matched written out where the case name is read: each pair
+/// compiles, or is refused the same ids. One row for each analysis a
+/// program can reach with a case name; the rest are named in the PR.
+#[test]
+fn a_case_name_reads_as_what_its_match_matched() {
+    let plain_home = "      text \"home\"\n";
+    let plain_state = "state s = \"\"";
+    // (analysis, the program reading a case name, the same with what was
+    // matched written in its place)
+    let rows: [(&str, String, String); 6] = [
+        (
+            "a state's start is fixed: a written value matched",
+            "component App\n  state label = match some(\"x\") { case some(v) => v, case none => \"\" }\n".into(),
+            "component App\n  state label = match some(\"x\") { case some(v) => \"x\", case none => \"\" }\n".into(),
+        ),
+        (
+            "a state's start is fixed: a state matched is not",
+            "component App\n  state other = \"a\"\n  state label = match some(other) { case some(v) => v, case none => \"\" }\n".into(),
+            "component App\n  state other = \"a\"\n  state label = match some(other) { case some(v) => other, case none => \"\" }\n".into(),
+        ),
+        (
+            "a state's start is fixed: a component's optional prop matched",
+            analysed(plain_home, "state s = match p { case some(v) => v, case none => \"\" }"),
+            analysed(plain_home, "state s = match p { case some(v) => match p { case some(w) => w, case none => \"\" }, case none => \"\" }"),
+        ),
+        (
+            "a row's key reads its item: a field of the item matched in the key",
+            analysed(
+                "      for plan in plans key=(match some(plan.id) { case some(id) => id, case none => \"missing\" })\n        Row(title=plan.title)\n",
+                plain_state,
+            ),
+            analysed(
+                "      for plan in plans key=(match some(plan.id) { case some(id) => plan.id, case none => \"missing\" })\n        Row(title=plan.title)\n",
+                plain_state,
+            ),
+        ),
+        (
+            "a row's key reads its item: a state a view's `match` matched",
+            analysed(
+                "      match picked\n        case some(x)\n          column\n            for plan in plans key=x\n              Row(title=plan.title)\n        case none => text \"none\"\n",
+                plain_state,
+            ),
+            analysed(
+                "      match picked\n        case some(x)\n          column\n            for plan in plans key=(match picked { case some(y) => y, case none => \"\" })\n              Row(title=plan.title)\n        case none => text \"none\"\n",
+                plain_state,
+            ),
+        ),
+        (
+            "a row's key reads its item: what a view's `match` matched, written out",
+            analysed(
+                "      match some(\"k\")\n        case some(x)\n          column\n            for plan in plans key=x\n              Row(title=plan.title)\n        case none => text \"none\"\n",
+                plain_state,
+            ),
+            analysed(
+                "      match some(\"k\")\n        case some(x)\n          column\n            for plan in plans key=\"k\"\n              Row(title=plan.title)\n        case none => text \"none\"\n",
+                plain_state,
+            ),
+        ),
+    ];
+    for (analysis, case_name, in_place) in &rows {
+        assert_eq!(compiled(case_name), compiled(in_place), "{analysis}\n{case_name}");
+    }
+    // The table holds programs the rule takes and programs it refuses, so
+    // it tells its two answers apart.
+    assert!(rows.iter().any(|(_, _, in_place)| compiled(in_place).is_ok()));
+    assert!(rows.iter().any(|(_, _, in_place)| compiled(in_place).is_err()));
+}
+
+/// A table program with a place for a type wherever one is written:
+/// `{top}` above the root, `{members}` among the root's members, `{props}`
+/// among `Page`'s props and `{use}` after `label` where the root uses
+/// `Page`. `Box` holds an entry.
+const TABLED: &str = r#"routes nav
+  a "/a/:id"
+
+event client started()
+
+shape Box
+  n: number
+  at: Entry
+{top}
+component App
+  on started
+    begin
+
+  state seen = ""
+{members}
+  action begin
+    nav = push(nav, path("a", "x"))
+
+  action close
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      Page(close=close, label="x"{use})
+
+component Page
+  props
+    close: action
+    label: string
+{props}
+  view
+    column
+      text label id="label"
+      button id="close" press=close
+        text "Close"
+"#;
+
+/// [`TABLED`] with each of `holes` filled, a type written for `{T}` and
+/// a value for `{V}` in each, and every other hole left empty.
+fn tabled(holes: &[(&str, &str)], ty: &str, value: &str) -> String {
+    let mut source = TABLED.to_string();
+    for (hole, text) in holes {
+        source = source.replace(hole, &text.replace("{T}", ty).replace("{V}", value));
+    }
+    for hole in ["{top}", "{members}", "{props}", "{use}"] {
+        source = source.replace(hole, "");
+    }
+    source
+}
+
+/// Where `written` is, found first after `anchor` in `source`: from its
+/// first character to just past its last.
+fn span_after(source: &str, anchor: &str, written: &str) -> Span {
+    let (from, _) = source.match_indices(anchor).next().unwrap_or_else(|| panic!("{anchor:?} is not in\n{source}"));
+    let from = from + anchor.len();
+    let offset = from + source[from..].find(written).unwrap_or_else(|| panic!("{written:?} is not after {anchor:?} in\n{source}"));
+    let before = &source[..offset];
+    let line = u32::try_from(before.matches('\n').count() + 1).unwrap();
+    let column = u32::try_from(before.rsplit('\n').next().unwrap_or("").chars().count() + 1).unwrap();
+    let length = u32::try_from(written.chars().count()).unwrap();
+    Span::new(Pos::new(line, column), Pos::new(line, column + length))
+}
+
+fn shown_span(at: Span) -> String {
+    format!("{}:{}-{}:{}", at.start.line, at.start.column, at.end.line, at.end.column)
+}
+
+/// One place a type is refused for what it is, wherever it is written:
+/// the holes of [`TABLED`] it fills, the text the type is written after,
+/// and each form of the type tried, with the value `{V}` takes.
+struct Marked {
+    what: &'static str,
+    id: &'static str,
+    holes: &'static [(&'static str, &'static str)],
+    anchor: &'static str,
+    forms: &'static [(&'static str, &'static str)],
+}
+
+const MARKED: &[Marked] = &[
+    Marked {
+        what: "a prop holds a router only as itself",
+        id: "router.value",
+        holes: &[("{props}", "    at: {T}\n"), ("{use}", ", at={V}")],
+        anchor: "    at: ",
+        forms: &[("option<Router>", "none"), ("option<Router>[]", "[]")],
+    },
+    Marked {
+        what: "a read of a source that states no answer holds no entry",
+        id: "entry.value",
+        holes: &[("{top}", "source server quote()\n"), ("{members}", "  resource held: {T} = quote()\n")],
+        anchor: "resource held: ",
+        forms: &[("option<Entry>", ""), ("option<Entry>[]", ""), ("option<Box>", "")],
+    },
+    Marked {
+        what: "a read of a source that states no answer holds no router",
+        id: "router.value",
+        holes: &[("{top}", "source server quote()\n"), ("{members}", "  resource held: {T} = quote()\n")],
+        anchor: "resource held: ",
+        forms: &[("option<Router>", "")],
+    },
+    Marked {
+        what: "a send is handed no entry",
+        id: "entry.value",
+        holes: &[("{top}", "send server tell(at: {T})\n")],
+        anchor: "tell(at: ",
+        forms: &[("option<Entry>", ""), ("option<Box>", "")],
+    },
+    Marked {
+        what: "a shape holds no router",
+        id: "router.value",
+        holes: &[("{top}", "shape Held\n  at: {T}\n")],
+        anchor: "shape Held\n  at: ",
+        forms: &[("option<Router>", "")],
+    },
+    Marked {
+        what: "a map holds no shape that holds an entry",
+        id: "entry.value",
+        holes: &[("{top}", "shape Outer\n  all: map(enum<\"a\", \"b\">, {T})\n")],
+        anchor: "all: map(enum<\"a\", \"b\">, ",
+        forms: &[("option<Box>", "")],
+    },
+    Marked {
+        what: "a state holds no location",
+        id: "location.value",
+        holes: &[("{members}", "  state where: {T} = none\n")],
+        anchor: "state where: ",
+        forms: &[("option<Location>", "")],
+    },
+    Marked {
+        what: "only a prop holds an action",
+        id: "action.held",
+        holes: &[("{members}", "  state go: {T} = none\n")],
+        anchor: "state go: ",
+        forms: &[("option<action>", "")],
+    },
+];
+
+/// A type refused for where it stands is marked as written, the whole
+/// of it: what an option holds is marked as the option, and inside a
+/// list the option the list holds.
+#[test]
+fn a_type_an_option_holds_is_marked_as_the_whole_option() {
+    let mut failures = Vec::new();
+    for row in MARKED {
+        for &(form, value) in row.forms {
+            let source = tabled(row.holes, form, value);
+            let refusals = support::refused(&[("main.pr", &source)], "main");
+            // The option, which a list may hold.
+            let at = span_after(&source, row.anchor, form.trim_end_matches("[]"));
+            let marks = refusals.iter().filter(|refusal| refusal.id == row.id).map(|refusal| shown_span(refusal.at)).collect::<Vec<_>>();
+            if !refusals.iter().any(|refusal| refusal.id == row.id && refusal.at == at) {
+                failures.push(format!("{}, `{form}`: {} at {}, marked {marks:?}", row.what, row.id, shown_span(at)));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A word written as a type that is no type here is marked at the word
+/// inside the option around it, so an edit of the word writes only the
+/// word.
+#[test]
+fn a_word_that_is_no_type_is_marked_at_the_word_inside_an_option() {
+    // (what, the word, the option written around it)
+    let rows = [
+        ("a shape's name misspelled", "Bxo", "option<Bxo>"),
+        ("a state's name", "seen", "option<seen>"),
+        ("`map` written alone", "map", "option<map>"),
+    ];
+    let mut failures = Vec::new();
+    for (what, word, form) in rows {
+        let holes: &[(&str, &str)] = &[("{members}", "  state kept: {T} = none\n")];
+        let source = tabled(holes, form, "");
+        let refusals = support::refused(&[("main.pr", &source)], "main");
+        let at = span_after(&source, "state kept: ", word);
+        let [refusal] = refusals.as_slice() else { panic!("{what}: one refusal of `{form}`\n{refusals:#?}") };
+        if refusal.at != at {
+            failures.push(format!("{what}: marked {}, not at `{word}`, {}", shown_span(refusal.at), shown_span(at)));
+        }
+        if let Some(edit) = refusal.write.as_ref().filter(|edit| edit.at != at) {
+            failures.push(format!("{what}: the edit of `{form}` writes at {}, not at `{word}`", shown_span(edit.at)));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A page with a value of each type the rows below show: `{derive}` is
+/// what `d` derives and `{content}` the content of the first `text`.
+const SHOWN: &str = "routes nav
+  page \"/\"
+
+event client opened()
+
+fn twice(x: number): number = x * 2
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"page\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Page()
+
+component Page
+  state guess: option<number> = none
+  state maybe: option<string> = none
+  state count = 0
+  state counts: number[] = [1]
+  state flag = false
+  state note = \"\"
+  state names: string[] = [\"a\"]
+  derive d = {derive}
+  action go
+    note = \"x\"
+  view
+    column
+      text {content}
+      button press=go
+        text \"Go\"
+";
+
+/// [`SHOWN`] with `hole` holding `text` and every other hole what it
+/// holds when a row leaves it.
+fn shown_with(hole: &str, text: &str) -> String {
+    let mut source = SHOWN.replace(hole, text);
+    for (hole, plain) in [("{derive}", "count"), ("{content}", "\"x\"")] {
+        source = source.replace(hole, plain);
+    }
+    source
+}
+
+/// A number shown as text is offered the template that shows it, the
+/// whole value as written in `${ }`, whatever form the value is written
+/// in: a name, a call, and a `match` that takes an option apart, on its
+/// own and handed to a call. One refusal each, with an edit that writes
+/// the value as written inside the template, and the edited program
+/// checks clean. (Set into a state, a `match` is refused at each case's
+/// value, so that place has no row here.)
+#[test]
+fn a_number_a_match_gives_as_text_is_offered_the_template() {
+    let rows = [
+        "count",
+        "twice(count)",
+        "(match guess { case some(g) => g, case none => 5 })",
+        "twice(match guess { case some(g) => g, case none => 5 })",
+        "(match first(counts) { case some(c) => c, case none => 0 })",
+        "(match counts.at(0) { case some(c) => c, case none => 0 })",
+        "(match some(count) { case some(c) => c, case none => 0 })",
+    ];
+    let compiles = |source: &str| check(&[("main.pr", source)], "main").is_ok();
+    assert!(compiles(&shown_with("{content}", "\"x\"")), "the plain program compiles");
+    let mut failures = Vec::new();
+    {
+        for value in rows {
+            let source = shown_with("{content}", value);
+            let refusals = support::refused(&[("main.pr", &source)], "main");
+            let inner = value.strip_prefix('(').and_then(|value| value.strip_suffix(')')).unwrap_or(value);
+            let template = format!("`${{{inner}}}`");
+            let at = span_after(&source, "text ", value);
+            let [refusal] = refusals.as_slice() else {
+                failures.push(format!("`{value}`: one refusal, found {refusals:#?}"));
+                continue;
+            };
+            let edit = refusal.write.as_ref().map(|edit| (shown_span(edit.at), edit.text.as_str()));
+            if refusal.id != "type.mismatch" || refusal.written != Some(Written::NumberAsText) || edit != Some((shown_span(at), template.as_str())) {
+                failures.push(format!("`{value}`: {} ({:?}) with the edit {edit:?}, not {template} at {}", refusal.id, refusal.written, shown_span(at)));
+                continue;
+            }
+            let edited = support::with_edit(&source, refusal.write.as_ref().unwrap());
+            if !compiles(&edited) {
+                failures.push(format!("`{value}`: the edited program is refused\n{edited}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Each edit that writes a value the author wrote back into the program
+/// takes the option forms, `some(…)`, `first(xs)`, `xs.at(i)` and a
+/// `match`, as it takes a name: a choice written with `if … then … else`
+/// is offered the same choice with `?` and `:`, and a value asked as a
+/// condition is offered the comparison that asks it. The oracle is the
+/// same place with a name of the same type: the same refusals, an edit
+/// where it has one, and each edit gives a program that checks clean.
+/// (A `match` asked as a condition is refused at each case's value, so
+/// it has no row here.)
+#[test]
+fn an_edit_that_writes_a_value_back_takes_the_option_forms() {
+    // (what, hole, a name's form, an option form)
+    let rows = [
+        ("a choice of a `match`", "{derive}", "if flag then count else 0", "if flag then match guess { case some(g) => g, case none => 5 } else 0"),
+        ("a choice of `first`", "{derive}", "if flag then maybe else none", "if flag then first(names) else none"),
+        ("a choice of `.at`", "{derive}", "if flag then maybe else none", "if flag then names.at(0) else none"),
+        ("a choice of `some`", "{derive}", "if flag then maybe else none", "if flag then some(note) else none"),
+        ("a condition of `first`", "{derive}", "maybe ? 1 : 2", "first(names) ? 1 : 2"),
+        ("a condition of `.at`", "{derive}", "maybe ? 1 : 2", "names.at(0) ? 1 : 2"),
+        ("a condition of `some`", "{derive}", "maybe ? 1 : 2", "some(note) ? 1 : 2"),
+    ];
+    let mut failures = Vec::new();
+    for (what, hole, today, option) in rows {
+        let today_source = shown_with(hole, today);
+        let option_source = shown_with(hole, option);
+        let today_refusals = support::refused(&[("main.pr", &today_source)], "main");
+        let option_refusals = support::refused(&[("main.pr", &option_source)], "main");
+        let said = |refusals: &[Refusal]| refusals.iter().map(|refusal| (refusal.id, refusal.written, refusal.write.is_some())).collect::<Vec<_>>();
+        if said(&today_refusals) != said(&option_refusals) {
+            failures.push(format!("{what}: `{today}` is refused {:?}, `{option}` {:?}", said(&today_refusals), said(&option_refusals)));
+        }
+        for refusal in &option_refusals {
+            let Some(edit) = &refusal.write else { continue };
+            let edited = support::with_edit(&option_source, edit);
+            if let Err(refused) = check(&[("main.pr", &edited)], "main") {
+                let ids: Vec<&str> = refused.refusals.iter().map(|refusal| refusal.id).collect();
+                failures.push(format!("{what}: the edit of {} writes {:?}, and the program is refused {ids:?}", refusal.id, edit.text));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Whether the edit `refusal`, one of `refused`, the refusals of the one
+/// file `source`, carries holds: the program with it in place compiles, or
+/// is refused only what `source` was refused elsewhere, each place read
+/// past the edit ([`support::moved`]); that refusal is not among them.
+fn edit_holds(source: &str, refused: &[Refusal], refusal: &Refusal) -> Result<(), String> {
+    let Some(edit) = &refusal.write else { return Ok(()) };
+    let edited = support::with_edit(source, edit);
+    let Err(after) = check(&[("main.pr", edited.as_str())], "main") else { return Ok(()) };
+    let before: Vec<(&str, Pos)> = refused.iter().filter(|other| !std::ptr::eq(*other, refusal)).map(|other| (other.id, support::moved(other.at.start, edit))).collect();
+    let new: Vec<String> = after
+        .refusals
+        .iter()
+        .filter(|other| !before.contains(&(other.id, other.at.start)))
+        .map(|other| format!("{} at {}:{}: {}", other.id, other.at.start.line, other.at.start.column, other.message))
+        .collect();
+    if new.is_empty() { Ok(()) } else { Err(format!("the edit `{}` gives\n{edited}\nrefused {new:?}", edit.text)) }
+}
+
+/// What a row of [`every_edit_an_option_form_offers_holds`] requires of
+/// the refusal of its id: its edit, written so, or none, or either.
+enum Offered {
+    Edit(&'static str),
+    NoEdit,
+    Either,
+}
+
+/// A program of shapes `top`, then the component `App` with `members`.
+fn app(top: &str, members: &str) -> String {
+    format!("{top}component App\n{members}")
+}
+
+const USER: &str = "shape User\n  nick: option<string>\n  name: string\n\n";
+
+/// Each edit an old option form is given holds ([`edit_holds`]): the
+/// program with it in place is refused neither that refusal there nor
+/// anything it was not refused already, the promise of every edit; where
+/// it would not hold, the refusal keeps its fix and has no edit. The rows
+/// are review round 1's failing inputs (a field that is an option already
+/// read with `?.`; `??` with an option on the right, after a `?.`, after a
+/// value that is never `none`, twice, and before `[]`; a name a case would
+/// give that is a word of the language or names something else; a list in
+/// brackets read at a place; an `else` whose lines set the value matched)
+/// and their neighbors. Where the common form is written, the edit is
+/// offered and is the one shown.
+#[test]
+fn every_edit_an_option_form_offers_holds() {
+    let maybes = "  state a: option<string> = none\n  state b: option<string> = none\n  state c = \"c\"\n  state maybe: option<number> = none\n  state n = 0\n";
+    let lists = "  state flag = true\n  state xs = [1, 2]\n  state ys = [3, 4]\n";
+    let rows: Vec<(&str, String, &str, Offered)> = vec![
+        ("a field that is an option, read with `?.`", app(USER, "  state who: option<User> = none\n  derive shown = who?.nick\n"), "option.question_dot", Offered::Edit("match who { case some(who) => who.nick, case none => none }")),
+        ("a field read with `?.`", app(USER, "  state who: option<User> = none\n  derive shown = who?.name\n"), "option.question_dot", Offered::Edit("match who { case some(who) => some(who.name), case none => none }")),
+        ("`??` with a plain value on the right", app("", &format!("{maybes}  derive d = maybe ?? 0\n")), "option.fallback", Offered::Edit("match maybe { case some(maybe) => maybe, case none => 0 }")),
+        ("`??` with an option on the right", app("", &format!("{maybes}  derive d = a ?? b\n")), "option.fallback", Offered::Edit("match a { case some(a) => some(a), case none => b }")),
+        ("`??` with an option on the right, where a plain value is wanted", app("", &format!("{maybes}  state s: string = a ?? b\n")), "option.fallback", Offered::Either),
+        ("`??` after `?.` of a field that is an option", app(USER, "  state who: option<User> = none\n  derive shown = who?.nick ?? \"anon\"\n"), "option.fallback", Offered::Edit("match who { case some(who) => match who.nick { case some(nick) => nick, case none => \"anon\" }, case none => \"anon\" }")),
+        ("`??` after `?.` of a field that is an option with an option on the right", app(USER, "  state who: option<User> = none\n  state backup: option<string> = none\n  derive shown = who?.nick ?? backup\n"), "option.fallback", Offered::Edit("match who { case some(who) => match who.nick { case some(nick) => some(nick), case none => backup }, case none => backup }")),
+        ("`??` after `?.` of a plain field", app(USER, "  state who: option<User> = none\n  derive shown = who?.name ?? \"anon\"\n"), "option.fallback", Offered::Edit("match who { case some(who) => who.name, case none => \"anon\" }")),
+        ("`??` after `?.` of a plain field with an option on the right", app(USER, "  state who: option<User> = none\n  state backup: option<string> = none\n  derive shown = who?.name ?? backup\n"), "option.fallback", Offered::Edit("match who { case some(who) => some(who.name), case none => backup }")),
+        ("`?.` on a plain value, plain field", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive shown = who?.name\n"), "option.question_dot", Offered::Edit("who.name")),
+        ("`?.` on a plain value, option field", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive shown = who?.nick\n"), "option.question_dot", Offered::Edit("who.nick")),
+        ("`?.` on a parenthesized plain conditional", app(USER, "  state flag = true\n  state a = User(nick=none, name=\"Ada\")\n  state b = User(nick=none, name=\"Bob\")\n  derive shown = (flag ? a : b)?.name\n"), "option.question_dot", Offered::Edit("(flag ? a : b).name")),
+        ("`??` after `?.` on a plain value, plain field", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive shown = who?.name ?? \"anon\"\n"), "option.fallback", Offered::Edit("who.name")),
+        ("`??` after `?.` on a plain value, plain field, option right", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  state backup: option<string> = none\n  derive shown = who?.name ?? backup\n"), "option.fallback", Offered::Edit("some(who.name)")),
+        ("`??` after `?.` on a plain value, option field, plain right", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive shown = who?.nick ?? \"anon\"\n"), "option.fallback", Offered::Edit("match who.nick { case some(nick) => nick, case none => \"anon\" }")),
+        ("`??` after `?.` on a plain value, option field, option right", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  state backup: option<string> = none\n  derive shown = who?.nick ?? backup\n"), "option.fallback", Offered::Edit("match who.nick { case some(nick) => some(nick), case none => backup }")),
+        ("`??` after a value that is never `none`", app("", &format!("{maybes}  derive d = n ?? 0\n")), "option.fallback", Offered::Edit("n")),
+        ("`??` after a plain value with an option on the right", app("", &format!("{maybes}  derive d = n ?? maybe\n")), "option.fallback", Offered::Edit("some(n)")),
+        ("`??` after a plain value with a mismatched right side", app("", &format!("{maybes}  derive d = n ?? \"oops\"\n")), "option.fallback", Offered::NoEdit),
+        ("`??` twice", app("", &format!("{maybes}  derive d = a ?? b ?? c\n")), "option.fallback", Offered::NoEdit),
+        ("`?.` then `??` twice", app(USER, "  state who: option<User> = none\n  state b: option<string> = none\n  derive d = who?.nick ?? b ?? \"anon\"\n"), "option.fallback", Offered::NoEdit),
+        ("chained `?.`", app(&format!("shape Outer\n  inner: option<User>\n\n{USER}"), "  state outer: option<Outer> = none\n  derive d = outer?.inner?.name\n"), "option.question_dot", Offered::NoEdit),
+        ("chained `?.` before `??`", app(&format!("shape Outer\n  inner: option<User>\n\n{USER}"), "  state outer: option<Outer> = none\n  derive d = outer?.inner?.name ?? \"anon\"\n"), "option.fallback", Offered::NoEdit),
+        ("`?.` followed by `.` on an option", app(&format!("shape Outer\n  inner: User\n\n{USER}"), "  state outer: option<Outer> = none\n  derive d = outer?.inner.name\n"), "option.question_dot", Offered::NoEdit),
+        ("`?.` followed by `.` on a plain value", app(&format!("shape Outer\n  inner: User\n\n{USER}"), "  state outer = Outer(inner=User(nick=none, name=\"Ada\"))\n  derive d = outer?.inner.name\n"), "option.question_dot", Offered::Edit("outer.inner")),
+        ("`??` before `[]` in a state start", app("", "  state maybe_xs: option<number[]> = none\n  state xs: number[] = maybe_xs ?? []\n"), "option.fallback", Offered::NoEdit),
+        ("`??` before `[]` in an action", app("", "  state maybe_xs: option<number[]> = none\n  state xs: number[] = []\n  action act\n    xs = maybe_xs ?? []\n"), "option.fallback", Offered::Edit("match maybe_xs { case some(maybe_xs) => maybe_xs, case none => [] }")),
+        ("`??` on a field named by a word of the language", app("shape Record\n  here: option<string>\n\n", "  state r = Record(here=none)\n  derive a = r.here ?? \"home\"\n"), "option.fallback", Offered::Edit("match r.here { case some(here_value) => here_value, case none => \"home\" }")),
+        ("`??` on a field whose name names a state", app(USER, "  state who = User(nick=none, name=\"x\")\n  state nick = \"x\"\n  derive a = who.nick ?? \"anon\"\n"), "option.fallback", Offered::Edit("match who.nick { case some(nick_value) => nick_value, case none => \"anon\" }")),
+        ("`??` after `?.` when right side reads the subject", app(USER, "  state who: option<User> = none\n  derive d = who?.nick ?? (who == none ? \"no\" : \"yes\")\n"), "option.fallback", Offered::NoEdit),
+        ("a list in brackets read at a place", app("", &format!("{lists}  derive second = (flag ? xs : ys)[1]\n")), "list.index", Offered::Edit("(flag ? xs : ys).at(1)")),
+        ("a list in brackets read at 0", app("", &format!("{lists}  derive one = (flag ? xs : ys)[0]\n")), "list.index", Offered::Edit("first(flag ? xs : ys)")),
+        ("a list read at 0 when the author declares `fn first`", app("fn first(xs: number[]): option<number> = some(999)\n\n", &format!("{lists}  derive one = xs[0]\n")), "list.index", Offered::Edit("xs.at(0)")),
+        ("a list in brackets read at 0 when the author declares `fn first`", app("fn first(xs: number[]): option<number> = some(999)\n\n", &format!("{lists}  derive one = (flag ? xs : ys)[0]\n")), "list.index", Offered::Edit("(flag ? xs : ys).at(0)")),
+        ("a list read at a place", app("", &format!("{lists}  derive third = xs[2]\n")), "list.index", Offered::Edit("xs.at(2)")),
+        // The program is refused the read of `.name` already, at the same
+        // place, so the edit adds nothing.
+        ("a list's item read on", app(USER, "  state people: User[] = []\n  derive shown = people[0].name\n"), "list.index", Offered::Either),
+        ("a list's item compared", app(USER, "  state people: User[] = []\n  derive alone = people[0] == none\n"), "list.index", Offered::Edit("first(people)")),
+        (
+            "an `else` whose lines set the value matched",
+            app("", "  state picked: option<number> = none\n  action act\n    match picked\n      case none => picked = some(0)\n      else -> picked = none\n"),
+            "match.case_form",
+            Offered::Edit("case some(picked_value) =>"),
+        ),
+        (
+            "an `else` whose lines read the value matched",
+            app("", "  state picked: option<number> = none\n  state n = 0\n  action act\n    match picked\n      case none => n = 0\n      else -> n = picked + 1\n"),
+            "match.case_form",
+            Offered::Edit("case some(picked) =>"),
+        ),
+        (
+            "cases with `=>` and their lines beneath",
+            app("", "  state picked: option<number> = none\n  state n = 0\n  action act\n    match picked\n      case some(p) =>\n        n = p\n      case none =>\n        n = 0\n"),
+            "match.case_form",
+            Offered::Edit("case some(p)"),
+        ),
+        ("an option compared with a plain value", app("", &format!("{maybes}  derive same = a == c\n")), "option.value_needed", Offered::Edit("some(c)")),
+        (
+            "an option of an enum compared with a value of another enum",
+            app("", "  state a: option<enum<\"x\", \"y\">> = none\n  state b: enum<\"y\", \"z\"> = \"y\"\n  derive same = a == b\n"),
+            "option.value_needed",
+            Offered::Edit("some(b)"),
+        ),
+        ("a plain value where an option is wanted", app("", &format!("{maybes}  action act\n    maybe = 2\n")), "option.value_needed", Offered::Edit("some(2)")),
+        ("a type with a `?` after it", app("", "  state s: string? = none\n"), "option.question_mark", Offered::Edit("option<string>")),
+        ("a type with a `?` after it, read as plain", app("", "  state s: string? = none\n  derive t = s + \"!\"\n"), "option.question_mark", Offered::Either),
+        // Round 2 findings: `prop.optional_action`, parenthesized `??`
+        // subject, `send`/`refresh` in an `else` arm, `NumberAsText` and
+        // enum member edits targeting `option<…>`.
+        (
+            "an optional action prop filled with a real action",
+            ACTION_PROP.replace("{close}", "option<action>"),
+            "prop.optional_action",
+            Offered::Edit("action"),
+        ),
+        (
+            "an optional action prop filled with `none`",
+            ACTION_PROP.replace("{close}", "option<action>").replace("Home(close=leave)", "Home(close=none)"),
+            "prop.optional_action",
+            Offered::NoEdit,
+        ),
+        (
+            "an optional action prop holding an action parameter",
+            ACTION_PROP.replace("{close}", "option<action(action)>"),
+            "prop.optional_action",
+            Offered::NoEdit,
+        ),
+        (
+            "a parenthesized conditional before `??` inside another `? :`",
+            app("", "  state flag = true\n  derive d = (flag ? true : false) ?? false ? false : true\n"),
+            "option.fallback",
+            Offered::Edit("(flag ? true : false)"),
+        ),
+        (
+            "a parenthesized conditional before `?.`",
+            app(USER, "  state flag = true\n  state a: option<User> = none\n  state b: option<User> = none\n  derive shown = (flag ? a : b)?.name\n"),
+            "option.question_dot",
+            Offered::Edit("match (flag ? a : b) { case some(value) => some(value.name), case none => none }"),
+        ),
+        (
+            "an `else` arm that sends into the matched mutation",
+            "shape Receipt\n  id: string\n\nsend client purchase(): Receipt\n\ncomponent App\n  mutation bought: Receipt\n  action act\n    match bought\n      case none => exit\n      else\n        send bought = purchase()\n".to_string(),
+            "match.case_form",
+            Offered::Edit("case some(bought_value)"),
+        ),
+        (
+            "an `else` arm that refreshes the matched resource",
+            "shape Account\n  id: string\n\nsource server fetch(): option<Account>\n\ncomponent App\n  resource account: option<Account> = fetch()\n  action act\n    match account\n      case none => exit\n      else\n        refresh account\n".to_string(),
+            "match.case_form",
+            Offered::Edit("case some(account_value)"),
+        ),
+        (
+            "a number where `option<string>` is wanted",
+            app("", "  state note: option<string> = 42\n"),
+            "type.mismatch",
+            Offered::Edit("some(`${42}`)"),
+        ),
+        (
+            "a misspelled enum string where `option<enum<…>>` is wanted",
+            app("", "  state plan: option<enum<\"free\", \"pro\">> = \"fro\"\n"),
+            "enum.not_member",
+            Offered::Edit("some(\"pro\")"),
+        ),
+        (
+            "a bare enum member where `option<enum<…>>` is wanted",
+            app("", "  state plan: option<enum<\"free\", \"pro\">> = pro\n"),
+            "value.unquoted",
+            Offered::Edit("some(\"pro\")"),
+        ),
+        (
+            "a misspelled bare enum member where `option<enum<…>>` is wanted",
+            app("", "  state plan: option<enum<\"free\", \"pro\">> = fro\n"),
+            "enum.not_member",
+            Offered::Edit("some(\"pro\")"),
+        ),
+        (
+            "an option of an enum compared with a misspelled plain member",
+            app("", "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive same = plan == \"fro\"\n"),
+            "enum.not_member",
+            Offered::Edit("some(\"pro\")"),
+        ),
+        (
+            "an option of an enum compared with `some` of a misspelled member",
+            app("", "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive same = plan == some(\"fro\")\n"),
+            "enum.not_member",
+            Offered::Edit("\"pro\""),
+        ),
+    ];
+    let mut failures = Vec::new();
+    let mut offered = 0;
+    for (what, source, id, want) in &rows {
+        let refused = match check(&[("main.pr", source.as_str())], "main") {
+            Ok(_) => {
+                failures.push(format!("{what}: compiles"));
+                continue;
+            }
+            Err(refused) => refused.refusals,
+        };
+        for refusal in &refused {
+            offered += usize::from(refusal.write.is_some());
+            if let Err(problem) = edit_holds(source, &refused, refusal) {
+                failures.push(format!("{what}: the edit of {} does not hold: {problem}", refusal.id));
+            }
+        }
+        let Some(first) = refused.iter().find(|refusal| refusal.id == *id) else {
+            let ids: Vec<&str> = refused.iter().map(|refusal| refusal.id).collect();
+            failures.push(format!("{what}: no {id}, but {ids:?}"));
+            continue;
+        };
+        let written = first.write.as_ref().map(|edit| edit.text.as_str());
+        match want {
+            Offered::Edit(text) if written != Some(*text) => failures.push(format!("{what}: the edit is {written:?}, not {text:?}: {first:#?}")),
+            Offered::NoEdit if written.is_some() => failures.push(format!("{what}: an edit is offered, {written:?}")),
+            _ => {}
+        }
+    }
+    assert!(offered > 0, "an edit is offered");
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// `??` before `[]` types the `[]` as the place wants: the one refusal is
+/// the `??`'s.
+#[test]
+fn the_right_of_a_fallback_is_typed_as_its_place_wants() {
+    refused_at("component App\n  state maybe_xs: option<number[]> = none\n  state xs: number[] = maybe_xs ?? []\n", "option.fallback", "maybe_xs ??", 0);
+    refused_at("component App\n  state maybe: option<number> = none\n  state picked: option<number> = maybe ?? none\n", "option.fallback", "maybe ??", 0);
+}
+
+/// An `else` on an option, whose lines set the value matched, does not
+/// hide the state it reads: the one refusal is the case's form.
+#[test]
+fn an_else_that_sets_the_value_matched_hides_no_state() {
+    let source = "component App\n  state picked: option<number> = none\n  action act\n    match picked\n      case none => picked = some(0)\n      else -> picked = none\n";
+    refused_at(source, "match.case_form", "else", 0);
+}
+
+/// In an action or a view a case of a `match` on an option with its lines
+/// beneath it is written `case some(v)` or `case none` alone: `=>` with
+/// nothing after it on its line is refused, with the edit that drops it,
+/// and so is `case none =>` holding nothing.
+#[test]
+fn a_case_with_its_lines_beneath_has_no_arrow() {
+    let block = "component App\n  state picked: option<number> = none\n  state n = 0\n  action act\n    match picked\n      case some(p) =>\n        n = p\n      case none =>\n        n = 0\n";
+    let refused: Vec<Refusal> = support::refused(&[("main.pr", block)], "main");
+    assert_eq!(refused.len(), 2, "{refused:#?}");
+    assert!(refused.iter().all(|refusal| refusal.id == "match.case_form"), "{refused:#?}");
+    let edits: Vec<Option<&str>> = refused.iter().map(|refusal| refusal.write.as_ref().map(|edit| edit.text.as_str())).collect();
+    assert_eq!(edits, [Some("case some(p)"), Some("case none")]);
+    let empty = "component App\n  state picked: option<number> = none\n  state n = 0\n  action act\n    match picked\n      case some(p)\n        n = p\n      case none =>\n";
+    refused_at(empty, "match.case_form", "case none", 0);
+    compiles("component App\n  state picked: option<number> = none\n  state n = 0\n  action act\n    match picked\n      case some(p)\n        n = p\n      case none\n");
+    compiles("component App\n  state picked: option<number> = none\n  state n = 0\n  action act\n    match picked\n      case some(p) => n = p\n      case none => n = 0\n");
+}
+
+/// An option of an enum compared with a value of another enum is compared
+/// with `some(…)`, as with a value of its own enum.
+#[test]
+fn an_option_of_an_enum_is_compared_with_some_of_a_value_of_another() {
+    refused_at("component App\n  state a: option<enum<\"x\", \"y\">> = none\n  state b: enum<\"y\", \"z\"> = \"y\"\n  derive same = a == b\n", "option.value_needed", "b\n", 0);
+    compiles("component App\n  state a: option<enum<\"x\", \"y\">> = none\n  state b: enum<\"y\", \"z\"> = \"y\"\n  derive same = a == some(b)\n");
+}
+
+/// A program whose page `Home` takes the action prop `close`, typed `{close}`.
+const ACTION_PROP: &str = "routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  on started\n    open\n  action open\n    nav = push(nav, path(\"home\"))\n  action leave\n    exit\n  view\n    for e in stack(nav) key=e.id\n      Home(close=leave)\n\ncomponent Home\n  props\n    close: {close}\n";
+
+/// A type with `??` after it, or `?` after `?`, is an option inside an
+/// option (`option.nested`), never a `?` to write as `option<…>`.
+#[test]
+fn a_question_mark_after_a_question_mark_is_an_option_inside_an_option() {
+    for (close, needle) in [("action??", "action??"), ("action? ?", "action?"), ("option<action>??", "option<action>??")] {
+        let source = ACTION_PROP.replace("{close}", close);
+        let refused: Vec<Refusal> = support::refused(&[("main.pr", source.as_str())], "main");
+        let (line, column) = place(&source, needle, 0);
+        let first = refused.first().expect("a refusal");
+        assert_eq!((first.id, first.at.start.line, first.at.start.column), ("option.nested", line, column), "{close}: {refused:#?}");
+        assert!(refused.iter().all(|refusal| refusal.id != "option.question_mark"), "{close}: {refused:#?}");
+    }
+    let refused: Vec<Refusal> = support::refused(&[("main.pr", "component App\n  state s: string?? = none\n")], "main");
+    assert_eq!(refused.first().map(|refusal| refusal.id), Some("option.nested"), "{refused:#?}");
+}
+
+/// An `else` on a mutation or optional resource whose lines `send` into or
+/// `refresh` it does not hide the member: the one refusal is the case's
+/// form, with no spurious `name.wrong_role`.
+#[test]
+fn an_else_that_sends_or_refreshes_the_value_matched_hides_no_member() {
+    let sent = "shape Receipt\n  id: string\n\nsend client purchase(): Receipt\n\ncomponent App\n  mutation bought: Receipt\n  action act\n    match bought\n      case none => exit\n      else\n        send bought = purchase()\n";
+    refused_at(sent, "match.case_form", "else", 0);
+    let refreshed = "shape Account\n  id: string\n\nsource server fetch(): option<Account>\n\ncomponent App\n  resource account: option<Account> = fetch()\n  action act\n    match account\n      case none => exit\n      else\n        refresh account\n";
+    refused_at(refreshed, "match.case_form", "else", 0);
+}
+
+/// `shape.rule_type` points authors to `option<T>`, never the removed `T?`
+/// form; `steps.answer` shows `case some(v) => value`, never `->`;
+/// `parameter.type_missing` for `n?` says `option<number>`, never `number?`;
+/// and `option.question_dot` on a plain value says it is never `none` and
+/// its field is read with `.`, never `match`.
+#[test]
+fn refusals_never_tell_authors_to_write_removed_option_forms() {
+    let form = "shape Form\n  age: number  required\n\ncomponent App\n  state f = Form(age=0)\n";
+    let refused = support::refused(&[("main.pr", form)], "main");
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert_eq!(refused[0].id, "shape.rule_type", "{refused:#?}");
+    assert!(refused[0].message.contains("age: option<number>  required"), "{refused:#?}");
+    assert!(!refused[0].message.contains("number?"), "{refused:#?}");
+
+    let steps = "shape Answer\n  n: number\n\nsend server compute(x: option<number>): Answer\n  match x\n    case some(v)\n      let y = v\n    case none\n      let y = 0\n\ncomponent App\n";
+    let refused = support::refused(&[("main.pr", steps)], "main");
+    let answer = refused.iter().find(|r| r.id == "steps.answer").expect("steps.answer");
+    assert!(answer.message.contains("case some(v) => value"), "{answer:#?}");
+    assert!(!answer.message.contains("->"), "{answer:#?}");
+
+    let action_param = "component App\n  action pick(n?)\n    exit\n";
+    let refused = support::refused(&[("main.pr", action_param)], "main");
+    let param = refused.iter().find(|r| r.id == "parameter.type_missing").expect("parameter.type_missing");
+    assert!(param.message.contains("pick(n: option<number>)"), "{param:#?}");
+    assert!(!param.message.contains("number?"), "{param:#?}");
+    assert!(param.write.is_none(), "{param:#?}");
+
+    let fn_param = "fn double(n?): number = 2\ncomponent App\n";
+    let refused = support::refused(&[("main.pr", fn_param)], "main");
+    let param = refused.iter().find(|r| r.id == "parameter.type_missing").expect("parameter.type_missing");
+    assert!(param.message.contains("double(n: option<number>)"), "{param:#?}");
+    assert!(!param.message.contains("number?"), "{param:#?}");
+
+    let plain_dot = app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive shown = who?.name\n");
+    let refused = support::refused(&[("main.pr", plain_dot.as_str())], "main");
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert_eq!(refused[0].id, "option.question_dot");
+    assert!(refused[0].message.contains("never `none`") && refused[0].message.contains("`.`"), "{refused:#?}");
+    assert!(!refused[0].message.contains("match") && !refused[0].fix.contains("match"), "{refused:#?}");
+    assert_eq!(refused[0].write.as_ref().map(|e| e.text.as_str()), Some("who.name"));
+}
+
+/// Option refusal wordings name the right value and avoid words the author
+/// shadowed:
+/// - `??` on a plain left side whose right side does not join still says
+///   the left value is never `none` without offering an edit or pointing
+///   to `match`.
+/// - `?.` on a plain subject names the subject (not "it") in its fix, even
+///   when the field itself is an option.
+/// - `list.index` (and list field reads) omit `first(xs)` from both message
+///   and fix when the author declared their own `first`.
+#[test]
+fn option_refusal_wording_names_the_right_value_and_form() {
+    let rows: &[(&str, String, &str, &str, &str, Option<&str>)] = &[
+        (
+            "plain ?? mismatched option",
+            app("", "  state n = 0\n  state backup: option<string> = none\n  derive d = n ?? backup\n"),
+            "option.fallback",
+            "`??` is not read, and `n` is never `none`: it is used as it is",
+            "Write `n` in place of `n ?? backup`: `n` is never `none`.",
+            None,
+        ),
+        (
+            "plain ?? mismatched plain",
+            app("", "  state n = 0\n  derive d = n ?? \"oops\"\n"),
+            "option.fallback",
+            "`??` is not read, and `n` is never `none`: it is used as it is",
+            "Write `n` in place of `n ?? \"oops\"`: `n` is never `none`.",
+            None,
+        ),
+        (
+            "plain?.plain ?? mismatched plain",
+            app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive d = who?.name ?? 0\n"),
+            "option.fallback",
+            "`??` is not read, and `who.name` is never `none`: it is used as it is",
+            "Write `who.name` in place of `who?.name ?? 0`: `who.name` is never `none`.",
+            None,
+        ),
+        (
+            "plain?.plain ?? mismatched option",
+            app(USER, "  state who = User(nick=none, name=\"Ada\")\n  state backup: option<number> = none\n  derive d = who?.name ?? backup\n"),
+            "option.fallback",
+            "`??` is not read, and `who.name` is never `none`: it is used as it is",
+            "Write `who.name` in place of `who?.name ?? backup`: `who.name` is never `none`.",
+            None,
+        ),
+        (
+            "plain?.unknown ?? right",
+            app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive d = who?.nope ?? \"anon\"\n"),
+            "option.fallback",
+            "`??` is not read, and `who` is never `none`: read its field with `.`",
+            "Read the field of `who` with `.` instead of `?.`: `who` is never `none`.",
+            None,
+        ),
+        (
+            "plain?.optional_field names subject in fix",
+            app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive d = who?.nick\n"),
+            "option.question_dot",
+            "`?.` is not read, and `who` is never `none`: read its field with `.`",
+            "Write `who.nick` in place of `who?.nick`: `who` is never `none`.",
+            Some("who.nick"),
+        ),
+        (
+            "plain?.plain_field names subject in fix",
+            app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive d = who?.name\n"),
+            "option.question_dot",
+            "`?.` is not read, and `who` is never `none`: read its field with `.`",
+            "Write `who.name` in place of `who?.name`: `who` is never `none`.",
+            Some("who.name"),
+        ),
+        (
+            "xs[0] with author's own first omits first from message and fix",
+            app("fn first(xs: number[]): option<number> = none\n\n", "  state xs: number[] = [1, 2]\n  derive d = xs[0]\n"),
+            "list.index",
+            "a list is read with `xs.at(i)`, an option, and brackets read a map",
+            "Write `xs.at(0)` in place of `xs[0]`.",
+            Some("xs.at(0)"),
+        ),
+        (
+            "xs[i] with author's own first omits first from message",
+            app("fn first(xs: number[]): option<number> = none\n\n", "  state xs: number[] = [1, 2]\n  state i = 1\n  derive d = xs[i]\n"),
+            "list.index",
+            "a list is read with `xs.at(i)`, an option, and brackets read a map",
+            "Write `xs.at(i)` in place of `xs[i]`.",
+            Some("xs.at(i)"),
+        ),
+        (
+            "xs[0] without user first names first(xs) and xs.at(i)",
+            app("", "  state xs: number[] = [1, 2]\n  derive d = xs[0]\n"),
+            "list.index",
+            "a list is read with `first(xs)` or `xs.at(i)`, each an option, and brackets read a map",
+            "Write `first(xs)` in place of `xs[0]`.",
+            Some("first(xs)"),
+        ),
+        (
+            "xs.length with author's own first omits first from fix",
+            app("fn first(xs: number[]): option<number> = none\n\n", "  state xs: number[] = [1, 2]\n  derive d = xs.length\n"),
+            "type.mismatch",
+            "a `number[]` has no fields",
+            "Read an item of `xs` with `xs.at(i)`, `none` past the end: `xs.at(0) == none` asks whether it is empty.",
+            None,
+        ),
+    ];
+
+    for (what, source, id, message, fix, edit) in rows {
+        let refused = support::refused(&[("main.pr", source.as_str())], "main");
+        assert_eq!(refused.len(), 1, "{what}: expected 1 refusal, got {refused:#?}");
+        let r = &refused[0];
+        assert_eq!(r.id, *id, "{what}: {r:#?}");
+        assert_eq!(r.message, *message, "{what}: {r:#?}");
+        assert_eq!(r.fix, *fix, "{what}: {r:#?}");
+        assert_eq!(r.write.as_ref().map(|e| e.text.as_str()), *edit, "{what}: {r:#?}");
+    }
+}
+
+fn plan_action(plan: &Plan, name: &str) -> ActionId {
+    let tables = plan.tables();
+    let at = tables.actions.iter().position(|row| tables.string(row.name) == Some(name)).unwrap_or_else(|| panic!("no action `{name}`"));
+    ActionId(u32::try_from(at).unwrap())
+}
+
+fn plan_derive(plan: &Plan, name: &str) -> DeriveId {
+    let tables = plan.tables();
+    let at = tables.derives.iter().position(|row| tables.string(row.name) == Some(name)).unwrap_or_else(|| panic!("no derive `{name}`"));
+    DeriveId(u32::try_from(at).unwrap())
+}
+
+fn plan_slot(plan: &Plan, name: &str) -> SlotId {
+    let tables = plan.tables();
+    let at = tables.slots.iter().position(|row| tables.string(row.name) == Some(name)).unwrap_or_else(|| panic!("no slot `{name}`"));
+    SlotId(u32::try_from(at).unwrap())
+}
+
+/// Applies every offered edit in `source` (up to `rounds` rounds) until the
+/// program checks clean, requiring `expected_id` with an edit in the first
+/// round.
+fn follow_edits(what: &str, source: &str, expected_id: &str, rounds: usize) -> String {
+    let mut current = source.to_string();
+    for round in 0..rounds {
+        let Err(refused) = check(&[("main.pr", current.as_str())], "main") else {
+            assert!(round > 0, "{what}: compiled before any edit");
+            return current;
+        };
+        if round == 0 {
+            assert!(
+                refused.refusals.iter().any(|r| r.id == expected_id && r.write.is_some()),
+                "{what}: expected `{expected_id}` with an edit, got {:#?}",
+                refused.refusals
+            );
+        }
+        let mut edits: Vec<_> = refused.refusals.iter().filter_map(|r| r.write.clone()).collect();
+        assert!(!edits.is_empty(), "{what} (round {round}): no edit left, refused {:#?}\n{current}", refused.refusals);
+        edits.sort_by_key(|e| (e.at.start.line, e.at.start.column));
+        current = edits.iter().rev().fold(current, |text, edit| support::with_edit(&text, edit));
+    }
+    check(&[("main.pr", current.as_str())], "main").unwrap_or_else(|refused| panic!("{what}: did not compile after {rounds} rounds:\n{current}\n{refused:#?}"));
+    current
+}
+
+/// Compiles `source`, runs `set` with each row of `inputs`, and reads either
+/// the derive `out` (when `step` is `None`) or runs `step` and reads the
+/// state `out`.
+fn run_program(what: &str, source: &str, step: Option<&str>, inputs: &[Vec<Value>]) -> Vec<Value> {
+    let plan = compile(&[("main.pr", source)], "main", &HEADER).unwrap_or_else(|refused| panic!("{what}:\n{source}\n{refused:#?}"));
+    let set = plan_action(&plan, "set");
+    let mut outputs = Vec::with_capacity(inputs.len());
+    for args in inputs {
+        let mut state = State::new(&plan).unwrap_or_else(|fault| panic!("{what}: start fault: {fault:?}"));
+        run_action(&plan, &mut state, set, args.clone()).unwrap_or_else(|fault| panic!("{what}: set({args:?}) fault: {fault:?}"));
+        let value = match step {
+            None => state.derive(plan_derive(&plan, "out")).expect("derive `out`").clone(),
+            Some(act) => {
+                run_action(&plan, &mut state, plan_action(&plan, act), Vec::new()).unwrap_or_else(|fault| panic!("{what}: {act} fault: {fault:?}"));
+                state.slot(plan_slot(&plan, "out")).expect("slot `out`").clone()
+            }
+        };
+        outputs.push(value);
+    }
+    outputs
+}
+
+/// Every offered option edit compiles to a program that produces the exact
+/// same values as the old form's meaning (written by hand as nested `match`,
+/// plain field read, `some(…)`, or `.at(…)`), across inputs chosen to tell
+/// `some` and `none` apart on every side that can be `none`.
+#[test]
+fn every_option_edit_means_what_the_old_form_meant() {
+    let num = |n: f64| Value::number(n).unwrap();
+    let txt = |s: &str| Value::text(s);
+    let opt_txt = |s: Option<&str>| s.map_or(Value::None, |s| Value::some(txt(s)));
+    let opt_num = |n: Option<f64>| n.map_or(Value::None, |x| Value::some(num(x)));
+    let list = |xs: &[f64]| Value::List(xs.iter().map(|&x| num(x)).collect());
+    let user = |nick: Option<&str>, name: &str, active: bool| Value::Record(vec![opt_txt(nick), txt(name), Value::Bool(active)]);
+    let opt_user = |u: Option<Value>| u.map_or(Value::None, Value::some);
+    let outer = |inner: Option<Value>, plain_inner: Value| Value::Record(vec![inner.map_or(Value::None, Value::some), plain_inner]);
+    let rec = |here: Option<&str>| Value::Record(vec![opt_txt(here)]);
+
+    const SHAPES: &str = "\
+shape User
+  nick: option<string>
+  name: string
+  active: boolean
+
+shape Outer
+  inner: option<User>
+  plain_inner: User
+
+shape Record
+  here: option<string>
+
+fn wrap(s: string): string = `[${s}]`
+fn take_opt(s: option<string>): string = match s { case some(v) => v, case none => \"<none>\" }
+";
+
+    struct MeaningRow {
+        what: &'static str,
+        id: &'static str,
+        rounds: usize,
+        old: String,
+        oracle: String,
+        step: Option<&'static str>,
+        inputs: Vec<Vec<Value>>,
+        expected: Vec<Value>,
+    }
+
+    let derive_prog = |extra_top: &str, states: &str, params: &str, sets: &str, expr: &str| -> String {
+        format!("{SHAPES}{extra_top}component App\n{states}  derive out = {expr}\n  action set({params})\n{sets}")
+    };
+    let action_prog = |extra_top: &str, states: &str, params: &str, sets: &str, act_body: &str| -> String {
+        format!("{SHAPES}{extra_top}component App\n{states}  action set({params})\n{sets}  action run\n{act_body}")
+    };
+
+    let ada = user(None, "Ada", true);
+    let ada_nick = user(Some("A"), "Ada", false);
+    let bob = user(Some("B"), "Bob", true);
+
+    let rows: Vec<MeaningRow> = vec![
+        // ---- option.fallback (`??`) ----
+        MeaningRow {
+            what: "option ?? plain",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state a: option<string> = none\n", "va: option<string>", "    a = va\n", "a ?? \"anon\""),
+            oracle: derive_prog("", "  state a: option<string> = none\n", "va: option<string>", "    a = va\n", "match a { case some(v) => v, case none => \"anon\" }"),
+            step: None,
+            inputs: vec![vec![opt_txt(None)], vec![opt_txt(Some("ada"))]],
+            expected: vec![txt("anon"), txt("ada")],
+        },
+        MeaningRow {
+            what: "option ?? option",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state a: option<string> = none\n  state b: option<string> = none\n", "va: option<string>, vb: option<string>", "    a = va\n    b = vb\n", "a ?? b"),
+            oracle: derive_prog("", "  state a: option<string> = none\n  state b: option<string> = none\n", "va: option<string>, vb: option<string>", "    a = va\n    b = vb\n", "match a { case some(v) => some(v), case none => b }"),
+            step: None,
+            inputs: vec![
+                vec![opt_txt(None), opt_txt(None)],
+                vec![opt_txt(None), opt_txt(Some("b"))],
+                vec![opt_txt(Some("a")), opt_txt(None)],
+                vec![opt_txt(Some("a")), opt_txt(Some("b"))],
+            ],
+            expected: vec![opt_txt(None), opt_txt(Some("b")), opt_txt(Some("a")), opt_txt(Some("a"))],
+        },
+        MeaningRow {
+            what: "plain ?? plain",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state n = 0\n", "vn: number", "    n = vn\n", "n ?? 99"),
+            oracle: derive_prog("", "  state n = 0\n", "vn: number", "    n = vn\n", "n"),
+            step: None,
+            inputs: vec![vec![num(0.0)], vec![num(7.0)]],
+            expected: vec![num(0.0), num(7.0)],
+        },
+        MeaningRow {
+            what: "plain ?? option (keeps option<T> type and value)",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state n = 0\n  state b: option<number> = none\n", "vn: number, vb: option<number>", "    n = vn\n    b = vb\n", "n ?? b"),
+            oracle: derive_prog("", "  state n = 0\n  state b: option<number> = none\n", "vn: number, vb: option<number>", "    n = vn\n    b = vb\n", "some(n)"),
+            step: None,
+            inputs: vec![vec![num(7.0), opt_num(None)], vec![num(7.0), opt_num(Some(99.0))]],
+            expected: vec![opt_num(Some(7.0)), opt_num(Some(7.0))],
+        },
+        MeaningRow {
+            what: "opt?.plain ?? plain",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "who?.name ?? \"anon\""),
+            oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "match who { case some(u) => u.name, case none => \"anon\" }"),
+            step: None,
+            inputs: vec![vec![opt_user(None)], vec![opt_user(Some(ada.clone()))]],
+            expected: vec![txt("anon"), txt("Ada")],
+        },
+        MeaningRow {
+            what: "opt?.plain ?? option",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state who: option<User> = none\n  state backup: option<string> = none\n", "vw: option<User>, vb: option<string>", "    who = vw\n    backup = vb\n", "who?.name ?? backup"),
+            oracle: derive_prog("", "  state who: option<User> = none\n  state backup: option<string> = none\n", "vw: option<User>, vb: option<string>", "    who = vw\n    backup = vb\n", "match who { case some(u) => some(u.name), case none => backup }"),
+            step: None,
+            inputs: vec![
+                vec![opt_user(None), opt_txt(None)],
+                vec![opt_user(None), opt_txt(Some("b"))],
+                vec![opt_user(Some(ada.clone())), opt_txt(None)],
+                vec![opt_user(Some(ada.clone())), opt_txt(Some("b"))],
+            ],
+            expected: vec![opt_txt(None), opt_txt(Some("b")), opt_txt(Some("Ada")), opt_txt(Some("Ada"))],
+        },
+        MeaningRow {
+            what: "opt?.opt ?? plain",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "who?.nick ?? \"anon\""),
+            oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "match who { case some(u) => match u.nick { case some(k) => k, case none => \"anon\" }, case none => \"anon\" }"),
+            step: None,
+            inputs: vec![vec![opt_user(None)], vec![opt_user(Some(ada.clone()))], vec![opt_user(Some(ada_nick.clone()))]],
+            expected: vec![txt("anon"), txt("anon"), txt("A")],
+        },
+        // Finding 1: opt?.opt ?? option
+        MeaningRow {
+            what: "opt?.opt ?? option (Finding 1)",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state who: option<User> = none\n  state backup: option<string> = none\n", "vw: option<User>, vb: option<string>", "    who = vw\n    backup = vb\n", "who?.nick ?? backup"),
+            oracle: derive_prog("", "  state who: option<User> = none\n  state backup: option<string> = none\n", "vw: option<User>, vb: option<string>", "    who = vw\n    backup = vb\n", "match who { case some(u) => match u.nick { case some(k) => some(k), case none => backup }, case none => backup }"),
+            step: None,
+            inputs: vec![
+                vec![opt_user(None), opt_txt(None)],
+                vec![opt_user(None), opt_txt(Some("b"))],
+                vec![opt_user(Some(ada.clone())), opt_txt(None)],
+                vec![opt_user(Some(ada.clone())), opt_txt(Some("b"))],
+                vec![opt_user(Some(ada_nick.clone())), opt_txt(None)],
+                vec![opt_user(Some(ada_nick.clone())), opt_txt(Some("b"))],
+            ],
+            expected: vec![
+                opt_txt(None),
+                opt_txt(Some("b")),
+                opt_txt(None),
+                opt_txt(Some("b")),
+                opt_txt(Some("A")),
+                opt_txt(Some("A")),
+            ],
+        },
+        // Finding 2 in fallback: plain?.field ?? right (all 4 combinations)
+        MeaningRow {
+            what: "plain?.plain ?? plain (Finding 2)",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "who?.name ?? \"anon\""),
+            oracle: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "who.name"),
+            step: None,
+            inputs: vec![vec![ada.clone()], vec![bob.clone()]],
+            expected: vec![txt("Ada"), txt("Bob")],
+        },
+        MeaningRow {
+            what: "plain?.plain ?? option (Finding 2 + option right)",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n  state backup: option<string> = none\n", "vw: User, vb: option<string>", "    who = vw\n    backup = vb\n", "who?.name ?? backup"),
+            oracle: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n  state backup: option<string> = none\n", "vw: User, vb: option<string>", "    who = vw\n    backup = vb\n", "some(who.name)"),
+            step: None,
+            inputs: vec![vec![ada.clone(), opt_txt(None)], vec![bob.clone(), opt_txt(Some("b"))]],
+            expected: vec![opt_txt(Some("Ada")), opt_txt(Some("Bob"))],
+        },
+        MeaningRow {
+            what: "plain?.opt ?? plain (Finding 2)",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "who?.nick ?? \"anon\""),
+            oracle: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "match who.nick { case some(k) => k, case none => \"anon\" }"),
+            step: None,
+            inputs: vec![vec![ada.clone()], vec![ada_nick.clone()]],
+            expected: vec![txt("anon"), txt("A")],
+        },
+        MeaningRow {
+            what: "plain?.opt ?? option (Finding 2)",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n  state backup: option<string> = none\n", "vw: User, vb: option<string>", "    who = vw\n    backup = vb\n", "who?.nick ?? backup"),
+            oracle: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n  state backup: option<string> = none\n", "vw: User, vb: option<string>", "    who = vw\n    backup = vb\n", "match who.nick { case some(k) => some(k), case none => backup }"),
+            step: None,
+            inputs: vec![
+                vec![ada.clone(), opt_txt(None)],
+                vec![ada.clone(), opt_txt(Some("b"))],
+                vec![ada_nick.clone(), opt_txt(None)],
+                vec![ada_nick.clone(), opt_txt(Some("b"))],
+            ],
+            expected: vec![opt_txt(None), opt_txt(Some("b")), opt_txt(Some("A")), opt_txt(Some("A"))],
+        },
+        MeaningRow {
+            what: "non-atomic option ?? plain",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state flag = false\n  state a: option<string> = none\n  state b: option<string> = none\n", "vf: boolean, va: option<string>, vb: option<string>", "    flag = vf\n    a = va\n    b = vb\n", "(flag ? a : b) ?? \"anon\""),
+            oracle: derive_prog("", "  state flag = false\n  state a: option<string> = none\n  state b: option<string> = none\n", "vf: boolean, va: option<string>, vb: option<string>", "    flag = vf\n    a = va\n    b = vb\n", "match (flag ? a : b) { case some(v) => v, case none => \"anon\" }"),
+            step: None,
+            inputs: vec![
+                vec![Value::Bool(true), opt_txt(Some("a")), opt_txt(Some("b"))],
+                vec![Value::Bool(true), opt_txt(None), opt_txt(Some("b"))],
+                vec![Value::Bool(false), opt_txt(Some("a")), opt_txt(None)],
+                vec![Value::Bool(false), opt_txt(None), opt_txt(Some("b"))],
+            ],
+            expected: vec![txt("a"), txt("anon"), txt("anon"), txt("b")],
+        },
+        MeaningRow {
+            what: "non-atomic plain?.opt ?? option",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state flag = false\n  state u1 = User(nick=none, name=\"Ada\", active=true)\n  state u2 = User(nick=some(\"B\"), name=\"Bob\", active=true)\n  state backup: option<string> = none\n", "vf: boolean, vb: option<string>", "    flag = vf\n    backup = vb\n", "(flag ? u1 : u2)?.nick ?? backup"),
+            oracle: derive_prog("", "  state flag = false\n  state u1 = User(nick=none, name=\"Ada\", active=true)\n  state u2 = User(nick=some(\"B\"), name=\"Bob\", active=true)\n  state backup: option<string> = none\n", "vf: boolean, vb: option<string>", "    flag = vf\n    backup = vb\n", "match (flag ? u1 : u2).nick { case some(v) => some(v), case none => backup }"),
+            step: None,
+            inputs: vec![
+                vec![Value::Bool(true), opt_txt(None)],
+                vec![Value::Bool(true), opt_txt(Some("fallback"))],
+                vec![Value::Bool(false), opt_txt(None)],
+                vec![Value::Bool(false), opt_txt(Some("fallback"))],
+            ],
+            expected: vec![opt_txt(None), opt_txt(Some("fallback")), opt_txt(Some("B")), opt_txt(Some("B"))],
+        },
+        MeaningRow {
+            what: "field named by reserved word `here` with ??",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state r = Record(here=none)\n", "vr: Record", "    r = vr\n", "r.here ?? \"home\""),
+            oracle: derive_prog("", "  state r = Record(here=none)\n", "vr: Record", "    r = vr\n", "match r.here { case some(v) => v, case none => \"home\" }"),
+            step: None,
+            inputs: vec![vec![rec(None)], vec![rec(Some("work"))]],
+            expected: vec![txt("home"), txt("work")],
+        },
+        MeaningRow {
+            what: "who?.nick ?? nick does not shadow state `nick`",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state who: option<User> = none\n  state nick = \"state_nick\"\n", "vw: option<User>", "    who = vw\n", "who?.nick ?? nick"),
+            oracle: derive_prog("", "  state who: option<User> = none\n  state nick = \"state_nick\"\n", "vw: option<User>", "    who = vw\n", "match who { case some(u) => match u.nick { case some(k) => k, case none => nick }, case none => nick }"),
+            step: None,
+            inputs: vec![vec![opt_user(None)], vec![opt_user(Some(ada.clone()))], vec![opt_user(Some(ada_nick.clone()))]],
+            expected: vec![txt("state_nick"), txt("state_nick"), txt("A")],
+        },
+        MeaningRow {
+            what: "parenthesized chain a ?? (b ?? \"c\") over two edit rounds",
+            id: "option.fallback",
+            rounds: 2,
+            old: derive_prog("", "  state a: option<string> = none\n  state b: option<string> = none\n", "va: option<string>, vb: option<string>", "    a = va\n    b = vb\n", "a ?? (b ?? \"c\")"),
+            oracle: derive_prog("", "  state a: option<string> = none\n  state b: option<string> = none\n", "va: option<string>, vb: option<string>", "    a = va\n    b = vb\n", "match a { case some(x) => x, case none => match b { case some(y) => y, case none => \"c\" } }"),
+            step: None,
+            inputs: vec![
+                vec![opt_txt(None), opt_txt(None)],
+                vec![opt_txt(None), opt_txt(Some("b"))],
+                vec![opt_txt(Some("a")), opt_txt(None)],
+                vec![opt_txt(Some("a")), opt_txt(Some("b"))],
+            ],
+            expected: vec![txt("c"), txt("b"), txt("a"), txt("a")],
+        },
+        MeaningRow {
+            what: "?? in an `if` condition",
+            id: "option.fallback",
+            rounds: 1,
+            old: action_prog("", "  state who: option<User> = none\n  state out = \"\"\n", "vw: option<User>", "    who = vw\n", "    if who?.active ?? false\n      out = \"yes\"\n    else\n      out = \"no\"\n"),
+            oracle: action_prog("", "  state who: option<User> = none\n  state out = \"\"\n", "vw: option<User>", "    who = vw\n", "    if match who { case some(u) => u.active, case none => false }\n      out = \"yes\"\n    else\n      out = \"no\"\n"),
+            step: Some("run"),
+            inputs: vec![vec![opt_user(None)], vec![opt_user(Some(ada.clone()))], vec![opt_user(Some(ada_nick.clone()))]],
+            expected: vec![txt("no"), txt("yes"), txt("no")],
+        },
+        MeaningRow {
+            what: "?? as a function argument",
+            id: "option.fallback",
+            rounds: 1,
+            old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "wrap(who?.nick ?? \"anon\")"),
+            oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "wrap(match who { case some(u) => match u.nick { case some(k) => k, case none => \"anon\" }, case none => \"anon\" })"),
+            step: None,
+            inputs: vec![vec![opt_user(None)], vec![opt_user(Some(ada.clone()))], vec![opt_user(Some(ada_nick.clone()))]],
+            expected: vec![txt("[anon]"), txt("[anon]"), txt("[A]")],
+        },
+        MeaningRow {
+            what: "option ?? [] in an action",
+            id: "option.fallback",
+            rounds: 1,
+            old: action_prog("", "  state maybe_xs: option<number[]> = none\n  state out: number[] = []\n", "vxs: option<number[]>", "    maybe_xs = vxs\n", "    out = maybe_xs ?? []\n"),
+            oracle: action_prog("", "  state maybe_xs: option<number[]> = none\n  state out: number[] = []\n", "vxs: option<number[]>", "    maybe_xs = vxs\n", "    out = match maybe_xs { case some(xs) => xs, case none => [] }\n"),
+            step: Some("run"),
+            inputs: vec![vec![Value::None], vec![Value::some(list(&[1.0, 2.0]))]],
+            expected: vec![list(&[]), list(&[1.0, 2.0])],
+        },
+        // ---- option.question_dot (`?.`) ----
+        MeaningRow {
+            what: "opt?.plain",
+            id: "option.question_dot",
+            rounds: 1,
+            old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "who?.name"),
+            oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "match who { case some(u) => some(u.name), case none => none }"),
+            step: None,
+            inputs: vec![vec![opt_user(None)], vec![opt_user(Some(ada.clone()))]],
+            expected: vec![opt_txt(None), opt_txt(Some("Ada"))],
+        },
+        MeaningRow {
+            what: "opt?.opt",
+            id: "option.question_dot",
+            rounds: 1,
+            old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "who?.nick"),
+            oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "match who { case some(u) => u.nick, case none => none }"),
+            step: None,
+            inputs: vec![vec![opt_user(None)], vec![opt_user(Some(ada.clone()))], vec![opt_user(Some(ada_nick.clone()))]],
+            expected: vec![opt_txt(None), opt_txt(None), opt_txt(Some("A"))],
+        },
+        MeaningRow {
+            what: "plain?.plain (Finding 2)",
+            id: "option.question_dot",
+            rounds: 1,
+            old: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "who?.name"),
+            oracle: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "who.name"),
+            step: None,
+            inputs: vec![vec![ada.clone()], vec![bob.clone()]],
+            expected: vec![txt("Ada"), txt("Bob")],
+        },
+        MeaningRow {
+            what: "plain?.opt (Finding 2)",
+            id: "option.question_dot",
+            rounds: 1,
+            old: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "who?.nick"),
+            oracle: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "who.nick"),
+            step: None,
+            inputs: vec![vec![ada.clone()], vec![ada_nick.clone()]],
+            expected: vec![opt_txt(None), opt_txt(Some("A"))],
+        },
+        MeaningRow {
+            what: "a.b?.c with plain outer and option inner",
+            id: "option.question_dot",
+            rounds: 1,
+            old: derive_prog("", "  state o = Outer(inner=none, plain_inner=User(nick=none, name=\"init\", active=false))\n", "vo: Outer", "    o = vo\n", "o.inner?.name"),
+            oracle: derive_prog("", "  state o = Outer(inner=none, plain_inner=User(nick=none, name=\"init\", active=false))\n", "vo: Outer", "    o = vo\n", "match o.inner { case some(u) => some(u.name), case none => none }"),
+            step: None,
+            inputs: vec![vec![outer(None, bob.clone())], vec![outer(Some(ada.clone()), bob.clone())]],
+            expected: vec![opt_txt(None), opt_txt(Some("Ada"))],
+        },
+        MeaningRow {
+            what: "a?.b.c with plain outer and plain inner (Finding 2)",
+            id: "option.question_dot",
+            rounds: 1,
+            old: derive_prog("", "  state o = Outer(inner=none, plain_inner=User(nick=none, name=\"init\", active=false))\n", "vo: Outer", "    o = vo\n", "o?.plain_inner.name"),
+            oracle: derive_prog("", "  state o = Outer(inner=none, plain_inner=User(nick=none, name=\"init\", active=false))\n", "vo: Outer", "    o = vo\n", "o.plain_inner.name"),
+            step: None,
+            inputs: vec![vec![outer(None, ada.clone())], vec![outer(None, bob.clone())]],
+            expected: vec![txt("Ada"), txt("Bob")],
+        },
+        MeaningRow {
+            what: "?. in an `if` condition and as an argument",
+            id: "option.question_dot",
+            rounds: 1,
+            old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "take_opt(who?.nick)"),
+            oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "take_opt(match who { case some(u) => u.nick, case none => none })"),
+            step: None,
+            inputs: vec![vec![opt_user(None)], vec![opt_user(Some(ada.clone()))], vec![opt_user(Some(ada_nick.clone()))]],
+            expected: vec![txt("<none>"), txt("<none>"), txt("A")],
+        },
+        // ---- list.index (`xs[i]`) ----
+        MeaningRow {
+            what: "xs[0] without user `first`",
+            id: "list.index",
+            rounds: 1,
+            old: derive_prog("", "  state xs: number[] = []\n", "vxs: number[]", "    xs = vxs\n", "xs[0]"),
+            oracle: derive_prog("", "  state xs: number[] = []\n", "vxs: number[]", "    xs = vxs\n", "xs.at(0)"),
+            step: None,
+            inputs: vec![vec![list(&[])], vec![list(&[10.0, 20.0])]],
+            expected: vec![opt_num(None), opt_num(Some(10.0))],
+        },
+        // Finding 3: xs[0] with author's own `fn first`
+        MeaningRow {
+            what: "xs[0] with author's own `fn first` (Finding 3)",
+            id: "list.index",
+            rounds: 1,
+            old: derive_prog("fn first(xs: number[]): option<number> = some(999)\n", "  state xs: number[] = []\n", "vxs: number[]", "    xs = vxs\n", "xs[0]"),
+            oracle: derive_prog("fn first(xs: number[]): option<number> = some(999)\n", "  state xs: number[] = []\n", "vxs: number[]", "    xs = vxs\n", "xs.at(0)"),
+            step: None,
+            inputs: vec![vec![list(&[])], vec![list(&[10.0, 20.0])]],
+            expected: vec![opt_num(None), opt_num(Some(10.0))],
+        },
+        MeaningRow {
+            what: "(flag ? xs : ys)[0] with author's own `fn first` (Finding 3)",
+            id: "list.index",
+            rounds: 1,
+            old: derive_prog("fn first(xs: number[]): option<number> = some(999)\n", "  state flag = false\n  state xs: number[] = []\n  state ys: number[] = [42]\n", "vf: boolean, vxs: number[]", "    flag = vf\n    xs = vxs\n", "(flag ? xs : ys)[0]"),
+            oracle: derive_prog("fn first(xs: number[]): option<number> = some(999)\n", "  state flag = false\n  state xs: number[] = []\n  state ys: number[] = [42]\n", "vf: boolean, vxs: number[]", "    flag = vf\n    xs = vxs\n", "(flag ? xs : ys).at(0)"),
+            step: None,
+            inputs: vec![
+                vec![Value::Bool(true), list(&[])],
+                vec![Value::Bool(true), list(&[7.0, 8.0])],
+                vec![Value::Bool(false), list(&[])],
+            ],
+            expected: vec![opt_num(None), opt_num(Some(7.0)), opt_num(Some(42.0))],
+        },
+        MeaningRow {
+            what: "xs[n] at dynamic index",
+            id: "list.index",
+            rounds: 1,
+            old: derive_prog("", "  state xs: number[] = [10, 20]\n  state n = 0\n", "vn: number", "    n = vn\n", "xs[n]"),
+            oracle: derive_prog("", "  state xs: number[] = [10, 20]\n  state n = 0\n", "vn: number", "    n = vn\n", "xs.at(n)"),
+            step: None,
+            inputs: vec![vec![num(0.0)], vec![num(1.0)], vec![num(2.0)], vec![num(-1.0)]],
+            expected: vec![opt_num(Some(10.0)), opt_num(Some(20.0)), opt_num(None), opt_num(None)],
+        },
+        // ---- option.value_needed ----
+        MeaningRow {
+            what: "option == plain comparison",
+            id: "option.value_needed",
+            rounds: 1,
+            old: derive_prog("", "  state a: option<string> = none\n  state c = \"\"\n", "va: option<string>, vc: string", "    a = va\n    c = vc\n", "a == c"),
+            oracle: derive_prog("", "  state a: option<string> = none\n  state c = \"\"\n", "va: option<string>, vc: string", "    a = va\n    c = vc\n", "a == some(c)"),
+            step: None,
+            inputs: vec![
+                vec![opt_txt(None), txt("x")],
+                vec![opt_txt(Some("x")), txt("x")],
+                vec![opt_txt(Some("y")), txt("x")],
+            ],
+            expected: vec![Value::Bool(false), Value::Bool(true), Value::Bool(false)],
+        },
+        MeaningRow {
+            what: "plain assigned into option<T>",
+            id: "option.value_needed",
+            rounds: 1,
+            old: action_prog("", "  state x = \"\"\n  state out: option<string> = none\n", "vx: string", "    x = vx\n", "    out = x\n"),
+            oracle: action_prog("", "  state x = \"\"\n  state out: option<string> = none\n", "vx: string", "    x = vx\n", "    out = some(x)\n"),
+            step: Some("run"),
+            inputs: vec![vec![txt("a")], vec![txt("b")]],
+            expected: vec![opt_txt(Some("a")), opt_txt(Some("b"))],
+        },
+        MeaningRow {
+            what: "plain branch beside option branch in `? :`",
+            id: "option.value_needed",
+            rounds: 1,
+            old: derive_prog("", "  state flag = false\n  state a: option<number> = none\n", "vf: boolean, va: option<number>", "    flag = vf\n    a = va\n", "flag ? 1 : a"),
+            oracle: derive_prog("", "  state flag = false\n  state a: option<number> = none\n", "vf: boolean, va: option<number>", "    flag = vf\n    a = va\n", "flag ? some(1) : a"),
+            step: None,
+            inputs: vec![
+                vec![Value::Bool(true), opt_num(None)],
+                vec![Value::Bool(false), opt_num(None)],
+                vec![Value::Bool(false), opt_num(Some(5.0))],
+            ],
+            expected: vec![opt_num(Some(1.0)), opt_num(None), opt_num(Some(5.0))],
+        },
+        // ---- option.question_mark (`T?`) ----
+        MeaningRow {
+            what: "T? state type",
+            id: "option.question_mark",
+            rounds: 1,
+            old: derive_prog("", "  state a: string? = none\n", "va: option<string>", "    a = va\n", "match a { case some(v) => v, case none => \"none\" }"),
+            oracle: derive_prog("", "  state a: option<string> = none\n", "va: option<string>", "    a = va\n", "match a { case some(v) => v, case none => \"none\" }"),
+            step: None,
+            inputs: vec![vec![opt_txt(None)], vec![opt_txt(Some("hi"))]],
+            expected: vec![txt("none"), txt("hi")],
+        },
+        // ---- match.case_form ----
+        MeaningRow {
+            what: "match value with none -> and else ->",
+            id: "match.case_form",
+            rounds: 1,
+            old: derive_prog("", "  state picked: option<string> = none\n", "vp: option<string>", "    picked = vp\n", "\n    match picked\n      none -> \"nothing\"\n      else -> `${picked}!`"),
+            oracle: derive_prog("", "  state picked: option<string> = none\n", "vp: option<string>", "    picked = vp\n", "match picked { case none => \"nothing\", case some(v) => `${v}!` }"),
+            step: None,
+            inputs: vec![vec![opt_txt(None)], vec![opt_txt(Some("hi"))]],
+            expected: vec![txt("nothing"), txt("hi!")],
+        },
+        MeaningRow {
+            what: "match action where else sets the matched state",
+            id: "match.case_form",
+            rounds: 1,
+            old: action_prog("", "  state picked: option<number> = none\n  state out: option<number> = none\n", "vp: option<number>", "    picked = vp\n", "    match picked\n      case none => out = none\n      else\n        picked = none\n        out = picked\n"),
+            oracle: action_prog("", "  state picked: option<number> = none\n  state out: option<number> = none\n", "vp: option<number>", "    picked = vp\n", "    match picked\n      case none => out = none\n      case some(v)\n        picked = none\n        out = picked\n"),
+            step: Some("run"),
+            inputs: vec![vec![opt_num(None)], vec![opt_num(Some(5.0))]],
+            expected: vec![opt_num(None), opt_num(Some(5.0))],
+        },
+        // ---- other edits targeting option<T> ----
+        MeaningRow {
+            what: "value.unquoted into option<enum<...>>",
+            id: "value.unquoted",
+            rounds: 1,
+            old: action_prog("", "  state out: option<enum<\"free\", \"pro\">> = none\n", "dummy: number", "    out = none\n", "    out = pro\n"),
+            oracle: action_prog("", "  state out: option<enum<\"free\", \"pro\">> = none\n", "dummy: number", "    out = none\n", "    out = some(\"pro\")\n"),
+            step: Some("run"),
+            inputs: vec![vec![num(0.0)]],
+            expected: vec![opt_txt(Some("pro"))],
+        },
+        MeaningRow {
+            what: "type.mismatch NumberAsText into option<string>",
+            id: "type.mismatch",
+            rounds: 1,
+            old: action_prog("", "  state out: option<string> = none\n", "dummy: number", "    out = none\n", "    out = 42\n"),
+            oracle: action_prog("", "  state out: option<string> = none\n", "dummy: number", "    out = none\n", "    out = some(`${42}`)\n"),
+            step: Some("run"),
+            inputs: vec![vec![num(0.0)]],
+            expected: vec![opt_txt(Some("42"))],
+        },
+    ];
+
+    for row in &rows {
+        let edited = follow_edits(row.what, &row.old, row.id, row.rounds);
+        let got = run_program(row.what, &edited, row.step, &row.inputs);
+        let oracle = run_program(row.what, &row.oracle, row.step, &row.inputs);
+        assert_eq!(got, oracle, "{}: edited program disagrees with oracle\nedited:\n{edited}\noracle:\n{}", row.what, row.oracle);
+        assert_eq!(got, row.expected, "{}: unexpected values\nedited:\n{edited}", row.what);
+    }
+
+    // View attribute / component prop with `?.` and `??`, and `prop.optional_action`:
+    // edited plan bytes equal the hand-written oracle's plan bytes.
+    let view_old = "\
+shape User
+  nick: option<string>
+  name: string
+
+routes nav
+  home \"/\"
+
+component App
+  state who: option<User> = none
+  state plain_who = User(nick=none, name=\"Ada\")
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Card(title=(who?.nick ?? \"anon\"), note=who?.nick, sub=plain_who?.name, close=leave)
+
+component Card
+  props
+    title: string
+    note: option<string>
+    sub: string
+    close: option<action>
+  view
+    column
+      text title
+      text sub
+      button press=close
+        text \"Close\"
+";
+    let view_oracle = "\
+shape User
+  nick: option<string>
+  name: string
+
+routes nav
+  home \"/\"
+
+component App
+  state who: option<User> = none
+  state plain_who = User(nick=none, name=\"Ada\")
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Card(title=(match who { case some(u) => match u.nick { case some(k) => k, case none => \"anon\" }, case none => \"anon\" }), note=match who { case some(u) => u.nick, case none => none }, sub=plain_who.name, close=leave)
+
+component Card
+  props
+    title: string
+    note: option<string>
+    sub: string
+    close: action
+  view
+    column
+      text title
+      text sub
+      button press=close
+        text \"Close\"
+";
+    let view_edited = follow_edits("view props and optional action", view_old, "option.fallback", 2);
+    assert_eq!(main_bytes(&view_edited), main_bytes(view_oracle), "view edited:\n{view_edited}");
+}

@@ -1,0 +1,98 @@
+routes nav
+  offer "/"
+
+event client offer_started()
+
+shape Bought
+  plan: string
+
+shape Closed
+  reason: string
+
+shape Key
+  id: string
+
+shape Found
+  title: string
+
+shape Left
+  plan: number
+  reason: string
+
+shape Ticket
+  id: string
+
+shape Chosen
+  plan: option<string>
+  items: string[]
+  extra: option<Bought>
+
+shape Done
+  ok: boolean
+
+send server log(name: string, props?)
+source server lookup(key): Found
+send server hold(plan: string): Ticket
+send server noted(name: string, extra: option<Bought>)
+send client track(props): Done
+
+send server checkout(plan: string): Ticket
+  log("checkout_started")
+  let first = hold(plan=plan)
+  log("checkout_bought", props=Bought(plan=first.id))
+  let second = hold(plan=plan)
+  log("checkout_left", props=Left(plan=2, reason=second.id))
+  second
+
+component Offer
+  state id = "calm"
+  mutation tracked: Done
+  resource hit = lookup(key=Key(id=id))  when id != ""
+  derive title = hit.title
+
+  on offer_started
+    begin
+
+  action begin
+    log("offer_shown")
+    nav = push(nav, path("offer"))
+
+  action buy
+    log("bought", props=Bought(plan="annual"))
+
+  action close
+    log("closed", props=Closed(reason="later"))
+    exit
+
+  action choose
+    log("chosen", props=Chosen(plan=some("annual"), items=[], extra=some(Bought(plan="monthly"))))
+    noted("chosen", extra=some(Bought(plan="monthly")))
+    send tracked = track(props=Bought(plan="monthly"))
+
+  action skip
+    log("skipped", props=Chosen(plan=none, items=["later"], extra=none))
+    send tracked = track(props=Closed(reason="monthly"))
+
+  view
+    for e in stack(nav) key=e.id
+      Card(title=title, buy=buy, close=close, choose=choose, skip=skip)  presentation="sheet" swipe="close"
+
+component Card
+  props
+    title: string
+    buy: action
+    close: action
+    choose: action
+    skip: action
+
+  view
+    column
+      text title id="title"
+      button id="buy" press=buy
+        text "Buy"
+      button id="close" press=close
+        text "Not now"
+      button id="choose" press=choose
+        text "Choose"
+      button id="skip" press=skip
+        text "Skip"

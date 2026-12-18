@@ -1,0 +1,1 @@
+406	transferable-on-the-use	paywall	SwiftUI	The paywall's plan cards marked to fly as one living card, with `transferable` written after the use of `PlanCard`, as SwiftUI marks a view with `.matchedGeometryEffect` where it is placed.	refused	transferable.on_use	77:129	77:141

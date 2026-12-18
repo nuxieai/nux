@@ -1,0 +1,1 @@
+750	product-trial-days	screens	any	A free trial read from `product.trial_days` instead of the introductory offer fields (`offer`, `offer_period`, `offer_units`, `offer_periods`, `offer_eligible`).	refused	shape.unknown_field	14:21	14:31

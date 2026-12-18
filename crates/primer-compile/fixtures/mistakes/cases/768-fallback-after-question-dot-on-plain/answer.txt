@@ -1,0 +1,13 @@
+== 768 fallback-after-question-dot-on-plain (main.pr)
+
+main.pr:58:9 option.fallback
+  58 |     if (who?.plan ?? "free") == "free" and not pro
+     |         ^^^^^^^^^^^^^^^^^^^
+  an option is taken apart with `match`, which says what to use when it is `none`, and `??` is not read
+  write: if (match who.plan { case some(plan_value) => plan_value, case none => "free" }) == "free" and not pro
+  fix: Write `match who.plan { case some(plan_value) => plan_value, case none => "free" }` in place of `who?.plan ?? "free"`.
+
+option.fallback: An `option<T>` is taken apart with `match`, which says what to use when it is `none`: `match picked { case some(picked) => picked, case none => "annual" }`. `??` is not read.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain option.fallback` shows a program refused with that id and the same program corrected.

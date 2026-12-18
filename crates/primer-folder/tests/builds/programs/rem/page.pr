@@ -1,0 +1,10 @@
+component Page
+  props
+    close: action
+
+  view
+    column id="page"
+      text "Aa" id="plain"
+      text "Aa" id="one" font-size="1rem"
+      button press=close id="close"
+        text "Close" id="label"

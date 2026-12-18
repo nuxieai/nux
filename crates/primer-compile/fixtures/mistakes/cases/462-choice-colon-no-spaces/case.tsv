@@ -1,0 +1,1 @@
+462	choice-colon-no-spaces	paywall	JavaScript, C, Swift	The gap between the plans chosen by whether a purchase is under way, written `busy ? 16:12` with no space around the `:`, as a ternary is often written tight.	refused	choice.colon_spaces	75:63	75:68

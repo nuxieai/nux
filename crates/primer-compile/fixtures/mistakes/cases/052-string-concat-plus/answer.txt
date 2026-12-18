@@ -1,0 +1,12 @@
+== 052 string-concat-plus (screens.pr)
+
+screens.pr:13:13 type.mismatch
+  13 |       text ("Only " + product.price) id="price"
+     |             ^^^^^^^^^^^^^^^^^^^^^^^
+  text is joined with a template, not `+`: `${a} ${b}`
+  fix: Write the text and the value as one template, the value in `${ }`: `` `Hello ${name}` ``.
+
+type.mismatch: Every value has one type, and stands only where that type is taken: a `T` where a `T` is wanted; where an `option<T>` is wanted, write `some(…)` or `none`. Numbers, text, booleans, enum values, shapes and actions never stand for one another, and nothing turns one into another on its own: an element's content is a `string`, and a number shows in a template, `` `${count}` ``.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain type.mismatch` shows a program refused with that id and the same program corrected.

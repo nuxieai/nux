@@ -1,0 +1,12 @@
+== 127 css-style-attribute (done.pr)
+
+done.pr:6:12 foreign.style_attribute
+  6 |     column style="padding: 24px; gap: 12px"
+    |            ^^^^^
+  Nux has no `style` attribute; each property of an element's look is an attribute of its own, such as `padding=16`, or comes from a `style` it takes with `class=Name`
+  fix: Leave out `style`, and write each property as an attribute of its own, such as `padding=16`, or put them in a `style` the element takes with `class=`.
+
+foreign.style_attribute: An element's look is given by attributes of its own, one to a property, such as `padding=16`, or by a `style` declared at the top of a file, which it takes with `class=Name`; no attribute holds a style sheet.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.style_attribute` shows a program refused with that id and the same program corrected.

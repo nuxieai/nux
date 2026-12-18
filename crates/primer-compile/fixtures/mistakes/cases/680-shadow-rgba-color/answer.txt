@@ -1,0 +1,12 @@
+== 680 shadow-rgba-color (done.pr)
+
+done.pr:6:143 style.shadow
+  6 |     column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)" box-shadow="0px 4px 12px rgba(0, 0, 0, 0.25)"
+    |                                                                                                                                               ^^^^^^^^^^^^^^^^^^^
+  `rgba(0, 0, 0, 0.25)` is not a color a shadow takes: write the color as `#` and its hex digits, with two more for its alpha
+  fix: Write one outer shadow in quotes, such as `box-shadow="0 4 12 #00000040"`, or `box-shadow="none"`.
+
+style.shadow: `box-shadow` takes one outer shadow in quotes (horizontal and vertical offset, optional blur and spread in points, and a color: hex, a theme token or `light-dark()`), or `"none"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.shadow` shows a program refused with that id and the same program corrected.

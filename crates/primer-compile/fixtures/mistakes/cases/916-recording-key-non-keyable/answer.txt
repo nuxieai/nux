@@ -1,0 +1,13 @@
+== 916 recording-key-non-keyable (launch.pr)
+
+launch.pr:16:8 keyframes.tag_attribute
+  16 |     0s look="flat"
+     |        ^^^^
+  `look` on `recording-device` is not keyable; a key can move `translate-x`, `translate-y`, `translate-z`, `rotate-x`, `rotate-y`, `rotate`, `scale`, `opacity` and `time`
+  fix: Key one of `recording-device`'s keyable attributes (`translate-x`, `translate-y`, `translate-z`, `rotate-x`, `rotate-y`, `rotate`, `scale`, `opacity` and `time`), and set any other setting on the tag itself.
+  launch.pr:22:7 `"phone"` is a `recording-device` here
+
+keyframes.tag_attribute: Under a heading that names a library tag, a frame keys only the attributes that tag marks keyable.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.tag_attribute` shows a program refused with that id and the same program corrected.

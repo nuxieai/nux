@@ -1,0 +1,19 @@
+== 076 return-in-action (main.pr)
+
+main.pr:53:9 foreign.return_keyword
+  53 |         return
+     |         ^^^^^^
+  Nux has no `return`; an action runs every line, and ends after its last
+  fix: Leave out `return`. Put lines that run only sometimes under an `if`, and the others under its `else`.
+
+main.pr:56:7 action.written_twice
+  56 |       nav = push(nav, path("paywall"))
+     |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `nav` is written twice on one path through this action
+  fix: Write it once. All writes land together, so there is no earlier and later.
+
+foreign.return_keyword: An action runs each of its lines once, in order, and ends after its last; lines that run only sometimes go under an `if` and its `else`.
+action.written_twice: An action writes each state at most once on any path through its lines and the actions it runs, since every line reads the values from when the action started and all writes land together.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain foreign.return_keyword` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

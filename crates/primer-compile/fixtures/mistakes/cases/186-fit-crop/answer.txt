@@ -1,0 +1,12 @@
+== 186 fit-crop (paywall.pr)
+
+paywall.pr:69:58 enum.not_member
+  69 |           image "assets/mark.png" width=40 height=40 fit=crop
+     |                                                          ^^^^
+  `fit` is one of "cover", "contain" and "fill", in quotes, and `crop` is none of them
+  fix: Write one of them, such as `fit="cover"`.
+
+enum.not_member: A value of an `enum<…>` is one of its values, quoted and written exactly as listed; an attribute or a style property that takes words, such as `presentation=` or `align-items=`, takes one of its own, and a color names a token of the `theme`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain enum.not_member` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,15 @@
+keyframes ripple
+  from d="M2 12 Q12 4 22 12"
+  to d="M2 12 Q12 20 22 12"
+
+component Done
+  props
+    close: action
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      text "Welcome to Stillwater Pro."
+      svg viewBox="0 0 24 24" width=96
+        path d="M2 12 Q12 4 22 12" fill="none" stroke=#16a34a stroke-width=2 stroke-dasharray="2 2" animation="ripple 1.2s ease-in-out infinite alternate"
+      button id="close" press=close
+        text "Start listening"

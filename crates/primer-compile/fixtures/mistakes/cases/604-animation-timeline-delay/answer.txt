@@ -1,0 +1,12 @@
+== 604 animation-timeline-delay (paywall.pr)
+
+paywall.pr:73:47 animation-timeline.delay
+  73 |           box class=Mark animation="shrink 1s 200ms linear" animation-timeline="--plans"
+     |                                               ^^^^^
+  a delay of `200ms` does not apply beside `animation-timeline=`: set where the animation starts with `animation-range=`
+  fix: Remove the delay from `animation=` and set where it starts with `animation-range=`, such as `animation-range="40 160"`.
+
+animation-timeline.delay: An animation driven by `animation-timeline=` follows scroll or drag position instead of time, so a time delay in `animation=` has no effect: set where it starts with `animation-range=`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animation-timeline.delay` shows a program refused with that id and the same program corrected.

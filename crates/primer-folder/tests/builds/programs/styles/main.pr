@@ -1,0 +1,20 @@
+use Page from "page"
+
+routes nav
+  page "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("page"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Page(close=close)  presentation="cover"

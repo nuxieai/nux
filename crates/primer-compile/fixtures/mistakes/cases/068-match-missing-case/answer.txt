@@ -1,0 +1,12 @@
+== 068 match-missing-case (main.pr)
+
+main.pr:38:11 match.subject
+  38 |     match headline
+     |           ^^^^^^^^
+  a `match` takes a value that may be `none`, and `headline` is an `enum<"calm", "sleep">`
+  fix: Choose with `?` and `:`: `headline == "calm"` gives the value after `?` when it holds, and what follows `:` otherwise.
+
+match.subject: A `match` takes apart a value that may be missing: its subject is an `option<T>`, with `case some(v)` and `case none`. To choose by a value, compare it: `if plan == "annual"` and `else if` in an action or a view, `plan == "annual" ? annual_product : monthly_product` inside a value, and beneath the root's `for` over the stack, a line `if e.name == "paywall"` for each page.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain match.subject` shows a program refused with that id and the same program corrected.

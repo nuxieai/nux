@@ -1,0 +1,12 @@
+== 515 tag-declared-in-experience (done.pr)
+
+done.pr:1:5 tag.place
+  1 | tag sparkle-dot  engine="Ellipse"
+    |     ^^^^^^^^^^^
+  `sparkle-dot` is declared with `tag` in `done.pr`, and only a library Nuxie ships declares a tag
+  fix: Declare a component in its place, its name starting with a capital, and use it where the tag would go.
+
+tag.place: A `tag` line declares a tag of the view that is an engine object, and only a library Nuxie ships writes one. An Experience's own files build a view from the language's tags, the tags a library brings in, and their own components.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain tag.place` shows a program refused with that id and the same program corrected.

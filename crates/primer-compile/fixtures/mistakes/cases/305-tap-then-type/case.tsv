@@ -1,0 +1,1 @@
+305	tap-then-type	done+main.test	XCUITest, Testing Library	A test taps the field before typing into it, as `tap()` comes before `typeText`.	refused	test.tap_input	151:7	151:14

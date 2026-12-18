@@ -1,0 +1,19 @@
+keyframes arrive
+  "check"
+    0ms opacity=0
+    300ms opacity=1
+  "close"
+    0ms opacity=0
+    450ms opacity=1
+
+component Done
+  props
+    close: action
+
+  view
+    column animation="arrive"
+      svg viewBox="0 0 24 24" width=24
+        path d="M5 12 L10 17 L19 7" fill="none" stroke=#2f7d63 stroke-width=2 id="check"
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

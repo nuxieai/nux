@@ -1,0 +1,12 @@
+== 156 resource-outside-the-root (done.pr)
+
+done.pr:10:3 resource.not_root
+  10 |   resource days = streak()
+     |   ^^^^^^^^^^^^^^^^^^^^^^^^
+  a resource that asks a source is asked and held by the root, so only the root declares one, and `Done` is not the root
+  fix: Move the resource to the root, and hand a component what it needs of it as a prop.
+
+resource.not_root: A `resource` that asks a source is declared in the root, which asks it and holds its answer. A component reads it through a prop the root hands it: `taken=taken`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain resource.not_root` shows a program refused with that id and the same program corrected.

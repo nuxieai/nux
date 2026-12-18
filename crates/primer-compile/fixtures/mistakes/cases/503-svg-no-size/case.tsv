@@ -1,0 +1,1 @@
+503	svg-no-size	done	HTML, SVG	A dot on the done page, its `svg` written with a `viewBox` and no size, as a page sizes it with CSS.	refused	svg.size	8:7	8:10

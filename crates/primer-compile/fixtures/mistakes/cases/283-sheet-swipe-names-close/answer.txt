@@ -1,0 +1,12 @@
+== 283 sheet-swipe-names-close (main.pr)
+
+main.pr:155:60 swipe.unknown_control
+  155 |         Help(close=close_help)  presentation="sheet" swipe="close"
+      |                                                            ^^^^^^^
+  `swipe=` names a control by its `id`: a swipe presses the control with that `id` on the page showing, and the row's own component has one.
+  fix: `Help` has these controls: `done`. Write one of them, or give the button that closes it `id="close"`.
+
+swipe.unknown_control: `swipe=` names a control by its `id`: a swipe presses the control with that `id` on the page showing, and the row's own component has one.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain swipe.unknown_control` shows a program refused with that id and the same program corrected.

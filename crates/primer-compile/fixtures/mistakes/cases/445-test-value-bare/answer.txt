@@ -1,0 +1,13 @@
+== 445 test-value-bare (main.test.pr)
+
+main.test.pr:58:24 value.unquoted
+  58 |   expect state plan == annual
+     |                        ^^^^^^
+  `annual` is no name here: a value of an `enum<"annual", "monthly", "annual_offer">` is quoted text, `"annual"`
+  write: expect state plan == "annual"
+  fix: Write `"annual"`.
+
+value.unquoted: A word a place takes as text is written in quotes, `"annual"`, in a value, an attribute, a style, a rule, a test and a failure's code: a bare word is a name. So is a look's unit or function, `"100%"`, `"1.5rem"`, and a token's `"light-dark(#fff, #000)"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain value.unquoted` shows a program refused with that id and the same program corrected.

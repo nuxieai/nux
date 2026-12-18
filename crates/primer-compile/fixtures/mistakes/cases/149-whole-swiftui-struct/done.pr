@@ -1,0 +1,10 @@
+struct Done: View {
+  let close: () -> Void
+
+  var body: some View {
+    VStack {
+      Text("Welcome to Stillwater Pro.")
+      Button("Start listening", action: close)
+    }
+  }
+}

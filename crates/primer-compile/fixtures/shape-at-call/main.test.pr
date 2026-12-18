@@ -1,0 +1,52 @@
+test "a call with no properties sends the name alone"
+  event offer_started
+  expect sent log name="offer_shown"
+  expect not sent log
+
+test "a bought plan is sent in its shape"
+  event offer_started
+  expect sent log name="offer_shown"
+  tap "buy"
+  expect sent log name="bought" props.plan="annual"
+  expect not sent log
+
+test "a second shape is sent through the same call"
+  event offer_started
+  expect sent log name="offer_shown"
+  tap "close"
+  expect sent log name="closed" props.reason="later"
+  expect ended
+
+test "a whole shape is compared with the shape the call stated"
+  event offer_started
+  expect sent log name="offer_shown"
+  tap "buy"
+  expect sent log props=Bought(plan="annual")
+
+test "an optional field holds a plain value written for it"
+  event offer_started
+  expect sent log name="offer_shown"
+  tap "choose"
+  expect sent log name="chosen" props.plan="annual" props.items=[] props.extra.plan="monthly"
+  expect sent noted name="chosen" extra.plan="monthly"
+  expect called track props=Bought(plan="monthly")
+
+test "an absent optional field is none"
+  event offer_started
+  expect sent log name="offer_shown"
+  tap "skip"
+  expect sent log name="skipped" props.plan=none props.extra.plan=none props.items=["later"]
+  expect called track props=Closed(reason="monthly")
+
+test "a read hands its key in a shape"
+  event offer_started
+  lookup answers title="Calm, all year"
+  expect text "title" == "Calm, all year"
+
+test "each log the server sends is read through its own shape"
+  call checkout plan="annual"
+  expect sent log name="checkout_started"
+  hold answers id="annual"
+  expect sent log name="checkout_bought" props.plan="annual"
+  hold answers id="later"
+  expect sent log name="checkout_left" props.plan=2 props.reason="later"

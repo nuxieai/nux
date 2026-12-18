@@ -1,0 +1,12 @@
+== 855 preview-passes-action (plan-card.pr)
+
+plan-card.pr:30:52 preview.action
+  30 |   PlanCard(name="Yearly", price="$59.99", on=true, press=buy)
+     |                                                    ^^^^^^^^^
+  `press` is an `action` prop: actions do nothing in a `preview` and are left out
+  fix: Remove this `action` prop from the `preview`.
+
+preview.action: An `action` prop does nothing in a `preview`, so leave it out of the use.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain preview.action` shows a program refused with that id and the same program corrected.

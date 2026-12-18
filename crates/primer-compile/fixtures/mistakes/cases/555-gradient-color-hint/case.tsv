@@ -1,0 +1,1 @@
+555	gradient-color-hint	done	CSS	The done page's fade moved toward the top with a color hint, a lone `30%` between the two stops, as CSS moves the middle of a fade.	refused	style.gradient	6:169	6:172

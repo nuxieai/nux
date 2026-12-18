@@ -1,0 +1,12 @@
+== 491 keyframes-heading-flat (done.pr)
+
+done.pr:2:3 syntax.nothing_beneath
+  2 |   "close"
+    |   ^^^^^^^
+  expected the frames of `"close"` indented beneath it, as `0ms opacity=0`, found the end of the line
+  fix: Write what it holds, indented beneath it.
+
+syntax.nothing_beneath: A line that holds what is written beneath it is never left empty: a line ending in `=` holds its value, a `match` its cases, a case written alone on its line its lines or its element, a `test` its steps, a `keyframes` block its frames and a heading its frames.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain syntax.nothing_beneath` shows a program refused with that id and the same program corrected.

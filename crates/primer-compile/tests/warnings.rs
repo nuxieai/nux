@@ -1,0 +1,1218 @@
+//! The compiler's warnings: the two forms a [`Warnings`] value is written
+//! in, the table of kinds (`warnings::ALL`), and the one emitter run that
+//! gives them beside the plan.
+//!
+//! - The forms are held to a refusal's, built from the same fields: a
+//!   warning is laid out as a refusal is, the word for one before its id,
+//!   and its JSON has a refusal's fields in a refusal's order, less
+//!   `repeats`. Each is also held to its text, written out by hand.
+//! - Every kind is earned by its own row, as a refusal's is
+//!   (`tests/kinds.rs`): its warned program compiles and gets exactly one
+//!   warning, of its id, at the place the row marks; its quiet program
+//!   compiles with none; the warning's edit put in place gives the quiet
+//!   program exactly; its rule, fix and files are not empty and its two
+//!   programs differ; and no id is another kind's, of a warning or of a
+//!   refusal. A row built here, in no table, shows those checks fail.
+//! - One run of the emitter gives what the two runs `nux check` made
+//!   before gave, for every program of the compile fixtures.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+mod support;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+
+use primer_compile::refusals::{self, Edit, File, Mark, Place, Refusal, Refused, Stage};
+use primer_compile::syntax::{Pos, Span};
+use primer_compile::warnings::{self, Example, Kind, Warning, Warnings};
+use primer_compile::{Header, check_in, emit_with_names, emit_with_server, emit_with_warnings};
+
+const HEADER: Header<'static> = Header { app: "app", experience: "warnings", version: 1 };
+
+const MAIN: &str = "component App\n  state plan = \"monthly\"\n  state é = 2\n";
+const OTHER: &str = "component Other\n  state x = 1\n";
+
+fn files() -> [(&'static str, &'static str); 2] {
+    [("main.pr", MAIN), ("other.pr", OTHER)]
+}
+
+fn span(line: u32, column: u32, end_line: u32, end_column: u32) -> Span {
+    Span::new(Pos::new(line, column), Pos::new(end_line, end_column))
+}
+
+/// Warnings that use every field: an edit at the end of a line, other
+/// places in two files, a place after a character of two bytes, and text
+/// that JSON must escape.
+fn sample() -> Warnings {
+    Warnings {
+        warnings: vec![
+            Warning {
+                id: "example.made_up",
+                file: "main".to_string(),
+                at: span(2, 9, 2, 13),
+                message: "`plan` is not saved".to_string(),
+                write: Some(Edit { at: span(2, 25, 2, 25), text: "  persist".to_string() }),
+                fix: "Write `persist` last on `state plan`.".to_string(),
+                also: vec![
+                    Place { file: "other".to_string(), at: span(2, 9, 2, 10), note: "the other \"x\"".to_string() },
+                    Place { file: "main".to_string(), at: span(1, 11, 1, 14), note: "and here".to_string() },
+                ],
+            },
+            Warning {
+                id: "example.made_up",
+                file: "main".to_string(),
+                at: span(3, 11, 3, 12),
+                message: "a tab\t and a backslash \\".to_string(),
+                write: None,
+                fix: "a fix".to_string(),
+                also: Vec::new(),
+            },
+        ],
+        more: 3,
+    }
+}
+
+/// The same fields, as refusals.
+fn as_refused(warnings: &Warnings) -> Refused {
+    let refusals = warnings
+        .warnings
+        .iter()
+        .map(|Warning { id, file, at, message, write, fix, also }| Refusal {
+            id,
+            file: file.clone(),
+            at: *at,
+            message: message.clone(),
+            write: write.clone(),
+            fix: fix.clone(),
+            also: also.clone(),
+            repeats: 0,
+            written: None,
+            path: Vec::new(),
+            ways: 1,
+        })
+        .collect();
+    Refused { refusals, faults: Vec::new(), more: 0, stage: Stage::Checking, ran_out: false }
+}
+
+/// Each warning is laid out as a refusal with its fields is, the word for
+/// one between its place and its id, then an empty line; with no kind in
+/// the table, no rule follows.
+#[test]
+fn the_text_form_lays_a_warning_out_as_a_refusal() {
+    let warnings = sample();
+    let text = warnings.text(&files());
+    let refused = as_refused(&warnings).text(&files());
+    // The refusals' blocks: everything before their count line.
+    let blocks = refused.rsplit_once("\n\n").map(|(blocks, _)| format!("{blocks}\n\n")).unwrap();
+    let headed = blocks.replace(" example.made_up\n", &format!(" {} example.made_up\n", warnings::WORD));
+    assert_eq!(text, headed);
+    let expected = "\
+main.pr:2:9 warning example.made_up
+  2 |   state plan = \"monthly\"
+    |         ^^^^
+  `plan` is not saved
+  write: state plan = \"monthly\"  persist
+  fix: Write `persist` last on `state plan`.
+  other.pr:2:9 the other \"x\"
+  main.pr:1:11 and here
+
+main.pr:3:11 warning example.made_up
+  3 |   state é = 2
+    |           ^
+  a tab  and a backslash \\
+  fix: a fix
+
+";
+    assert_eq!(text, expected);
+    assert_eq!(Warnings::default().text(&files()), "");
+}
+
+/// The JSON form is a list, each warning with a refusal's fields in a
+/// refusal's order, less `repeats`, and its kind's rule, `null` for an id
+/// with no kind.
+#[test]
+fn the_json_form_has_a_refusals_fields_less_repeats() {
+    let warnings = sample();
+    let json = warnings.json();
+    let refused = as_refused(&warnings).json();
+    let listed = refused.strip_prefix("{\"stage\":\"checking\",\"ran_out\":false,\"more\":0,\"refusals\":").unwrap().strip_suffix(",\"faults\":[]}").unwrap();
+    assert_eq!(json, listed.replace(",\"repeats\":0,", ","));
+    assert_eq!(
+        json,
+        "[{\"id\":\"example.made_up\",\"file\":\"main\",\"start\":{\"line\":2,\"column\":9},\"end\":{\"line\":2,\"column\":13},\"message\":\"`plan` is not saved\",\"write\":{\"start\":{\"line\":2,\"column\":25},\"end\":{\"line\":2,\"column\":25},\"text\":\"  persist\"},\"fix\":\"Write `persist` last on `state plan`.\",\"also\":[{\"file\":\"other\",\"start\":{\"line\":2,\"column\":9},\"end\":{\"line\":2,\"column\":10},\"note\":\"the other \\\"x\\\"\"},{\"file\":\"main\",\"start\":{\"line\":1,\"column\":11},\"end\":{\"line\":1,\"column\":14},\"note\":\"and here\"}],\"rule\":null},{\"id\":\"example.made_up\",\"file\":\"main\",\"start\":{\"line\":3,\"column\":11},\"end\":{\"line\":3,\"column\":12},\"message\":\"a tab\\t and a backslash \\\\\",\"write\":null,\"fix\":\"a fix\",\"also\":[],\"rule\":null}]"
+    );
+    assert_eq!(Warnings::default().json(), "[]");
+}
+
+/// What a count line says: one, several, and several past the cap; and
+/// nothing, with none. With no kind in the table, no line names
+/// `nux explain`.
+#[test]
+fn the_count_says_how_many_were_found() {
+    let one = Warnings { warnings: sample().warnings[..1].to_vec(), more: 0 };
+    assert_eq!(one.count().as_deref(), Some("1 warning, which fails nothing: read it above."));
+    let two = Warnings { more: 0, ..sample() };
+    assert_eq!(two.count().as_deref(), Some("2 warnings, which fail nothing: read them above."));
+    assert_eq!(sample().count().as_deref(), Some("5 warnings, 2 shown above. They fail nothing."));
+    assert_eq!(Warnings::default().count(), None);
+    assert_eq!(sample().explain(), None);
+}
+
+/// The path of the crate, where its fixtures are.
+fn crate_dir() -> PathBuf {
+    PathBuf::from(option_env!("BAZEL_CARGO_MANIFEST_DIR").unwrap_or(env!("CARGO_MANIFEST_DIR")))
+}
+
+/// For every folder of the compile fixtures with a `main.pr`, the one run
+/// `nux check` makes gives the plan, the server program and the tests
+/// `emit_with_server` gives, and the names `emit_with_names` gives; or,
+/// refused, what `emit_with_server` refuses, and no warning.
+#[test]
+fn one_run_gives_what_the_two_runs_gave() {
+    let mut folders: Vec<PathBuf> = fs::read_dir(crate_dir().join("fixtures")).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.join("main.pr").is_file()).collect();
+    folders.sort();
+    let mut compiled = 0;
+    for folder in &folders {
+        let mut owned: Vec<(String, String)> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "pr"))
+            .map(|path| (path.file_name().unwrap().to_string_lossy().into_owned(), fs::read_to_string(&path).unwrap()))
+            .collect();
+        owned.sort();
+        let handed: Vec<(&str, &str)> = owned.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+        let Ok(program) = check_in(&handed, &[], &[], "main") else { continue };
+        let (one, warnings) = emit_with_warnings(&program, &handed, &HEADER);
+        match (one, emit_with_server(&program, &HEADER)) {
+            (Ok((plan, server, tests, names)), Ok(two)) => {
+                compiled += 1;
+                assert!((plan, server, tests) == two, "{}: the plan, server or tests differ", folder.display());
+                let (_, named) = emit_with_names(&program, &HEADER).unwrap_or_else(|refused| panic!("{}: {refused:#?}", folder.display()));
+                assert!(names == named, "{}: the names differ", folder.display());
+                assert_eq!(warnings, Warnings::default(), "{}", folder.display());
+            }
+            (Err(one), Err(two)) => {
+                assert_eq!(one, two, "{}", folder.display());
+                assert_eq!(warnings, Warnings::default(), "{}", folder.display());
+            }
+            (one, two) => panic!("{}: one run gives {:?}, two gave {:?}", folder.display(), one.err(), two.err()),
+        }
+    }
+    eprintln!("{compiled} of {} folders compiled", folders.len());
+    assert!(compiled > folders.len() / 2, "{compiled} of {} folders compiled", folders.len());
+}
+
+/// The files as the compiler takes them.
+fn handed(files: &[File]) -> Vec<(&'static str, &'static str)> {
+    files.iter().map(|File { path, text }| (*path, *text)).collect()
+}
+
+/// The span the row marks, worked out from the file's text alone.
+fn marked(files: &[File], mark: &Mark) -> Option<Span> {
+    let source = files.iter().find(|file| file.path.strip_suffix(".pr").unwrap_or(file.path) == mark.file)?.text;
+    let (offset, _) = source.match_indices(mark.text).nth(mark.nth)?;
+    let past = |start: Pos, text: &str| text.chars().fold(start, |at, c| if c == '\n' { Pos::new(at.line + 1, 1) } else { Pos::new(at.line, at.column + 1) });
+    let start = past(Pos::new(1, 1), &source[..offset]);
+    Some(Span::new(start, past(start, mark.text)))
+}
+
+/// A program compiled as `nux check` compiles it: its warnings, or what
+/// refused it.
+fn warned(files: &[File], example: &Example) -> Result<Warnings, String> {
+    let handed = handed(files);
+    let program = check_in(&handed, example.assets, &[], example.root).map_err(|refused| format!("refused: {}", refused.text(&handed)))?;
+    let (written, warnings) = emit_with_warnings(&program, &handed, &HEADER);
+    written.map_err(|refused| format!("refused: {}", refused.text(&handed)))?;
+    Ok(warnings)
+}
+
+/// What is wrong with each of `kinds`, a table of warnings: each row
+/// earned by its own programs, and no id shared.
+fn table_problems(kinds: &[Kind]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let refusal_ids: BTreeSet<&str> = refusals::kinds().map(|kind| kind.id).collect();
+    let mut ids = BTreeSet::new();
+    for kind in kinds {
+        let Kind { id, rule, fix, warned: example, quiet } = kind;
+        let mut fail = |what: String| problems.push(format!("{id}: {what}"));
+        if !ids.insert(*id) {
+            fail("another kind of warning has this id".to_string());
+        }
+        if refusal_ids.contains(id) {
+            fail("a kind of refusal has this id".to_string());
+        }
+        if rule.trim().is_empty() || fix.trim().is_empty() {
+            fail("its rule or its fix is empty".to_string());
+        }
+        let files = example.files;
+        if files.is_empty() || quiet.is_empty() || files.iter().chain(quiet.iter()).any(|File { path, text }| path.is_empty() || text.trim().is_empty()) {
+            fail("a program with no files, or a file with no path or no text".to_string());
+        }
+        if files == *quiet {
+            fail("its warned program and its quiet program are the same".to_string());
+        }
+        match warned(quiet, example) {
+            Ok(warnings) if warnings.is_empty() => {}
+            Ok(warnings) => fail(format!("its quiet program gets warnings: {}", warnings.text(&handed(quiet)))),
+            Err(refused) => fail(format!("its quiet program is {refused}")),
+        }
+        let warnings = match warned(files, example) {
+            Ok(warnings) => warnings,
+            Err(refused) => {
+                fail(format!("its warned program is {refused}"));
+                continue;
+            }
+        };
+        let at = marked(files, &example.at);
+        let warning = match (warnings.warnings.as_slice(), warnings.more) {
+            ([one], 0) if one.id == *id && Some(one.at) == at && one.file == example.at.file => one,
+            _ => {
+                fail(format!("its warned program is to get one warning at {at:?}, and gets: {}", warnings.text(&handed(files))));
+                continue;
+            }
+        };
+        if let Some(edit) = &warning.write {
+            let edited: Vec<(&str, String)> = files
+                .iter()
+                .map(|File { path, text }| (*path, if path.strip_suffix(".pr").unwrap_or(path) == warning.file { support::with_edit(text, edit) } else { text.to_string() }))
+                .collect();
+            let quiet: Vec<(&str, String)> = quiet.iter().map(|File { path, text }| (*path, text.to_string())).collect();
+            if edited != quiet {
+                fail(format!("its warning's edit gives {edited:?}, not its quiet program"));
+            }
+        }
+    }
+    problems
+}
+
+/// Every kind of warning is earned by its own row, and no id is shared.
+#[test]
+fn each_kind_of_warning_is_earned_by_its_own_row() {
+    let problems = table_problems(warnings::ALL);
+    eprintln!("{} kinds of warning", warnings::ALL.len());
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A row in no table, whose warned program no finder warns about, and
+/// whose id is a refusal's: the checks above say both.
+#[test]
+fn a_row_no_finder_earns_is_found_out() {
+    const MAIN: &str = "component App\n  state plan = \"monthly\"\n";
+    const QUIET: &str = "component App\n  state plan = \"monthly\"  persist\n";
+    let row = Kind {
+        id: "foreign.semicolon",
+        rule: "A rule.",
+        fix: "A fix.",
+        warned: Example { files: &[File { path: "main.pr", text: MAIN }], root: "main", at: Mark { file: "main", text: "plan", nth: 0 }, assets: &[] },
+        quiet: &[File { path: "main.pr", text: QUIET }],
+    };
+    let problems = table_problems(&[row, row]);
+    assert!(problems.iter().any(|problem| problem.contains("another kind of warning has this id")), "{problems:?}");
+    assert!(problems.iter().any(|problem| problem.contains("a kind of refusal has this id")), "{problems:?}");
+    assert!(problems.iter().any(|problem| problem.contains("is to get one warning")), "{problems:?}");
+    assert!(warnings::kind_of(row.id).is_none());
+}
+
+/// The opening of the `transferable` programs below: `Plans` as a cover,
+/// `Checkout` over it with `move`, and `Done` over that with `move`, each
+/// page's view written after it by the test.
+const CARRY_SHOP: &str = "\
+routes nav
+  plans \"/\"
+  checkout \"/checkout\"
+  done \"/done\"
+
+event client opened()
+
+component Shop
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"plans\"))
+
+  action next
+    nav = push(nav, path(\"checkout\"))
+
+  action finish
+    nav = push(nav, path(\"done\"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"plans\"
+        Plans(go=next)  presentation=\"cover\"
+      if e.name == \"checkout\"
+        Checkout(go=finish)  presentation=\"move\"
+      if e.name == \"done\"
+        Done  presentation=\"move\"
+
+component Progress transferable
+  state taps = 0
+
+  action tap
+    taps = taps + 1
+
+  view
+    button press=tap
+      text `${taps} taps`
+";
+
+/// [`CARRY_SHOP`] with the three pages' views `plans`, `checkout` and
+/// `done`, each page holding a state `shown` its view may read, and what
+/// compiling it as `nux check` does warns about.
+fn carry_warnings(plans: &str, checkout: &str, done: &str, more: &str) -> Warnings {
+    let page = |name: &str, props: bool, view: &str| {
+        let props = if props { "  props\n    go: action\n\n" } else { "" };
+        format!("\ncomponent {name}\n{props}  state shown = true\n\n  view\n    column\n{view}")
+    };
+    let source = format!("{CARRY_SHOP}{}{}{}{more}", page("Plans", true, plans), page("Checkout", true, checkout), page("Done", false, done));
+    let handed = [("main.pr", source.as_str())];
+    let program = check_in(&handed, &[], &[], "main").unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+    let (written, warnings) = emit_with_warnings(&program, &handed, &HEADER);
+    written.unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+    warnings
+}
+
+/// The warnings of a component whose view is `view`, a `column` beside a
+/// `button` that ends the Experience, compiled as `nux check` compiles it.
+fn drawing_warnings(view: &str) -> Warnings {
+    let source = format!(
+        "routes nav\n  done \"/\"\n\nevent client finished()\n\ncomponent Finished\n  on finished\n    show\n\n  action show\n    nav = push(nav, path(\"done\"))\n\n  action close\n    exit\n\n  view\n    for e in stack(nav) key=e.id\n      Done(close=close)\n\ncomponent Done\n  props\n    close: action\n\n  view\n    column\n{view}      button press=close\n        text \"Close\"\n"
+    );
+    let handed = [("main.pr", source.as_str())];
+    let program = check_in(&handed, &[], &[], "main").unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+    let (written, warnings) = emit_with_warnings(&program, &handed, &HEADER);
+    written.unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+    warnings
+}
+
+/// [`drawing_warnings`] with `view` inside an initially-hidden `if` arm, so a
+/// drawing with thousands of command-made SVG shapes still fits a route's
+/// startup admission share (`MAX_VIEW_STEPS / MAX_PRESENTED`) while exercising
+/// `svg.group_opacity` over the full drawing.
+fn drawing_warnings_in_arm(view: &str) -> Warnings {
+    let source = format!(
+        "routes nav\n  done \"/\"\n\nevent client finished()\n\ncomponent Finished\n  on finished\n    show\n\n  action show\n    nav = push(nav, path(\"done\"))\n\n  action close\n    exit\n\n  view\n    for e in stack(nav) key=e.id\n      Done(close=close)\n\ncomponent Done\n  props\n    close: action\n  state shown = false\n\n  view\n    column\n      if shown\n{view}      button press=close\n        text \"Close\"\n"
+    );
+    let handed = [("main.pr", source.as_str())];
+    let program = check_in(&handed, &[], &[], "main").unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+    let (written, warnings) = emit_with_warnings(&program, &handed, &HEADER);
+    written.unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+    warnings
+}
+
+/// `svg.group_opacity` is given where a part's `opacity` fades shapes
+/// that overlap each on its own, and nowhere else: on a `g` whose shapes
+/// overlap, naming the one beneath first, by its `id` or by its tag and
+/// line; on a shape with both a fill and a stroke, and on a `g` above
+/// one; and not on a `g` whose
+/// shapes stand apart, a shape with a fill alone, or an opacity of 1. A
+/// part beneath that writes its own `fill-opacity`, or one above that
+/// passes one down, takes the warning with no edit, since the fade
+/// cannot then be written in its paints.
+///
+/// Oracle: SVG's stroke geometry: a miter join of half-width w at a
+/// corner of angle a reaches w / sin(a / 2) from it, which a miter limit
+/// of 4 holds to 4w; the chevron's corner is about 53 degrees, so its
+/// point reaches about 2.24 half-widths, 11.2. SVG's group opacity, which composites the group's content and
+/// fades it once (Compositing and Blending, group opacity), against the
+/// engine's node opacity, which fades each shape beneath the node; two
+/// squares 0 to 10 and 5 to 15 share the square 5 to 10, and two 0 to 4
+/// and 10 to 14 share nothing.
+#[test]
+fn a_fade_is_warned_where_shapes_it_fades_overlap() {
+    let svg = "      svg viewBox=\"0 0 24 24\" width=24\n";
+    let ids = |warnings: &Warnings| warnings.warnings.iter().map(|warning| (warning.id, warning.at.start.line, warning.message.clone(), warning.write.is_some())).collect::<Vec<_>>();
+    let overlap = drawing_warnings(&format!("{svg}        g opacity=0.5\n          rect id=\"back\" width=10 height=10\n          rect x=5 y=5 width=10 height=10\n"));
+    assert_eq!(
+        ids(&overlap),
+        [("svg.group_opacity", 27, "`opacity` on this `g` fades `back` and the `rect` on line 29 each on its own, and they overlap, so `back` shows through the `rect` on line 29".to_owned(), true)]
+    );
+    let painted = drawing_warnings(&format!("{svg}        circle cx=12 cy=12 r=10 fill=#16a34a stroke=#14532d opacity=\"50%\"\n"));
+    assert_eq!(
+        ids(&painted),
+        [("svg.group_opacity", 27, "`opacity` on this `circle` fades its fill and its stroke each on its own, so the fill shows through the stroke".to_owned(), true)]
+    );
+    let own = drawing_warnings(&format!("{svg}        g opacity=0.5\n          rect width=10 height=10 fill-opacity=0.8\n          rect x=5 y=5 width=10 height=10\n"));
+    assert_eq!(ids(&own).iter().map(|(id, _, _, edit)| (*id, *edit)).collect::<Vec<_>>(), [("svg.group_opacity", false)], "no edit where a part writes its own");
+    let beneath = drawing_warnings(&format!("{svg}        g opacity=0.5\n          circle id=\"dot\" cx=12 cy=12 r=10 fill=#16a34a stroke=#14532d\n"));
+    assert_eq!(
+        ids(&beneath),
+        [("svg.group_opacity", 27, "`opacity` on this `g` fades the fill and the stroke of `dot` each on its own, so the fill shows through the stroke".to_owned(), true)]
+    );
+    // A miter join reaches past half the stroke's width: the point of
+    // this chevron, 10 wide, reaches about 11.2 above its line's corner
+    // at 10, 0, over the small square at 8, -10 to 12, -8.
+    let mitered = drawing_warnings("      svg viewBox=\"-20 -20 60 60\" width=60\n        g opacity=0.5\n          path id=\"chevron\" d=\"M0 20 L10 0 L20 20\" fill=\"none\" stroke=#000000 stroke-width=10\n          rect id=\"tip\" x=8 y=-10 width=4 height=2\n");
+    assert_eq!(ids(&mitered).iter().map(|(id, _, _, _)| *id).collect::<Vec<_>>(), ["svg.group_opacity"], "a miter's point is in the box");
+    let above = drawing_warnings("      svg viewBox=\"0 0 24 24\" width=24 fill-opacity=0.2\n        circle cx=12 cy=12 r=10 fill=#16a34a stroke=#14532d opacity=0.5\n");
+    assert_eq!(ids(&above).iter().map(|(id, _, _, edit)| (*id, *edit)).collect::<Vec<_>>(), [("svg.group_opacity", false)], "no edit where the svg passes one down");
+    for quiet in [
+        "        g opacity=0.5\n          rect width=4 height=4\n          rect x=10 y=10 width=4 height=4\n",
+        "        circle cx=12 cy=12 r=10 fill=#16a34a opacity=0.5\n",
+        "        g opacity=1\n          rect width=10 height=10\n          rect x=5 y=5 width=10 height=10\n",
+    ] {
+        assert!(drawing_warnings(&format!("{svg}{quiet}")).is_empty(), "{quiet}");
+    }
+}
+
+/// A faded `g` over so many shapes that the work runs out before its
+/// overlap is found is warned all the same, naming its first two shapes
+/// and claiming no overlap of theirs: 8000 rects one apart, the last on
+/// the one before it, so the only overlap is the last pair compared.
+///
+/// Oracle: the rule that the warning never misses a fade that shows
+/// (UNIV-7784, D); the work budget, 64 units a byte and 2^20 more, here
+/// near 21 million for some 330,000 bytes, against the 32 million pairs
+/// of 8000 boxes; and the approved sentence for this case (item 14).
+#[test]
+fn a_fade_over_more_shapes_than_the_work_compares_is_warned_all_the_same() {
+    let count = 8000;
+    let mut view = String::from("        svg viewBox=\"0 0 16000 1\" width=24\n          g opacity=0.5\n");
+    for at in 0..count {
+        let x = if at + 1 == count { 2 * (at - 1) } else { 2 * at };
+        view.push_str(&format!("            rect x={x} width=1 height=1\n"));
+    }
+    let warnings = drawing_warnings_in_arm(&view);
+    let found: Vec<_> = warnings.warnings.iter().map(|warning| (warning.id, warning.at.start.line, warning.message.clone())).collect();
+    assert_eq!(
+        found,
+        [(
+            "svg.group_opacity",
+            29,
+            "`opacity` on this `g` fades each of its shapes on its own, the `rect` on line 30 and the `rect` on line 31 among them: where two overlap, the one beneath shows through".to_owned()
+        )]
+    );
+}
+
+/// A faded `g` too large to compare leaves the work for the faded `g`
+/// after it: the first, 8000 rects apart, is warned with the sentence
+/// that claims no overlap, without comparing them; the second, two rects
+/// that overlap, is compared and warned with the sentence that names
+/// them.
+///
+/// Oracle: as above, the 32 million pairs of the first past its near 21
+/// million units; the second's one pair, 0 to 10 and 5 to 15 sharing 5
+/// to 10.
+#[test]
+fn a_faded_group_too_large_to_compare_leaves_the_work_for_the_next() {
+    let count = 8000;
+    let mut view = String::from("        svg viewBox=\"0 0 16000 20\" width=24\n          g opacity=0.5\n");
+    for at in 0..count {
+        view.push_str(&format!("            rect x={} width=1 height=1\n", 2 * at));
+    }
+    view.push_str("          g opacity=0.5\n            rect id=\"back\" y=5 width=10 height=10\n            rect id=\"front\" x=5 y=10 width=10 height=10\n");
+    let warnings = drawing_warnings_in_arm(&view);
+    let found: Vec<_> = warnings.warnings.iter().map(|warning| (warning.id, warning.at.start.line, warning.message.clone())).collect();
+    assert_eq!(
+        found,
+        [
+            (
+                "svg.group_opacity",
+                29,
+                "`opacity` on this `g` fades each of its shapes on its own, the `rect` on line 30 and the `rect` on line 31 among them: where two overlap, the one beneath shows through".to_owned()
+            ),
+            ("svg.group_opacity", 29 + 1 + count, "`opacity` on this `g` fades `back` and `front` each on its own, and they overlap, so `back` shows through `front`".to_owned()),
+        ]
+    );
+}
+
+/// `move.transfer_breaks` is silent for a `transferable` component some
+/// step carries, though the step after it pairs it with a `row`; for one
+/// whose uses are inside an `if`, which no pair reads; and for one used
+/// only inside a carried component, which travels inside it.
+///
+/// Oracle: the motion plan's 8b rulings (one warning per component, silent
+/// for a marked use inside a carried one or inside an `if`).
+#[test]
+fn a_transferable_component_some_step_carries_or_no_step_pairs_gets_no_warning() {
+    let used = "      Progress id=\"progress\"\n      button press=go\n        text \"Next\"\n";
+    let row = "      row id=\"progress\"\n        text \"Done\"\n";
+    assert_eq!(carry_warnings(used, used, row, ""), Warnings::default(), "carried from Plans to Checkout");
+
+    let swatch = "      box id=\"swatch\" width=40 height=40 background-color=#1d3a5c\n";
+    let inside_if = format!("{swatch}      if shown\n        Progress id=\"progress\"\n      button press=go\n        text \"Next\"\n");
+    let plain = format!("{swatch}      text \"Done\"\n");
+    assert_eq!(carry_warnings(&inside_if, &inside_if, &plain, ""), Warnings::default(), "no pair reads a use inside an `if`");
+
+    let badge = "\ncomponent Badge transferable\n  view\n    text \"Best value\"\n";
+    let with_badge = CARRY_SHOP.replace("    button press=tap\n      text `${taps} taps`\n", "    column\n      button press=tap\n        text `${taps} taps`\n      Badge id=\"badge\"\n");
+    assert_ne!(with_badge, CARRY_SHOP);
+    let source = format!(
+        "{with_badge}\ncomponent Plans\n  props\n    go: action\n\n  view\n    column\n{used}\ncomponent Checkout\n  props\n    go: action\n\n  view\n    column\n{used}\ncomponent Done\n  view\n    column\n{plain}{badge}"
+    );
+    let handed = [("main.pr", source.as_str())];
+    let program = check_in(&handed, &[], &[], "main").unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+    let (written, warnings) = emit_with_warnings(&program, &handed, &HEADER);
+    written.unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+    assert_eq!(warnings, Warnings::default(), "Badge travels inside Progress");
+}
+
+/// A `transferable` component whose every pair rides an element that
+/// flies as two copies is warned once, at its mark, naming that element,
+/// with the edit that removes the mark; with the fix's first edit made,
+/// that element's `id` removed, it is carried and nothing is warned. One
+/// whose pair names something else on the other page is warned naming it,
+/// once however many pairs.
+///
+/// Oracle: the motion plan's 8b rulings (one warning per component; the
+/// "other thing" message if any pair has one, else "rides"), and the
+/// coordinator's ruled wording of the "rides" fix.
+#[test]
+fn a_transferable_component_no_step_carries_is_warned_once_with_why() {
+    let card = "      column id=\"card\"\n        Progress id=\"progress\"\n      button press=go\n        text \"Next\"\n";
+    let done = "      column id=\"card\"\n        Progress id=\"progress\"\n";
+    let warnings = carry_warnings(card, card, done, "");
+    let [one] = &warnings.warnings[..] else { panic!("{warnings:?}") };
+    assert_eq!(one.id, "move.transfer_breaks");
+    assert_eq!(
+        one.message,
+        "`Progress` is `transferable`, but it is inside the element with id \"card\", which flies as two copies, so `Progress` is never carried and flies as two copies with it."
+    );
+    assert_eq!(
+        one.fix,
+        "Move the use out of the element with id \"card\", or remove that element's `id`, so `Progress` is carried. If two copies are what you want, remove `transferable` from `Progress`."
+    );
+    assert_eq!(one.at, span(30, 20, 30, 32), "at the mark");
+    assert_eq!(one.write.as_ref().map(|edit| (edit.at, edit.text.as_str())), Some((span(30, 19, 30, 32), "")), "the mark removed");
+    let unnamed = |view: &str| view.replace("      column id=\"card\"\n", "      column\n");
+    assert_ne!(unnamed(card), card);
+    assert_eq!(carry_warnings(&unnamed(card), &unnamed(card), &unnamed(done), ""), Warnings::default(), "the element's `id` removed: carried");
+
+    let used = "      Progress id=\"progress\"\n      button press=go\n        text \"Next\"\n";
+    let row = "      row id=\"progress\"\n        text \"Step\"\n";
+    let warnings = carry_warnings(used, row, row, "");
+    let [one] = &warnings.warnings[..] else { panic!("{warnings:?}") };
+    assert_eq!(
+        one.message,
+        "`Progress` is `transferable`, but it is never carried: in `Checkout`, the id \"progress\" names a `row`, and 1 other page names something else too, so two copies fly.",
+        "Done names a `row` too"
+    );
+    assert_eq!(one.fix, "Use `Progress` with this `id` on both pages, or remove `transferable` from `Progress`.");
+}
+
+/// A program with optional styles, component state declarations, and view lines
+/// inside a `column`, compiled through emit as `nux check` compiles it.
+fn text_program(styles: &str, members: &str, view: &str) -> String {
+    format!(
+        "{styles}routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  on started\n    begin\n\n  action begin\n    nav = push(nav, path(\"home\"))\n\n  action leave\n    exit\n\n  view\n    for e in stack(nav) key=e.id\n      Home(close=leave)\n\ncomponent Home\n  props\n    close: action\n{members}\n  view\n    column\n{view}      button press=close\n        text \"Close\"\n"
+    )
+}
+
+/// Compiles `source` through emit and returns its warnings.
+fn compile_warnings(source: &str) -> Warnings {
+    let handed = [("main.pr", source)];
+    let program = check_in(&handed, &[], &[], "main").unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+    let (written, warnings) = emit_with_warnings(&program, &handed, &HEADER);
+    written.unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+    warnings
+}
+
+/// The span of the `nth` occurrence of `needle` in `source`.
+fn span_of(source: &str, needle: &str, nth: usize) -> Span {
+    let (offset, _) = source.match_indices(needle).nth(nth).unwrap_or_else(|| panic!("missing occurrence {nth} of {needle:?}"));
+    let past = |start: Pos, text: &str| text.chars().fold(start, |at, c| if c == '\n' { Pos::new(at.line + 1, 1) } else { Pos::new(at.line, at.column + 1) });
+    let start = past(Pos::new(1, 1), &source[..offset]);
+    Span::new(start, past(start, needle))
+}
+
+/// `text.ellipsis_wraps` warns wherever `text-overflow="ellipsis"` sits on
+/// text that wraps: no `white-space`, `white-space="normal"`, ellipsis from
+/// a style on wrapping text (anchored at `class=`, once per wrapping text),
+/// state-chosen `white-space` with no `"nowrap"` branch, height-clipped boxes
+/// (UNIV-8128 finding 2), and paragraphs with runs. Where offered, applying
+/// the edit removes the warning and still compiles through emit.
+///
+/// Oracle: CSS Overflow 3 (`text-overflow: ellipsis` applies only to inline
+/// overflow on a line that does not wrap, i.e. `white-space: nowrap`) and
+/// Levi's D9 "c" decision (2026-12-07).
+#[test]
+fn ellipsis_on_wrapping_text_is_warned_and_its_edit_quiets_it() {
+    // 1. No `white-space`: warned at `text-overflow="ellipsis"`, edit quiets it.
+    let no_ws = text_program("", "", "      text \"Long line\" width=120 text-overflow=\"ellipsis\"\n");
+    let warnings = compile_warnings(&no_ws);
+    let [one] = &warnings.warnings[..] else { panic!("expected 1 warning, got {warnings:?}") };
+    assert_eq!(one.id, "text.ellipsis_wraps");
+    assert!(one.message.contains("white-space=\"nowrap\""), "message: {}", one.message);
+    assert_eq!(one.at, span_of(&no_ws, "text-overflow=\"ellipsis\"", 0));
+    let edit = one.write.as_ref().expect("inline ellipsis with no white-space offers an edit");
+    let edited = support::with_edit(&no_ws, edit);
+    assert!(compile_warnings(&edited).is_empty(), "after edit, expected no warnings:\n{edited}");
+
+    // 2. Explicit `white-space="normal"`: warned at `text-overflow="ellipsis"`, no edit.
+    let normal_ws = text_program("", "", "      text \"Long line\" width=120 white-space=\"normal\" text-overflow=\"ellipsis\"\n");
+    let warnings = compile_warnings(&normal_ws);
+    let [one] = &warnings.warnings[..] else { panic!("expected 1 warning, got {warnings:?}") };
+    assert_eq!(one.id, "text.ellipsis_wraps");
+    assert_eq!(one.at, span_of(&normal_ws, "text-overflow=\"ellipsis\"", 0));
+    assert!(one.write.is_none(), "no edit when white-space is already written on the text");
+
+    // 3. Ellipsis from a style: warned on each wrapping text at `class=`, with `also` at the style line; non-wrapping text is quiet.
+    let styled = text_program(
+        "style Truncated\n  text-overflow=\"ellipsis\"\n\n",
+        "",
+        "      text \"First\" width=120 class=Truncated\n      text \"Second\" width=120 class=Truncated\n      text \"Third\" width=120 class=Truncated white-space=\"nowrap\"\n",
+    );
+    let warnings = compile_warnings(&styled);
+    assert_eq!(warnings.warnings.len(), 2, "expected 2 warnings, got {warnings:?}");
+    let style_line = span_of(&styled, "text-overflow=\"ellipsis\"", 0);
+    for (nth, warning) in warnings.warnings.iter().enumerate() {
+        assert_eq!(warning.id, "text.ellipsis_wraps");
+        assert_eq!(warning.at, span_of(&styled, "class=Truncated", nth));
+        assert!(warning.write.is_none(), "no edit when ellipsis comes from a style");
+        assert_eq!(warning.also.len(), 1, "also points to the style line: {warning:?}");
+        assert_eq!(warning.also[0].at, style_line);
+    }
+
+    // 4. State-chosen `white-space` with no `"nowrap"` branch: warned, no edit.
+    let ternary_normal = text_program(
+        "",
+        "\n  state compact = false\n",
+        "      text \"Long line\" width=120 white-space=(compact ? \"normal\" : \"normal\") text-overflow=\"ellipsis\"\n",
+    );
+    let warnings = compile_warnings(&ternary_normal);
+    let [one] = &warnings.warnings[..] else { panic!("expected 1 warning, got {warnings:?}") };
+    assert_eq!(one.id, "text.ellipsis_wraps");
+    assert!(one.write.is_none(), "no edit when white-space is chosen by expression");
+
+    let derive_normal = text_program(
+        "",
+        "\n  state compact = false\n  derive ws = compact ? \"normal\" : \"normal\"\n",
+        "      text \"Long line\" width=120 white-space=ws text-overflow=\"ellipsis\"\n",
+    );
+    let warnings = compile_warnings(&derive_normal);
+    let [one] = &warnings.warnings[..] else { panic!("expected 1 warning, got {warnings:?}") };
+    assert_eq!(one.id, "text.ellipsis_wraps");
+    assert!(one.write.is_none(), "no edit when white-space comes from a derive expression");
+
+    let match_normal = text_program(
+        "",
+        "\n  state picked: option<string> = none\n",
+        "      text \"Long line\" width=120 white-space=(match picked { case some(_) => \"normal\", case none => \"normal\" }) text-overflow=\"ellipsis\"\n",
+    );
+    let warnings = compile_warnings(&match_normal);
+    let [one] = &warnings.warnings[..] else { panic!("expected 1 warning, got {warnings:?}") };
+    assert_eq!(one.id, "text.ellipsis_wraps");
+    assert!(one.write.is_none(), "no edit when white-space comes from a match expression");
+
+    let class_choice_normal = text_program(
+        "style Cut\n  text-overflow=\"ellipsis\"\n\nstyle Normal\n  white-space=\"normal\"\n\n",
+        "\n  state compact = false\n",
+        "      text \"Long line\" width=120 class=(compact ? Cut : Normal)\n",
+    );
+    let warnings = compile_warnings(&class_choice_normal);
+    let [one] = &warnings.warnings[..] else { panic!("expected 1 warning, got {warnings:?}") };
+    assert_eq!(one.id, "text.ellipsis_wraps");
+    assert!(one.write.is_none(), "no edit when ellipsis comes from a class= choice");
+
+    // 5. UNIV-8128 finding 2: wrapping text with ellipsis inside a height-clipped box.
+    let height_clipped = text_program(
+        "",
+        "",
+        "      text \"A long sentence that wraps across lines.\" width=90 height=20 line-height=20 overflow=\"hidden\" text-overflow=\"ellipsis\"\n",
+    );
+    let warnings = compile_warnings(&height_clipped);
+    let [one] = &warnings.warnings[..] else { panic!("expected 1 warning, got {warnings:?}") };
+    assert_eq!(one.id, "text.ellipsis_wraps");
+    let edit = one.write.as_ref().expect("height-clipped case offers an edit");
+    let edited = support::with_edit(&height_clipped, edit);
+    assert!(compile_warnings(&edited).is_empty(), "after edit, expected no warnings:\n{edited}");
+
+    // 6. Inline ellipsis overriding a style that sets `white-space="normal"`: edit adds `white-space="nowrap"` on the text.
+    let style_normal_inline_ellipsis = text_program(
+        "style Body\n  white-space=\"normal\"\n\n",
+        "",
+        "      text \"Long line\" width=120 class=Body text-overflow=\"ellipsis\"\n",
+    );
+    let warnings = compile_warnings(&style_normal_inline_ellipsis);
+    let [one] = &warnings.warnings[..] else { panic!("expected 1 warning, got {warnings:?}") };
+    assert_eq!(one.id, "text.ellipsis_wraps");
+    let edit = one.write.as_ref().expect("inline ellipsis over plain style offers an edit");
+    let edited = support::with_edit(&style_normal_inline_ellipsis, edit);
+    assert!(compile_warnings(&edited).is_empty(), "after edit, expected no warnings:\n{edited}");
+
+    // 7. Paragraph `text` with runs: warned at `text-overflow="ellipsis"`, edit quiets it.
+    let paragraph = text_program(
+        "",
+        "",
+        "      text width=120 text-overflow=\"ellipsis\"\n        text \"Hello \"\n        text \"world\"\n",
+    );
+    let warnings = compile_warnings(&paragraph);
+    let [one] = &warnings.warnings[..] else { panic!("expected 1 warning, got {warnings:?}") };
+    assert_eq!(one.id, "text.ellipsis_wraps");
+    let edit = one.write.as_ref().expect("paragraph ellipsis offers an edit");
+    let edited = support::with_edit(&paragraph, edit);
+    assert!(compile_warnings(&edited).is_empty(), "after edit, expected no warnings:\n{edited}");
+}
+
+/// `text.ellipsis_wraps` stays quiet when `white-space="nowrap"` holds on at
+/// least one branch, when `text-overflow="clip"`, or when `text-overflow` is
+/// omitted.
+///
+/// Oracle: CSS Overflow 3 and Levi's D9 "c" decision (2026-12-07).
+#[test]
+fn ellipsis_with_nowrap_or_no_ellipsis_is_quiet() {
+    let styles = "\
+style OneLine
+  white-space=\"nowrap\"
+  text-overflow=\"ellipsis\"
+
+style Nowrap
+  white-space=\"nowrap\"
+
+style Normal
+  white-space=\"normal\"
+
+";
+    let members = "\n  state compact = false\n  derive ws = compact ? \"nowrap\" : \"normal\"\n  state picked: option<string> = none\n  state raw_ws = \"normal\"\n";
+    let view = concat!(
+        "      text \"Inline nowrap\" width=120 white-space=\"nowrap\" text-overflow=\"ellipsis\"\n",
+        "      text \"Styled nowrap\" width=120 class=OneLine\n",
+        "      text \"Ternary nowrap\" width=120 white-space=(compact ? \"nowrap\" : \"normal\") text-overflow=\"ellipsis\"\n",
+        "      text \"Derive nowrap\" width=120 white-space=ws text-overflow=\"ellipsis\"\n",
+        "      text \"Match nowrap\" width=120 white-space=(match picked { case some(_) => \"nowrap\", case none => \"normal\" }) text-overflow=\"ellipsis\"\n",
+        "      text \"Class nowrap\" width=120 class=(compact ? Nowrap : Normal) text-overflow=\"ellipsis\"\n",
+        "      text \"Opaque string\" width=120 white-space=raw_ws text-overflow=\"ellipsis\"\n",
+        "      text \"Clip only\" width=120 text-overflow=\"clip\"\n",
+        "      text \"Plain text\" width=120\n",
+        "      text \"Normal only\" width=120 white-space=\"normal\"\n",
+    );
+    let source = text_program(styles, members, view);
+    let warnings = compile_warnings(&source);
+    assert_eq!(warnings, Warnings::default(), "expected no warnings, got {warnings:?}");
+}
+
+/// D30: keys that only place a box among its neighbors (`margin-top`, etc.)
+/// warn when keyed in a `keyframes` block named by `-primer-exit-animation=`,
+/// and do not warn for `translate`, `padding-top`, or a block not named by
+/// any exit.
+#[test]
+fn exit_animation_placement_warning_raised_and_quiet() {
+    let compile_warnings = |keyframes: &str, attr: &str| {
+        let source = format!(
+            "\
+routes nav
+  home \"/\"
+
+event client started()
+
+{keyframes}
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+
+component Home
+  props
+    close: action
+  state shown = true
+  view
+    column
+      if shown
+        box height=40 background-color=#cc3333 {attr}
+      button press=close
+        text \"Close\"
+"
+        );
+        let handed = [("main.pr", source.as_str())];
+        let program = check_in(&handed, &[], &[], "main").unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+        let (written, warnings) = emit_with_warnings(&program, &handed, &HEADER);
+        written.unwrap_or_else(|refused| panic!("{}", refused.text(&handed)));
+        warnings
+    };
+
+    // Raised for `margin-top` in an exit block.
+    let warned = compile_warnings(
+        "keyframes leave\n  0% margin-top=0 opacity=1\n  100% margin-top=24 opacity=0",
+        "-primer-exit-animation=\"leave 300ms ease-in\"",
+    );
+    let [one] = &warned.warnings[..] else { panic!("expected one warning, got: {warned:?}") };
+    assert_eq!(one.id, "exit-animation.placement");
+    assert_eq!(one.message, "`margin-top` does nothing on a leaving box; move it with `translate`");
+
+    // Quiet for `translate` in an exit block.
+    let quiet_translate = compile_warnings(
+        "keyframes leave\n  0% translate=\"0 0\" opacity=1\n  100% translate=\"0 24\" opacity=0",
+        "-primer-exit-animation=\"leave 300ms ease-in\"",
+    );
+    assert_eq!(quiet_translate, Warnings::default(), "translate does not warn");
+
+    // Quiet for a non-placement property (`padding-top`) in an exit block.
+    let quiet_padding = compile_warnings(
+        "keyframes leave\n  0% padding-top=8 opacity=1\n  100% padding-top=0 opacity=0",
+        "-primer-exit-animation=\"leave 300ms ease-in\"",
+    );
+    assert_eq!(quiet_padding, Warnings::default(), "padding-top does not warn");
+
+    // Quiet when a block keying `margin-top` is NOT named by any `-primer-exit-animation=`.
+    let quiet_other = compile_warnings(
+        "keyframes nudge\n  0% margin-top=0\n  100% margin-top=12",
+        "animation=\"nudge 300ms infinite\"",
+    );
+    assert_eq!(quiet_other, Warnings::default(), "block not named by any exit does not warn");
+}
+
+#[test]
+fn media_empty_warning_covers_direct_props_slots_loops_and_guards() {
+    let compile = |files: &[(&str, &str)]| {
+        let program = check_in(files, &[], &[], "main").unwrap_or_else(|refused| panic!("{}", refused.text(files)));
+        let (written, warnings) = emit_with_warnings(&program, files, &HEADER);
+        written.unwrap_or_else(|refused| panic!("{}", refused.text(files)));
+        warnings
+    };
+
+    // 1. Direct `image ""` and `video ""`, prop-passed `Card(photo="")` and
+    //    `Player(clip="")` (with `also` pointing to the receiver element),
+    //    prop passed through slot children and inline `for` body.
+    let source = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+
+component Home
+  props
+    close: action
+  state items: string[] = [\"a\", \"b\"]
+  view
+    column
+      image \"\" width=40 height=40
+      video \"\" width=40 height=40
+      Card(photo=\"\")
+      Player(clip=\"\")
+      Wrapper()
+        for item in items key=item
+          Card(photo=\"\")
+      button press=close
+        text \"Close\"
+
+component Wrapper
+  slot
+  view
+    column
+      children
+
+component Card
+  props
+    photo: string
+  view
+    column
+      image photo width=40 height=40
+
+component Player
+  props
+    clip: string
+  view
+    column
+      video clip width=40 height=40
+
+component UnusedDraft
+  view
+    column
+      image \"\" width=40 height=40
+";
+    let warned = compile(&[("main.pr", source)]);
+    let summaries: Vec<(&str, u32, &str, usize)> = warned
+        .warnings
+        .iter()
+        .map(|w| (w.id, w.at.start.line, w.message.as_str(), w.also.len()))
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![
+            ("media.empty", 23, "Home has an image with no file.", 0),
+            ("media.empty", 24, "Home has a video with no file.", 0),
+            ("media.empty", 25, "Home passes no file to Card's image.", 1),
+            ("media.empty", 26, "Home passes no file to Player's video.", 1),
+            ("media.empty", 29, "Home passes no file to Card's image.", 1),
+        ],
+        "expected direct + prop + slotted-for warnings and NO warning for unreachable UnusedDraft: {warned:#?}"
+    );
+
+    // 2. Properly guarded `if photo != ""` and `else` of `if photo == ""` are quiet,
+    //    and mutable `state url = ""` is quiet (not a literal empty placeholder).
+    let guarded = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+
+component Home
+  props
+    close: action
+  state dynamic_url = \"\"
+  view
+    column
+      image dynamic_url width=40 height=40
+      GuardedNeq(photo=\"\")
+      GuardedElse(photo=\"\")
+      button press=close
+        text \"Close\"
+
+component GuardedNeq
+  props
+    photo: string
+  view
+    column
+      if photo != \"\"
+        image photo width=40 height=40
+
+component GuardedElse
+  props
+    photo: string
+  view
+    column
+      if photo == \"\"
+        text \"Placeholder\"
+      else
+        image photo width=40 height=40
+";
+    assert_eq!(
+        compile(&[("main.pr", guarded)]),
+        Warnings::default(),
+        "guarded prop checks and mutable state must not emit media.empty"
+    );
+
+    // 3. Nested slot isolation and direct-placeholder deduplication:
+    //    - `Outer` receives a slotted `image ""` and calls `Inner()` with no children;
+    //      `Inner`'s `children` slot must NOT re-walk `Outer`'s slotted children.
+    //    - `DirectOnce` has a direct `image ""` and is called twice with different props;
+    //      it must warn only once.
+    let dedup_and_slots = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+
+component Home
+  props
+    close: action
+  view
+    column
+      Outer()
+        image \"\" width=40 height=40
+      DirectOnce(label=\"first\")
+      DirectOnce(label=\"second\")
+      button press=close
+        text \"Close\"
+
+component Outer
+  slot
+  view
+    column
+      Inner()
+      children
+
+component Inner
+  slot
+  view
+    column
+      children
+
+component DirectOnce
+  props
+    label: string
+  view
+    column
+      text label
+      image \"\" width=40 height=40
+";
+    let dedup_warned = compile(&[("main.pr", dedup_and_slots)]);
+    let dedup_summaries: Vec<(&str, u32, &str)> = dedup_warned
+        .warnings
+        .iter()
+        .map(|w| (w.id, w.at.start.line, w.message.as_str()))
+        .collect();
+    assert_eq!(
+        dedup_summaries,
+        vec![
+            ("media.empty", 23, "Home has an image with no file."),
+            ("media.empty", 48, "DirectOnce has an image with no file."),
+        ],
+        "expected each direct placeholder once without slot leakage: {dedup_warned:#?}"
+    );
+
+    // 4. Else-if chains, contradicted branches with secondary media/slots,
+    //    derive aliases (`derive url = photo`, `derive has_photo = photo != ""`),
+    //    aggregated `also` notes for one empty argument used twice, and
+    //    preservation past MAX_WARNINGS (20) other warnings.
+    let advanced_quiet = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+
+component Home
+  props
+    close: action
+  state loading = false
+  view
+    column
+      ElseIfGuarded(loading=loading, photo=\"\")
+      ContradictedBranch(photo=\"\", clip=\"\")
+        image \"\" width=20 height=20
+      DeriveGuarded(photo=\"\")
+      BoolDeriveGuarded(photo=\"\")
+      button press=close
+        text \"Close\"
+
+component ElseIfGuarded
+  props
+    loading: boolean
+    photo: string
+  view
+    column
+      if loading
+        text \"Loading\"
+      else if photo != \"\"
+        image photo width=40 height=40
+      else
+        text \"Empty\"
+
+component ContradictedBranch
+  props
+    photo: string
+    clip: string
+  slot
+  view
+    column
+      if photo != \"\"
+        column
+          video clip width=40 height=40
+          children
+
+component DeriveGuarded
+  props
+    photo: string
+  derive url = photo
+  view
+    column
+      if url != \"\"
+        image url width=40 height=40
+
+component BoolDeriveGuarded
+  props
+    photo: string
+  derive has_photo = photo != \"\"
+  view
+    column
+      if has_photo
+        image photo width=40 height=40
+";
+    assert_eq!(
+        compile(&[("main.pr", advanced_quiet)]),
+        Warnings::default(),
+        "else-if chains, contradicted branches, and derive guards must be quiet"
+    );
+
+    let shared_and_overflow = format!(
+        "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+
+component Home
+  props
+    close: action
+  view
+    column
+{}      SharedReceiver(media=\"\")
+      image \"\" width=40 height=40
+      button press=close
+        text \"Close\"
+
+component SharedReceiver
+  props
+    media: string
+  view
+    column
+      image media width=40 height=40
+      video media width=40 height=40
+",
+        "      text \"Clip\" text-overflow=\"ellipsis\"\n".repeat(20)
+    );
+    let overflow_warned = compile(&[("main.pr", shared_and_overflow.as_str())]);
+    let media_warnings: Vec<_> = overflow_warned
+        .warnings
+        .iter()
+        .filter(|w| w.id == "media.empty")
+        .collect();
+    assert_eq!(
+        media_warnings.len(),
+        2,
+        "both media.empty warnings must survive 20 text.ellipsis_wraps warnings: {overflow_warned:#?}"
+    );
+    let shared = media_warnings
+        .iter()
+        .find(|w| w.message.contains("SharedReceiver"))
+        .expect("SharedReceiver warning");
+    assert_eq!(
+        shared.also.len(),
+        2,
+        "shared empty argument must aggregate notes for both image and video: {shared:#?}"
+    );
+}

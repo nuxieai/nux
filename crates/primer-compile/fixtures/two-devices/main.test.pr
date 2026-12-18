@@ -1,0 +1,38 @@
+test "closed on her phone, her iPad does not ask"
+  event app_opened
+  tap "close"
+  on ipad
+  app opens
+  event app_opened
+  expect route none
+  expect ended
+
+test "still open on her phone, it opens on her iPad too"
+  event app_opened
+  on ipad
+  app opens
+  event app_opened
+  expect route offer
+  expect held client
+
+test "open on both, the first close counts"
+  on phone
+  app opens
+  event app_opened
+  on ipad
+  app opens
+  event app_opened
+  tap "close"
+  on phone
+  expect route offer
+  app closes
+  app opens
+  expect route none
+  expect ended
+
+test "open on her phone only, her iPad holds nothing"
+  event app_opened
+  on ipad
+  app opens
+  expect route none
+  expect saved seen == true

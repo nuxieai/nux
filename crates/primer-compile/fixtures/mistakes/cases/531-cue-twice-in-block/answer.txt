@@ -1,0 +1,13 @@
+== 531 cue-twice-in-block (done.pr)
+
+done.pr:4:9 keyframes.cue_twice
+  4 |   450ms cue="settled"
+    |         ^^^
+  `rise` has a second `cue=` here: a block holds one
+  fix: Keep one `cue=` in the block, or split it into two blocks with one each.
+  done.pr:3:35 its first `cue=` is here
+
+keyframes.cue_twice: A block holds one `cue=`, the named time inside it where the element that plays it runs its `animationcue=` action.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.cue_twice` shows a program refused with that id and the same program corrected.

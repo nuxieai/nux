@@ -1,0 +1,12 @@
+== 868 swipe-on-scroll (paywall.pr)
+
+paywall.pr:72:31 view.event
+  72 |       scroll flex=1 id="page" swiperight=close
+     |                               ^^^^^^^^^^
+  `swiperight` goes on any element but a `scroll`: a `scroll` owns its own drag
+  fix: Run the action with `press` on a `button`, move `change=` and `submit=` to an `input`, or move video events to a `video`.
+
+view.event: `press` goes on any element but an `input`. `change` and `submit` go on an `input`. `ended`, `pause`, `playing`, `timeupdate` and `durationchange` go on a `video`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain view.event` shows a program refused with that id and the same program corrected.

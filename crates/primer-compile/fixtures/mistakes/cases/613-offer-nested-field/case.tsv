@@ -1,0 +1,1 @@
+613	offer-nested-field	screens	Swift, JavaScript	The offer's price read through a nested field (`offer.price` after matching `product.offer`) instead of `product.offer_price`.	refused	type.mismatch	16:16	16:27

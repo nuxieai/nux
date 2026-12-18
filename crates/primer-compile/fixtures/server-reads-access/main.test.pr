@@ -1,0 +1,11 @@
+test "she has pro: the start reads it held and says so"
+  given pro = true
+  app closes
+  event checked
+  expect sent push text="pro"
+
+test "she has no pro: the start reads it held and says so"
+  given pro = false
+  app closes
+  event checked
+  expect sent push text="free"

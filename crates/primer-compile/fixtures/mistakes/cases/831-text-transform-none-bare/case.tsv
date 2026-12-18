@@ -1,0 +1,1 @@
+831	text-transform-none-bare	done	CSS	Resetting `text-transform=none` bare on a text, as CSS writes `none` without quotes.	refused	value.unquoted	7:56	7:60

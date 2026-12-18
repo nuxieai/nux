@@ -1,0 +1,12 @@
+== 066 switch-case (main.pr)
+
+main.pr:38:5 foreign.switch_keyword
+  38 |     switch headline
+     |     ^^^^^^
+  Nux has no `switch`; choose with `?` and `:`, comparing `headline` with each value
+  fix: Write `if`, comparing the value with the first case's, in place of `switch` and its first `case`, and `else if` with the next comparison for each case after it, each with its lines beneath it.
+
+foreign.switch_keyword: A choice by value is `if` and `else if`, each comparing the value with one of its values, with the lines it runs beneath it, and `else` for the rest; inside a value it is `c ? a : b`. A `match` chooses by whether a value that may be `none` is there.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.switch_keyword` shows a program refused with that id and the same program corrected.

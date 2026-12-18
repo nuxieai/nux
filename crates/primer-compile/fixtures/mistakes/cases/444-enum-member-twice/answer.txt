@@ -1,0 +1,12 @@
+== 444 enum-member-twice (paywall.pr)
+
+paywall.pr:5:51 enum.member_twice
+  5 |   plan: enum<"annual", "monthly", "annual_offer", "annual">
+    |                                                   ^^^^^^^^
+  `"annual"` is written twice in this `enum<…>`
+  fix: Remove the second `"annual"`.
+
+enum.member_twice: Each value of an `enum<…>` is written once.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain enum.member_twice` shows a program refused with that id and the same program corrected.

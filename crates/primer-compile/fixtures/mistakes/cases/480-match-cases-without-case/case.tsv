@@ -1,0 +1,1 @@
+480	match-cases-without-case	main	Rust	The purchase taken apart with `match`, its cases written `some(bought)` and `none` alone on their lines.	refused	match.case_form	83:7	83:19

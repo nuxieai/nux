@@ -1,0 +1,12 @@
+== 726 text-decoration-on-input (done.pr)
+
+done.pr:13:69 input.decoration
+  13 |       input id="note" value=note change=keep label="Note" height=44 text-decoration="underline"
+     |                                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `text-decoration` draws nothing on an `input`: a text field draws its text natively with no underline or line-through
+  fix: Remove `text-decoration` from the `input` or its style, and put it on a `text` instead.
+
+input.decoration: An `input` draws its text natively with no underline or line-through; `text-decoration` belongs on a `text`.
+
+1 refusal. Read and checked; refused as the plan was written.
+`nux explain input.decoration` shows a program refused with that id and the same program corrected.

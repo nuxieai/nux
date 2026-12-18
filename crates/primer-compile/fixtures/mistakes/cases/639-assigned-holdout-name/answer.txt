@@ -1,0 +1,20 @@
+== 639 assigned-holdout-name (main.pr)
+
+main.pr:37:83 assigned.not_fixed
+  37 |   resource headline: option<enum<"calm", "sleep">> = assigned("headline", holdout="held_out")
+     |                                                                                   ^^^^^^^^^^
+  `holdout=` is fixed when the plan is made: write a whole number from 1 to 99, such as `holdout=10`
+  fix: Write the name and `split=` as quoted text and `holdout=` as a whole number: `assigned("headline", split="72 18", holdout=10)`.
+
+main.pr:37:83 type.mismatch
+  37 |   resource headline: option<enum<"calm", "sleep">> = assigned("headline", holdout="held_out")
+     |                                                                                   ^^^^^^^^^^
+  `assigned` takes `holdout` as an `option<number>`, and this is a `string`
+  fix: Hand `assigned` an `option<number>` for `holdout`.
+  nuxie/experiments.pr:1:61 `holdout` is declared here
+
+assigned.not_fixed: An experiment's name, `split=` and `holdout=` are fixed when the plan is made: write literals, never state or expressions.
+type.mismatch: Every value has one type, and stands only where that type is taken: a `T` where a `T` is wanted; where an `option<T>` is wanted, write `some(…)` or `none`. Numbers, text, booleans, enum values, shapes and actions never stand for one another, and nothing turns one into another on its own: an element's content is a `string`, and a number shows in a template, `` `${count}` ``.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain assigned.not_fixed` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

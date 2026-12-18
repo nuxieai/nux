@@ -1,0 +1,13 @@
+test "she opens the app, and the welcome shows"
+  app closes
+  event invited by="Ana"
+  app opens
+  expect route welcome
+  expect state inviter == "Ana"
+
+test "she stays away for three days, and nothing shows"
+  app closes
+  event invited by="Ana"
+  clock +3d
+  app opens
+  expect route none

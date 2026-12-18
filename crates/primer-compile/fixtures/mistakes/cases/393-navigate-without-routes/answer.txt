@@ -1,0 +1,118 @@
+== 393 navigate-without-routes (main.pr)
+
+main.pr:44:3 navigate.routes
+  44 |   on navigate
+     |   ^^^^^^^^^^^
+  `on navigate` hands its action a location, which only a root with a `routes` table can go to.
+  fix: Write the `routes` table at the top of the root's file, or take out the `on navigate` line.
+
+main.test.pr:10:15 test.unknown_id
+  10 |   expect text "title" == "Ten quiet minutes,\nevery day."
+     |               ^^^^^^^
+  no component a route of the root presents has an element with `id="title"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="title"`.
+
+main.test.pr:11:7 test.unknown_id
+  11 |   tap "close"
+     |       ^^^^^^^
+  no component a route of the root presents has an element with `id="close"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="close"`.
+
+main.test.pr:18:16 path.unknown
+  18 |   expect route offer
+     |                ^^^^^
+  `path` names a route of the `routes` table.
+  fix: Add `routes` at the top of the root's file, with a row named `offer`.
+
+main.test.pr:19:15 test.unknown_id
+  19 |   expect text "buy" == "Claim the offer"
+     |               ^^^^^
+  no component a route of the root presents has an element with `id="buy"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="buy"`.
+
+main.test.pr:30:7 test.unknown_id
+  30 |   tap "close"
+     |       ^^^^^^^
+  no component a route of the root presents has an element with `id="close"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="close"`.
+
+main.test.pr:46:16 path.unknown
+  46 |   expect route thanks
+     |                ^^^^^^
+  `path` names a route of the `routes` table.
+  fix: Add `routes` at the top of the root's file, with a row named `thanks`.
+
+main.test.pr:47:15 test.unknown_id
+  47 |   expect text "close" == "Done"
+     |               ^^^^^^^
+  no component a route of the root presents has an element with `id="close"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="close"`.
+
+main.test.pr:59:7 test.unknown_id
+  59 |   tap "buy"
+     |       ^^^^^
+  no component a route of the root presents has an element with `id="buy"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="buy"`.
+
+main.test.pr:62:16 path.unknown
+  62 |   expect route done
+     |                ^^^^
+  `path` names a route of the `routes` table.
+  fix: Add `routes` at the top of the root's file, with a row named `done`.
+  and 8 more like this in this file
+
+main.test.pr:63:18 test.unknown_id
+  63 |   expect missing "buy"
+     |                  ^^^^^
+  no component a route of the root presents has an element with `id="buy"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="buy"`.
+  and 10 more like this in this file
+
+main.test.pr:74:18 test.unknown_id
+  74 |   expect missing "error"
+     |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="error"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="error"`.
+
+main.test.pr:78:14 test.unknown_id
+  78 |   expect has "error"
+     |              ^^^^^^^
+  no component a route of the root presents has an element with `id="error"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="error"`.
+
+main.test.pr:102:18 test.unknown_id
+  102 |   expect missing "terms"
+      |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+main.test.pr:103:7 test.unknown_id
+  103 |   tap "details"
+      |       ^^^^^^^^^
+  no component a route of the root presents has an element with `id="details"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="details"`.
+
+main.test.pr:104:14 test.unknown_id
+  104 |   expect has "terms"
+      |              ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+main.test.pr:105:7 test.unknown_id
+  105 |   tap "details"
+      |       ^^^^^^^^^
+  no component a route of the root presents has an element with `id="details"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="details"`.
+
+main.test.pr:106:18 test.unknown_id
+  106 |   expect missing "terms"
+      |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+navigate.routes: `on navigate` hands its action a location, which only a root with a `routes` table can go to.
+test.unknown_id: A test's `tap`, `expect text`, `expect has` and `expect missing` name an `id` given to an element of a component a row of the stack shows.
+path.unknown: `path` names a route of the `routes` table.
+
+18 of 36 shown. Read and checked; the plan is written once these are fixed.
+`nux explain navigate.routes` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

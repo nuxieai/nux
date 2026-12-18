@@ -1,0 +1,18 @@
+component Page
+  props
+    close: action
+
+  view
+    column
+      row id="bar"
+        text "A"
+        spacer id="gap"
+        box id="grown" flex-grow=1
+        spacer id="double" flex-grow=2
+        spacer id="shared" flex=3
+        spacer id="wide" width=20
+        spacer id="tall" height=4
+      column id="down" height=200
+        spacer id="spacer_down" width=4
+        box id="grown_down" flex-grow=1 width=4
+        spacer id="high" height=20

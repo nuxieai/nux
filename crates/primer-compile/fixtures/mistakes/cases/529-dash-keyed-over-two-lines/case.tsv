@@ -1,0 +1,1 @@
+529	dash-keyed-over-two-lines	done	SVG	A check mark on the done page that draws itself, `stroke-dashoffset` keyed from the dash to 0, its path written as two lines, `M5 12 L10 17 M10 17 L19 7`, as icon sets often store a check mark.	refused	keyframes.dash_not_keyable	12:123	12:144

@@ -1,0 +1,12 @@
+== 603 animation-timeline-infinite (paywall.pr)
+
+paywall.pr:73:51 animation-timeline.with_infinite
+  73 |           box class=Mark animation="shrink linear infinite" animation-timeline="--plans"
+     |                                                   ^^^^^^^^
+  `infinite` does not apply beside `animation-timeline=`: an animation driven by a scroll or drag timeline does not loop
+  fix: Leave `infinite`, `alternate` and `animationend=` out of an animation driven by `animation-timeline=`; react to a drag's release through `swiperight=` or `swipeleft=`.
+
+animation-timeline.with_infinite: An animation driven by `animation-timeline=` follows scroll or drag position instead of time, so it does not loop, alternate or end: `infinite`, `alternate` and `animationend=` are not written beside it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animation-timeline.with_infinite` shows a program refused with that id and the same program corrected.

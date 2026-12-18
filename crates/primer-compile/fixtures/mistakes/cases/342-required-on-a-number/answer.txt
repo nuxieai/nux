@@ -1,0 +1,12 @@
+== 342 required-on-a-number (done.pr)
+
+done.pr:3:18 shape.rule_type
+  3 |   seats: number  required
+    |                  ^^^^^^^^
+  `seats: number  required`: a `number` always has a value, so `required` can never fail. Write `seats: option<number>  required` to make the person answer, or remove `required`.
+  fix: Take the rule off, or change the field's type.
+
+shape.rule_type: A rule fits its field's type: `min` and `max` a number, a text or a list; `format` a text; `required` a text, a list or an optional field.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain shape.rule_type` shows a program refused with that id and the same program corrected.

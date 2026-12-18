@@ -1,0 +1,57 @@
+use Product from "nux/store"
+use PlanCard from "plan-card"
+
+theme
+  paper = "light-dark(#f7f4ee, #141210)"
+  panel = "light-dark(#ffffff, #1e1b18)"
+  edge = "light-dark(#e4ddd2, #2e2a25)"
+  ink = "light-dark(#1f1b16, #f1ece4)"
+  quiet = "light-dark(#6b6358, #9a9186)"
+  amber = "light-dark(#b0661f, #e6a15c)"
+  amber_off = "light-dark(#dcc3a6, #5e4b37)"
+  alarm = "light-dark(#b4472e, #f0a28e)"
+
+style Title
+  color="ink" font-size=32 font-weight=700 line-height=38 letter-spacing=-0.4
+
+style Lead
+  margin-top=12 color="quiet" font-size=16 line-height=22
+
+style Buy
+  height=56 margin-top=28 border-radius=28 background-color="amber"
+  align-items="center" justify-content="center"
+  :disabled
+    background-color="amber_off"
+
+style BuyLabel
+  color="paper" font-size=17 font-weight=700 line-height=24
+
+style Note
+  color="alarm" font-size=14 line-height=20 text-align="center"
+
+component Paywall
+  props
+    headline: string
+    plans: Product[]
+    selected: string
+    busy: boolean
+    failed: boolean
+    select: action(Product)
+    buy: action
+    close: action
+
+  view
+    column width="100%" height="100%" padding="calc(env(safe-area-inset-top) + 64) 24 calc(env(safe-area-inset-bottom) + 34) 24" justify-content="space-between" background-color="paper" id="page"
+      column
+        text headline class=Title id="title"
+        text "Pick the plan that fits how often you write." class=Lead
+        column role="radiogroup" label="Plan" gap=12 margin-top=36 id="plans"
+          for plan in plans key=plan.id
+            PlanCard(name=plan.title, price=plan.price, period=plan.period, on=(selected == plan.id), press=select(plan))
+        button class=Buy disabled=(busy or selected == "") press=buy id="buy"
+          text "Continue" class=BuyLabel
+        box height=52 padding-top=12
+          if failed
+            text "The purchase did not go through. Try again in a moment." class=Note id="error"
+      button height=48 align-items="center" justify-content="center" press=close id="close"
+        text "Not now" color="quiet" font-size=16 font-weight=600 line-height=22

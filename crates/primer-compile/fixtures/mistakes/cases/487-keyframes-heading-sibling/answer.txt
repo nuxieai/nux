@@ -1,0 +1,13 @@
+== 487 keyframes-heading-sibling (done.pr)
+
+done.pr:15:62 keyframes.heading_outside
+  15 |       text "Welcome to Stillwater Pro." id="title" animation="arrive"
+     |                                                              ^^^^^^^^
+  `"close"` is not this `text` or beneath it: `animation=` plays `arrive` on an element that holds every element it names
+  fix: Move `animation=` to the `column` that holds this `text` and `"close"`.
+  done.pr:5:3 `"close"` is named here
+
+keyframes.heading_outside: A block that names elements plays on an element that holds them: each heading names that element or one beneath it, and the block keys them all on its one clock.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.heading_outside` shows a program refused with that id and the same program corrected.

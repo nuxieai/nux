@@ -1,0 +1,32 @@
+use Tile from "tile"
+use Wide from "wide"
+use Narrow from "narrow"
+
+component Placed
+  state widened = false
+
+  action widen
+    widened = not widened
+
+  view
+    column padding=16 id="page"
+      row id="limits"
+        Tile min-width=150 height=20 id="least"
+        Tile width=200 max-width=60 height=20 id="most"
+      row width=300 id="grow"
+        Tile flex-grow=1 height=20 id="grows"
+        Tile width=50 height=20 id="keeps"
+      row height=80 id="aligned"
+        Tile width=30 height=20 align-self="center" id="centered"
+        Wide id="rooted"
+      row width=200 id="narrow"
+        Narrow id="halved"
+      column align-items="center" id="shaped"
+        Tile width=100 aspect-ratio=2 id="ratio"
+      stack width=200 height=100 id="layers"
+        Tile width=200 height=100 id="under"
+        Tile width=40 height=10 top=10 right=20 id="pinned"
+      row id="worked"
+        Tile min-width=(widened ? 180 : 120) height=20 id="bound"
+      button press=widen id="widen"
+        text "Widen"

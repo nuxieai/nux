@@ -1,0 +1,12 @@
+== 345 problem-of-the-whole-value (done.pr)
+
+done.pr:17:10 problem.argument
+  17 |       if problem(signup) == some("format")
+     |          ^^^^^^^^^^^^^^^
+  `problem(signup)`: `problem` reads one field. Write `problem(signup.email)`, or `valid(signup)` for the whole value.
+  fix: Name the field: `problem(intake.email)`. For the whole value use `valid(intake)`.
+
+problem.argument: `problem` takes one field of a shape value, written as a path, and that field has a rule.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain problem.argument` shows a program refused with that id and the same program corrected.

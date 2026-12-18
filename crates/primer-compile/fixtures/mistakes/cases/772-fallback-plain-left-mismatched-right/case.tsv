@@ -1,0 +1,1 @@
+772	fallback-plain-left-mismatched-right	main	JavaScript, TypeScript	A fallback whose left side is never `none` and whose right side has a different type, `offer_live ?? who.plan`.	refused	option.fallback	39:32	39:54

@@ -1,0 +1,30 @@
+use product from "nux/store"
+use Paywall, Thanks from "screens"
+
+routes nav
+  paywall "/"
+  thanks "/thanks"
+
+event client onboarding_completed()
+
+component Start
+  resource pro = product(ios="app.pro.yearly", android="pro:yearly")
+
+  on onboarding_completed
+    once(start)
+
+  action start
+    if pro.owned
+      nav = push(nav, path("thanks"))
+    else
+      nav = push(nav, path("paywall"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(close=close)  presentation="sheet" swipe="close"
+      if e.name == "thanks"
+        Thanks(close=close)  presentation="sheet" swipe="close"

@@ -1,0 +1,30 @@
+use app_opened from "nux/app"
+
+goal "$purchase_completed" within 14d
+
+routes nav
+  offer "/"
+
+component Calm
+  on app_opened
+    once(begin)
+
+  action begin
+    nav = push(nav, path("offer"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Offer(close=close)  presentation="sheet" swipe="close"
+
+component Offer
+  props
+    close: action
+
+  view
+    column
+      text "A year of calm, at half the price."
+      button id="close" press=close
+        text "Not now"

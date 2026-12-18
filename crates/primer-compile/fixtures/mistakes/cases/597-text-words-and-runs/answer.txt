@@ -1,0 +1,12 @@
+== 597 text-words-and-runs (done.pr)
+
+done.pr:7:7 text.words_and_runs
+  7 |       text "Welcome to "
+    |       ^^^^
+  this `text` has its own words and `text` beneath it: a `text` shows its own words or holds runs, not both
+  fix: Move its words into a first run beneath it: `text` alone on its line, then `text "…"` for each run.
+
+text.words_and_runs: A `text` shows its own words, or is a paragraph of runs with no words of its own: each line beneath a paragraph is a run.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain text.words_and_runs` shows a program refused with that id and the same program corrected.

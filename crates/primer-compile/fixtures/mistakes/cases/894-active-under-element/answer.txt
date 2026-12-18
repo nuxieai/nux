@@ -1,0 +1,12 @@
+== 894 active-under-element (paywall.pr)
+
+paywall.pr:79:15 view.part
+  79 |               :active
+     |               ^^^^^^^
+  `:active` goes in a `style`, not directly under `button`
+  fix: Write `::placeholder` under an `input`, or move `:disabled`, `:checked` or `:active` into a `style`.
+
+view.part: Nux draws no generated box: an element's one `::` part is an `input`'s `::placeholder`, and `:disabled`, `:checked` and `:active` go in a `style`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain view.part` shows a program refused with that id and the same program corrected.

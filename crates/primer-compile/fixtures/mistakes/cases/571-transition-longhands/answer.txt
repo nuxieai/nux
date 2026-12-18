@@ -1,0 +1,24 @@
+== 571 transition-longhands (plan-card.pr)
+
+plan-card.pr:4:3 style.property
+  4 |   transition-property="border-color" transition-duration="200ms" transition-timing-function="ease-out"
+    |   ^^^^^^^^^^^^^^^^^^^
+  `transition-property` is not among the properties a view's look is written with: write each transition whole in `transition`, as `transition="opacity 200ms ease-out"`
+  fix: Write the look with properties Nux accepts; `nux explain look` names `references/look.md`, which lists them (for a border, use `border-width`, `border-style` and `border-color`; for a background, `background-color` and `background-image`).
+
+plan-card.pr:4:38 style.property
+  4 |   transition-property="border-color" transition-duration="200ms" transition-timing-function="ease-out"
+    |                                      ^^^^^^^^^^^^^^^^^^^
+  `transition-duration` is not among the properties a view's look is written with: write each transition whole in `transition`, as `transition="opacity 200ms ease-out"`
+  fix: Write the look with properties Nux accepts; `nux explain look` names `references/look.md`, which lists them (for a border, use `border-width`, `border-style` and `border-color`; for a background, `background-color` and `background-image`).
+
+plan-card.pr:4:66 style.property
+  4 |   transition-property="border-color" transition-duration="200ms" transition-timing-function="ease-out"
+    |                                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `transition-timing-function` is not among the properties a view's look is written with: write each transition whole in `transition`, as `transition="opacity 200ms ease-out"`
+  fix: Write the look with properties Nux accepts; `nux explain look` names `references/look.md`, which lists them (for a border, use `border-width`, `border-style` and `border-color`; for a background, `background-color` and `background-image`).
+
+style.property: A view's look takes Nux's CSS-named layout, box, border, paint, transform and text properties, not every property CSS has. The accepted names are listed in `references/look.md` (`nux explain look`).
+
+3 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain style.property` shows a program refused with that id and the same program corrected.

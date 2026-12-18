@@ -1,0 +1,1 @@
+811	text-overflow-fade	done	CSS	Truncating the done page's title with `text-overflow="fade"`, a word outside `clip` and `ellipsis`.	refused	enum.not_member	7:65	7:71

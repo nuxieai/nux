@@ -1,0 +1,1 @@
+435	enum-declared	paywall	Swift, Kotlin, TypeScript	The plans declared once by name at the top of the file, `enum Plan annual monthly annual_offer`, and each place that holds one typed `Plan`, as an enum is declared and named.	refused	enum.declaration	4:1	4:5

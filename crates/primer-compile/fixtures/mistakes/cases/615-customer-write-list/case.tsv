@@ -1,0 +1,1 @@
+615	customer-write-list	main	JavaScript, Python	Saving the person's interests as a named list argument `update_customer(interests=["calm", "sleep"])` without wrapping it in a shape.	refused	call.arguments	97:5	97:49

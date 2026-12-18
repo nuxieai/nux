@@ -1,0 +1,12 @@
+== 081 promise-then (main.pr)
+
+main.pr:63:5 line.not_a_call
+  63 |     purchase(chosen).then(() => finish)
+     |     ^^^^^^^^^^^^^^^^^^^^^
+  expected an action's name or a call, such as `nav = back(nav)` or `finish()`
+  fix: Name the action to run, or call it: `choose(annual)`.
+
+line.not_a_call: A line of an action runs one thing, by its name or by a call: `leave`, `choose(annual)`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain line.not_a_call` shows a program refused with that id and the same program corrected.

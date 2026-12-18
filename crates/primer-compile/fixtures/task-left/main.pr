@@ -1,0 +1,33 @@
+use Welcome from "welcome"
+
+routes nav
+  welcome "/"
+
+component Left
+  state missed = false
+
+  task gone  when not here
+    change(note)
+
+  task wait  when missed and not here
+    after(7d, stop)
+
+  task greet  when missed and here
+    change(welcome_back)
+
+  action note
+    missed = true
+
+  action welcome_back
+    missed = false
+    nav = push(nav, path("welcome"))
+
+  action stop
+    exit
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Welcome(close=close)  presentation="sheet" swipe="close"

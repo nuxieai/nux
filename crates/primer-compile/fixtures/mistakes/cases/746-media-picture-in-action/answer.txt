@@ -1,0 +1,12 @@
+== 746 media-picture-in-action (main.pr)
+
+main.pr:76:17 source.sent
+  76 |     send made = picture(model="xai/grok-imagine-image-2.0", prompt=wish)
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `picture` is a `source`, which a `resource` of the root asks and asks again as what it reads changes; no line sends it
+  fix: Ask the source with `resource name = source(…)` in the root and read the resource, or declare what makes something happen with `send`.
+
+source.sent: A `source` is read, never sent: a `resource` of the root asks it, `resource taken = check(name=name)`, and reads as its latest answer. What is sent into a mutation, or made on a line, is a `send`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain source.sent` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+693	border-style-none-bare	done	CSS	The bottom border turned off with `border-bottom-style=none` written bare, as CSS writes `none` without quotes.	refused	value.unquoted	6:153	6:157

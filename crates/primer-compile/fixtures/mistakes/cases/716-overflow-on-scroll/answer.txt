@@ -1,0 +1,12 @@
+== 716 overflow-on-scroll (done.pr)
+
+done.pr:7:25 overflow.own
+  7 |       scroll height=240 overflow="hidden"
+    |                         ^^^^^^^^^^^^^^^^^
+  `overflow` cannot be set on `scroll`: a `scroll` clips and scrolls its content itself
+  fix: Remove `overflow` from the `scroll` or `input`; clip a surrounding `box` or `column` instead if needed.
+
+overflow.own: A `scroll` and an `input` own their `overflow`: a `scroll` clips and scrolls its content, and an `input` clips its line and scrolls it sideways.
+
+1 refusal. Read and checked; refused as the plan was written.
+`nux explain overflow.own` shows a program refused with that id and the same program corrected.

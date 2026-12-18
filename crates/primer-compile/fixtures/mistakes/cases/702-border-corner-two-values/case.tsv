@@ -1,0 +1,1 @@
+702	border-corner-two-values	done	CSS	One corner's radius given two values, `border-top-left-radius="24 12"`, as CSS writes an elliptical corner.	refused	style.value	6:141	6:148

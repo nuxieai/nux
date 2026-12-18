@@ -1,0 +1,12 @@
+== 703 border-corner-negative (done.pr)
+
+done.pr:6:142 style.value
+  6 |     column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)" border-top-right-radius=-8
+    |                                                                                                                                              ^^
+  `border-top-right-radius` takes a number of points, at least 0, such as `24`, or a percent in quotes, such as `"50%"`, and this is `-8`
+  fix: Write a value the property takes: `24` for `24px`, 0 or more for a size, a color as a token of the theme in quotes or `#` and hex digits, or one of the property's words in quotes.
+
+style.value: Each style property takes its own kind of value. A number is bare: points such as `24`, a weight such as `700`; so is a hex color. Anything else is quoted: a percent, a length in `rem`, `env()` or `calc()`, such as `"50%"`, a token of the `theme`, `"ink"`, one of its words, `"center"`, or several parts, `padding="24 16"`. A size is at least 0; a margin and `letter-spacing` go below it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.value` shows a program refused with that id and the same program corrected.

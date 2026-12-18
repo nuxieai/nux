@@ -1,0 +1,14 @@
+shape Picture
+  address: string
+  width: number
+  height: number
+
+shape Video
+  address: string
+  poster: string
+  width: number
+  height: number
+  seconds: number
+
+source server picture(model: string, prompt: option<string>, settings?, references?): Picture
+source server video(model: string, prompt: option<string>, settings?, references?): Video

@@ -1,0 +1,12 @@
+== 175 rem-in-brackets (paywall.pr)
+
+paywall.pr:76:54 env.in_logic
+  76 |         box height="calc(2.36rem + 12)" padding-top=(1rem + 4)
+     |                                                      ^^^^
+  `1rem` is a length of the look, written in quotes as a length's value in a style or on a tag: logic cannot read it
+  fix: `env()`, `calc()` and a length in `rem` are lengths of the look. Write one in quotes where a length goes, in a style or on a tag.
+
+env.in_logic: `env()`, `calc()` and a length in `rem` give a length of the look, worked out where the view is drawn: each is the whole of a length's quoted value in a style or on a tag, and logic, a derive, a condition or a value in parentheses, cannot read one.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain env.in_logic` shows a program refused with that id and the same program corrected.

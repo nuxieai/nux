@@ -1,0 +1,20 @@
+use Names from "names"
+
+resource client first: string
+resource client second: string
+
+routes nav
+  names "/"
+
+event client opened()
+
+component App
+  on opened
+    begin
+
+  action begin
+    nav = push(nav, path("names"))
+
+  view
+    for e in stack(nav) key=e.id
+      Names(names=[first, second])

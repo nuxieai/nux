@@ -1,0 +1,1 @@
+387	given-a-count-call	main+main.test	Jest, XCTest	A test that starts with no offer shown before, giving the count by its call, as a test stubs the function it mocks.	refused	name.wrong_role	8:9	8:29

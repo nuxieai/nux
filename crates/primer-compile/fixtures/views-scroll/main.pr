@@ -1,0 +1,35 @@
+use Paywall from "paywall"
+
+routes nav
+  paywall "/"
+
+event client onboarding_completed()
+
+component Quietly
+  state picked = "Yearly"
+  state restoring = false
+  state reminded = false
+
+  derive note = (restoring ? "Looking for your purchases." : (reminded ? "We will remind you two days before." : ""))
+
+  on onboarding_completed
+    begin
+
+  action begin
+    nav = push(nav, path("paywall"))
+
+  action choose(plan: string)
+    picked = plan
+
+  action remind
+    reminded = true
+
+  action restore
+    restoring = true
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Paywall(plans=["Yearly", "Monthly", "Weekly"], selected=picked, note=note, select=choose, remind=remind, restore=restore, close=close)  presentation="cover"

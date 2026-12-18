@@ -1,0 +1,609 @@
+//! Regression tests for Phase 2B external `.pr` declaration packages and
+//! library-qualified client extern dispatch (`UNIV-8656`).
+
+use primer_compile::{
+    CheckOptions, ExternalPackages, Header, check_in_with_packages, check_with_options,
+    compile_with_tests_in_packages, emit, emit_for_host,
+};
+use primer_plan::{AnsweredBy, Place};
+
+const HEADER: Header<'static> = Header { app: "app", experience: "extlibs", version: 1 };
+
+#[test]
+fn external_package_supports_all_client_declarations_and_plain_optional_params() {
+    let acme_account = "\
+shape Account
+  id: string
+  tier: enum<\"free\", \"pro\">
+
+resource client current_account: Account
+event client account_switched(id: string)
+source client lookup_profile(id: string, locale: option<string>): Account
+send client save_profile(id: string, label: option<string>): Account
+send client sync_badge(count: number)
+
+derive is_pro = current_account.tier == \"pro\"
+
+fn greeting(name: string): string = `Hi ${name}`
+";
+    let main = "\
+use Account, current_account, account_switched, lookup_profile, save_profile, sync_badge, is_pro, greeting from \"acme/account\"
+
+routes nav
+  home \"/\"
+
+component App
+  resource profile = lookup_profile(id=current_account.id, locale=\"en\")
+  mutation saved: Account
+  derive label = is_pro ? greeting(current_account.id) : \"Guest\"
+  on account_switched
+    run
+  action run
+    send saved = save_profile(id=current_account.id, label=\"primary\")
+    sync_badge(count=1)
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Ready\"
+";
+    let external = ExternalPackages {
+        prefixes: &["acme"],
+        modules: &[("acme/account", acme_account)],
+    };
+    let checked = check_in_with_packages(&[("main.pr", main)], &[], &[], &[], external, "main")
+        .unwrap_or_else(|r| panic!("external package program should check clean: {r:#?}"));
+
+    // External library file is marked external=true, shipped=false.
+    let ext_file = checked
+        .files
+        .iter()
+        .find(|f| f.path == "acme/account")
+        .expect("acme/account loaded");
+    assert!(!ext_file.shipped);
+    assert!(ext_file.external);
+    assert!(ext_file.is_library());
+
+    // External event keeps its unprefixed declared name (NO `$` prefix).
+    let root = &checked.components[checked.root.0];
+    let hearing = root.hearings.first().expect("account_switched hearing");
+    assert_eq!(hearing.host, "account_switched");
+
+    // Emitted plan marks all external externs with `AnsweredBy::Library("acme/account")`.
+    let plan = emit(&checked, &HEADER).unwrap_or_else(|r| panic!("emit failed: {r:#?}"));
+    let t = plan.tables();
+    for expected in ["lookup_profile", "save_profile", "sync_badge"] {
+        let row = t
+            .externs
+            .iter()
+            .find(|row| t.string(row.name) == Some(expected))
+            .unwrap_or_else(|| panic!("missing extern row {expected}"));
+        assert_eq!(row.place, Place::Client);
+        match row.by {
+            AnsweredBy::Library(lib) => assert_eq!(t.string(lib), Some("acme/account")),
+            other => panic!("expected AnsweredBy::Library(\"acme/account\") for {expected}, got {other:?}"),
+        }
+    }
+
+    // Editor map marks external library file as read-only (`shipped: true`).
+    let host = emit_for_host(&checked, &[("main.pr", main)], &HEADER)
+        .unwrap_or_else(|r| panic!("emit_for_host failed: {r:#?}"));
+    let map_file = host
+        .map
+        .files
+        .iter()
+        .find(|f| f.path == "acme/account")
+        .expect("acme/account in map");
+    assert!(map_file.shipped);
+}
+
+#[test]
+fn same_named_client_externs_coexist_across_nux_external_and_local_scopes() {
+    let acme_billing = "\
+shape CustomItem
+  sku: string
+
+shape CustomReceipt
+  ok: boolean
+
+source client product(sku: string): CustomItem
+send client purchase(sku: string): CustomReceipt
+";
+    let local_store = "\
+shape LocalItem
+  code: string
+
+shape LocalReceipt
+  ok: boolean
+
+source client product(code: string): LocalItem
+send client purchase(code: string): LocalReceipt
+";
+    let main_coexist = "\
+use Product, Purchase, product, purchase from \"nux/store\"
+use CustomItem from \"acme/billing\"
+use LocalItem from \"local_store\"
+
+event client started()
+
+component App
+  resource nux_prod = product(ios=\"pro.monthly\")
+  mutation bought: Purchase
+  on started
+    run
+  action run
+    send bought = purchase(product=nux_prod)
+    exit
+";
+    let external = ExternalPackages {
+        prefixes: &["acme"],
+        modules: &[("acme/billing", acme_billing)],
+    };
+    let checked = check_in_with_packages(
+        &[("main.pr", main_coexist), ("local_store.pr", local_store)],
+        &[],
+        &[],
+        &[],
+        external,
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("coexisting client externs should check clean: {r:#?}"));
+    let plan = emit(&checked, &HEADER).unwrap_or_else(|r| panic!("coexisting emit failed: {r:#?}"));
+    let t = plan.tables();
+    let nux_product = t
+        .externs
+        .iter()
+        .find(|row| t.string(row.name) == Some("product"))
+        .expect("nux/store product");
+    match nux_product.by {
+        AnsweredBy::Library(lib) => assert_eq!(t.string(lib), Some("nux/store")),
+        other => panic!("expected nux/store library, got {other:?}"),
+    }
+
+    // Prove `main.pr` using `acme/billing`'s `product` + `purchase` emits
+    // `AnsweredBy::Library("acme/billing")`.
+    let main_acme = "\
+use CustomItem, CustomReceipt, product, purchase from \"acme/billing\"
+
+event client started()
+
+component App
+  resource item = product(sku=\"pro\")
+  mutation bought: CustomReceipt
+  on started
+    run
+  action run
+    send bought = purchase(sku=item.sku)
+    exit
+";
+    let (acme_plan, _) = compile_with_tests_in_packages(
+        &[("main.pr", main_acme)],
+        &[],
+        &[],
+        external,
+        "main",
+        &HEADER,
+    )
+    .unwrap_or_else(|r| panic!("acme billing program should compile: {r:#?}"));
+    let at = acme_plan.tables();
+    for name in ["product", "purchase"] {
+        let row = at
+            .externs
+            .iter()
+            .find(|row| at.string(row.name) == Some(name))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        match row.by {
+            AnsweredBy::Library(lib) => assert_eq!(at.string(lib), Some("acme/billing")),
+            other => panic!("expected acme/billing, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn local_duplicate_sends_still_refuse_host_one_name_without_blaming_external_client_lib() {
+    let acme_nav = "send client ping(code: string)\n";
+    let main_server_dup = "\
+use ping from \"acme/nav\"
+
+event client started()
+
+component App
+  on started
+    go
+  action go
+    ping(code=\"ok\")
+    exit
+";
+    let a_srv = "\
+shape Done
+  ok: boolean
+
+send server ping(id: string): Done
+  Done(ok=true)
+";
+    let b_srv = "\
+shape Done
+  ok: boolean
+
+send server ping(id: string): Done
+  Done(ok=false)
+";
+    let external = ExternalPackages {
+        prefixes: &["acme"],
+        modules: &[("acme/nav", acme_nav)],
+    };
+    let checked = check_in_with_packages(
+        &[("main.pr", main_server_dup), ("a.pr", a_srv), ("b.pr", b_srv)],
+        &[],
+        &[],
+        &[],
+        external,
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("should check clean before emit: {r:#?}"));
+    let refused = primer_compile::emit_with_server(&checked, &HEADER)
+        .expect_err("duplicate local server sends must refuse with host.one_name");
+    assert_eq!(refused.refusals.len(), 1, "{refused:#?}");
+    assert_eq!(refused.refusals[0].id, "host.one_name");
+    assert!(
+        refused.refusals[0].message.contains("`a`") && !refused.refusals[0].message.contains("acme/nav"),
+        "collision must blame `a`, not external client library `acme/nav`: {}",
+        refused.refusals[0].message
+    );
+}
+
+#[test]
+fn external_package_refuses_shadowing_local_imports_and_disallowed_declarations() {
+    let external = ExternalPackages {
+        prefixes: &["acme"],
+        modules: &[
+            ("acme/bad_server", "send server sync(id: string)\n"),
+            ("acme/bad_source", "source server lookup(id: string): string\n"),
+            ("acme/bad_res", "resource server secret: string\n"),
+            ("acme/bad_event", "event server pinged()\n"),
+            ("acme/bad_comp", "component Widget\n  view\n    text \"hi\"\n"),
+            ("acme/bad_style", "style card\n  padding=8\n"),
+            ("acme/bad_theme", "theme\n  ink = #111111\n"),
+            ("acme/bad_tag", "tag spark  engine=\"Ellipse\"\n  size: number\n"),
+            ("acme/bad_local_import", "use Helper from \"helper\"\nshape Box\n  v: Helper\n"),
+        ],
+    };
+
+    // 1. Local Experience file under configured external prefix `acme/` is refused.
+    let shadow_err = check_in_with_packages(
+        &[("main.pr", "component App\n"), ("acme/account.pr", "shape A\n  x: number\n")],
+        &[],
+        &[],
+        &[],
+        external,
+        "main",
+    )
+    .expect_err("local file under configured external prefix must be refused");
+    assert!(
+        shadow_err.refusals.iter().any(|r| r.id == "file.library_path"),
+        "{shadow_err:#?}"
+    );
+
+    // 2. External package importing a local Experience file is refused with `use.not_found`.
+    let local_import_main = "use Box from \"acme/bad_local_import\"\ncomponent App\n";
+    let helper = "shape Helper\n  v: string\n";
+    let local_import_err = check_in_with_packages(
+        &[("main.pr", local_import_main), ("helper.pr", helper)],
+        &[],
+        &[],
+        &[],
+        external,
+        "main",
+    )
+    .expect_err("external library importing local Experience file must be refused");
+    assert!(
+        local_import_err.refusals.iter().any(|r| r.id == "use.not_found"),
+        "{local_import_err:#?}"
+    );
+
+    // 3. Disallowed declarations in external packages refuse with `library.declaration`.
+    for (module, symbol) in [
+        ("acme/bad_server", "sync"),
+        ("acme/bad_source", "lookup"),
+        ("acme/bad_res", "secret"),
+        ("acme/bad_event", "pinged"),
+        ("acme/bad_comp", "Widget"),
+        ("acme/bad_style", "card"),
+    ] {
+        let main = format!("use {symbol} from \"{module}\"\ncomponent App\n");
+        let err = check_in_with_packages(&[("main.pr", main.as_str())], &[], &[], &[], external, "main")
+            .expect_err(&format!("{module} must refuse with library.declaration"));
+        assert!(
+            err.refusals.iter().any(|r| r.id == "library.declaration"),
+            "{module} should refuse with library.declaration: {err:#?}"
+        );
+    }
+
+    // Theme in external package refuses with `library.declaration` too.
+    let theme_main = "use X from \"acme/bad_theme\"\ncomponent App\n";
+    let theme_err = check_in_with_packages(&[("main.pr", theme_main)], &[], &[], &[], external, "main")
+        .expect_err("theme in external library must refuse");
+    assert!(
+        theme_err.refusals.iter().any(|r| r.id == "library.declaration"),
+        "{theme_err:#?}"
+    );
+
+    // 4. `tag ... engine="..."` in external package refuses with `tag.place`.
+    let tag_main = "use spark from \"acme/bad_tag\"\ncomponent App\n";
+    let tag_err = check_in_with_packages(&[("main.pr", tag_main)], &[], &[], &[], external, "main")
+        .expect_err("tag in external library must refuse");
+    assert!(
+        tag_err.refusals.iter().any(|r| r.id == "tag.place"),
+        "{tag_err:#?}"
+    );
+
+    // 5. Reserved `nux` / `nuxie` prefixes passed in ExternalPackages can never shadow shipped libraries.
+    let hijack = ExternalPackages {
+        prefixes: &["nux", "nuxie"],
+        modules: &[("nux/store", "shape FakeProduct\n  bogus: number\n")],
+    };
+    let hijack_main = "use FakeProduct from \"nux/store\"\ncomponent App\n";
+    let hijack_err = check_in_with_packages(&[("main.pr", hijack_main)], &[], &[], &[], hijack, "main")
+        .expect_err("external package must never shadow shipped nux/store");
+    assert!(
+        hijack_err.refusals.iter().any(|r| r.id == "name.unknown"),
+        "shipped nux/store must win over hijack attempt: {hijack_err:#?}"
+    );
+}
+
+#[test]
+fn app_profile_admits_ui_kit_external_libraries_while_experience_still_refuses() {
+    let kit_theme = "\
+theme
+  ink = #111111
+  surface = #f5f5f5
+
+style pill
+  padding=8
+  border-radius=12
+  background-color=\"surface\"
+
+keyframes pulse
+  0% opacity=0.8
+  100% opacity=1
+";
+    let kit_controls = "\
+use pill from \"kit/theme\"
+
+component Badge
+  props
+    label: string
+  view
+    box class=pill animation=\"pulse 200ms\"
+      text label color=\"ink\"
+";
+    let main = "\
+use Badge from \"kit/controls\"
+use pill from \"kit/theme\"
+
+routes nav
+  home \"/\"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column class=pill
+      Badge label=\"Ready\"
+";
+    let external = ExternalPackages {
+        prefixes: &["kit"],
+        modules: &[
+            ("kit/theme", kit_theme),
+            ("kit/controls", kit_controls),
+        ],
+    };
+
+    // 1. Default experience profile refuses UI-kit external libraries.
+    let exp_err = check_with_options(
+        &[("main.pr", main)],
+        CheckOptions { external, standalone: true, ..CheckOptions::default() },
+        "main",
+    )
+    .expect_err("experience profile must refuse component/style/theme/keyframes in external libraries");
+    assert!(
+        exp_err.refusals.iter().any(|r| r.id == "library.declaration"),
+        "expected library.declaration under experience profile: {exp_err:#?}"
+    );
+
+    // 2. App profile compiles, emits plan, and builds editor map cleanly.
+    let checked = check_with_options(
+        &[("main.pr", main)],
+        CheckOptions {
+            external,
+            standalone: true,
+            app_profile: true,
+            host_modules: &["nuxie-canvas"],
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("app profile must allow UI-kit external libraries: {r:#?}"));
+    let plan = emit(&checked, &HEADER).unwrap_or_else(|r| panic!("app profile emit failed: {r:#?}"));
+    assert!(plan.tables().components.len() >= 2);
+    let host = emit_for_host(&checked, &[("main.pr", main)], &HEADER)
+        .unwrap_or_else(|r| panic!("app profile emit_for_host failed: {r:#?}"));
+    assert!(host.map.files.iter().any(|f| f.path == "kit/controls" && f.shipped));
+
+    // 3. Even under app profile, external libraries still refuse server declarations,
+    //    `tag ... engine="..."`, and importing local app files.
+    let bad_ext = ExternalPackages {
+        prefixes: &["kit"],
+        modules: &[
+            ("kit/bad_server", "send server sync(id: string)\n"),
+            ("kit/bad_tag", "tag spark  engine=\"Ellipse\"\n  size: number\n"),
+            ("kit/bad_local", "use Helper from \"helper\"\ncomponent Bad\n  view\n    text \"x\"\n"),
+        ],
+    };
+    let app_opts = CheckOptions {
+        external: bad_ext,
+        standalone: true,
+        app_profile: true,
+        ..CheckOptions::default()
+    };
+    let srv_err = check_with_options(
+        &[("main.pr", "use sync from \"kit/bad_server\"\ncomponent App\n")],
+        app_opts,
+        "main",
+    )
+    .expect_err("app profile external lib must still refuse server declarations");
+    assert!(srv_err.refusals.iter().any(|r| r.id == "library.declaration"), "{srv_err:#?}");
+
+    let tag_err = check_with_options(
+        &[("main.pr", "use spark from \"kit/bad_tag\"\ncomponent App\n")],
+        app_opts,
+        "main",
+    )
+    .expect_err("app profile external lib must still refuse engine tags");
+    assert!(tag_err.refusals.iter().any(|r| r.id == "tag.place"), "{tag_err:#?}");
+
+    let local_err = check_with_options(
+        &[
+            ("main.pr", "use Bad from \"kit/bad_local\"\ncomponent App\n"),
+            ("helper.pr", "shape Helper\n  v: string\n"),
+        ],
+        app_opts,
+        "main",
+    )
+    .expect_err("app profile external lib must still refuse importing local app files");
+    assert!(local_err.refusals.iter().any(|r| r.id == "use.not_found"), "{local_err:#?}");
+
+    // 4. Direct `CheckOptions { app_profile: true, ..Default::default() }` implies
+    //    standalone restrictions (refuses server declarations even when `standalone` is omitted).
+    let direct_server_err = check_with_options(
+        &[("main.pr", "send server sync(id: string)\ncomponent App\n")],
+        CheckOptions { app_profile: true, ..CheckOptions::default() },
+        "main",
+    )
+    .expect_err("app_profile must imply standalone restrictions for direct callers");
+    assert!(
+        direct_server_err.refusals.iter().any(|r| r.id == "standalone.server_declaration"),
+        "expected standalone.server_declaration: {direct_server_err:#?}"
+    );
+
+    // 5. Theme-only and keyframes-only UI-kit modules are independently importable via
+    //    `use theme from "..."` and `use <keyframes> from "..."` under `app_profile: true`.
+    let split_ext = ExternalPackages {
+        prefixes: &["kit"],
+        modules: &[
+            ("kit/theme_only", "theme\n  ink = #111111\n"),
+            ("kit/motion_only", "keyframes glow\n  0% opacity=0.5\n  100% opacity=1\n"),
+        ],
+    };
+    let split_main = "\
+use theme from \"kit/theme_only\"
+use glow from \"kit/motion_only\"
+
+routes nav
+  home \"/\"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    box animation=\"glow 200ms\"
+      text \"Ok\" color=\"ink\"
+";
+    let split_checked = check_with_options(
+        &[("main.pr", split_main)],
+        CheckOptions { external: split_ext, app_profile: true, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("theme-only & keyframes-only external modules should check clean: {r:#?}"));
+    assert!(split_checked.app_profile);
+    emit(&split_checked, &HEADER)
+        .unwrap_or_else(|r| panic!("split UI-kit emit failed: {r:#?}"));
+
+    // 6. A module exporting BOTH `style pulse` and `keyframes pulse` must still
+    //    bind `style pulse` into scope when imported via `use pulse`.
+    let shared_name_ext = ExternalPackages {
+        prefixes: &["kit"],
+        modules: &[(
+            "kit/shared",
+            "style pulse\n  padding=4\n\nkeyframes pulse\n  0% opacity=0.5\n  100% opacity=1\n",
+        )],
+    };
+    let shared_name_main = "\
+use pulse from \"kit/shared\"
+
+routes nav
+  home \"/\"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    box class=pulse animation=\"pulse 200ms\"
+      text \"Both\"
+";
+    let shared_checked = check_with_options(
+        &[("main.pr", shared_name_main)],
+        CheckOptions { external: shared_name_ext, app_profile: true, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("same-name style + keyframes in external lib should check clean: {r:#?}"));
+    emit(&shared_checked, &HEADER)
+        .unwrap_or_else(|r| panic!("same-name style + keyframes emit failed: {r:#?}"));
+
+    // 7. Empty starter preserves requested `app_profile: true`.
+    let empty_checked = check_with_options(
+        &[("main.pr", "")],
+        CheckOptions { app_profile: true, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("empty starter should check clean: {r:#?}"));
+    assert!(empty_checked.app_profile);
+
+    // 8. App profile resolves 9 single-use wrappers for placed `id=` / `width=` and
+    //    still enforces nested control placement (`input.in_button`) past depth 8.
+    let mut wrap_src = String::from(
+        "routes nav\n  home \"/\"\n\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      Host\n\ncomponent Host\n  view\n    column\n      W0 id=\"hi\" width=42\n\n",
+    );
+    for i in 0..9 {
+        wrap_src.push_str(&format!("component W{i}\n  view\n    W{}\n\n", i + 1));
+    }
+    wrap_src.push_str("component W9\n  view\n    text \"Leaf\"\n");
+    let wrap_checked = check_with_options(
+        &[("main.pr", &wrap_src)],
+        CheckOptions { app_profile: true, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("9-wrapper app should check clean: {r:#?}"));
+    emit(&wrap_checked, &HEADER)
+        .unwrap_or_else(|r| panic!("9-wrapper placed id/width emit failed: {r:#?}"));
+
+    let mut deep_ctrl = String::from(
+        "routes nav\n  home \"/\"\n\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      Host\n\ncomponent Host\n  action tap\n    exit\n  view\n    button press=tap\n      C0\n\n",
+    );
+    for i in 0..9 {
+        deep_ctrl.push_str(&format!("component C{i}\n  view\n    C{}\n\n", i + 1));
+    }
+    deep_ctrl.push_str("component C9\n  state v = \"\"\n  view\n    input value=v\n");
+    let ctrl_err = check_with_options(
+        &[("main.pr", &deep_ctrl)],
+        CheckOptions { app_profile: true, ..CheckOptions::default() },
+        "main",
+    )
+    .expect_err("input nested 9 wrappers deep inside pressed button must still refuse");
+    assert!(
+        ctrl_err.refusals.iter().any(|r| r.id == "input.in_button"),
+        "expected input.in_button at depth 9: {ctrl_err:#?}"
+    );
+}

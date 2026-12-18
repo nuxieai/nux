@@ -1,0 +1,1 @@
+source server variant_of(name: string)

@@ -1,0 +1,12 @@
+== 917 recording-key-unknown-target (launch.pr)
+
+launch.pr:17:15 id.unknown
+  17 |     1s target="clos"
+     |               ^^^^^^
+  no element of the Experience has `id="clos"`, which `target=` names; `close` is spelled near it
+  fix: Name an `id` an element of the view has, or give the element meant that `id`.
+
+id.unknown: Where Nux names an element by its `id`, as a heading of a `keyframes` block does, an element of the same component's view has that `id`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain id.unknown` shows a program refused with that id and the same program corrected.

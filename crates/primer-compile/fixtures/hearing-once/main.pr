@@ -1,0 +1,20 @@
+use Welcome from "welcome"
+
+routes nav
+  welcome "/"
+
+event client onboarding_completed()
+
+component Once
+  on onboarding_completed
+    once(begin)
+
+  action begin
+    nav = push(nav, path("welcome"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Welcome(close=close)  presentation="sheet" swipe="close"

@@ -1,0 +1,12 @@
+== 545 text-range-units (done.pr)
+
+done.pr:11:20 tag.attribute
+  11 |         text-range units="word" modify-from=0.5
+     |                    ^^^^^
+  `text-range` takes no attribute `units`; `unit` is spelled near it
+  fix: Use one of the attributes `text-range` takes: `id`, `unit`, `modify-from`, `modify-to`, `falloff-from`, `falloff-to` and `offset`.
+
+tag.attribute: A tag a library brings in takes `id` and the attributes its library declares for it, which `nux explain` and the tag's name lists.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain tag.attribute` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,14 @@
+send client track_finish(plan: string)
+  log_finish(plan=plan)
+
+send server log_finish(plan: string)
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

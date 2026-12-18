@@ -1,0 +1,12 @@
+== 318 a-device-too-many (main.test.pr)
+
+main.test.pr:154:6 test.devices
+  154 |   on watch
+      |      ^^^^^
+  this test has 4 devices already, the most the test runner plays, and `watch` would be one more
+  fix: Write a name the test already has for a device the person comes back to, or tell the other devices' story in a test of its own.
+
+test.devices: A test plays one person on at most 4 devices, the most the test runner plays: the one its first steps act on, and each one an `on` line names.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.devices` shows a program refused with that id and the same program corrected.

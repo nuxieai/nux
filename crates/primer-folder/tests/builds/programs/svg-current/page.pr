@@ -1,0 +1,15 @@
+keyframes warm
+  0% fill=#00ff00
+  100% fill="currentColor"
+
+component Page
+  props
+    close: action
+
+  view
+    column
+      svg viewBox="0 0 100 100" width=100 color=#0000ff
+        g color=#ff0000
+          rect x=0 y=0 width=10 height=10 fill=#00ff00 animation="warm 1s linear infinite"
+      button press=close
+        text "Close"

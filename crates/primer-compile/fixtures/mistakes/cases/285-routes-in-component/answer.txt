@@ -1,0 +1,12 @@
+== 285 routes-in-component (main.pr)
+
+main.pr:15:3 routes.place
+  15 |   routes nav
+     |   ^^^^^^^^^^
+  An Experience has one `routes` table, at the top of the root's file, before `component`.
+  fix: Move `routes nav` and its rows to the top of the file, at the left edge, above `component Stillwater`.
+
+routes.place: An Experience has one `routes` table, at the top of the root's file, before `component`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain routes.place` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,9 @@
+component Done
+  props
+    close: action
+
+  view
+    <column>
+      <text>Welcome to Stillwater Pro.</text>
+      <button id="close" onClick={close}>Start listening</button>
+    </column>

@@ -1,0 +1,1 @@
+528	keyed-d-dashed	done	SVG	A dashed wave under the welcome line that ripples, its `d` keyed on a `path` dashed by `stroke-dasharray`, as SVG lays the dashes along the path again each frame.	refused	keyframes.d_dashed	13:111	13:155

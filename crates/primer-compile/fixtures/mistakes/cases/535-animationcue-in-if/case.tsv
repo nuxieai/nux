@@ -1,0 +1,1 @@
+535	animationcue-in-if	done	CSS, JavaScript	A line an `if` shows pulses while the session gets ready and counts each pulse with `animationcue=count`, as a listener on a hidden element still hears its events.	refused	animationcue.in_if	20:74	20:86

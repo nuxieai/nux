@@ -1,0 +1,13 @@
+== 308 enter-without-submit (done.pr, main.test.pr)
+
+main.test.pr:152:8 test.no_submit
+  152 |   type "email" key "Enter"
+      |        ^^^^^^^
+  `email` has no `submit=`, so Return in it runs nothing
+  fix: Give the `input` `submit=` with an action, or remove the step.
+  done.pr:13:7 `email` is written here
+
+test.no_submit: `key "Enter"` runs an `input`'s `submit=` action. This `input` has no `submit=`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.no_submit` shows a program refused with that id and the same program corrected.

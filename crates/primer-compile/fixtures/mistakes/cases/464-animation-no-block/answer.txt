@@ -1,0 +1,12 @@
+== 464 animation-no-block (done.pr)
+
+done.pr:7:52 animation.unknown
+  7 |       text "Welcome to Stillwater Pro." animation="breathe 1.6s ease-in-out infinite"
+    |                                                    ^^^^^^^
+  no `keyframes` block is named `breathe`
+  fix: Declare the block with `keyframes`, its name and its frames, or name a block that is declared.
+
+animation.unknown: `animation=` names a `keyframes` block declared in the Experience, then how it plays.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animation.unknown` shows a program refused with that id and the same program corrected.

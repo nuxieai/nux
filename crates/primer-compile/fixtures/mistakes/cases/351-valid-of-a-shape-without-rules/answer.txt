@@ -1,0 +1,12 @@
+== 351 valid-of-a-shape-without-rules (done.pr)
+
+done.pr:17:51 valid.argument
+  17 |       button id="close" press=close disabled=(not valid(signup))
+     |                                                   ^^^^^^^^^^^^^
+  `valid(signup)`: `Signup` has no rules, so this is always true. Add a rule after a field's type, such as `email: string  required`, or remove `valid(signup)`.
+  fix: Add the rule after a field's type, or take out the check: a shape with no rules always passes.
+
+valid.argument: `valid` takes one value of a shape that has a rule on a field.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain valid.argument` shows a program refused with that id and the same program corrected.

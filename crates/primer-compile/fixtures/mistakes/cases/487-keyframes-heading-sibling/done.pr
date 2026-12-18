@@ -1,0 +1,17 @@
+keyframes arrive
+  "title"
+    0ms opacity=0
+    300ms opacity=1
+  "close"
+    0ms opacity=0
+    450ms opacity=1
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro." id="title" animation="arrive"
+      button id="close" press=close
+        text "Start listening"

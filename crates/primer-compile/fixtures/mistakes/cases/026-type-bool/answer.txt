@@ -1,0 +1,12 @@
+== 026 type-bool (paywall.pr)
+
+paywall.pr:66:11 foreign.bool_type
+  66 |     busy: bool
+     |           ^^^^
+  Nux has no `bool`; a true or false value is a `boolean`
+  write: busy: boolean
+
+foreign.bool_type: The type of `true` and `false` is `boolean`; the built-in types are written in lower case.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.bool_type` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 251 task-if (main.pr)
+
+main.pr:112:20 task.when
+  112 |   task offer_time  if offer_due
+      |                    ^^
+  expected `when` and the condition that arms the task: `task offer_time  when due`, found `if`
+  fix: Add `when` and a condition after the task's name.
+
+task.when: A task says when it is armed: `task remind  when due`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain task.when` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+580	visibility-keyed-outside-range	done	CSS	The close button shows for the end of the welcome line's fade, keyed hidden at the start and visible at its range's start as well, as CSS keys `visibility` frame by frame.	refused	keyframes.range	6:9	6:28

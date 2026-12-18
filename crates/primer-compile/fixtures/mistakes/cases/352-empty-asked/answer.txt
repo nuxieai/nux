@@ -1,0 +1,12 @@
+== 352 empty-asked (main.pr)
+
+main.pr:130:8 stack.empty_asked
+  130 |     if empty(nav)
+      |        ^^^^^^^^^^
+  `empty(nav)` empties the stack: it gives the router with nothing showing, and answers no question.
+  fix: Ask whether nothing is showing with `depth(nav) == 0`.
+
+stack.empty_asked: `empty(nav)` empties the stack: it gives the router with nothing showing, and answers no question.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain stack.empty_asked` shows a program refused with that id and the same program corrected.

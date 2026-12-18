@@ -1,0 +1,11 @@
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      video "assets/clip.mp4" width=320 height=180
+        text "Play"
+      button id="close" press=close
+        text "Start listening"

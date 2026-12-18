@@ -1,0 +1,12 @@
+test "her goal is saved as she goes"
+  event goals_started
+  tap "calm"
+  expect saved goal == "calm"
+
+test "with no connection it goes when there is one"
+  event goals_started
+  offline
+  tap "calm"
+  expect saved goal == ""
+  online
+  expect saved goal == "calm"

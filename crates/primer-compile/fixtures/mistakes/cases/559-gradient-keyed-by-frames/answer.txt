@@ -1,0 +1,18 @@
+== 559 gradient-keyed-by-frames (done.pr)
+
+done.pr:2:8 keyframes.property
+  2 |   from background-image="linear-gradient(180deg, #2f7d63, #0d1214)"
+    |        ^^^^^^^^^^^^^^^^
+  `background-image` is not a property a frame keys: lay two elements, each with its own gradient, one over the other in a `stack`, and key the upper one's `opacity`
+  fix: Key a property a frame accepts and write any other property on the element; `nux explain motion` names `references/motion.md`, which lists them (`nux explain svg` for `svg` parts).
+
+done.pr:3:6 keyframes.property
+  3 |   to background-image="linear-gradient(180deg, #0d1214, #2f7d63)"
+    |      ^^^^^^^^^^^^^^^^
+  `background-image` is not a property a frame keys: lay two elements, each with its own gradient, one over the other in a `stack`, and key the upper one's `opacity`
+  fix: Key a property a frame accepts and write any other property on the element; `nux explain motion` names `references/motion.md`, which lists them (`nux explain svg` for `svg` parts).
+
+keyframes.property: A frame keys Nux's keyable look properties (one side at a time for padding and margin) and, on an `svg` part, SVG paint, transform and path properties. The accepted names are listed in `references/motion.md` (`nux explain motion`) and `references/svg.md` (`nux explain svg`).
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain keyframes.property` shows a program refused with that id and the same program corrected.

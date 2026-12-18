@@ -1,0 +1,13 @@
+== 584 animator-state-names-a-part (done.pr)
+
+done.pr:21:30 keyframes.heading_part
+  21 |       state ticked animation="tick"
+     |                              ^^^^^^
+  `"check"` is a part of the drawing of an `svg` beneath this `state`: a heading names a part only in a block played on its `svg` or on a part that holds it
+  fix: Name `"check"` in a block that `animation=` plays on the `svg` that draws it, and keep this block for the elements outside the drawing.
+  done.pr:7:3 `"check"` is named here
+
+keyframes.heading_part: A heading names a part of an `svg` only in a block played on that `svg` or on a part that holds the part.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.heading_part` shows a program refused with that id and the same program corrected.

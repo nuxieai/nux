@@ -1,0 +1,12 @@
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      svg viewBox="0 0 24 24" width=24
+        circle cx=12 cy=12 r=10 fill="none" stroke="currentColor" stroke-width=2
+          animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="1s"
+      button id="close" press=close
+        text "Start listening"

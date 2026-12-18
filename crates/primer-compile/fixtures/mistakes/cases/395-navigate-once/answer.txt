@@ -1,0 +1,12 @@
+== 395 navigate-once (main.pr)
+
+main.pr:51:5 navigate.once
+  51 |     once(follow)
+     |     ^^^^
+  `on navigate` never starts an Experience, so there is nothing for `once` to count.
+  fix: Write the action alone beneath `on navigate`.
+
+navigate.once: `on navigate` never starts an Experience, so there is nothing for `once` to count.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain navigate.once` shows a program refused with that id and the same program corrected.

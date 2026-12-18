@@ -1,0 +1,13 @@
+== 513 map-read-with-at (main.pr)
+
+main.pr:43:46 map.no_at
+  43 |   derive yearly = Choice(plan="annual", name=plan_names.at("annual"), product=annual_product)
+     |                                              ^^^^^^^^^^^^^^^^^^^^^^^
+  A map has no `at`; `plan_names["annual"]` reads it
+  write: derive yearly = Choice(plan="annual", name=plan_names["annual"], product=annual_product)
+  fix: Read it with `plan_names["annual"]`.
+
+map.no_at: A map holds a value for every key, so a read of it never gives an option. `at` is a list's, where an index can be out of range.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain map.no_at` shows a program refused with that id and the same program corrected.

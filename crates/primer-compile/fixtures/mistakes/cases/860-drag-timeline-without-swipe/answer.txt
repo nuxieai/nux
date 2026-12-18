@@ -1,0 +1,12 @@
+== 860 drag-timeline-without-swipe (paywall.pr)
+
+paywall.pr:69:26 drag-timeline.not_draggable
+  69 |           box class=Mark -primer-drag-timeline="--swipe x"
+     |                          ^^^^^^^^^^^^^^^^^^^^^
+  `-primer-drag-timeline=` goes on an element with `swiperight=`, `swipeleft=`, `swipeup=`, or `swipedown=`, and this `box` has none
+  fix: Add `swiperight=` or `swipeleft=` naming an action to make the element draggable, or use `scroll-timeline=` on a `scroll`.
+
+drag-timeline.not_draggable: `-primer-drag-timeline=` names a drag timeline driven by a swipe gesture, so it goes on an element with `swiperight=` or `swipeleft=` (and never on a `scroll`).
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain drag-timeline.not_draggable` shows a program refused with that id and the same program corrected.

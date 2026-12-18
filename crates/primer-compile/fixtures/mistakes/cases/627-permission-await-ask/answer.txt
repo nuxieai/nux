@@ -1,0 +1,12 @@
+== 627 permission-await-ask (main.pr)
+
+main.pr:150:5 foreign.await_keyword
+  150 |     await requestNotificationPermission()
+      |     ^^^^^
+  Nux has no `await`; an action never waits, and the answer to a call lands in a `mutation`, whose `then` runs once it lands
+  fix: Leave out `await`: send into a mutation, `send name = requestNotificationPermission()`, and read the answer in the mutation's `then`.
+
+foreign.await_keyword: An action never waits: each line runs at once. A call's answer lands in a `mutation` of the root, `send bought = purchase(plan)`, and the action that reads it is the mutation's `then`: `mutation bought: Purchase  then after_purchase`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.await_keyword` shows a program refused with that id and the same program corrected.

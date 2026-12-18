@@ -1,0 +1,1 @@
+497	svg-part-outside	done	HTML, SVG	A check mark drawn on the done page, its `path` written straight in the `column`, as an SVG fragment is pasted without its `<svg>`.	refused	svg.outside	8:7	8:11

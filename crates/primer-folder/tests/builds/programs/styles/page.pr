@@ -1,0 +1,24 @@
+style Card
+  padding="0 20" border-width=1 border-color=#232c30
+style On from Card
+  border-width=2 border-color=#9fcdb9 width="50%"
+style Buy
+  background-color=#9fcdb9
+  :disabled
+    background-color=#4f665e
+
+component Page
+  props
+    close: action
+
+  state on = true
+  state busy = false
+
+  view
+    column
+      button class=(on ? On : Card) press=close id="card"
+        text "Card"
+      button class=Buy disabled=busy press=close id="buy"
+        text "Buy"
+      button class=Buy disabled=true press=close id="off"
+        text "Off"

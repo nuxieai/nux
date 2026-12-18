@@ -1,0 +1,12 @@
+== 189 font-family-not-declared (paywall.pr)
+
+paywall.pr:28:41 font.unknown
+  28 |   margin-top=28 color="ink" font-family="Brand Serif" font-size="1.88rem" font-weight=700 line-height="2.24rem" letter-spacing=-0.4
+     |                                         ^^^^^^^^^^^^^
+  no font is named `Brand Serif`
+  fix: Declare it, such as `font "Brand" = "assets/brand.ttf"`, or write the name of one that is declared.
+
+font.unknown: `font-family` names a font declared with `font`. A text with no `font-family` draws in the phone's own font.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain font.unknown` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 466 animation-count (done.pr)
+
+done.pr:10:77 animation.count
+  10 |       text "Welcome to Stillwater Pro." animation="breathe 1.6s ease-in-out 3"
+     |                                                                             ^
+  `3` is a count of plays: an animation plays once, or forever with `infinite`
+  fix: Write `infinite`, or leave the count out to play it once; to play it a few times, write its frames that many times over in one block.
+
+animation.count: An animation plays once, or forever with `infinite`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain animation.count` shows a program refused with that id and the same program corrected.

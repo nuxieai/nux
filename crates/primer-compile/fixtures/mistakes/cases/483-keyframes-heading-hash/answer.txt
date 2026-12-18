@@ -1,0 +1,12 @@
+== 483 keyframes-heading-hash (done.pr)
+
+done.pr:5:3 foreign.id_selector
+  5 |   #close
+    |   ^
+  Nux has no `#` selector; a heading names an element by its `id`, in quotes
+  fix: Write the heading `"close"`, the element's `id` in quotes.
+
+foreign.id_selector: A heading in a `keyframes` block names an element by its `id`, in quotes, alone on its line with its frames beneath it: `"badge"`. `#` starts a color.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.id_selector` shows a program refused with that id and the same program corrected.

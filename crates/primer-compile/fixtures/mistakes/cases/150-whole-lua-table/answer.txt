@@ -1,0 +1,10 @@
+== 150 whole-lua-table (done.pr)
+
+done.pr:1:1 file.other_language
+  this file is not written in Nux: none of its 4 lines at the top reads as Nux, and the first starts with `local`: Nux has no `local`; a value an action changes is a `state`, one worked out from others a `derive`, and a name from another file comes in with `use`
+  fix: Write the file in Nux: start it with the `use` lines it needs, then its declarations, such as `component App`, each holding its lines indented two spaces beneath it.
+
+file.other_language: A `.pr` file is written in Nux: each line at its top is a `use` or a declaration, `component`, `shape`, `resource`, `send`, `fn` or `derive`, with what it holds indented two spaces beneath it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain file.other_language` shows a program refused with that id and the same program corrected.

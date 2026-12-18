@@ -1,0 +1,12 @@
+== 012 function-keyword (main.pr)
+
+main.pr:58:3 foreign.function_keyword
+  58 |   function choose(picked: enum<"annual", "monthly", "annual_offer">)
+     |   ^^^^^^^^
+  Nux has no `function`; what changes state is an `action`, and a value worked out from others a `derive`
+  fix: Write `action choose` for what changes state, or `derive choose = …` for a value worked out from others; a function of its arguments is a `fn` at the top of a file.
+
+foreign.function_keyword: What changes state is an `action`, declared in a component with its lines indented beneath it; a value worked out from others is a `derive`, and a function of its arguments a `fn` at the top of a file.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.function_keyword` shows a program refused with that id and the same program corrected.

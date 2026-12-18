@@ -1,0 +1,10 @@
+== 223 tests-folder (tests/main.test.pr)
+
+tests/main.test.pr:1:1 test_file.place
+  `tests/main.test.pr` is a test file in a folder under the Experience's, where its tests would never run
+  fix: Move the file beside `main.pr`.
+
+test_file.place: A test file sits beside the root's file, `main.pr`: `main.test.pr`, and any other file there whose name ends in `.test.pr`. `nux check` runs the tests of those files and of no others.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test_file.place` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,1 @@
+446	enum-state-infers-text	main	TypeScript, Swift	The plan's state written with only its start, `state plan = "annual"`, and handed to the paywall, which takes one of the plans, as a type is inferred from the start and narrowed later.	refused	type.mismatch	146:65	146:69

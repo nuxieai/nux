@@ -1,0 +1,13 @@
+== 304 type-into-a-text (done.pr, main.test.pr)
+
+main.test.pr:151:8 test.type_target
+  151 |   type "email_label" "ana@example.com"
+      |        ^^^^^^^^^^^^^
+  `email_label` is a `text`, and only an `input` takes typed text
+  fix: Name an `input`'s `id`. For an element with `press=`, write `tap`.
+  done.pr:13:7 `email_label` is written here
+
+test.type_target: `type` types into an `input`, named by its `id`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.type_target` shows a program refused with that id and the same program corrected.

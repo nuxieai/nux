@@ -1,0 +1,19 @@
+== 414 view-match-two-elements (paywall.pr)
+
+paywall.pr:79:21 match.subject
+  79 |               match selected
+     |                     ^^^^^^^^
+  a `match` takes a value that may be `none`, and `selected` is an `enum<"annual", "monthly", "annual_offer">`
+  fix: Write `if selected == "annual_offer"` in place of `match selected`, and `else` in place of the next case, each with its lines beneath it.
+
+paywall.pr:80:17 view.if_one_element
+  80 |                 "annual_offer"
+     |                 ^^^^^^^^^^^^^^
+  each case of a `match` in a view shows one element, and this case holds 2 lines
+  fix: Put what each side or case shows inside one element, such as a `column` or a `box`.
+
+match.subject: A `match` takes apart a value that may be missing: its subject is an `option<T>`, with `case some(v)` and `case none`. To choose by a value, compare it: `if plan == "annual"` and `else if` in an action or a view, `plan == "annual" ? annual_product : monthly_product` inside a value, and beneath the root's `for` over the stack, a line `if e.name == "paywall"` for each page.
+view.if_one_element: Each side of an `if` and each case of a `match` in a view is one element: what a side or a case shows together sits inside one `column`, `row` or `box`.
+
+2 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain match.subject` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

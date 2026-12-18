@@ -1,0 +1,23 @@
+use update_customer, unset_customer from "nuxie/person"
+
+event server answered(goal: enum<"calm", "sleep">, minutes: number)
+event server cleared()
+
+shape Profile
+  goal: option<enum<"calm", "sleep">>
+  minutes: number
+  coach: option<string>
+
+component WritesCustomer
+  on answered
+    save
+  on cleared
+    clear
+
+  action save(goal: enum<"calm", "sleep">, minutes: number)
+    update_customer(Profile(goal=some(goal), minutes=minutes, coach=none))
+    exit
+
+  action clear
+    unset_customer(["goal", "minutes"])
+    exit

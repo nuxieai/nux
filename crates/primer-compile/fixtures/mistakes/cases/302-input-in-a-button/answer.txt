@@ -1,0 +1,12 @@
+== 302 input-in-a-button (done.pr)
+
+done.pr:14:9 input.in_button
+  14 |         input id="email" value=email change=keep label="Email"
+     |         ^^^^^
+  this `input` is inside a `button` that is pressed
+  fix: Put the control beside the `button`, in a `row` or `column` that holds both.
+
+input.in_button: An `input`, `toggle`, `slider` or `select` sits outside every element that is pressed.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain input.in_button` shows a program refused with that id and the same program corrected.

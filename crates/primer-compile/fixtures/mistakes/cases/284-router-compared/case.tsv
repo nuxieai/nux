@@ -1,0 +1,1 @@
+284	router-compared	main	React Navigation	An action closes the sheets only when the stack is the one it was handed, comparing two routers, as navigation state is compared by value.	refused	router.value	141:8	141:20

@@ -1,0 +1,1 @@
+384	move-with-no-id	main+done	Keynote, PowerPoint	The welcome page moves into place over the paywall with no `id` on its elements, as a slide tool's morph finds the objects two slides share by itself.	compiles

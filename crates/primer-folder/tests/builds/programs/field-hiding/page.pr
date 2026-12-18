@@ -1,0 +1,14 @@
+component Page
+  props
+    close: action
+
+  state name = ""
+  state pictured = true
+
+  action rename(text: string)
+    name = text
+
+  view
+    column
+      box role=(pictured ? "image" : "group") label="A lake" padding=4 id="picture"
+        input id="name" value=name change=rename label="Username"

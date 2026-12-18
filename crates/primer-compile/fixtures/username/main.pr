@@ -1,0 +1,68 @@
+use check_username from "app"
+
+routes nav
+  pick "/"
+
+event client signup_started()
+
+component Signup
+  state name = ""
+  state asked = ""
+  resource check = check_username(name=asked)  when asked != ""
+  derive checking = pending(check)
+  derive answered = current(check) and asked == name
+  derive taken = check.taken
+  derive problem = failed(check)
+
+  on signup_started
+    begin
+
+  task settle  when name != asked  key=name
+    after(300ms, ask)
+
+  action begin
+    nav = push(nav, path("pick"))
+
+  action ask
+    asked = name
+
+  action rename(text: string)
+    name = text
+
+  action again
+    refresh check
+
+  action done
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Pick(name=name, checking=checking, answered=answered, taken=taken, problem=problem, rename=rename, again=again, done=done)  presentation="cover"
+
+component Pick
+  props
+    name: string
+    checking: boolean
+    answered: boolean
+    taken: boolean
+    problem: boolean
+    rename: action(string)
+    again: action
+    done: action
+
+  view
+    column
+      text "Pick a username" id="title"
+      input id="name" value=name change=rename label="Username"
+      if checking
+        text "Checking." id="checking"
+      if answered and taken
+        text "That name is taken." id="taken"
+      if answered and not taken
+        text "That name is free." id="free"
+      if problem
+        text "We could not check the name." id="problem"
+      button id="again" press=again
+        text "Check again"
+      button id="done" press=done
+        text "Done"

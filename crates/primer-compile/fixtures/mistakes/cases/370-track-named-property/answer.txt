@@ -1,0 +1,12 @@
+== 370 track-named-property (main.pr)
+
+main.pr:86:19 call.arguments
+  86 |     track("left", plan=1)
+     |                   ^^^^
+  `track("left", plan=1)`: `track` has no `plan`. Put it in a shape and hand that: `shape Left` with `plan: number`, then `track("left", props=Left(plan=1))`.
+  fix: Put the values `track` does not declare in a shape, and hand it to `props`.
+
+call.arguments: A call, and a row of the stack, hand over exactly what is declared: values in order, then each other by its name, each once, with none that is needed left out.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain call.arguments` shows a program refused with that id and the same program corrected.

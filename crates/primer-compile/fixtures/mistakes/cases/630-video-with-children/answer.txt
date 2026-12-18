@@ -1,0 +1,12 @@
+== 630 video-with-children (done.pr)
+
+done.pr:8:7 video.children
+  8 |       video "assets/clip.mp4" width=320 height=180
+    |       ^^^^^
+  this `video` holds `text` beneath it, and a `video` holds nothing: it plays its file
+  fix: To lay something over a video, put the `video` and it in a `stack`.
+
+video.children: A `video` holds nothing beneath it: it plays its file.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain video.children` shows a program refused with that id and the same program corrected.

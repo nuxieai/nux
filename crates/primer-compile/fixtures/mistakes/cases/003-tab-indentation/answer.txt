@@ -1,0 +1,15 @@
+== 003 tab-indentation (done.pr)
+
+done.pr:2:2 syntax.bad_indent
+  2 |  props
+    |  ^^^^^
+  expected each level indented by two spaces, one level at a time, with no tabs
+  write:   props\u{a}    close: action\u{a}\u{a}  view\u{a}    column\u{a}      text "Welcome to Stillwater Pro."\u{a}      button id="close" press=close\u{a}        text "Start listening"
+  done.pr:3:3 the same is written here
+  done.pr:5:2 the same is written here
+  and 6 more like this in this file
+
+syntax.bad_indent: Each level is indented two spaces, with no tabs, one level beneath the line that holds it, and only a line that holds lines beneath it has any indented under it.
+
+1 of 7 shown. Read and checked; the plan is written once these are fixed.
+`nux explain syntax.bad_indent` shows a program refused with that id and the same program corrected.

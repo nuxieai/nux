@@ -1,0 +1,52 @@
+use Picture from "nuxie/media"
+use sticker from "media"
+
+routes nav
+  maker "/"
+
+event client opened()
+
+component StickerMaker
+  state wish = "a red fox"
+  state mine = ""  persist
+  mutation made: Picture  then keep
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("maker"))
+
+  action make
+    if not pending(made)
+      send made = sticker(wish=wish)
+
+  action keep
+    match made
+      case some(made)
+        mine = made.address
+      case none
+
+  view
+    for e in stack(nav) key=e.id
+      Maker(busy=pending(made), failed=failed(made), address=mine, make=make)
+
+component Maker
+  props
+    busy: boolean
+    failed: boolean
+    address: string
+    make: action
+
+  view
+    column gap=12
+      text "Sticker maker" id="title"
+      if busy
+        text "Drawing your sticker." id="making"
+      if address != ""
+        text address id="sticker"
+      if failed
+        button id="again" press=make
+          text "Try again"
+      button id="make" press=make
+        text "Make sticker"

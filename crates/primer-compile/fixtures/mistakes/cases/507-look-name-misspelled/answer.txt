@@ -1,0 +1,12 @@
+== 507 look-name-misspelled (plan-card.pr)
+
+plan-card.pr:27:21 name.unknown
+  27 |           box width=mark_szie height=mark_size border-radius=6 background-color="mint"
+     |                     ^^^^^^^^^
+  nothing in reach is named `mark_szie`; `mark_size` is a state of `PlanCard`
+  write: box width=mark_size height=mark_size border-radius=6 background-color="mint"
+
+name.unknown: A name is read only where something of that name is in reach: a value the action receives, a member of the component, or a declaration at the top of the file or brought in from another with `use`; a `use` brings in only what its file declares.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain name.unknown` shows a program refused with that id and the same program corrected.

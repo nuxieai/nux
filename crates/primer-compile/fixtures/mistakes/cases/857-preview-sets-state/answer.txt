@@ -1,0 +1,12 @@
+== 857 preview-sets-state (paywall.pr)
+
+paywall.pr:96:108 props.unknown
+  96 |   Paywall(headline="Ten quiet minutes, every day.", plans=[], selected="annual", busy=false, failed=false, details_open=true)
+     |                                                                                                            ^^^^^^^^^^^^
+  `Paywall` has no prop `details_open`: `details_open` is a `state` of `Paywall`, and a `preview` sets props only
+  fix: Remove `details_open` from this `preview`, or make `details_open` a prop of `Paywall`.
+
+props.unknown: Where a component is used it is given only the props it declares in `props`, each by its declared name.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain props.unknown` shows a program refused with that id and the same program corrected.

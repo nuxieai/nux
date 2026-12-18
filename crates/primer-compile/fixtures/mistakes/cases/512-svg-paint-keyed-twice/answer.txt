@@ -1,0 +1,12 @@
+== 512 svg-paint-keyed-twice (done.pr)
+
+done.pr:18:44 svg.paint_keyed_twice
+  18 |           circle cx=12 cy=12 r=8 animation="flash 0.4s"
+     |                                            ^^^^^^^^^^^^
+  `flash` keys `fill` on this `circle`, and `glow` keys `fill` on the `g` above it, which passes it down to this `circle`: two animations key one paint
+  fix: Key `fill` in one place: on this `circle` or on the `g` above it. A part that writes its own `fill` takes nothing from above, so its own animation alone keys it.
+
+svg.paint_keyed_twice: A paint of a shape in an `svg` is keyed by one animation: the part's own, or the one on a part above it that passes the paint down to it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain svg.paint_keyed_twice` shows a program refused with that id and the same program corrected.

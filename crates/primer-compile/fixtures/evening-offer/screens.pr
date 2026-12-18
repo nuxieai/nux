@@ -1,0 +1,19 @@
+component Paywall
+  props
+    close: action
+
+  view
+    column
+      text "Go Pro." id="title"
+      button id="close" press=close
+        text "Close"
+
+component Offer
+  props
+    close: action
+
+  view
+    column
+      text "A year for less." id="title"
+      button id="close" press=close
+        text "Close"

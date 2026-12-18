@@ -1,0 +1,12 @@
+== 579 visibility-worked-out (done.pr)
+
+done.pr:15:26 visibility.worked
+  15 |       button press=close visibility=(ready ? "visible" : "hidden")
+     |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  this `button`'s `visibility` is worked out as the view runs, and every element beneath it takes its `visibility`, which is written out where the view is
+  fix: Write `visibility` out on the element, or show it as the view runs with `opacity`, or with an `if`, which takes it out of the layout.
+
+visibility.worked: `visibility` is written out, `"visible"` or `"hidden"`, or keyed in a `keyframes` block: every element beneath takes it, so it is written into each where the view is written.
+
+1 refusal. Read and checked; refused as the plan was written.
+`nux explain visibility.worked` shows a program refused with that id and the same program corrected.

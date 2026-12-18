@@ -1,0 +1,12 @@
+== 504 svg-bound-geometry (done.pr)
+
+done.pr:11:20 svg.not_written_out
+  11 |         circle cx=(x) cy=12 r=4 fill="currentColor"
+     |                    ^
+  `cx` is given a value worked out as the view runs, and a drawing is drawn when the file compiles
+  fix: Write the value out; for a drawing that changes as the view runs, write an `svg` under each side of an `if`; for a color that follows the view, write `fill="currentColor"` on the part and give the `svg` that `color`, and for two such colors, draw each in an `svg` of its own, the two in a `stack`.
+
+svg.not_written_out: A drawing is drawn when the file compiles: every value of its parts, its `viewBox` and its `preserveAspectRatio` is written out, and a part's paint is one color in light and in dark.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain svg.not_written_out` shows a program refused with that id and the same program corrected.

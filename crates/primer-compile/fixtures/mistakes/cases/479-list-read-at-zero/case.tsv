@@ -1,0 +1,1 @@
+479	list-read-at-zero	paywall	JavaScript, Python, Swift	The first plan's price shown beneath the plans, read `plans[0]`.	refused	list.index	80:18	80:26

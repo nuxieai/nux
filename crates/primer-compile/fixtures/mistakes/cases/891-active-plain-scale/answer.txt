@@ -1,0 +1,12 @@
+== 891 active-plain-scale (paywall.pr)
+
+paywall.pr:36:5 active.property
+  36 |     scale=0.97
+     |     ^^^^^
+  `scale` is not given in a `:active` part: multiply the element's scale while pressed with `-primer-press-scale`, or use `background-color` or `opacity`
+  fix: Change the look while pressed with `background-color`, `opacity` or `-primer-press-scale`.
+
+active.property: An `:active` part changes an element's look while pressed using only `background-color`, `opacity` and `-primer-press-scale`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain active.property` shows a program refused with that id and the same program corrected.

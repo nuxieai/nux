@@ -1,0 +1,1 @@
+821	white-space-pre-line	done	CSS	Writing `white-space="pre-line"` on a `text` when `white-space` takes `"normal"` or `"nowrap"`.	refused	enum.not_member	7:53	7:63

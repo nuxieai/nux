@@ -1,0 +1,4 @@
+component Fixed
+  view
+    column width=120 height=30 margin-left=10 background-color="#9fcdb9" id="face"
+      text "Fixed"

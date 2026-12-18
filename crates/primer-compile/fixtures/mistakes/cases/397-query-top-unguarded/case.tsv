@@ -1,0 +1,1 @@
+397	query-top-unguarded	main	JavaScript, Swift	The friend code read from the page on top straight after going to the link, as a value that may be missing is read without a check.	refused	optional.unguarded	65:25	65:33

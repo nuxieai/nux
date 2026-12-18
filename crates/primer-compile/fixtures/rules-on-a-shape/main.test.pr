@@ -1,0 +1,86 @@
+test "a blank form is not finished, and the email is asked for"
+  event signed_up
+  expect route form
+  expect state ready == false
+  expect state email_problem == "required"
+  expect state goal_problem == "required"
+  expect has "email_required"
+  expect missing "email_format"
+  tap "finish"
+  expect route form
+
+test "an email with nothing after the at sign is not an email"
+  event signed_up
+  type "email" "maya@"
+  expect state email_problem == "format"
+  expect has "email_format"
+  expect missing "email_required"
+  expect state ready == false
+
+test "an email of only spaces is not an answer"
+  event signed_up
+  tap "calm"
+  type "email" "   "
+  expect state intake.email == "   "
+  expect state email_problem == "required"
+  expect has "email_required"
+  expect missing "email_format"
+  expect state ready == false
+  tap "finish"
+  expect route form
+
+test "a full, good answer finishes"
+  event signed_up
+  tap "focus"
+  type "email" "maya@example.com"
+  tap "more"
+  tap "more"
+  tap "more"
+  expect state ready == true
+  expect state goal_problem == none
+  expect state email_problem == none
+  expect state days_problem == none
+  expect missing "email_required"
+  expect missing "email_format"
+  expect missing "days_min"
+  expect missing "days_max"
+  tap "finish"
+  expect ended
+
+test "nine days is more than a week holds"
+  event signed_up
+  tap "calm"
+  type "email" "maya@example.com"
+  tap "more"
+  tap "more"
+  tap "more"
+  tap "more"
+  tap "more"
+  tap "more"
+  tap "more"
+  expect state days_problem == none
+  tap "more"
+  tap "more"
+  expect state intake.days == 9
+  expect state days_problem == "max"
+  expect has "days_max"
+  expect state ready == false
+
+test "no days at all is fewer than the least"
+  event signed_up
+  tap "calm"
+  type "email" "maya@example.com"
+  tap "more"
+  tap "fewer"
+  expect state intake.days == 0
+  expect state days_problem == "min"
+  expect has "days_min"
+  expect state ready == false
+
+test "an unanswered number of days passes"
+  event signed_up
+  tap "sleep"
+  type "email" "maya@example.com"
+  expect state intake.days == none
+  expect state days_problem == none
+  expect state ready == true

@@ -1,0 +1,1 @@
+312	on-in-a-screen	paywall	Vue	The paywall listens for the app's event itself, as a child component subscribes to an event bus with `$on`.	refused	on.place	64:3	64:23

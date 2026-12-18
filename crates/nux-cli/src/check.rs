@@ -1,0 +1,1051 @@
+//! `nux check <folder> [--json] [--root <name>]`: compiles every `.pr`
+//! file under a folder, runs its tests on the machine, and prints what the
+//! compiler and the tests say. Tests are written in test files beside the
+//! root's file, whose names end in `.test.pr` (`main.test.pr` beside
+//! `main.pr`), read with every other file.
+//!
+//! The files are read as the compiler takes them ([`load`]): each `.pr`
+//! file under the folder, in the folders under it too, by its path inside
+//! the folder with `/` between its parts and `.pr` kept, in the order of
+//! those paths. A symbolic link is never followed, so nothing outside the
+//! folder is read. A file that cannot be read, or is not UTF-8, is
+//! refused by the command, and then nothing is compiled. The compiler's
+//! own limits on a path and a text are its to refuse: every file is handed
+//! in as it is. Every other file of the folder is handed in beside them as
+//! a row ([`primer_compile::Asset`]): its path, its kind by its name, its size
+//! in bytes, and a picture's size in pixels read from its header
+//! ([`listed`], [`primer_folder::asset_kind`]); what an `image` names is
+//! checked against them. The drawings of the six icon sets are handed in
+//! too, every one of them, so a `symbol` names any icon with nothing added
+//! to the folder ([`crate::symbols::symbol_drawings`]).
+//!
+//! The root is the file `--root` names, by its path in the folder, or
+//! [`primer_folder::ROOT`]. The folder is compiled as every host compiles
+//! one ([`primer_folder::compile`]). A refused program prints the compiler's
+//! text form or, with `--json`, its JSON form, as they are. A program that
+//! compiles has its tests run ([`primer_folder::test`]): those that play a
+//! person, and those that start with `call`, which run the steps beneath a
+//! `send server` line. It prints what they found ([`tested`]), and what
+//! the compiler warns about ([`primer_compile::warnings`]), which fails
+//! nothing: the exit code is the same with a warning or without. A refused
+//! program or a failing test ends the text form with one more line,
+//! [`STUCK`], which names `nux note`; the JSON form has no such line.
+//! Nothing is written but to standard output: no plan, and nothing in the
+//! folder.
+//!
+//! [`tested`]: crate::tested
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use primer_compile::library::{is_reserved_package_prefix, is_valid_package_prefix};
+use primer_compile::refusals::Refused;
+use primer_compile::warnings::Warnings;
+use primer_compile::{Asset, AssetKind, ExternalPackages, Header, MediaSummaryRow};
+use primer_folder::{
+    CompileOptions, Compiled, Folder, HEADER_BYTES, ROOT, SCRIPT, SHADER, SOURCE, TestRunner,
+    Tested, asset_kind, asset_kind_from_offset, reads_header, video_tail_offset,
+};
+
+use crate::manifest_config::{CompileProfile, TargetPlatform};
+use crate::said::{self, Said};
+use crate::tested;
+use crate::{CLEAN, JSON, REFUSED, asks_help, json_asked, lossy, usage};
+
+pub(crate) const USAGE: &str = concat!(
+    "  nux check <folder> [--json] [--root <name>] [--lib <pkg>=<dir>]...
+            [--standalone | --platform <standalone|nuxie>]
+      Compiles every .pr file under the folder, in the folders under it
+      too, runs its tests, and prints what the compiler and the tests say:
+      as text, or with --json as one JSON value. Tests are written in test
+      files beside the root's file, named like main.test.pr. Every other
+      file under the folder is handed in beside them, for an image to
+      show. Symbolic links are not followed. The root is the file --root names, by its
+      path in the folder without .pr, or main. External pure-Primer declaration
+      libraries configured in nux.toml `[libraries]` or passed via repeatable
+      `--lib <pkg>=<dir>` resolve `<pkg>/<module>` imports.
+      With --standalone or --platform standalone (or `platform = \"standalone\"`
+      in nux.toml), enforces the standalone compile-time gate (refusing `nuxie/*`
+      cloud libraries, `server` declarations, `goal`, and away tasks).
+      A ",
+    primer_compile::warning_word!(),
+    " is something the compiler found that fails nothing. It is
+      printed with its fix, and the exit code is the same with it or
+      without.
+      Exits 0 when the program compiles and its tests pass, 1 when it is
+      refused or a test fails, and 2 when the command itself is wrong.
+"
+);
+
+/// What names the plan the check compiles. The plan is never written, and
+/// nothing the compiler says depends on it.
+pub const HEADER: Header<'static> = Header { app: "app", experience: "check", version: 1 };
+
+/// The line a refused or failing check's text form ends with: the
+/// command that records the stuck point, with the check's output attached.
+pub const STUCK: &str = "Left without the next thing to write? Record it: `nux note <folder> \"<what happened>\"`\n";
+
+/// The flag that names the root.
+pub(crate) const ROOT_FLAG: &str = "--root";
+/// The repeatable flag binding an external `.pr` declaration library (`<pkg>=<dir>`).
+pub(crate) const LIB_FLAG: &str = "--lib";
+/// Shorthand flag targeting standalone compilation (`--platform standalone`).
+pub(crate) const STANDALONE_FLAG: &str = "--standalone";
+/// Explicit target platform flag (`standalone` or `nuxie`).
+pub(crate) const PLATFORM_FLAG: &str = "--platform";
+
+/// Parses a `--platform <value>` argument into [`TargetPlatform`].
+pub(crate) fn parse_platform_arg(raw: &str) -> Result<TargetPlatform, Said> {
+    match raw {
+        "standalone" => Ok(TargetPlatform::Standalone),
+        "nuxie" => Ok(TargetPlatform::Nuxie),
+        _ => Err(Said::about_line(
+            &said::BAD_VALUE,
+            format!("`{PLATFORM_FLAG}` takes `standalone` or `nuxie`, not `{raw}`"),
+        )),
+    }
+}
+
+/// Resolves `--standalone` and `--platform <standalone|nuxie>` flags, rejecting
+/// combining both flags.
+pub(crate) fn resolve_cli_platform(
+    standalone_flag: bool,
+    platform_flag: Option<TargetPlatform>,
+) -> Result<Option<TargetPlatform>, Said> {
+    match (standalone_flag, platform_flag) {
+        (true, Some(_)) => Err(Said::about_line(
+            &said::BAD_VALUE,
+            format!(
+                "`{STANDALONE_FLAG}` cannot be combined with `{PLATFORM_FLAG}` (use either `{STANDALONE_FLAG}` or `{PLATFORM_FLAG} <standalone|nuxie>`)"
+            ),
+        )),
+        (true, None) => Ok(Some(TargetPlatform::Standalone)),
+        (false, explicit) => Ok(explicit),
+    }
+}
+
+/// External `.pr` declaration packages loaded from `nux.toml` `[libraries]`
+/// and/or `--lib <pkg>=<dir>` overrides.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LoadedLibraries {
+    pub(crate) prefixes: Vec<String>,
+    pub(crate) modules: Vec<(String, String)>,
+    /// Canonical paths of library roots residing inside the Experience folder
+    /// so Experience file scanning does not double-load them as local files.
+    pub(crate) excluded_dirs: Vec<PathBuf>,
+}
+
+/// Parses one `--lib <pkg>=<dir>` flag value, rejecting reserved or malformed
+/// prefixes and empty directory paths.
+pub(crate) fn parse_lib_arg(raw: &str) -> Result<(String, PathBuf), Said> {
+    let Some((prefix, dir)) = raw.split_once('=') else {
+        return Err(Said::about_line(
+            &said::BAD_VALUE,
+            format!("`{LIB_FLAG}` expects `<pkg>=<dir>`, not `{raw}`"),
+        ));
+    };
+    if is_reserved_package_prefix(prefix) {
+        return Err(Said::about_line(
+            &said::BAD_VALUE,
+            format!("`{LIB_FLAG}`: library prefix `{prefix}` is reserved"),
+        ));
+    }
+    if !is_valid_package_prefix(prefix) {
+        return Err(Said::about_line(
+            &said::BAD_VALUE,
+            format!("`{LIB_FLAG}`: invalid library prefix `{prefix}`"),
+        ));
+    }
+    if dir.trim().is_empty() {
+        return Err(Said::about_line(
+            &said::BAD_VALUE,
+            format!("`{LIB_FLAG}`: library `{prefix}` path must not be empty"),
+        ));
+    }
+    Ok((prefix.to_owned(), PathBuf::from(dir)))
+}
+
+/// Loads external `.pr` declaration libraries configured in `nux.toml`
+/// `[libraries]` (resolved relative to `folder`) and CLI `--lib` overrides
+/// (resolved relative to the current working directory).
+pub(crate) fn load_external_libraries(
+    folder: &Path,
+    config: Option<&crate::manifest_config::ProjectConfig>,
+    cli_libs: &[(String, PathBuf)],
+) -> Result<LoadedLibraries, Vec<Said>> {
+    let mut dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut config_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(cfg) = config {
+        for (prefix, raw_dir) in &cfg.libraries {
+            let dir = folder.join(raw_dir);
+            config_dirs.push(dir.clone());
+            dirs.insert(prefix.clone(), dir);
+        }
+    }
+    for (prefix, dir) in cli_libs {
+        dirs.insert(prefix.clone(), dir.clone());
+    }
+    if dirs.is_empty() {
+        return Ok(LoadedLibraries::default());
+    }
+    let canon_folder = fs::canonicalize(folder).map_err(|error| {
+        vec![unreadable(lossy(folder.as_os_str()), &error.to_string())]
+    })?;
+    let mut canonical_roots: Vec<(String, PathBuf)> = Vec::new();
+    let mut loaded = LoadedLibraries::default();
+    // Keep any vendored in-folder `nux.toml` library directories excluded from
+    // local Experience scanning even when `--lib` overrides that prefix.
+    for raw in config_dirs {
+        if let Ok(canon) = fs::canonicalize(&raw)
+            && canon != canon_folder
+            && canon.starts_with(&canon_folder)
+            && !loaded.excluded_dirs.contains(&canon)
+        {
+            loaded.excluded_dirs.push(canon);
+        }
+    }
+    let mut refused = Vec::new();
+    for (prefix, dir) in dirs {
+        let shown = lossy(dir.as_os_str());
+        let meta = match fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                refused.push(Said::about(
+                    &said::NOT_FOUND,
+                    shown.clone(),
+                    format!("library `{prefix}` directory `{shown}` does not exist"),
+                ));
+                continue;
+            }
+            Err(error) => {
+                refused.push(unreadable(shown, &error.to_string()));
+                continue;
+            }
+            Ok(meta) => meta,
+        };
+        if meta.file_type().is_symlink() {
+            refused.push(Said::about(
+                &said::UNREADABLE,
+                shown.clone(),
+                format!("library `{prefix}` directory `{shown}` must not be a symbolic link"),
+            ));
+            continue;
+        }
+        if !meta.file_type().is_dir() {
+            refused.push(Said::about(
+                &said::NOT_FOLDER,
+                shown.clone(),
+                format!("library `{prefix}` path `{shown}` is a file, not a folder"),
+            ));
+            continue;
+        }
+        let canon_dir = match fs::canonicalize(&dir) {
+            Ok(path) => path,
+            Err(error) => {
+                refused.push(unreadable(shown, &error.to_string()));
+                continue;
+            }
+        };
+        if canon_folder.starts_with(&canon_dir) {
+            refused.push(Said::about(
+                &said::BAD_VALUE,
+                shown.clone(),
+                format!("library `{prefix}` directory `{shown}` must not be or contain the Experience folder"),
+            ));
+            continue;
+        }
+        if let Some((other_prefix, _)) = canonical_roots
+            .iter()
+            .find(|(_, other)| canon_dir.starts_with(other) || other.starts_with(&canon_dir))
+        {
+            refused.push(Said::about(
+                &said::BAD_VALUE,
+                shown.clone(),
+                format!("library `{prefix}` directory `{shown}` overlaps library `{other_prefix}`"),
+            ));
+            continue;
+        }
+        if canon_dir.starts_with(&canon_folder) {
+            loaded.excluded_dirs.push(canon_dir.clone());
+        }
+        canonical_roots.push((prefix.clone(), canon_dir));
+        loaded.prefixes.push(prefix.clone());
+
+        let mut found = Vec::new();
+        walk_library(&dir, &mut Vec::new(), &mut found, &mut refused);
+        for parts in found {
+            match read(&dir, &parts) {
+                Ok((rel_path, text)) => {
+                    let stem = rel_path.strip_suffix(SOURCE).unwrap_or(&rel_path);
+                    loaded.modules.push((format!("{prefix}/{stem}"), text));
+                }
+                Err(said) => refused.push(said),
+            }
+        }
+    }
+    if !refused.is_empty() {
+        refused.sort_by(|a, b| a.path().cmp(b.path()));
+        return Err(refused);
+    }
+    loaded.modules.sort();
+    Ok(loaded)
+}
+
+/// Walks an external library directory recursively without following symlinks,
+/// collecting `.pr` files only.
+fn walk_library(folder: &Path, inside: &mut Found, found: &mut Vec<Found>, refused: &mut Vec<Said>) {
+    let at: PathBuf = inside.iter().fold(folder.to_path_buf(), |path, part| path.join(part));
+    let entries = match fs::read_dir(&at) {
+        Ok(entries) => entries,
+        Err(error) => {
+            refused.push(unreadable(named(folder, inside), &error.to_string()));
+            return;
+        }
+    };
+    let mut entries: Vec<_> = match entries.collect::<Result<Vec<_>, _>>() {
+        Ok(entries) => entries,
+        Err(error) => {
+            refused.push(unreadable(named(folder, inside), &error.to_string()));
+            return;
+        }
+    };
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        inside.push(entry.file_name());
+        match entry.file_type() {
+            Err(error) => refused.push(unreadable(joined(inside), &error.to_string())),
+            Ok(kind) if kind.is_symlink() => {}
+            Ok(kind) if kind.is_dir() => walk_library(folder, inside, found, refused),
+            Ok(kind) if entry.file_name().as_encoded_bytes().ends_with(SOURCE.as_bytes()) => {
+                if kind.is_file() {
+                    found.push(inside.clone());
+                } else {
+                    refused.push(unreadable(joined(inside), "it is not a file"));
+                }
+            }
+            Ok(_) => {}
+        }
+        inside.pop();
+    }
+}
+
+/// What the arguments of `check` ask for.
+struct Asked {
+    folder: PathBuf,
+    json: bool,
+    root: Option<String>,
+    libs: Vec<(String, PathBuf)>,
+    platform: Option<TargetPlatform>,
+}
+
+pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
+    run_with_runner(args, out, &nux_standalone_harness::StandaloneTestRunner)
+}
+
+pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &dyn TestRunner) -> i32 {
+    if asks_help(args) {
+        usage(out);
+        return CLEAN;
+    }
+    let asked = match asked(args) {
+        Ok(asked) => asked,
+        Err(said) => return said::say(out, json_asked(args), &[said]),
+    };
+    if let Err(said) = ensure_folder(&asked.folder) {
+        return said::say(out, asked.json, &[said]);
+    }
+    let config = match crate::manifest_config::load_project_config(&asked.folder) {
+        Ok(cfg) => cfg,
+        Err(said) => return said::say(out, asked.json, &[said]),
+    };
+    let app_profile = config.as_ref().is_some_and(|c| c.profile == CompileProfile::App);
+    if app_profile && asked.platform == Some(TargetPlatform::Nuxie) {
+        return said::say(
+            out,
+            asked.json,
+            &[Said::about_line(
+                &said::BAD_VALUE,
+                "`--platform nuxie` cannot be combined with `[experience].profile = \"app\"` in `nux.toml`".to_owned(),
+            )],
+        );
+    }
+    let libraries = match load_external_libraries(&asked.folder, config.as_ref(), &asked.libs) {
+        Ok(libraries) => libraries,
+        Err(said) => return said::say(out, asked.json, &said),
+    };
+    let loaded = match load_excluding(&asked.folder, &libraries.excluded_dirs) {
+        Ok(loaded) => loaded,
+        Err(said) => return said::say(out, asked.json, &said),
+    };
+    let standalone = app_profile
+        || asked
+            .platform
+            .or_else(|| config.as_ref().and_then(|c| c.platform))
+            .unwrap_or(TargetPlatform::Nuxie)
+            == TargetPlatform::Standalone;
+    let host_modules: Vec<String> = config
+        .as_ref()
+        .map(|c| c.modules.keys().cloned().collect())
+        .unwrap_or_default();
+    let root_name = asked
+        .root
+        .or_else(|| config.and_then(|c| c.root))
+        .unwrap_or_else(|| ROOT.to_string());
+    let checked = compiled_with_libraries_and_runner(
+        loaded,
+        libraries,
+        &asked.folder,
+        &root_name,
+        standalone,
+        app_profile,
+        &host_modules,
+        asked.json,
+        runner,
+    );
+    let (written, code) = said_of(&checked, asked.json);
+    let _ = out.write_all(written.as_bytes());
+    code
+}
+
+/// What `check` writes of what it found, as JSON or as text, and its exit
+/// code: the text of a refused or failing check ends with [`STUCK`].
+fn said_of(checked: &Checked, json: bool) -> (String, i32) {
+    let written = match (json, checked.passed()) {
+        (true, _) => checked.json(),
+        (false, true) => checked.text(),
+        (false, false) => format!("{}{STUCK}", checked.text()),
+    };
+    (written, if checked.passed() { CLEAN } else { REFUSED })
+}
+
+/// What a check of a folder found: the files it read, each as its path in
+/// the folder and its text, and what the compiler and the tests said.
+pub(crate) struct Checked {
+    files: Vec<(String, String)>,
+    library_files: Vec<(String, String)>,
+    outcome: Outcome,
+}
+
+/// What the compiler said, and when it compiled the program, what its
+/// tests found and what the compiler warns about, which fails nothing.
+enum Outcome {
+    Refused(Refused),
+    Tested(Vec<Tested>, Warnings, Vec<MediaSummaryRow>),
+}
+
+/// A line of a file the check points at: a refusal's, a compiler fault's
+/// or a failing step's, by the file's path in the folder (a shipped
+/// library's by the path a `use` names) and the line, counted from 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pointed {
+    pub(crate) file: String,
+    pub(crate) line: u32,
+}
+
+impl Checked {
+    /// Whether the program compiles and every test passes.
+    pub(crate) fn passed(&self) -> bool {
+        match &self.outcome {
+            Outcome::Refused(_) => false,
+            Outcome::Tested(tested, _, _) => primer_folder::passed(tested),
+        }
+    }
+
+    /// The text form: the compiler's, or what the tests found.
+    pub(crate) fn text(&self) -> String {
+        match &self.outcome {
+            Outcome::Refused(refused) => refused.text(&self.handed_with_libraries()),
+            Outcome::Tested(tested, warnings, media) => tested::text(&self.handed(), tested, warnings, media),
+        }
+    }
+
+    /// The JSON form: the compiler's, or what the tests found.
+    pub(crate) fn json(&self) -> String {
+        match &self.outcome {
+            Outcome::Refused(refused) => format!("{}\n", refused.json()),
+            Outcome::Tested(tested, warnings, media) => tested::json(tested, warnings, media),
+        }
+    }
+
+    /// The lines the check points at, in the order it says them, each
+    /// once: every refusal's and compiler fault's, or every failing step's.
+    /// None when the check is clean.
+    pub(crate) fn pointed(&self) -> Vec<Pointed> {
+        let found: Vec<Pointed> = match &self.outcome {
+            Outcome::Refused(refused) => {
+                let refusals = refused.refusals.iter().map(|refusal| self.pointed_at(&refusal.file, refusal.at.start.line));
+                let faults = refused.faults.iter().filter_map(|fault| fault.place.as_ref()).map(|spot| self.pointed_at(&spot.file, spot.at.start.line));
+                refusals.chain(faults).collect()
+            }
+            Outcome::Tested(tested, _, _) => tested::failures(tested).map(|at| Pointed { file: at.file.clone(), line: at.line }).collect(),
+        };
+        let mut pointed: Vec<Pointed> = Vec::new();
+        for one in found {
+            if !pointed.contains(&one) {
+                pointed.push(one);
+            }
+        }
+        pointed
+    }
+
+    /// The text of the file at `path` in the folder, if the check read it.
+    pub(crate) fn file(&self, path: &str) -> Option<&str> {
+        self.files.iter().find(|(found, _)| found == path).map(|(_, text)| text.as_str())
+    }
+
+    /// A line the compiler points at, in a file it names without `.pr`:
+    /// named by its path in the folder when the check read it, or as the
+    /// compiler names it (a shipped library).
+    fn pointed_at(&self, file: &str, line: u32) -> Pointed {
+        let in_folder = format!("{file}{SOURCE}");
+        let file = if self.file(&in_folder).is_some() { in_folder } else { file.to_string() };
+        Pointed { file, line }
+    }
+
+    fn handed(&self) -> Vec<(&str, &str)> {
+        self.files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect()
+    }
+
+    fn handed_with_libraries(&self) -> Vec<(&str, &str)> {
+        self.files
+            .iter()
+            .chain(self.library_files.iter())
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect()
+    }
+}
+
+/// Checks the folder at `folder` with the root `root_name`: reads its
+/// files, compiles them, and runs their tests when they compile. What the
+/// command refuses about the folder is given instead.
+#[allow(dead_code)]
+pub(crate) fn checked(folder: &Path, root_name: &str) -> Result<Checked, Vec<Said>> {
+    ensure_folder(folder).map_err(|said| vec![said])?;
+    let config = crate::manifest_config::load_project_config(folder).map_err(|said| vec![said])?;
+    let libraries = load_external_libraries(folder, config.as_ref(), &[])?;
+    let loaded = load_excluding(folder, &libraries.excluded_dirs)?;
+    let app_profile = config.as_ref().is_some_and(|c| c.profile == CompileProfile::App);
+    let standalone = app_profile
+        || config.as_ref().and_then(|c| c.platform) == Some(TargetPlatform::Standalone);
+    let host_modules: Vec<String> = config
+        .as_ref()
+        .map(|c| c.modules.keys().cloned().collect())
+        .unwrap_or_default();
+    Ok(compiled_with_libraries(
+        loaded,
+        libraries,
+        folder,
+        root_name,
+        standalone,
+        app_profile,
+        &host_modules,
+        false,
+    ))
+}
+
+/// Compiles the files of `loaded`, read from `folder` by [`load`], with
+/// its other files beside them and the root `root_name`, and runs their
+/// tests when they compile.
+#[allow(dead_code)]
+pub(crate) fn compiled(loaded: Loaded, folder: &Path, root_name: &str) -> Checked {
+    compiled_with_libraries(loaded, LoadedLibraries::default(), folder, root_name, false, false, &[], false)
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn compiled_with_libraries(
+    loaded: Loaded,
+    libraries: LoadedLibraries,
+    folder: &Path,
+    root_name: &str,
+    standalone: bool,
+    app_profile: bool,
+    host_modules: &[String],
+    collect_properties: bool,
+) -> Checked {
+    compiled_with_libraries_and_runner(
+        loaded,
+        libraries,
+        folder,
+        root_name,
+        standalone,
+        app_profile,
+        host_modules,
+        collect_properties,
+        &nux_standalone_harness::StandaloneTestRunner,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compiled_with_libraries_and_runner(
+    loaded: Loaded,
+    libraries: LoadedLibraries,
+    folder: &Path,
+    root_name: &str,
+    standalone: bool,
+    app_profile: bool,
+    host_modules: &[String],
+    collect_properties: bool,
+    runner: &dyn TestRunner,
+) -> Checked {
+    let Loaded { files, assets } = loaded;
+    let handed: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    let rows: Vec<Asset<'_>> = assets.iter().map(|(path, kind, bytes)| Asset { path: path.as_str(), kind: *kind, bytes: *bytes }).collect();
+    let drawings = crate::symbols::symbol_drawings();
+    let lib_prefixes: Vec<&str> = libraries.prefixes.iter().map(String::as_str).collect();
+    let lib_modules: Vec<(&str, &str)> = libraries.modules.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    let module_tags: Vec<&str> = host_modules.iter().map(String::as_str).collect();
+    let external = ExternalPackages { prefixes: &lib_prefixes, modules: &lib_modules };
+    let outcome = match primer_folder::compile_with_options(
+        &Folder { root: root_name, header: HEADER, files: &handed, assets: &rows, drawings: &drawings },
+        CompileOptions {
+            media: &[],
+            packages: external,
+            standalone,
+            app_profile,
+            host_modules: &module_tags,
+        },
+    ) {
+        Compiled::Built(built) => {
+            if let Some(refused) = validate_model3d_assets(folder, &built) {
+                Outcome::Refused(refused)
+            } else {
+                let tested = if collect_properties {
+                    primer_folder::test_with_properties_and_runner(&built, &handed, &label(folder), runner)
+                } else {
+                    primer_folder::test_with_runner(&built, &handed, &label(folder), runner)
+                };
+                Outcome::Tested(tested, built.warnings, built.media_summary)
+            }
+        }
+        Compiled::Refused(refused) => Outcome::Refused(refused),
+    };
+    Checked { files, library_files: libraries.modules, outcome }
+}
+
+/// Validates every referenced `.glb` 3D model in `built` (both shipped views
+/// and recording artboards) using the full `nux_model3d::read` parser so
+/// structurally valid `.glb` containers with corrupt glTF JSON, accessors, or
+/// buffers fail `nux check` immediately.
+fn validate_model3d_assets(folder: &Path, built: &primer_folder::Built) -> Option<Refused> {
+    use primer_compile::refusals::{Refusal, Stage};
+    use primer_compile::syntax::{Pos, Span};
+    use primer_folder::SceneAsset;
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut refusals = Vec::new();
+    let all_assets = built
+        .scene_assets
+        .iter()
+        .chain(built.recordings.iter().flat_map(|rec| rec.artboard.scene.assets.iter()));
+    for asset in all_assets {
+        let SceneAsset::Model3d { path } = asset else {
+            continue;
+        };
+        if !seen.insert(path.as_str()) {
+            continue;
+        }
+        let disk_path = folder.join(path);
+        let error = match fs::read(&disk_path) {
+            Ok(bytes) => primer_folder::validate_model3d_asset(&bytes).err(),
+            Err(err) => Some(err.to_string()),
+        };
+        if let Some(err) = error {
+            refusals.push(Refusal {
+                id: "asset.kind",
+                file: path.clone(),
+                at: Span::new(Pos::new(1, 1), Pos::new(1, 1)),
+                message: format!("3D model `{path}` failed to parse as glTF 2.0: {err}"),
+                write: None,
+                fix: "Provide a valid binary glTF 2.0 (`.glb`) file.".to_owned(),
+                also: Vec::new(),
+                repeats: 0,
+                written: None,
+                path: Vec::new(),
+                ways: 1,
+            });
+        }
+    }
+    (!refusals.is_empty()).then_some(Refused {
+        refusals,
+        faults: Vec::new(),
+        more: 0,
+        stage: Stage::Checking,
+        ran_out: false,
+    })
+}
+
+/// What names the Experience in a failing test's text: the folder's own
+/// name, or the folder as it was named when it has none of its own
+/// (`.`, or a name that cannot be resolved).
+pub(crate) fn label(folder: &Path) -> String {
+    let own = |path: &Path| path.file_name().map(lossy);
+    own(folder).or_else(|| fs::canonicalize(folder).ok().and_then(|path| own(&path))).unwrap_or_else(|| lossy(folder.as_os_str()))
+}
+
+/// The arguments of `check`: one folder, `--json`, `--root <name>`,
+/// repeatable `--lib <pkg>=<dir>`, and `--standalone` / `--platform`, in any order.
+fn asked(args: &[OsString]) -> Result<Asked, Said> {
+    let (mut folder, mut json, mut root): (Option<PathBuf>, bool, Option<String>) = (None, false, None);
+    let mut libs: Vec<(String, PathBuf)> = Vec::new();
+    let mut standalone_flag = false;
+    let mut platform_flag: Option<TargetPlatform> = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == JSON {
+            if json {
+                return Err(twice(JSON));
+            }
+            json = true;
+        } else if arg == STANDALONE_FLAG {
+            if standalone_flag {
+                return Err(twice(STANDALONE_FLAG));
+            }
+            standalone_flag = true;
+        } else if arg == PLATFORM_FLAG {
+            if platform_flag.is_some() {
+                return Err(twice(PLATFORM_FLAG));
+            }
+            match rest.next().filter(|value| !is_flag(value)) {
+                Some(value) => platform_flag = Some(parse_platform_arg(&lossy(value))?),
+                None => {
+                    return Err(Said::about_line(
+                        &said::NO_VALUE,
+                        format!("`{PLATFORM_FLAG}` has no platform (`standalone` or `nuxie`) after it"),
+                    ));
+                }
+            }
+        } else if arg == ROOT_FLAG {
+            if root.is_some() {
+                return Err(twice(ROOT_FLAG));
+            }
+            match rest.next().filter(|name| !is_flag(name)) {
+                Some(name) => root = Some(lossy(name)),
+                None => {
+                    return Err(Said::about_line(&said::NO_VALUE, format!("`{ROOT_FLAG}` has no name after it")));
+                }
+            }
+        } else if arg == LIB_FLAG {
+            match rest.next().filter(|value| !is_flag(value)) {
+                Some(value) => {
+                    let (prefix, dir) = parse_lib_arg(&lossy(value))?;
+                    if libs.iter().any(|(existing, _)| existing == &prefix) {
+                        return Err(Said::about_line(
+                            &said::FLAG_TWICE,
+                            format!("`{LIB_FLAG}` is given twice for library `{prefix}`"),
+                        ));
+                    }
+                    libs.push((prefix, dir));
+                }
+                None => {
+                    return Err(Said::about_line(&said::NO_VALUE, format!("`{LIB_FLAG}` has no `<pkg>=<dir>` after it")));
+                }
+            }
+        } else if is_flag(arg) {
+            return Err(Said::about_line(&said::UNKNOWN_FLAG, format!("`{}` is not a flag of `nux check`", lossy(arg))));
+        } else if let Some(first) = &folder {
+            let message = format!("`{}` is named after the folder `{}`", lossy(arg), lossy(first.as_os_str()));
+            return Err(Said::about_line(&said::EXTRA_ARGUMENT, message));
+        } else {
+            folder = Some(PathBuf::from(arg));
+        }
+    }
+    let platform = resolve_cli_platform(standalone_flag, platform_flag)?;
+    let Some(folder) = folder else {
+        return Err(Said::about_line(&said::NO_FOLDER, "no folder is named".to_string()));
+    };
+    Ok(Asked { folder, json, root, libs, platform })
+}
+
+/// Whether an argument is written as a flag: it starts with `-` and is
+/// more than `-`.
+pub(crate) fn is_flag(arg: &OsString) -> bool {
+    let text = arg.to_string_lossy();
+    text.starts_with('-') && text.len() > 1
+}
+
+pub(crate) fn twice(flag: &str) -> Said {
+    Said::about_line(&said::FLAG_TWICE, format!("`{flag}` is given twice"))
+}
+
+/// A file found under the folder: its path inside it, part by part.
+type Found = Vec<OsString>;
+
+/// What [`load`] reads of a folder: its `.pr` files, each as its path
+/// inside the folder and its text, in the order of the paths; and every
+/// other file, each as its path, its kind and its size in bytes
+/// ([`listed`]), in the order of the paths.
+pub(crate) struct Loaded {
+    pub(crate) files: Vec<(String, String)>,
+    pub(crate) assets: Vec<(String, AssetKind, u64)>,
+}
+
+/// The files under `folder` ([`Loaded`]); or what the command refuses
+/// about the folder and what is under it, every such path in that order.
+pub(crate) fn load(folder: &Path) -> Result<Loaded, Vec<Said>> {
+    load_excluding(folder, &[])
+}
+
+/// Validates that `folder` exists and is a readable directory before reading
+/// optional files inside it (such as `nux.toml`), so passing a regular file
+/// reports `command.not_folder` rather than `ENOTDIR` (`command.unreadable`).
+pub(crate) fn ensure_folder(folder: &Path) -> Result<(), Said> {
+    let shown = lossy(folder.as_os_str());
+    match fs::metadata(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(Said::about(&said::NOT_FOUND, shown.clone(), format!("nothing is at `{shown}`")))
+        }
+        Err(error) => Err(unreadable(shown, &error.to_string())),
+        Ok(metadata) if !metadata.is_dir() => {
+            Err(Said::about(&said::NOT_FOLDER, shown.clone(), format!("`{shown}` is a file, not a folder")))
+        }
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Like [`load`], skipping any subdirectory whose canonical path appears in
+/// `excluded_dirs` (used so vendored external libraries inside the Experience
+/// folder are loaded strictly as external library modules, not local files).
+pub(crate) fn load_excluding(folder: &Path, excluded_dirs: &[PathBuf]) -> Result<Loaded, Vec<Said>> {
+    ensure_folder(folder).map_err(|said| vec![said])?;
+    let shown = lossy(folder.as_os_str());
+    let mut found = Vec::new();
+    let mut others = Vec::new();
+    let mut refused = Vec::new();
+    walk(folder, &mut Vec::new(), excluded_dirs, &mut found, &mut others, &mut refused);
+    let mut files = Vec::new();
+    for parts in found {
+        match read(folder, &parts) {
+            Ok(file) => files.push(file),
+            Err(said) => refused.push(said),
+        }
+    }
+    if !refused.is_empty() {
+        refused.sort_by(|a, b| a.path().cmp(b.path()));
+        return Err(refused);
+    }
+    if !files.iter().any(|(path, _)| path.ends_with(SOURCE)) {
+        return Err(vec![Said::about(&said::NO_FILES, shown.clone(), format!("no `.pr` file is in `{shown}` or the folders under it"))]);
+    }
+    files.sort();
+    let mut assets: Vec<(String, AssetKind, u64)> = others.iter().filter_map(|parts| listed(folder, parts)).collect();
+    assets.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Loaded { files, assets })
+}
+
+/// Finds every file in the folder at `inside` under `folder`, and in the
+/// folders under it: each `.pr` file in `found`, and every other file in
+/// `others`. A symbolic link is passed over; a folder or a `.pr` file
+/// that cannot be read, or a `.pr` that is not a file, is refused.
+fn walk(
+    folder: &Path,
+    inside: &mut Found,
+    excluded_dirs: &[PathBuf],
+    found: &mut Vec<Found>,
+    others: &mut Vec<Found>,
+    refused: &mut Vec<Said>,
+) {
+    let at: PathBuf = inside.iter().fold(folder.to_path_buf(), |path, part| path.join(part));
+    if !inside.is_empty()
+        && !excluded_dirs.is_empty()
+        && fs::canonicalize(&at).is_ok_and(|canon| excluded_dirs.iter().any(|ex| ex == &canon))
+    {
+        return;
+    }
+    let entries = match fs::read_dir(&at) {
+        Ok(entries) => entries,
+        Err(error) => {
+            refused.push(unreadable(named(folder, inside), &error.to_string()));
+            return;
+        }
+    };
+    let mut entries: Vec<_> = match entries.collect::<Result<Vec<_>, _>>() {
+        Ok(entries) => entries,
+        Err(error) => {
+            refused.push(unreadable(named(folder, inside), &error.to_string()));
+            return;
+        }
+    };
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        inside.push(entry.file_name());
+        match entry.file_type() {
+            Err(error) => refused.push(unreadable(joined(inside), &error.to_string())),
+            Ok(kind) if kind.is_symlink() => {}
+            Ok(kind) if kind.is_dir() => walk(folder, inside, excluded_dirs, found, others, refused),
+            Ok(kind) if is_source(&entry.file_name()) => {
+                if kind.is_file() {
+                    found.push(inside.clone());
+                } else {
+                    refused.push(unreadable(joined(inside), "it is not a file"));
+                }
+            }
+            Ok(kind) if kind.is_file() => others.push(inside.clone()),
+            Ok(_) => {}
+        }
+        inside.pop();
+    }
+}
+
+/// A file found under the folder that is not a `.pr` file, as the
+/// compiler takes it: its path inside the folder, its parts joined by `/`;
+/// its kind ([`asset_kind`]), from its name and, for a picture, its first
+/// [`HEADER_BYTES`], read only when its kind is told from them
+/// ([`reads_header`]); and its size in bytes. A file whose path is not
+/// UTF-8 is not listed: no program can name it. A picture whose header
+/// cannot be read is handed in with no header, and so is listed as
+/// another kind of file, as the phone's import would not take it.
+fn listed(folder: &Path, parts: &Found) -> Option<(String, AssetKind, u64)> {
+    let path: Option<Vec<&str>> = parts.iter().map(|part| part.to_str()).collect();
+    let path = path?.join("/");
+    let on_disk = parts.iter().fold(folder.to_path_buf(), |path, part| path.join(part));
+    let bytes = fs::metadata(&on_disk).map_or(0, |metadata| metadata.len());
+    let mut header = Vec::new();
+    let mut kind = AssetKind::Other;
+    if reads_header(&path) {
+        if let Ok(mut file) = fs::File::open(&on_disk) {
+            if std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, HEADER_BYTES), &mut header).is_ok() {
+                kind = asset_kind(&path, &header);
+                if kind == AssetKind::Other {
+                    if let Some(offset) = video_tail_offset(&path, &header) {
+                        if offset < bytes && std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset)).is_ok() {
+                            let mut tail = Vec::new();
+                            if std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, HEADER_BYTES), &mut tail).is_ok() {
+                                kind = asset_kind_from_offset(&path, &tail);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        kind = asset_kind(&path, &[]);
+    }
+    Some((path, kind, bytes))
+}
+
+/// Whether a name ends `.pr`, `.luau`, or `.wgsl`.
+fn is_source(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    bytes.ends_with(SOURCE.as_bytes())
+        || bytes.ends_with(SCRIPT.as_bytes())
+        || bytes.ends_with(SHADER.as_bytes())
+}
+
+/// A file found, as the compiler takes it: its path inside the folder,
+/// its parts joined by `/`, and its text.
+fn read(folder: &Path, parts: &Found) -> Result<(String, String), Said> {
+    let shown = joined(parts);
+    let path: Option<Vec<&str>> = parts.iter().map(|part| part.to_str()).collect();
+    let Some(path) = path else {
+        return Err(Said::about(&said::NOT_TEXT, shown, "its path is not UTF-8".to_string()));
+    };
+    let on_disk = parts.iter().fold(folder.to_path_buf(), |path, part| path.join(part));
+    let bytes = fs::read(on_disk).map_err(|error| unreadable(shown.clone(), &error.to_string()))?;
+    let text = String::from_utf8(bytes).map_err(|_| Said::about(&said::NOT_TEXT, shown.clone(), format!("`{shown}` is not UTF-8 text")))?;
+    Ok((path.join("/"), text))
+}
+
+/// A path inside the folder, its parts joined by `/`, any part that is
+/// not UTF-8 shown with replacement characters.
+fn joined(parts: &[OsString]) -> String {
+    parts.iter().map(|part| lossy(part)).collect::<Vec<_>>().join("/")
+}
+
+/// A folder found under the folder by its path inside it, or the folder
+/// itself as it was named.
+fn named(folder: &Path, inside: &[OsString]) -> String {
+    if inside.is_empty() { lossy(folder.as_os_str()) } else { joined(inside) }
+}
+
+pub(crate) fn unreadable(path: String, why: &str) -> Said {
+    let message = format!("`{path}` cannot be read: {why}");
+    Said::about(&said::UNREADABLE, path, message)
+}
+
+/// What `nux check` says of a program that compiles with a warning, built
+/// by hand, as no kind of warning is in the compiler's table yet: the
+/// warning in both forms, the count line, and that it passes.
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+    use primer_compile::refusals::{Edit, Place};
+    use primer_compile::syntax::{Pos, Span};
+    use primer_compile::warnings::Warning;
+
+    use super::*;
+
+    const MAIN: &str = "component App\n  state plan = \"monthly\"\n";
+
+    fn span(line: u32, column: u32, end: u32) -> Span {
+        Span::new(Pos::new(line, column), Pos::new(line, end))
+    }
+
+    fn warning() -> Warning {
+        Warning {
+            id: "example.made_up",
+            file: "main".to_string(),
+            at: span(2, 9, 13),
+            message: "`plan` is not saved.".to_string(),
+            write: Some(Edit { at: span(2, 25, 25), text: "  persist".to_string() }),
+            fix: "Write `persist` last on `state plan`.".to_string(),
+            also: vec![Place { file: "main".to_string(), at: span(1, 11, 14), note: "`App` holds it".to_string() }],
+        }
+    }
+
+    fn checked(warnings: Warnings) -> Checked {
+        let saves = Tested { name: "saves".to_string(), kind: "component", file: "main.test.pr".to_string(), failure: None, needs_screen: Vec::new(), properties: Vec::new() };
+        Checked { files: vec![("main.pr".to_string(), MAIN.to_string())], library_files: Vec::new(), outcome: Outcome::Tested(vec![saves], warnings, Vec::new()) }
+    }
+
+    #[test]
+    fn a_warning_is_printed_and_fails_nothing() {
+        let checked = checked(Warnings { warnings: vec![warning()], more: 0 });
+        assert!(checked.passed());
+        let (text, code) = said_of(&checked, false);
+        assert_eq!(code, CLEAN);
+        assert_eq!(
+            text,
+            "\
+main.pr:2:9 warning example.made_up
+  2 |   state plan = \"monthly\"
+    |         ^^^^
+  `plan` is not saved.
+  write: state plan = \"monthly\"  persist
+  fix: Write `persist` last on `state plan`.
+  main.pr:1:11 `App` holds it
+
+1 file read; the program compiles, and its 1 test passes. 1 warning, which fails nothing: read it above.
+"
+        );
+        let (json, code) = said_of(&checked, true);
+        assert_eq!(code, CLEAN);
+        assert_eq!(
+            json,
+            "{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],\"warnings\":[{\"id\":\"example.made_up\",\"file\":\"main\",\"start\":{\"line\":2,\"column\":9},\"end\":{\"line\":2,\"column\":13},\"message\":\"`plan` is not saved.\",\"write\":{\"start\":{\"line\":2,\"column\":25},\"end\":{\"line\":2,\"column\":25},\"text\":\"  persist\"},\"fix\":\"Write `persist` last on `state plan`.\",\"also\":[{\"file\":\"main\",\"start\":{\"line\":1,\"column\":11},\"end\":{\"line\":1,\"column\":14},\"note\":\"`App` holds it\"}],\"rule\":null}],\"more_warnings\":0,\"tests\":[{\"name\":\"saves\",\"kind\":\"component\",\"failure\":null}]}\n"
+        );
+    }
+
+    /// The count line says how many were found: several, and past the
+    /// cap, how many of them are shown.
+    #[test]
+    fn the_count_line_counts_every_warning_found() {
+        let count = |listed: usize, more: usize| {
+            let (text, _) = said_of(&checked(Warnings { warnings: vec![warning(); listed], more }), false);
+            text.lines().last().unwrap().to_string()
+        };
+        assert_eq!(count(2, 0), "1 file read; the program compiles, and its 1 test passes. 2 warnings, which fail nothing: read them above.");
+        assert_eq!(count(20, 5), "1 file read; the program compiles, and its 1 test passes. 25 warnings, 20 shown above. They fail nothing.");
+    }
+
+    /// With no warning, the text form is the count line alone, as it was
+    /// before there were warnings, and the JSON form lists none.
+    #[test]
+    fn with_no_warning_the_text_is_the_count_alone() {
+        let checked = checked(Warnings::default());
+        assert_eq!(said_of(&checked, false), ("1 file read; the program compiles, and its 1 test passes.\n".to_string(), CLEAN));
+        assert!(said_of(&checked, true).0.contains(",\"faults\":[],\"warnings\":[],\"more_warnings\":0,\"tests\":["));
+    }
+}

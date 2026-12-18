@@ -1,0 +1,13 @@
+== 436 enum-bare-value (main.pr)
+
+main.pr:27:59 value.unquoted
+  27 |   state plan: enum<"annual", "monthly", "annual_offer"> = annual  persist
+     |                                                           ^^^^^^
+  `annual` is no name here: a value of an `enum<"annual", "monthly", "annual_offer">` is quoted text, `"annual"`
+  write: state plan: enum<"annual", "monthly", "annual_offer"> = "annual"  persist
+  fix: Write `"annual"`.
+
+value.unquoted: A word a place takes as text is written in quotes, `"annual"`, in a value, an attribute, a style, a rule, a test and a failure's code: a bare word is a name. So is a look's unit or function, `"100%"`, `"1.5rem"`, and a token's `"light-dark(#fff, #000)"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain value.unquoted` shows a program refused with that id and the same program corrected.

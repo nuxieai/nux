@@ -1,0 +1,61 @@
+== 456 attribute-not-member (main.pr)
+
+main.pr:146:195 enum.not_member
+  146 |         Paywall(headline=headline_text, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation="modal" swipe="close"
+      |                                                                                                                                                                                                   ^^^^^^^
+  `presentation` is one of "push", "sheet", "cover", "fade", "none" and "move", and `"modal"` is not one of them
+  fix: Write one of them, such as `presentation="push"`.
+
+main.test.pr:10:15 test.unknown_id
+  10 |   expect text "title" == "Ten quiet minutes,\nevery day."
+     |               ^^^^^^^
+  no component a route of the root presents has an element with `id="title"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="title"`.
+
+main.test.pr:74:18 test.unknown_id
+  74 |   expect missing "error"
+     |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="error"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="error"`.
+
+main.test.pr:78:14 test.unknown_id
+  78 |   expect has "error"
+     |              ^^^^^^^
+  no component a route of the root presents has an element with `id="error"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="error"`.
+
+main.test.pr:102:18 test.unknown_id
+  102 |   expect missing "terms"
+      |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+main.test.pr:103:7 test.unknown_id
+  103 |   tap "details"
+      |       ^^^^^^^^^
+  no component a route of the root presents has an element with `id="details"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="details"`.
+
+main.test.pr:104:14 test.unknown_id
+  104 |   expect has "terms"
+      |              ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+main.test.pr:105:7 test.unknown_id
+  105 |   tap "details"
+      |       ^^^^^^^^^
+  no component a route of the root presents has an element with `id="details"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="details"`.
+
+main.test.pr:106:18 test.unknown_id
+  106 |   expect missing "terms"
+      |                  ^^^^^^^
+  no component a route of the root presents has an element with `id="terms"`
+  fix: Name an `id` an element of a component the root presents has, or give the element meant `id="terms"`.
+
+enum.not_member: A value of an `enum<…>` is one of its values, quoted and written exactly as listed; an attribute or a style property that takes words, such as `presentation=` or `align-items=`, takes one of its own, and a color names a token of the `theme`.
+test.unknown_id: A test's `tap`, `expect text`, `expect has` and `expect missing` name an `id` given to an element of a component a row of the stack shows.
+
+9 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain enum.not_member` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

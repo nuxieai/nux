@@ -1,0 +1,3 @@
+component Big
+  view
+    column width=200 height=100 background-color="#151c1f" id="face"

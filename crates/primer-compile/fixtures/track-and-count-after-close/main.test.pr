@@ -1,0 +1,24 @@
+test "closing it is recorded"
+  event app_opened
+  expect route offer
+  tap "close"
+  expect sent track name="offer_closed"
+  expect ended
+
+test "not again in the seven days after she closed it"
+  event app_opened
+  tap "close"
+  event app_opened
+  expect route none
+
+test "with no connection, a close counts for seven days on her phone's clock"
+  offline
+  event app_opened
+  expect route offer
+  tap "close"
+  clock +6d
+  event app_opened
+  expect route none
+  clock +1d
+  event app_opened
+  expect route offer

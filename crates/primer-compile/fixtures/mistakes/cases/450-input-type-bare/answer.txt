@@ -1,0 +1,13 @@
+== 450 input-type-bare (done.pr)
+
+done.pr:13:69 value.unquoted
+  13 |       input id="email" value=address change=keep label="Email" type=email
+     |                                                                     ^^^^^
+  `type` takes quoted text, and `email` is written bare
+  write: input id="email" value=address change=keep label="Email" type="email"
+  fix: Write `type="email"`.
+
+value.unquoted: A word a place takes as text is written in quotes, `"annual"`, in a value, an attribute, a style, a rule, a test and a failure's code: a bare word is a name. So is a look's unit or function, `"100%"`, `"1.5rem"`, and a token's `"light-dark(#fff, #000)"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain value.unquoted` shows a program refused with that id and the same program corrected.

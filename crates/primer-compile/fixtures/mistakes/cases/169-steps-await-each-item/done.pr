@@ -1,0 +1,81 @@
+shape Item
+  id: string
+
+send server fetch_item(n: number): Item
+
+send server sync_all()
+  let item_1 = fetch_item(n=1)
+  let item_2 = fetch_item(n=2)
+  let item_3 = fetch_item(n=3)
+  let item_4 = fetch_item(n=4)
+  let item_5 = fetch_item(n=5)
+  let item_6 = fetch_item(n=6)
+  let item_7 = fetch_item(n=7)
+  let item_8 = fetch_item(n=8)
+  let item_9 = fetch_item(n=9)
+  let item_10 = fetch_item(n=10)
+  let item_11 = fetch_item(n=11)
+  let item_12 = fetch_item(n=12)
+  let item_13 = fetch_item(n=13)
+  let item_14 = fetch_item(n=14)
+  let item_15 = fetch_item(n=15)
+  let item_16 = fetch_item(n=16)
+  let item_17 = fetch_item(n=17)
+  let item_18 = fetch_item(n=18)
+  let item_19 = fetch_item(n=19)
+  let item_20 = fetch_item(n=20)
+  let item_21 = fetch_item(n=21)
+  let item_22 = fetch_item(n=22)
+  let item_23 = fetch_item(n=23)
+  let item_24 = fetch_item(n=24)
+  let item_25 = fetch_item(n=25)
+  let item_26 = fetch_item(n=26)
+  let item_27 = fetch_item(n=27)
+  let item_28 = fetch_item(n=28)
+  let item_29 = fetch_item(n=29)
+  let item_30 = fetch_item(n=30)
+  let item_31 = fetch_item(n=31)
+  let item_32 = fetch_item(n=32)
+  let item_33 = fetch_item(n=33)
+  let item_34 = fetch_item(n=34)
+  let item_35 = fetch_item(n=35)
+  let item_36 = fetch_item(n=36)
+  let item_37 = fetch_item(n=37)
+  let item_38 = fetch_item(n=38)
+  let item_39 = fetch_item(n=39)
+  let item_40 = fetch_item(n=40)
+  let item_41 = fetch_item(n=41)
+  let item_42 = fetch_item(n=42)
+  let item_43 = fetch_item(n=43)
+  let item_44 = fetch_item(n=44)
+  let item_45 = fetch_item(n=45)
+  let item_46 = fetch_item(n=46)
+  let item_47 = fetch_item(n=47)
+  let item_48 = fetch_item(n=48)
+  let item_49 = fetch_item(n=49)
+  let item_50 = fetch_item(n=50)
+  let item_51 = fetch_item(n=51)
+  let item_52 = fetch_item(n=52)
+  let item_53 = fetch_item(n=53)
+  let item_54 = fetch_item(n=54)
+  let item_55 = fetch_item(n=55)
+  let item_56 = fetch_item(n=56)
+  let item_57 = fetch_item(n=57)
+  let item_58 = fetch_item(n=58)
+  let item_59 = fetch_item(n=59)
+  let item_60 = fetch_item(n=60)
+  let item_61 = fetch_item(n=61)
+  let item_62 = fetch_item(n=62)
+  let item_63 = fetch_item(n=63)
+  let item_64 = fetch_item(n=64)
+  let item_65 = fetch_item(n=65)
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

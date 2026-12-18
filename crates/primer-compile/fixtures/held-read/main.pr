@@ -1,0 +1,41 @@
+use variant_of from "app"
+
+routes nav
+  offer "/"
+
+event client evening_opened()
+
+component Evening
+  resource headline: enum<"calm", "sleep"> = variant_of(name="headline")
+  state opened: enum<"calm", "sleep"> = "calm"
+  state followed = false
+
+  on evening_opened
+    begin
+
+  action begin
+    if headline == "sleep"
+      opened = "sleep"
+    nav = push(nav, path("offer"))
+
+  task late  when headline == "sleep" and opened == "calm" and here
+    change(follow)
+
+  action follow
+    followed = true
+
+  action done
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Offer(done=done)  presentation="cover"
+
+component Offer
+  props
+    done: action
+
+  view
+    column
+      button id="done" press=done
+        text "Done"

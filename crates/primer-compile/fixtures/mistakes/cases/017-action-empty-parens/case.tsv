@@ -1,0 +1,1 @@
+017	action-empty-parens	main	JavaScript, Swift	An action with nothing to receive declared with `()`.	compiles

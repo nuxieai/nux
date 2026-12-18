@@ -1,0 +1,12 @@
+== 001 braces-around-blocks (done.pr)
+
+done.pr:1:16 foreign.open_brace
+  1 | component Done {
+    |                ^
+  Nux has no `{`; a block is the lines indented beneath the line that opens it
+  fix: Remove the braces: indent the block's lines two spaces beneath its first line, and write a value that needs grouping in brackets, `(value)`.
+
+foreign.open_brace: Indentation is the only block syntax: a block is the lines indented two spaces beneath the line that opens it, and nothing closes it. A value that needs grouping is written in brackets.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.open_brace` shows a program refused with that id and the same program corrected.

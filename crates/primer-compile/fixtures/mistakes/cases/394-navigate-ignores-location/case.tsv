@@ -1,0 +1,1 @@
+394	navigate-ignores-location	main	React Navigation	An opened link that always shows the paywall, its action taking nothing, as a link handler ignores the URL it is given.	refused	navigate.action	51:5	51:11

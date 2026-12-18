@@ -1,0 +1,12 @@
+== 335 entry-read-by-a-task (main.pr)
+
+main.pr:96:21 entry.value
+  96 |   task remind  when kept != none
+     |                     ^^^^
+  a task's `when` and `key` are judged from what is saved, and an entry is not saved
+  fix: Keep what the condition needs in a state of its own, set where the entry is kept: `has_kept = true`, `kept_name = e.name`.
+
+entry.value: An entry is read by its `id`, `name` and `params`, and handed on as an `Entry`. It is not joined into text, saved or sent.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain entry.value` shows a program refused with that id and the same program corrected.

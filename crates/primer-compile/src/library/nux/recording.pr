@@ -1,0 +1,41 @@
+tag recording-device  host="recording"  layout="box"
+  take: take
+  look: option<enum<"3d", "flat", "none">>
+  shadow: option<enum<"contact", "soft">>
+  touches: option<enum<"soft", "dot", "none">>
+  translate-x: option<number>  keyable
+  translate-y: option<number>  keyable
+  translate-z: option<number>  keyable
+  rotate-x: option<number>  keyable
+  rotate-y: option<number>  keyable
+  rotate: option<number>  keyable
+  scale: option<number>  keyable
+  opacity: option<number>  keyable
+  time: option<time>  keyable
+
+tag recording-camera  host="recording"
+  yaw: option<number>  keyable
+  pitch: option<number>  keyable
+  roll: option<number>  keyable
+  pan-x: option<number>  keyable
+  pan-y: option<number>  keyable
+  zoom: option<number>  keyable
+  focal-length: option<number>  keyable
+  aperture: option<number>  keyable
+  focus: option<number>  keyable
+  target: option<element-id>  keyable
+  target-device: option<id>
+  target-framing: option<number>  keyable
+  target-strength: option<number>  keyable
+
+tag recording-audio  host="recording"
+  file: file
+  volume: option<number>  keyable
+  muted: option<boolean>  keyable
+  playback-rate: option<number>  keyable
+  current-time: option<time>  keyable
+
+tag recording-export  host="recording"
+  fps: option<number>
+  poster: option<time>
+  made-with-nuxie: option<boolean>

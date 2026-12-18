@@ -1,0 +1,12 @@
+== 018 async-action (main.pr)
+
+main.pr:61:3 foreign.async_keyword
+  61 |   async action buy
+     |   ^^^^^
+  Nux has no `async`; an action never waits, and the answer to a call lands in a `mutation`, whose `then` runs once it lands
+  fix: Leave out `async`.
+
+foreign.async_keyword: An action never waits: each line runs at once. A call's answer lands in a `mutation` of the root, `send bought = purchase(plan)`, and the mutation's `then` runs once it lands.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.async_keyword` shows a program refused with that id and the same program corrected.

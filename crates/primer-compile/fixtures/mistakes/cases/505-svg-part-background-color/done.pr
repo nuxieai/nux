@@ -1,0 +1,15 @@
+keyframes glow
+  0% background-color=#16a34a
+  100% background-color=#14532d
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      svg viewBox="0 0 24 24" width=24
+        circle cx=12 cy=12 r=4 fill=#16a34a animation="glow 1s infinite alternate"
+      button id="close" press=close
+        text "Start listening"

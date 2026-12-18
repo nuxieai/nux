@@ -1,0 +1,7 @@
+component Page
+  props
+    close: action
+
+  view
+    column
+      symbol "close" id="least" min-width=48 padding-left=4

@@ -1,0 +1,1 @@
+616	customer-write-named-args	main	JavaScript, Python	Saving the person's plan on her record by writing the attribute as a named argument, `update_customer(plan="annual")`, as a profile setter takes key-value pairs.	refused	call.arguments	97:5	97:35

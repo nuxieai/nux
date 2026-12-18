@@ -1,0 +1,1 @@
+286	nested-path-lacks-parameter	main	Vue, Angular	The offer is nested under a paywall whose path takes where it was opened from, and its own path is written alone, as a child route's path is relative to its parent's.	refused	routes.parent_parameter	11:11	11:19

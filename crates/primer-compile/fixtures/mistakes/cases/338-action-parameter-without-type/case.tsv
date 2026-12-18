@@ -1,0 +1,1 @@
+338	action-parameter-without-type	main	JavaScript, Python	The action a plan card calls takes the plan it was handed, its parameter written with no type as a JavaScript function's is.	refused	parameter.type_missing	58:17	58:23

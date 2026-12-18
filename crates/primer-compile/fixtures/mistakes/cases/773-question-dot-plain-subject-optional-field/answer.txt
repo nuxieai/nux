@@ -1,0 +1,13 @@
+== 773 question-dot-plain-subject-optional-field (main.pr)
+
+main.pr:58:9 option.question_dot
+  58 |     if (who?.plan == none or who.plan == some("free")) and not pro
+     |         ^^^^^^^^^
+  `?.` is not read, and `who` is never `none`: read its field with `.`
+  write: if (who.plan == none or who.plan == some("free")) and not pro
+  fix: Write `who.plan` in place of `who?.plan`: `who` is never `none`.
+
+option.question_dot: A field of an `option<T>` is read inside a `match`, in `case some(x)`, where `x` is the value it holds: `match who { case some(who) => who.plan, case none => "free" }`. `?.` is not read.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain option.question_dot` shows a program refused with that id and the same program corrected.

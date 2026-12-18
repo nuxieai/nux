@@ -1,0 +1,1 @@
+641	experiment-block	main	Nux	An `experiment "headline"` declaration written at the top of the file instead of `split=` and `holdout=` on `assigned(...)`.	refused	syntax.unknown_declaration	20:1	20:22

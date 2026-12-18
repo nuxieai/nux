@@ -1,0 +1,12 @@
+== 893 active-on-non-pressable-box (paywall.pr)
+
+paywall.pr:71:15 active.not_pressable
+  71 |           box class=Mark
+     |               ^^^^^^^^^^
+  this `box` cannot be pressed, so its `class=` cannot take a style with `:active`
+  fix: Give the element `press=` naming an action, or use a style without `:active`.
+
+active.not_pressable: A style with an `:active` part goes on an element that can be pressed, such as one with `press=`, a `button`, a `scroll`, an `input` or a swipeable element.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain active.not_pressable` shows a program refused with that id and the same program corrected.

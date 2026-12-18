@@ -1,0 +1,10 @@
+test "the first open of the day shows the welcome"
+  event app_opened
+  expect route welcome
+  tap "close"
+  expect ended
+  event app_opened
+  expect route none
+  clock +1d
+  event app_opened
+  expect route welcome

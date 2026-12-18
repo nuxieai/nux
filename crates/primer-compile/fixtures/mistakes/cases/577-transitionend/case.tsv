@@ -1,0 +1,1 @@
+577	transitionend	plan-card	CSS, React	The plan card runs its press once its border has eased to mint, written `transitionend=press`, as a page listens for `transitionend`.	compiles

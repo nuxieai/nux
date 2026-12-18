@@ -1,0 +1,1 @@
+449	role-bare	plan-card	HTML, JSX	The plan card read as a radio, written `role=radio` with the word bare, as HTML takes an attribute's word unquoted.	refused	value.unquoted	22:17	22:22

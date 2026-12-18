@@ -1,0 +1,22 @@
+keyframes pulse
+  0% opacity=1
+  50% opacity=0.5 cue="dim"
+  100% opacity=1
+
+component Done
+  props
+    close: action
+
+  state waiting = true
+  state pulses = 0
+
+  action count
+    pulses = pulses + 1
+
+  view
+    column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)"
+      text "Welcome to Stillwater Pro."
+      if waiting
+        text "Getting your session ready." animation="pulse 1s infinite" animationcue=count
+      button id="close" press=close
+        text "Start listening"

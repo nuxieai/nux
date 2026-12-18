@@ -1,0 +1,12 @@
+== 205 for-view-top (paywall.pr)
+
+paywall.pr:107:5 for.outside_element
+  107 |     for perk in perks key=perk
+      |     ^^^
+  this `for` is the top of this view, and the rows of a `for` sit inside the element that holds it
+  fix: Put the `for` inside a `column`, a `row` or a `box`.
+
+for.outside_element: A `for` stands inside an element, which its rows sit in: it is not the top of a view, not a side of an `if`, and not a case of a `match`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain for.outside_element` shows a program refused with that id and the same program corrected.

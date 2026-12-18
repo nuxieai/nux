@@ -1,0 +1,1 @@
+188	font-file-not-in-folder	paywall	CSS	The title in the brand's serif, from a font file the folder does not hold, as `@font-face` names a file by its address.	refused	asset.missing	23:16	23:40

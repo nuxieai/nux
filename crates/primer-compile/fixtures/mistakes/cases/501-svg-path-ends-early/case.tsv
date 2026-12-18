@@ -1,0 +1,1 @@
+501	svg-path-ends-early	done	SVG	A line drawn on the done page, its path data cut short after its last command letter.	refused	svg.path_data	9:16	9:26

@@ -1,0 +1,1 @@
+835	text-transform-class-on-input	done	CSS	Applying a `style` with `text-transform="uppercase"` to both a `text` and an `input` through `class=Caps`.	refused	input.look	16:74	16:84

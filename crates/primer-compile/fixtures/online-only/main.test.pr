@@ -1,0 +1,26 @@
+test "in a tunnel nothing starts, and once is not spent"
+  offline
+  event upgrade_tapped
+  expect route none
+  online
+  event upgrade_tapped
+  expect route paywall
+
+test "the start that happened spends once"
+  event upgrade_tapped
+  expect route paywall
+  tap "close"
+  expect ended
+  event upgrade_tapped
+  expect route none
+
+test "the paywall stays up when the connection drops, and says so"
+  event upgrade_tapped
+  expect route paywall
+  expect missing "offline"
+  offline
+  expect route paywall
+  expect has "offline"
+  online
+  expect route paywall
+  expect missing "offline"

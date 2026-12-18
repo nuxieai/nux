@@ -1,0 +1,12 @@
+== 813 text-overflow-on-input (done.pr)
+
+done.pr:12:59 input.text_overflow
+  12 |       input id="note" value=note change=keep label="Note" text-overflow="ellipsis"
+     |                                                           ^^^^^^^^^^^^^^^^^^^^^^^^
+  `text-overflow` draws nothing on an `input`: a text field scrolls its own line sideways with no ellipsis
+  fix: Remove `text-overflow` from the `input` or its style, and put it on a `text` instead.
+
+input.text_overflow: An `input` scrolls its own line sideways as you type and draws no ellipsis; `text-overflow` belongs on a `text`.
+
+1 refusal. Read and checked; refused as the plan was written.
+`nux explain input.text_overflow` shows a program refused with that id and the same program corrected.

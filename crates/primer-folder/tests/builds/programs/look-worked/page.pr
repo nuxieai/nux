@@ -1,0 +1,12 @@
+component Page
+  props
+    close: action
+
+  state p = 4
+  state c = "#ff0000"
+  state a = "center"
+  state w = 600
+
+  view
+    column id="holder" padding=p margin-top=p width=p border-width=p border-radius=p border-color=c background-color=c gap=p flex=p justify-content=a
+      text "x" id="words" font-size=p font-weight=w color=c line-height=p letter-spacing=p text-align=a

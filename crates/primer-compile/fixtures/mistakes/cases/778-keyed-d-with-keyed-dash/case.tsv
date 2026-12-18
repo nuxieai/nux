@@ -1,0 +1,1 @@
+778	keyed-d-with-keyed-dash	done	CSS, SVG	A check mark on the done page that draws itself while its tip lifts, `stroke-dashoffset` and `d` keyed in one block, as CSS keys any two properties of one element together.	refused	keyframes.d_dashed	13:109	13:130

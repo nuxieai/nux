@@ -1,0 +1,12 @@
+== 387 given-a-count-call (main.pr, main.test.pr)
+
+main.test.pr:8:9 name.wrong_role
+  8 |   given count("offer_shown") = 0
+    |         ^^^^^^^^^^^^^^^^^^^^
+  the root reads `count("offer_shown")` as `shown`, and a `given` gives a read of the root
+  fix: Give the read: `given shown = 0`.
+
+name.wrong_role: Each name is one kind of thing and is written only where that kind goes: a value where a value is read, a function or a shape where one is called for a value, an action or a send on a line that runs it, a mutation after `send`, a route in `path`, and a component on a row of the stack.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain name.wrong_role` shows a program refused with that id and the same program corrected.

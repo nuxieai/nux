@@ -1,0 +1,20 @@
+component Done
+  props
+    close: action
+
+  state email = ""
+
+  action keep(text: string)
+    email = text
+
+  state started = false
+
+  action start
+    started = true
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      input id="email" value=email change=keep label="Email" press=start
+      button id="close" press=close
+        text "Start listening"

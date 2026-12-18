@@ -1,0 +1,12 @@
+== 316 event-with-fields-beneath (main.pr)
+
+main.pr:18:3 event.answer
+  18 |   source: string
+     |   ^^^^^^^^^^^^^^
+  lines are written beneath `paywall_requested`, and nothing is written beneath an event
+  fix: End the line at its parameters: `event client signed_up(plan: string)`.
+
+event.answer: An event has values and no answer, and nothing is written beneath it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain event.answer` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 443 enum-unquoted-members (paywall.pr)
+
+paywall.pr:5:14 enum.member_unquoted
+  5 |   plan: enum<annual, monthly, annual_offer>
+    |              ^^^^^^
+  the values of an `enum<…>` are quoted text, and `annual` is written bare
+  fix: Write `enum<"annual", "monthly", "annual_offer">`.
+
+enum.member_unquoted: The values of an `enum<…>` are quoted text, at least one, a comma between each two: `enum<"annual", "monthly">`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain enum.member_unquoted` shows a program refused with that id and the same program corrected.

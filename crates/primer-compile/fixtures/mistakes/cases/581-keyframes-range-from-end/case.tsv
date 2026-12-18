@@ -1,0 +1,1 @@
+581	keyframes-range-from-end	done	animation libraries	The close button shows once the welcome line has faded in, written `from=100%` with no end, as an animation library starts a step when the one before it completes.	refused	keyframes.range	5:16	5:20

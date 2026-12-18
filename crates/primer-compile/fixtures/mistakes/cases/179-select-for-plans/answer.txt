@@ -1,0 +1,31 @@
+== 179 select-for-plans (paywall.pr)
+
+paywall.pr:71:9 control.no_label
+  71 |         select id="plan" margin-top=40
+     |         ^^^^^^
+  this `select` has no `label=`: a screen reader has nothing to say for it
+  fix: Give it a `label=`, such as `label="Notifications"`.
+
+paywall.pr:71:9 control.value
+  71 |         select id="plan" margin-top=40
+     |         ^^^^^^
+  this `select` has no `value=`: give it a `string`
+  fix: Give the control its required attribute with a valid value.
+
+paywall.pr:72:11 control.value
+  72 |           option "Yearly"
+     |           ^^^^^^
+  this `option` has no `value=`: give it a `string`
+  fix: Give the control its required attribute with a valid value.
+
+paywall.pr:73:11 control.value
+  73 |           option "Monthly"
+     |           ^^^^^^
+  this `option` has no `value=`: give it a `string`
+  fix: Give the control its required attribute with a valid value.
+
+control.no_label: Every `toggle`, `slider` and `select` has a `label=` so a screen reader can name it.
+control.value: A `toggle` needs `checked=` (`boolean`), a `slider` needs `value=` (`number`) with `min < max` and positive `step`, and a `select` or `option` needs `value=` (`string`).
+
+4 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain control.no_label` shows a program refused with that id and the same program corrected; `nux explain` does the same for each other id whose rule is above.

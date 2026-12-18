@@ -1,0 +1,1 @@
+871	customer-unset-shape	main	Nux	Removing the person's plan by handing a shape with `none` to `unset_customer(Customer(plan=none))`, as `update_customer` takes a shape.	refused	type.mismatch	97:20	97:39

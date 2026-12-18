@@ -1,0 +1,1 @@
+867	drag-timeline-cross-component	paywall+plan-card	CSS	Follows a drag timeline declared inside a child component (`PlanCard`) from the outer `Paywall` component.	refused	animation-timeline.unknown	73:69	73:77

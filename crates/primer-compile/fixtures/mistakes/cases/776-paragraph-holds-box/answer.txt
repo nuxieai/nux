@@ -1,0 +1,12 @@
+== 776 paragraph-holds-box (done.pr)
+
+done.pr:9:9 paragraph.holds
+  9 |         box
+    |         ^^^
+  this paragraph holds `box` beneath it, and a paragraph holds only runs: each line beneath it is a `text` with its words
+  fix: Make each line beneath it a `text` with its words, or move the line out of the paragraph, beside it in what holds it.
+
+paragraph.holds: A `text` with no words of its own is a paragraph: each line beneath it is a run, a `text` with its words, and the runs draw one after another as one sentence that wraps as one. It holds nothing else.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain paragraph.holds` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 140 test-jest-expect (main.test.pr)
+
+main.test.pr:14:9 syntax.expected
+  14 |   expect(route).toBe(offer)
+     |         ^
+  expected `route`, `held`, `ended`, `state`, `saved`, `text`, `has`, `missing`, `sent`, `not sent`, `called` or `not called`, found `(`
+  fix: Write what the form takes at this place.
+
+syntax.expected: Each form takes its words, names, values and marks in one order, and where it takes one, that comes next: `state count = 1`, `use Plan from "plans"`, `nav = back(nav)`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain syntax.expected` shows a program refused with that id and the same program corrected.

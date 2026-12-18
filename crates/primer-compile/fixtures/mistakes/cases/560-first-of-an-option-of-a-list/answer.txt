@@ -1,0 +1,12 @@
+== 560 first-of-an-option-of-a-list (main.pr)
+
+main.pr:47:29 optional.unguarded
+  47 |   derive first_seen = first(plans_seen)
+     |                             ^^^^^^^^^^
+  this may be `none`: take it apart with `match` before reading it with `first( )`
+  fix: Write `match plans_seen { case some(xs) => first(xs), case none => none }`.
+
+optional.unguarded: An `option<T>` may be `none`, so it stands where a `T` is needed only through a `match`: `case some(x)` reads the value.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain optional.unguarded` shows a program refused with that id and the same program corrected.

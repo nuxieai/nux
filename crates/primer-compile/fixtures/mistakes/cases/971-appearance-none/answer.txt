@@ -1,0 +1,12 @@
+== 971 appearance-none (done.pr)
+
+done.pr:8:48 control.appearance
+  8 |       button id="close" press=close appearance="none"
+    |                                                ^^^^^^
+  `appearance` has no `"none"`: write `appearance="custom"` for our engine's control or `appearance="platform"` for the platform's own
+  fix: Write `appearance="custom"` for our engine's control, or `appearance="platform"` for the platform's own.
+
+control.appearance: A control's `appearance` is fixed when the plan is made: `"platform"` or `"custom"`, written out in quotes.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain control.appearance` shows a program refused with that id and the same program corrected.

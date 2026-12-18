@@ -1,0 +1,3 @@
+== 017 action-empty-parens (main.pr)
+
+compiles

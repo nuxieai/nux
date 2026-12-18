@@ -1,0 +1,12 @@
+test "it shows"
+  event onboarding_completed
+  expect route welcome
+
+test "once ever for her"
+  event onboarding_completed
+  expect route welcome
+  tap "close"
+  expect ended
+  clock +30d
+  event onboarding_completed
+  expect route none

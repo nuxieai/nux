@@ -1,0 +1,10 @@
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      text "Your trial starts today." visibility="collapse"
+      button press=close
+        text "Start listening"

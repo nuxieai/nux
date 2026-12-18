@@ -1,0 +1,12 @@
+== 200 change-action-takes-nothing (done.pr)
+
+done.pr:14:43 event.action
+  14 |       input id="email" value=email change=touch label="Email"
+     |                                           ^^^^^
+  `change` runs its action with the text in the field last, and `touch` takes nothing
+  fix: Declare the action's last value as a `string`, such as `action rename(text: string)`, and write any values before it at the event: `change=rename`.
+
+event.action: The action an event runs takes the event's value last. `change` gives a `string`. `press` and `submit` give none.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain event.action` shows a program refused with that id and the same program corrected.

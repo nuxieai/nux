@@ -1,0 +1,12 @@
+== 968 goal-empty-event (main.pr)
+
+main.pr:8:6 goal.event
+  8 | goal "" within 14d
+    |      ^^
+  the goal's event name is empty
+  fix: Write the event name in quotes, such as `goal "$purchase_completed" within 14d`.
+
+goal.event: A goal must name an event; the event name cannot be empty.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain goal.event` shows a program refused with that id and the same program corrected.

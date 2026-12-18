@@ -1,0 +1,12 @@
+== 500 svg-text-inside (done.pr)
+
+done.pr:10:9 svg.tag
+  10 |         text "Done"
+     |         ^^^^
+  `text` is not among the tags a drawing holds
+  fix: Put a `text` beside the `svg` in a `stack`, pinned where its words go.
+
+svg.tag: An `svg` and a `g` hold `g`, `path`, `circle`, `ellipse`, `rect`, `line`, `polyline` and `polygon`, which draw, and `title` and `desc`, which are read and not drawn.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain svg.tag` shows a program refused with that id and the same program corrected.

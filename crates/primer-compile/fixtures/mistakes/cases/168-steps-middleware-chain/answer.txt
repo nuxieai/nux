@@ -1,0 +1,12 @@
+== 168 steps-middleware-chain (done.pr)
+
+done.pr:3:13 limit.steps_depth
+  3 | send server check_1(plan: string)
+    |             ^^^^^^^
+  `check_1`'s steps start sends with steps 9 deep, and a call starts at most 8 deep
+  fix: Do part of the work in place, in the steps that call it, rather than in a send of its own.
+
+limit.steps_depth: A send's steps start sends with steps of their own at most 8 deep, counting the first.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain limit.steps_depth` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 404 input-class-align-items (done.pr)
+
+done.pr:17:83 input.look
+  17 |         input id="name" value=name change=keep label="Your name" height=44 flex=1 class=Centered
+     |                                                                                   ^^^^^^^^^^^^^^
+  `align-items` places nothing on an `input`: its text sits centered in its content box
+  fix: Remove the property from the `input`. To place the `input`, write it on the `column` or `row` around it; align its text with `text-align` or `padding`, and use `text-transform` on a `text`.
+
+input.look: An `input` places its own line and shows what the person typed. `gap`, `flex-direction`, `flex-wrap`, `justify-content`, `align-items` and `align-content` belong to a `column` or a `row`; `text-transform` belongs to a `text`.
+
+1 refusal. Read and checked; refused as the plan was written.
+`nux explain input.look` shows a program refused with that id and the same program corrected.

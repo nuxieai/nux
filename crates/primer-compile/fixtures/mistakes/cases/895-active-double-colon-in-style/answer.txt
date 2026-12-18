@@ -1,0 +1,12 @@
+== 895 active-double-colon-in-style (paywall.pr)
+
+paywall.pr:35:3 style.part
+  35 |   ::active
+     |   ^^^^^^^^
+  `::active` is not a part of a style: write `:active` with one `:`
+  fix: Write the look while disabled under `:disabled`, the look while chosen under `:checked`, the look while pressed under `:active`, a placeholder's color under `::placeholder`, or leave the part out.
+
+style.part: A style holds four parts, each on a line of its own with its attributes beneath it: `:disabled` and `:checked` give its element's look while that element's `disabled` or `checked` is true, `:active` gives a pressable element's look while pressed, and `::placeholder` gives an `input`'s placeholder its color. While both `disabled` and `checked` are true, `:disabled` gives the look.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain style.part` shows a program refused with that id and the same program corrected.

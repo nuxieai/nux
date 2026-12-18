@@ -1,0 +1,12 @@
+== 035 python-from-import (main.pr)
+
+main.pr:15:1 foreign.from_import
+  15 | from "done" import Done
+     | ^^^^
+  Nux has no `from … import`; `use` brings in names from another file
+  fix: Write `use Name from "path"`, the path from the Experience's folder, without `./` or `.pr`.
+
+foreign.from_import: `use` brings names in from another file of the Experience, by its path from the Experience's folder without `.pr`, or from a library under `nuxie/`: `use Plan from "plans"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain foreign.from_import` shows a program refused with that id and the same program corrected.

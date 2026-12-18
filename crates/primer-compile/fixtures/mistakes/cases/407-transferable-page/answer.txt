@@ -1,0 +1,12 @@
+== 407 transferable-page (main.pr, done.pr)
+
+done.pr:1:16 transferable.page
+  1 | component Done transferable
+    |                ^^^^^^^^^^^^
+  A component a row of the stack presents is a page. A page is not carried from one page to another, so it can't be `transferable`.
+  fix: Remove `transferable` from the page, and mark the component both pages use.
+
+transferable.page: A component a row of the stack presents is a page. A page is not carried from one page to another, so it can't be `transferable`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain transferable.page` shows a program refused with that id and the same program corrected.

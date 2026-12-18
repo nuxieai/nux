@@ -1,0 +1,20 @@
+event server go()
+
+send server push(text: string)
+
+component WaitsADay
+  state due = false
+
+  on go
+    begin
+
+  task later  when due
+    after(1d, again)
+
+  action begin
+    push(text="hello")
+    due = true
+
+  action again
+    push(text="again")
+    exit

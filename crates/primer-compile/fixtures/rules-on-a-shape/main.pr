@@ -1,0 +1,79 @@
+routes nav
+  form "/"
+
+event client signed_up()
+
+shape Intake
+  goal: option<enum<"calm", "focus", "sleep">>  required
+  email: string  required  format="email"
+  days: option<number>  min=1  max=7
+
+component Onboarding
+  state intake: Intake = Intake(goal=none, email="", days=none)
+  derive ready = valid(intake)
+  derive goal_problem = problem(intake.goal)
+  derive email_problem = problem(intake.email)
+  derive days_problem = problem(intake.days)
+
+  on signed_up
+    begin
+
+  action begin
+    nav = push(nav, path("form"))
+
+  action picked(goal: enum<"calm", "focus", "sleep">)
+    intake = Intake(goal=some(goal), email=intake.email, days=intake.days)
+
+  action typed(text: string)
+    intake = Intake(goal=intake.goal, email=text, days=intake.days)
+
+  action more
+    intake = Intake(goal=intake.goal, email=intake.email, days=some(match intake.days { case some(days) => days + 1, case none => 1 }))
+
+  action fewer
+    intake = Intake(goal=intake.goal, email=intake.email, days=some(match intake.days { case some(days) => days - 1, case none => 0 }))
+
+  action finish
+    if valid(intake)
+      exit
+
+  view
+    for e in stack(nav) key=e.id
+      IntakeForm(answers=intake, picked=picked, typed=typed, more=more, fewer=fewer, finish=finish)  presentation="sheet" swipe=none
+
+component IntakeForm
+  props
+    answers: Intake
+    picked: action(enum<"calm", "focus", "sleep">)
+    typed: action(string)
+    more: action
+    fewer: action
+    finish: action
+
+  view
+    column
+      text "What brings you here?"
+      row
+        button id="calm" press=picked("calm")
+          text "Calm"
+        button id="focus" press=picked("focus")
+          text "Focus"
+        button id="sleep" press=picked("sleep")
+          text "Sleep"
+      input id="email" value=answers.email change=typed label="Email" type="email"
+      if problem(answers.email) == some("required")
+        text "We send your plan here." id="email_required"
+      if problem(answers.email) == some("format")
+        text "That email does not look right." id="email_format"
+      text "Days a week" id="days_label"
+      row
+        button id="fewer" press=fewer
+          text "Fewer"
+        button id="more" press=more
+          text "More"
+      if problem(answers.days) == some("min")
+        text "At least one day." id="days_min"
+      if problem(answers.days) == some("max")
+        text "Seven days at most." id="days_max"
+      button id="finish" press=finish disabled=(not valid(answers))
+        text "Finish"

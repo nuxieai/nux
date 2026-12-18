@@ -1,0 +1,3 @@
+component Based
+  view
+    column width=120 height=30 flex-basis=90 background-color="#9fcdb9" id="face"

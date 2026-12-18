@@ -1,0 +1,1 @@
+481	translate-axis	done	CSS, React Native	The welcome line sits 24 points lower, written `translate-y=24`, one direction at a time, as a markup word and React Native's `translateY` write it.	refused	view.unknown_attribute	7:41	7:52

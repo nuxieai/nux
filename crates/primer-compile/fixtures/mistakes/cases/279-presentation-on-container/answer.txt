@@ -1,0 +1,12 @@
+== 279 presentation-on-container (main.pr, paywall.pr)
+
+paywall.pr:66:74 presentation.place
+  66 |     scroll width="100%" height="100%" background-color="night" id="page" presentation="sheet"
+     |                                                                          ^^^^^^^^^^^^
+  `presentation=` is read on a row of the stack, where a host shows the component.
+  fix: Move it to the row in the root's view that shows this: `Paywall() presentation="sheet"`.
+
+presentation.place: `presentation=` is read on a row of the stack, where a host shows the component.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain presentation.place` shows a program refused with that id and the same program corrected.

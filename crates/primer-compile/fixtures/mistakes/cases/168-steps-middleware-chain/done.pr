@@ -1,0 +1,38 @@
+send server log_check(plan: string)
+
+send server check_1(plan: string)
+  check_2(plan=plan)
+
+send server check_2(plan: string)
+  check_3(plan=plan)
+
+send server check_3(plan: string)
+  check_4(plan=plan)
+
+send server check_4(plan: string)
+  check_5(plan=plan)
+
+send server check_5(plan: string)
+  check_6(plan=plan)
+
+send server check_6(plan: string)
+  check_7(plan=plan)
+
+send server check_7(plan: string)
+  check_8(plan=plan)
+
+send server check_8(plan: string)
+  check_9(plan=plan)
+
+send server check_9(plan: string)
+  log_check(plan=plan)
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

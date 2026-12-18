@@ -1,0 +1,12 @@
+== 406 transferable-on-the-use (paywall.pr)
+
+paywall.pr:77:129 transferable.on_use
+  77 |                 PlanCard(name=choice.name, price=choice.product.price, on=(selected == choice.plan), press=select(choice.plan)) transferable
+     |                                                                                                                                 ^^^^^^^^^^^^
+  `transferable` marks a component where it is defined, after its name: `component Progress transferable`. A use carries no mark.
+  fix: Remove `transferable` from the use and write it after the component's name where it is defined.
+
+transferable.on_use: `transferable` marks a component where it is defined, after its name: `component Progress transferable`. A use carries no mark.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain transferable.on_use` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,4 @@
+test "stubbing a publish-time picture with given is refused"
+  given lake.address = "https://example.com/lake.png"
+  event onboarding_completed
+  expect route paywall

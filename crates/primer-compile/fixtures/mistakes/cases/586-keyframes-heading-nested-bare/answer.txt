@@ -1,0 +1,12 @@
+== 586 keyframes-heading-nested-bare (done.pr)
+
+done.pr:3:5 keyframes.frame
+  3 |     start
+    |     ^^^^^
+  `start` is not when a frame is: a frame starts with `from`, `to`, a percent such as `50%`, or a time such as `100ms` or `1.2s`
+  fix: Start the frame with `from`, `to`, a percent such as `50%` or a time such as `100ms`, and key at least one value after it.
+
+keyframes.frame: A frame of a `keyframes` block starts with when it is, `from`, `to`, a percent from `0%` to `100%` or a time such as `100ms` or `1.2s`, then the values it keys, each `name=value`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.frame` shows a program refused with that id and the same program corrected.

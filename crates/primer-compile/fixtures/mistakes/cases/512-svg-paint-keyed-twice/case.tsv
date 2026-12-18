@@ -1,0 +1,1 @@
+512	svg-paint-keyed-twice	done	CSS, SVG	A ring on the done page that glows, its group's `fill` keyed forever, and the ring beneath it flashing white once by an animation of its own, as CSS lets an element's animation win over the value it inherits.	refused	svg.paint_keyed_twice	18:44	18:56

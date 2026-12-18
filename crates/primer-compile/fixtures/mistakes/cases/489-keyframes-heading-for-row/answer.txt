@@ -1,0 +1,13 @@
+== 489 keyframes-heading-for-row (paywall.pr)
+
+paywall.pr:80:68 keyframes.heading_use
+  80 |             column role="radiogroup" label="Plan" gap=12 animation="arrive"
+     |                                                                    ^^^^^^^^
+  `"plan"` names every row of a `for`, each a use of `PlanCard`: `arrive` keys only elements this component draws
+  fix: Play `arrive` inside `PlanCard`, with `animation=` on an element of its own view.
+  paywall.pr:5:3 `"plan"` is named here
+
+keyframes.heading_use: A heading names an element this component draws. A use of a component, and each row of a `for`, draws its own elements, so a block that moves them plays inside that component.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.heading_use` shows a program refused with that id and the same program corrected.

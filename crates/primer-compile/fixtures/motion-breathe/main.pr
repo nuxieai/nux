@@ -1,0 +1,31 @@
+routes nav
+  saving "/"
+
+event client saved()
+
+keyframes breathe
+  50% opacity=0.4
+
+component App
+  on saved
+    open
+
+  action open
+    nav = push(nav, path("saving"))
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Saving(close=close)  presentation="sheet" swipe="close"
+
+component Saving
+  props
+    close: action
+
+  view
+    column padding=24 gap=12
+      text "Saving…" animation="breathe 1.6s ease-in-out infinite"
+      button id="close" press=close
+        text "Done"

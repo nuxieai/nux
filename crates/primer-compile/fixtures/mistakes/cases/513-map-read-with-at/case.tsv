@@ -1,0 +1,1 @@
+513	map-read-with-at	main	C++	The yearly plan's name read from a map of names the app hands in, keyed by plan, written `plan_names.at("annual")`, as C++ reads a `std::map` with `at`.	refused	map.no_at	43:46	43:69

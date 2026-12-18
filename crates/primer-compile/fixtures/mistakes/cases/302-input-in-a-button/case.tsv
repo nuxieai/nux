@@ -1,0 +1,1 @@
+302	input-in-a-button	done	HTML	The email field inside the button that closes the welcome, so the whole row is one control, as a `<label>` makes everything in it one target.	refused	input.in_button	14:9	14:14

@@ -1,0 +1,12 @@
+== 337 properties-handed-a-plan (main.pr)
+
+main.pr:62:30 call.shape_needed
+  62 |     log("plan_chosen", props=picked)
+     |                              ^^^^^^
+  `log("plan_chosen", props=picked)`: `props` takes a value of a shape you declare. Write `shape PlanChosen` with the line `picked: enum<"annual", "monthly", "annual_offer">` beneath it, and `log("plan_chosen", props=PlanChosen(picked=picked))`.
+  fix: Declare a shape for the values and hand one.
+
+call.shape_needed: A parameter with no type takes a value of a shape the file declares or brings in.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain call.shape_needed` shows a program refused with that id and the same program corrected.

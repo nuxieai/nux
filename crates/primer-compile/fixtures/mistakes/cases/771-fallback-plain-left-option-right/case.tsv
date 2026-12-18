@@ -1,0 +1,1 @@
+771	fallback-plain-left-option-right	main	JavaScript, Swift	A fallback whose left side is never `none` and whose right side is optional, `headline_text ?? who.plan`.	refused	option.fallback	39:30	39:55

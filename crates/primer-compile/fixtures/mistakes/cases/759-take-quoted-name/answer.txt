@@ -1,0 +1,12 @@
+== 759 take-quoted-name (main.pr)
+
+main.pr:164:6 syntax.expected
+  164 | take "departure"
+      |      ^^^^^^^^^^^
+  a `take` is named by a plain name, not in quotes: `take departure`
+  fix: Write the name without quotes: `take departure`.
+
+syntax.expected: Each form takes its words, names, values and marks in one order, and where it takes one, that comes next: `state count = 1`, `use Plan from "plans"`, `nav = back(nav)`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain syntax.expected` shows a program refused with that id and the same program corrected.

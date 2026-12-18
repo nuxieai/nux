@@ -1,0 +1,19 @@
+shape Receipt
+  id: string
+
+send server make_receipt(plan: string): Receipt
+send server note_receipt(id: string)
+
+send server save_receipt(plan: string): Receipt
+  let receipt = make_receipt(plan=plan)
+  note_receipt(id=receipt.id)
+
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro."
+      button id="close" press=close
+        text "Start listening"

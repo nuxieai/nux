@@ -1,0 +1,14 @@
+test "the first time she is in the app, the tour shows"
+  expect route tour
+  expect state toured == true
+
+test "once ever: after she closes it, it never shows again"
+  tap "close"
+  expect ended
+  app closes
+  app opens
+  expect route none
+  clock +30d
+  app closes
+  app opens
+  expect route none

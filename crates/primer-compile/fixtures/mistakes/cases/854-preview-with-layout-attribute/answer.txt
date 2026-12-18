@@ -1,0 +1,12 @@
+== 854 preview-with-layout-attribute (plan-card.pr)
+
+plan-card.pr:30:53 preview.attribute
+  30 |   PlanCard(name="Yearly", price="$59.99", on=true)  width=320
+     |                                                     ^^^^^
+  `width` is not allowed in a `preview`: a `preview` takes the props of `PlanCard` and an optional `color-scheme`
+  fix: Remove this attribute from the `preview`, or declare it as a prop on the component.
+
+preview.attribute: A use inside a `preview` takes the component's props and an optional `color-scheme="dark"` or `color-scheme="light"`, and nothing else.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain preview.attribute` shows a program refused with that id and the same program corrected.

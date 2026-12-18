@@ -1,0 +1,13 @@
+== 190 a-weight-twice (paywall.pr)
+
+paywall.pr:25:3 font.twice
+  25 |   400 = "assets/brand-bold.ttf"
+     |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  `Brand` gives a weight two files
+  fix: Keep one declaration of the font, with one line for each weight.
+  paywall.pr:24:9 its other file is here
+
+font.twice: A font has one set of files in an Experience, and each weight of it one upright file and one italic file.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain font.twice` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,12 @@
+== 915 recording-device-with-child (launch.pr)
+
+launch.pr:22:9 tag.inside
+  22 |         text "Overlay"
+     |         ^^^^
+  `recording-device` holds nothing, and this is a `text`
+  fix: Move this `text` out of the `recording-device`.
+
+tag.inside: A tag a library brings in stands where its library says, directly beneath the tags it names, outside any `if` or `match`, and holds only the tags its library declares inside it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain tag.inside` shows a program refused with that id and the same program corrected.

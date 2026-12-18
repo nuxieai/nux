@@ -1,0 +1,1 @@
+627	permission-await-ask	main	JS	Writing `await requestNotificationPermission()` in an action instead of sending it into a `mutation`.	refused	foreign.await_keyword	150:5	150:10

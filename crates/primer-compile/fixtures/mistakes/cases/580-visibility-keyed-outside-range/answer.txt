@@ -1,0 +1,12 @@
+== 580 visibility-keyed-outside-range (done.pr)
+
+done.pr:6:9 keyframes.range
+  6 |     0ms visibility="hidden"
+    |         ^^^^^^^^^^^^^^^^^^^
+  `visibility` is keyed at `0ms` under `"close"`, which is drawn only from `600ms` to `900ms`: outside that it keeps its place and is not drawn, whatever `visibility` says
+  fix: Write `from=` and `to=` on the element's heading, within the block and as its frames are, `from` first, and key `visibility` only between them.
+
+keyframes.range: A heading's `from=` and `to=` give the stretch of the block its element is drawn in; outside it the element keeps its place and is not drawn or tapped. Each is written as the block's frames are, within the block, `from` before `to`, and a frame keys `visibility` only inside it.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain keyframes.range` shows a program refused with that id and the same program corrected.

@@ -1,0 +1,9 @@
+component Paywall
+  props
+    close: action
+
+  view
+    column
+      text "Go Pro." id="title"
+      button id="close" press=close
+        text "Not now"

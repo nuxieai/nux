@@ -1,0 +1,13 @@
+== 693 border-style-none-bare (done.pr)
+
+done.pr:6:153 value.unquoted
+  6 |     column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)" border-width=2 border-bottom-style=none
+    |                                                                                                                                                         ^^^^
+  `border-bottom-style` takes this value in quotes, and `none` is written bare
+  write: column padding-top="calc(env(safe-area-inset-top) + 64)" padding-bottom="calc(env(safe-area-inset-bottom) + 34)" border-width=2 border-bottom-style="none"
+  fix: Write `border-bottom-style="none"`.
+
+value.unquoted: A word a place takes as text is written in quotes, `"annual"`, in a value, an attribute, a style, a rule, a test and a failure's code: a bare word is a name. So is a look's unit or function, `"100%"`, `"1.5rem"`, and a token's `"light-dark(#fff, #000)"`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain value.unquoted` shows a program refused with that id and the same program corrected.

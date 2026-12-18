@@ -1,0 +1,9 @@
+component Done
+  props
+    close: action
+
+  view
+    column
+      text "Welcome to Stillwater Pro." translate="0 50%"
+      button id="close" press=close
+        text "Start listening"

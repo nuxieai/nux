@@ -1,0 +1,12 @@
+== 374 text-size-in-words (main.test.pr)
+
+main.test.pr:4:13 test.text_size
+  4 |   text-size large
+    |             ^^^^^
+  expected the body text size as a number of points, `text-size 23`, found `large`
+  fix: Write the size as a number.
+
+test.text_size: `text-size` gives the person's body text size as a number of points above zero: `text-size 23`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain test.text_size` shows a program refused with that id and the same program corrected.

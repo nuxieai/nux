@@ -1,0 +1,37 @@
+use Welcome from "welcome"
+
+routes nav
+  welcome "/"
+
+event server invited(by: string)
+
+component Invited
+  state asked = false
+  state inviter = "" persist
+
+  on invited
+    ask
+
+  task show  when asked and here
+    change(open)
+
+  task lapse  when asked and not here
+    after(3d, give_up)
+
+  action ask(by: string)
+    inviter = by
+    asked = true
+
+  action open
+    asked = false
+    nav = push(nav, path("welcome"))
+
+  action give_up
+    exit
+
+  action close
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      Welcome(close=close)  presentation="sheet" swipe="close"

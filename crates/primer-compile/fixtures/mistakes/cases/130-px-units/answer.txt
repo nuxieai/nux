@@ -1,0 +1,12 @@
+== 130 px-units (done.pr)
+
+done.pr:6:20 number.into_word
+  6 |     column padding=24px
+    |                    ^^^^
+  a length is a bare number of points, with no unit: `24px` is `24`
+  write: column padding=24
+
+number.into_word: A number stands apart from the words around it. Only a unit of time is written straight after one, `14d`, and, in quotes, `rem` after a length that follows the person's text size, `"1.5rem"`. A length in points is a bare number: `24`, not `24px`.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain number.into_word` shows a program refused with that id and the same program corrected.

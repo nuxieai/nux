@@ -1,0 +1,1 @@
+469	on-animation-end	done	React	The close button appears once the welcome line has risen into place, the line's end handled as a component's callback prop, `onAnimationEnd=reveal`.	refused	foreign.on_animation_end	15:73	15:87

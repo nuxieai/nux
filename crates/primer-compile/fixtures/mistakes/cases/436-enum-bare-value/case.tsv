@@ -1,0 +1,1 @@
+436	enum-bare-value	main	Swift, Kotlin	The plan's state starting at the annual plan written bare, `= annual`, as a Swift `.annual` or a Kotlin enum constant is written without quotes.	refused	value.unquoted	27:59	27:65

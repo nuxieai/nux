@@ -1,0 +1,12 @@
+== 291 push-swipe-names-back (main.pr)
+
+main.pr:149:35 swipe.unknown_control
+  149 |         Done(close=finish)  swipe="back"
+      |                                   ^^^^^^
+  `swipe=` names a control by its `id`: a swipe presses the control with that `id` on the page showing, and the row's own component has one.
+  fix: `Done` has these controls: `close`. Write one of them, or give the button that closes it `id="back"`.
+
+swipe.unknown_control: `swipe=` names a control by its `id`: a swipe presses the control with that `id` on the page showing, and the row's own component has one.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain swipe.unknown_control` shows a program refused with that id and the same program corrected.

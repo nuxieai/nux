@@ -1,0 +1,12 @@
+== 546 text-motion-target-hash (done.pr)
+
+done.pr:10:26 text-motion.target
+  10 |       text-motion target="#welcome" y=12 opacity=0
+     |                          ^^^^^^^^^^
+  `#welcome` is a selector: name the element by its `id` alone, `"welcome"`
+  fix: Name a `text` of the view by its `id`, or give the `text` meant that `id`.
+
+text-motion.target: A `text-motion`'s `target=` names a `text` with words, of the same component's view, by its `id`: the `text` whose words it moves.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain text-motion.target` shows a program refused with that id and the same program corrected.

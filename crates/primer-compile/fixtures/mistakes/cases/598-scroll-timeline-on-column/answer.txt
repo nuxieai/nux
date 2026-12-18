@@ -1,0 +1,12 @@
+== 598 scroll-timeline-on-column (paywall.pr)
+
+paywall.pr:66:64 scroll-timeline.not_scroll
+  66 |     column width="100%" height="100%" background-color="night" scroll-timeline="--plans y"
+     |                                                                ^^^^^^^^^^^^^^^
+  `scroll-timeline=` goes on a `scroll`, and this is a `column`
+  fix: Move `scroll-timeline=` to the `scroll` element whose scroll drives the animation, or use `-primer-drag-timeline=` on an element with `swiperight=` or `swipeleft=`.
+
+scroll-timeline.not_scroll: `scroll-timeline=` names a scroll timeline that drives an animation, so it goes on a `scroll` element.
+
+1 refusal. Read and checked; the plan is written once this is fixed.
+`nux explain scroll-timeline.not_scroll` shows a program refused with that id and the same program corrected.
