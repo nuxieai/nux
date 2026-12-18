@@ -63,15 +63,28 @@ impl OffscreenTargetPool {
         }
     }
 
-    /// Starts a new frame: returns prior-frame leases to the available pool
-    /// and evicts entries unused for at least [`IDLE_EVICT_FRAMES`].
+    /// Starts a new frame: returns finished prior-frame leases to the available
+    /// pool while keeping any canvas still referenced by an open deferred
+    /// recording or in-flight frame (`Rc::strong_count > 1`) leased, and evicts
+    /// entries unused for at least [`IDLE_EVICT_FRAMES`].
     pub fn begin_frame(&mut self) {
         self.frame_counter = self.frame_counter.saturating_add(1);
-        self.available.append(&mut self.in_use);
         let now = self.frame_counter;
+        let mut still_in_use = Vec::new();
+        for mut entry in self.in_use.drain(..) {
+            if Rc::strong_count(&entry.canvas) > 1 {
+                entry.last_used_frame = now;
+                still_in_use.push(entry);
+            } else {
+                self.available.push(entry);
+            }
+        }
+        self.in_use = still_in_use;
         let mut retained = Vec::with_capacity(self.available.len());
         for entry in self.available.drain(..) {
-            if now.saturating_sub(entry.last_used_frame) >= IDLE_EVICT_FRAMES {
+            if Rc::strong_count(&entry.canvas) == 1
+                && now.saturating_sub(entry.last_used_frame) >= IDLE_EVICT_FRAMES
+            {
                 self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
             } else {
                 retained.push(entry);
@@ -103,12 +116,10 @@ impl OffscreenTargetPool {
             return None;
         }
 
-        // Fast path: reuse an available canvas with exact matching dimensions.
-        if let Some(pos) = self
-            .available
-            .iter()
-            .position(|e| e.width == width && e.height == height)
-        {
+        // Fast path: reuse an unreferenced available canvas with exact matching dimensions.
+        if let Some(pos) = self.available.iter().position(|e| {
+            e.width == width && e.height == height && Rc::strong_count(&e.canvas) == 1
+        }) {
             let mut entry = self.available.swap_remove(pos);
             entry.last_used_frame = self.frame_counter;
             let handle = Rc::clone(&entry.canvas);
@@ -264,17 +275,32 @@ mod tests {
         pool.begin_frame();
         let a = pool.acquire(&mut host, 100, 50).unwrap();
         let b = pool.acquire(&mut host, 100, 50).unwrap();
+        let a_ptr = Rc::as_ptr(&a);
+        let b_ptr = Rc::as_ptr(&b);
         assert!(!Rc::ptr_eq(&a, &b), "same-frame leases must stay distinct");
         assert_eq!(host.allocations, 2);
         assert_eq!(pool.in_use_count(), 2);
 
-        // Next frame reuses both handles with zero new allocations.
+        // While external references (e.g. an open deferred recording) still hold `a` and `b`,
+        // a second `begin_frame()` must NOT reuse them so earlier recorded draws stay intact.
+        pool.begin_frame();
+        let c = pool.acquire(&mut host, 100, 50).unwrap();
+        assert!(!Rc::ptr_eq(&c, &a) && !Rc::ptr_eq(&c, &b));
+        assert_eq!(host.allocations, 3);
+        drop(c);
+
+        // Once the recording releases `a` and `b`, the next frame reuses pooled handles
+        // with zero new allocations.
+        drop(a);
+        drop(b);
         pool.begin_frame();
         let a2 = pool.acquire(&mut host, 100, 50).unwrap();
         let b2 = pool.acquire(&mut host, 100, 50).unwrap();
-        assert_eq!(host.allocations, 2);
+        assert_eq!(host.allocations, 3);
         assert!(!Rc::ptr_eq(&a2, &b2));
-        assert!(Rc::ptr_eq(&a2, &a) || Rc::ptr_eq(&a2, &b));
+        let a2_ptr = Rc::as_ptr(&a2);
+        let b2_ptr = Rc::as_ptr(&b2);
+        assert!(a2_ptr == a_ptr || a2_ptr == b_ptr || b2_ptr == a_ptr || b2_ptr == b_ptr);
     }
 
     #[test]

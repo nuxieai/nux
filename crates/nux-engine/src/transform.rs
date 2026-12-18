@@ -27,6 +27,10 @@ pub struct TransformTable {
     pub local: Vec<Mat2D>,
     pub world: Vec<Mat2D>,
     pub render_opacity: Vec<f32>,
+    /// Tracks nodes targeted by an authored transform timeline or transition so
+    /// their stacking context stays active even at held identity keyframes
+    /// (`docs/CSS_LAYOUT.md:401`).
+    pub authored_transform: Vec<bool>,
     /// Optional per-parent post-transform applied to direct children (e.g.
     /// Android `EdgeEffect` overscroll stretch, which stretches scrolled content
     /// while leaving the viewport box and its overflow clip unscaled).
@@ -52,6 +56,7 @@ impl TransformTable {
             local: Vec::new(),
             world: Vec::new(),
             render_opacity: Vec::new(),
+            authored_transform: Vec::new(),
             child_transforms: HashMap::new(),
         };
         table.ensure_and_reset_slot(NodeIdx::ROOT);
@@ -75,6 +80,7 @@ impl TransformTable {
         self.local.reserve(additional);
         self.world.reserve(additional);
         self.render_opacity.reserve(additional);
+        self.authored_transform.reserve(additional);
     }
 
     /// Ensure slot `idx` exists and reset it to identity defaults.
@@ -101,6 +107,7 @@ impl TransformTable {
             self.local.push(Mat2D::default());
             self.world.push(Mat2D::default());
             self.render_opacity.push(1.0);
+            self.authored_transform.push(false);
         } else if i > len {
             let new_len = i.saturating_add(1);
             self.x.resize(new_len, 0.0);
@@ -118,6 +125,7 @@ impl TransformTable {
             self.local.resize(new_len, Mat2D::default());
             self.world.resize(new_len, Mat2D::default());
             self.render_opacity.resize(new_len, 1.0);
+            self.authored_transform.resize(new_len, false);
         } else {
             if let Some(v) = self.x.get_mut(i) {
                 *v = 0.0;
@@ -163,6 +171,9 @@ impl TransformTable {
             }
             if let Some(v) = self.render_opacity.get_mut(i) {
                 *v = 1.0;
+            }
+            if let Some(v) = self.authored_transform.get_mut(i) {
+                *v = false;
             }
         }
     }
@@ -218,6 +229,19 @@ impl TransformTable {
         self.child_transforms.get(&parent).copied()
     }
 
+    /// Marks `idx` as carrying an authored transform timeline/transition target,
+    /// returning `true` if this is the first time it was marked.
+    #[inline]
+    pub fn mark_authored_transform(&mut self, idx: NodeIdx) -> bool {
+        if let Some(slot) = self.authored_transform.get_mut(idx.as_usize())
+            && !*slot
+        {
+            *slot = true;
+            return true;
+        }
+        false
+    }
+
     /// Returns `true` when `idx` carries a non-identity authored transform
     /// (`translate`, `rotate`, or `scale`) distinct from layout placement.
     #[inline]
@@ -229,6 +253,18 @@ impl TransformTable {
         let sx = self.scale_x.get(i).copied().unwrap_or(1.0);
         let sy = self.scale_y.get(i).copied().unwrap_or(1.0);
         x != 0.0 || y != 0.0 || r != 0.0 || sx != 1.0 || sy != 1.0
+    }
+
+    /// Returns `true` when `idx` requires a transform stacking context: either
+    /// its current transform is non-identity or it is targeted by an authored
+    /// transform timeline/transition (`docs/CSS_LAYOUT.md:401`).
+    #[inline]
+    pub fn has_transform_stacking_ctx(&self, idx: NodeIdx) -> bool {
+        self.authored_transform
+            .get(idx.as_usize())
+            .copied()
+            .unwrap_or(false)
+            || self.has_non_identity_transform(idx)
     }
 
     /// Update only dirty, awake, non-collapsed subtrees using `stack` as scratch
