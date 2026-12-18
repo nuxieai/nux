@@ -475,11 +475,20 @@ impl EngineAssetStore {
         if self.models3d.is_empty() {
             return;
         }
-        for m in &self.models3d {
+        for (slot, m) in self.models3d.iter().enumerate() {
             if let Some(baked) = m.baked_or_bake() {
+                // Only bind `m.name` when this slot is still the authoritative owner
+                // in `model3d_by_name` so replaying vector order after a rename never
+                // lets an older entry steal the name from its current owner.
+                let effective_name =
+                    if !m.name.is_empty() && self.model3d_by_name.get(&m.name) == Some(&slot) {
+                        m.name.clone()
+                    } else {
+                        String::new()
+                    };
                 let _ = scene.register_baked_model3d_asset_revision(
                     m.asset_id,
-                    m.name.clone(),
+                    effective_name,
                     baked,
                     m.revision,
                 );

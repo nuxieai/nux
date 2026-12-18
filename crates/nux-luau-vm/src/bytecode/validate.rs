@@ -51,6 +51,9 @@ pub struct BytecodeModuleSummary {
     /// True iff any prototype reads a Scene3D-exclusive global (`Quat` or
     /// `Mesh3D`) via `GETIMPORT` or `GETGLOBAL`.
     pub references_scene3d_globals: bool,
+    /// True iff the top-level main prototype directly reads a Scene3D-exclusive
+    /// global (`Quat` or `Mesh3D`) at module load scope.
+    pub main_references_scene3d_globals: bool,
     /// True iff any table template key or typed instruction operand reads a
     /// `CONSTANT_IMPORT` whose type/non-nil validity depends on the runtime
     /// environment (e.g. `math.pi` in `ADDK`).
@@ -218,6 +221,8 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
         budget.reserve_vec::<u8>(proto_count, "proto upvalue table")?;
     let (mut proto_pure_closure, _proto_pure_bytes) =
         budget.reserve_vec::<bool>(proto_count, "proto summary table")?;
+    let (mut proto_scene3d_globals, _proto_scene3d_bytes) =
+        budget.reserve_vec::<bool>(proto_count, "proto globals table")?;
     let mut references_scene3d_globals = false;
     let mut has_env_dependent_constants = false;
     for proto_index in 0..proto_count {
@@ -233,6 +238,7 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
         )?;
         proto_nups.push(info.nups);
         proto_pure_closure.push(info.returns_pure_closure);
+        proto_scene3d_globals.push(info.references_scene3d_globals);
         references_scene3d_globals |= info.references_scene3d_globals;
         has_env_dependent_constants |= info.has_env_dependent_constants;
         estimated_load_heap_bytes =
@@ -260,6 +266,10 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
     Ok(BytecodeModuleSummary {
         main_returns_pure_closure: proto_pure_closure.get(main_id).copied().unwrap_or(false),
         references_scene3d_globals,
+        main_references_scene3d_globals: proto_scene3d_globals
+            .get(main_id)
+            .copied()
+            .unwrap_or(false),
         has_env_dependent_constants,
         estimated_load_heap_bytes,
     })

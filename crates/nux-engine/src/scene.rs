@@ -1586,11 +1586,14 @@ impl Scene {
         baked: std::sync::Arc<crate::model3d::BakedModel3d>,
         revision: u64,
     ) -> std::sync::Arc<nux_model3d::Model> {
-        let prev_rev = self.models.registered_asset(asset_id).map(|a| a.revision);
+        let unchanged = revision != 0
+            && self.models.registered_asset(asset_id).is_some_and(|a| {
+                a.revision == revision && std::sync::Arc::ptr_eq(&a.baked, &baked.baked)
+            });
         let model = self
             .models
             .register_baked_asset_revision(asset_id, name, baked, revision);
-        if revision == 0 || prev_rev != Some(revision) {
+        if !unchanged {
             if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
                 self.scene3d.sync_model_asset(reg);
             }

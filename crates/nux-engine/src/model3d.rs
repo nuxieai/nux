@@ -339,6 +339,7 @@ impl Model3dTable {
         if revision != 0
             && let Some(existing) = self.assets.get(&asset_id)
             && existing.revision == revision
+            && Arc::ptr_eq(&existing.baked, &baked_asset.baked)
         {
             if !name.is_empty() {
                 self.asset_names.insert(name.clone(), asset_id);
