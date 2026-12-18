@@ -3186,9 +3186,10 @@ fn hit_test_subtree(
         child = tree.prev_sibling(child);
     }
 
-    let neg_behind_self = node == NodeIdx::ROOT
+    let neg_behind_self = (node == NodeIdx::ROOT
         || flags.contains(NodeFlags::IS_STACKING_CTX)
-        || child_stacking_layer(tree, layout, node).is_some();
+        || child_stacking_layer(tree, layout, node).is_some())
+        && !flags.intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0));
     if neg_behind_self {
         // 5a. Stacking context owner itself (paints in front of negative z-index children).
         if let Some(hit) = hit_test_self(tree, transforms, layout, texts, node, point) {
@@ -3532,9 +3533,10 @@ fn collect_hits_subtree(
         child = tree.prev_sibling(child);
     }
 
-    let neg_behind_self = node == NodeIdx::ROOT
+    let neg_behind_self = (node == NodeIdx::ROOT
         || flags.contains(NodeFlags::IS_STACKING_CTX)
-        || child_stacking_layer(tree, layout, node).is_some();
+        || child_stacking_layer(tree, layout, node).is_some())
+        && !flags.intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0));
     if neg_behind_self {
         collect_hits_self(tree, transforms, layout, texts, node, point, out);
         if !neg_ctxs.is_empty() {

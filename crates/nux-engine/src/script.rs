@@ -1116,7 +1116,9 @@ impl ScriptTable {
             }
             #[cfg(feature = "scripting-luau")]
             {
-                self.builtin_emits.borrow_mut().retain(|(sid, ..)| *sid != id);
+                self.builtin_emits
+                    .borrow_mut()
+                    .retain(|(sid, ..)| *sid != id);
                 let mut cur = self.builtin_cursor.borrow_mut();
                 if matches!(*cur, Some((sid, _)) if sid == id) {
                     *cur = None;
@@ -1213,8 +1215,10 @@ impl ScriptTable {
             if !s.alive {
                 continue;
             }
-            if matches!(s.protocol, ScriptProtocol::Drawable | ScriptProtocol::Layout)
-                && let Some(ext) = s.external.as_mut()
+            if matches!(
+                s.protocol,
+                ScriptProtocol::Drawable | ScriptProtocol::Layout
+            ) && let Some(ext) = s.external.as_mut()
             {
                 ext.set_pixel_ratio(pr);
             }
@@ -2345,7 +2349,14 @@ impl ScriptTable {
 
         #[cfg(not(feature = "scripting-luau"))]
         {
-            let _ = (name, bytecode, solved_w, solved_h, size_cell, inputs_snapshot);
+            let _ = (
+                name,
+                bytecode,
+                solved_w,
+                solved_h,
+                size_cell,
+                inputs_snapshot,
+            );
             let err = ScriptError::Unsupported;
             if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                 s.external = None;
@@ -2786,9 +2797,11 @@ impl ScriptTable {
                 .filter(|s| s.alive)
                 .and_then(|s| {
                     let protocol = s.protocol;
-                    s.methods
-                        .as_ref()
-                        .and_then(|m| m.resize.as_ref().map(|f| (protocol, m.self_table.clone(), f.clone())))
+                    s.methods.as_ref().and_then(|m| {
+                        m.resize
+                            .as_ref()
+                            .map(|f| (protocol, m.self_table.clone(), f.clone()))
+                    })
                 });
             if let Some((protocol, self_table, resize_fn)) = maybe_call {
                 self.reset_budget();
@@ -2867,7 +2880,9 @@ impl ScriptTable {
                 return 0;
             };
             // `draw` is pure rendering; drop any draw-time side effects before returning.
-            self.builtin_emits.borrow_mut().retain(|(sid, ..)| *sid != id);
+            self.builtin_emits
+                .borrow_mut()
+                .retain(|(sid, ..)| *sid != id);
             {
                 let mut cur = self.builtin_cursor.borrow_mut();
                 if matches!(*cur, Some((sid, _)) if sid == id) {
@@ -3416,10 +3431,7 @@ fn build_builtin_context_table(
         };
         let mut q = emits_c.borrow_mut();
         let entry_bytes = script_event_bytes(&name, &payload);
-        let current_bytes: usize = q
-            .iter()
-            .map(|(_, n, p)| script_event_bytes(n, p))
-            .sum();
+        let current_bytes: usize = q.iter().map(|(_, n, p)| script_event_bytes(n, p)).sum();
         if q.len() >= MAX_PENDING_SCENE3D_EVENTS
             || current_bytes.saturating_add(entry_bytes) > MAX_SCENE3D_PENDING_EVENT_BYTES
         {

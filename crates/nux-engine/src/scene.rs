@@ -8002,6 +8002,7 @@ impl Scene {
             self.layout
                 .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
         }
+        let mut resync_parent_ctx = false;
         for &(r_idx, maybe_cid) in &self.retire_scratch {
             self.follow_sources.remove(&r_idx);
             self.presentation_progress.remove(&r_idx);
@@ -8262,8 +8263,11 @@ impl Scene {
                     self.draw_order.retire_clip(self.tree.payload(r_idx));
                 }
                 NodeKind::PropertyTransition => {
-                    self.motions
-                        .retire_property_transition(self.tree.payload(r_idx));
+                    let pt_id = self.tree.payload(r_idx);
+                    self.motions.retire_property_transition(pt_id);
+                    if r_idx == idx {
+                        resync_parent_ctx = true;
+                    }
                 }
                 NodeKind::LiveFlight => {
                     self.flights.retire_flight_record(self.tree.payload(r_idx));
@@ -8282,6 +8286,14 @@ impl Scene {
             }
         }
         self.mark_stacking_ctx_dirty(parent_ctx);
+        if resync_parent_ctx
+            && parent_idx.is_some()
+            && parent_idx != NodeIdx::ROOT
+            && self.tree.is_idx_alive(parent_idx)
+            && self.tree.kind(parent_idx) == NodeKind::Box
+        {
+            self.sync_box_stacking_ctx(parent_idx, BoxId(self.tree.payload(parent_idx)));
+        }
     }
 
     fn dirty_node_and_parent_ctx(&mut self, idx: NodeIdx) {
@@ -8314,8 +8326,23 @@ impl Scene {
             .copied()
             .unwrap_or(1.0)
             < 1.0;
+        let has_transform_transition = self
+            .motions
+            .has_property_transition_for(owner_node, PROP_NODE_X)
+            || self
+                .motions
+                .has_property_transition_for(owner_node, PROP_NODE_Y)
+            || self
+                .motions
+                .has_property_transition_for(owner_node, PROP_ROTATION)
+            || self
+                .motions
+                .has_property_transition_for(owner_node, PROP_SCALE_X)
+            || self
+                .motions
+                .has_property_transition_for(owner_node, PROP_SCALE_Y);
         let has_transform = self.layout.has_css_style(owner_box)
-            && self.transforms.has_transform_stacking_ctx(owner_node);
+            && (self.transforms.has_transform_stacking_ctx(owner_node) || has_transform_transition);
         let needs_ctx = z_opt.is_some() || fade_outside > 0 || is_translucent || has_transform;
         let z_index = z_opt.unwrap_or(0);
 
@@ -9079,31 +9106,12 @@ impl Scene {
                     .motions
                     .set_property_transition_property(pt_id, property, value);
                 if property == 60033 {
-                    let target_prop = match value {
-                        BorrowedValue::Unsigned(u) => Some(u as u16),
-                        BorrowedValue::Number(n) if n.is_finite() && n >= 0.0 => Some(n as u16),
-                        _ => None,
-                    };
-                    if let Some(tp) = target_prop
-                        && matches!(
-                            tp,
-                            PROP_NODE_X
-                                | PROP_NODE_X_ALT
-                                | PROP_NODE_Y
-                                | PROP_NODE_Y_ALT
-                                | PROP_ROTATION
-                                | PROP_SCALE_X
-                                | PROP_SCALE_Y
-                        )
+                    let owner = self.tree.parent(idx);
+                    if owner.is_some()
+                        && owner != NodeIdx::ROOT
+                        && self.tree.kind(owner) == NodeKind::Box
                     {
-                        let owner = self.tree.parent(idx);
-                        if owner.is_some()
-                            && self.transforms.mark_authored_transform(owner)
-                            && self.tree.kind(owner) == NodeKind::Box
-                            && owner != NodeIdx::ROOT
-                        {
-                            self.sync_box_stacking_ctx(owner, BoxId(self.tree.payload(owner)));
-                        }
+                        self.sync_box_stacking_ctx(owner, BoxId(self.tree.payload(owner)));
                     }
                 }
                 return changed;

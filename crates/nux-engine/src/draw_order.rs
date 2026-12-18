@@ -504,11 +504,13 @@ fn has_asleep_or_collapsed_chain(tree: &TreeTable, node: NodeIdx) -> bool {
 #[inline]
 fn node_has_opacity_isolation(
     tree: &TreeTable,
+    layout: &LayoutTable,
     transforms: &TransformTable,
     node: NodeIdx,
 ) -> bool {
     node != NodeIdx::ROOT
         && tree.kind(node) == NodeKind::Box
+        && layout.has_css_style(BoxId(tree.payload(node)))
         && transforms
             .opacity
             .get(node.as_usize())
@@ -518,11 +520,13 @@ fn node_has_opacity_isolation(
 }
 
 /// Find the highest strict ancestor of `anchor` strictly below `stop_at` that
-/// owns a direct `ShaderEffect`, establishes an opacity isolation group, or is
-/// itself a lifted flight root.
+/// owns a direct `ShaderEffect` or is itself a lifted flight root.
+/// Translucent opacity wrappers are intentionally NOT hoisted past here so
+/// lifted flights remain in their anchor's paint order and trigger the
+/// sandwiched-flight isolation bypass per `docs/CSS_LAYOUT.md:421`.
 fn highest_hoist_ancestor(
     tree: &TreeTable,
-    transforms: &TransformTable,
+    _transforms: &TransformTable,
     flights: &FlightTable,
     shaders: &ShaderTable,
     anchor: NodeIdx,
@@ -533,7 +537,6 @@ fn highest_hoist_ancestor(
     while cursor.is_some() && cursor != stop_at {
         if flights.is_surface_lifted(cursor)
             || !collect_direct_shader_effects(tree, shaders, cursor).is_empty()
-            || node_has_opacity_isolation(tree, transforms, cursor)
         {
             hoist = Some(cursor);
         }
@@ -1277,10 +1280,13 @@ fn box_clip_axes(tree: &TreeTable, layout: &LayoutTable, node: NodeIdx) -> (bool
         return (false, false);
     }
     let flags = tree.flags(node);
-    if flags.intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::HAS_SCROLL.0)) {
+    if flags.contains(NodeFlags::CLIPS) {
         return (true, true);
     }
-    layout.box_overflow_axes(BoxId(tree.payload(node)))
+    if flags.contains(NodeFlags::CLIPS_OVERFLOW) {
+        return layout.box_overflow_axes(BoxId(tree.payload(node)));
+    }
+    (false, false)
 }
 
 impl DrawOrder {
@@ -1848,13 +1854,21 @@ impl DrawOrder {
                 self.scratch_flow.clear();
                 self.scratch_flow
                     .reserve(self.scratch_neg.len().saturating_add(items.len()));
-                if let Some(prefix) = items.get(..owner_prefix_len) {
+                // Keep negative-z children inside the owner's clip bracket when the
+                // stacking context clips overflow; non-clipping stacking contexts keep
+                // negative-z children behind the owner's paint to match `input.rs`.
+                let split_at = if pushed_owner_clip || owner_shape_clips > 0 {
+                    owner_prefix_len
+                } else {
+                    0
+                };
+                if let Some(prefix) = items.get(..split_at) {
                     self.scratch_flow.extend_from_slice(prefix);
                 }
                 for &(_, _, cid) in &self.scratch_neg {
                     self.scratch_flow.push(DrawOp::ChildCtx(cid));
                 }
-                if let Some(rest) = items.get(owner_prefix_len..) {
+                if let Some(rest) = items.get(split_at..) {
                     self.scratch_flow.extend_from_slice(rest);
                 }
                 std::mem::swap(&mut items, &mut self.scratch_flow);
@@ -1876,7 +1890,7 @@ impl DrawOrder {
                         && subtree_has_hosted_flight(tree, layout, &plan, owner, owner_is_full));
             let owner_isolates_opacity = owner_effects.is_empty()
                 && !has_sandwiched_flight
-                && node_has_opacity_isolation(tree, transforms, owner);
+                && node_has_opacity_isolation(tree, layout, transforms, owner);
             if !owner_effects.is_empty() {
                 let mut wrapped = Vec::with_capacity(
                     items.len()
@@ -2162,7 +2176,7 @@ impl DrawOrder {
         };
         let owner_isolates_opacity = owner_effects.is_empty()
             && !marker_ancestors.contains(&owner)
-            && node_has_opacity_isolation(tree, transforms, owner);
+            && node_has_opacity_isolation(tree, layout, transforms, owner);
         for &shader_id in owner_effects.iter().rev() {
             out.push(InterleavedDrawOp::Op(DrawOp::PushShaderEffect {
                 node: owner,
@@ -2180,9 +2194,52 @@ impl DrawOrder {
             out.push(InterleavedDrawOp::EnterContainer(owner));
         }
 
-        // CSS stacking-context order (CSS 2.1 Appendix E): owner paint/clip
-        // -> negative z-index -> in-flow -> z-level 0 -> positive z-index
-        // -> pop clips (for non-full isolators) -> above-list / end_flights.
+        let owner_clips = is_non_root_box
+            && tree
+                .flags(owner)
+                .intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0));
+        let owner_has_shape_clips = !self.owner_to_clips.is_empty()
+            && self
+                .owner_to_clips
+                .get(&owner)
+                .is_some_and(|ids| !ids.is_empty());
+        let neg_inside_owner_clip = owner_clips || owner_has_shape_clips;
+
+        hoist_escaped_ctxs(
+            tree,
+            layout,
+            flights,
+            shaders,
+            &self.ctxs,
+            &self.owner_to_clips,
+            &self.clips,
+            plan,
+            owner,
+            ctx_id,
+            Some(&mut neg_ctxs),
+            None,
+            None,
+        );
+        if !neg_ctxs.is_empty() {
+            neg_ctxs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        }
+        if !neg_inside_owner_clip {
+            for &(_, _, cid) in &neg_ctxs {
+                self.collect_interleaved_ctx(
+                    cid,
+                    tree,
+                    transforms,
+                    layout,
+                    flights,
+                    shaders,
+                    plan,
+                    marker_nodes,
+                    marker_ancestors,
+                    out,
+                );
+            }
+        }
+
         let mut pushed_owner_clip = false;
         if is_non_root_box {
             let box_id = BoxId(tree.payload(owner));
@@ -2218,24 +2275,7 @@ impl DrawOrder {
         if marker_nodes.contains(&owner) {
             out.push(InterleavedDrawOp::Marker(owner));
         }
-
-        hoist_escaped_ctxs(
-            tree,
-            layout,
-            flights,
-            shaders,
-            &self.ctxs,
-            &self.owner_to_clips,
-            &self.clips,
-            plan,
-            owner,
-            ctx_id,
-            Some(&mut neg_ctxs),
-            None,
-            None,
-        );
-        if !neg_ctxs.is_empty() {
-            neg_ctxs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        if neg_inside_owner_clip {
             for &(_, _, cid) in &neg_ctxs {
                 self.collect_interleaved_ctx(
                     cid,
@@ -3217,6 +3257,7 @@ impl DrawOrder {
                         texts,
                         media,
                         videos,
+                        shaders,
                         node,
                         base_w,
                         base_h,
@@ -3407,6 +3448,15 @@ impl DrawOrder {
                 let mut w = base_w;
                 let mut h = base_h;
                 let mut world = transforms.world(node);
+                let owner_is_full = node_isolation_kind(
+                    tree,
+                    layout,
+                    shaders,
+                    &self.owner_to_clips,
+                    &self.clips,
+                    node,
+                ) == NodeIsolation::Full;
+                let inside_active_capture = effect_stack.iter().any(|c| c.canvas.is_some());
                 // Single-leaf zero-overhead optimization: only isolate into an offscreen
                 // group target when effective opacity is strictly in (0, 1) and the subtree
                 // contains >= 2 painted primitives (with no `fade_outside == 2` escape and
@@ -3414,27 +3464,38 @@ impl DrawOrder {
                 if needs_isolation_opacity
                     && composite_opacity > 0.0
                     && subtree_needs_opacity_isolation(
-                        tree, layout, transforms, shapes, shaders, node,
+                        tree,
+                        layout,
+                        transforms,
+                        shapes,
+                        texts,
+                        shaders,
+                        node,
+                        owner_is_full,
                     )
                     && let Some(host) = factory.canvas_content_host()
                 {
                     let owner_clip_axes = box_clip_axes(tree, layout, node);
-                    if let Some((min_x, min_y, max_x, max_y)) =
-                        compute_subtree_local_painted_bounds(
-                            tree,
-                            layout,
-                            transforms,
-                            shapes,
-                            texts,
-                            media,
-                            videos,
-                            node,
-                            base_w,
-                            base_h,
-                            owner_clip_axes,
-                        )
-                        .and_then(|b| clamp_bounds_to_viewport(transforms, node, b, 0.0))
-                    {
+                    let raw_bounds = compute_subtree_local_painted_bounds(
+                        tree,
+                        layout,
+                        transforms,
+                        shapes,
+                        texts,
+                        media,
+                        videos,
+                        shaders,
+                        node,
+                        base_w,
+                        base_h,
+                        owner_clip_axes,
+                    );
+                    let final_bounds = if inside_active_capture {
+                        raw_bounds
+                    } else {
+                        raw_bounds.and_then(|b| clamp_bounds_to_viewport(transforms, node, b, 0.0))
+                    };
+                    if let Some((min_x, min_y, max_x, max_y)) = final_bounds {
                         w = (max_x - min_x).max(0.0);
                         h = (max_y - min_y).max(0.0);
                         world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
@@ -5490,7 +5551,8 @@ fn collect_lifted_node_ops(
         return;
     }
     let effects = collect_direct_shader_effects(tree, shaders, node);
-    let isolates_opacity = effects.is_empty() && node_has_opacity_isolation(tree, transforms, node);
+    let isolates_opacity =
+        effects.is_empty() && node_has_opacity_isolation(tree, layout, transforms, node);
     for &shader_id in effects.iter().rev() {
         out.push(DrawOp::PushShaderEffect { node, shader_id });
     }
@@ -5775,18 +5837,55 @@ fn box_local_paint_bounds_with_shadows(
                 continue;
             }
             let spread = paint.shadow_spread.max(0.0);
+            let stroke_outset = match paint.kind {
+                PaintKind::Stroke {
+                    thickness,
+                    cap,
+                    join,
+                    ..
+                } => nux_render_api::paint_outset::paint_bounds_outset(
+                    Some(&nux_render_api::StrokeParams {
+                        thickness: thickness.max(0.0),
+                        join,
+                        cap,
+                        position: nux_render_api::StrokePosition::Center,
+                    }),
+                    0.0,
+                ),
+                PaintKind::Fill { .. } => 0.0,
+            };
             let (blur, ox, oy) = match paint.feather {
                 Some(f) if f.enabled && !f.inner => {
                     (f.strength.max(0.0) * 3.0, f.offset_x, f.offset_y)
                 }
-                _ if spread > 0.0 => (0.0, 0.0, 0.0),
+                _ if spread > 0.0 || stroke_outset > 0.0 => (0.0, 0.0, 0.0),
                 _ => continue,
             };
-            let expand = spread + blur;
+            let expand = spread + blur + stroke_outset;
             min_x = min_x.min(ox - expand);
             min_y = min_y.min(oy - expand);
             max_x = max_x.max(cw.max(0.0) + ox + expand);
             max_y = max_y.max(ch.max(0.0) + oy + expand);
+        }
+        if layout.focus_ring_color(box_id).is_some() {
+            min_x = min_x.min(-2.0);
+            min_y = min_y.min(-2.0);
+            max_x = max_x.max(cw.max(0.0) + 2.0);
+            max_y = max_y.max(ch.max(0.0) + 2.0);
+        }
+        let press_amount = layout.press_amount(box_id);
+        if press_amount > 0.0
+            && let Some(ps) = layout.press_scale(box_id)
+        {
+            let scale = 1.0 + (ps - 1.0) * press_amount;
+            if scale > 1.0 {
+                let cx = cw.max(0.0) * 0.5;
+                let cy = ch.max(0.0) * 0.5;
+                min_x = min_x.min(cx + (min_x - cx) * scale);
+                min_y = min_y.min(cy + (min_y - cy) * scale);
+                max_x = max_x.max(cx + (max_x - cx) * scale);
+                max_y = max_y.max(cy + (max_y - cy) * scale);
+            }
         }
     }
     (min_x, min_y, max_x, max_y)
@@ -5794,9 +5893,9 @@ fn box_local_paint_bounds_with_shadows(
 
 /// Computes the union of visible painted bounds of `owner` and its unclipped
 /// descendants in `owner`'s local coordinate space, including box shadow outsets.
-/// Returns `None` if an unclipped visible `NodeKind::Shape` is encountered whose
-/// vector geometry bounds cannot be conservatively guaranteed without cropping,
-/// allowing the caller to bypass offscreen capture and preserve unshaded pixels.
+/// Returns `None` if an unclipped descendant's painted bounds cannot be
+/// conservatively guaranteed without cropping (or if an ORE-backed shape paint
+/// would sample uninitialized output on deferred replay).
 #[allow(clippy::too_many_arguments)]
 fn compute_subtree_local_painted_bounds(
     tree: &TreeTable,
@@ -5806,6 +5905,7 @@ fn compute_subtree_local_painted_bounds(
     texts: &TextTable,
     media: &MediaTable,
     videos: &VideoTable,
+    shaders: &ShaderTable,
     owner: NodeIdx,
     base_w: f32,
     base_h: f32,
@@ -5842,6 +5942,7 @@ fn compute_subtree_local_painted_bounds(
         texts: &TextTable,
         media: &MediaTable,
         videos: &VideoTable,
+        shaders: &ShaderTable,
         inv_owner: Mat2D,
         node: NodeIdx,
         clip_x: Option<(f32, f32)>,
@@ -5853,7 +5954,38 @@ fn compute_subtree_local_painted_bounds(
             return true;
         }
         let kind = tree.kind(node);
+        if matches!(kind, NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout)
+            && tree.node_is_css_visible(node)
+            && (clip_x.is_none() || clip_y.is_none())
+        {
+            // Unclipped scripted drawables can paint outside their owner box.
+            return false;
+        }
+        if kind == NodeKind::Text
+            && tree.node_is_css_visible(node)
+            && (clip_x.is_none() || clip_y.is_none())
+            && let Some(t) = texts.text(TextId(tree.payload(node)))
+            && (!t.modifier_groups.is_empty()
+                || t.styles.iter().any(|&sid| {
+                    texts.style(sid).is_some_and(|st| {
+                        st.paints.iter().any(|&pid| {
+                            shapes.paint(pid).is_some_and(|p| {
+                                p.visible
+                                    && (matches!(p.kind, PaintKind::Stroke { .. })
+                                        || p.feather.is_some_and(|f| f.enabled))
+                            })
+                        })
+                    })
+                }))
+        {
+            // Unclipped text with modifiers, strokes, or feathers can paint past its layout rect.
+            return false;
+        }
         if kind == NodeKind::Shape && tree.node_is_css_visible(node) {
+            if shaders.owner_paint_awake(node, tree).is_some() {
+                // Avoid capturing ORE-backed shapes before deferred ORE passes run.
+                return false;
+            }
             let shape_id = ShapeId(tree.payload(node));
             if let Some((lx0, ly0, lx1, ly1)) = shape_local_paint_bounds(shapes, shape_id) {
                 let rel = inv_owner * transforms.world(node);
@@ -5892,8 +6024,8 @@ fn compute_subtree_local_painted_bounds(
             let mut ch = tree.first_child(node);
             while ch.is_some() {
                 if !visit(
-                    tree, layout, transforms, shapes, texts, media, videos, inv_owner, ch, clip_x,
-                    clip_y, bounds,
+                    tree, layout, transforms, shapes, texts, media, videos, shaders, inv_owner, ch,
+                    clip_x, clip_y, bounds,
                 ) {
                     return false;
                 }
@@ -6058,6 +6190,7 @@ fn compute_subtree_local_painted_bounds(
                 texts,
                 media,
                 videos,
+                shaders,
                 inv_owner,
                 child,
                 next_clip_x,
@@ -6080,6 +6213,7 @@ fn compute_subtree_local_painted_bounds(
             texts,
             media,
             videos,
+            shaders,
             inv_owner,
             child,
             initial_clip_x,
@@ -6332,13 +6466,16 @@ fn subtree_has_hosted_flight(
 /// ORE-dependent draws that would precede ORE execution on deferred replay).
 /// Single-primitive translucent nodes skip offscreen allocation because direct
 /// opacity multiplication is visually identical.
+#[allow(clippy::too_many_arguments)]
 fn subtree_needs_opacity_isolation(
     tree: &TreeTable,
     layout: &LayoutTable,
     transforms: &TransformTable,
     shapes: &ShapeTable,
+    texts: &TextTable,
     shaders: &ShaderTable,
     owner: NodeIdx,
+    owner_is_full: bool,
 ) -> bool {
     let mut painted = 0u32;
     let mut stack = vec![owner];
@@ -6363,7 +6500,12 @@ fn subtree_needs_opacity_isolation(
             let fo = layout.fade_outside(box_id);
             if node != owner {
                 if fo == 3 {
-                    // `fade_outside == 3` paints outside `PushIsolation`.
+                    // For non-full owners, `fade_outside == 3` paints outside `PushIsolation`.
+                    // For full/viewport owners, it remains inside the owner's bracket so
+                    // bypass isolation to avoid fading an above-list overlay.
+                    if owner_is_full {
+                        return false;
+                    }
                     continue;
                 }
                 if fo == 2 {
@@ -6398,10 +6540,13 @@ fn subtree_needs_opacity_isolation(
                 }
                 painted = painted.saturating_add(box_paint_count);
             }
+        } else if kind == NodeKind::ShaderEffect {
+            if shaders.is_effect_active(ShaderId(tree.payload(node))) {
+                return false;
+            }
         } else if matches!(
             kind,
             NodeKind::ShaderDrawable
-                | NodeKind::ShaderEffect
                 | NodeKind::ShaderPaint
                 | NodeKind::Model3d
                 | NodeKind::Scene3d
@@ -6409,8 +6554,9 @@ fn subtree_needs_opacity_isolation(
             return false;
         } else if tree.node_is_css_visible(node) {
             match kind {
-                NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout => {
-                    // Scripts can emit multiple overlapping paths in one draw.
+                NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout | NodeKind::TextInput => {
+                    // Scripts and TextInput (selection + glyphs + caret) can emit
+                    // multiple overlapping primitives in one draw.
                     painted = painted.saturating_add(2);
                 }
                 NodeKind::Shape => {
@@ -6422,7 +6568,24 @@ fn subtree_needs_opacity_isolation(
                     });
                     painted = painted.saturating_add(shape_paints);
                 }
-                NodeKind::Text | NodeKind::TextInput | NodeKind::Image | NodeKind::Video => {
+                NodeKind::Text => {
+                    let max_style_paints = texts.text(TextId(tree.payload(node))).map_or(1, |t| {
+                        t.styles
+                            .iter()
+                            .filter_map(|&sid| texts.style(sid))
+                            .map(|st| {
+                                st.paints
+                                    .iter()
+                                    .filter(|&&pid| shapes.paint(pid).is_some_and(|p| p.visible))
+                                    .count() as u32
+                            })
+                            .max()
+                            .unwrap_or(1)
+                            .max(1)
+                    });
+                    painted = painted.saturating_add(max_style_paints);
+                }
+                NodeKind::Image | NodeKind::Video => {
                     painted = painted.saturating_add(1);
                 }
                 _ => {}
