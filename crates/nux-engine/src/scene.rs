@@ -764,6 +764,10 @@ pub struct Scene {
     /// Interactive `<canvas>` overlays that declined `pointerDown` for a given
     /// `pointer_id`, suppressed from blocking press-release hit-tests until up/cancel.
     declined_script_overlays: FastMap<i32, Vec<NodeIdx>>,
+    /// Optional hook installed by [`crate::player::EngineFile`] so scenes sync
+    /// cached `.glb` assets lazily right after an `NXCB` batch creates the first
+    /// `<model3d>` / `<scene3d>` node and strictly before Scene3D controllers run.
+    lazy_model3d_sync: Option<Rc<dyn Fn(&mut Scene)>>,
 }
 
 /// Expected schema field kind for a host driver property write.
@@ -905,7 +909,22 @@ impl Scene {
             script_cursor_owner: None,
             last_hover_hit: None,
             declined_script_overlays: FastMap::default(),
+            lazy_model3d_sync: None,
         }
+    }
+
+    pub(crate) fn set_lazy_model3d_sync(&mut self, sync: Rc<dyn Fn(&mut Scene)>) {
+        self.lazy_model3d_sync = Some(sync);
+    }
+
+    pub(crate) fn sync_lazy_models3d_if_present(&mut self) {
+        if self.models.is_empty() && self.scene3d.is_empty() {
+            return;
+        }
+        let Some(sync) = self.lazy_model3d_sync.clone() else {
+            return;
+        };
+        sync(self);
     }
 
     /// Update a live scroll/drag follow source's `(position, travel)` for `axis` (`0=Y, 1=X`).
@@ -5997,6 +6016,7 @@ impl Scene {
         let (create_count, box_count) = self.validate_stream(&stream)?;
         let receipt = self.apply_validated_stream(&stream, create_count, box_count);
         self.scene3d.advance_batch_seq();
+        self.sync_lazy_models3d_if_present();
         self.instantiate_pending_canvas_scripts_with_layout();
         let has_interactive_script = self.scripts.sync_interactive_flags(&mut self.tree);
         let instantiated_scene3d = self.instantiate_pending_scene3d_with_layout();

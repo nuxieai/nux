@@ -10,7 +10,7 @@
 //!   [`EngineDriver`] loop (up to [`MAX_DRIVER_ROUNDS`] = 8), and returns a
 //!   complete [`EngineStepOutput`] matching `nux_player_step`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -148,7 +148,7 @@ struct StoredShader {
 struct StoredModel3d {
     asset_id: u32,
     name: String,
-    bytes: Arc<[u8]>,
+    bytes: Vec<u8>,
     baked: Rc<RefCell<Option<Result<Arc<BakedModel3d>, String>>>>,
     revision: u64,
 }
@@ -355,7 +355,6 @@ impl EngineAssetStore {
         self.revision = self.revision.saturating_add(1);
         self.models3d_revision = self.models3d_revision.saturating_add(1);
         let entry_rev = self.models3d_revision;
-        let bytes_arc: Arc<[u8]> = Arc::from(bytes);
         if let Some(id) = explicit_id {
             if let Some(slot) = self.models3d.iter().position(|e| e.asset_id == id) {
                 let prev_name = std::mem::replace(&mut self.models3d[slot].name, name.to_owned());
@@ -366,8 +365,8 @@ impl EngineAssetStore {
                     self.model3d_by_name.remove(&prev_name);
                 }
                 let entry = &mut self.models3d[slot];
-                let same_bytes = entry.bytes.as_ref() == bytes_arc.as_ref();
-                entry.bytes = bytes_arc;
+                let same_bytes = entry.bytes == bytes;
+                entry.bytes = bytes;
                 if let Some(baked) = prebaked {
                     entry.baked = Rc::new(RefCell::new(Some(Ok(baked))));
                 } else if !same_bytes {
@@ -384,7 +383,7 @@ impl EngineAssetStore {
             self.models3d.push(StoredModel3d {
                 asset_id: id,
                 name: name.to_owned(),
-                bytes: bytes_arc,
+                bytes,
                 baked: Rc::new(RefCell::new(prebaked.map(Ok))),
                 revision: entry_rev,
             });
@@ -397,8 +396,8 @@ impl EngineAssetStore {
             && let Some(&slot) = self.model3d_by_name.get(name)
         {
             let entry = &mut self.models3d[slot];
-            let same_bytes = entry.bytes.as_ref() == bytes_arc.as_ref();
-            entry.bytes = bytes_arc;
+            let same_bytes = entry.bytes == bytes;
+            entry.bytes = bytes;
             if let Some(baked) = prebaked {
                 entry.baked = Rc::new(RefCell::new(Some(Ok(baked))));
             } else if !same_bytes {
@@ -412,7 +411,7 @@ impl EngineAssetStore {
         self.models3d.push(StoredModel3d {
             asset_id,
             name: name.to_owned(),
-            bytes: bytes_arc,
+            bytes,
             baked: Rc::new(RefCell::new(prebaked.map(Ok))),
             revision: entry_rev,
         });
@@ -436,7 +435,7 @@ impl EngineAssetStore {
             None
         }?;
         let entry = self.models3d.get(slot)?;
-        if entry.bytes.as_ref() != bytes {
+        if entry.bytes.as_slice() != bytes {
             return None;
         }
         entry
@@ -490,8 +489,7 @@ impl EngineAssetStore {
     }
 
     fn sync_into_scene(&self, scene: &mut Scene) {
-        let sync_models = !scene.models.is_empty() || !scene.scene3d.is_empty();
-        self.sync_into_scene_with_models(scene, sync_models);
+        self.sync_into_scene_with_models(scene, true);
     }
 
     fn sync_into_scene_with_models(&self, scene: &mut Scene, sync_models: bool) {
@@ -857,7 +855,7 @@ impl EngineFile {
         let &slot = store.model3d_by_name.get(name)?;
         let entry = store.models3d.get(slot)?;
         debug_assert_eq!(entry.name, name);
-        Some(entry.bytes.to_vec())
+        Some(entry.bytes.clone())
     }
 
     /// Commit an artboard template's command buffers at `artboard_index` so future
@@ -936,11 +934,26 @@ impl EngineFile {
             scene.scripts.set_external_backend(backend);
             scene.scripts.sync_interactive_flags(&mut scene.tree);
         }
+        let synced_models3d_revision = Rc::new(Cell::new(0u64));
+        scene.set_lazy_model3d_sync(make_lazy_model3d_sync(
+            Rc::clone(&self.assets),
+            Rc::clone(&synced_models3d_revision),
+        ));
         let assets_for_subscenes = Rc::clone(&self.assets);
         scene
             .scripts
             .set_scene_initializer(Rc::new(move |sub_scene| {
-                assets_for_subscenes.borrow().sync_into_scene(sub_scene);
+                let sub_synced_models3d_rev = Rc::new(Cell::new(0u64));
+                sub_scene.set_lazy_model3d_sync(make_lazy_model3d_sync(
+                    Rc::clone(&assets_for_subscenes),
+                    Rc::clone(&sub_synced_models3d_rev),
+                ));
+                let store = assets_for_subscenes.borrow();
+                let sync_models = !sub_scene.models.is_empty() || !sub_scene.scene3d.is_empty();
+                store.sync_into_scene_with_models(sub_scene, sync_models);
+                if sync_models {
+                    sub_synced_models3d_rev.set(store.models3d_revision);
+                }
             }));
         let synced_asset_revision = {
             let store = self.assets.borrow();
@@ -952,14 +965,6 @@ impl EngineFile {
                 .apply_command_buffer(&def.init_nxcb)
                 .map_err(|err| PlayerError::InitCommandFailed(format!("{err:?}")))?;
         }
-        let synced_models3d_revision = if !scene.models.is_empty() || !scene.scene3d.is_empty() {
-            let store = self.assets.borrow();
-            store.sync_models3d_into_scene(&mut scene);
-            scene.instantiate_pending_scripts();
-            store.models3d_revision
-        } else {
-            0
-        };
         Ok(EnginePlayer {
             id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed),
             scene,
@@ -1229,7 +1234,7 @@ pub struct EnginePlayer {
     pub scene: Scene,
     assets: Rc<RefCell<EngineAssetStore>>,
     synced_asset_revision: u64,
-    synced_models3d_revision: u64,
+    synced_models3d_revision: Rc<Cell<u64>>,
     driver: Option<Box<dyn EngineDriver>>,
     undelivered_events: VecDeque<EnginePlayerEvent>,
     drag_start_distance: f32,
@@ -1276,7 +1281,6 @@ impl EnginePlayer {
     pub fn apply_command_buffer(&mut self, bytes: &[u8]) -> Result<BatchReceipt, ApplyError> {
         let receipt = self.scene.apply_command_buffer(bytes)?;
         self.record_batch_bytes(bytes);
-        self.sync_models3d_if_needed();
         Ok(receipt)
     }
 
@@ -1461,18 +1465,6 @@ impl EnginePlayer {
         self.scene.awake_content_height()
     }
 
-    fn sync_models3d_if_needed(&mut self) {
-        if self.scene.models.is_empty() && self.scene.scene3d.is_empty() {
-            return;
-        }
-        let store = self.assets.borrow();
-        if !store.models3d.is_empty() && store.models3d_revision != self.synced_models3d_revision {
-            store.sync_models3d_into_scene(&mut self.scene);
-            self.scene.instantiate_pending_scripts();
-            self.synced_models3d_revision = store.models3d_revision;
-        }
-    }
-
     /// Pull any late-arriving asset registrations from the owning [`EngineFile`].
     pub fn sync_assets(&mut self) {
         let store = self.assets.borrow();
@@ -1481,15 +1473,15 @@ impl EnginePlayer {
             store.sync_into_scene_with_models(&mut self.scene, scene_uses_3d);
             self.synced_asset_revision = store.revision;
             if scene_uses_3d {
-                self.synced_models3d_revision = store.models3d_revision;
+                self.synced_models3d_revision.set(store.models3d_revision);
             }
         } else if scene_uses_3d
             && !store.models3d.is_empty()
-            && store.models3d_revision != self.synced_models3d_revision
+            && store.models3d_revision != self.synced_models3d_revision.get()
         {
             store.sync_models3d_into_scene(&mut self.scene);
             self.scene.instantiate_pending_scripts();
-            self.synced_models3d_revision = store.models3d_revision;
+            self.synced_models3d_revision.set(store.models3d_revision);
         }
     }
 
@@ -1891,6 +1883,19 @@ impl EnginePlayer {
     pub fn semantic_snapshot(&self) -> Vec<SemanticNodeSnapshot> {
         self.scene.semantic_snapshot()
     }
+}
+
+fn make_lazy_model3d_sync(
+    assets: Rc<RefCell<EngineAssetStore>>,
+    synced_models3d_revision: Rc<Cell<u64>>,
+) -> Rc<dyn Fn(&mut Scene)> {
+    Rc::new(move |scene: &mut Scene| {
+        let store = assets.borrow();
+        if !store.models3d.is_empty() && store.models3d_revision != synced_models3d_revision.get() {
+            store.sync_models3d_into_scene(scene);
+            synced_models3d_revision.set(store.models3d_revision);
+        }
+    })
 }
 
 fn collect_events(

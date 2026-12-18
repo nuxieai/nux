@@ -541,37 +541,35 @@ impl EngineScriptHost {
 
         // 1. Pure factory closure (`return function(...) ... end`):
         //    Module scope has zero global accesses or side effects and unconditionally
-        //    returns a function. Avoid eagerly booting the `<canvas>` ScriptVm:
-        //    - If the chunk references Scene3D-exclusive globals (`Quat` / `Mesh3D`),
-        //      it belongs exclusively to `Scene3dTable`.
-        //    - Otherwise keep bytes pending and compile into the `<canvas>` ScriptVm
-        //      lazily only if a `<canvas>` node instantiates it.
+        //    returns a function. Keep the bytecode pending so `<canvas>` nodes compile
+        //    it lazily on demand (including scripts that guard optional 3D globals like
+        //    `if Quat ~= nil then ... end`), without booting `<canvas>` `ScriptVm`
+        //    upfront for `<scene3d>` controllers.
         if summary.main_returns_pure_closure {
             self.programs.remove(name);
-            if summary.references_scene3d_globals {
-                self.pending_scripts.remove(name);
-            } else {
-                self.pending_scripts.insert(name.to_owned(), bytes.to_vec());
-            }
+            self.pending_scripts.insert(name.to_owned(), bytes.to_vec());
             return Ok(());
         }
 
         // 2. Non-trivial module scope referencing Scene3D-exclusive globals
-        //    (`Quat` / `Mesh3D`): validate directly as a Scene3D module without
-        //    booting a `<canvas>` ScriptVm that would fail on missing 3D globals.
+        //    (`Quat` / `Mesh3D`): try Scene3D validation first to avoid booting a
+        //    `<canvas>` `ScriptVm` that would error on missing 3D globals. Retain
+        //    `pending_scripts` if valid so a canvas module probing `Quat ~= nil` at
+        //    module scope can still compile lazily if mounted on `<canvas>`. If
+        //    Scene3D validation rejects it (e.g. a canvas module using both
+        //    `Path.new()` and `if Quat ~= nil`), fall through to `<canvas>` `ScriptVm`.
+        let mut tried_scene3d = false;
         if summary.references_scene3d_globals {
+            tried_scene3d = true;
             if nux_engine::scene3d::Scene3dTable::validate_scene3d_enveloped_module(name, bytes) {
                 self.programs.remove(name);
-                self.pending_scripts.remove(name);
+                self.pending_scripts.insert(name.to_owned(), bytes.to_vec());
                 return Ok(());
             }
-            return Err(ScriptError::new(format!(
-                "ScriptAsset '{name}': invalid Scene3D controller module"
-            )));
         }
 
-        // 3. Non-trivial module scope without Scene3D-exclusive globals:
-        //    register in `<canvas>` ScriptVm, falling back to Scene3D module
+        // 3. Non-trivial module scope (or fallback after Scene3D validation failed):
+        //    register in `<canvas>` `ScriptVm`, falling back to Scene3D module
         //    validation only for Scene3D handler tables (which return a table
         //    without `draw` rather than a `<canvas>` factory function).
         self.ensure_vm(factory)?;
@@ -586,7 +584,10 @@ impl EngineScriptHost {
                 Ok(())
             }
             Err(err) => {
-                if nux_engine::scene3d::Scene3dTable::validate_scene3d_enveloped_module(name, bytes)
+                if !tried_scene3d
+                    && nux_engine::scene3d::Scene3dTable::validate_scene3d_enveloped_module(
+                        name, bytes,
+                    )
                 {
                     self.programs.remove(name);
                     self.pending_scripts.remove(name);
@@ -1138,11 +1139,6 @@ impl EngineScriptArtboard {
         }
         for batch in &template.init_batches {
             let _ = scene.apply_command_buffer(batch);
-        }
-        if (!scene.models.is_empty() || !scene.scene3d.is_empty())
-            && let Some(init) = scene_init.as_ref()
-        {
-            init(&mut scene);
         }
         scene.advance(0.0);
         scene.refresh_layout();

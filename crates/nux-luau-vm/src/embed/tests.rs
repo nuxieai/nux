@@ -1252,6 +1252,170 @@ fn forgloop_reserved_aux_bits_are_rejected() -> TestResult {
     )
 }
 
+fn build_pure_closure_chunk_with_child_code(
+    child_maxstacksize: u8,
+    child_code: &[u32],
+) -> Vec<u8> {
+    use crate::bytecode::{op, tag};
+    // v3 bytecode with 2 protos:
+    // - proto 0: child closure (`child_code`)
+    // - proto 1 (main): `DUPCLOSURE R0 K0; RETURN R0 2` where K0 = Closure(proto 0)
+    let mut chunk = vec![
+        3u8, // version 3
+        0,   // string_count = 0
+        2,   // proto_count = 2
+        // --- proto 0 (child) ---
+        child_maxstacksize,
+        0, // numparams
+        0, // nups
+        0, // is_vararg
+        child_code.len() as u8,
+    ];
+    for &word in child_code {
+        chunk.extend_from_slice(&word.to_le_bytes());
+    }
+    chunk.extend_from_slice(&[
+        0, // sizek
+        0, // sizep
+        0, // linedefined
+        0, // debugname
+        0, // lineinfo
+        0, // debuginfo
+        // --- proto 1 (main) ---
+        2, // maxstacksize
+        0, // numparams
+        0, // nups
+        0, // is_vararg
+        2, // sizecode
+    ]);
+    let dupclosure: u32 = u32::from(op::DUPCLOSURE); // A=0, D=0
+    let ret1: u32 = u32::from(op::RETURN) | (2u32 << 16); // A=0, B=2 (return 1 value)
+    chunk.extend_from_slice(&dupclosure.to_le_bytes());
+    chunk.extend_from_slice(&ret1.to_le_bytes());
+    chunk.extend_from_slice(&[
+        1, // sizek = 1
+        tag::CONSTANT_CLOSURE,
+        0, // fid = 0
+        0, // sizep
+        0, // linedefined
+        0, // debugname
+        0, // lineinfo
+        0, // debuginfo
+        1, // main_id = 1
+    ]);
+    chunk
+}
+
+#[test]
+fn validate_bytecode_summary_matches_loader_verifier_on_child_protos() -> TestResult {
+    use crate::bytecode::{op, tag};
+
+    // Valid baseline pure-closure chunk passes both standalone validator and vm.load.
+    let ret0: u32 = u32::from(op::RETURN) | (1u32 << 16);
+    let valid = build_pure_closure_chunk_with_child_code(2, &[ret0]);
+    let summary =
+        crate::validate_bytecode_summary(&valid).map_err(|e| Error::Host(e.to_string()))?;
+    check(
+        summary.main_returns_pure_closure,
+        "valid pure closure chunk must report main_returns_pure_closure",
+    )?;
+    let mut vm = Vm::new()?;
+    let _ = vm.load(b"valid_pure", &valid)?;
+
+    // 1. Out-of-range register inside child proto (`MOVE R0, R9` with maxstacksize=2).
+    let bad_reg: u32 = u32::from(op::MOVE) | (9u32 << 16);
+    let bad_reg_chunk = build_pure_closure_chunk_with_child_code(2, &[bad_reg, ret0]);
+    check(
+        crate::validate_bytecode_summary(&bad_reg_chunk).is_err(),
+        "validate_bytecode_summary must reject out-of-range register in child proto",
+    )?;
+    check(
+        vm.load(b"bad_reg", &bad_reg_chunk).is_err(),
+        "vm.load must also reject out-of-range register in child proto",
+    )?;
+
+    // 2. Jump landing on an AUX word (`JUMP +2` jumping into LOADKX's AUX word at pc 2).
+    let jump_to_aux: u32 = u32::from(op::JUMP) | (1u32 << 16); // next=1, target=1+1=2 (AUX of LOADKX at pc 1)
+    let loadkx: u32 = u32::from(op::LOADKX);
+    let aux_zero: u32 = 0;
+    let bad_jump_chunk =
+        build_pure_closure_chunk_with_child_code(2, &[jump_to_aux, loadkx, aux_zero, ret0]);
+    check(
+        crate::validate_bytecode_summary(&bad_jump_chunk).is_err(),
+        "validate_bytecode_summary must reject jump landing on AUX word in child proto",
+    )?;
+    check(
+        vm.load(b"bad_jump", &bad_jump_chunk).is_err(),
+        "vm.load must also reject jump landing on AUX word",
+    )?;
+
+    // 3. NAMECALL not followed by CALL/CALLFB.
+    let mut bad_namecall_chunk = vec![
+        3u8, // version 3
+        1,   // string_count = 1
+        1, b'f', // string 1 = "f"
+        1,   // proto_count = 1
+        4,   // maxstacksize
+        0, 0, 0,
+        3, // sizecode
+    ];
+    let namecall: u32 = u32::from(op::NAMECALL); // A=0, B=0, aux=0 (string k0)
+    bad_namecall_chunk.extend_from_slice(&namecall.to_le_bytes());
+    bad_namecall_chunk.extend_from_slice(&0u32.to_le_bytes()); // aux = k0
+    bad_namecall_chunk.extend_from_slice(&ret0.to_le_bytes()); // RETURN instead of CALL!
+    bad_namecall_chunk.extend_from_slice(&[
+        1,
+        tag::CONSTANT_STRING,
+        1, // string id 1
+        0, 0, 0, 0, 0, 0,
+    ]);
+    check(
+        crate::validate_bytecode_summary(&bad_namecall_chunk).is_err(),
+        "validate_bytecode_summary must reject NAMECALL not followed by CALL",
+    )?;
+    check(
+        vm.load(b"bad_namecall", &bad_namecall_chunk).is_err(),
+        "vm.load must also reject NAMECALL not followed by CALL",
+    )?;
+
+    // 4. Nil table template key rejected by both validator and loader.
+    let mut bad_table_key = vec![
+        3u8, 0, 1, // v3, 0 strings, 1 proto
+        2, 0, 0, 0,
+        1, // sizecode
+    ];
+    bad_table_key.extend_from_slice(&ret0.to_le_bytes());
+    bad_table_key.extend_from_slice(&[
+        2, // sizek = 2
+        tag::CONSTANT_NIL,
+        tag::CONSTANT_TABLE,
+        1, // 1 key
+        0, // key = k0 (NIL!)
+        0, 0, 0, 0, 0, 0,
+    ]);
+    check(
+        crate::validate_bytecode_summary(&bad_table_key).is_err(),
+        "validate_bytecode_summary must reject nil table template key",
+    )?;
+    check(
+        vm.load(b"bad_table_key", &bad_table_key).is_err(),
+        "vm.load must also reject nil table template key",
+    )?;
+
+    // 5. Scratch memory budget enforcement rejects chunks exceeding the configured scratch limit.
+    check(
+        crate::bytecode::validate::validate_bytecode_summary_with_scratch_limit(&valid, 4).is_err(),
+        "validator must reject chunk when scratch allocations exceed budget",
+    )?;
+    let under_budget =
+        crate::bytecode::validate::validate_bytecode_summary_with_scratch_limit(&valid, 1024)
+            .map_err(|e| Error::Host(e.to_string()))?;
+    check(
+        under_budget.main_returns_pure_closure,
+        "validator must accept chunk within scratch budget",
+    )
+}
+
 #[test]
 fn weak_kv_table_string_slot_reuse_compares_full_str_id() -> TestResult {
     let mut vm = Vm::new()?;

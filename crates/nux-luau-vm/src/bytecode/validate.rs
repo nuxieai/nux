@@ -8,8 +8,16 @@
 use std::{error::Error, fmt};
 
 use super::{
-    Opcode, VERSION_MAX, VERSION_MIN, insn_a, insn_b, insn_d, insn_op, op, tag,
+    VERSION_MAX, VERSION_MIN, insn_a, insn_b, insn_c, insn_d, insn_e, insn_op, op, tag,
 };
+
+/// Upper bound on temporary metadata allocations held by [`validate_bytecode_summary`]
+/// (matching the default 32 MiB script VM memory cap).
+const MAX_VALIDATE_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
+
+const CAPTURE_VAL: u8 = 0;
+const CAPTURE_REF: u8 = 1;
+const CAPTURE_UPVAL: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BytecodeValidationError {
@@ -46,16 +54,62 @@ pub struct BytecodeModuleSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConstantKind<'a> {
+enum StringTag {
+    Other,
+    Scene3dExclusive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstantKind {
     Nil,
     Boolean,
-    Number,
-    String(&'a [u8]),
+    Number { is_nan: bool },
+    String(StringTag),
     Import,
     Table,
     Closure(u8),
     Vector,
     Integer,
+}
+
+struct ScratchBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl ScratchBudget {
+    fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn reserve_vec<T>(
+        &mut self,
+        count: usize,
+        what: &str,
+    ) -> Result<(Vec<T>, usize), BytecodeValidationError> {
+        let bytes = count.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
+            BytecodeValidationError::new(format!("{what} scratch allocation size overflow"))
+        })?;
+        let next = self.used.checked_add(bytes).ok_or_else(|| {
+            BytecodeValidationError::new(format!("{what} exceeds validation scratch memory budget"))
+        })?;
+        if next > self.limit {
+            return Err(BytecodeValidationError::new(format!(
+                "{what} requires {bytes} scratch bytes, exceeding {} byte validation budget",
+                self.limit
+            )));
+        }
+        let mut vec = Vec::new();
+        vec.try_reserve_exact(count).map_err(|_| {
+            BytecodeValidationError::new(format!("{what} scratch allocation failed"))
+        })?;
+        self.used = next;
+        Ok((vec, bytes))
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.used = self.used.saturating_sub(bytes);
+    }
 }
 
 fn unsupported_version_note(version: u8) -> &'static str {
@@ -77,6 +131,14 @@ pub fn validate_bytecode(bytecode: &[u8]) -> Result<(), BytecodeValidationError>
 pub fn validate_bytecode_summary(
     bytecode: &[u8],
 ) -> Result<BytecodeModuleSummary, BytecodeValidationError> {
+    validate_bytecode_summary_with_scratch_limit(bytecode, MAX_VALIDATE_SCRATCH_BYTES)
+}
+
+pub(crate) fn validate_bytecode_summary_with_scratch_limit(
+    bytecode: &[u8],
+    scratch_limit: usize,
+) -> Result<BytecodeModuleSummary, BytecodeValidationError> {
+    let mut budget = ScratchBudget::new(scratch_limit);
     let mut cursor = Cursor::new(bytecode);
     let version = cursor.read_u8("bytecode version")?;
 
@@ -106,11 +168,16 @@ pub fn validate_bytecode_summary(
     }
 
     let string_count = cursor.read_count("string count", 1)?;
-    let mut strings = Vec::with_capacity(string_count);
+    let (mut strings, _strings_bytes) =
+        budget.reserve_vec::<StringTag>(string_count, "string table")?;
     for _ in 0..string_count {
         let length = cursor.read_count("string length", 1)?;
         let bytes = cursor.take(length, "string bytes")?;
-        strings.push(bytes);
+        strings.push(if is_scene3d_exclusive_global(bytes) {
+            StringTag::Scene3dExclusive
+        } else {
+            StringTag::Other
+        });
     }
 
     if types_version == 3 {
@@ -130,8 +197,10 @@ pub fn validate_bytecode_summary(
         ));
     }
 
-    let mut proto_nups = Vec::with_capacity(proto_count);
-    let mut proto_pure_closure = Vec::with_capacity(proto_count);
+    let (mut proto_nups, _proto_nups_bytes) =
+        budget.reserve_vec::<u8>(proto_count, "proto upvalue table")?;
+    let (mut proto_pure_closure, _proto_pure_bytes) =
+        budget.reserve_vec::<bool>(proto_count, "proto summary table")?;
     let mut references_scene3d_globals = false;
     for proto_index in 0..proto_count {
         let info = validate_proto(
@@ -142,6 +211,7 @@ pub fn validate_bytecode_summary(
             &proto_nups,
             proto_count,
             proto_index,
+            &mut budget,
         )?;
         proto_nups.push(info.nups);
         proto_pure_closure.push(info.returns_pure_closure);
@@ -178,14 +248,16 @@ struct ValidatedProtoInfo {
     references_scene3d_globals: bool,
 }
 
-fn validate_proto<'a>(
-    cursor: &mut Cursor<'a>,
+#[allow(clippy::too_many_arguments)]
+fn validate_proto(
+    cursor: &mut Cursor<'_>,
     version: u8,
     types_version: u8,
-    strings: &[&'a [u8]],
+    strings: &[StringTag],
     proto_nups: &[u8],
     proto_count: usize,
     proto_index: usize,
+    budget: &mut ScratchBudget,
 ) -> Result<ValidatedProtoInfo, BytecodeValidationError> {
     let string_count = strings.len();
     let max_stack_size = cursor.read_u8("proto maxstacksize")?;
@@ -238,13 +310,14 @@ fn validate_proto<'a>(
     }
 
     let size_code = cursor.read_count("instruction count", 4)?;
-    let mut code = Vec::with_capacity(size_code);
+    let (mut code, code_bytes) = budget.reserve_vec::<u32>(size_code, "proto instructions")?;
     for _ in 0..size_code {
         code.push(cursor.read_u32("instruction")?);
     }
 
     let size_k = cursor.read_count("constant count", 1)?;
-    let mut constants = Vec::with_capacity(size_k);
+    let (mut constants, constants_bytes) =
+        budget.reserve_vec::<ConstantKind>(size_k, "proto constants")?;
     for _ in 0..size_k {
         constants.push(validate_constant(
             cursor,
@@ -257,18 +330,35 @@ fn validate_proto<'a>(
         )?);
     }
 
-    let references_scene3d_globals = validate_instruction_stream(&code, &constants)?;
-
     let size_p = cursor.read_count("child proto count", 1)?;
-    let mut child_nups = Vec::with_capacity(size_p);
+    let (mut child_nups, child_nups_bytes) =
+        budget.reserve_vec::<u8>(size_p, "proto children")?;
     for _ in 0..size_p {
         let fid = cursor.read_count("child proto id", 0)?;
         validate_prior_proto(fid, proto_count, proto_index, "child proto id")?;
         child_nups.push(proto_nups.get(fid).copied().unwrap_or(u8::MAX));
     }
 
+    let references_scene3d_globals = validate_instruction_stream(
+        proto_index,
+        max_stack_size,
+        num_params,
+        nups,
+        &code,
+        &constants,
+        &child_nups,
+        budget,
+    )?;
+
     let returns_pure_closure =
         is_pure_closure_return(&code, max_stack_size, &constants, &child_nups);
+
+    drop(child_nups);
+    budget.release(child_nups_bytes);
+    drop(constants);
+    budget.release(constants_bytes);
+    drop(code);
+    budget.release(code_bytes);
 
     cursor.read_var_u32("line defined")?;
     cursor.read_string_id(string_count, "debug name", false)?;
@@ -343,15 +433,15 @@ fn validate_proto<'a>(
     })
 }
 
-fn validate_constant<'a>(
-    cursor: &mut Cursor<'a>,
-    strings: &[&'a [u8]],
+fn validate_constant(
+    cursor: &mut Cursor<'_>,
+    strings: &[StringTag],
     proto_nups: &[u8],
     proto_count: usize,
     proto_index: usize,
     size_k: usize,
-    previous_constants: &[ConstantKind<'a>],
-) -> Result<ConstantKind<'a>, BytecodeValidationError> {
+    previous_constants: &[ConstantKind],
+) -> Result<ConstantKind, BytecodeValidationError> {
     let string_count = strings.len();
     let constant_tag = cursor.read_u8("constant tag")?;
     match constant_tag {
@@ -361,8 +451,10 @@ fn validate_constant<'a>(
             Ok(ConstantKind::Boolean)
         }
         tag::CONSTANT_NUMBER => {
-            cursor.skip(8, "number constant")?;
-            Ok(ConstantKind::Number)
+            let value = f64::from_le_bytes(cursor.read_array::<8>("number constant")?);
+            Ok(ConstantKind::Number {
+                is_nan: value.is_nan(),
+            })
         }
         tag::CONSTANT_VECTOR => {
             cursor.skip(16, "vector constant")?;
@@ -370,11 +462,11 @@ fn validate_constant<'a>(
         }
         tag::CONSTANT_STRING => {
             let sid = cursor.read_string_id(string_count, "string constant", true)?;
-            let bytes = sid
+            let tag = sid
                 .checked_sub(1)
                 .and_then(|idx| strings.get(idx).copied())
-                .unwrap_or_default();
-            Ok(ConstantKind::String(bytes))
+                .unwrap_or(StringTag::Other);
+            Ok(ConstantKind::String(tag))
         }
         tag::CONSTANT_IMPORT => {
             let id = cursor.read_u32("import constant")?;
@@ -402,7 +494,7 @@ fn validate_constant<'a>(
             let keys = cursor.read_count("table constant key count", 1)?;
             for _ in 0..keys {
                 let key = cursor.read_count("table constant key", 0)?;
-                validate_constant_index(key, previous_constants.len(), "table constant key")?;
+                validate_table_template_key(key, previous_constants, "table constant key")?;
             }
             Ok(ConstantKind::Table)
         }
@@ -410,7 +502,11 @@ fn validate_constant<'a>(
             let keys = cursor.read_count("table-with-constants key count", 5)?;
             for _ in 0..keys {
                 let key = cursor.read_count("table-with-constants key", 0)?;
-                validate_constant_index(key, previous_constants.len(), "table-with-constants key")?;
+                validate_table_template_key(
+                    key,
+                    previous_constants,
+                    "table-with-constants key",
+                )?;
                 let constant_idx = cursor.read_i32("table-with-constants value")?;
                 if let Ok(constant_idx) = usize::try_from(constant_idx) {
                     validate_constant_index(
@@ -445,6 +541,23 @@ fn validate_constant<'a>(
     }
 }
 
+fn validate_table_template_key(
+    key: usize,
+    previous_constants: &[ConstantKind],
+    what: &str,
+) -> Result<(), BytecodeValidationError> {
+    validate_constant_index(key, previous_constants.len(), what)?;
+    if matches!(
+        previous_constants.get(key),
+        Some(ConstantKind::Nil | ConstantKind::Number { is_nan: true })
+    ) {
+        return Err(BytecodeValidationError::new(format!(
+            "{what} {key} is not a valid table key"
+        )));
+    }
+    Ok(())
+}
+
 fn is_scene3d_exclusive_global(name: &[u8]) -> bool {
     matches!(name, b"Quat" | b"Mesh3D")
 }
@@ -452,7 +565,7 @@ fn is_scene3d_exclusive_global(name: &[u8]) -> bool {
 fn is_pure_closure_return(
     code: &[u32],
     max_stack_size: u8,
-    constants: &[ConstantKind<'_>],
+    constants: &[ConstantKind],
     child_nups: &[u8],
 ) -> bool {
     let mut rest = code;
@@ -490,93 +603,417 @@ fn is_pure_closure_return(
         && insn_b(ret_insn) == 2
 }
 
-fn validate_instruction_stream(
-    code: &[u32],
-    constants: &[ConstantKind<'_>],
-) -> Result<bool, BytecodeValidationError> {
-    let mut references_scene3d_globals = false;
-    let mut rest = code;
-    let mut pc = 0usize;
-    while let Some(&word) = rest.first() {
-        let opcode_byte = (word & 0xff) as u8;
-        let Some(opcode) = Opcode::new(opcode_byte) else {
-            return Err(BytecodeValidationError::new(format!(
-                "invalid opcode {opcode_byte} at instruction {pc}"
-            )));
-        };
-        if matches!(
-            opcode.number(),
-            op::BREAK
-                | op::NATIVECALL
-                | op::GETUDATAKS
-                | op::SETUDATAKS
-                | op::NAMECALLUDATA
-                | op::NEWCLASSMEMBER
-                | op::NEWCLASS
-                | op::CMPPROTO
-        ) {
-            return Err(BytecodeValidationError::new(format!(
-                "unsupported opcode {opcode:?} at instruction {pc}"
-            )));
-        }
-        let op_len = opcode.length();
-        let Some((instruction, after)) = rest.split_at_checked(op_len) else {
-            return Err(BytecodeValidationError::new(format!(
-                "instruction {pc} ({opcode:?}) extends past code stream"
-            )));
-        };
-
-        if matches!(
-            opcode.number(),
-            op::GETTABLEKS | op::SETTABLEKS | op::NAMECALL
-        ) && let [_, aux, ..] = instruction
-        {
-            validate_string_constant_key(*aux as usize, constants)?;
-        }
-        if opcode.number() == op::GETGLOBAL
-            && let [_, aux, ..] = instruction
-            && let Some(ConstantKind::String(name)) = constants.get(*aux as usize)
-            && is_scene3d_exclusive_global(name)
-        {
-            references_scene3d_globals = true;
-        }
-        if opcode.number() == op::GETIMPORT
-            && let [_, aux, ..] = instruction
-            && (*aux >> 30) >= 1
-        {
-            let root_key = ((*aux >> 20) & 1023) as usize;
-            if let Some(ConstantKind::String(name)) = constants.get(root_key)
-                && is_scene3d_exclusive_global(name)
-            {
-                references_scene3d_globals = true;
-            }
-        }
-        if opcode.number() == op::FORGLOOP
-            && let [_, aux, ..] = instruction
-            && (*aux & 0x7fff_ff00) != 0
-        {
-            return Err(BytecodeValidationError::new(format!(
-                "FORGLOOP at instruction {pc} sets reserved auxiliary bits"
-            )));
-        }
-
-        rest = after;
-        pc = pc.saturating_add(op_len);
-    }
-    Ok(references_scene3d_globals)
+struct StreamChecker<'a> {
+    proto_index: usize,
+    max_stack_size: u8,
+    nups: u8,
+    code: &'a [u32],
+    constants: &'a [ConstantKind],
+    pc: usize,
 }
 
-fn validate_string_constant_key(
-    key: usize,
-    constants: &[ConstantKind<'_>],
-) -> Result<(), BytecodeValidationError> {
-    validate_constant_index(key, constants.len(), "userdata direct-access key")?;
-    if !matches!(constants.get(key), Some(ConstantKind::String(_))) {
-        return Err(BytecodeValidationError::new(format!(
-            "userdata direct-access key constant {key} is not a string"
-        )));
+impl StreamChecker<'_> {
+    fn fail(&self, what: &str) -> BytecodeValidationError {
+        let opcode = self.code.get(self.pc).map_or(0, |&insn| insn_op(insn));
+        BytecodeValidationError::new(format!(
+            "proto {} pc {} (opcode {opcode}): {what}",
+            self.proto_index, self.pc
+        ))
     }
-    Ok(())
+
+    fn reg(&self, r: usize) -> Result<(), BytecodeValidationError> {
+        if r < usize::from(self.max_stack_size) {
+            Ok(())
+        } else {
+            Err(self.fail("register out of range"))
+        }
+    }
+
+    fn regs(&self, first: usize, count: usize) -> Result<(), BytecodeValidationError> {
+        match count.checked_sub(1) {
+            None => Ok(()),
+            Some(last) => self.reg(first.saturating_add(last)),
+        }
+    }
+
+    fn konst(&self, index: i64) -> Result<ConstantKind, BytecodeValidationError> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.constants.get(i).copied())
+            .ok_or_else(|| self.fail("constant out of range"))
+    }
+
+    fn string_k(&self, index: i64) -> Result<StringTag, BytecodeValidationError> {
+        match self.konst(index)? {
+            ConstantKind::String(tag) => Ok(tag),
+            _ => Err(self.fail("constant is not a string")),
+        }
+    }
+
+    fn number_k(&self, index: i64) -> Result<(), BytecodeValidationError> {
+        match self.konst(index)? {
+            ConstantKind::Number { .. } => Ok(()),
+            _ => Err(self.fail("constant is not a number")),
+        }
+    }
+
+    fn upval(&self, index: u8) -> Result<(), BytecodeValidationError> {
+        if index < self.nups {
+            Ok(())
+        } else {
+            Err(self.fail("upvalue out of range"))
+        }
+    }
+
+    fn aux(&self) -> Result<u32, BytecodeValidationError> {
+        self.code
+            .get(self.pc.saturating_add(1))
+            .copied()
+            .ok_or_else(|| self.fail("missing AUX word"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_instruction_stream(
+    proto_index: usize,
+    max_stack_size: u8,
+    num_params: u8,
+    nups: u8,
+    code: &[u32],
+    constants: &[ConstantKind],
+    child_nups: &[u8],
+    budget: &mut ScratchBudget,
+) -> Result<bool, BytecodeValidationError> {
+    // Pass 1: instruction starts, matching `verify::verify`, so every jump
+    // target can be verified to land on an instruction boundary (not an AUX word).
+    let (mut starts, starts_bytes) = budget.reserve_vec::<bool>(code.len(), "instruction starts")?;
+    starts.resize(code.len(), false);
+    let mut scan_pc = 0usize;
+    while let Some(&insn) = code.get(scan_pc) {
+        if let Some(start) = starts.get_mut(scan_pc) {
+            *start = true;
+        }
+        scan_pc = scan_pc.saturating_add(if op::has_aux(insn_op(insn)) { 2 } else { 1 });
+    }
+
+    let result = (|| {
+        let mut c = StreamChecker {
+            proto_index,
+            max_stack_size,
+            nups,
+            code,
+            constants,
+            pc: 0,
+        };
+        let jump = |c: &StreamChecker<'_>,
+                    from: usize,
+                    offset: i64|
+         -> Result<(), BytecodeValidationError> {
+            let target = i64::try_from(from).ok().and_then(|f| f.checked_add(offset));
+            match target.and_then(|t| usize::try_from(t).ok()) {
+                Some(t) if starts.get(t).copied().unwrap_or(false) => Ok(()),
+                _ => Err(c.fail("jump target is not an instruction")),
+            }
+        };
+
+        let mut references_scene3d_globals = false;
+        let mut captures_left = 0usize;
+        let mut dup_captures = false;
+        while let Some(&insn) = code.get(c.pc) {
+            let o = insn_op(insn);
+            let a = usize::from(insn_a(insn));
+            let b = usize::from(insn_b(insn));
+            let cc = usize::from(insn_c(insn));
+            let d = i64::from(insn_d(insn));
+            let next = c.pc.saturating_add(if op::has_aux(o) { 2 } else { 1 });
+            if op::has_aux(o) {
+                c.aux()?;
+            }
+            if captures_left > 0 && o != op::CAPTURE {
+                return Err(c.fail("closure is missing CAPTURE instructions"));
+            }
+            match o {
+                op::NOP | op::COVERAGE => {}
+                op::LOADNIL | op::LOADN => c.reg(a)?,
+                op::LOADB => {
+                    c.reg(a)?;
+                    jump(&c, next, cc as i64)?;
+                }
+                op::LOADK => {
+                    c.reg(a)?;
+                    c.konst(d)?;
+                }
+                op::LOADKX => {
+                    c.reg(a)?;
+                    c.konst(i64::from(c.aux()?))?;
+                }
+                op::MOVE | op::NOT | op::MINUS | op::LENGTH => {
+                    c.reg(a)?;
+                    c.reg(b)?;
+                }
+                op::GETGLOBAL => {
+                    c.reg(a)?;
+                    if c.string_k(i64::from(c.aux()?))? == StringTag::Scene3dExclusive {
+                        references_scene3d_globals = true;
+                    }
+                }
+                op::SETGLOBAL => {
+                    c.reg(a)?;
+                    c.string_k(i64::from(c.aux()?))?;
+                }
+                op::GETUPVAL | op::SETUPVAL => {
+                    c.reg(a)?;
+                    c.upval(insn_b(insn))?;
+                }
+                op::CLOSEUPVALS => {
+                    if a > usize::from(max_stack_size) {
+                        return Err(c.fail("register out of range"));
+                    }
+                }
+                op::GETIMPORT => {
+                    c.reg(a)?;
+                    c.konst(d)?;
+                    let aux = c.aux()?;
+                    let count = aux >> 30;
+                    if count == 0 || count > 3 {
+                        return Err(c.fail("bad import path length"));
+                    }
+                    for (segment_idx, id) in [(aux >> 20) & 1023, (aux >> 10) & 1023, aux & 1023]
+                        .into_iter()
+                        .take(count as usize)
+                        .enumerate()
+                    {
+                        let tag = c.string_k(i64::from(id))?;
+                        if segment_idx == 0 && tag == StringTag::Scene3dExclusive {
+                            references_scene3d_globals = true;
+                        }
+                    }
+                }
+                op::GETTABLE
+                | op::SETTABLE
+                | op::ADD
+                | op::SUB
+                | op::MUL
+                | op::DIV
+                | op::MOD
+                | op::POW
+                | op::IDIV
+                | op::AND
+                | op::OR => {
+                    c.reg(a)?;
+                    c.reg(b)?;
+                    c.reg(cc)?;
+                }
+                op::GETTABLEKS | op::SETTABLEKS => {
+                    c.reg(a)?;
+                    c.reg(b)?;
+                    c.string_k(i64::from(c.aux()?))?;
+                }
+                op::GETTABLEN | op::SETTABLEN => {
+                    c.reg(a)?;
+                    c.reg(b)?;
+                }
+                op::NEWCLOSURE => {
+                    c.reg(a)?;
+                    let child = usize::try_from(d)
+                        .ok()
+                        .and_then(|i| child_nups.get(i).copied());
+                    let Some(child_upvals) = child else {
+                        return Err(c.fail("child proto out of range"));
+                    };
+                    captures_left = usize::from(child_upvals);
+                    dup_captures = false;
+                }
+                op::DUPCLOSURE => {
+                    c.reg(a)?;
+                    let ConstantKind::Closure(closure_upvals) = c.konst(d)? else {
+                        return Err(c.fail("constant is not a closure"));
+                    };
+                    captures_left = usize::from(closure_upvals);
+                    dup_captures = true;
+                }
+                op::CAPTURE => {
+                    if captures_left == 0 {
+                        return Err(c.fail("CAPTURE outside a closure"));
+                    }
+                    captures_left = captures_left.saturating_sub(1);
+                    match insn_a(insn) {
+                        CAPTURE_REF if dup_captures => {
+                            return Err(c.fail("DUPCLOSURE captures by reference"));
+                        }
+                        CAPTURE_VAL | CAPTURE_REF => c.reg(b)?,
+                        CAPTURE_UPVAL => c.upval(insn_b(insn))?,
+                        _ => return Err(c.fail("unknown capture kind")),
+                    }
+                }
+                op::NAMECALL => {
+                    c.reg(a)?;
+                    c.reg(a.saturating_add(1))?;
+                    c.reg(b)?;
+                    c.string_k(i64::from(c.aux()?))?;
+                    let follows = code.get(next).map(|&i| insn_op(i));
+                    if !matches!(follows, Some(op::CALL) | Some(op::CALLFB)) {
+                        return Err(c.fail("NAMECALL is not followed by a call"));
+                    }
+                }
+                op::CALL | op::CALLFB => {
+                    c.reg(a)?;
+                    if b > 0 {
+                        c.regs(a, b)?;
+                    }
+                    if cc > 0 {
+                        c.regs(a, cc.saturating_sub(1))?;
+                    }
+                }
+                op::RETURN => {
+                    if b > 0 {
+                        c.regs(a, b.saturating_sub(1))?;
+                    } else if a > usize::from(max_stack_size) {
+                        return Err(c.fail("register out of range"));
+                    }
+                }
+                op::JUMP | op::JUMPBACK => jump(&c, next, d)?,
+                op::JUMPX => jump(&c, next, i64::from(insn_e(insn)))?,
+                op::JUMPIF | op::JUMPIFNOT => {
+                    c.reg(a)?;
+                    jump(&c, next, d)?;
+                }
+                op::JUMPIFEQ
+                | op::JUMPIFLE
+                | op::JUMPIFLT
+                | op::JUMPIFNOTEQ
+                | op::JUMPIFNOTLE
+                | op::JUMPIFNOTLT => {
+                    c.reg(a)?;
+                    c.reg(c.aux()? as usize)?;
+                    jump(&c, c.pc.saturating_add(1), d)?;
+                }
+                op::JUMPXEQKNIL | op::JUMPXEQKB => {
+                    c.reg(a)?;
+                    jump(&c, c.pc.saturating_add(1), d)?;
+                }
+                op::JUMPXEQKN => {
+                    c.reg(a)?;
+                    c.number_k(i64::from(c.aux()? & 0x00ff_ffff))?;
+                    jump(&c, c.pc.saturating_add(1), d)?;
+                }
+                op::JUMPXEQKS => {
+                    c.reg(a)?;
+                    c.string_k(i64::from(c.aux()? & 0x00ff_ffff))?;
+                    jump(&c, c.pc.saturating_add(1), d)?;
+                }
+                op::ADDK | op::SUBK | op::MULK | op::DIVK | op::MODK | op::POWK | op::IDIVK => {
+                    c.reg(a)?;
+                    c.reg(b)?;
+                    c.number_k(cc as i64)?;
+                }
+                op::ANDK | op::ORK => {
+                    c.reg(a)?;
+                    c.reg(b)?;
+                    c.konst(cc as i64)?;
+                }
+                op::SUBRK | op::DIVRK => {
+                    c.reg(a)?;
+                    c.number_k(b as i64)?;
+                    c.reg(cc)?;
+                }
+                op::CONCAT => {
+                    c.reg(a)?;
+                    if b > cc {
+                        return Err(c.fail("empty CONCAT range"));
+                    }
+                    c.reg(cc)?;
+                }
+                op::NEWTABLE => c.reg(a)?,
+                op::DUPTABLE => {
+                    c.reg(a)?;
+                    if !matches!(c.konst(d)?, ConstantKind::Table) {
+                        return Err(c.fail("constant is not a table"));
+                    }
+                }
+                op::SETLIST => {
+                    c.reg(a)?;
+                    c.reg(b)?;
+                    if cc > 0 {
+                        c.regs(b, cc.saturating_sub(1))?;
+                    }
+                }
+                op::FORNPREP
+                | op::FORNLOOP
+                | op::FORGPREP
+                | op::FORGPREP_INEXT
+                | op::FORGPREP_NEXT => {
+                    c.regs(a, 3)?;
+                    jump(&c, next, d)?;
+                }
+                op::FORGLOOP => {
+                    let aux = c.aux()?;
+                    if aux & 0x7fff_ff00 != 0 {
+                        return Err(c.fail("FORGLOOP sets reserved auxiliary bits"));
+                    }
+                    let vars = (aux & 0xff) as usize;
+                    c.regs(a, 3usize.saturating_add(vars))?;
+                    jump(&c, c.pc.saturating_add(1), d)?;
+                }
+                op::FASTCALL => jump(&c, next, cc as i64)?,
+                op::FASTCALL1 => {
+                    c.reg(b)?;
+                    jump(&c, next, cc as i64)?;
+                }
+                op::FASTCALL2 => {
+                    c.reg(b)?;
+                    c.reg(c.aux()? as usize)?;
+                    jump(&c, next, (cc as i64).saturating_sub(1))?;
+                }
+                op::FASTCALL2K => {
+                    c.reg(b)?;
+                    c.konst(i64::from(c.aux()?))?;
+                    jump(&c, next, (cc as i64).saturating_sub(1))?;
+                }
+                op::FASTCALL3 => {
+                    let aux = c.aux()?;
+                    c.reg(b)?;
+                    c.reg((aux & 0xff) as usize)?;
+                    c.reg(((aux >> 8) & 0xff) as usize)?;
+                    jump(&c, next, (cc as i64).saturating_sub(1))?;
+                }
+                op::GETVARARGS => {
+                    if b > 0 {
+                        c.regs(a, b.saturating_sub(1))?;
+                    } else {
+                        c.reg(a)?;
+                    }
+                }
+                op::PREPVARARGS => {
+                    if a != usize::from(num_params) {
+                        return Err(c.fail("PREPVARARGS parameter count differs from the proto"));
+                    }
+                }
+                op::BREAK => {
+                    return Err(c.fail("BREAK needs a debugger, which this VM does not have"));
+                }
+                op::NATIVECALL => return Err(c.fail("NATIVECALL is native code generation only")),
+                op::GETUDATAKS | op::SETUDATAKS | op::NAMECALLUDATA => {
+                    return Err(
+                        c.fail("userdata direct-access opcodes are never emitted by the compiler")
+                    );
+                }
+                op::NEWCLASSMEMBER | op::NEWCLASS | op::CMPPROTO => {
+                    return Err(c.fail("user-defined classes and CMPPROTO are not admitted"));
+                }
+                _ => return Err(c.fail("unknown opcode")),
+            }
+            c.pc = next;
+        }
+        if captures_left > 0 {
+            return Err(c.fail("closure is missing CAPTURE instructions"));
+        }
+        Ok(references_scene3d_globals)
+    })();
+
+    drop(starts);
+    budget.release(starts_bytes);
+    result
 }
 
 fn validate_constant_index(
