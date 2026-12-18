@@ -36,7 +36,10 @@ fn emit_fixture(
             .unwrap_or_else(|r| panic!("compile {name} failed:\n{}", r.text(files)))
             .0
     };
-    let opts = CompileOptions::default();
+    let opts = CompileOptions {
+        embed_styles_css: true,
+        ..CompileOptions::default()
+    };
     let bundle = compile_plan_with_options(&plan, &opts).expect("compile_plan_with_options");
     let dir = out_root.join(name);
     bundle.write_to(&dir).expect("write_to");

@@ -994,7 +994,10 @@ fn compile_web_dom_files(
             asset_digests.insert(drawn.path.clone(), drawn.file.sha256.clone());
         }
     }
-    let web_dom_options = primer_web_dom::CompileOptions { asset_digests };
+    let web_dom_options = primer_web_dom::CompileOptions {
+        asset_digests,
+        embed_styles_css: false,
+    };
     let bundle = if is_app_profile {
         primer_web_dom::compile_plan_with_options_app(built.loaded_plan(), &web_dom_options)
     } else {

@@ -57,6 +57,15 @@ pub struct CompileOptions {
     /// `packaged_font_family` names so multiple Experiences embedded in the
     /// same document never collide in `document.fonts`.
     pub asset_digests: BTreeMap<String, String>,
+    /// When `true`, embeds the full stylesheet string in `bundle.mjs`'s
+    /// `export const stylesCss` binding (useful for standalone single-file JS
+    /// callers that invoke `renderDocument()` without supplying external
+    /// `bundle.css`).
+    ///
+    /// Defaults to `false` because [`WebDomBundle`] is served alongside
+    /// `bundle.css`, avoiding duplicating the entire stylesheet inside
+    /// `bundle.mjs` (`export const stylesCss = "";`).
+    pub embed_styles_css: bool,
 }
 
 /// Errors produced when decoding or compiling a `PRMP` plan to web DOM output.
@@ -125,50 +134,66 @@ pub enum DeclaredEntryType {
 }
 
 impl DeclaredEntryType {
-    fn write_json(&self, out: &mut String) {
+    fn write_json(&self, out: &mut String, compact: bool) {
+        let sep = if compact { "," } else { ", " };
+        let kv = if compact { ":" } else { ": " };
         match self {
-            DeclaredEntryType::Number => out.push_str("{\"kind\": \"number\"}"),
-            DeclaredEntryType::Boolean => out.push_str("{\"kind\": \"boolean\"}"),
-            DeclaredEntryType::Text => out.push_str("{\"kind\": \"text\"}"),
-            DeclaredEntryType::Duration => out.push_str("{\"kind\": \"duration\"}"),
-            DeclaredEntryType::Moment => out.push_str("{\"kind\": \"moment\"}"),
+            DeclaredEntryType::Number => {
+                let _ = write!(out, "{{\"kind\"{kv}\"number\"}}");
+            }
+            DeclaredEntryType::Boolean => {
+                let _ = write!(out, "{{\"kind\"{kv}\"boolean\"}}");
+            }
+            DeclaredEntryType::Text => {
+                let _ = write!(out, "{{\"kind\"{kv}\"text\"}}");
+            }
+            DeclaredEntryType::Duration => {
+                let _ = write!(out, "{{\"kind\"{kv}\"duration\"}}");
+            }
+            DeclaredEntryType::Moment => {
+                let _ = write!(out, "{{\"kind\"{kv}\"moment\"}}");
+            }
             DeclaredEntryType::Enum { values } => {
-                out.push_str("{\"kind\": \"enum\", \"values\": [");
+                let _ = write!(out, "{{\"kind\"{kv}\"enum\"{sep}\"values\"{kv}[");
                 for (i, v) in values.iter().enumerate() {
                     if i > 0 {
-                        out.push_str(", ");
+                        out.push_str(sep);
                     }
                     out.push_str(&js_string(v));
                 }
                 out.push_str("]}");
             }
             DeclaredEntryType::Shape { fields } => {
-                out.push_str("{\"kind\": \"shape\", \"fields\": [");
+                let _ = write!(out, "{{\"kind\"{kv}\"shape\"{sep}\"fields\"{kv}[");
                 for (i, (fname, fty)) in fields.iter().enumerate() {
                     if i > 0 {
-                        out.push_str(", ");
+                        out.push_str(sep);
                     }
-                    let _ = write!(out, "{{\"name\": {}, \"type\": ", js_string(fname));
-                    fty.write_json(out);
+                    let _ = write!(
+                        out,
+                        "{{\"name\"{kv}{}{sep}\"type\"{kv}",
+                        js_string(fname)
+                    );
+                    fty.write_json(out, compact);
                     out.push('}');
                 }
                 out.push_str("]}");
             }
             DeclaredEntryType::List(inner) => {
-                out.push_str("{\"kind\": \"list\", \"element\": ");
-                inner.write_json(out);
+                let _ = write!(out, "{{\"kind\"{kv}\"list\"{sep}\"element\"{kv}");
+                inner.write_json(out, compact);
                 out.push('}');
             }
             DeclaredEntryType::Optional(inner) => {
-                out.push_str("{\"kind\": \"optional\", \"inner\": ");
-                inner.write_json(out);
+                let _ = write!(out, "{{\"kind\"{kv}\"optional\"{sep}\"inner\"{kv}");
+                inner.write_json(out, compact);
                 out.push('}');
             }
             DeclaredEntryType::Map { key, value } => {
-                out.push_str("{\"kind\": \"map\", \"key\": ");
-                key.write_json(out);
-                out.push_str(", \"value\": ");
-                value.write_json(out);
+                let _ = write!(out, "{{\"kind\"{kv}\"map\"{sep}\"key\"{kv}");
+                key.write_json(out, compact);
+                let _ = write!(out, "{sep}\"value\"{kv}");
+                value.write_json(out, compact);
                 out.push('}');
             }
         }
@@ -233,17 +258,34 @@ pub struct WebDomManifest {
 impl WebDomManifest {
     /// Serializes the manifest as stable JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::from("{\n");
-        let _ = writeln!(out, "  \"app\": {},", js_string(&self.app));
-        let _ = writeln!(out, "  \"experience\": {},", js_string(&self.experience));
-        let _ = writeln!(out, "  \"version\": {},", self.version);
-        let _ = writeln!(out, "  \"hasCanvasIslands\": {},", self.has_canvas_islands);
-        let _ = writeln!(out, "  \"needsWasmIslands\": {},", self.needs_wasm_islands);
+        self.write_json_impl(false)
+    }
 
-        out.push_str("  \"wasmIslandNodes\": [");
+    /// Serializes the manifest as compact single-line JSON (zero indentation
+    /// or redundant whitespace) for embedding inside `bundle.mjs`.
+    pub fn to_compact_json(&self) -> String {
+        self.write_json_impl(true)
+    }
+
+    fn write_json_impl(&self, compact: bool) -> String {
+        let sep = if compact { "," } else { ", " };
+        let kv = if compact { ":" } else { ": " };
+        let indent = if compact { "" } else { "  " };
+        let nl = if compact { "" } else { "\n" };
+        let field_sep = if compact { "," } else { ",\n" };
+
+        let mut out = String::from("{");
+        out.push_str(nl);
+        let _ = write!(out, "{indent}\"app\"{kv}{}{field_sep}", js_string(&self.app));
+        let _ = write!(out, "{indent}\"experience\"{kv}{}{field_sep}", js_string(&self.experience));
+        let _ = write!(out, "{indent}\"version\"{kv}{}{field_sep}", self.version);
+        let _ = write!(out, "{indent}\"hasCanvasIslands\"{kv}{}{field_sep}", self.has_canvas_islands);
+        let _ = write!(out, "{indent}\"needsWasmIslands\"{kv}{}{field_sep}", self.needs_wasm_islands);
+
+        let _ = write!(out, "{indent}\"wasmIslandNodes\"{kv}[");
         for (i, node) in self.wasm_island_nodes.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push_str(sep);
             }
             let script = match &node.script {
                 Some(s) => js_string(s),
@@ -263,104 +305,104 @@ impl WebDomManifest {
             };
             let _ = write!(
                 out,
-                "{{\"id\": {}, \"kind\": {}, \"component\": {}, \"script\": {script}, \"asset\": {asset}, \"width\": {width}, \"height\": {height}}}",
+                "{{\"id\"{kv}{}{sep}\"kind\"{kv}{}{sep}\"component\"{kv}{}{sep}\"script\"{kv}{script}{sep}\"asset\"{kv}{asset}{sep}\"width\"{kv}{width}{sep}\"height\"{kv}{height}}}",
                 js_string(&node.id),
                 js_string(&node.kind),
                 js_string(&node.component),
             );
         }
-        out.push_str("],\n");
+        let _ = write!(out, "]{field_sep}");
 
-        out.push_str("  \"routes\": [");
+        let _ = write!(out, "{indent}\"routes\"{kv}[");
         for (i, route) in self.routes.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push_str(sep);
             }
             out.push_str(&js_string(route));
         }
-        out.push_str("],\n");
+        let _ = write!(out, "]{field_sep}");
 
-        let _ = writeln!(out, "  \"hasWebSurface\": {},", self.has_web_surface);
+        let _ = write!(out, "{indent}\"hasWebSurface\"{kv}{}{field_sep}", self.has_web_surface);
         let web_entry = match &self.web_entry_event {
             Some(name) => js_string(name),
             None => "null".to_owned(),
         };
-        let _ = writeln!(out, "  \"webEntryEvent\": {web_entry},");
+        let _ = write!(out, "{indent}\"webEntryEvent\"{kv}{web_entry}{field_sep}");
 
-        out.push_str("  \"webRoutes\": [");
+        let _ = write!(out, "{indent}\"webRoutes\"{kv}[");
         for (i, route) in self.web_routes.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push_str(sep);
             }
             out.push_str(&js_string(route));
         }
-        out.push_str("],\n");
+        let _ = write!(out, "]{field_sep}");
 
-        out.push_str("  \"nativeToWebTransitions\": [");
+        let _ = write!(out, "{indent}\"nativeToWebTransitions\"{kv}[");
         for (i, route) in self.native_to_web_transitions.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push_str(sep);
             }
             out.push_str(&js_string(route));
         }
-        out.push_str("],\n");
+        let _ = write!(out, "]{field_sep}");
 
-        out.push_str("  \"assets\": [");
+        let _ = write!(out, "{indent}\"assets\"{kv}[");
         for (i, asset) in self.assets.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push_str(sep);
             }
             out.push_str(&js_string(asset));
         }
-        out.push_str("],\n");
+        let _ = write!(out, "]{field_sep}");
 
-        out.push_str("  \"packagedFonts\": [");
+        let _ = write!(out, "{indent}\"packagedFonts\"{kv}[");
         for (i, font) in self.packaged_fonts.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push_str(sep);
             }
             let _ = write!(
                 out,
-                "{{\"family\": {}, \"path\": {}}}",
+                "{{\"family\"{kv}{}{sep}\"path\"{kv}{}}}",
                 js_string(&font.family),
                 js_string(&font.path),
             );
         }
-        out.push_str("],\n");
+        let _ = write!(out, "]{field_sep}");
 
-        out.push_str("  \"declaredEntryEvents\": [");
+        let _ = write!(out, "{indent}\"declaredEntryEvents\"{kv}[");
         for (i, ev) in self.declared_entry_events.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push_str(sep);
             }
-            let _ = write!(out, "{{\"name\": {}, \"params\": [", js_string(&ev.name));
+            let _ = write!(out, "{{\"name\"{kv}{}{sep}\"params\"{kv}[", js_string(&ev.name));
             for (p_idx, param) in ev.params.iter().enumerate() {
                 if p_idx > 0 {
-                    out.push_str(", ");
+                    out.push_str(sep);
                 }
-                let _ = write!(out, "{{\"name\": {}, \"type\": ", js_string(&param.name));
-                param.ty.write_json(&mut out);
-                let _ = write!(out, ", \"required\": {}}}", param.required);
+                let _ = write!(out, "{{\"name\"{kv}{}{sep}\"type\"{kv}", js_string(&param.name));
+                param.ty.write_json(&mut out, compact);
+                let _ = write!(out, "{sep}\"required\"{kv}{}}}", param.required);
             }
             out.push_str("]}");
         }
-        out.push_str("],\n");
+        let _ = write!(out, "]{field_sep}");
 
-        out.push_str("  \"declaredResources\": [");
+        let _ = write!(out, "{indent}\"declaredResources\"{kv}[");
         for (i, res) in self.declared_resources.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push_str(sep);
             }
-            let _ = write!(out, "{{\"name\": {}, \"type\": ", js_string(&res.name));
-            res.ty.write_json(&mut out);
+            let _ = write!(out, "{{\"name\"{kv}{}{sep}\"type\"{kv}", js_string(&res.name));
+            res.ty.write_json(&mut out, compact);
             out.push('}');
         }
-        out.push_str("],\n");
+        let _ = write!(out, "]{field_sep}");
 
-        out.push_str("  \"declaredExternAnswers\": [");
+        let _ = write!(out, "{indent}\"declaredExternAnswers\"{kv}[");
         for (i, ext) in self.declared_extern_answers.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push_str(sep);
             }
             let lib_json = match &ext.library {
                 Some(lib) => js_string(lib),
@@ -368,23 +410,26 @@ impl WebDomManifest {
             };
             let _ = write!(
                 out,
-                "{{\"library\": {lib_json}, \"name\": {}, \"answer\": ",
+                "{{\"library\"{kv}{lib_json}{sep}\"name\"{kv}{}{sep}\"answer\"{kv}",
                 js_string(&ext.name),
             );
-            ext.answer.write_json(&mut out);
+            ext.answer.write_json(&mut out, compact);
             out.push('}');
         }
-        out.push_str("],\n");
+        let _ = write!(out, "]{field_sep}");
 
-        out.push_str("  \"declaredPersistedSlots\": {");
+        let _ = write!(out, "{indent}\"declaredPersistedSlots\"{kv}{{");
         for (i, (name, ty)) in self.declared_persisted_slots.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push_str(sep);
             }
-            let _ = write!(out, "{}: ", js_string(name));
-            ty.write_json(&mut out);
+            let _ = write!(out, "{}{kv}", js_string(name));
+            ty.write_json(&mut out, compact);
         }
-        out.push_str("}\n}\n");
+        out.push('}');
+        out.push_str(nl);
+        out.push('}');
+        out.push_str(nl);
         out
     }
 }
@@ -927,7 +972,7 @@ fn assemble_module_js(
     components_js: &str,
     styles_css: &str,
     manifest: &WebDomManifest,
-    _options: &CompileOptions,
+    options: &CompileOptions,
     ctx: &mut EmitCtx,
 ) -> String {
     let mut factory_body = String::new();
@@ -1036,38 +1081,46 @@ fn assemble_module_js(
     );
 
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "// Generated by primer-web-dom AOT compiler (PRMP -> Self-Registering ES Module)"
-    );
-    let _ = writeln!(out, "export const manifest = {};\n", manifest.to_json().trim_end());
-    let _ = writeln!(out, "export const stylesCss = {};\n", js_string(styles_css));
+    let _ = writeln!(out, "export const manifest = {};", manifest.to_compact_json());
+    if options.embed_styles_css {
+        let _ = writeln!(out, "export const stylesCss = {};", js_string(styles_css));
+    } else {
+        out.push_str("export const stylesCss = \"\";\n");
+    }
 
     let pool = ctx.emit_string_pool();
     if !pool.is_empty() {
-        out.push_str(&pool);
-        out.push('\n');
+        compact_js_lines(&mut out, &pool);
     }
 
     // Route & stack route metadata
-    emit_route_tables(tables, &mut out);
+    let mut route_tables = String::new();
+    emit_route_tables(tables, &mut route_tables);
+    compact_js_lines(&mut out, &route_tables);
 
     // Validation rules tables
-    out.push_str(&emit_rules_tables(tables));
-    out.push('\n');
+    compact_js_lines(&mut out, &emit_rules_tables(tables));
 
     out.push_str("export function createBundle(rt) {\n");
-    out.push_str(&ctx.emit_rt_destructure());
-    out.push_str(&factory_body);
-    out.push_str("}\n");
-    out.push_str("export default createBundle;\n");
-    out.push_str("{\n");
-    out.push_str("  const __nuxReg = globalThis[Symbol.for(\"nux.web.dom.registry.v1\")];\n");
-    out.push_str("  if (typeof __nuxReg === \"function\") {\n");
-    out.push_str("    __nuxReg(createBundle, typeof import.meta === \"object\" && import.meta ? import.meta.url : undefined);\n");
-    out.push_str("  }\n");
-    out.push_str("}\n");
+    compact_js_lines(&mut out, &ctx.emit_rt_destructure());
+    compact_js_lines(&mut out, &factory_body);
+    out.push_str("}\nexport default createBundle;\n");
+    out.push_str("{const __nuxReg=globalThis[Symbol.for(\"nux.web.dom.registry.v1\")];if(typeof __nuxReg===\"function\")__nuxReg(createBundle,typeof import.meta===\"object\"&&import.meta?import.meta.url:undefined);}\n");
     out
+}
+
+/// Strips redundant leading indentation and blank lines from emitted JS.
+/// Safe because `primer-web-dom` never emits multi-line JS template literals
+/// (all strings pass through `js_string`, which escapes `\n`, `\r`, U+2028, U+2029).
+fn compact_js_lines(out: &mut String, text: &str) {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push_str(trimmed);
+        out.push('\n');
+    }
 }
 
 fn emit_route_tables(tables: &Tables, out: &mut String) {

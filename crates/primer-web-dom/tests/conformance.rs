@@ -2076,6 +2076,7 @@ component Card
         &plan,
         &CompileOptions {
             asset_digests: BTreeMap::from([("assets/brand.ttf".to_owned(), digest_a.to_ascii_uppercase())]),
+            ..CompileOptions::default()
         },
     )
     .expect("compile bundle A");
@@ -2083,6 +2084,7 @@ component Card
         &plan,
         &CompileOptions {
             asset_digests: BTreeMap::from([("assets/brand.ttf".to_owned(), digest_b.clone())]),
+            ..CompileOptions::default()
         },
     )
     .expect("compile bundle B");
@@ -2141,6 +2143,7 @@ component Card
         &plan,
         &CompileOptions {
             asset_digests: BTreeMap::from([("assets/brand.ttf".to_owned(), "not-a-digest".to_owned())]),
+            ..CompileOptions::default()
         },
     )
     .expect_err("malformed asset digest must fail closed");
@@ -2240,4 +2243,97 @@ component AnimatedScreen
         bundle.module_js
     );
     assert!(bundle.module_js.contains("\"-webkit-backdrop-filter\": () => String("));
+}
+
+#[test]
+fn deduplicates_styles_css_by_default_and_compacts_bundle_output() {
+    let source = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home
+
+component Home
+  state enabled = false
+  view
+    column gap=12 padding=16
+      toggle label="Notifications" checked=enabled
+      text "Continue"
+"#;
+    let plan = compile_source(&[("main.pr", source)], "main");
+    let default_bundle = compile_plan(&plan).expect("compile default bundle");
+    let embedded_bundle = compile_plan_with_options(
+        &plan,
+        &CompileOptions {
+            embed_styles_css: true,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("compile embedded-css bundle");
+
+    // Default bundle avoids duplicating `styles_css` inside `bundle.mjs` while
+    // keeping the full stylesheet in `styles_css` and preserving the `stylesCss` export.
+    assert!(
+        default_bundle.module_js.contains("export const stylesCss = \"\";"),
+        "default bundle.mjs must not duplicate bundle.css inline:\n{}",
+        default_bundle.module_js
+    );
+    assert!(
+        !default_bundle.module_js.contains(".pr-root{"),
+        "default bundle.mjs must not embed base CSS rules"
+    );
+    assert!(
+        default_bundle.styles_css.contains(".pr-root{"),
+        "bundle.css must still contain base CSS rules"
+    );
+
+    // Explicit `embed_styles_css: true` embeds the stylesheet in `bundle.mjs`.
+    assert!(embedded_bundle.module_js.contains(".pr-root{"));
+    assert!(
+        default_bundle.module_js.len() + default_bundle.styles_css.len()
+            < embedded_bundle.module_js.len() + embedded_bundle.styles_css.len(),
+        "default non-embedded output must be strictly smaller than embedded output"
+    );
+
+    // Embedded `manifest` in `bundle.mjs` is compact single-line JSON matching `to_json()`.
+    let compact_manifest = default_bundle.manifest.to_compact_json();
+    assert!(!compact_manifest.contains('\n'));
+    assert!(
+        default_bundle
+            .module_js
+            .contains(&format!("export const manifest = {compact_manifest};")),
+        "bundle.mjs must embed compact manifest JSON"
+    );
+
+    // No emitted CSS class rule repeats the same property declaration twice.
+    for line in default_bundle.styles_css.lines() {
+        if let Some((_, body)) = line.split_once('{')
+            && let Some(decls) = body.strip_suffix('}')
+        {
+            let mut seen = std::collections::BTreeSet::new();
+            for decl in decls.split(';') {
+                let trimmed = decl.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((prop, _)) = trimmed.split_once(':') {
+                    let prop = prop.trim();
+                    assert!(
+                        seen.insert(prop.to_owned()),
+                        "duplicate CSS property `{prop}` in rule: {line}"
+                    );
+                }
+            }
+        }
+    }
 }
