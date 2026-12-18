@@ -816,18 +816,18 @@ struct PngScanlineValidator {
 }
 
 impl PngScanlineValidator {
-    fn from_info(info: &png::Info<'_>) -> Option<Self> {
+    fn from_dimensions(width: u32, height: u32, info: &png::Info<'_>) -> Option<Self> {
         let mut passes = [(0usize, 0u32); 7];
         let mut pass_count = 0usize;
         let mut expected_total_bytes = 0usize;
         if !info.interlaced {
-            let row_len = info.raw_row_length_from_width(info.width);
+            let row_len = info.raw_row_length_from_width(width);
             if row_len == 0 {
                 return None;
             }
-            let h = usize::try_from(info.height).ok()?;
+            let h = usize::try_from(height).ok()?;
             expected_total_bytes = row_len.checked_mul(h)?;
-            passes[0] = (row_len, info.height);
+            passes[0] = (row_len, height);
             pass_count = 1;
         } else {
             const ADAM7: [(u32, u32, u32, u32); 7] = [
@@ -840,8 +840,8 @@ impl PngScanlineValidator {
                 (0, 1, 1, 2),
             ];
             for (x_off, y_off, x_step, y_step) in ADAM7 {
-                let w = if info.width > x_off {
-                    info.width
+                let w = if width > x_off {
+                    width
                         .checked_sub(x_off)?
                         .checked_sub(1)?
                         .checked_div(x_step)?
@@ -849,8 +849,8 @@ impl PngScanlineValidator {
                 } else {
                     0
                 };
-                let h = if info.height > y_off {
-                    info.height
+                let h = if height > y_off {
+                    height
                         .checked_sub(y_off)?
                         .checked_sub(1)?
                         .checked_div(y_step)?
@@ -930,9 +930,9 @@ impl PngScanlineValidator {
 /// Single-pass strict PNG admission validator using a fixed 64 KiB sliding
 /// window (zero full-frame pixel allocation): verifies header dimensions and
 /// policy, palette/transparency consistency, every critical and ancillary chunk
-/// CRC through `IEND`, complete `IDAT` zlib stream + Adler-32 checksum across
-/// arbitrary `IDAT` chunk boundaries, scanline filter types, and exact frame
-/// byte count (including Adam7 interlaced PNGs and APNG containers).
+/// CRC through `IEND`, complete `IDAT` and APNG `fdAT` zlib streams + Adler-32
+/// checksums across arbitrary chunk boundaries, scanline filter types, and
+/// exact frame byte counts (including Adam7 interlaced PNGs and APNG frames).
 fn validate_portable_png(
     data: &[u8],
     max_decoded_bytes: Option<usize>,
@@ -954,12 +954,17 @@ fn validate_portable_png(
     let mut region = png::UnfilterRegion::default();
     let mut remaining = data;
     let mut expected: Option<DecodedImageDimensions> = None;
-    let mut scanlines: Option<PngScanlineValidator> = None;
-    let mut max_uncompressed_bytes = 0usize;
-    let mut total_decompressed = 0usize;
+    let mut current_scanlines: Option<PngScanlineValidator> = None;
+    let max_all_frames_decompressed = max_decoded_bytes
+        .unwrap_or(MAX_DECODED_IMAGE_BYTES)
+        .saturating_mul(8);
+    let mut total_all_frames_decompressed = 0usize;
+    let mut frame_decompressed = 0usize;
     let mut zero_progress_steps = 0usize;
     let mut saw_idat_chunk = false;
     let mut saw_idat_flushed = false;
+    let mut fctl_before_idat = false;
+    let mut flushed_frames = 0usize;
     let mut saw_iend = false;
 
     while !remaining.is_empty() {
@@ -973,20 +978,21 @@ fn validate_portable_png(
             region.filled = WINDOW_BYTES;
         }
         let prev_filled = region.filled;
-        let step = if !saw_idat_flushed {
+        let step = {
             let mut buf = region.as_buf(&mut scratch);
             decoder.update(remaining, Some(&mut buf))
-        } else {
-            decoder.update(remaining, None)
         };
         let (consumed, decoded) = step.ok()?;
         let produced = region.filled.saturating_sub(prev_filled);
         if produced > 0 {
-            total_decompressed = total_decompressed.saturating_add(produced);
-            if total_decompressed > max_uncompressed_bytes {
+            frame_decompressed = frame_decompressed.saturating_add(produced);
+            total_all_frames_decompressed = total_all_frames_decompressed.saturating_add(produced);
+            let validator = current_scanlines.as_mut()?;
+            if frame_decompressed > validator.expected_total_bytes
+                || total_all_frames_decompressed > max_all_frames_decompressed
+            {
                 return None;
             }
-            let validator = scanlines.as_mut()?;
             let new_bytes = scratch.get(prev_filled..region.filled)?;
             if !validator.feed(new_bytes) {
                 return None;
@@ -1003,10 +1009,26 @@ fn validate_portable_png(
                 if !policy.admits_dimensions(dims) {
                     return None;
                 }
-                let validator = PngScanlineValidator::from_info(info)?;
-                max_uncompressed_bytes = validator.expected_total_bytes.saturating_add(64 * 1024);
+                let validator =
+                    PngScanlineValidator::from_dimensions(dims.width, dims.height, info)?;
                 expected = Some(dims);
-                scanlines = Some(validator);
+                current_scanlines = Some(validator);
+                frame_decompressed = 0;
+            }
+            png::Decoded::ChunkComplete(png::chunk::fcTL) => {
+                let info = decoder.info()?;
+                let fc = info.frame_control?;
+                if !saw_idat_chunk {
+                    fctl_before_idat = true;
+                } else if current_scanlines.is_some() {
+                    // Consecutive `fcTL` after `IDAT` with no intervening `fdAT`.
+                    return None;
+                }
+                current_scanlines = Some(PngScanlineValidator::from_dimensions(
+                    fc.width, fc.height, info,
+                )?);
+                region = png::UnfilterRegion::default();
+                frame_decompressed = 0;
             }
             png::Decoded::ChunkBegin(_, png::chunk::IDAT) if !saw_idat_chunk => {
                 saw_idat_chunk = true;
@@ -1025,15 +1047,31 @@ fn validate_portable_png(
             }
             png::Decoded::ImageData => {}
             png::Decoded::ImageDataFlushed => {
-                if !saw_idat_flushed {
-                    if !scanlines.as_ref()?.is_complete() {
-                        return None;
-                    }
-                    saw_idat_flushed = true;
+                let validator = current_scanlines.take()?;
+                if frame_decompressed != validator.expected_total_bytes || !validator.is_complete()
+                {
+                    return None;
                 }
+                flushed_frames = flushed_frames.checked_add(1)?;
+                saw_idat_flushed = true;
+                region = png::UnfilterRegion::default();
+                frame_decompressed = 0;
             }
             png::Decoded::BadAncillaryChunk(_) => return None,
             png::Decoded::ChunkComplete(png::chunk::IEND) => {
+                if current_scanlines.is_some() {
+                    return None;
+                }
+                if let Some(actl) = decoder.info().and_then(|info| info.animation_control) {
+                    let expected_frames = if fctl_before_idat {
+                        usize::try_from(actl.num_frames).ok()?
+                    } else {
+                        usize::try_from(actl.num_frames).ok()?.checked_add(1)?
+                    };
+                    if flushed_frames != expected_frames {
+                        return None;
+                    }
+                }
                 saw_iend = true;
                 break;
             }
@@ -1231,11 +1269,19 @@ fn verify_webp_inner_frame_dimensions(
     if &[c0, c1, c2, c3] != b"VP8X" {
         return Some(());
     }
-    if first_size != 10 {
+    if first_size < 10 {
         return None;
     }
     let is_animated = (*data.get(20)? & 0x02) != 0;
-    let mut offset = first_end;
+    let mut offset = if first_end == riff_end {
+        riff_end
+    } else {
+        let next = first_end.checked_add(first_size & 1)?;
+        if next > riff_end {
+            return None;
+        }
+        next
+    };
     let mut expect_vp8_after_alph = false;
     while offset < riff_end {
         let sub_header: &[u8; 8] = data.get(offset..)?.get(..8)?.try_into().ok()?;
@@ -1483,6 +1529,10 @@ fn is_complete_apple_image_container(data: &[u8]) -> bool {
 #[cfg(target_vendor = "apple")]
 fn apple_imageio_admits_dimensions(data: &[u8], expected: DecodedImageDimensions) -> bool {
     const IMAGE_STATUS_COMPLETE: i32 = 0;
+    const ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const BYTE_ORDER_32_BIG: u32 = 4 << 12;
+    const BLEND_MODE_COPY: i32 = 17;
+    const UNDRAWN_PREMUL_SENTINEL: [u8; 4] = [0xff, 0xff, 0xff, 0x00];
 
     let Ok(data_length) = isize::try_from(data.len()) else {
         return false;
@@ -1509,9 +1559,55 @@ fn apple_imageio_admits_dimensions(data: &[u8], expected: DecodedImageDimensions
     }
     let image_width = unsafe { CGImageGetWidth(image) };
     let image_height = unsafe { CGImageGetHeight(image) };
-    unsafe { CFRelease(image) };
-    u32::try_from(image_width).ok() == Some(expected.width)
-        && u32::try_from(image_height).ok() == Some(expected.height)
+    if u32::try_from(image_width).ok() != Some(expected.width)
+        || u32::try_from(image_height).ok() != Some(expected.height)
+    {
+        unsafe { CFRelease(image) };
+        return false;
+    }
+    // Verify Apple ImageIO pixel materialization (matching runtime
+    // `decode_apple_image_rgba`) using a 1x1 (4-byte stack) premultiplied RGBA
+    // probe buffer so lazy decode failures (such as a JPEG with EOI right after
+    // SOS) are rejected consistently with zero full-frame memory overhead.
+    let color_space = unsafe { CGColorSpaceCreateDeviceRGB() };
+    if color_space.is_null() {
+        unsafe { CFRelease(image) };
+        return false;
+    }
+    let mut probe = UNDRAWN_PREMUL_SENTINEL;
+    let context = unsafe {
+        CGBitmapContextCreate(
+            probe.as_mut_ptr().cast(),
+            1,
+            1,
+            8,
+            4,
+            color_space,
+            BYTE_ORDER_32_BIG | ALPHA_PREMULTIPLIED_LAST,
+        )
+    };
+    unsafe { CGColorSpaceRelease(color_space) };
+    if context.is_null() {
+        unsafe { CFRelease(image) };
+        return false;
+    }
+    unsafe {
+        CGContextSetBlendMode(context, BLEND_MODE_COPY);
+        CGContextDrawImage(
+            context,
+            CoreGraphicsRect {
+                origin: CoreGraphicsPoint { x: 0.0, y: 0.0 },
+                size: CoreGraphicsSize {
+                    width: 1.0,
+                    height: 1.0,
+                },
+            },
+            image,
+        );
+        CGContextRelease(context);
+        CFRelease(image);
+    }
+    probe != UNDRAWN_PREMUL_SENTINEL
 }
 
 #[cfg(target_vendor = "apple")]
@@ -1832,6 +1928,7 @@ fn png_decoder_with_limit(
         },
     );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    decoder.set_ignore_text_chunk(true);
     decoder
 }
 
@@ -2775,6 +2872,63 @@ mod tests {
         let bad_filter_png = make_raw_png(2, 1, false, &[99, 255, 0, 0, 255, 0, 255, 0, 255]);
         assert_eq!(validate_encoded_image(&bad_filter_png), None);
 
+        // Valid zlib stream containing EXTRA scanline bytes (2 rows for a 2x1 PNG) must fail strict admission.
+        let extra_row_png = make_raw_png(
+            2,
+            1,
+            false,
+            &[
+                0, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 0, 255, 0, 255, 0, 255,
+            ],
+        );
+        assert_eq!(validate_encoded_image(&extra_row_png), None);
+
+        // 2-frame APNG with a corrupted Adler-32 in its second frame (`fdAT`, valid chunk CRC)
+        // must fail strict admission.
+        let mut bad_fdat_apng = apng.clone();
+        let fdat_type = bad_fdat_apng
+            .windows(4)
+            .position(|window| window == b"fdAT")
+            .expect("APNG fdAT chunk");
+        let fdat_len = u32::from_be_bytes(
+            bad_fdat_apng[fdat_type - 4..fdat_type]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let fdat_crc = fdat_type + 4 + fdat_len;
+        bad_fdat_apng[fdat_crc - 1] ^= 0x01; // flip last Adler-32 byte of frame 2
+        let fixed_fdat_crc = test_png_crc32(&bad_fdat_apng[fdat_type..fdat_crc]);
+        bad_fdat_apng[fdat_crc..fdat_crc + 4].copy_from_slice(&fixed_fdat_crc.to_be_bytes());
+        assert_eq!(validate_encoded_image(&bad_fdat_apng), None);
+
+        // Valid PNG with trailing `tEXt` metadata chunk stays consistent between admission
+        // and portable decoding (both ignore unused text metadata while still verifying CRCs).
+        let mut with_text_png = png_prefix.to_vec();
+        with_text_png.extend_from_slice(&one_row_png[one_idat_type - 4..one_idat_crc + 4]);
+        let text_payload = b"Comment\0ok";
+        with_text_png.extend_from_slice(&(text_payload.len() as u32).to_be_bytes());
+        let text_crc_start = with_text_png.len();
+        with_text_png.extend_from_slice(b"tEXt");
+        with_text_png.extend_from_slice(text_payload);
+        let text_crc = test_png_crc32(&with_text_png[text_crc_start..]);
+        with_text_png.extend_from_slice(&text_crc.to_be_bytes());
+        with_text_png.extend_from_slice(png_suffix);
+        assert_eq!(
+            validate_encoded_image(&with_text_png),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 1,
+            })
+        );
+        assert!(
+            super::decode_portable_png_rgba(
+                &with_text_png,
+                Some(super::MAX_DECODED_IMAGE_BYTES),
+                None,
+            )
+            .is_some()
+        );
+
         // 12. Animated WebP `ANMF` whose `ALPH` chunk is followed by a non-`VP8 ` chunk
         //     wrapping an oversized VP8 payload must be rejected by inner-frame verification
         //     even when `image_webp::WebPDecoder::new` accepts the container header.
@@ -2894,6 +3048,36 @@ mod tests {
             (2, 2)
         );
 
+        // Forward-compatible static `VP8X` with a 12-byte header (2 extra RFC 9649 extension
+        // bytes) must pass preflight and portable decode, and stay consistent with runtime decode.
+        let mut extended_vp8x = Vec::new();
+        let ext_riff_len = u32::try_from(4 + 20 + lossy_vp8_chunk.len()).unwrap();
+        extended_vp8x.extend_from_slice(b"RIFF");
+        extended_vp8x.extend_from_slice(&ext_riff_len.to_le_bytes());
+        extended_vp8x.extend_from_slice(b"WEBPVP8X");
+        extended_vp8x.extend_from_slice(&12u32.to_le_bytes());
+        extended_vp8x.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0]);
+        extended_vp8x.extend_from_slice(&lossy_vp8_chunk);
+        assert_eq!(
+            preflight_encoded_image(&extended_vp8x),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 2,
+            })
+        );
+        assert!(
+            super::decode_portable_webp_rgba(
+                &extended_vp8x,
+                Some(super::MAX_DECODED_IMAGE_BYTES),
+                None,
+            )
+            .is_some()
+        );
+        assert_eq!(
+            validate_encoded_image(&extended_vp8x).is_some(),
+            decode_image_rgba(&extended_vp8x).is_some()
+        );
+
         // 13. JPEG with inter-segment padding (`0x00` or `0xFF 0x00`) before marker
         //     segments remains consistent between strict admission and runtime decode.
         let stream = include_str!(
@@ -2943,7 +3127,7 @@ mod tests {
         // `0xFF 0x00` inter-segment padding is skipped by `is_complete_jpeg_container`
         // (matching `jpeg-decoder::read_marker`) so admission and runtime decode always agree
         // across both portable and Apple ImageIO backends.
-        let mut ff00_padded_jpeg = base_jpeg;
+        let mut ff00_padded_jpeg = base_jpeg.clone();
         let sos_pos = find_jpeg_segment_marker(&ff00_padded_jpeg, 0xda).expect("SOS marker");
         ff00_padded_jpeg.splice(sos_pos..sos_pos, [0xff, 0x00]);
         #[cfg(target_vendor = "apple")]
@@ -2968,6 +3152,25 @@ mod tests {
             let decoded_ff00 =
                 decode_image_rgba(&ff00_padded_jpeg).expect("non-Apple 0xFF 0x00 JPEG decodes");
             assert_eq!((decoded_ff00.width, decoded_ff00.height), (278, 278));
+        }
+
+        // JPEG with EOI immediately after the SOS header (zero entropy scan bytes)
+        // must stay consistent between admission and runtime decode (both reject on Apple).
+        let mut empty_sos_jpeg = base_jpeg;
+        let sos_pos = find_jpeg_segment_marker(&empty_sos_jpeg, 0xda).expect("SOS");
+        let sos_len =
+            u16::from_be_bytes([empty_sos_jpeg[sos_pos + 2], empty_sos_jpeg[sos_pos + 3]]) as usize;
+        empty_sos_jpeg.truncate(sos_pos + 2 + sos_len);
+        empty_sos_jpeg.extend_from_slice(&[0xff, 0xd9]);
+        assert_eq!(
+            validate_encoded_image(&empty_sos_jpeg).is_some(),
+            decode_image_rgba(&empty_sos_jpeg).is_some(),
+            "admission and runtime decode must agree on JPEG with empty SOS entropy scan"
+        );
+        #[cfg(target_vendor = "apple")]
+        {
+            assert_eq!(validate_encoded_image(&empty_sos_jpeg), None);
+            assert_eq!(decode_image_rgba(&empty_sos_jpeg), None);
         }
     }
 
