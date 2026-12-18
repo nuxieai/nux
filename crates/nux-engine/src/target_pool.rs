@@ -1,0 +1,306 @@
+//! Frame-managed pool of offscreen [`RenderCanvasHandle`] targets shared by
+//! `PushIsolation` (CSS group opacity / element filters), `PushShaderEffect`,
+//! and backdrop snapshot paths.
+//!
+//! ## Deferred-Replay Aliasing Invariant
+//! Within a single frame, every active capture must own a distinct
+//! [`RenderCanvasHandle`] because `DeferredSession` / `DeferredReplayer` records
+//! canvas command segments and screen `draw_image` references before GPU replay
+//! runs. Canvases checked out during frame `N` are returned to the available
+//! pool on [`OffscreenTargetPool::begin_frame`] at the start of frame `N + 1`,
+//! eliminating per-frame GPU texture allocations while guaranteeing zero
+//! same-frame aliasing hazards.
+
+use std::rc::Rc;
+
+use nux_render_api::{DeferredCanvasHost, RenderCanvasHandle};
+
+/// Maximum aggregate RGBA8 backing bytes retained by the offscreen target pool
+/// (`64 MiB`, matching `MAX_SHADER_AGGREGATE_TARGET_BYTES`).
+pub const MAX_POOL_TARGET_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Number of unused frames before an idle pooled canvas is evicted.
+pub const IDLE_EVICT_FRAMES: u64 = 60;
+
+struct PooledCanvas {
+    canvas: RenderCanvasHandle,
+    width: u32,
+    height: u32,
+    bytes: u64,
+    last_used_frame: u64,
+}
+
+/// Reusable pool of offscreen [`RenderCanvasHandle`]s with per-frame lease
+/// tracking, byte-budget enforcement, and idle eviction.
+pub struct OffscreenTargetPool {
+    available: Vec<PooledCanvas>,
+    in_use: Vec<PooledCanvas>,
+    total_bytes: u64,
+    frame_counter: u64,
+    max_bytes: u64,
+}
+
+impl Default for OffscreenTargetPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OffscreenTargetPool {
+    /// Creates an empty target pool capped at [`MAX_POOL_TARGET_BYTES`].
+    pub fn new() -> Self {
+        Self::with_max_bytes(MAX_POOL_TARGET_BYTES)
+    }
+
+    /// Creates an empty target pool with a custom aggregate byte limit.
+    pub fn with_max_bytes(max_bytes: u64) -> Self {
+        Self {
+            available: Vec::new(),
+            in_use: Vec::new(),
+            total_bytes: 0,
+            frame_counter: 0,
+            max_bytes,
+        }
+    }
+
+    /// Starts a new frame: returns prior-frame leases to the available pool
+    /// and evicts entries unused for at least [`IDLE_EVICT_FRAMES`].
+    pub fn begin_frame(&mut self) {
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        self.available.append(&mut self.in_use);
+        let now = self.frame_counter;
+        let mut retained = Vec::with_capacity(self.available.len());
+        for entry in self.available.drain(..) {
+            if now.saturating_sub(entry.last_used_frame) >= IDLE_EVICT_FRAMES {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            } else {
+                retained.push(entry);
+            }
+        }
+        self.available = retained;
+    }
+
+    /// Leases an offscreen canvas of exact dimensions `(width, height)` for the
+    /// current frame, reusing an idle pooled canvas when available or allocating
+    /// a new one through `host` if the pool budget allows.
+    ///
+    /// Returns `None` if dimensions are zero, allocation fails, or the
+    /// aggregate byte budget (`self.max_bytes`) would be exceeded even after
+    /// evicting idle entries.
+    pub fn acquire(
+        &mut self,
+        host: &mut dyn DeferredCanvasHost,
+        width: u32,
+        height: u32,
+    ) -> Option<RenderCanvasHandle> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let needed_bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))?;
+        if needed_bytes > self.max_bytes {
+            return None;
+        }
+
+        // Fast path: reuse an available canvas with exact matching dimensions.
+        if let Some(pos) = self
+            .available
+            .iter()
+            .position(|e| e.width == width && e.height == height)
+        {
+            let mut entry = self.available.swap_remove(pos);
+            entry.last_used_frame = self.frame_counter;
+            let handle = Rc::clone(&entry.canvas);
+            self.in_use.push(entry);
+            return Some(handle);
+        }
+
+        // Evict least-recently-used available canvases until `needed_bytes` fits.
+        while self.total_bytes.saturating_add(needed_bytes) > self.max_bytes {
+            let oldest_pos = self
+                .available
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used_frame)
+                .map(|(i, _)| i);
+            let Some(pos) = oldest_pos else {
+                // Active leases in the current frame already fill the budget.
+                return None;
+            };
+            let evicted = self.available.swap_remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+
+        let canvas = host.make_content_canvas(width, height)?;
+        let handle = Rc::clone(&canvas);
+        self.total_bytes = self.total_bytes.saturating_add(needed_bytes);
+        self.in_use.push(PooledCanvas {
+            canvas,
+            width,
+            height,
+            bytes: needed_bytes,
+            last_used_frame: self.frame_counter,
+        });
+        Some(handle)
+    }
+
+    /// Releases all pooled canvases (called on `Sleep` or scene reset).
+    pub fn clear(&mut self) {
+        self.available.clear();
+        self.in_use.clear();
+        self.total_bytes = 0;
+    }
+
+    /// Total number of currently retained canvases (`available + in_use`).
+    #[inline]
+    pub fn retained_count(&self) -> usize {
+        self.available.len().saturating_add(self.in_use.len())
+    }
+
+    /// Number of canvases checked out during the active frame.
+    #[inline]
+    pub fn in_use_count(&self) -> usize {
+        self.in_use.len()
+    }
+
+    /// Total estimated RGBA8 backing bytes currently held by the pool.
+    #[inline]
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    use nux_render_api::{
+        RenderCanvas, RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode, RenderImage,
+        RenderImageSizeState, Renderer,
+    };
+
+    struct StubImage(u32, u32, RenderImageSizeState);
+    impl RenderImage for StubImage {
+        fn image_size_state(&self) -> &RenderImageSizeState {
+            &self.2
+        }
+        fn width(&self) -> u32 {
+            self.0
+        }
+        fn height(&self) -> u32 {
+            self.1
+        }
+        fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+            self
+        }
+        fn retain_image(&self) -> Rc<dyn RenderImage> {
+            Rc::new(StubImage(self.0, self.1, RenderImageSizeState::default()))
+        }
+        fn image_identity(&self) -> usize {
+            std::ptr::from_ref(self) as usize
+        }
+    }
+
+    struct StubCanvas {
+        w: u32,
+        h: u32,
+    }
+    impl RenderCanvas for StubCanvas {
+        fn width(&self) -> u32 {
+            self.w
+        }
+        fn height(&self) -> u32 {
+            self.h
+        }
+        fn is_backed(&self) -> bool {
+            true
+        }
+        fn begin_frame_with_mode(
+            &mut self,
+            _clear_color: u32,
+            _mode: RenderCanvasFrameMode,
+        ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+            Err(RenderCanvasError::unsupported())
+        }
+        fn render_image(&self) -> Rc<dyn RenderImage> {
+            Rc::new(StubImage(self.w, self.h, RenderImageSizeState::default()))
+        }
+    }
+
+    struct CountingHost {
+        allocations: usize,
+    }
+    impl DeferredCanvasHost for CountingHost {
+        fn make_content_canvas(&mut self, width: u32, height: u32) -> Option<RenderCanvasHandle> {
+            self.allocations += 1;
+            Some(Rc::new(RefCell::new(Box::new(StubCanvas {
+                w: width,
+                h: height,
+            }))))
+        }
+        fn begin_canvas_content(
+            &mut self,
+            _canvas: RenderCanvasHandle,
+            _clear_color: u32,
+        ) -> Option<Box<dyn Renderer>> {
+            None
+        }
+        fn end_canvas_content(&mut self, _canvas: &RenderCanvasHandle) {}
+        fn content_canvas_image(
+            &mut self,
+            canvas: &RenderCanvasHandle,
+        ) -> Option<Rc<dyn RenderImage>> {
+            Some(canvas.borrow().render_image())
+        }
+    }
+
+    #[test]
+    fn reuses_across_frames_without_same_frame_aliasing() {
+        let mut pool = OffscreenTargetPool::new();
+        let mut host = CountingHost { allocations: 0 };
+
+        pool.begin_frame();
+        let a = pool.acquire(&mut host, 100, 50).unwrap();
+        let b = pool.acquire(&mut host, 100, 50).unwrap();
+        assert!(!Rc::ptr_eq(&a, &b), "same-frame leases must stay distinct");
+        assert_eq!(host.allocations, 2);
+        assert_eq!(pool.in_use_count(), 2);
+
+        // Next frame reuses both handles with zero new allocations.
+        pool.begin_frame();
+        let a2 = pool.acquire(&mut host, 100, 50).unwrap();
+        let b2 = pool.acquire(&mut host, 100, 50).unwrap();
+        assert_eq!(host.allocations, 2);
+        assert!(!Rc::ptr_eq(&a2, &b2));
+        assert!(Rc::ptr_eq(&a2, &a) || Rc::ptr_eq(&a2, &b));
+    }
+
+    #[test]
+    fn evicts_lru_on_budget_and_idle_after_threshold() {
+        // Budget fits two 10x10 RGBA8 targets (400 bytes each = 800 bytes).
+        let mut pool = OffscreenTargetPool::with_max_bytes(800);
+        let mut host = CountingHost { allocations: 0 };
+
+        pool.begin_frame();
+        assert!(pool.acquire(&mut host, 10, 10).is_some());
+        assert!(pool.acquire(&mut host, 10, 10).is_some());
+        // Third same-frame checkout exceeds active budget -> None.
+        assert!(pool.acquire(&mut host, 10, 10).is_none());
+        assert_eq!(pool.total_bytes(), 800);
+
+        // Next frame: allocating a 12x10 (480B) target evicts one 400B idle entry.
+        pool.begin_frame();
+        assert!(pool.acquire(&mut host, 12, 10).is_some());
+        assert_eq!(pool.retained_count(), 1);
+        assert_eq!(pool.total_bytes(), 480);
+
+        // Advance IDLE_EVICT_FRAMES frames without touching the target -> evicted.
+        for _ in 0..IDLE_EVICT_FRAMES {
+            pool.begin_frame();
+        }
+        assert_eq!(pool.retained_count(), 0);
+        assert_eq!(pool.total_bytes(), 0);
+    }
+}

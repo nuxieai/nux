@@ -34,6 +34,7 @@ pub mod scroll;
 pub mod semantics;
 pub mod shader;
 pub mod shape;
+pub mod target_pool;
 pub mod text;
 pub mod transform;
 pub mod tree;

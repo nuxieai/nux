@@ -7,9 +7,7 @@
 //!
 //! Zero Luau scripting VM, zero `wgpu`, zero idle cost when `reads.uses_time == false`.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use nux_kernels::math::mat2d::Mat2D;
@@ -208,7 +206,6 @@ pub struct ShaderEntry {
     pub(crate) surface_state: ShaderHookSurfaceState,
     pub(crate) pass_states: HashMap<u32, ShaderHookSurfaceState>,
     pub(crate) glyph_states: Vec<ShaderHookSurfaceState>,
-    pub(crate) effect_canvas: Option<RenderCanvasHandle>,
 }
 
 const MAX_SHADER_PASSES: usize = 8;
@@ -235,6 +232,7 @@ pub struct ShaderTable {
     owner_to_paint: FastMap<NodeIdx, ShaderId>,
     node_to_shader: FastMap<NodeIdx, ShaderId>,
     gpu_cache: ShaderHookGpuCache,
+    pixel_ratio: f32,
 }
 
 impl Default for ShaderTable {
@@ -258,7 +256,31 @@ impl ShaderTable {
             owner_to_paint: FastMap::default(),
             node_to_shader: FastMap::default(),
             gpu_cache: ShaderHookGpuCache::new(),
+            pixel_ratio: 1.0,
         }
+    }
+
+    /// Updates the display pixel ratio used to size shader render targets.
+    /// Returns `true` if the effective ratio changed and dirtied live shaders.
+    pub fn set_pixel_ratio(&mut self, pixel_ratio: f32) -> bool {
+        let clamped = if pixel_ratio.is_finite() && pixel_ratio > 0.0 {
+            pixel_ratio.max(1.0)
+        } else {
+            1.0
+        };
+        if self.pixel_ratio.to_bits() == clamped.to_bits() {
+            return false;
+        }
+        self.pixel_ratio = clamped;
+        let mut dirtied = false;
+        for entry in &mut self.shaders {
+            if entry.alive {
+                entry.dpi = clamped;
+                entry.dirty = true;
+                dirtied = true;
+            }
+        }
+        dirtied
     }
 
     #[inline]
@@ -410,14 +432,13 @@ impl ShaderTable {
             pointer_down: false,
             pointer_owner: None,
             scroll: [0.0, 0.0],
-            dpi: 1.0,
+            dpi: self.pixel_ratio,
             dirty: true,
             draw_count: 0,
             last_error: None,
             surface_state: ShaderHookSurfaceState::default(),
             pass_states: HashMap::new(),
             glyph_states: Vec::new(),
-            effect_canvas: None,
         };
         let id = if let Some(reused) = self.free_shaders.pop() {
             if let Some(slot) = self.shaders.get_mut(reused.as_usize()) {
@@ -464,7 +485,6 @@ impl ShaderTable {
         entry.surface_state = ShaderHookSurfaceState::default();
         entry.pass_states.clear();
         entry.glyph_states.clear();
-        entry.effect_canvas = None;
         self.free_shaders.push(id);
     }
 
@@ -1237,7 +1257,6 @@ impl ShaderTable {
             entry.surface_state.release_targets();
             entry.pass_states.clear();
             entry.glyph_states.clear();
-            entry.effect_canvas = None;
             entry.dirty = true;
         }
     }
@@ -1255,13 +1274,11 @@ impl ShaderTable {
             }
             let had_targets = entry.surface_state.has_retained_targets()
                 || !entry.pass_states.is_empty()
-                || !entry.glyph_states.is_empty()
-                || entry.effect_canvas.is_some();
+                || !entry.glyph_states.is_empty();
             if had_targets {
                 entry.surface_state.release_targets();
                 entry.pass_states.clear();
                 entry.glyph_states.clear();
-                entry.effect_canvas = None;
                 entry.dirty = true;
                 released = released.saturating_add(1);
             }
@@ -1509,32 +1526,6 @@ impl ShaderTable {
     pub fn effect_resolution_scale(&self, id: ShaderId) -> f32 {
         self.shader(id)
             .map_or(1.0, |e| e.resolution_scale.clamp(0.25, 2.0))
-    }
-
-    /// Acquire or reuse the cached offscreen [`RenderCanvasHandle`] used to
-    /// capture a `ShaderEffect` subtree into `nux_layer`. Returns `None` on
-    /// headless/software backends that do not support GPU render canvases.
-    pub fn acquire_effect_canvas(
-        &mut self,
-        id: ShaderId,
-        width: u32,
-        height: u32,
-        factory: &mut dyn Factory,
-    ) -> Option<RenderCanvasHandle> {
-        let w = width.clamp(1, 4096);
-        let h = height.clamp(1, 4096);
-        let entry = self.shaders.get_mut(id.as_usize()).filter(|e| e.alive)?;
-        let reusable = entry.effect_canvas.as_ref().is_some_and(|c| {
-            let b = c.borrow();
-            b.width() == w && b.height() == h
-        });
-        if reusable {
-            return entry.effect_canvas.as_ref().map(Rc::clone);
-        }
-        let canvas = factory.make_render_canvas(w, h).ok()?;
-        let handle: RenderCanvasHandle = Rc::new(RefCell::new(canvas));
-        entry.effect_canvas = Some(Rc::clone(&handle));
-        Some(handle)
     }
 
     /// Returns true if `id`'s resolved `NXIF` interface reads `NuxPaint.stroke_uv`.
