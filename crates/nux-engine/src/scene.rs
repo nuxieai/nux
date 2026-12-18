@@ -2323,9 +2323,19 @@ impl Scene {
 
     /// Collect all non-empty settled text strings from alive, drawn `Text` and
     /// `TextInput` nodes within the subtree rooted at `slot` (preorder).
+    ///
+    /// Prunes `ASLEEP` and `COLLAPSED` (`display: none`) subtrees completely,
+    /// while descending into `HIDDEN_IN_PLACE` (`visibility: hidden`) containers
+    /// so descendants that explicitly opt back in with `visibility: visible`
+    /// (`VISIBILITY_EXPLICIT_VISIBLE`) are collected via [`Tree::node_is_css_visible`].
     pub fn collect_subtree_text(&self, slot: u32) -> Vec<String> {
         let root = NodeIdx(slot);
-        if !self.tree.is_idx_alive(root) {
+        if !self.tree.is_idx_alive(root)
+            || self.tree.any_in_ancestry_has_flag(
+                root,
+                NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0),
+            )
+        {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -2335,26 +2345,26 @@ impl Scene {
                 continue;
             }
             let flags = self.tree.flags(idx);
-            if flags.intersects(NodeFlags(
-                NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::HIDDEN_IN_PLACE.0,
-            )) {
+            if flags.intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0)) {
                 continue;
             }
-            match self.tree.kind(idx) {
-                NodeKind::Text => {
-                    let text = self.texts.settled_text(TextId(self.tree.payload(idx)));
-                    if !text.is_empty() {
-                        out.push(text);
+            if self.tree.node_is_css_visible(idx) {
+                match self.tree.kind(idx) {
+                    NodeKind::Text => {
+                        let text = self.texts.settled_text(TextId(self.tree.payload(idx)));
+                        if !text.is_empty() {
+                            out.push(text);
+                        }
                     }
-                }
-                NodeKind::TextInput => {
-                    if let Some(ti) = self.input.text_input(TextInputId(self.tree.payload(idx)))
-                        && !ti.text.is_empty()
-                    {
-                        out.push(ti.text.clone());
+                    NodeKind::TextInput => {
+                        if let Some(ti) = self.input.text_input(TextInputId(self.tree.payload(idx)))
+                            && !ti.text.is_empty()
+                        {
+                            out.push(ti.text.clone());
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
             let mut children = Vec::new();
             let mut ch = self.tree.first_child(idx);
