@@ -162,6 +162,9 @@ pub struct Scene3dScriptModuleSummary {
     /// True iff any proto in the module reads Scene3D-exclusive globals
     /// (`Quat` or `Mesh3D`).
     pub references_scene3d_globals: bool,
+    /// True iff the top-level main proto reads Scene3D-exclusive globals
+    /// (`Quat` or `Mesh3D`) during module-scope execution.
+    pub main_references_scene3d_globals: bool,
     /// Conservative upper bound on `Vm::load` heap bytes for the bytecode itself
     /// (excluding the interned chunk name).
     pub estimated_load_heap_bytes: usize,
@@ -3410,6 +3413,7 @@ impl Scene3dTable {
             Ok(Scene3dScriptModuleSummary {
                 main_returns_pure_closure: summary.main_returns_pure_closure,
                 references_scene3d_globals: summary.references_scene3d_globals,
+                main_references_scene3d_globals: summary.main_references_scene3d_globals,
                 estimated_load_heap_bytes: summary.estimated_load_heap_bytes,
                 has_env_dependent_constants: summary.has_env_dependent_constants,
                 fits_hardened_vm_zero_boot: luau_bindings::summary_fits_hardened_vm_zero_boot(
@@ -18092,6 +18096,149 @@ mod tests {
             r8_resize.revision,
             player8.scene.revision(),
             "batch receipt revision must capture post-layout/post-resize revision bumps"
+        );
+
+        // 9. Failed staged reload on a working built-in `<canvas>` drawable must preserve
+        //    the previous working instance instead of blanking it.
+        let mut file9 = EngineFile::new_empty(400.0, 400.0).expect("file9");
+        let working_canvas = compile_luau(
+            r#"
+            return function()
+                return {
+                    init = function(self, ctx)
+                        ctx:emit("reload_ok", 1)
+                        return true
+                    end,
+                    advance = function(self, dt)
+                        return true
+                    end,
+                    draw = function(self, r) end,
+                }
+            end
+            "#,
+        );
+        let throwing_canvas = compile_luau(
+            r#"
+            return function()
+                return {
+                    init = function(self, ctx)
+                        error("reload boom")
+                    end,
+                }
+            end
+            "#,
+        );
+        let mut working_env = vec![0u8];
+        working_env.extend_from_slice(&working_canvas);
+        let mut throwing_env = vec![0u8];
+        throwing_env.extend_from_slice(&throwing_canvas);
+        let (cid9, _) = file9.register_script("hot_reload.luau", working_env);
+        let mut player9 = file9.instantiate(0).expect("player9");
+        let mut c9 = NxcbBuilder::new();
+        c9.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        c9.create(
+            2,
+            crate::script::TYPE_SCRIPTED_DRAWABLE,
+            Some(ObjectRef::Id(1)),
+            None,
+        );
+        c9.set_unsigned(
+            ObjectRef::Id(2),
+            crate::script::PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            cid9,
+        );
+        player9
+            .apply_command_buffer(&c9.finish())
+            .expect("mount working canvas");
+        let s9_ok = player9
+            .step(&EngineStepInput::default())
+            .expect("initial working step");
+        assert!(s9_ok.owes_time, "working canvas advance must run");
+
+        // Replace script with throwing version and sync: previous working instance stays alive!
+        file9.register_script("hot_reload.luau", throwing_env);
+        player9.sync_assets();
+        let s9_after = player9
+            .step(&EngineStepInput::default())
+            .expect("step after failed reload");
+        assert!(
+            s9_after.owes_time,
+            "failed staged reload must keep previous working canvas instance running"
+        );
+
+        // 10. Lazy GLB sync after renaming an explicit ID onto an existing name must bind
+        //     the current name owner (`model3d_by_name`) rather than replaying vector order.
+        let mut file10 = EngineFile::new_empty(400.0, 400.0).expect("file10");
+        let glb_a = minimal_test_glb();
+        let mut glb_b = minimal_test_glb();
+        glb_b.extend_from_slice(&[0u8; 4]);
+        file10
+            .register_model3d_validated_with_id(12, "a", &glb_a)
+            .expect("register id 12 as a");
+        file10
+            .register_model3d_validated_with_id(13, "b", &glb_b)
+            .expect("register id 13 as b");
+        let mut player10 = file10.instantiate(0).expect("player10");
+        // Rename ID 12 to "b" while player10 is still 2D-only.
+        file10
+            .register_model3d_validated_with_id(12, "b", &glb_a)
+            .expect("rename id 12 to b");
+        let mut mount10 = NxcbBuilder::new();
+        mount10.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        mount10.create(2, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None);
+        mount10.set_asset(ObjectRef::Id(2), PROP_MODEL3D_ASSET_ID, "b");
+        player10
+            .apply_command_buffer(&mount10.finish())
+            .expect("mount model named b");
+        let model_idx10 = player10
+            .scene
+            .resolve_ref(ObjectRef::Id(2))
+            .expect("model node");
+        let model_id10 = crate::id::Model3dId(player10.scene.tree.payload(model_idx10));
+        assert_eq!(
+            player10
+                .scene
+                .models
+                .model(model_id10)
+                .and_then(|m| m.asset_id),
+            Some(12),
+            "lazy GLB sync must resolve renamed alias 'b' to its current owner (ID 12), not ID 13"
+        );
+        assert!(
+            player10.scene.models.registered_asset(13).is_some(),
+            "superseded name holder (ID 13) must remain accessible by numeric ID"
+        );
+
+        // 11. Two separate files with different GLBs sharing an explicit ID and both at
+        //     models3d_revision == 1 must not collide when synced into the same Scene.
+        let mut file11a = EngineFile::new_empty(400.0, 400.0).expect("file11a");
+        file11a
+            .register_model3d_validated_with_id(50, "shared", &glb_a)
+            .expect("file11a register id 50");
+        let mut file11b = EngineFile::new_empty(400.0, 400.0).expect("file11b");
+        file11b
+            .register_model3d_validated_with_id(50, "shared", &glb_b)
+            .expect("file11b register id 50");
+        let mut standalone = Scene::new();
+        file11a.sync_into_scene(&mut standalone);
+        let first_ptr = std::sync::Arc::as_ptr(
+            &standalone
+                .models
+                .registered_asset(50)
+                .expect("file11a asset")
+                .baked,
+        );
+        file11b.sync_into_scene(&mut standalone);
+        let second_ptr = std::sync::Arc::as_ptr(
+            &standalone
+                .models
+                .registered_asset(50)
+                .expect("file11b asset")
+                .baked,
+        );
+        assert_ne!(
+            first_ptr, second_ptr,
+            "syncing a second EngineFile's distinct GLB at the same explicit ID and revision 1 must replace the cached asset"
         );
     }
 }

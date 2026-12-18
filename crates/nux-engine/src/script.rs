@@ -344,6 +344,7 @@ pub struct ScriptEntry {
     pub asset_id: u32,
     pub initialized: bool,
     pub init_attempted: bool,
+    pending_reinit: bool,
     pub solved_width: f32,
     pub solved_height: f32,
     pub pixel_ratio_dirty: bool,
@@ -368,6 +369,7 @@ impl ScriptEntry {
             asset_id: u32::MAX,
             initialized: false,
             init_attempted: false,
+            pending_reinit: false,
             solved_width: 0.0,
             solved_height: 0.0,
             pixel_ratio_dirty: false,
@@ -1064,13 +1066,7 @@ impl ScriptTable {
                 if changed {
                     s.init_attempted = false;
                     if !instantiate_now {
-                        #[cfg(feature = "scripting-luau")]
-                        {
-                            s.methods = None;
-                        }
-                        s.external = None;
-                        s.initialized = false;
-                        s.last_error = None;
+                        s.pending_reinit = true;
                     }
                 }
                 targets.push(ScriptId(i as u32));
@@ -1283,7 +1279,7 @@ impl ScriptTable {
                 s.alive
                     && s.protocol != ScriptProtocol::Drawable
                     && s.asset_id != u32::MAX
-                    && !s.has_any_instance()
+                    && (!s.has_any_instance() || s.pending_reinit)
                     && !s.init_attempted
                     && self.assets.contains_key(&s.asset_id)
             })
@@ -1302,7 +1298,7 @@ impl ScriptTable {
             s.alive
                 && s.protocol == ScriptProtocol::Drawable
                 && s.asset_id != u32::MAX
-                && !s.has_any_instance()
+                && (!s.has_any_instance() || s.pending_reinit)
                 && !s.init_attempted
                 && self.assets.contains_key(&s.asset_id)
                 && tree.is_idx_alive(s.node)
@@ -1318,7 +1314,7 @@ impl ScriptTable {
                 (s.alive
                     && s.protocol == ScriptProtocol::Drawable
                     && s.asset_id != u32::MAX
-                    && !s.has_any_instance()
+                    && (!s.has_any_instance() || s.pending_reinit)
                     && !s.init_attempted
                     && self.assets.contains_key(&s.asset_id)
                     && tree.is_idx_alive(s.node))
@@ -1607,7 +1603,7 @@ impl ScriptTable {
             for s in &mut self.scripts {
                 if s.alive
                     && s.asset_id != u32::MAX
-                    && !s.has_any_instance()
+                    && (!s.has_any_instance() || s.pending_reinit)
                     && !s.init_attempted
                     && !matches!(s.last_error, Some(ScriptError::Unsupported))
                     && self.assets.contains_key(&s.asset_id)
@@ -1615,6 +1611,7 @@ impl ScriptTable {
                     s.external = None;
                     s.initialized = false;
                     s.init_attempted = true;
+                    s.pending_reinit = false;
                     s.last_error = Some(ScriptError::Unsupported);
                     count = count.saturating_add(1);
                 }
@@ -1628,7 +1625,7 @@ impl ScriptTable {
             .filter(|(_, s)| {
                 s.alive
                     && s.asset_id != u32::MAX
-                    && !s.has_any_instance()
+                    && (!s.has_any_instance() || s.pending_reinit)
                     && !s.init_attempted
                     && self.assets.contains_key(&s.asset_id)
             })
@@ -2261,6 +2258,7 @@ impl ScriptTable {
                 s.external = None;
                 s.initialized = false;
                 s.init_attempted = true;
+                s.pending_reinit = false;
                 s.last_error = Some(ScriptError::Unsupported);
             }
             return Err(ScriptError::Unsupported);
@@ -2340,6 +2338,7 @@ impl ScriptTable {
                         }
                         s.initialized = true;
                         s.init_attempted = true;
+                        s.pending_reinit = false;
                         s.pixel_ratio_dirty = false;
                         s.needs_advance = s.can_advance();
                         s.last_error = None;
@@ -2359,6 +2358,7 @@ impl ScriptTable {
                         }
                         s.initialized = false;
                         s.init_attempted = true;
+                        s.pending_reinit = false;
                         s.pixel_ratio_dirty = false;
                         s.last_error = None;
                     }
@@ -2373,6 +2373,7 @@ impl ScriptTable {
                         s.external = None;
                         s.initialized = false;
                         s.init_attempted = true;
+                        s.pending_reinit = false;
                         s.last_error = Some(err.clone());
                     }
                     Err(err)
@@ -2395,6 +2396,7 @@ impl ScriptTable {
                 s.external = None;
                 s.initialized = false;
                 s.init_attempted = true;
+                s.pending_reinit = false;
                 s.last_error = Some(err.clone());
             }
             Err(err)
@@ -2501,6 +2503,7 @@ impl ScriptTable {
                         s.methods = Some(methods);
                         s.initialized = true;
                         s.init_attempted = true;
+                        s.pending_reinit = false;
                         s.pixel_ratio_dirty = false;
                         s.needs_advance = s.can_advance();
                         s.last_error = None;
@@ -2510,6 +2513,7 @@ impl ScriptTable {
                 Err(err) => {
                     if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                         s.init_attempted = true;
+                        s.pending_reinit = false;
                         s.last_error = Some(err.clone());
                     }
                     Err(err)

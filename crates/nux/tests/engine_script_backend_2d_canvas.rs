@@ -1133,4 +1133,44 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
         .is_ok(),
         "deferred script must still instantiate cleanly on its bound factory A"
     );
+
+    // Module-scope side effects (e.g. `math.randomseed`) in a canvas module that only
+    // checks `Quat` inside its returned factory must run in the shared `<canvas>` VM
+    // rather than a disposable Scene3D probe VM.
+    let seeded_factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let seeded_host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    let seeder_script = compile_luau_envelope(
+        br#"
+        math.randomseed(42)
+        return function(ctx)
+            local _has_quat = (Quat ~= nil)
+            return { draw = function(self, r) end }
+        end
+        "#,
+    );
+    let expected_first_script = compile_luau_envelope(
+        br#"
+        local first = math.random(1, 1000000)
+        math.randomseed(42)
+        local expected = math.random(1, 1000000)
+        assert(first == expected, "expected shared canvas VM math.randomseed(42) state")
+        return function(ctx)
+            return { draw = function(self, r) end }
+        end
+        "#,
+    );
+    {
+        let mut f = seeded_factory.borrow_mut();
+        let mut h = seeded_host.borrow_mut();
+        h.register_script("seeder.luau", &seeder_script, f.as_mut())
+            .expect("register seeder canvas script");
+        assert!(
+            h.has_canvas_vm(),
+            "non-pure module whose main proto has no 3D globals must run in the shared canvas VM"
+        );
+        h.register_script("verify_seed.luau", &expected_first_script, f.as_mut())
+            .expect("subsequent canvas registration must observe math.randomseed(42)");
+    }
 }
