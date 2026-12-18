@@ -720,9 +720,10 @@ pub(crate) fn prepare_assets(
             .checked_sub(total)
             .ok_or(AssetImportError::TotalLimitExceeded)?;
         let item_budget = hooks.maximum_decoded_image_bytes.min(remaining);
-        let (_, _, packed_len) =
+        let preflight =
             preflight_encoded_image(&encoded, hooks.maximum_image_dimension, item_budget)
                 .map_err(AssetImportError::Decode)?;
+        let (_, _, packed_len) = preflight;
         let request = NuxImageDecodeRequest {
             encoded: NuxByteView {
                 data: encoded.as_ptr(),
@@ -744,10 +745,9 @@ pub(crate) fn prepare_assets(
             }
             return Err(AssetImportError::DecodeCallbackFailed);
         }
-        let canonical = validate_decoded_image(
-            &encoded,
+        let canonical = validate_decoded_image_with_preflight(
+            preflight,
             decoded,
-            hooks.maximum_image_dimension,
             item_budget,
         )
         .map_err(AssetImportError::Decode)?;
@@ -1101,6 +1101,7 @@ fn preflight_encoded_image(
     Ok((dimensions.width, dimensions.height, packed_len))
 }
 
+#[cfg(test)]
 fn validate_decoded_image(
     encoded: &[u8],
     decoded: NuxDecodedImage,
@@ -1120,8 +1121,36 @@ fn validate_decoded_image(
             | RetainedBytesError::InvalidOwnership
             | RetainedBytesError::NullData => DecodedImageError::InvalidPixels,
         })?;
-    let (encoded_width, encoded_height, packed_len) =
-        preflight_encoded_image(encoded, maximum_dimension, maximum_decoded_bytes)?;
+    let preflight = preflight_encoded_image(encoded, maximum_dimension, maximum_decoded_bytes)?;
+    validate_retained_decoded_image(preflight, decoded, pixels)
+}
+
+fn validate_decoded_image_with_preflight(
+    preflight: (u32, u32, usize),
+    decoded: NuxDecodedImage,
+    maximum_decoded_bytes: usize,
+) -> Result<CanonicalImage, DecodedImageError> {
+    if !struct_size_supports(decoded.struct_size, NUX_DECODED_IMAGE_V3_MIN_SIZE) {
+        return Err(DecodedImageError::InvalidStructSize);
+    }
+
+    // Acquire callback ownership before semantic validation so every complete
+    // returned owner pair is balanced on success and every rejection path.
+    let pixels =
+        retain_bytes(decoded.pixels, maximum_decoded_bytes).map_err(|error| match error {
+            RetainedBytesError::LimitExceeded => DecodedImageError::LimitExceeded,
+            RetainedBytesError::InvalidStructSize
+            | RetainedBytesError::InvalidOwnership
+            | RetainedBytesError::NullData => DecodedImageError::InvalidPixels,
+        })?;
+    validate_retained_decoded_image(preflight, decoded, pixels)
+}
+
+fn validate_retained_decoded_image(
+    (encoded_width, encoded_height, packed_len): (u32, u32, usize),
+    decoded: NuxDecodedImage,
+    pixels: RetainedBytesLease,
+) -> Result<CanonicalImage, DecodedImageError> {
     if (decoded.width, decoded.height) != (encoded_width, encoded_height) {
         return Err(DecodedImageError::DimensionMismatch);
     }
