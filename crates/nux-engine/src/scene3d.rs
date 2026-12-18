@@ -3082,6 +3082,7 @@ pub struct Scene3dTable {
     /// Audio clip paths previously published to the host as playing per controller owner ID,
     /// bounded per owner so tearing down or replacing a controller stops every active clip.
     published_audio: HashMap<u64, VecDeque<String>>,
+    pub(crate) flush_ore_before_draw: bool,
 }
 
 impl Scene3dTable {
@@ -3136,6 +3137,7 @@ impl Scene3dTable {
             teardown_audio_stops: Vec::new(),
             next_audio_owner_id: 1,
             published_audio: HashMap::new(),
+            flush_ore_before_draw: false,
         }
     }
 
@@ -8403,6 +8405,12 @@ impl Scene3dTable {
         }
 
         if let Some(canvas) = rendered {
+            if self.flush_ore_before_draw
+                && let Some(host) = factory.canvas_content_host()
+                && host.borrow().supports_interleaved_ore()
+            {
+                host.borrow_mut().flush_interleaved_ore();
+            }
             let sx = width / pixel_w as f32;
             let sy = height / pixel_h as f32;
             let xform = world_xform * Mat2D::from_scale(sx, sy);

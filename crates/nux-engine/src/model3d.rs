@@ -167,6 +167,7 @@ pub struct Model3dTable {
     gpu: Model3dGpuCache,
     /// Captured interactive orbit gesture: `(model_node, pointer_id, last_x, last_y, viewport_height)`.
     active_orbit: Option<(NodeIdx, i32, f32, f32, f32)>,
+    pub(crate) flush_ore_before_draw: bool,
 }
 
 impl Default for Model3dTable {
@@ -189,6 +190,7 @@ impl Model3dTable {
             node_to_model: FastMap::default(),
             gpu: Model3dGpuCache::new_with_shared_assets(shared_assets),
             active_orbit: None,
+            flush_ore_before_draw: false,
         }
     }
 
@@ -1350,6 +1352,12 @@ impl Model3dTable {
         }
 
         if let Some(canvas) = rendered_canvas {
+            if self.flush_ore_before_draw
+                && let Some(host) = factory.canvas_content_host()
+                && host.borrow().supports_interleaved_ore()
+            {
+                host.borrow_mut().flush_interleaved_ore();
+            }
             let scale_x = width / pixel_w as f32;
             let scale_y = height / pixel_h as f32;
             let xform = world * Mat2D::from_scale(scale_x, scale_y);

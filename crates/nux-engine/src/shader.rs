@@ -233,6 +233,7 @@ pub struct ShaderTable {
     node_to_shader: FastMap<NodeIdx, ShaderId>,
     gpu_cache: ShaderHookGpuCache,
     pixel_ratio: f32,
+    pub(crate) flush_ore_before_draw: bool,
 }
 
 impl Default for ShaderTable {
@@ -257,6 +258,7 @@ impl ShaderTable {
             node_to_shader: FastMap::default(),
             gpu_cache: ShaderHookGpuCache::new(),
             pixel_ratio: 1.0,
+            flush_ore_before_draw: false,
         }
     }
 
@@ -1878,6 +1880,12 @@ impl ShaderTable {
         if let Some(canvas) = final_canvas
             && succeeded
         {
+            if self.flush_ore_before_draw
+                && let Some(host) = factory.canvas_content_host()
+                && host.borrow().supports_interleaved_ore()
+            {
+                host.borrow_mut().flush_interleaved_ore();
+            }
             let effective_opacity = (opacity * paint_opacity).clamp(0.0, 1.0);
             let img = canvas.borrow().render_image();
             let actual_w = img.width().max(1) as f32;
@@ -2211,6 +2219,12 @@ impl ShaderTable {
         if let Some(canvas) = final_canvas
             && succeeded
         {
+            if self.flush_ore_before_draw
+                && let Some(host) = factory.canvas_content_host()
+                && host.borrow().supports_interleaved_ore()
+            {
+                host.borrow_mut().flush_interleaved_ore();
+            }
             let effective_opacity = if role == ShaderNodeRole::Paint {
                 (opacity * paint_opacity).clamp(0.0, 1.0)
             } else {

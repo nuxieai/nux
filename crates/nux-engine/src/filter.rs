@@ -14,7 +14,7 @@ use nux_render_api::{
 use crate::flight::FlightTable;
 use crate::id::{FilterId, NodeIdx};
 use crate::nxcb::BorrowedValue;
-use crate::tree::{NodeFlags, TreeTable};
+use crate::tree::{NodeFlags, NodeKind, TreeTable};
 
 /// Schema type key for `BoxFilter`.
 pub const TYPE_BOX_FILTER: u16 = 61006;
@@ -215,12 +215,16 @@ impl BoxFilterEntry {
     /// Builds the device-pixel [`BackdropFilterSpec`] for this entry.
     pub fn build_backdrop_spec(
         &self,
-        dpi: f32,
+        capture_scale: f32,
         roi_uv: [f32; 4],
         min_decimation_k: u32,
         flight_blur_override: Option<f32>,
     ) -> Option<BackdropFilterSpec> {
-        let scale = if dpi.is_finite() { dpi.max(1.0) } else { 1.0 };
+        let scale = if capture_scale.is_finite() {
+            capture_scale.max(0.01)
+        } else {
+            1.0
+        };
         let blur_pt = clamp_blur_pt(flight_blur_override.unwrap_or(self.backdrop_blur));
         let spec = BackdropFilterSpec {
             blur_px: blur_pt * scale,
@@ -441,6 +445,66 @@ impl FilterTable {
                 }
             } else if entry.has_active_backdrop_filter() {
                 return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the awake, non-collapsed `FilterId` attached to `owner_node` (even
+    /// if its static values are currently identity, e.g. while animated by a flight).
+    pub fn awake_filter_for_owner(
+        &self,
+        owner_node: NodeIdx,
+        tree: &TreeTable,
+    ) -> Option<FilterId> {
+        let id = self.owner_filter(owner_node)?;
+        let entry = self.entry(id)?;
+        let flags = tree.flags(entry.node);
+        if flags.intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0)) {
+            return None;
+        }
+        Some(id)
+    }
+
+    /// Returns `true` if any awake, visible descendant strictly under `owner` has
+    /// an active `backdrop-filter:`. Used to establish a CSS Backdrop Root capture
+    /// only when a `backdrop-filter` box actually contains nested glass descendants.
+    pub fn subtree_has_active_backdrop_filter(
+        &self,
+        owner: NodeIdx,
+        tree: &TreeTable,
+        flights: &FlightTable,
+    ) -> bool {
+        if self.reduce_transparency || self.owner_to_filter.is_empty() {
+            return false;
+        }
+        let mut stack = Vec::new();
+        let mut ch = tree.first_child(owner);
+        while ch.is_some() {
+            stack.push(ch);
+            ch = tree.next_sibling(ch);
+        }
+        while let Some(node) = stack.pop() {
+            let flags = tree.flags(node);
+            if flags.intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0)) {
+                continue;
+            }
+            if tree.kind(node) == NodeKind::Box
+                && tree.node_is_css_visible(node)
+                && self
+                    .active_backdrop_filter_for(
+                        node,
+                        tree,
+                        flights.render_override(node).and_then(|o| o.backdrop_blur),
+                    )
+                    .is_some()
+            {
+                return true;
+            }
+            let mut child = tree.first_child(node);
+            while child.is_some() {
+                stack.push(child);
+                child = tree.next_sibling(child);
             }
         }
         false

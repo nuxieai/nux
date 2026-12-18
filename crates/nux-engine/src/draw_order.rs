@@ -98,6 +98,11 @@ pub enum DrawOp {
     PushFilter { node: NodeIdx, filter_id: FilterId },
     /// End a CSS element `filter:` capture, execute `FilterGpuCache`, and composite onto parent.
     PopFilter { node: NodeIdx, filter_id: FilterId },
+    /// Begin a CSS Filter Effects Level 2 Backdrop Root capture around `node`
+    /// (`NodeIdx::ROOT` for full-viewport `SceneTex`, or a nested `backdrop-filter` owner).
+    PushBackdropRoot { node: NodeIdx },
+    /// End a CSS Backdrop Root capture and composite onto the parent target.
+    PopBackdropRoot { node: NodeIdx },
     /// Draw a native `<model3d>` PBR model (`Model3dId` + owning `NodeIdx`).
     Model3d { node: NodeIdx, model_id: Model3dId },
     /// Draw a procedural `<scene3d>` Luau 3D scene (`Scene3dId` + owning `NodeIdx`).
@@ -1228,6 +1233,7 @@ pub struct DrawOrder {
     shadow_spread_rp: Option<Box<dyn RenderPath>>,
     interleaved_effect_stack: Vec<ActiveOffscreenCapture>,
     interleaved_clip_stack: Vec<ActiveClip>,
+    interleaved_backdrop_splits: usize,
     last_flight_signature: Vec<(NodeIdx, FlightSlot)>,
     target_pool: OffscreenTargetPool,
     pixel_ratio: f32,
@@ -1236,7 +1242,7 @@ pub struct DrawOrder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureKind {
     BackdropRoot { node: NodeIdx },
-    ShaderEffect(ShaderId),
+    ShaderEffect { node: NodeIdx, shader_id: ShaderId },
     Isolation(NodeIdx),
     Filter { node: NodeIdx, filter_id: FilterId },
 }
@@ -1366,6 +1372,7 @@ impl DrawOrder {
             shadow_spread_rp: None,
             interleaved_effect_stack: Vec::new(),
             interleaved_clip_stack: Vec::new(),
+            interleaved_backdrop_splits: 0,
             last_flight_signature: Vec::new(),
             target_pool: OffscreenTargetPool::new(),
             pixel_ratio: 1.0,
@@ -1799,7 +1806,9 @@ impl DrawOrder {
             if owner != NodeIdx::ROOT && tree.kind(owner) == NodeKind::Box {
                 let box_id = BoxId(tree.payload(owner));
                 let flags = tree.flags(owner);
-                if flags.contains(NodeFlags::HAS_BOX_PAINT) {
+                if flags.contains(NodeFlags::HAS_BOX_PAINT)
+                    || filters.awake_filter_for_owner(owner, tree).is_some()
+                {
                     items.push(DrawOp::BoxPaint {
                         node: owner,
                         box_id,
@@ -2121,6 +2130,7 @@ impl DrawOrder {
         let _ = self.rebuild_dirty(tree, transforms, layout, flights, shaders, filters);
         unwind_effect_stack(&mut self.interleaved_effect_stack);
         self.interleaved_clip_stack.clear();
+        self.interleaved_backdrop_splits = 0;
         let plan = if flights.has_active_surface_lifts() {
             LiftedFlightPlan::build(
                 tree,
@@ -2138,6 +2148,13 @@ impl DrawOrder {
         };
         let marker_ancestors = build_marker_ancestors(tree, marker_nodes);
         let mut out = Vec::new();
+        let promote_interleaved_root =
+            marker_nodes.is_empty() && filters.has_any_active_backdrop_filter(tree, flights);
+        if promote_interleaved_root {
+            out.push(InterleavedDrawOp::Op(DrawOp::PushBackdropRoot {
+                node: NodeIdx::ROOT,
+            }));
+        }
         self.collect_interleaved_ctx(
             StackingCtxId::ROOT,
             tree,
@@ -2151,6 +2168,11 @@ impl DrawOrder {
             &marker_ancestors,
             &mut out,
         );
+        if promote_interleaved_root {
+            out.push(InterleavedDrawOp::Op(DrawOp::PopBackdropRoot {
+                node: NodeIdx::ROOT,
+            }));
+        }
         out
     }
 
@@ -2182,7 +2204,10 @@ impl DrawOrder {
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) {
-        let mut stats = DrawStats::default();
+        let mut stats = DrawStats {
+            backdrop_splits: self.interleaved_backdrop_splits,
+            ..DrawStats::default()
+        };
         let mut effect_stack = std::mem::take(&mut self.interleaved_effect_stack);
         let mut clip_stack = std::mem::take(&mut self.interleaved_clip_stack);
         self.execute_op(
@@ -2208,6 +2233,7 @@ impl DrawOrder {
             &mut stats,
             true,
         );
+        self.interleaved_backdrop_splits = stats.backdrop_splits;
         self.interleaved_effect_stack = effect_stack;
         self.interleaved_clip_stack = clip_stack;
     }
@@ -2293,6 +2319,19 @@ impl DrawOrder {
             && owner_filter.is_none()
             && !marker_ancestors.contains(&owner)
             && node_has_opacity_isolation(tree, layout, transforms, owner);
+        let owner_backdrop_root = owner != NodeIdx::ROOT
+            && owner_effects.is_empty()
+            && owner_filter.is_none()
+            && !owner_isolates_opacity
+            && !marker_ancestors.contains(&owner)
+            && filters
+                .active_backdrop_filter_for(
+                    owner,
+                    tree,
+                    flights.render_override(owner).and_then(|o| o.backdrop_blur),
+                )
+                .is_some()
+            && filters.subtree_has_active_backdrop_filter(owner, tree, flights);
         for &shader_id in owner_effects.iter().rev() {
             out.push(InterleavedDrawOp::Op(DrawOp::PushShaderEffect {
                 node: owner,
@@ -2312,6 +2351,11 @@ impl DrawOrder {
         } else {
             None
         };
+        if owner_backdrop_root {
+            out.push(InterleavedDrawOp::Op(DrawOp::PushBackdropRoot {
+                node: owner,
+            }));
+        }
         if is_non_root_box {
             out.push(InterleavedDrawOp::EnterContainer(owner));
         }
@@ -2367,7 +2411,9 @@ impl DrawOrder {
         if is_non_root_box {
             let box_id = BoxId(tree.payload(owner));
             let flags = tree.flags(owner);
-            if flags.contains(NodeFlags::HAS_BOX_PAINT) {
+            if flags.contains(NodeFlags::HAS_BOX_PAINT)
+                || filters.awake_filter_for_owner(owner, tree).is_some()
+            {
                 out.push(InterleavedDrawOp::Op(DrawOp::BoxPaint {
                     node: owner,
                     box_id,
@@ -2514,6 +2560,11 @@ impl DrawOrder {
         if pushed_owner_clip {
             out.push(InterleavedDrawOp::Op(DrawOp::PopClip));
         }
+        if owner_backdrop_root {
+            out.push(InterleavedDrawOp::Op(DrawOp::PopBackdropRoot {
+                node: owner,
+            }));
+        }
         if owner != NodeIdx::ROOT
             && let Some(filter_id) = owner_filter
         {
@@ -2640,7 +2691,10 @@ impl DrawOrder {
             }
             let pushed_clip = is_box
                 && flags.intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0));
-            if is_box && flags.contains(NodeFlags::HAS_BOX_PAINT) {
+            if is_box
+                && (flags.contains(NodeFlags::HAS_BOX_PAINT)
+                    || filters.awake_filter_for_owner(child, tree).is_some())
+            {
                 out.push(InterleavedDrawOp::Op(DrawOp::BoxPaint {
                     node: child,
                     box_id: BoxId(tree.payload(child)),
@@ -3313,6 +3367,7 @@ impl DrawOrder {
                     shaders,
                     filters,
                     flights,
+                    factory,
                     effect_stack,
                     stats,
                 )
@@ -3380,7 +3435,7 @@ impl DrawOrder {
         let Some(root_idx) = find_backdrop_root_index(effect_stack, first_owner) else {
             return;
         };
-        if effect_stack[root_idx].backdrop_depth >= MAX_BACKDROP_NESTING_DEPTH {
+        if effective_backdrop_depth(effect_stack, first_owner) >= MAX_BACKDROP_NESTING_DEPTH {
             return;
         }
         let Some(root_canvas) = effect_stack[root_idx].canvas.clone() else {
@@ -3579,6 +3634,7 @@ impl DrawOrder {
                             shaders,
                             filters,
                             flights,
+                            factory,
                             effect_stack,
                             stats,
                         )
@@ -3828,7 +3884,7 @@ impl DrawOrder {
                         (base_w, base_h, transforms.world(node))
                     };
                     effect_stack.push(ActiveOffscreenCapture {
-                        kind: CaptureKind::ShaderEffect(shader_id),
+                        kind: CaptureKind::ShaderEffect { node, shader_id },
                         host: captured_host,
                         canvas: captured_canvas,
                         renderer: captured_renderer,
@@ -3858,7 +3914,7 @@ impl DrawOrder {
                 }
                 if effect_stack
                     .last()
-                    .is_some_and(|c| c.kind == CaptureKind::ShaderEffect(shader_id))
+                    .is_some_and(|c| c.kind == CaptureKind::ShaderEffect { node, shader_id })
                     && let Some(mut capture) = effect_stack.pop()
                 {
                     capture.finish_content();
@@ -3867,6 +3923,7 @@ impl DrawOrder {
                     let Some(canvas) = capture.canvas.as_ref() else {
                         return;
                     };
+                    shaders.flush_ore_before_draw = effect_stack.iter().any(|c| c.canvas.is_some());
                     let renderer: &mut dyn Renderer = match effect_stack
                         .iter_mut()
                         .rev()
@@ -4331,7 +4388,270 @@ impl DrawOrder {
                 }
                 return;
             }
+            DrawOp::PushBackdropRoot { node } => {
+                if node == NodeIdx::ROOT {
+                    if filters.has_any_active_backdrop_filter(tree, flights)
+                        && factory.ore().is_some()
+                        && let Some(host) = factory.canvas_content_host()
+                        && host.borrow().supports_interleaved_ore()
+                    {
+                        let vw = transforms
+                            .width
+                            .get(NodeIdx::ROOT.as_usize())
+                            .copied()
+                            .unwrap_or(0.0);
+                        let vh = transforms
+                            .height
+                            .get(NodeIdx::ROOT.as_usize())
+                            .copied()
+                            .unwrap_or(0.0);
+                        if vw > 0.0 && vh > 0.0 {
+                            let max_dim = host.borrow().max_canvas_dim().max(1);
+                            let dpi = self.pixel_ratio.max(1.0);
+                            let mut req_w = (vw * dpi).ceil();
+                            let mut req_h = (vh * dpi).ceil();
+                            let longest = req_w.max(req_h);
+                            if longest > max_dim as f32 {
+                                let fit = max_dim as f32 / longest;
+                                req_w = (req_w * fit).floor();
+                                req_h = (req_h * fit).floor();
+                            }
+                            let target_w = req_w.max(1.0).min(max_dim as f32) as u32;
+                            let target_h = req_h.max(1.0).min(max_dim as f32) as u32;
+                            let made_canvas = self.target_pool.acquire(
+                                &mut *host.borrow_mut(),
+                                target_w,
+                                target_h,
+                            );
+                            let cap_pair = made_canvas.and_then(|canvas| {
+                                let r = host
+                                    .borrow_mut()
+                                    .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
+                                Some((canvas, r))
+                            });
+                            if let Some((canvas, mut cap_renderer)) = cap_pair {
+                                let sx = target_w as f32 / vw;
+                                let sy = target_h as f32 / vh;
+                                let capture_xform = Mat2D::from_scale(sx, sy);
+                                cap_renderer.transform(RenderMat2D(*capture_xform.values()));
+                                effect_stack.push(ActiveOffscreenCapture {
+                                    kind: CaptureKind::BackdropRoot {
+                                        node: NodeIdx::ROOT,
+                                    },
+                                    host: Some(host),
+                                    canvas: Some(canvas),
+                                    renderer: Some(cap_renderer),
+                                    width: vw,
+                                    height: vh,
+                                    capture_scale_x: sx,
+                                    capture_scale_y: sy,
+                                    capture_xform,
+                                    clip_base_len: clip_stack.len(),
+                                    backdrop_depth: 0,
+                                    coalesced_backdrops: FastMap::default(),
+                                    world: Mat2D::default(),
+                                    opacity: 1.0,
+                                    world_opacity: 1.0,
+                                    finished: false,
+                                });
+                            }
+                        }
+                    }
+                    return;
+                }
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+                    return;
+                }
+                let next_backdrop_depth =
+                    effective_backdrop_depth(effect_stack, node).saturating_add(1);
+                let mut captured_host = None;
+                let mut captured_canvas = None;
+                let mut captured_renderer = None;
+                let mut capture_xform = Mat2D::default();
+                let mut capture_scale_x = self.pixel_ratio.max(1.0);
+                let mut capture_scale_y = self.pixel_ratio.max(1.0);
+                let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
+                let mut w = base_w;
+                let mut h = base_h;
+                let mut world = transforms.world(node);
+                let parent_world_opacity = effect_stack
+                    .iter()
+                    .rev()
+                    .find(|c| c.canvas.is_some())
+                    .map_or(1.0, |c| c.world_opacity);
+                let world_opacity = transforms.render_opacity(node);
+                let should_capture =
+                    next_backdrop_depth < MAX_BACKDROP_NESTING_DEPTH && factory.ore().is_some();
+                if should_capture
+                    && let Some(host) = factory.canvas_content_host()
+                    && host.borrow().supports_interleaved_ore()
+                {
+                    let owner_clip_axes = box_clip_axes(tree, layout, node);
+                    if let Some((min_x, min_y, max_x, max_y)) = compute_subtree_local_painted_bounds(
+                        tree,
+                        layout,
+                        transforms,
+                        shapes,
+                        texts,
+                        media,
+                        videos,
+                        shaders,
+                        filters,
+                        node,
+                        base_w,
+                        base_h,
+                        owner_clip_axes,
+                    ) {
+                        let cw = max_x - min_x;
+                        let ch = max_y - min_y;
+                        if cw > 0.0 && ch > 0.0 {
+                            w = cw;
+                            h = ch;
+                            if min_x != 0.0 || min_y != 0.0 {
+                                world = world * Mat2D::from_translate(min_x, min_y);
+                            }
+                            let max_dim = host.borrow().max_canvas_dim().max(1);
+                            let dpi = self.pixel_ratio.max(1.0);
+                            let mut req_w = (w * dpi).ceil();
+                            let mut req_h = (h * dpi).ceil();
+                            let longest = req_w.max(req_h);
+                            if longest > max_dim as f32 {
+                                let fit = max_dim as f32 / longest;
+                                req_w = (req_w * fit).floor();
+                                req_h = (req_h * fit).floor();
+                            }
+                            let target_w = req_w.max(1.0).min(max_dim as f32) as u32;
+                            let target_h = req_h.max(1.0).min(max_dim as f32) as u32;
+                            let made_canvas = self.target_pool.acquire(
+                                &mut *host.borrow_mut(),
+                                target_w,
+                                target_h,
+                            );
+                            let cap_pair = made_canvas.and_then(|canvas| {
+                                let r = host
+                                    .borrow_mut()
+                                    .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
+                                Some((canvas, r))
+                            });
+                            if let Some((canvas, mut cap_renderer)) = cap_pair {
+                                let sx = target_w as f32 / w;
+                                let sy = target_h as f32 / h;
+                                capture_scale_x = sx;
+                                capture_scale_y = sy;
+                                let inv_world = RenderMat2D(*world.values())
+                                    .invert()
+                                    .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+                                let inv_mat = Mat2D::new(
+                                    inv_world.0[0],
+                                    inv_world.0[1],
+                                    inv_world.0[2],
+                                    inv_world.0[3],
+                                    inv_world.0[4],
+                                    inv_world.0[5],
+                                );
+                                capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
+                                cap_renderer.transform(RenderMat2D(*capture_xform.values()));
+                                captured_host = Some(host);
+                                captured_canvas = Some(canvas);
+                                captured_renderer = Some(cap_renderer);
+                            }
+                        }
+                    }
+                }
+                effect_stack.push(ActiveOffscreenCapture {
+                    kind: CaptureKind::BackdropRoot { node },
+                    host: captured_host,
+                    canvas: captured_canvas,
+                    renderer: captured_renderer,
+                    width: w,
+                    height: h,
+                    capture_scale_x,
+                    capture_scale_y,
+                    capture_xform,
+                    clip_base_len: clip_stack.len(),
+                    backdrop_depth: next_backdrop_depth,
+                    coalesced_backdrops: FastMap::default(),
+                    world,
+                    opacity: 1.0,
+                    world_opacity: parent_world_opacity.min(world_opacity),
+                    finished: false,
+                });
+                return;
+            }
+            DrawOp::PopBackdropRoot { node } => {
+                if effect_stack
+                    .last()
+                    .is_some_and(|c| c.kind == CaptureKind::BackdropRoot { node })
+                    && let Some(mut capture) = effect_stack.pop()
+                {
+                    capture.finish_content();
+                    let Some(canvas) = capture.canvas.as_ref() else {
+                        return;
+                    };
+                    let renderer: &mut dyn Renderer = match effect_stack
+                        .iter_mut()
+                        .rev()
+                        .find_map(|c| c.renderer.as_deref_mut())
+                    {
+                        Some(r) => r,
+                        None => root_renderer,
+                    };
+                    composite_captured_canvas(&capture, canvas, renderer);
+                }
+                return;
+            }
             DrawOp::ChildCtx(child_ctx) => {
+                let child_owner = self
+                    .ctxs
+                    .get(child_ctx.as_usize())
+                    .filter(|c| c.alive)
+                    .map(|c| c.owner);
+                let nested_backdrop_root = child_owner.filter(|&owner| {
+                    owner != NodeIdx::ROOT
+                        && collect_direct_shader_effects(tree, shaders, owner).is_empty()
+                        && filters
+                            .active_element_filter_for(
+                                owner,
+                                tree,
+                                flights.render_override(owner).and_then(|o| o.filter_blur),
+                            )
+                            .is_none()
+                        && !node_has_opacity_isolation(tree, layout, transforms, owner)
+                        && filters
+                            .active_backdrop_filter_for(
+                                owner,
+                                tree,
+                                flights.render_override(owner).and_then(|o| o.backdrop_blur),
+                            )
+                            .is_some()
+                        && filters.subtree_has_active_backdrop_filter(owner, tree, flights)
+                });
+                if let Some(owner) = nested_backdrop_root {
+                    self.execute_op(
+                        DrawOp::PushBackdropRoot { node: owner },
+                        tree,
+                        transforms,
+                        layout,
+                        shapes,
+                        texts,
+                        media,
+                        videos,
+                        scripts,
+                        shaders,
+                        filters,
+                        models,
+                        scene3d,
+                        input,
+                        flights,
+                        root_renderer,
+                        factory,
+                        effect_stack,
+                        clip_stack,
+                        stats,
+                        interleaved,
+                    );
+                }
                 self.draw_ctx(
                     child_ctx,
                     tree,
@@ -4354,6 +4674,31 @@ impl DrawOrder {
                     clip_stack,
                     stats,
                 );
+                if let Some(owner) = nested_backdrop_root {
+                    self.execute_op(
+                        DrawOp::PopBackdropRoot { node: owner },
+                        tree,
+                        transforms,
+                        layout,
+                        shapes,
+                        texts,
+                        media,
+                        videos,
+                        scripts,
+                        shaders,
+                        filters,
+                        models,
+                        scene3d,
+                        input,
+                        flights,
+                        root_renderer,
+                        factory,
+                        effect_stack,
+                        clip_stack,
+                        stats,
+                        interleaved,
+                    );
+                }
                 return;
             }
             DrawOp::LiftedFlight(node) => {
@@ -4455,8 +4800,20 @@ impl DrawOrder {
             }
             _ => {}
         }
+        let (capture_opacity_divisor, active_isolation_owner) = effect_stack
+            .iter()
+            .rev()
+            .find(|c| c.canvas.is_some())
+            .map_or((1.0, None), |c| {
+                let owner = match c.kind {
+                    CaptureKind::Isolation(n) | CaptureKind::Filter { node: n, .. } => Some(n),
+                    CaptureKind::BackdropRoot { .. } | CaptureKind::ShaderEffect { .. } => None,
+                };
+                (c.world_opacity, owner)
+            });
         // If this `BoxPaint` has an active `backdrop-filter:`, resolve (or split and
-        // blur) its backdrop BEFORE borrowing `renderer` mutably from `effect_stack`.
+        // blur) its backdrop BEFORE borrowing `renderer` mutably from `effect_stack`,
+        // skipping zero-opacity boxes so invisible overlays never burn split budget.
         let mut pending_backdrop: Option<(CoalescedBackdrop, Option<DeferredCanvasHostHandle>)> =
             None;
         let mut has_active_box_backdrop = false;
@@ -4465,6 +4822,16 @@ impl DrawOrder {
             if !flags.intersects(NodeFlags::ASLEEP)
                 && !flags.intersects(NodeFlags::COLLAPSED)
                 && tree.node_is_css_visible(node)
+                && effective_box_draw_opacity(
+                    tree,
+                    transforms,
+                    layout,
+                    flights,
+                    node,
+                    box_id,
+                    capture_opacity_divisor,
+                    active_isolation_owner,
+                ) > 0.0
                 && let Some(bf_id) = filters.active_backdrop_filter_for(
                     node,
                     tree,
@@ -4498,17 +4865,10 @@ impl DrawOrder {
                 }
             }
         }
-        let (capture_opacity_divisor, active_isolation_owner) = effect_stack
-            .iter()
-            .rev()
-            .find(|c| c.canvas.is_some())
-            .map_or((1.0, None), |c| {
-                let owner = match c.kind {
-                    CaptureKind::Isolation(n) | CaptureKind::Filter { node: n, .. } => Some(n),
-                    CaptureKind::BackdropRoot { .. } | CaptureKind::ShaderEffect(_) => None,
-                };
-                (c.world_opacity, owner)
-            });
+        let in_offscreen_capture = effect_stack.iter().any(|c| c.canvas.is_some());
+        shaders.flush_ore_before_draw = in_offscreen_capture;
+        models.flush_ore_before_draw = in_offscreen_capture;
+        scene3d.flush_ore_before_draw = in_offscreen_capture;
         let node_opacity = |n: NodeIdx| -> f32 {
             let raw = transforms.render_opacity(n) * layout.effective_hover_opacity(tree, n);
             if capture_opacity_divisor < 1.0 && capture_opacity_divisor > 0.0 {
@@ -4617,25 +4977,7 @@ impl DrawOrder {
                         shapes.ensure_paint_opacity(paint_id, opacity, factory);
                     }
                 }
-                let mut world = transforms.world(node);
-                if press_amount > 0.0
-                    && let Some(ps) = layout.press_scale(box_id)
-                {
-                    let scale = 1.0 + (ps - 1.0) * press_amount;
-                    if (scale - 1.0).abs() > 1e-6 {
-                        let cx = rect.width * 0.5;
-                        let cy = rect.height * 0.5;
-                        let scale_about_center = Mat2D::new(
-                            scale,
-                            0.0,
-                            0.0,
-                            scale,
-                            cx * (1.0 - scale),
-                            cy * (1.0 - scale),
-                        );
-                        world = world * scale_about_center;
-                    }
-                }
+                let world = box_effective_world(transforms, layout, node, box_id);
                 layout.ensure_box_render_path(box_id, factory);
                 // Composite blurred `backdrop-filter` clipped to the box's rounded-rect
                 // path BEFORE background fills, borders, and children.
@@ -5725,7 +6067,10 @@ impl DrawOrder {
                     stats.scene3d_drawn = stats.scene3d_drawn.saturating_add(1);
                 }
             }
-            DrawOp::PushFilter { .. } | DrawOp::PopFilter { .. } => {}
+            DrawOp::PushFilter { .. }
+            | DrawOp::PopFilter { .. }
+            | DrawOp::PushBackdropRoot { .. }
+            | DrawOp::PopBackdropRoot { .. } => {}
         }
     }
 }
@@ -5911,7 +6256,9 @@ fn emit_node_ops(
         }
         let pushed_clip = kind == NodeKind::Box
             && flags.intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0));
-        if kind == NodeKind::Box && flags.contains(NodeFlags::HAS_BOX_PAINT) {
+        if kind == NodeKind::Box
+            && (flags.contains(NodeFlags::HAS_BOX_PAINT) || node_has_awake_box_filter(tree, child))
+        {
             out.push(DrawOp::BoxPaint {
                 node: child,
                 box_id: BoxId(tree.payload(child)),
@@ -6410,6 +6757,7 @@ fn collect_lifted_node_ops(
         if flags.contains(NodeFlags::HAS_BOX_PAINT)
             || !layout.box_paints(box_id).is_empty()
             || layout.press_bg_color(box_id).is_some()
+            || filters.awake_filter_for_owner(node, tree).is_some()
         {
             out.push(DrawOp::BoxPaint { node, box_id });
         }
@@ -7497,6 +7845,12 @@ fn subtree_needs_opacity_isolation(
                 if layout.focus_ring_color(box_id).is_some() {
                     box_paint_count = box_paint_count.saturating_add(1);
                 }
+                if filters
+                    .active_backdrop_filter_for(node, tree, None)
+                    .is_some()
+                {
+                    box_paint_count = box_paint_count.saturating_add(1);
+                }
                 painted = painted.saturating_add(box_paint_count);
             }
         } else if kind == NodeKind::ShaderEffect {
@@ -7559,26 +7913,131 @@ fn subtree_needs_opacity_isolation(
     painted >= 2
 }
 
+/// Returns the world transform of a CSS box including any active `:active`
+/// `pressScale` center-scaling, used consistently by both `BoxPaint` and
+/// `backdrop-filter` ROI calculation.
+fn box_effective_world(
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    node: NodeIdx,
+    box_id: BoxId,
+) -> Mat2D {
+    let mut world = transforms.world(node);
+    let press_amount = layout.press_amount(box_id);
+    if press_amount > 0.0
+        && let Some(ps) = layout.press_scale(box_id)
+    {
+        let scale = 1.0 + (ps - 1.0) * press_amount;
+        if (scale - 1.0).abs() > 1e-6 {
+            let rect = layout.solved_rect(box_id);
+            let cx = rect.width * 0.5;
+            let cy = rect.height * 0.5;
+            let scale_about_center = Mat2D::new(
+                scale,
+                0.0,
+                0.0,
+                scale,
+                cx * (1.0 - scale),
+                cy * (1.0 - scale),
+            );
+            world = world * scale_about_center;
+        }
+    }
+    world
+}
+
+/// Computes the effective draw opacity of a CSS box (matching `DrawOp::BoxPaint`),
+/// including flight overrides, hover opacity, press opacity, and isolation divisor.
+#[allow(clippy::too_many_arguments)]
+fn effective_box_draw_opacity(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    flights: &FlightTable,
+    node: NodeIdx,
+    box_id: BoxId,
+    capture_opacity_divisor: f32,
+    active_isolation_owner: Option<NodeIdx>,
+) -> f32 {
+    let press_amount = layout.press_amount(box_id);
+    let press_opacity = if press_amount > 0.0
+        && let Some(po) = layout.press_opacity(box_id)
+    {
+        (1.0 + (po - 1.0) * press_amount).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let flight_override = flights.render_override(node);
+    let base_opacity = if active_isolation_owner == Some(node) {
+        layout.effective_hover_opacity(tree, node)
+    } else if let Some(fo) = flight_override.and_then(|o| o.opacity) {
+        let raw = fo * layout.effective_hover_opacity(tree, node);
+        if capture_opacity_divisor < 1.0 && capture_opacity_divisor > 0.0 {
+            (raw / capture_opacity_divisor).clamp(0.0, 1.0)
+        } else {
+            raw
+        }
+    } else if layout.fade_outside(box_id) >= 2 {
+        let raw = transforms
+            .opacity
+            .get(node.as_usize())
+            .copied()
+            .unwrap_or(1.0)
+            * layout.effective_hover_opacity(tree, node);
+        if capture_opacity_divisor < 1.0 && capture_opacity_divisor > 0.0 {
+            (raw / capture_opacity_divisor).clamp(0.0, 1.0)
+        } else {
+            raw
+        }
+    } else {
+        let raw = transforms.render_opacity(node) * layout.effective_hover_opacity(tree, node);
+        if capture_opacity_divisor < 1.0 && capture_opacity_divisor > 0.0 {
+            (raw / capture_opacity_divisor).clamp(0.0, 1.0)
+        } else {
+            raw
+        }
+    };
+    base_opacity * press_opacity
+}
+
+/// Returns the effective Backdrop Root nesting depth for `node`, accounting for
+/// both captured Backdrop Roots and non-capturing depth-limit sentinels while
+/// skipping any capture owned by `node` itself.
+fn effective_backdrop_depth(stack: &[ActiveOffscreenCapture], node: NodeIdx) -> u8 {
+    stack
+        .iter()
+        .rev()
+        .find(|c| match c.kind {
+            CaptureKind::BackdropRoot { node: owner }
+            | CaptureKind::Isolation(owner)
+            | CaptureKind::Filter { node: owner, .. }
+            | CaptureKind::ShaderEffect { node: owner, .. } => owner != node,
+        })
+        .map_or(0, |c| c.backdrop_depth)
+}
+
 /// Returns the index of the innermost active Backdrop Root capture for `node`
-/// (skipping any capture owned by `node` itself so a box with both `opacity < 1`
-/// or `filter:` and `backdrop-filter:` still samples its enclosing Backdrop Root).
+/// (skipping any capture owned by `node` itself so a box with `opacity < 1`,
+/// `filter:`, `ShaderEffect`, or nested `BackdropRoot` still samples its
+/// enclosing Backdrop Root).
 fn find_backdrop_root_index(stack: &[ActiveOffscreenCapture], node: NodeIdx) -> Option<usize> {
     stack.iter().rposition(|c| {
         if c.canvas.is_none() {
             return false;
         }
         match c.kind {
-            CaptureKind::Isolation(owner) | CaptureKind::Filter { node: owner, .. } => {
-                owner != node
-            }
-            CaptureKind::BackdropRoot { .. } | CaptureKind::ShaderEffect(_) => true,
+            CaptureKind::BackdropRoot { node: owner }
+            | CaptureKind::Isolation(owner)
+            | CaptureKind::Filter { node: owner, .. }
+            | CaptureKind::ShaderEffect { node: owner, .. } => owner != node,
         }
     })
 }
 
 /// Returns `Some((box_id, filter_id))` when `owner` is a visible `NodeKind::Box`
 /// eligible for sibling backdrop coalescing (active `backdrop-filter:`, no
-/// separate element `filter:`, `ShaderEffect`, or `opacity < 1` capture).
+/// separate element `filter:`, `ShaderEffect`, `opacity < 1` capture, or nested
+/// descendant `backdrop-filter`).
 fn coalesceable_backdrop_owner(
     tree: &TreeTable,
     layout: &LayoutTable,
@@ -7597,7 +8056,10 @@ fn coalesceable_backdrop_owner(
     {
         return None;
     }
-    if transforms.render_opacity(owner) <= 0.0 {
+    let box_id = BoxId(tree.payload(owner));
+    if effective_box_draw_opacity(tree, transforms, layout, flights, owner, box_id, 1.0, None)
+        <= 0.0
+    {
         return None;
     }
     if !collect_direct_shader_effects(tree, shaders, owner).is_empty()
@@ -7609,6 +8071,7 @@ fn coalesceable_backdrop_owner(
             )
             .is_some()
         || node_has_opacity_isolation(tree, layout, transforms, owner)
+        || filters.subtree_has_active_backdrop_filter(owner, tree, flights)
     {
         return None;
     }
@@ -7617,7 +8080,7 @@ fn coalesceable_backdrop_owner(
         tree,
         flights.render_override(owner).and_then(|o| o.backdrop_blur),
     )?;
-    Some((BoxId(tree.payload(owner)), fid))
+    Some((box_id, fid))
 }
 
 /// Maps a box's local rect `(0..w, 0..h)` into capture device pixels `[x0, y0, x1, y1]`.
@@ -7632,7 +8095,7 @@ fn backdrop_box_capture_rect(
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return None;
     }
-    let xform = capture_xform * transforms.world(node);
+    let xform = capture_xform * box_effective_world(transforms, layout, node, box_id);
     let m = xform.values();
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
@@ -7703,7 +8166,9 @@ fn compute_backdrop_capture_roi(
 
 /// Collects a batch of consecutive non-overlapping sibling `backdrop-filter`
 /// contexts starting at `first_cid` so they share one mid-canvas Backdrop Root
-/// split (`UNIV-5890`).
+/// split (`UNIV-5890`). Uses the exact snapped capture ROI (including Android
+/// Vulkan `min_decimation_k`) to reject offscreen owners early and prevent
+/// halo/grid-snapping overlap misses.
 #[allow(clippy::too_many_arguments)]
 fn collect_coalesced_backdrop_batch(
     ctxs: &[StackingCtx],
@@ -7719,6 +8184,7 @@ fn collect_coalesced_backdrop_batch(
     shaders: &ShaderTable,
     filters: &FilterTable,
     flights: &FlightTable,
+    factory: &dyn Factory,
     effect_stack: &[ActiveOffscreenCapture],
     stats: &DrawStats,
 ) -> Option<Vec<(NodeIdx, BoxId, FilterId)>> {
@@ -7731,10 +8197,49 @@ fn collect_coalesced_backdrop_batch(
         .map(|c| c.owner)?;
     let (first_box, first_fid) =
         coalesceable_backdrop_owner(tree, layout, transforms, shaders, filters, flights, owner)?;
+    if effective_backdrop_depth(effect_stack, owner) >= MAX_BACKDROP_NESTING_DEPTH {
+        return None;
+    }
     let top = effect_stack.iter().rev().find(|c| c.canvas.is_some())?;
     if top.coalesced_backdrops.contains_key(&owner) {
         return None;
     }
+    let root_idx = find_backdrop_root_index(effect_stack, owner)?;
+    let root = &effect_stack[root_idx];
+    let root_canvas = root.canvas.as_ref()?;
+    let (cap_w, cap_h) = {
+        let c = root_canvas.borrow();
+        (c.width(), c.height())
+    };
+    if cap_w == 0 || cap_h == 0 {
+        return None;
+    }
+    let scale = (root.capture_scale_x + root.capture_scale_y) * 0.5;
+    let min_decimation_k = if factory.gpu_canvas_shader_profile()
+        == nux_render_api::GpuCanvasShaderProfile::TrustedVulkanSpirV
+    {
+        2
+    } else {
+        0
+    };
+    let first_blur_pt = filters.entry(first_fid).map_or(0.0, |e| {
+        let fb = flights.render_override(owner).and_then(|o| o.backdrop_blur);
+        crate::filter::clamp_blur_pt(fb.unwrap_or(e.backdrop_blur))
+    });
+    // Reject offscreen first owners immediately so they never scan or re-batch siblings.
+    compute_backdrop_capture_roi(
+        transforms,
+        layout,
+        owner,
+        first_box,
+        first_blur_pt,
+        min_decimation_k,
+        root.capture_xform,
+        cap_w,
+        cap_h,
+        scale,
+    )?;
+
     let mut batch = vec![(owner, first_box, first_fid)];
     if let Some(first_painted_rect) = backdrop_painted_capture_rect(
         tree,
@@ -7748,10 +8253,9 @@ fn collect_coalesced_backdrop_batch(
         filters,
         owner,
         first_box,
-        top.capture_xform,
+        root.capture_xform,
     ) {
         let mut prior_rects = vec![first_painted_rect];
-        let scale = (top.capture_scale_x + top.capture_scale_y) * 0.5;
         for &next_op in remaining_ops {
             let DrawOp::ChildCtx(next_cid) = next_op else {
                 break;
@@ -7763,6 +8267,9 @@ fn collect_coalesced_backdrop_batch(
             else {
                 break;
             };
+            if top.coalesced_backdrops.contains_key(&next_owner) {
+                break;
+            }
             let Some((next_box, next_fid)) = coalesceable_backdrop_owner(
                 tree, layout, transforms, shaders, filters, flights, next_owner,
             ) else {
@@ -7774,23 +8281,40 @@ fn collect_coalesced_backdrop_batch(
                     .and_then(|o| o.backdrop_blur);
                 crate::filter::clamp_blur_pt(fb.unwrap_or(e.backdrop_blur))
             });
-            let Some(next_rect) = backdrop_box_capture_rect(
+            let Some((snapped_roi, _, _, _)) = compute_backdrop_capture_roi(
                 transforms,
                 layout,
                 next_owner,
                 next_box,
-                top.capture_xform,
+                next_blur_pt,
+                min_decimation_k,
+                root.capture_xform,
+                cap_w,
+                cap_h,
+                scale,
             ) else {
-                break;
+                // Skip offscreen sibling without breaking or burning batch work,
+                // unless its painted subtree could still overlap a later sibling.
+                let Some(next_painted) = backdrop_painted_capture_rect(
+                    tree,
+                    layout,
+                    transforms,
+                    shapes,
+                    texts,
+                    media,
+                    videos,
+                    shaders,
+                    filters,
+                    next_owner,
+                    next_box,
+                    root.capture_xform,
+                ) else {
+                    break;
+                };
+                prior_rects.push(next_painted);
+                continue;
             };
-            let halo_px = (next_blur_pt * scale * 1.5).ceil();
-            let expanded = [
-                next_rect[0] - halo_px,
-                next_rect[1] - halo_px,
-                next_rect[2] + halo_px,
-                next_rect[3] + halo_px,
-            ];
-            if prior_rects.iter().any(|r| rects_overlap(*r, expanded)) {
+            if prior_rects.iter().any(|r| rects_overlap(*r, snapped_roi)) {
                 break;
             }
             let Some(next_painted) = backdrop_painted_capture_rect(
@@ -7805,7 +8329,7 @@ fn collect_coalesced_backdrop_batch(
                 filters,
                 next_owner,
                 next_box,
-                top.capture_xform,
+                root.capture_xform,
             ) else {
                 break;
             };
@@ -7818,6 +8342,8 @@ fn collect_coalesced_backdrop_batch(
 
 /// Maps an owner box's full local painted bounds (including box shadows and
 /// unclipped descendants) into capture device pixels `[x0, y0, x1, y1]`.
+/// Returns `None` when conservative painted bounds cannot be established so
+/// sibling coalescing stops conservatively.
 #[allow(clippy::too_many_arguments)]
 fn backdrop_painted_capture_rect(
     tree: &TreeTable,
@@ -7852,9 +8378,8 @@ fn backdrop_painted_capture_rect(
         rect.width,
         rect.height,
         owner_clip_axes,
-    )
-    .unwrap_or((0.0, 0.0, rect.width, rect.height));
-    let xform = capture_xform * transforms.world(node);
+    )?;
+    let xform = capture_xform * box_effective_world(transforms, layout, node, box_id);
     let m = xform.values();
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
@@ -7875,6 +8400,22 @@ fn backdrop_painted_capture_rect(
     } else {
         None
     }
+}
+
+#[inline]
+fn node_has_awake_box_filter(tree: &TreeTable, node: NodeIdx) -> bool {
+    let mut ch = tree.first_child(node);
+    while ch.is_some() {
+        if tree.kind(ch) == NodeKind::BoxFilter
+            && !tree
+                .flags(ch)
+                .intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0))
+        {
+            return true;
+        }
+        ch = tree.next_sibling(ch);
+    }
+    false
 }
 
 #[inline]
