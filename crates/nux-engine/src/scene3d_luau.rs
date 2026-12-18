@@ -159,7 +159,7 @@ const SAFE_ZERO_VM_LOAD_HEAP_BYTES: usize = crate::script::DEFAULT_SCRIPT_VM_MEM
 pub(super) fn summary_fits_hardened_vm_zero_boot(
     summary: &nux_luau_vm::BytecodeModuleSummary,
 ) -> bool {
-    !summary.has_import_table_keys
+    !summary.has_env_dependent_constants
         && summary.estimated_load_heap_bytes <= SAFE_ZERO_VM_LOAD_HEAP_BYTES
 }
 

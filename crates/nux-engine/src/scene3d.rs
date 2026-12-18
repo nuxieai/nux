@@ -17703,7 +17703,7 @@ mod tests {
 
         // Register a new unbaked GLB (lazy bake) and step player2 -> must NOT bake!
         reset_glb_bake_count();
-        file2.register_model3d("unbaked_later.glb", glb);
+        file2.register_model3d("unbaked_later.glb", glb.clone());
         let _ = player2
             .step(&EngineStepInput::default())
             .expect("step after retiring last model");
@@ -17711,6 +17711,100 @@ mod tests {
             glb_bake_count(),
             0,
             "retired <model3d> slots must not trigger baking/syncing late GLB registrations"
+        );
+
+        // 3. Static `<model3d>` waiting on a late GLB must bump scene revision (and
+        //    receipt.revision) when lazy sync registers the newly arrived GLB during an
+        //    empty command batch so redraw invalidation (`runtime_dirty`) fires.
+        let mut file3 = EngineFile::new_empty(400.0, 400.0).expect("file3");
+        let mut player3 = file3.instantiate(0).expect("player3");
+        let mut static_model = NxcbBuilder::new();
+        static_model.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        static_model.create(2, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None);
+        static_model.set_asset(ObjectRef::Id(2), PROP_MODEL3D_ASSET_ID, "static_late.glb");
+        let r_before = player3
+            .apply_command_buffer(&static_model.finish())
+            .expect("create waiting static model");
+        let rev_before = player3.scene.revision();
+        assert_eq!(r_before.revision, rev_before);
+
+        file3
+            .register_model3d_validated("static_late.glb", glb.clone())
+            .expect("register static_late.glb");
+        let r_late = player3
+            .apply_command_buffer(&empty_batch)
+            .expect("empty batch syncs late static model");
+        assert!(
+            r_late.revision > rev_before,
+            "late GLB synced during empty batch must advance revision for redraw invalidation"
+        );
+        assert_eq!(r_late.revision, player3.scene.revision());
+
+        // 4. Replacing a canvas script before an NXCB batch creates both a 200x200
+        //    `<canvas>` and a `<model3d>` node must NOT instantiate the canvas before
+        //    layout resolves its 200x200 box size.
+        let canvas_v1 = compile_luau(r#"return function() return {} end"#);
+        let canvas_v2 = compile_luau(
+            r#"
+            return function()
+                return {
+                    init = function(self, context)
+                        local w, _h = context:size()
+                        context:emit("canvas_w", w)
+                        return true
+                    end,
+                }
+            end
+            "#,
+        );
+        let mut canvas_v1_env = vec![0u8];
+        canvas_v1_env.extend_from_slice(&canvas_v1);
+        let mut canvas_v2_env = vec![0u8];
+        canvas_v2_env.extend_from_slice(&canvas_v2);
+
+        let mut file4 = EngineFile::new_empty(400.0, 400.0).expect("file4");
+        let (canvas_sid, _) = file4.register_script("box_canvas.luau", canvas_v1_env);
+        file4
+            .register_model3d_validated("hero.glb", glb)
+            .expect("register hero.glb on file4");
+        let mut player4 = file4.instantiate(0).expect("player4");
+        // Replace canvas script before batch creates both <canvas> and <model3d>.
+        file4.register_script("box_canvas.luau", canvas_v2_env);
+
+        let mut mixed = NxcbBuilder::new();
+        mixed.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        mixed.create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None);
+        mixed.set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1);
+        mixed.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0);
+        mixed.set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1);
+        mixed.set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0);
+        mixed.create(
+            3,
+            crate::script::TYPE_SCRIPTED_DRAWABLE,
+            Some(ObjectRef::Id(1)),
+            None,
+        );
+        mixed.set_unsigned(
+            ObjectRef::Id(3),
+            crate::script::PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            canvas_sid,
+        );
+        mixed.create(4, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(3)), None);
+        mixed.set_text(ObjectRef::Id(4), PROP_COMPONENT_NAME, "canvas_w");
+        mixed.set_unsigned(ObjectRef::Id(4), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 1);
+        mixed.create(5, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None);
+        mixed.set_asset(ObjectRef::Id(5), PROP_MODEL3D_ASSET_ID, "hero.glb");
+        player4
+            .apply_command_buffer(&mixed.finish())
+            .expect("apply mixed canvas + model3d batch");
+        let s4 = player4.step(&EngineStepInput::default()).expect("step 4");
+        assert!(
+            s4.script_events.iter().any(|ev| {
+                ev.name == "canvas_w"
+                    && matches!(ev.payload, ScriptEventPayload::Number(w) if (w - 200.0).abs() < 1e-3)
+            }),
+            "canvas factory staged alongside 3D lazy sync must observe resolved 200px width: {:?}",
+            s4.script_events
         );
     }
 }

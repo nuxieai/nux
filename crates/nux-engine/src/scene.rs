@@ -931,12 +931,7 @@ impl Scene {
         let Some(sync) = self.lazy_model3d_sync.clone() else {
             return;
         };
-        // Lazy asset sync inside `apply_command_buffer` must not advance the
-        // scene revision independently of the batch receipt captured by
-        // `apply_validated_stream`.
-        let saved_revision = self.revision;
         sync(self);
-        self.revision = saved_revision;
     }
 
     /// Update a live scroll/drag follow source's `(position, travel)` for `axis` (`0=Y, 1=X`).
@@ -1335,6 +1330,27 @@ impl Scene {
         let name = name.into();
         self.scripts
             .register_bytecode(asset_id, name.clone(), bytecode.clone());
+        self.scripts.sync_interactive_flags(&mut self.tree);
+        if self
+            .scene3d
+            .register_script_bytecode(asset_id, name, bytecode)
+        {
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+
+    /// Stage compiled Luau script bytecode in both `ScriptTable` and
+    /// `Scene3dTable` without eagerly instantiating drawables so callers can
+    /// solve layout before pending scripts run.
+    pub(crate) fn stage_script_bytecode(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        bytecode: Vec<u8>,
+    ) {
+        let name = name.into();
+        self.scripts
+            .stage_bytecode(asset_id, name.clone(), bytecode.clone());
         self.scripts.sync_interactive_flags(&mut self.tree);
         if self
             .scene3d
@@ -6026,9 +6042,10 @@ impl Scene {
     pub fn apply_command_buffer(&mut self, bytes: &[u8]) -> Result<BatchReceipt, ApplyError> {
         let stream = CommandStream::validate(bytes)?;
         let (create_count, box_count) = self.validate_stream(&stream)?;
-        let receipt = self.apply_validated_stream(&stream, create_count, box_count);
+        let mut receipt = self.apply_validated_stream(&stream, create_count, box_count);
         self.scene3d.advance_batch_seq();
         self.sync_lazy_models3d_if_present();
+        receipt.revision = self.revision;
         self.instantiate_pending_canvas_scripts_with_layout();
         let has_interactive_script = self.scripts.sync_interactive_flags(&mut self.tree);
         let instantiated_scene3d = self.instantiate_pending_scene3d_with_layout();

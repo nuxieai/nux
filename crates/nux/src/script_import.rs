@@ -495,16 +495,20 @@ impl EngineScriptHost {
     }
 
     fn ensure_vm(&mut self, factory: &mut dyn Factory) -> std::result::Result<(), ScriptError> {
-        if self.vm.is_none() {
-            let vm = ScriptVm::new_with_execution_limits(ScriptExecutionLimits::new())
-                .map_err(|e| ScriptError::new(e.to_string()))?;
-            vm.set_pixel_ratio(self.pixel_ratio.get());
+        let candidate = self.validate_render_factory(factory)?;
+        if let Some(vm) = self.vm.as_ref() {
             vm.install_render_factory(factory)?;
-            for (shader_name, (shader_bytes, provenance)) in &self.shaders {
-                vm.upsert_gpu_canvas_shader_asset(shader_name, shader_bytes, provenance.clone())?;
-            }
-            self.vm = Some(Rc::new(vm));
+            return Ok(());
         }
+        let vm = ScriptVm::new_with_execution_limits(ScriptExecutionLimits::new())
+            .map_err(|e| ScriptError::new(e.to_string()))?;
+        vm.set_pixel_ratio(self.pixel_ratio.get());
+        vm.install_render_factory(factory)?;
+        for (shader_name, (shader_bytes, provenance)) in &self.shaders {
+            vm.upsert_gpu_canvas_shader_asset(shader_name, shader_bytes, provenance.clone())?;
+        }
+        self.bound_render_context = Some(candidate);
+        self.vm = Some(Rc::new(vm));
         Ok(())
     }
 

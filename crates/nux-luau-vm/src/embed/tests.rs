@@ -1454,15 +1454,53 @@ fn validate_bytecode_summary_matches_loader_verifier_on_child_protos() -> TestRe
     let import_summary = crate::validate_bytecode_summary(&import_table_key)
         .map_err(|e| Error::Host(e.to_string()))?;
     check(
-        import_summary.has_import_table_keys,
-        "import constant table template key must set has_import_table_keys",
+        import_summary.has_env_dependent_constants,
+        "import constant table template key must set has_env_dependent_constants",
     )?;
     check(
         vm.load(b"import_table_key", &import_table_key).is_err(),
         "vm.load must reject unresolved nil import constant as table template key",
     )?;
 
-    // 7. Scratch memory budget enforcement rejects chunks exceeding the configured scratch limit.
+    // 7. `ADDK` backed by `CONSTANT_IMPORT(math.pi)` must pass structural
+    //    validation with `has_env_dependent_constants = true` and run cleanly in Vm.
+    let mut addk_import_chunk = vec![
+        3u8, 2, // v3, 2 strings
+        4, b'm', b'a', b't', b'h', // string 1 = "math"
+        2, b'p', b'i', // string 2 = "pi"
+        1, // 1 proto
+        2, 0, 0, 0,
+        3, // sizecode: LOADN R0 1; ADDK R0 R0 K2; RETURN R0 2
+    ];
+    let loadn_r0_1: u32 = u32::from(op::LOADN) | (1u32 << 16);
+    let addk_r0_r0_k2: u32 = u32::from(op::ADDK) | (2u32 << 24);
+    let ret1: u32 = u32::from(op::RETURN) | (2u32 << 16);
+    addk_import_chunk.extend_from_slice(&loadn_r0_1.to_le_bytes());
+    addk_import_chunk.extend_from_slice(&addk_r0_r0_k2.to_le_bytes());
+    addk_import_chunk.extend_from_slice(&ret1.to_le_bytes());
+    addk_import_chunk.push(3); // sizek = 3
+    addk_import_chunk.extend_from_slice(&[tag::CONSTANT_STRING, 1]); // k0 = "math"
+    addk_import_chunk.extend_from_slice(&[tag::CONSTANT_STRING, 2]); // k1 = "pi"
+    addk_import_chunk.push(tag::CONSTANT_IMPORT);
+    let math_pi_import: u32 = (2u32 << 30) | (1u32 << 10); // count=2, ids=[k0, k1]
+    addk_import_chunk.extend_from_slice(&math_pi_import.to_le_bytes());
+    addk_import_chunk.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let addk_summary = crate::validate_bytecode_summary(&addk_import_chunk)
+        .map_err(|e| Error::Host(e.to_string()))?;
+    check(
+        addk_summary.has_env_dependent_constants,
+        "ADDK over CONSTANT_IMPORT must mark has_env_dependent_constants",
+    )?;
+    let mut sandboxed = Vm::new()?;
+    sandboxed.sandbox()?;
+    let addk_fn = sandboxed.load(b"addk_math_pi", &addk_import_chunk)?;
+    let sum: f64 = addk_fn.call(&mut sandboxed, ())?;
+    check(
+        (sum - (1.0 + std::f64::consts::PI)).abs() < 1e-9,
+        "ADDK over CONSTANT_IMPORT(math.pi) must execute cleanly in sandboxed Vm",
+    )?;
+
+    // 8. Scratch memory budget enforcement rejects chunks exceeding the configured scratch limit.
     check(
         crate::bytecode::validate::validate_bytecode_summary_with_scratch_limit(&valid, 4).is_err(),
         "validator must reject chunk when scratch allocations exceed budget",

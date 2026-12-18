@@ -1087,4 +1087,50 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
         !bare_host.has_canvas_vm(),
         "rejecting a non-persistent factory must not boot the <canvas> ScriptVm"
     );
+
+    // Deferred pure-factory registration binds the host to factory A's persistent
+    // render context; instantiating that script through a different persistent
+    // factory B must fail without rebinding the host away from A.
+    let factory_a: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let factory_b: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let mismatch_host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    {
+        let mut fa = factory_a.borrow_mut();
+        mismatch_host
+            .borrow_mut()
+            .register_script("bound.luau", &pure_canvas, fa.as_mut())
+            .expect("register with persistent factory A");
+    }
+    let mut backend_b = EngineScriptBackend::new(Rc::clone(&mismatch_host), Rc::clone(&factory_b));
+    assert!(
+        nux::engine::ExternalScriptBackend::instantiate(
+            &mut backend_b,
+            1,
+            "bound.luau",
+            &pure_canvas,
+            nux::engine::ScriptProtocol::Drawable,
+        )
+        .is_err(),
+        "deferred script registered with factory A must reject instantiation via factory B"
+    );
+    assert!(
+        !mismatch_host.borrow().has_canvas_vm(),
+        "rejected cross-context instantiation must not boot the <canvas> ScriptVm on factory B"
+    );
+    let mut backend_a = EngineScriptBackend::new(Rc::clone(&mismatch_host), Rc::clone(&factory_a));
+    assert!(
+        nux::engine::ExternalScriptBackend::instantiate(
+            &mut backend_a,
+            1,
+            "bound.luau",
+            &pure_canvas,
+            nux::engine::ScriptProtocol::Drawable,
+        )
+        .is_ok(),
+        "deferred script must still instantiate cleanly on its bound factory A"
+    );
 }
