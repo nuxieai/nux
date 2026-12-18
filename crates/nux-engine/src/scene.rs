@@ -1686,6 +1686,21 @@ impl Scene {
         if !self.tree.is_idx_alive(w.target) {
             return false;
         }
+        if matches!(
+            w.property,
+            PROP_NODE_X
+                | PROP_NODE_X_ALT
+                | PROP_NODE_Y
+                | PROP_NODE_Y_ALT
+                | PROP_ROTATION
+                | PROP_SCALE_X
+                | PROP_SCALE_Y
+        ) && self.transforms.mark_authored_transform(w.target)
+            && self.tree.kind(w.target) == NodeKind::Box
+            && w.target != NodeIdx::ROOT
+        {
+            self.sync_box_stacking_ctx(w.target, BoxId(self.tree.payload(w.target)));
+        }
         let val = match w.value {
             MotionValue::Number(n) => BorrowedValue::Number(n),
             MotionValue::Color(c) => BorrowedValue::Color(c),
@@ -2107,10 +2122,10 @@ impl Scene {
         let Some(idx) = self.resolve_ref(reference) else {
             return false;
         };
-        let ctx = self.tree.stacking_ctx(idx);
         self.tree.set_sleep(idx, asleep);
         if asleep {
             self.shaders.release_asleep_targets(&self.tree);
+            self.draw_order.clear_target_pool();
             if self.scene3d.release_sleeping_targets(&self.tree) {
                 self.drain_scene3d_events_ordered();
                 self.revision = self.revision.saturating_add(1);
@@ -2134,7 +2149,7 @@ impl Scene {
                 .unwrap_or_else(|| self.tree.parent(idx));
             self.sync_text_shader_separate_glyphs(owner);
         }
-        self.draw_order.mark_dirty(ctx);
+        self.dirty_node_and_parent_ctx(idx);
         true
     }
 
@@ -7042,7 +7057,7 @@ impl Scene {
                                 self.tree.set_payload(node_id.idx, owner_box.0);
                                 if parent_idx != NodeIdx::ROOT
                                     && self.tree.kind(parent_idx) == NodeKind::Box
-                                    && self.transforms.has_non_identity_transform(parent_idx)
+                                    && self.transforms.has_transform_stacking_ctx(parent_idx)
                                 {
                                     self.sync_box_stacking_ctx(parent_idx, owner_box);
                                 }
@@ -7868,12 +7883,11 @@ impl Scene {
                             continue;
                         }
                         if let Some(idx) = self.resolve_ref(target) {
-                            let ctx = self.tree.stacking_ctx(idx);
                             self.tree.set_sleep(idx, asleep);
                             if asleep {
                                 any_node_slept = true;
                             }
-                            self.mark_stacking_ctx_dirty(ctx);
+                            self.dirty_node_and_parent_ctx(idx);
                             let parent = self.tree.parent(idx);
                             if parent.is_some() && self.tree.kind(parent).is_layout_box() {
                                 self.layout
@@ -7948,6 +7962,17 @@ impl Scene {
     fn drop_node_subtree(&mut self, idx: NodeIdx, out_dropped: &mut Vec<ObjectRef>) {
         let parent_idx = self.tree.parent(idx);
         let ctx = self.tree.stacking_ctx(idx);
+        let parent_ctx = if parent_idx.is_some() {
+            self.tree.stacking_ctx(parent_idx)
+        } else {
+            StackingCtxId::ROOT
+        };
+        // Invalidate the containing context BEFORE retiring any child context IDs
+        // so recycled context IDs can never be drawn through stale `ChildCtx` ops.
+        self.mark_stacking_ctx_dirty(parent_ctx);
+        if ctx != parent_ctx {
+            self.mark_stacking_ctx_dirty(ctx);
+        }
         // Preserve `ScriptInput` owner kind BEFORE `TreeTable::drop_subtree` clears
         // parent pointers, so dropping a `Scene3d` subtree retires its own input slots
         // instead of corrupting surviving `<canvas>` input slots.
@@ -8256,7 +8281,19 @@ impl Scene {
                 out_dropped.push(ObjectRef::Id(cid));
             }
         }
+        self.mark_stacking_ctx_dirty(parent_ctx);
+    }
+
+    fn dirty_node_and_parent_ctx(&mut self, idx: NodeIdx) {
+        let ctx = self.tree.stacking_ctx(idx);
         self.mark_stacking_ctx_dirty(ctx);
+        let parent = self.tree.parent(idx);
+        if parent.is_some() {
+            let parent_ctx = self.tree.stacking_ctx(parent);
+            if parent_ctx != ctx {
+                self.mark_stacking_ctx_dirty(parent_ctx);
+            }
+        }
     }
 
     fn mark_stacking_ctx_dirty(&mut self, ctx: StackingCtxId) {
@@ -8264,8 +8301,8 @@ impl Scene {
     }
 
     /// Ensure `owner_node` owns a dedicated `StackingCtxId` when CSS `z-index`,
-    /// `fadeOutside`, `opacity < 1`, or a non-identity CSS transform requires a
-    /// stacking context, and update its sort key.
+    /// `fadeOutside`, `opacity < 1`, or a CSS transform (non-identity or authored
+    /// timeline/transition target) requires a stacking context, and update its sort key.
     fn sync_box_stacking_ctx(&mut self, owner_node: NodeIdx, owner_box: BoxId) {
         let z_opt = self.layout.z_index(owner_box);
         let fade_outside = self.layout.fade_outside(owner_box);
@@ -8278,7 +8315,7 @@ impl Scene {
             .unwrap_or(1.0)
             < 1.0;
         let has_transform = self.layout.has_css_style(owner_box)
-            && self.transforms.has_non_identity_transform(owner_node);
+            && self.transforms.has_transform_stacking_ctx(owner_node);
         let needs_ctx = z_opt.is_some() || fade_outside > 0 || is_translucent || has_transform;
         let z_index = z_opt.unwrap_or(0);
 
@@ -8362,13 +8399,15 @@ impl Scene {
                         .layout
                         .read_css_number(owner_box, css_keys::DISPLAY)
                         .is_some_and(|v| v as u32 == 3);
-                    if owner_node.is_some()
-                        && let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize())
-                    {
-                        flags.set(NodeFlags::COLLAPSED, is_none);
+                    if owner_node.is_some() {
+                        if let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize()) {
+                            flags.set(NodeFlags::COLLAPSED, is_none);
+                        }
+                        self.dirty_node_and_parent_ctx(owner_node);
+                    } else {
+                        let ctx = self.tree.stacking_ctx(idx);
+                        self.mark_stacking_ctx_dirty(ctx);
                     }
-                    let ctx = self.tree.stacking_ctx(idx);
-                    self.mark_stacking_ctx_dirty(ctx);
                 }
                 if property == css_keys::VISIBILITY {
                     let owner_node = self.tree.parent(idx);
@@ -9036,9 +9075,38 @@ impl Scene {
             }
             NodeKind::PropertyTransition => {
                 let pt_id = self.tree.payload(idx);
-                return self
+                let changed = self
                     .motions
                     .set_property_transition_property(pt_id, property, value);
+                if property == 60033 {
+                    let target_prop = match value {
+                        BorrowedValue::Unsigned(u) => Some(u as u16),
+                        BorrowedValue::Number(n) if n.is_finite() && n >= 0.0 => Some(n as u16),
+                        _ => None,
+                    };
+                    if let Some(tp) = target_prop
+                        && matches!(
+                            tp,
+                            PROP_NODE_X
+                                | PROP_NODE_X_ALT
+                                | PROP_NODE_Y
+                                | PROP_NODE_Y_ALT
+                                | PROP_ROTATION
+                                | PROP_SCALE_X
+                                | PROP_SCALE_Y
+                        )
+                    {
+                        let owner = self.tree.parent(idx);
+                        if owner.is_some()
+                            && self.transforms.mark_authored_transform(owner)
+                            && self.tree.kind(owner) == NodeKind::Box
+                            && owner != NodeIdx::ROOT
+                        {
+                            self.sync_box_stacking_ctx(owner, BoxId(self.tree.payload(owner)));
+                        }
+                    }
+                }
+                return changed;
             }
             NodeKind::LiveFlight => {
                 let fid = self.tree.payload(idx);
@@ -9085,7 +9153,7 @@ impl Scene {
         let i = idx.as_usize();
         let changed = match (property, value) {
             (PROP_NODE_X | PROP_NODE_X_ALT, BorrowedValue::Number(v)) => {
-                let was_transformed = self.transforms.has_non_identity_transform(idx);
+                let was_transformed = self.transforms.has_transform_stacking_ctx(idx);
                 if let Some(slot) = self.transforms.x.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
@@ -9093,7 +9161,7 @@ impl Scene {
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
                     if self.tree.kind(idx) == NodeKind::Box
                         && idx != NodeIdx::ROOT
-                        && was_transformed != self.transforms.has_non_identity_transform(idx)
+                        && was_transformed != self.transforms.has_transform_stacking_ctx(idx)
                     {
                         self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
                     }
@@ -9103,7 +9171,7 @@ impl Scene {
                 }
             }
             (PROP_NODE_Y | PROP_NODE_Y_ALT, BorrowedValue::Number(v)) => {
-                let was_transformed = self.transforms.has_non_identity_transform(idx);
+                let was_transformed = self.transforms.has_transform_stacking_ctx(idx);
                 if let Some(slot) = self.transforms.y.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
@@ -9111,7 +9179,7 @@ impl Scene {
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
                     if self.tree.kind(idx) == NodeKind::Box
                         && idx != NodeIdx::ROOT
-                        && was_transformed != self.transforms.has_non_identity_transform(idx)
+                        && was_transformed != self.transforms.has_transform_stacking_ctx(idx)
                     {
                         self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
                     }
@@ -9121,7 +9189,7 @@ impl Scene {
                 }
             }
             (PROP_ROTATION, BorrowedValue::Number(v)) => {
-                let was_transformed = self.transforms.has_non_identity_transform(idx);
+                let was_transformed = self.transforms.has_transform_stacking_ctx(idx);
                 if let Some(slot) = self.transforms.rotation.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
@@ -9129,7 +9197,7 @@ impl Scene {
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
                     if self.tree.kind(idx) == NodeKind::Box
                         && idx != NodeIdx::ROOT
-                        && was_transformed != self.transforms.has_non_identity_transform(idx)
+                        && was_transformed != self.transforms.has_transform_stacking_ctx(idx)
                     {
                         self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
                     }
@@ -9139,7 +9207,7 @@ impl Scene {
                 }
             }
             (PROP_SCALE_X, BorrowedValue::Number(v)) => {
-                let was_transformed = self.transforms.has_non_identity_transform(idx);
+                let was_transformed = self.transforms.has_transform_stacking_ctx(idx);
                 if let Some(slot) = self.transforms.scale_x.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
@@ -9147,7 +9215,7 @@ impl Scene {
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
                     if self.tree.kind(idx) == NodeKind::Box
                         && idx != NodeIdx::ROOT
-                        && was_transformed != self.transforms.has_non_identity_transform(idx)
+                        && was_transformed != self.transforms.has_transform_stacking_ctx(idx)
                     {
                         self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
                     }
@@ -9157,7 +9225,7 @@ impl Scene {
                 }
             }
             (PROP_SCALE_Y, BorrowedValue::Number(v)) => {
-                let was_transformed = self.transforms.has_non_identity_transform(idx);
+                let was_transformed = self.transforms.has_transform_stacking_ctx(idx);
                 if let Some(slot) = self.transforms.scale_y.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
@@ -9165,7 +9233,7 @@ impl Scene {
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
                     if self.tree.kind(idx) == NodeKind::Box
                         && idx != NodeIdx::ROOT
-                        && was_transformed != self.transforms.has_non_identity_transform(idx)
+                        && was_transformed != self.transforms.has_transform_stacking_ctx(idx)
                     {
                         self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
                     }
@@ -19596,10 +19664,9 @@ mod tests {
                 _width: u32,
                 _height: u32,
             ) -> Option<nux_render_api::RenderCanvasHandle> {
-                Some(std::rc::Rc::new(std::cell::RefCell::new(Box::new(
-                    DummyCanvas,
-                )
-                    as Box<dyn nux_render_api::RenderCanvas>)))
+                Some(std::rc::Rc::new(std::cell::RefCell::new(
+                    Box::new(DummyCanvas) as Box<dyn nux_render_api::RenderCanvas>,
+                )))
             }
             fn content_canvas_image(
                 &mut self,
@@ -24386,7 +24453,7 @@ mod tests {
                 self.allocs.set(self.allocs.get() + 1);
                 self.last_dims.set((width, height));
                 Some(Rc::new(RefCell::new(
-                    Box::new(StubCanvas(width, height)) as Box<dyn RenderCanvas>,
+                    Box::new(StubCanvas(width, height)) as Box<dyn RenderCanvas>
                 )))
             }
             fn content_canvas_image(
@@ -24427,7 +24494,8 @@ mod tests {
                 colors: &[nux_render_api::ColorInt],
                 stops: &[f32],
             ) -> Box<dyn nux_render_api::RenderShader> {
-                self.inner.make_linear_gradient(sx, sy, ex, ey, colors, stops)
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
             }
             fn make_radial_gradient(
                 &mut self,
@@ -24437,7 +24505,8 @@ mod tests {
                 colors: &[nux_render_api::ColorInt],
                 stops: &[f32],
             ) -> Box<dyn nux_render_api::RenderShader> {
-                self.inner.make_radial_gradient(cx, cy, radius, colors, stops)
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
             }
             fn make_render_path(
                 &mut self,
@@ -24495,13 +24564,22 @@ mod tests {
         let mut renderer = factory.inner.make_renderer();
         let stats1 = scene.draw(&mut renderer, &mut factory);
         assert_eq!(stats1.draw.isolations_applied, 0);
-        assert_eq!(allocs.get(), 0, "single-leaf translucent box must skip capture");
+        assert_eq!(
+            allocs.get(),
+            0,
+            "single-leaf translucent box must skip capture"
+        );
 
         // 2. Adding a child painted box triggers group-opacity isolation, DPI scaling (3x),
         // and reuses the pooled canvas on frame 2 with zero extra allocations.
         let mut b2 = NxcbBuilder::new();
         b2.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
-            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
             .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
             .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
             .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 60.0)
@@ -24510,18 +24588,28 @@ mod tests {
             .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
             .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
             .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xFF00_FF00);
-        scene.apply_command_buffer(&b2.finish()).expect("apply child");
+        scene
+            .apply_command_buffer(&b2.finish())
+            .expect("apply child");
         scene.set_pixel_ratio(3.0);
         scene.advance(0.0);
 
         let stats2 = scene.draw(&mut renderer, &mut factory);
         assert_eq!(stats2.draw.isolations_applied, 1);
         assert_eq!(allocs.get(), 1);
-        assert_eq!(last_dims.get(), (300, 150), "isolation capture must scale by 3x DPR");
+        assert_eq!(
+            last_dims.get(),
+            (300, 150),
+            "isolation capture must scale by 3x DPR"
+        );
 
         let stats3 = scene.draw(&mut renderer, &mut factory);
         assert_eq!(stats3.draw.isolations_applied, 1);
-        assert_eq!(allocs.get(), 1, "frame 2 must reuse pooled canvas without reallocating");
+        assert_eq!(
+            allocs.get(),
+            1,
+            "frame 2 must reuse pooled canvas without reallocating"
+        );
     }
 
     #[test]
@@ -24613,7 +24701,7 @@ mod tests {
             ) -> Option<nux_render_api::RenderCanvasHandle> {
                 self.last_dims.set((width, height));
                 Some(Rc::new(RefCell::new(
-                    Box::new(StubCanvas(width, height)) as Box<dyn RenderCanvas>,
+                    Box::new(StubCanvas(width, height)) as Box<dyn RenderCanvas>
                 )))
             }
             fn content_canvas_image(
@@ -24653,7 +24741,8 @@ mod tests {
                 colors: &[nux_render_api::ColorInt],
                 stops: &[f32],
             ) -> Box<dyn nux_render_api::RenderShader> {
-                self.inner.make_linear_gradient(sx, sy, ex, ey, colors, stops)
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
             }
             fn make_radial_gradient(
                 &mut self,
@@ -24663,7 +24752,8 @@ mod tests {
                 colors: &[nux_render_api::ColorInt],
                 stops: &[f32],
             ) -> Box<dyn nux_render_api::RenderShader> {
-                self.inner.make_radial_gradient(cx, cy, radius, colors, stops)
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
             }
             fn make_render_path(
                 &mut self,
@@ -24738,6 +24828,258 @@ mod tests {
             last_dims.get(),
             (120, 90),
             "capture bounds must expand to include unclipped Shape geometry"
+        );
+    }
+
+    #[test]
+    fn phase0_round1_review_regressions() {
+        use nux_render_api::{
+            ColorInt, DeferredCanvasHost, DeferredCanvasHostHandle, RecordingFactory, RenderCanvas,
+            RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode, RenderCanvasHandle,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct MockCanvas {
+            w: u32,
+            h: u32,
+            image: Rc<dyn RenderImage>,
+        }
+        impl RenderCanvas for MockCanvas {
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.image)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+        struct MockHost {
+            inner: RecordingFactory,
+        }
+        impl DeferredCanvasHost for MockHost {
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                let image: Rc<dyn RenderImage> = Rc::from(
+                    nux_render_api::NullFactory::new()
+                        .decode_image(&[])
+                        .expect("null image"),
+                );
+                Some(Rc::new(RefCell::new(Box::new(MockCanvas { w, h, image }))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                Some(Box::new(self.inner.make_renderer()))
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+        }
+        struct MockFactory {
+            inner: RecordingFactory,
+            host: DeferredCanvasHostHandle,
+        }
+        impl Factory for MockFactory {
+            fn make_render_buffer(
+                &mut self,
+                ty: nux_render_api::RenderBufferType,
+                flags: nux_render_api::RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn nux_render_api::RenderBuffer> {
+                self.inner.make_render_buffer(ty, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                raw: nux_render_api::RawPath,
+                rule: nux_render_api::FillRule,
+            ) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_render_path(raw, rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+            fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+                Some(Rc::clone(&self.host))
+            }
+        }
+
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(MockHost {
+            inner: RecordingFactory::new(),
+        }));
+        let mut factory = MockFactory {
+            inner: RecordingFactory::new(),
+            host,
+        };
+
+        // 1. Single translucent box with TWO fills must isolate, and `set_sleep` must clear pool.
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_OPACITY, 0.5)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 60.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            .create(5, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(6, TYPE_SOLID_COLOR, Some(ObjectRef::Id(5)), None)
+            .set_color(ObjectRef::Id(6), PROP_SOLID_COLOR_VALUE, 0xFF00_00FF);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+        let mut r = factory.inner.make_renderer();
+        let stats = scene.draw(&mut r, &mut factory);
+        assert_eq!(stats.draw.isolations_applied, 1);
+        assert_eq!(scene.draw_order.target_pool().retained_count(), 1);
+        assert!(scene.set_sleep(ObjectRef::Id(1), true));
+        assert_eq!(
+            scene.draw_order.target_pool().retained_count(),
+            0,
+            "direct set_sleep API must clear offscreen target pool"
+        );
+
+        // 2. Transformed box hidden via display:none invalidates parent stacking ctx.
+        let mut scene2 = Scene::with_size(200.0, 200.0);
+        let mut b2 = NxcbBuilder::new();
+        b2.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(10), PROP_NODE_X, 12.0)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 50.0)
+            .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+            .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+            .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000);
+        scene2.apply_command_buffer(&b2.finish()).expect("apply");
+        scene2.advance(0.0);
+        let mut r2 = factory.inner.make_renderer();
+        let s_visible = scene2.draw(&mut r2, &mut factory);
+        assert_eq!(s_visible.draw.boxes_drawn, 1);
+
+        let mut b2_hide = NxcbBuilder::new();
+        b2_hide.set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 3); // None
+        scene2
+            .apply_command_buffer(&b2_hide.finish())
+            .expect("hide");
+        scene2.advance(0.0);
+        let mut r2_hidden = factory.inner.make_renderer();
+        let s_hidden = scene2.draw(&mut r2_hidden, &mut factory);
+        assert_eq!(
+            s_hidden.draw.boxes_drawn, 0,
+            "display:none on a transformed stacking context must invalidate parent draw list"
+        );
+
+        // 3. visibility:hidden translucent box with two visibility:visible children still isolates.
+        let mut scene3 = Scene::with_size(200.0, 200.0);
+        let mut b3 = NxcbBuilder::new();
+        b3.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_OPACITY, 0.5)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::VISIBILITY, 1) // Hidden
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::VISIBILITY, 0) // Visible
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 40.0)
+            .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+            .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+            .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(21), css_keys::VISIBILITY, 0) // Visible
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 40.0)
+            .create(22, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_SOLID_COLOR, Some(ObjectRef::Id(22)), None)
+            .set_color(ObjectRef::Id(23), PROP_SOLID_COLOR_VALUE, 0xFF00_FF00);
+        scene3.apply_command_buffer(&b3.finish()).expect("apply");
+        scene3.advance(0.0);
+        let mut r3 = factory.inner.make_renderer();
+        let s3 = scene3.draw(&mut r3, &mut factory);
+        assert_eq!(
+            s3.draw.isolations_applied, 1,
+            "visibility:hidden translucent owner must still isolate visible descendants"
         );
     }
 }
