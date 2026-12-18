@@ -4,9 +4,9 @@ done.pr:8:17 id.twice
   8 |       button id="close" press=close
     |                 ^^^^^^^
   another element of this view is named `close` already
-  fix: Give each its own id. The same id on two components is a Magic Move pair; inside one view it is a mistake.
+  fix: Give each element its own `id`. Use `shared-element=` to pair elements across components for Magic Move.
 
-id.twice: An `id` names one object of a component's scene, so it is written once in a view, across both sides of an `if` too. The same `id` on two components pairs them for Magic Move.
+id.twice: An `id` names one object of a component's scene for controls, accessibility, and tests, so it is written once in a view, across both sides of an `if` too. Use `shared-element=` to pair hero elements across components for Magic Move.
 
 1 refusal. Read and checked; the plan is written once this is fixed.
 `nux explain id.twice` shows a program refused with that id and the same program corrected.
