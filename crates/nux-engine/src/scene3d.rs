@@ -6644,13 +6644,19 @@ impl Scene3dTable {
                         .saturating_add(u64::from(use_contact && b.cast_shadow));
                     extra_batch_instance_bytes = extra_batch_instance_bytes
                         .saturating_add(extra_streams.saturating_mul(b_inst_bytes));
+                    // Decrement `draw_budget_left` by the *minimum* draws this batch
+                    // consumes (`batch_draw_cnt`) so a high-instance batch that collapses
+                    // into 1 draw cannot hide subsequent batches' sorted instance streams,
+                    // while `estimated_draws` tracks the worst-case subdraw UBO count.
+                    let min_batch_draws = batch_draw_cnt.min(draw_budget_left as u64) as usize;
+                    draw_budget_left = draw_budget_left.saturating_sub(min_batch_draws);
                     let worst_subdraws = transparent_prim_cnt
                         .saturating_mul(b.active_count as u64)
                         .saturating_add(opaque_prim_cnt.saturating_mul(2))
                         .saturating_add(u64::from(use_contact && b.cast_shadow));
-                    let take = worst_subdraws.min(draw_budget_left as u64) as usize;
-                    draw_budget_left = draw_budget_left.saturating_sub(take);
-                    estimated_draws = estimated_draws.saturating_add(take as u64);
+                    estimated_draws = estimated_draws
+                        .saturating_add(worst_subdraws)
+                        .min(MAX_SCENE3D_DRAWS_PER_FRAME as u64);
                     if procedural_mesh_bytes
                         .saturating_add(active_instance_bytes)
                         .saturating_add(extra_batch_instance_bytes)

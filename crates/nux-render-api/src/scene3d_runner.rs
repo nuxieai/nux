@@ -553,7 +553,6 @@ pub struct Scene3dGpuCache {
     shadow_pipelines: Option<CompiledShadowPipelines>,
     custom_materials: HashMap<(u32, u32), CompiledScene3dPipelines>,
     failed_custom_materials: HashSet<(u32, u32)>,
-    msaa_disabled: bool,
     uploaded_assets: SharedModel3dAssetCache,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
@@ -601,9 +600,6 @@ impl Scene3dGpuCache {
     /// Returns the active ORE device's confirmed maximum MSAA sample count (`1` when
     /// running headless or before a deferred context binds to a device).
     pub fn confirmed_max_samples(&self, factory: &mut dyn Factory) -> u32 {
-        if self.msaa_disabled {
-            return 1;
-        }
         let Some(ore) = factory.ore() else {
             return 1;
         };
@@ -670,10 +666,7 @@ impl Scene3dGpuCache {
                 ore_confirmed_max_samples(&*ctx),
             )
         };
-        let samples = if !self.msaa_disabled
-            && sample_count >= SCENE3D_MSAA_SAMPLES
-            && max_samples >= SCENE3D_MSAA_SAMPLES
-        {
+        let samples = if sample_count >= SCENE3D_MSAA_SAMPLES && max_samples >= SCENE3D_MSAA_SAMPLES {
             SCENE3D_MSAA_SAMPLES
         } else {
             1
@@ -705,7 +698,6 @@ impl Scene3dGpuCache {
 
     pub fn clear(&mut self) {
         self.pbr_pipelines.clear();
-        self.msaa_disabled = false;
         self.shadow_pipelines = None;
         self.custom_materials.clear();
         self.failed_custom_materials.clear();
@@ -753,12 +745,8 @@ impl Scene3dGpuCache {
             state.shadow_ubos.clear();
         }
 
-        let mut confirmed_max_samples = if self.msaa_disabled {
-            1
-        } else {
-            ore_confirmed_max_samples(&*ore.borrow())
-        };
-        let mut sample_count = if params.sample_count >= SCENE3D_MSAA_SAMPLES
+        let confirmed_max_samples = ore_confirmed_max_samples(&*ore.borrow());
+        let sample_count = if params.sample_count >= SCENE3D_MSAA_SAMPLES
             && confirmed_max_samples >= SCENE3D_MSAA_SAMPLES
         {
             SCENE3D_MSAA_SAMPLES
@@ -1111,63 +1099,15 @@ impl Scene3dGpuCache {
             )
         };
 
-        // Attempt 4x MSAA pipeline + attachment setup first; if the backend lacks
-        // format-specific 4x MSAA support (e.g. Vulkan/WebGL depth32float or canvas
-        // format), latch `msaa_disabled` and fall back cleanly to 1x without failing.
-        if sample_count > 1 {
-            let pbr_ok = if self.pbr_pipelines.contains_key(&sample_count) {
-                true
-            } else {
-                match compile_scene3d_pbr_pipelines(
-                    &ore,
-                    params.pbr_shader_rstb,
-                    profile,
-                    target_format,
-                    sample_count,
-                ) {
-                    Ok(compiled) => {
-                        self.pbr_pipelines.insert(sample_count, compiled);
-                        true
-                    }
-                    Err(_) => false,
-                }
-            };
-            let targets_ok = pbr_ok && {
-                let mut ctx = ore.borrow_mut();
-                ensure_depth_target_msaa(&mut *ctx, &mut state.depth, width, height, sample_count)
-                    .and_then(|()| {
-                        ensure_msaa_color_target(
-                            &mut *ctx,
-                            &mut state.msaa_color,
-                            width,
-                            height,
-                            target_format,
-                            sample_count,
-                            "nux.scene3d.msaa_color",
-                        )
-                    })
-                    .is_ok()
-            };
-            if !targets_ok {
-                self.msaa_disabled = true;
-                confirmed_max_samples = 1;
-                sample_count = 1;
-                state.msaa_color = None;
-                state.depth = None;
-            }
-        }
-        if sample_count == 1 {
-            state.msaa_color = None;
-            if !self.pbr_pipelines.contains_key(&1) {
-                let compiled = compile_scene3d_pbr_pipelines(
-                    &ore,
-                    params.pbr_shader_rstb,
-                    profile,
-                    target_format,
-                    1,
-                )?;
-                self.pbr_pipelines.insert(1, compiled);
-            }
+        if !self.pbr_pipelines.contains_key(&sample_count) {
+            let compiled = compile_scene3d_pbr_pipelines(
+                &ore,
+                params.pbr_shader_rstb,
+                profile,
+                target_format,
+                sample_count,
+            )?;
+            self.pbr_pipelines.insert(sample_count, compiled);
         }
 
         if want_shadow && self.shadow_pipelines.is_none() {
@@ -1211,8 +1151,19 @@ impl Scene3dGpuCache {
         // Upload any not-yet-uploaded glTF assets and update changed procedural meshes.
         {
             let mut ctx = ore.borrow_mut();
-            if sample_count == 1 {
-                ensure_depth_target_msaa(&mut *ctx, &mut state.depth, width, height, 1)?;
+            ensure_depth_target_msaa(&mut *ctx, &mut state.depth, width, height, sample_count)?;
+            if sample_count > 1 {
+                ensure_msaa_color_target(
+                    &mut *ctx,
+                    &mut state.msaa_color,
+                    width,
+                    height,
+                    target_format,
+                    sample_count,
+                    "nux.scene3d.msaa_color",
+                )?;
+            } else {
+                state.msaa_color = None;
             }
             if want_shadow {
                 ensure_shadow_targets(&mut *ctx, &mut state.shadow_color, &mut state.shadow_depth)?;
