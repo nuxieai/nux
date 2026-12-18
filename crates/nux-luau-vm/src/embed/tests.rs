@@ -1511,6 +1511,37 @@ fn validate_bytecode_summary_matches_loader_verifier_on_child_protos() -> TestRe
     check(
         under_budget.main_returns_pure_closure && under_budget.estimated_load_heap_bytes > 0,
         "validator must accept chunk within scratch budget and estimate load heap",
+    )?;
+
+    // 9. GETIMPORT whose cached K[D] is a non-nil constant (e.g. a number) bypasses
+    //    global lookup in a safe env, so it must NOT set `main_requires_scene3d_at_load`
+    //    even if its AUX path names `Quat.identity`.
+    let mut cached_getimport_chunk = vec![3u8, 2]; // v3, 2 strings
+    cached_getimport_chunk.push(4);
+    cached_getimport_chunk.extend_from_slice(b"Quat");
+    cached_getimport_chunk.push(8);
+    cached_getimport_chunk.extend_from_slice(b"identity");
+    cached_getimport_chunk.push(1); // 1 proto
+    cached_getimport_chunk.extend_from_slice(&[2, 0, 0, 0]);
+    cached_getimport_chunk.push(3); // sizecode = 3 (GETIMPORT + AUX + RETURN)
+    // GETIMPORT r0, K[2] (number 7.0), AUX = Quat.identity (count=2, k0="Quat", k1="identity")
+    let getimport_insn: u32 = u32::from(op::GETIMPORT) | (2u32 << 16);
+    let getimport_aux: u32 = (2u32 << 30) | (1u32 << 10);
+    let ret_r0: u32 = u32::from(op::RETURN) | (2u32 << 16);
+    cached_getimport_chunk.extend_from_slice(&getimport_insn.to_le_bytes());
+    cached_getimport_chunk.extend_from_slice(&getimport_aux.to_le_bytes());
+    cached_getimport_chunk.extend_from_slice(&ret_r0.to_le_bytes());
+    cached_getimport_chunk.push(3); // sizek = 3
+    cached_getimport_chunk.extend_from_slice(&[tag::CONSTANT_STRING, 1]); // k0 = "Quat"
+    cached_getimport_chunk.extend_from_slice(&[tag::CONSTANT_STRING, 2]); // k1 = "identity"
+    cached_getimport_chunk.push(tag::CONSTANT_NUMBER);
+    cached_getimport_chunk.extend_from_slice(&7.0f64.to_le_bytes()); // k2 = 7.0 (non-nil!)
+    cached_getimport_chunk.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let cached_summary = crate::validate_bytecode_summary(&cached_getimport_chunk)
+        .map_err(|e| Error::Host(e.to_string()))?;
+    check(
+        !cached_summary.main_requires_scene3d_at_load,
+        "GETIMPORT with non-nil cached K[D] must not classify as unconditional Scene3D load",
     )
 }
 
