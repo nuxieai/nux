@@ -927,10 +927,11 @@ impl PngScanlineValidator {
     }
 }
 
-/// Single-pass strict PNG admission validator using a fixed 64 KiB sliding
+/// Single-pass strict PNG admission validator using a fixed 96 KiB sliding
 /// window (zero full-frame pixel allocation): verifies header dimensions and
-/// policy, palette/transparency consistency, every critical and ancillary chunk
-/// CRC through `IEND`, complete `IDAT` and APNG `fdAT` zlib streams + Adler-32
+/// policy, metadata limits matching `png::Decoder::new_with_limits`,
+/// palette/transparency consistency, every critical and ancillary chunk CRC
+/// through `IEND`, complete `IDAT` and APNG `fdAT` zlib streams + Adler-32
 /// checksums across arbitrary chunk boundaries, scanline filter types, and
 /// exact frame byte counts (including Adam7 interlaced PNGs and APNG frames).
 fn validate_portable_png(
@@ -939,7 +940,11 @@ fn validate_portable_png(
     policy: ImageAdmissionPolicy,
 ) -> Option<DecodedImageDimensions> {
     const WINDOW_BYTES: usize = 32 * 1024;
-    const SCRATCH_BYTES: usize = 64 * 1024;
+    const COMPACT_THRESHOLD: usize = 64 * 1024;
+    const SCRATCH_BYTES: usize = 96 * 1024;
+    // Matches `png::decoder::stream::CHUNK_BUFFER_SIZE` so `raw_bytes` growth
+    // charges the exact same metadata budget as `png_decoder_with_limit`.
+    const PNG_CHUNK_BUFFER_INITIAL_CAP: usize = 128;
     if !is_complete_png_container(data) {
         return None;
     }
@@ -949,12 +954,15 @@ fn validate_portable_png(
     options.set_skip_ancillary_crc_failures(false);
     let mut decoder = png::StreamingDecoder::new_with_options(options);
     decoder.set_ignore_text_chunk(true);
+    #[cfg(not(feature = "icc"))]
     decoder.set_ignore_iccp_chunk(true);
     let mut scratch = zeroed_buffer(SCRATCH_BYTES)?;
     let mut region = png::UnfilterRegion::default();
     let mut remaining = data;
     let mut expected: Option<DecodedImageDimensions> = None;
     let mut current_scanlines: Option<PngScanlineValidator> = None;
+    let mut remaining_limit = max_decoded_bytes.unwrap_or(usize::MAX);
+    let mut raw_bytes_cap = PNG_CHUNK_BUFFER_INITIAL_CAP;
     let max_all_frames_decompressed = max_decoded_bytes
         .unwrap_or(MAX_DECODED_IMAGE_BYTES)
         .saturating_mul(8);
@@ -968,10 +976,10 @@ fn validate_portable_png(
     let mut saw_iend = false;
 
     while !remaining.is_empty() {
-        // Keep `region.filled <= WINDOW_BYTES < SCRATCH_BYTES` so `png`'s
-        // `ZlibStream::finish()` never hits its full-buffer early return and
-        // always drains through the complete deflate stream + Adler-32 trailer.
-        if region.filled > WINDOW_BYTES {
+        // Compact only when approaching `SCRATCH_BYTES`, keeping a 32 KiB LZ77
+        // lookback window and at least 32 KiB of free headroom so `png`'s
+        // `ZlibStream::finish()` never hits its full-buffer early return.
+        if region.filled >= COMPACT_THRESHOLD {
             let start = region.filled.saturating_sub(WINDOW_BYTES);
             scratch.copy_within(start..region.filled, 0);
             region.available = 0;
@@ -999,6 +1007,70 @@ fn validate_portable_png(
             }
         }
         match decoded {
+            png::Decoded::ChunkBegin(chunk_len, png::chunk::IDAT) if !saw_idat_chunk => {
+                let _ = chunk_len;
+                saw_idat_chunk = true;
+                let info = decoder.info()?;
+                if info.color_type == png::ColorType::Indexed {
+                    let palette = info.palette.as_ref()?;
+                    if palette.is_empty() || palette.len().checked_rem(3)? != 0 {
+                        return None;
+                    }
+                    if let Some(trns) = info.trns.as_ref()
+                        && trns.len() > palette.len().checked_div(3)?
+                    {
+                        return None;
+                    }
+                }
+                let output_channels: usize = match (info.color_type, info.trns.is_some()) {
+                    (png::ColorType::Grayscale, false) => 1,
+                    (png::ColorType::Grayscale, true) | (png::ColorType::GrayscaleAlpha, _) => 2,
+                    (png::ColorType::Rgb | png::ColorType::Indexed, false) => 3,
+                    (png::ColorType::Rgb | png::ColorType::Indexed, true)
+                    | (png::ColorType::Rgba, _) => 4,
+                };
+                let output_line_bytes = usize::try_from(info.width)
+                    .ok()?
+                    .checked_mul(output_channels)?;
+                let output_buffer_bytes =
+                    output_line_bytes.checked_mul(usize::try_from(info.height).ok()?)?;
+                if max_decoded_bytes.is_some_and(|limit| output_buffer_bytes > limit) {
+                    return None;
+                }
+                remaining_limit = remaining_limit.checked_sub(output_line_bytes)?;
+            }
+            png::Decoded::ChunkBegin(chunk_len, chunk_type) => {
+                let processed_metadata = matches!(
+                    chunk_type,
+                    png::chunk::IHDR
+                        | png::chunk::PLTE
+                        | png::chunk::IEND
+                        | png::chunk::sBIT
+                        | png::chunk::tRNS
+                        | png::chunk::pHYs
+                        | png::chunk::gAMA
+                        | png::chunk::acTL
+                        | png::chunk::fcTL
+                        | png::chunk::cHRM
+                        | png::chunk::sRGB
+                        | png::chunk::cICP
+                        | png::chunk::mDCV
+                        | png::chunk::cLLI
+                        | png::chunk::bKGD
+                        | png::chunk::eXIf
+                ) || (cfg!(feature = "icc") && chunk_type == png::chunk::iCCP);
+                if processed_metadata {
+                    let needed = usize::try_from(chunk_len).ok()?;
+                    while raw_bytes_cap < needed {
+                        if remaining_limit == 0 {
+                            return None;
+                        }
+                        let reserve = raw_bytes_cap.min(remaining_limit);
+                        remaining_limit = remaining_limit.checked_sub(reserve)?;
+                        raw_bytes_cap = raw_bytes_cap.checked_add(reserve)?;
+                    }
+                }
+            }
             png::Decoded::ChunkComplete(png::chunk::IHDR) => {
                 let info = decoder.info()?;
                 let dims = DecodedImageDimensions {
@@ -1015,6 +1087,14 @@ fn validate_portable_png(
                 current_scanlines = Some(validator);
                 frame_decompressed = 0;
             }
+            #[cfg(feature = "icc")]
+            png::Decoded::ChunkComplete(png::chunk::iCCP) => {
+                if let Some(profile) = decoder.info().and_then(|info| info.icc_profile.as_ref())
+                    && let Some(next_limit) = remaining_limit.checked_sub(profile.len())
+                {
+                    remaining_limit = next_limit;
+                }
+            }
             png::Decoded::ChunkComplete(png::chunk::fcTL) => {
                 let info = decoder.info()?;
                 let fc = info.frame_control?;
@@ -1029,21 +1109,6 @@ fn validate_portable_png(
                 )?);
                 region = png::UnfilterRegion::default();
                 frame_decompressed = 0;
-            }
-            png::Decoded::ChunkBegin(_, png::chunk::IDAT) if !saw_idat_chunk => {
-                saw_idat_chunk = true;
-                let info = decoder.info()?;
-                if info.color_type == png::ColorType::Indexed {
-                    let palette = info.palette.as_ref()?;
-                    if palette.is_empty() || palette.len().checked_rem(3)? != 0 {
-                        return None;
-                    }
-                    if let Some(trns) = info.trns.as_ref()
-                        && trns.len() > palette.len().checked_div(3)?
-                    {
-                        return None;
-                    }
-                }
             }
             png::Decoded::ImageData => {}
             png::Decoded::ImageDataFlushed => {
@@ -1093,7 +1158,6 @@ fn validate_portable_png(
     (saw_idat_chunk && saw_idat_flushed && saw_iend).then_some(expected?)
 }
 
-#[cfg(target_vendor = "apple")]
 fn is_complete_jpeg_container(data: &[u8]) -> bool {
     if !data.starts_with(&[0xff, 0xd8]) {
         return false;
@@ -1166,6 +1230,7 @@ fn is_complete_jpeg_container(data: &[u8]) -> bool {
                 }
                 if marker == 0xda {
                     seen_sos = true;
+                    let mut saw_entropy_byte = false;
                     // Scan entropy-coded bytes until the next non-stuffed, non-RST marker.
                     loop {
                         let Some(&byte) = data.get(offset) else {
@@ -1176,6 +1241,7 @@ fn is_complete_jpeg_container(data: &[u8]) -> bool {
                         };
                         offset = next;
                         if byte != 0xff {
+                            saw_entropy_byte = true;
                             continue;
                         }
                         while data.get(offset) == Some(&0xff) {
@@ -1191,8 +1257,15 @@ fn is_complete_jpeg_container(data: &[u8]) -> bool {
                             return false;
                         };
                         offset = next;
-                        if next_byte == 0x00 || matches!(next_byte, 0xd0..=0xd7) {
+                        if next_byte == 0x00 {
+                            saw_entropy_byte = true;
                             continue;
+                        }
+                        if matches!(next_byte, 0xd0..=0xd7) {
+                            continue;
+                        }
+                        if !saw_entropy_byte {
+                            return false;
                         }
                         pending_marker = Some(next_byte);
                         break;
@@ -1775,6 +1848,9 @@ fn decode_portable_jpeg_rgba(
     {
         return None;
     }
+    if !is_complete_jpeg_container(data) {
+        return None;
+    }
     let decoded = decoder.decode().ok()?;
     let info = decoder.info()?;
     let width = u32::from(info.width);
@@ -1929,6 +2005,8 @@ fn png_decoder_with_limit(
     );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     decoder.set_ignore_text_chunk(true);
+    #[cfg(not(feature = "icc"))]
+    decoder.set_ignore_iccp_chunk(true);
     decoder
 }
 
@@ -2797,13 +2875,23 @@ mod tests {
         //      trip the premultiplied sentinel on Apple ImageIO; short-row and bad-filter
         //      PNGs must fail strict admission.
         let test_zlib_stored = |raw: &[u8]| -> Vec<u8> {
-            let mut z = Vec::with_capacity(raw.len() + 11);
+            let mut z = Vec::with_capacity(raw.len() + 32);
             z.extend_from_slice(&[0x78, 0x01]); // zlib header (no compression)
-            let len = u16::try_from(raw.len()).expect("small test payload");
-            z.push(0x01); // BFINAL=1, BTYPE=00 (stored)
-            z.extend_from_slice(&len.to_le_bytes());
-            z.extend_from_slice(&(!len).to_le_bytes());
-            z.extend_from_slice(raw);
+            if raw.is_empty() {
+                z.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+            } else {
+                let mut offset = 0usize;
+                while offset < raw.len() {
+                    let block_len = (raw.len() - offset).min(usize::from(u16::MAX));
+                    let is_final = offset + block_len == raw.len();
+                    let len = block_len as u16;
+                    z.push(u8::from(is_final)); // BFINAL, BTYPE=00 (stored)
+                    z.extend_from_slice(&len.to_le_bytes());
+                    z.extend_from_slice(&(!len).to_le_bytes());
+                    z.extend_from_slice(&raw[offset..offset + block_len]);
+                    offset += block_len;
+                }
+            }
             let mut s1 = 1u32;
             let mut s2 = 0u32;
             for &b in raw {
@@ -3155,23 +3243,85 @@ mod tests {
         }
 
         // JPEG with EOI immediately after the SOS header (zero entropy scan bytes)
-        // must stay consistent between admission and runtime decode (both reject on Apple).
+        // must be rejected on every platform in both strict admission and runtime decode.
         let mut empty_sos_jpeg = base_jpeg;
         let sos_pos = find_jpeg_segment_marker(&empty_sos_jpeg, 0xda).expect("SOS");
         let sos_len =
             u16::from_be_bytes([empty_sos_jpeg[sos_pos + 2], empty_sos_jpeg[sos_pos + 3]]) as usize;
         empty_sos_jpeg.truncate(sos_pos + 2 + sos_len);
         empty_sos_jpeg.extend_from_slice(&[0xff, 0xd9]);
-        assert_eq!(
-            validate_encoded_image(&empty_sos_jpeg).is_some(),
-            decode_image_rgba(&empty_sos_jpeg).is_some(),
-            "admission and runtime decode must agree on JPEG with empty SOS entropy scan"
-        );
-        #[cfg(target_vendor = "apple")]
-        {
-            assert_eq!(validate_encoded_image(&empty_sos_jpeg), None);
-            assert_eq!(decode_image_rgba(&empty_sos_jpeg), None);
+        assert_eq!(validate_encoded_image(&empty_sos_jpeg), None);
+        assert_eq!(decode_image_rgba(&empty_sos_jpeg), None);
+
+        // PNG with a 32 MiB + 8 byte `eXIf` chunk exceeds `png::Decoder`'s 64 MiB
+        // metadata+row budget when `raw_bytes` doubles to 64 MiB; strict admission
+        // must reject it so admitted PNGs always remain decodable by the portable
+        // runtime decoder.
+        let mut big_exif_ihdr = Vec::new();
+        big_exif_ihdr.extend_from_slice(&256u32.to_be_bytes());
+        big_exif_ihdr.extend_from_slice(&100u32.to_be_bytes());
+        big_exif_ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut big_exif_raw = Vec::with_capacity(100 * (1 + 256 * 4));
+        for _ in 0..100 {
+            big_exif_raw.push(0);
+            big_exif_raw.extend(std::iter::repeat_n(0x80u8, 256 * 4));
         }
+        let big_exif_idat = test_zlib_stored(&big_exif_raw);
+        let big_exif_payload = vec![0u8; 32 * 1024 * 1024 + 8];
+        let mut big_exif_png = Vec::with_capacity(big_exif_payload.len() + big_exif_idat.len() + 64);
+        big_exif_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            let mut crc_in = Vec::with_capacity(4 + payload.len());
+            crc_in.extend_from_slice(tag);
+            crc_in.extend_from_slice(payload);
+            out.extend_from_slice(&test_png_crc32(&crc_in).to_be_bytes());
+        };
+        push_chunk(&mut big_exif_png, b"IHDR", &big_exif_ihdr);
+        push_chunk(&mut big_exif_png, b"eXIf", &big_exif_payload);
+        push_chunk(&mut big_exif_png, b"IDAT", &big_exif_idat);
+        push_chunk(&mut big_exif_png, b"IEND", &[]);
+        assert_eq!(validate_encoded_image(&big_exif_png), None);
+        assert_eq!(
+            super::decode_portable_png_rgba(
+                &big_exif_png,
+                Some(super::MAX_DECODED_IMAGE_BYTES),
+                None,
+            ),
+            None
+        );
+
+        // PNG with only 50 of 100 compressed rows and valid chunk CRCs through IEND
+        // must always be rejected by strict admission on all platforms.
+        let mut half_rows_raw = Vec::with_capacity(50 * (1 + 256 * 4));
+        for _ in 0..50 {
+            half_rows_raw.push(0);
+            half_rows_raw.extend(std::iter::repeat_n(0xffu8, 256 * 4));
+        }
+        let half_rows_png = make_raw_png(256, 100, false, &half_rows_raw);
+        assert_eq!(validate_encoded_image(&half_rows_png), None);
+
+        // Valid PNG split across many 64-byte IDAT chunks spanning >64 KiB decompressed
+        // exercises the sliding-window compaction path without regression.
+        let mut small_idat_png = Vec::new();
+        small_idat_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        push_chunk(&mut small_idat_png, b"IHDR", &big_exif_ihdr);
+        for chunk in big_exif_idat.chunks(64) {
+            push_chunk(&mut small_idat_png, b"IDAT", chunk);
+        }
+        push_chunk(&mut small_idat_png, b"IEND", &[]);
+        assert_eq!(
+            validate_encoded_image(&small_idat_png),
+            Some(DecodedImageDimensions {
+                width: 256,
+                height: 100,
+            })
+        );
+        let decoded_small_idat =
+            decode_image_rgba(&small_idat_png).expect("small-IDAT PNG decodes");
+        assert_eq!((decoded_small_idat.width, decoded_small_idat.height), (256, 100));
     }
 
     fn test_png_crc32(bytes: &[u8]) -> u32 {
