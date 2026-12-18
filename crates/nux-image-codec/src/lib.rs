@@ -822,6 +822,7 @@ fn verify_png_idat_zlib_and_checksums(data: &[u8], max_uncompressed_bytes: usize
     let mut options = png::DecodeOptions::default();
     options.set_ignore_adler32(false);
     options.set_ignore_crc(false);
+    options.set_skip_ancillary_crc_failures(false);
     let mut decoder = png::StreamingDecoder::new_with_options(options);
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
@@ -831,6 +832,7 @@ fn verify_png_idat_zlib_and_checksums(data: &[u8], max_uncompressed_bytes: usize
     let mut region = png::UnfilterRegion::default();
     let mut remaining = data;
     let mut total_decompressed = 0usize;
+    let mut zero_progress_steps = 0usize;
     let mut saw_idat_flushed = false;
     let mut saw_iend = false;
     while !remaining.is_empty() {
@@ -861,19 +863,27 @@ fn verify_png_idat_zlib_and_checksums(data: &[u8], max_uncompressed_bytes: usize
         match decoded {
             png::Decoded::ImageData => {}
             png::Decoded::ImageDataFlushed => {
-                if saw_idat_flushed {
-                    return false;
-                }
+                // `StreamingDecoder` emits `ImageDataFlushed` after the initial
+                // `IDAT` sequence and again after each APNG `fdAT` sequence.
                 saw_idat_flushed = true;
             }
+            png::Decoded::BadAncillaryChunk(_) => return false,
             png::Decoded::ChunkComplete(png::chunk::IEND) => {
                 saw_iend = true;
                 break;
             }
             _ => {}
         }
-        if consumed == 0 && produced == 0 && !matches!(decoded, png::Decoded::ImageDataFlushed) {
-            return false;
+        if consumed == 0 && produced == 0 {
+            zero_progress_steps = zero_progress_steps.saturating_add(1);
+            // Zero-length `IDAT` chunks and `ImageDataFlushed` transitions can
+            // validly advance internal decoder state with zero bytes consumed,
+            // followed immediately by a byte-consuming CRC or chunk header step.
+            if zero_progress_steps > 2 {
+                return false;
+            }
+        } else {
+            zero_progress_steps = 0;
         }
         let Some(next) = remaining.get(consumed..) else {
             return false;
@@ -2367,6 +2377,16 @@ mod tests {
                 .write_image_data(&[0, 0, 255, 255, 255, 255, 0, 255])
                 .expect("frame 2");
         }
+        // Intact 2-frame APNG must pass strict admission and runtime decode.
+        assert_eq!(
+            validate_encoded_image(&apng),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 1,
+            })
+        );
+        let decoded_apng = decode_image_rgba(&apng).expect("intact APNG decodes");
+        assert_eq!((decoded_apng.width, decoded_apng.height), (2, 1));
         let second_fctl = apng
             .windows(4)
             .enumerate()
@@ -2433,6 +2453,52 @@ mod tests {
         // Missing/truncated Adler-32 trailer right after the last pixel byte must fail admission.
         let missing_adler_png = build_split_idat_png(&[zlib_body]);
         assert_eq!(validate_encoded_image(&missing_adler_png), None);
+
+        // Zero-length IDAT chunks before and after valid IDAT data are legal PNG and must pass.
+        let empty_idat_wrapped = build_split_idat_png(&[&[], one_idat_payload, &[]]);
+        assert_eq!(
+            validate_encoded_image(&empty_idat_wrapped),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 1,
+            })
+        );
+        let decoded_empty_idat =
+            decode_image_rgba(&empty_idat_wrapped).expect("zero-length IDAT PNG decodes");
+        assert_eq!((decoded_empty_idat.width, decoded_empty_idat.height), (2, 1));
+
+        // Ancillary chunk (`tRNS`) with corrupted CRC must be rejected by strict admission.
+        let mut bad_trns_crc_png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bad_trns_crc_png, 2, 1);
+            encoder.set_color(png::ColorType::Indexed);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_palette(vec![200, 100, 50, 10, 20, 30]);
+            encoder.set_trns(vec![0, 255]);
+            encoder
+                .write_header()
+                .expect("indexed tRNS header")
+                .write_image_data(&[0, 1])
+                .expect("indexed tRNS data");
+        }
+        assert_eq!(
+            validate_encoded_image(&bad_trns_crc_png),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 1,
+            })
+        );
+        let trns_type = bad_trns_crc_png
+            .windows(4)
+            .position(|window| window == b"tRNS")
+            .expect("tRNS chunk");
+        let trns_len = u32::from_be_bytes(
+            bad_trns_crc_png[trns_type - 4..trns_type]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        bad_trns_crc_png[trns_type + 4 + trns_len] ^= 0x01; // corrupt tRNS CRC
+        assert_eq!(validate_encoded_image(&bad_trns_crc_png), None);
 
         // 12. Animated WebP `ANMF` whose `ALPH` chunk is followed by a non-`VP8 ` chunk
         //     wrapping an oversized VP8 payload must be rejected by inner-frame verification
