@@ -2520,9 +2520,6 @@ fn collect_app_only_dynamic_style_entries(
     bindings: &[BindingId],
     ctx: &mut EmitCtx,
 ) -> Vec<String> {
-    if !idx.app_profile {
-        return Vec::new();
-    }
     collect_dynamic_style_entries_filtered(tables, idx, objects, bindings, true, ctx)
 }
 
@@ -2610,13 +2607,15 @@ fn collect_dynamic_style_entries_filtered(
                     js_string(key)
                 ));
             }
-            "backdrop-blur" if app_profile => {
+            "filter" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
-                let blur_fn = format!(
-                    "() => {{ const _b = Number({expr}); return _b > 0 ? \"blur(\" + _b + \"px)\" : \"none\"; }}"
-                );
-                style_entries.push(format!("\"backdrop-filter\": {blur_fn}"));
-                style_entries.push(format!("\"-webkit-backdrop-filter\": {blur_fn}"));
+                style_entries.push(format!("filter: () => String({expr})"));
+            }
+            "backdrop-filter" => {
+                let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
+                let bf_fn = format!("() => String({expr})");
+                style_entries.push(format!("\"backdrop-filter\": {bf_fn}"));
+                style_entries.push(format!("\"-webkit-backdrop-filter\": {bf_fn}"));
             }
             "hover-background-color" if app_profile => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);

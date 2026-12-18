@@ -1069,6 +1069,18 @@ impl Walk<'_> {
                     self.found.push(format!("{at}: a shadow its reader does not read: {texts:?}"));
                 }
             }
+            Shown::Filter(texts) => {
+                let sides = [texts.light.as_str(), texts.dark.as_deref().unwrap_or(&texts.light)];
+                if sides.iter().any(|text| primer_plan::property::filter::part(text, primer_plan::property::FilterPart::Blur).is_none()) {
+                    self.found.push(format!("{at}: a filter its reader does not read: {texts:?}"));
+                }
+            }
+            Shown::BackdropFilter(texts) => {
+                let sides = [texts.light.as_str(), texts.dark.as_deref().unwrap_or(&texts.light)];
+                if sides.iter().any(|text| primer_plan::property::filter::part(text, primer_plan::property::FilterPart::BackdropBlur).is_none()) {
+                    self.found.push(format!("{at}: a backdrop-filter its reader does not read: {texts:?}"));
+                }
+            }
             Shown::Keyword(word) => {
                 if word.is_empty() {
                     self.found.push(format!("{at}: an empty word"));

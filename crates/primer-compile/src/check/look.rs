@@ -1274,6 +1274,29 @@ impl<'a> Checker<'a> {
         if takes == Takes::Transition {
             return self.transition(file, value);
         }
+        if matches!(takes, Takes::Filter | Takes::BackdropFilter) {
+            if let syn::ExprKind::Text(text) = &value.kind {
+                return self.look_text(file, property, takes, text, TextAt::Written { quoted: value.span });
+            }
+            if let Within::Tag(component) = within
+                && self.literal_choice(component, value)
+            {
+                let mut cx = self.cx(Site::Component(component));
+                return self.look_choice(file, &mut cx, component, property, takes, value);
+            }
+            if let Within::Tag(_) = within
+                && !matches!(
+                    &value.kind,
+                    syn::ExprKind::None | syn::ExprKind::Number(_) | syn::ExprKind::Percent(_) | syn::ExprKind::Color(_) | syn::ExprKind::Negative(_)
+                )
+                && !matches!(&value.kind, syn::ExprKind::Name(word) if self.unread_word(within, word))
+            {
+                self.wrong_value(file, property, takes, value.span, "a value worked out as the view runs");
+                return None;
+            }
+            self.filter_unquoted(file, property, value);
+            return None;
+        }
         // A shadow is written out in quotes, or chosen between quoted shadows
         // on a tag.
         if takes == Takes::Shadow {
@@ -1328,7 +1351,19 @@ impl<'a> Checker<'a> {
                 // On a property that takes a number, a word another file
                 // declares or spelled near a name in reach is read as that
                 // name meant.
-                let numbered = !matches!(takes, Takes::Keyword(_) | Takes::BorderStyles | Takes::Color | Takes::BorderColors | Takes::TextStyle | Takes::Family | Takes::Gradient | Takes::Shadow);
+                let numbered = !matches!(
+                    takes,
+                    Takes::Keyword(_)
+                        | Takes::BorderStyles
+                        | Takes::Color
+                        | Takes::BorderColors
+                        | Takes::TextStyle
+                        | Takes::Family
+                        | Takes::Gradient
+                        | Takes::Shadow
+                        | Takes::Filter
+                        | Takes::BackdropFilter
+                );
                 if self.unread_word(within, word) {
                     let meant = match within {
                         Within::Tag(component) if numbered => self.meant_a_name(component, takes, word),
@@ -1892,6 +1927,12 @@ impl<'a> Checker<'a> {
         }
         if takes == Takes::Shadow {
             return self.shadow(file, text, at);
+        }
+        if takes == Takes::Filter {
+            return self.filter(file, text, at);
+        }
+        if takes == Takes::BackdropFilter {
+            return self.backdrop_filter(file, text, at);
         }
         if property == words::BORDER_RADIUS && has_elliptical_slash(text) {
             let message = format!(
@@ -3309,6 +3350,8 @@ fn what(takes: Takes) -> String {
         Takes::Gradient => format!("one `{}(..)` or `{}(..)` in quotes, such as `{q}linear-gradient(90deg, #ff8a00, #e52e71){q}`", primer_plan::property::gradient::LINEAR, primer_plan::property::gradient::RADIAL),
         Takes::Transition => format!("each property a change eases, with a duration, a curve and a delay, in quotes, such as `{q}opacity 200ms ease-out{q}`"),
         Takes::Shadow => format!("one outer shadow in quotes, such as `{q}0 4 12 #00000040{q}`, or `{q}none{q}`"),
+        Takes::Filter => format!("CSS filter functions in quotes, such as `{q}blur(8px) brightness(1.05){q}`, or `{q}none{q}`"),
+        Takes::BackdropFilter => format!("CSS backdrop-filter functions in quotes, such as `{q}blur(20px) saturate(180%){q}`, or `{q}none{q}`"),
     }
 }
 
@@ -3339,6 +3382,8 @@ fn example(takes: Takes) -> String {
         Takes::Gradient => format!("{q}linear-gradient(90deg, #ff8a00, #e52e71){q}"),
         Takes::Transition => format!("{q}opacity 200ms ease-out{q}"),
         Takes::Shadow => format!("{q}0 4 12 #00000040{q}"),
+        Takes::Filter => format!("{q}blur(8px) brightness(1.05){q}"),
+        Takes::BackdropFilter => format!("{q}blur(20px) saturate(180%){q}"),
     }
 }
 
@@ -3477,7 +3522,17 @@ fn fits(takes: Takes, number: f64) -> bool {
         Takes::Weight(_) => (words::WEIGHTS.0..=words::WEIGHTS.1).contains(&number),
         // Any number, held to what the scene stores ([`moved`]).
         Takes::Translate | Takes::Scale | Takes::Angle => true,
-        Takes::Color | Takes::BorderColors | Takes::Keyword(_) | Takes::BorderStyles | Takes::Family | Takes::TextStyle | Takes::Gradient | Takes::Transition | Takes::Shadow => false,
+        Takes::Color
+        | Takes::BorderColors
+        | Takes::Keyword(_)
+        | Takes::BorderStyles
+        | Takes::Family
+        | Takes::TextStyle
+        | Takes::Gradient
+        | Takes::Transition
+        | Takes::Shadow
+        | Takes::Filter
+        | Takes::BackdropFilter => false,
     }
 }
 

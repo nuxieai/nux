@@ -673,6 +673,32 @@ fn bake_model3d_pbr_rstb() {
 }
 
 #[test]
+#[ignore = "regenerates third_party/nux/crates/nux-render-api/shaders/css_filter.rstb"]
+fn bake_css_filter_rstb() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let shaders_dir = std::env::var_os("CSS_FILTER_SHADER_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../../../../third_party/nux/crates/nux-render-api/shaders"));
+    let wgsl_path = shaders_dir.join("css_filter.wgsl");
+    let rstb_path = shaders_dir.join("css_filter.rstb");
+    let source = std::fs::read_to_string(&wgsl_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", wgsl_path.display()));
+    let rstb = scripted_resource_compiler::assemble_wgsl_publish_shader_artifact(&source)
+        .expect("css_filter.wgsl must compile cleanly for WebGPU, WebGL2, Metal, and Vulkan");
+    assert_eq!(
+        rstb_variant_targets(&rstb),
+        vec![0, 16, 1, 11, 14, 15, 2, 10, 5, 13],
+        "expected all 4 backends + binding maps + GLSL fixups"
+    );
+    let mut enveloped = Vec::with_capacity(1 + rstb.len());
+    enveloped.push(0u8);
+    enveloped.extend_from_slice(&rstb);
+    std::fs::write(&rstb_path, &enveloped)
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", rstb_path.display()));
+    println!("Wrote {} ({} bytes)", rstb_path.display(), enveloped.len());
+}
+
+#[test]
 fn fragment_only_raw_shader_with_custom_entry_stays_on_raw_path() {
     let raw_frag = r#"
 @fragment

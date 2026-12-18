@@ -6236,3 +6236,52 @@ component Page
     assert_eq!(pressed_bg(false, false, false, "radio_static_disabled"), "#888888");
     assert_eq!(pressed_bg(true, false, false, "radio_static_disabled"), "#cc2211");
 }
+
+#[test]
+fn css_filter_and_backdrop_filter_emit_box_filter_records_transitions_and_refusals() {
+    let page = "\
+component Page
+  props
+    close: action
+
+  state frosted = true
+
+  view
+    column id=\"page\"
+      box id=\"fx\" width=200 height=120 filter=\"blur(8px) brightness(110%) contrast(1.05) saturate(1.2) grayscale(25%) hue-rotate(30deg) sepia(10%) invert(5%) drop-shadow(0 6px 12px #00000040)\" backdrop-filter=\"blur(20px) saturate(180%) brightness(1.05) contrast(95%)\"
+      box id=\"dyn\" width=200 height=120 backdrop-filter=(frosted ? \"blur(16px) saturate(160%)\" : \"none\") transition=\"backdrop-filter 250ms ease\"
+      box id=\"plain\" width=200 height=120 filter=\"none\" backdrop-filter=\"none\"
+";
+    let (plan, names, scene) = compiled(page);
+    let r = Records::of(&scene);
+
+    let fx = r.child(r.named("fx"), "BoxFilterBase");
+    assert_eq!(r.number(fx, "filterBlur"), Some(8.0));
+    assert_eq!(r.number(fx, "filterBrightness"), Some(1.1));
+    assert_eq!(r.number(fx, "filterContrast"), Some(1.05));
+    assert_eq!(r.number(fx, "filterSaturate"), Some(1.2));
+    assert_eq!(r.number(fx, "filterGrayscale"), Some(0.25));
+    assert_eq!(r.number(fx, "filterHueRotate"), Some(30.0));
+    assert_eq!(r.number(fx, "filterSepia"), Some(0.1));
+    assert_eq!(r.number(fx, "filterInvert"), Some(0.05));
+    assert_eq!(r.number(fx, "filterDropShadowOffsetX"), Some(0.0));
+    assert_eq!(r.number(fx, "filterDropShadowOffsetY"), Some(6.0));
+    assert_eq!(r.number(fx, "filterDropShadowBlur"), Some(12.0));
+    assert_eq!(r.get(fx, "filterDropShadowColor"), Some(&D::Color(0x4000_0000)));
+    assert_eq!(r.number(fx, "backdropBlur"), Some(20.0));
+    assert_eq!(r.number(fx, "backdropBrightness"), Some(1.05));
+    assert_eq!(r.number(fx, "backdropContrast"), Some(0.95));
+    assert_eq!(r.number(fx, "backdropSaturate"), Some(1.8));
+
+    // Identity `"none"` filters emit zero BoxFilterBase records.
+    let plain = r.named("plain");
+    assert!(
+        r.children(plain, "BoxFilterBase").is_empty(),
+        "identity filter=\"none\" backdrop-filter=\"none\" must emit zero BoxFilterBase records"
+    );
+
+    // Dynamic backdrop-filter binds all four backdrop FilterPart properties and creates transitions.
+    let bound = written_by_machine(&plan, &names, &scene, "dyn");
+    let bf_bound = bound.iter().find(|(k, _)| k == "backdrop-filter").expect("reactive backdrop-filter binding");
+    assert_eq!(bf_bound.1.len(), 4);
+}

@@ -78,6 +78,8 @@ pub const LOOK_INITIAL: &[(&str, &str)] = &[
     ("background-color", "#00000000"),
     (BACKGROUND_IMAGE, NONE),
     (BOX_SHADOW, NONE),
+    (FILTER, NONE),
+    (BACKDROP_FILTER, NONE),
     (BORDER_RADIUS, "0"),
     ("border-top-left-radius", "0"),
     ("border-top-right-radius", "0"),
@@ -351,6 +353,8 @@ pub const KEYABLE_PROPERTIES: &[KeyableProperty] = &[
     KeyableProperty { name: "border-bottom-left-radius", kind: KeyableValueKind::Length },
     KeyableProperty { name: "background-color", kind: KeyableValueKind::Color },
     KeyableProperty { name: BOX_SHADOW, kind: KeyableValueKind::Word },
+    KeyableProperty { name: FILTER, kind: KeyableValueKind::Word },
+    KeyableProperty { name: BACKDROP_FILTER, kind: KeyableValueKind::Word },
     KeyableProperty { name: "border-color", kind: KeyableValueKind::Color },
     KeyableProperty { name: "border-top-color", kind: KeyableValueKind::Color },
     KeyableProperty { name: "border-right-color", kind: KeyableValueKind::Color },
@@ -523,6 +527,12 @@ pub enum Takes {
     /// `box-shadow`: one outer shadow (two to four lengths and a color) or
     /// `none`, in quotes.
     Shadow,
+    /// `filter`: CSS element filter chain (`blur`, `drop-shadow`, color matrices)
+    /// or `none`, in quotes.
+    Filter,
+    /// `backdrop-filter`: CSS backdrop filter chain (`blur`, `saturate`,
+    /// `brightness`, `contrast`) or `none`, in quotes.
+    BackdropFilter,
 }
 
 /// Whether a property's lengths go below 0, as CSS has it: a margin

@@ -826,6 +826,10 @@ fn write_value_kind(w: &mut W, kind: ValueKind) {
             w.u8(k::SHADOW);
             w.u8(codes::shadow_part(part));
         }
+        ValueKind::Filter(part) => {
+            w.u8(k::FILTER);
+            w.u8(codes::filter_part(part));
+        }
         ValueKind::ImageAsset => w.u8(k::IMAGE_ASSET),
         ValueKind::VideoAsset => w.u8(k::VIDEO_ASSET),
         ValueKind::PlaybackRate => w.u8(k::PLAYBACK_RATE),
@@ -865,6 +869,7 @@ fn read_value_kind(r: &mut R<'_>) -> Result<ValueKind, BytesError> {
         k::FRACTION => ValueKind::Fraction,
         k::GRADIENT_STOP => ValueKind::GradientStop { stop: r.u32()?, after: r.flag()? },
         k::SHADOW => ValueKind::Shadow(codes::shadow_part_of(r.u8()?)?),
+        k::FILTER => ValueKind::Filter(codes::filter_part_of(r.u8()?)?),
         k::IMAGE_ASSET => ValueKind::ImageAsset,
         k::VIDEO_ASSET => ValueKind::VideoAsset,
         k::PLAYBACK_RATE => ValueKind::PlaybackRate,

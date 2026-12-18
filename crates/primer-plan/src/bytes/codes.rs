@@ -15,7 +15,7 @@
 
 use super::{BytesError, TagTable};
 use crate::flow::{ArmRoute, EntrySurface, Presentation, RegionKind, RouteSurface, When};
-use crate::property::{Keywords, ShadowPart};
+use crate::property::{FilterPart, Keywords, ShadowPart};
 use crate::tables::{Format, Home, Mode, PlanKind, Place};
 
 /// The error for a number `table` has no case for.
@@ -236,6 +236,50 @@ pub(super) fn shadow_part_of(number: u8) -> Result<ShadowPart, BytesError> {
     }
 }
 
+/// One part of a CSS `filter` or `backdrop-filter` (`BoxFilter` `61006`).
+pub(super) fn filter_part(part: FilterPart) -> u8 {
+    match part {
+        FilterPart::Blur => 1,
+        FilterPart::Brightness => 2,
+        FilterPart::Contrast => 3,
+        FilterPart::Saturate => 4,
+        FilterPart::Grayscale => 5,
+        FilterPart::HueRotate => 6,
+        FilterPart::Sepia => 7,
+        FilterPart::Invert => 8,
+        FilterPart::DropShadowOffsetX => 9,
+        FilterPart::DropShadowOffsetY => 10,
+        FilterPart::DropShadowBlur => 11,
+        FilterPart::DropShadowColor => 12,
+        FilterPart::BackdropBlur => 13,
+        FilterPart::BackdropBrightness => 14,
+        FilterPart::BackdropContrast => 15,
+        FilterPart::BackdropSaturate => 16,
+    }
+}
+
+pub(super) fn filter_part_of(number: u8) -> Result<FilterPart, BytesError> {
+    match number {
+        1 => Ok(FilterPart::Blur),
+        2 => Ok(FilterPart::Brightness),
+        3 => Ok(FilterPart::Contrast),
+        4 => Ok(FilterPart::Saturate),
+        5 => Ok(FilterPart::Grayscale),
+        6 => Ok(FilterPart::HueRotate),
+        7 => Ok(FilterPart::Sepia),
+        8 => Ok(FilterPart::Invert),
+        9 => Ok(FilterPart::DropShadowOffsetX),
+        10 => Ok(FilterPart::DropShadowOffsetY),
+        11 => Ok(FilterPart::DropShadowBlur),
+        12 => Ok(FilterPart::DropShadowColor),
+        13 => Ok(FilterPart::BackdropBlur),
+        14 => Ok(FilterPart::BackdropBrightness),
+        15 => Ok(FilterPart::BackdropContrast),
+        16 => Ok(FilterPart::BackdropSaturate),
+        found => Err(unknown(TagTable::FilterPart, found)),
+    }
+}
+
 /// How a route is presented.
 pub(super) fn presentation(presentation: Presentation) -> u8 {
     // A new case? Give it a number here and below, then see README.md in this folder.
@@ -395,6 +439,7 @@ pub(super) mod value_kind {
     pub(in super::super) const IMAGE_ASSET: u8 = 31;
     pub(in super::super) const VIDEO_ASSET: u8 = 32;
     pub(in super::super) const PLAYBACK_RATE: u8 = 33;
+    pub(in super::super) const FILTER: u8 = 34;
 }
 
 /// The numbers of what an arm gives a prop (`flow.rs`).
@@ -539,5 +584,6 @@ mod tests {
             shadow_part,
             shadow_part_of,
         );
+        both_ways(&FilterPart::ALL, filter_part, filter_part_of);
     }
 }

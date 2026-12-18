@@ -158,6 +158,12 @@ pub(crate) struct Pair<'p> {
     /// copy beneath's and then the upper copy's, when they share one; back
     /// it runs the other way.
     pub(crate) outline: Option<[[f32; 4]; 2]>,
+    /// Static `filter: blur(...)` radii (in points) for `[beneath, upper]`
+    /// when both ends are static and differ; `None` when equal, zero, or bound.
+    pub(crate) filter_blur: Option<[f32; 2]>,
+    /// Static `backdrop-filter: blur(...)` radii (in points) for `[beneath, upper]`
+    /// when both ends are static and differ; `None` when equal, zero, or bound.
+    pub(crate) backdrop_blur: Option<[f32; 2]>,
     /// When the pair is carried ([`carry`]): the use beneath and the upper
     /// use, one living instance flying from one to the other.
     pub(crate) carried: Option<[&'p UseDecl; 2]>,
@@ -190,6 +196,10 @@ struct Named<'p> {
     copy: PairCopy<'p>,
     /// Its four corners in points, when its radius is plain.
     radii: Option<[f32; 4]>,
+    /// Its static `filter` blur radius in points, when plain and unkeyed.
+    filter_blur: Option<f32>,
+    /// Its static `backdrop-filter` blur radius in points, when plain and unkeyed.
+    backdrop_blur: Option<f32>,
     /// A size of 0 written on a text or an icon, and where its 0 is.
     zero: Option<Zero<'p>>,
 }
@@ -290,7 +300,22 @@ pub(crate) fn of_with<'p>(
             _ => None,
         };
         let outline = if both.is_some() { None } else { flight_rules::shared_outline(&low.outline(), &top.outline()) };
-        let pair = Pair { id, lower: SizeMode::of(low.size), upper: SizeMode::of(top.size), holds: flight_rules::holds(&low.copy, &top.copy), outline, carried: both };
+        let blur_pair = |low_b: Option<f32>, top_b: Option<f32>| -> Option<[f32; 2]> {
+            let (low_b, top_b) = (low_b?, top_b?);
+            ((low_b - top_b).abs() > 1e-4 && (low_b > 0.0 || top_b > 0.0)).then_some([low_b, top_b])
+        };
+        let filter_blur = if both.is_some() { None } else { blur_pair(low.filter_blur, top.filter_blur) };
+        let backdrop_blur = if both.is_some() { None } else { blur_pair(low.backdrop_blur, top.backdrop_blur) };
+        let pair = Pair {
+            id,
+            lower: SizeMode::of(low.size),
+            upper: SizeMode::of(top.size),
+            holds: flight_rules::holds(&low.copy, &top.copy),
+            outline,
+            filter_blur,
+            backdrop_blur,
+            carried: both,
+        };
         steps.entry((*upper, *beneath)).or_default().push(pair);
         flying.entry(*upper).or_default().insert(id);
         flying.entry(*beneath).or_default().insert(id);
@@ -458,6 +483,46 @@ fn use_radii<'p>(
     }
 }
 
+/// The static `(filter_blur, backdrop_blur)` radii for a component use:
+/// an unplaced `NestedArtboard` host keeps `(Some(0.0), Some(0.0))`; a
+/// placed use walks single-use wrappers to the single root element.
+fn use_blurs<'p>(
+    meter: &Meter,
+    program: &'p Checked,
+    mut owner: ComponentId,
+    mut used: &'p UseDecl,
+    use_placed: &impl Fn(ComponentId, &UseDecl) -> bool,
+) -> (Option<f32>, Option<f32>) {
+    let mut visited: Vec<ComponentId> = Vec::new();
+    loop {
+        if !meter.charge(visited.len().saturating_add(1)) {
+            return (None, None);
+        }
+        if !use_placed(owner, used) {
+            return (Some(0.0), Some(0.0));
+        }
+        let current = used.component;
+        if visited.contains(&current) {
+            return (None, None);
+        }
+        visited.push(current);
+        let Some(decl) = program.components.get(current.0) else {
+            return (None, None);
+        };
+        let [only] = decl.view.as_slice() else {
+            return (None, None);
+        };
+        match only {
+            ViewNode::Element(element) => return blurs(meter, program, element),
+            ViewNode::Use(inner) => {
+                owner = current;
+                used = inner;
+            }
+            ViewNode::If { .. } | ViewNode::Match { .. } | ViewNode::For(_) | ViewNode::Children { .. } => return (None, None),
+        }
+    }
+}
+
 /// A use, as a pair reads it: an opaque placement of its component, laid
 /// out as it flies, carrying the plain corner radii of its single root
 /// element when placed (or `[0.0; 4]` when unplaced as a `NestedArtboard`).
@@ -472,7 +537,8 @@ fn use_named<'p>(
 ) -> Named<'p> {
     let copy = PairCopy { opacity: None, opacity_bound: false, kind: CopyKind::Placement { opaque: true } };
     let radii = use_radii(meter, program, owner, used, use_placed);
-    Named { id, thing: Thing::Use(used), parent, flies: true, size: SizeKind::Other, copy, radii, zero: None }
+    let (filter_blur, backdrop_blur) = use_blurs(meter, program, owner, used, use_placed);
+    Named { id, thing: Thing::Use(used), parent, flies: true, size: SizeKind::Other, copy, radii, filter_blur, backdrop_blur, zero: None }
 }
 
 /// An element, as a pair reads it.
@@ -488,8 +554,9 @@ fn element_named<'p>(meter: &Meter, program: &'p Checked, element: &'p ElementDe
     };
     // A Nux look has no `opacity`: every element is at full strength.
     let radii = radii(meter, element);
+    let (filter_blur, backdrop_blur) = blurs(meter, program, element);
     let zero = if size == SizeKind::Other { None } else { zero_size(meter, element) };
-    Named { id, thing: Thing::Element(element), parent, flies, size, copy: PairCopy { opacity: None, opacity_bound: false, kind }, radii, zero }
+    Named { id, thing: Thing::Element(element), parent, flies, size, copy: PairCopy { opacity: None, opacity_bound: false, kind }, radii, filter_blur, backdrop_blur, zero }
 }
 
 /// The sizes a box that scales cannot have at 0: its own four, and the
@@ -613,6 +680,45 @@ fn radii(meter: &Meter, element: &ElementDecl) -> Option<[f32; 4]> {
         *slot = plain_points(attribute)?;
     }
     Some(out)
+}
+
+/// An element's static `(filter_blur, backdrop_blur)` radii in points:
+/// `Some(0.0)` when unwritten or `"none"`, `None` when animated or bound.
+fn blurs(meter: &Meter, program: &Checked, element: &ElementDecl) -> (Option<f32>, Option<f32>) {
+    let read_blur = |name: &str, backdrop: bool| -> Option<f32> {
+        if super::look::has(meter, element, &program.keyframes, name).keyed {
+            return None;
+        }
+        let Some(given) = meter.each(&element.attributes).filter(|attribute| attribute.name.text == name).last() else {
+            return Some(0.0);
+        };
+        plain(element, given, |value| match value {
+            Shown::Unset => Some(0.0),
+            Shown::Keyword(word) if word == "none" => Some(0.0),
+            Shown::Filter(colors) if !backdrop => {
+                let light = primer_plan::property::filter::read_filter(&colors.light, |_, _| Ok::<(), ()>(())).ok()?.blur as f32;
+                if let Some(dark) = colors.dark.as_deref() {
+                    let dark_blur = primer_plan::property::filter::read_filter(dark, |_, _| Ok::<(), ()>(())).ok()?.blur as f32;
+                    if (light - dark_blur).abs() > 1e-4 {
+                        return None;
+                    }
+                }
+                Some(light)
+            }
+            Shown::BackdropFilter(colors) if backdrop => {
+                let light = primer_plan::property::filter::read_backdrop_filter::<()>(&colors.light).ok()?.blur as f32;
+                if let Some(dark) = colors.dark.as_deref() {
+                    let dark_blur = primer_plan::property::filter::read_backdrop_filter::<()>(dark).ok()?.blur as f32;
+                    if (light - dark_blur).abs() > 1e-4 {
+                        return None;
+                    }
+                }
+                Some(light)
+            }
+            _ => None,
+        })
+    };
+    (read_blur(words::FILTER, false), read_blur(words::BACKDROP_FILTER, true))
 }
 
 /// Whether a text's words are written out in the view, so it shows words
@@ -761,5 +867,60 @@ mod tests {
         assert!(!holds_for_theme_bg("glass = #FBF6EC80", "\"glass\"", false, false));
         assert!(holds_for_theme_bg("paper = \"light-dark(#FBF6EC, #1E1A16)\"", "\"paper\"", false, false));
         assert!(!holds_for_theme_bg("paper = \"light-dark(#FBF6EC, #1E1A1680)\"", "\"paper\"", false, false));
+    }
+
+    #[test]
+    fn shared_element_blur_tracks_populate_when_static_blurs_differ() {
+        let src = "\
+event client opened()
+
+routes nav
+  first \"/first\"
+  second \"/second\"
+
+component Start
+  on opened
+    begin
+  action begin
+    nav = push(nav, path(\"first\"))
+  action go
+    nav = push(nav, path(\"second\"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"first\"
+        First(next=go)  presentation=\"cover\"
+      if e.name == \"second\"
+        Second  presentation=\"move\"
+
+component First
+  props
+    next: action
+  view
+    column width=\"100%\" height=\"100%\"
+      box id=\"glass\" width=200 height=120 filter=\"blur(2px)\" backdrop-filter=\"blur(8px) saturate(1.4)\"
+      box id=\"same\" width=100 height=100 filter=\"blur(4px)\"
+      button id=\"go\" press=next
+        text \"Open\"
+
+component Second
+  view
+    column width=\"100%\" height=\"100%\"
+      box id=\"glass\" width=300 height=200 filter=\"none\" backdrop-filter=\"blur(20px)\"
+      box id=\"same\" width=120 height=120 filter=\"blur(4px)\"
+";
+        let checked = crate::check_in(&[("main.pr", src)], &[], &[], "main")
+            .unwrap_or_else(|e| panic!("program failed to check: {e:#?}"));
+        let meter = Meter::new(u64::MAX);
+        let moves = super::of_with(&checked, &meter, |_, _| true);
+        let first_id = checked.components.iter().position(|c| c.name.text == "First").map(crate::checked::ComponentId).expect("First");
+        let second_id = checked.components.iter().position(|c| c.name.text == "Second").map(crate::checked::ComponentId).expect("Second");
+        let upper = moves.upper.iter().find(|u| u.component == second_id).expect("Second upper");
+        let over = upper.steps.iter().find(|s| s.beneath == first_id).expect("Second over First");
+        let glass = over.pairs.iter().find(|p| p.id == "glass").expect("glass pair");
+        assert_eq!(glass.filter_blur, Some([2.0, 0.0]));
+        assert_eq!(glass.backdrop_blur, Some([8.0, 20.0]));
+        let same = over.pairs.iter().find(|p| p.id == "same").expect("same pair");
+        assert_eq!(same.filter_blur, None);
+        assert_eq!(same.backdrop_blur, None);
     }
 }

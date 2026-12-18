@@ -8,12 +8,14 @@
 use crate::Value;
 
 pub mod app_keys;
+pub mod filter;
 pub mod gradient;
 pub mod look;
 pub mod semantics;
 pub mod shadow;
 pub mod words;
 
+pub use filter::FilterPart;
 pub use shadow::ShadowPart;
 
 /// The kind of value a property holds, as the engine's setters take it,
@@ -97,6 +99,9 @@ pub enum ValueKind {
     /// One part of a `box-shadow` under a box, read from the shadow text
     /// ([`shadow::read`]).
     Shadow(ShadowPart),
+    /// One part of a CSS `filter` or `backdrop-filter` (`BoxFilter` `61006`),
+    /// read from canonical CSS filter text ([`filter::part`]).
+    Filter(FilterPart),
     /// A runtime image asset name bound directly to `Image.assetId` (or
     /// `Video.posterAssetId`) on the command route: the text value itself
     /// becomes `CommandValue::Asset(name)` (including `""` to clear).
@@ -173,7 +178,21 @@ impl ValueKind {
     /// `normal` is a number below 0.
     pub fn range(self) -> (Option<f64>, Option<f64>) {
         match self {
-            ValueKind::Size | ValueKind::Share | ValueKind::Shadow(ShadowPart::Blur) => (Some(0.0), None),
+            ValueKind::Size
+            | ValueKind::Share
+            | ValueKind::Shadow(ShadowPart::Blur)
+            | ValueKind::Filter(
+                FilterPart::Brightness
+                | FilterPart::Contrast
+                | FilterPart::Saturate
+                | FilterPart::BackdropBrightness
+                | FilterPart::BackdropContrast
+                | FilterPart::BackdropSaturate,
+            ) => (Some(0.0), None),
+            ValueKind::Filter(FilterPart::Blur | FilterPart::DropShadowBlur | FilterPart::BackdropBlur) => {
+                (Some(0.0), Some(filter::MAX_BLUR_PT))
+            }
+            ValueKind::Filter(FilterPart::Grayscale | FilterPart::Sepia | FilterPart::Invert) => (Some(0.0), Some(1.0)),
             ValueKind::Points(measure) | ValueKind::Percent(measure) if measure.floor => (Some(0.0), None),
             ValueKind::Fraction => (Some(0.0), Some(1.0)),
             ValueKind::PlaybackRate => (Some(look::PLAYBACK_RATE_MIN), Some(look::PLAYBACK_RATE_MAX)),
@@ -240,6 +259,7 @@ impl ValueKind {
                 Some(Written::Color(gradient::stop_color(&gradient::drawn_from(text)?, stop, after)?))
             }
             (ValueKind::Shadow(part), Value::Text(text)) => shadow::part(text, part),
+            (ValueKind::Filter(part), Value::Text(text)) => filter::part(text, part),
             _ => None,
         }
     }

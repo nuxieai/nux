@@ -218,6 +218,8 @@ pub enum Reduced {
 pub const EASED: &[(&str, Reduced)] = &[
     ("opacity", Reduced::Eases),
     ("background-color", Reduced::Eases),
+    (FILTER, Reduced::Eases),
+    (BACKDROP_FILTER, Reduced::Eases),
     ("border-color", Reduced::Eases),
     ("border-top-color", Reduced::Eases),
     ("border-right-color", Reduced::Eases),
@@ -301,7 +303,7 @@ pub const KEYED: &[&str] = &[
     "opacity", "padding-top", "padding-right", "padding-bottom", "padding-left", "margin-top", "margin-right", "margin-bottom", "margin-left", "gap",
     "flex-grow", "flex-shrink", "border-width", "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
     BORDER_RADIUS, "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
-    "background-color", BOX_SHADOW, "border-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color", TRANSLATE, ROTATE, SCALE,
+    "background-color", BOX_SHADOW, FILTER, BACKDROP_FILTER, "border-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color", TRANSLATE, ROTATE, SCALE,
     FONT_SIZE, "letter-spacing", TEXT_DECORATION, "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "trim-start", "trim-end", "trim-offset", VISIBILITY, PATH_DATA,
 ];
 

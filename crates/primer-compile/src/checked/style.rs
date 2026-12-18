@@ -102,7 +102,12 @@ impl Shown {
     pub fn environed<'s>(&'s self, tokens: &'s [TokenDecl]) -> Option<Environed<'s>> {
         match self {
             // A gradient's or shadow's text in light and in dark, chosen as a color is.
-            Shown::Color(colors) | Shown::Gradient(colors) | Shown::Shadow(colors) | Shown::InsetShadow(colors) => Some(Environed::Color(colors)),
+            Shown::Color(colors)
+            | Shown::Gradient(colors)
+            | Shown::Shadow(colors)
+            | Shown::InsetShadow(colors)
+            | Shown::Filter(colors)
+            | Shown::BackdropFilter(colors) => Some(Environed::Color(colors)),
             Shown::Token(token) => tokens.get(token.0).map(|token| Environed::Color(&token.colors)),
             Shown::Length(tree) => Some(Environed::Length(&**tree)),
             _ => None,
@@ -445,6 +450,11 @@ pub enum Shown {
     /// `shadow::text` geometry/color without changing `primer-plan`'s outer
     /// shadow parser for `profile = "experience"`.
     InsetShadow(Colors),
+    /// A CSS element `filter:` chain in canonical CSS text (once for light and
+    /// once for dark when a `drop-shadow(...)` color differs by scheme).
+    Filter(Colors),
+    /// A CSS `backdrop-filter:` chain in canonical CSS text.
+    BackdropFilter(Colors),
     /// A length that reads the safe area or the person's text size:
     /// `env(safe-area-inset-top)`, `1.5rem`, or a `calc()` over one. The
     /// machine works it out as the view runs and writes it as a number.

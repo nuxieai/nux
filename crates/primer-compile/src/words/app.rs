@@ -51,7 +51,6 @@ pub(crate) const APP_LOOK: &[(&str, Takes)] = &[
     ("overflow-y", Takes::Keyword(OVERFLOW_AXIS_WORDS)),
     ("font-variant-numeric", Takes::Keyword(FONT_VARIANT_NUMERIC_WORDS)),
     ("cursor", Takes::Keyword(CURSOR_WORDS)),
-    ("backdrop-blur", Takes::Points(Sign::AtLeastZero)),
 ];
 
 /// What an app-profile-only style property takes, if `name` is one.

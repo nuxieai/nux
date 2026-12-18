@@ -514,8 +514,10 @@ pub use write::Writer;
 /// and `StackRouteRow.moveend`; version 30 folds scene metadata (`hearings`,
 /// `assets`, and per-component `transitions`) into `plan.bin` and removes
 /// `views.bin` (UNIV-8605); version 31 adds `StackRouteRow.surface`
-/// (`RouteSurface`) and `EntryRow.entry_surface` (`EntrySurface`) (UNIV-8755).
-pub const PLAN_FORMAT_VERSION: u16 = 31;
+/// (`RouteSurface`) and `EntryRow.entry_surface` (`EntrySurface`) (UNIV-8755);
+/// version 32 adds `ValueKind::Filter(FilterPart)` (tag 34) for CSS `filter`
+/// and `backdrop-filter` (`BoxFilter` `61006`).
+pub const PLAN_FORMAT_VERSION: u16 = 32;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";
@@ -588,6 +590,7 @@ pub enum TagTable {
     ValueKind,
     Keywords,
     ShadowPart,
+    FilterPart,
     ArmPropFill,
     Does,
     Fill,
