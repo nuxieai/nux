@@ -34,9 +34,10 @@ resolved explicitly.
 - BoxShadow: type 61003; property 61096.
 - LiveStep: type 62001; properties 62006–62008 and 62030.
 - LiveStepUnit: type 62002; properties 62009–62012, 62026 and 62029.
-- LiveFlight: type 62003; properties 62031–62047.
+- LiveFlight: type 62003; properties 62031–62049.
 - BoxPaint: type 61004; properties 61097–61098 and 61101–61102.
 - TextStyleCssText: type 61005; properties 61104–61105.
+- BoxFilter: type 61006; properties 61120–61135.
 - ShaderDrawable: type 63000; properties 63000–63009.
 - ShaderEffect: type 63001; properties 63010–63018.
 - ShaderPaint: type 63002; properties 63020–63023.

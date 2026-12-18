@@ -157,6 +157,26 @@
       "initialValue": "0",
       "animates": true,
       "keyable": true
+    },
+    "filterBlur": {
+      "type": "double",
+      "key": {
+        "int": 62048
+      },
+      "initialValue": "-1",
+      "animates": true,
+      "keyable": true,
+      "description": "Interpolated element filter blur radius in points during flight (-1 = unset)."
+    },
+    "backdropBlur": {
+      "type": "double",
+      "key": {
+        "int": 62049
+      },
+      "initialValue": "-1",
+      "animates": true,
+      "keyable": true,
+      "description": "Interpolated backdrop-filter blur radius in points during flight (-1 = unset)."
     }
   }
 }

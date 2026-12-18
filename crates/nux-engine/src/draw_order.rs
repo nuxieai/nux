@@ -17,10 +17,11 @@ use nux_render_api::{
     RenderCanvasHandle, RenderPaint, RenderPaintStyle, RenderPath, Renderer,
 };
 
+use crate::filter::FilterTable;
 use crate::flight::{FlightTable, LiftedSurfaceFlight};
 use crate::id::{
-    BoxId, FastMap, ImageId, Model3dId, NodeIdx, PaintId, Scene3dId, ScriptId, ShaderId, ShapeId,
-    StackingCtxId, TextId, TextInputId, TextStyleId, VideoId,
+    BoxId, FastMap, FilterId, ImageId, Model3dId, NodeIdx, PaintId, Scene3dId, ScriptId, ShaderId,
+    ShapeId, StackingCtxId, TextId, TextInputId, TextStyleId, VideoId,
 };
 use crate::input::InputTable;
 use crate::layout::LayoutTable;
@@ -89,10 +90,14 @@ pub enum DrawOp {
     PushShaderEffect { node: NodeIdx, shader_id: ShaderId },
     /// End a `ShaderEffect` subtree capture and composite through `shader_id`.
     PopShaderEffect { node: NodeIdx, shader_id: ShaderId },
-    /// Begin an isolated offscreen group capture around `node` (CSS group opacity / filters).
+    /// Begin an isolated offscreen group capture around `node` (CSS group opacity).
     PushIsolation { node: NodeIdx },
     /// End an isolated offscreen group capture and composite once onto the parent target.
     PopIsolation { node: NodeIdx },
+    /// Begin a CSS element `filter:` capture around `node`.
+    PushFilter { node: NodeIdx, filter_id: FilterId },
+    /// End a CSS element `filter:` capture, execute `FilterGpuCache`, and composite onto parent.
+    PopFilter { node: NodeIdx, filter_id: FilterId },
     /// Draw a native `<model3d>` PBR model (`Model3dId` + owning `NodeIdx`).
     Model3d { node: NodeIdx, model_id: Model3dId },
     /// Draw a procedural `<scene3d>` Luau 3D scene (`Scene3dId` + owning `NodeIdx`).
@@ -146,6 +151,7 @@ pub struct DrawStats {
     pub shaders_drawn: usize,
     pub shader_effects_applied: usize,
     pub isolations_applied: usize,
+    pub filters_applied: usize,
     pub models_drawn: usize,
     pub scene3d_drawn: usize,
     pub clips_pushed: usize,
@@ -203,6 +209,7 @@ impl LiftedFlightPlan {
         layout: &LayoutTable,
         flights: &FlightTable,
         shaders: &ShaderTable,
+        filters: &FilterTable,
         owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
         clips: &[ClipEntry],
         ctxs: &[StackingCtx],
@@ -261,7 +268,8 @@ impl LiftedFlightPlan {
                 let ur_safe = tree.is_idx_alive(ur)
                     && !has_asleep_or_collapsed_chain(tree, ur)
                     && !flights.is_surface_lifted(ur)
-                    && collect_direct_shader_effects(tree, shaders, ur).is_empty();
+                    && collect_direct_shader_effects(tree, shaders, ur).is_empty()
+                    && filters.active_element_filter_for(ur, tree, None).is_none();
                 if !ur_safe {
                     end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
                 } else if is_ancestor_or_eq(tree, ur, f.anchor) {
@@ -269,7 +277,7 @@ impl LiftedFlightPlan {
                         end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
                     } else {
                         let host = highest_hoist_ancestor(
-                            tree, transforms, flights, shaders, f.anchor, ur,
+                            tree, transforms, flights, shaders, filters, f.anchor, ur,
                         )
                         .unwrap_or(f.anchor);
                         after_buckets.entry(host).or_default().push(entry);
@@ -286,6 +294,7 @@ impl LiftedFlightPlan {
                     transforms,
                     flights,
                     shaders,
+                    filters,
                     f.anchor,
                     NodeIdx::ROOT,
                 )
@@ -529,6 +538,7 @@ fn highest_hoist_ancestor(
     _transforms: &TransformTable,
     flights: &FlightTable,
     shaders: &ShaderTable,
+    filters: &FilterTable,
     anchor: NodeIdx,
     stop_at: NodeIdx,
 ) -> Option<NodeIdx> {
@@ -537,6 +547,9 @@ fn highest_hoist_ancestor(
     while cursor.is_some() && cursor != stop_at {
         if flights.is_surface_lifted(cursor)
             || !collect_direct_shader_effects(tree, shaders, cursor).is_empty()
+            || filters
+                .active_element_filter_for(cursor, tree, None)
+                .is_some()
         {
             hoist = Some(cursor);
         }
@@ -1215,6 +1228,7 @@ pub struct DrawOrder {
 enum CaptureKind {
     ShaderEffect(ShaderId),
     Isolation(NodeIdx),
+    Filter { node: NodeIdx, filter_id: FilterId },
 }
 
 struct ActiveOffscreenCapture {
@@ -1668,6 +1682,7 @@ impl DrawOrder {
         layout: &LayoutTable,
         flights: &FlightTable,
         shaders: &ShaderTable,
+        filters: &FilterTable,
     ) -> usize {
         let plan = if flights.has_active_surface_lifts() {
             LiftedFlightPlan::build(
@@ -1676,6 +1691,7 @@ impl DrawOrder {
                 layout,
                 flights,
                 shaders,
+                filters,
                 &self.owner_to_clips,
                 &self.clips,
                 &self.ctxs,
@@ -1884,17 +1900,25 @@ impl DrawOrder {
             // paint OUTSIDE `PushIsolation`..`PopIsolation` so above-list overlays are never
             // faded by their ancestor's opacity group.
             let owner_effects = collect_direct_shader_effects(tree, shaders, owner);
+            let owner_filter = filters.active_element_filter_for(
+                owner,
+                tree,
+                flights.render_override(owner).and_then(|o| o.filter_blur),
+            );
             let has_sandwiched_flight =
                 items.iter().any(|op| matches!(op, DrawOp::LiftedFlight(_)))
                     || (flights.has_active()
                         && subtree_has_hosted_flight(tree, layout, &plan, owner, owner_is_full));
             let owner_isolates_opacity = owner_effects.is_empty()
+                && owner_filter.is_none()
                 && !has_sandwiched_flight
                 && node_has_opacity_isolation(tree, layout, transforms, owner);
             if !owner_effects.is_empty() {
+                let extra_filter = if owner_filter.is_some() { 2 } else { 0 };
                 let mut wrapped = Vec::with_capacity(
                     items.len()
                         + owner_effects.len() * 2
+                        + extra_filter
                         + before_flights.len()
                         + after_flights.len()
                         + end_flights.len()
@@ -1909,7 +1933,19 @@ impl DrawOrder {
                         shader_id,
                     });
                 }
+                if let Some(filter_id) = owner_filter {
+                    wrapped.push(DrawOp::PushFilter {
+                        node: owner,
+                        filter_id,
+                    });
+                }
                 wrapped.extend_from_slice(&items);
+                if let Some(filter_id) = owner_filter {
+                    wrapped.push(DrawOp::PopFilter {
+                        node: owner,
+                        filter_id,
+                    });
+                }
                 if owner != NodeIdx::ROOT {
                     if !owner_is_full {
                         for &(_, _, _, cid) in &self.scratch_above {
@@ -1925,6 +1961,41 @@ impl DrawOrder {
                         node: owner,
                         shader_id,
                     });
+                }
+                for &el in after_flights {
+                    wrapped.push(DrawOp::LiftedFlight(el));
+                }
+                items = wrapped;
+            } else if let Some(filter_id) = owner_filter {
+                let mut wrapped = Vec::with_capacity(
+                    items.len()
+                        + 2
+                        + before_flights.len()
+                        + after_flights.len()
+                        + end_flights.len()
+                        + self.scratch_above.len(),
+                );
+                for &el in before_flights {
+                    wrapped.push(DrawOp::LiftedFlight(el));
+                }
+                wrapped.push(DrawOp::PushFilter {
+                    node: owner,
+                    filter_id,
+                });
+                wrapped.extend_from_slice(&items);
+                wrapped.push(DrawOp::PopFilter {
+                    node: owner,
+                    filter_id,
+                });
+                if owner != NodeIdx::ROOT {
+                    if !owner_is_full {
+                        for &(_, _, _, cid) in &self.scratch_above {
+                            wrapped.push(DrawOp::ChildCtx(cid));
+                        }
+                    }
+                    for &el in end_flights {
+                        wrapped.push(DrawOp::LiftedFlight(el));
+                    }
                 }
                 for &el in after_flights {
                     wrapped.push(DrawOp::LiftedFlight(el));
@@ -2014,10 +2085,11 @@ impl DrawOrder {
         layout: &LayoutTable,
         flights: &FlightTable,
         shaders: &ShaderTable,
+        filters: &FilterTable,
         marker_nodes: &[NodeIdx],
     ) -> Vec<InterleavedDrawOp> {
         self.target_pool.begin_frame();
-        let _ = self.rebuild_dirty(tree, transforms, layout, flights, shaders);
+        let _ = self.rebuild_dirty(tree, transforms, layout, flights, shaders, filters);
         unwind_effect_stack(&mut self.interleaved_effect_stack);
         self.interleaved_clip_stack.clear();
         let plan = if flights.has_active_surface_lifts() {
@@ -2027,6 +2099,7 @@ impl DrawOrder {
                 layout,
                 flights,
                 shaders,
+                filters,
                 &self.owner_to_clips,
                 &self.clips,
                 &self.ctxs,
@@ -2043,6 +2116,7 @@ impl DrawOrder {
             layout,
             flights,
             shaders,
+            filters,
             &plan,
             marker_nodes,
             &marker_ancestors,
@@ -2071,6 +2145,7 @@ impl DrawOrder {
         videos: &VideoTable,
         scripts: &mut ScriptTable,
         shaders: &mut ShaderTable,
+        filters: &mut FilterTable,
         models: &mut Model3dTable,
         scene3d: &mut Scene3dTable,
         input: &InputTable,
@@ -2092,6 +2167,7 @@ impl DrawOrder {
             videos,
             scripts,
             shaders,
+            filters,
             models,
             scene3d,
             input,
@@ -2116,6 +2192,7 @@ impl DrawOrder {
         layout: &LayoutTable,
         flights: &FlightTable,
         shaders: &ShaderTable,
+        filters: &FilterTable,
         plan: &LiftedFlightPlan,
         marker_nodes: &[NodeIdx],
         marker_ancestors: &HashSet<NodeIdx>,
@@ -2174,13 +2251,29 @@ impl DrawOrder {
         } else {
             collect_direct_shader_effects(tree, shaders, owner)
         };
+        let owner_filter = if marker_ancestors.contains(&owner) {
+            None
+        } else {
+            filters.active_element_filter_for(
+                owner,
+                tree,
+                flights.render_override(owner).and_then(|o| o.filter_blur),
+            )
+        };
         let owner_isolates_opacity = owner_effects.is_empty()
+            && owner_filter.is_none()
             && !marker_ancestors.contains(&owner)
             && node_has_opacity_isolation(tree, layout, transforms, owner);
         for &shader_id in owner_effects.iter().rev() {
             out.push(InterleavedDrawOp::Op(DrawOp::PushShaderEffect {
                 node: owner,
                 shader_id,
+            }));
+        }
+        if let Some(filter_id) = owner_filter {
+            out.push(InterleavedDrawOp::Op(DrawOp::PushFilter {
+                node: owner,
+                filter_id,
             }));
         }
         let push_iso_idx = if owner_isolates_opacity {
@@ -2232,6 +2325,7 @@ impl DrawOrder {
                     layout,
                     flights,
                     shaders,
+                    filters,
                     plan,
                     marker_nodes,
                     marker_ancestors,
@@ -2284,6 +2378,7 @@ impl DrawOrder {
                     layout,
                     flights,
                     shaders,
+                    filters,
                     plan,
                     marker_nodes,
                     marker_ancestors,
@@ -2298,6 +2393,7 @@ impl DrawOrder {
             layout,
             flights,
             shaders,
+            filters,
             plan,
             owner,
             ctx_id,
@@ -2320,6 +2416,7 @@ impl DrawOrder {
                         layout,
                         flights,
                         shaders,
+                        filters,
                         plan,
                         marker_nodes,
                         marker_ancestors,
@@ -2333,6 +2430,7 @@ impl DrawOrder {
                         layout,
                         flights,
                         shaders,
+                        filters,
                         plan,
                         node,
                         ctx_id,
@@ -2353,6 +2451,7 @@ impl DrawOrder {
                     layout,
                     flights,
                     shaders,
+                    filters,
                     plan,
                     marker_nodes,
                     marker_ancestors,
@@ -2372,6 +2471,7 @@ impl DrawOrder {
                     layout,
                     flights,
                     shaders,
+                    filters,
                     plan,
                     marker_nodes,
                     marker_ancestors,
@@ -2384,6 +2484,12 @@ impl DrawOrder {
         }
         if pushed_owner_clip {
             out.push(InterleavedDrawOp::Op(DrawOp::PopClip));
+        }
+        if let Some(filter_id) = owner_filter {
+            out.push(InterleavedDrawOp::Op(DrawOp::PopFilter {
+                node: owner,
+                filter_id,
+            }));
         }
         if let Some(pos) = push_iso_idx {
             let has_sandwiched_flight = out.get(pos.saturating_add(1)..).is_some_and(|slice| {
@@ -2409,6 +2515,7 @@ impl DrawOrder {
                     layout,
                     flights,
                     shaders,
+                    filters,
                     plan,
                     marker_nodes,
                     marker_ancestors,
@@ -2425,6 +2532,7 @@ impl DrawOrder {
                         layout,
                         flights,
                         shaders,
+                        filters,
                         plan,
                         marker_nodes,
                         marker_ancestors,
@@ -2458,6 +2566,7 @@ impl DrawOrder {
         layout: &LayoutTable,
         flights: &FlightTable,
         shaders: &ShaderTable,
+        filters: &FilterTable,
         plan: &LiftedFlightPlan,
         child: NodeIdx,
         current_ctx: StackingCtxId,
@@ -2619,6 +2728,7 @@ impl DrawOrder {
                                 layout,
                                 flights,
                                 shaders,
+                                filters,
                                 plan,
                                 marker_nodes,
                                 marker_ancestors,
@@ -2637,6 +2747,7 @@ impl DrawOrder {
                         layout,
                         flights,
                         shaders,
+                        filters,
                         plan,
                         child,
                         current_ctx,
@@ -2658,6 +2769,7 @@ impl DrawOrder {
                                     layout,
                                     flights,
                                     shaders,
+                                    filters,
                                     plan,
                                     marker_nodes,
                                     marker_ancestors,
@@ -2671,6 +2783,7 @@ impl DrawOrder {
                                     layout,
                                     flights,
                                     shaders,
+                                    filters,
                                     plan,
                                     node,
                                     current_ctx,
@@ -2691,6 +2804,7 @@ impl DrawOrder {
                                 layout,
                                 flights,
                                 shaders,
+                                filters,
                                 plan,
                                 marker_nodes,
                                 marker_ancestors,
@@ -2710,6 +2824,7 @@ impl DrawOrder {
                                 layout,
                                 flights,
                                 shaders,
+                                filters,
                                 plan,
                                 marker_nodes,
                                 marker_ancestors,
@@ -2725,6 +2840,7 @@ impl DrawOrder {
                         layout,
                         flights,
                         shaders,
+                        filters,
                         plan,
                         child,
                         current_ctx,
@@ -2746,6 +2862,7 @@ impl DrawOrder {
                                     layout,
                                     flights,
                                     shaders,
+                                    filters,
                                     plan,
                                     marker_nodes,
                                     marker_ancestors,
@@ -2759,6 +2876,7 @@ impl DrawOrder {
                                     layout,
                                     flights,
                                     shaders,
+                                    filters,
                                     plan,
                                     node,
                                     current_ctx,
@@ -2776,6 +2894,7 @@ impl DrawOrder {
                         layout,
                         flights,
                         shaders,
+                        filters,
                         plan,
                         child,
                         current_ctx,
@@ -2821,6 +2940,7 @@ impl DrawOrder {
         layout: &LayoutTable,
         flights: &FlightTable,
         shaders: &ShaderTable,
+        filters: &FilterTable,
         plan: &LiftedFlightPlan,
         node: NodeIdx,
         current_ctx: StackingCtxId,
@@ -2835,6 +2955,7 @@ impl DrawOrder {
             layout,
             flights,
             shaders,
+            filters,
             plan,
             node,
             current_ctx,
@@ -2857,6 +2978,7 @@ impl DrawOrder {
         layout: &LayoutTable,
         flights: &FlightTable,
         shaders: &ShaderTable,
+        filters: &FilterTable,
         plan: &LiftedFlightPlan,
         parent: NodeIdx,
         current_ctx: StackingCtxId,
@@ -2958,6 +3080,7 @@ impl DrawOrder {
                         layout,
                         flights,
                         shaders,
+                        filters,
                         plan,
                         child,
                         current_ctx,
@@ -2989,6 +3112,7 @@ impl DrawOrder {
         videos: &VideoTable,
         scripts: &mut ScriptTable,
         shaders: &mut ShaderTable,
+        filters: &mut FilterTable,
         models: &mut Model3dTable,
         scene3d: &mut Scene3dTable,
         input: &InputTable,
@@ -2997,7 +3121,7 @@ impl DrawOrder {
         factory: &mut dyn Factory,
     ) -> DrawStats {
         self.target_pool.begin_frame();
-        let ctxs_rebuilt = self.rebuild_dirty(tree, transforms, layout, flights, shaders);
+        let ctxs_rebuilt = self.rebuild_dirty(tree, transforms, layout, flights, shaders, filters);
         let mut stats = DrawStats {
             ctxs_rebuilt,
             ..DrawStats::default()
@@ -3015,6 +3139,7 @@ impl DrawOrder {
             videos,
             scripts,
             shaders,
+            filters,
             models,
             scene3d,
             input,
@@ -3042,6 +3167,7 @@ impl DrawOrder {
         videos: &VideoTable,
         scripts: &mut ScriptTable,
         shaders: &mut ShaderTable,
+        filters: &mut FilterTable,
         models: &mut Model3dTable,
         scene3d: &mut Scene3dTable,
         input: &InputTable,
@@ -3064,6 +3190,7 @@ impl DrawOrder {
                 videos,
                 scripts,
                 shaders,
+                filters,
                 models,
                 scene3d,
                 input,
@@ -3091,6 +3218,7 @@ impl DrawOrder {
         videos: &VideoTable,
         scripts: &mut ScriptTable,
         shaders: &mut ShaderTable,
+        filters: &mut FilterTable,
         models: &mut Model3dTable,
         scene3d: &mut Scene3dTable,
         input: &InputTable,
@@ -3125,6 +3253,7 @@ impl DrawOrder {
                 videos,
                 scripts,
                 shaders,
+                filters,
                 models,
                 scene3d,
                 input,
@@ -3212,6 +3341,7 @@ impl DrawOrder {
         videos: &VideoTable,
         scripts: &mut ScriptTable,
         shaders: &mut ShaderTable,
+        filters: &mut FilterTable,
         models: &mut Model3dTable,
         scene3d: &mut Scene3dTable,
         input: &InputTable,
@@ -3470,6 +3600,7 @@ impl DrawOrder {
                         shapes,
                         texts,
                         shaders,
+                        filters,
                         node,
                         owner_is_full,
                     )
@@ -3587,6 +3718,186 @@ impl DrawOrder {
                 }
                 return;
             }
+            DrawOp::PushFilter { node, filter_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+                    return;
+                }
+                let own_opacity = transforms
+                    .opacity
+                    .get(node.as_usize())
+                    .copied()
+                    .unwrap_or(1.0);
+                let flight_override = flights.render_override(node);
+                let flight_override_opacity = flight_override.and_then(|o| o.opacity);
+                let flight_blur = flight_override.and_then(|o| o.filter_blur);
+                let is_fade_outside_escape = tree.kind(node) == NodeKind::Box
+                    && layout.fade_outside(BoxId(tree.payload(node))) >= 2;
+                let world_opacity = transforms.render_opacity(node);
+                let parent_world_opacity = effect_stack
+                    .iter()
+                    .rev()
+                    .find(|c| c.canvas.is_some())
+                    .map_or(1.0, |c| c.world_opacity);
+                let composite_opacity = if let Some(fo) = flight_override_opacity {
+                    if parent_world_opacity > 0.0 {
+                        (fo / parent_world_opacity).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else if is_fade_outside_escape {
+                    if parent_world_opacity > 0.0 {
+                        (own_opacity / parent_world_opacity).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else if parent_world_opacity > 0.0 {
+                    (world_opacity / parent_world_opacity).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mut captured_host = None;
+                let mut captured_canvas = None;
+                let mut captured_renderer = None;
+                let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
+                let mut w = base_w;
+                let mut h = base_h;
+                let mut world = transforms.world(node);
+                let allow_capture = !interleaved || factory.ore().is_some();
+                let inside_active_capture = effect_stack.iter().any(|c| c.canvas.is_some());
+                if allow_capture
+                    && composite_opacity > 0.0
+                    && let Some(entry) = filters.entry(filter_id)
+                    && let Some(host) = factory.canvas_content_host()
+                {
+                    let (pad_l, pad_t, pad_r, pad_b) = entry.element_halo_outset_pt(flight_blur);
+                    let max_pad = pad_l.max(pad_t).max(pad_r).max(pad_b);
+                    let owner_clip_axes = box_clip_axes(tree, layout, node);
+                    let raw_bounds = compute_subtree_local_painted_bounds(
+                        tree,
+                        layout,
+                        transforms,
+                        shapes,
+                        texts,
+                        media,
+                        videos,
+                        shaders,
+                        node,
+                        base_w,
+                        base_h,
+                        owner_clip_axes,
+                    )
+                    .map(|(x0, y0, x1, y1)| (x0 - pad_l, y0 - pad_t, x1 + pad_r, y1 + pad_b));
+                    let final_bounds = if inside_active_capture {
+                        raw_bounds
+                    } else {
+                        raw_bounds
+                            .and_then(|b| clamp_bounds_to_viewport(transforms, node, b, max_pad))
+                    };
+                    if let Some((min_x, min_y, max_x, max_y)) = final_bounds {
+                        w = (max_x - min_x).max(0.0);
+                        h = (max_y - min_y).max(0.0);
+                        world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
+                        if w > 0.0 && h > 0.0 {
+                            let max_dim = host.borrow().max_canvas_dim().max(1);
+                            let dpi = self.pixel_ratio.max(1.0);
+                            let mut req_w = (w * dpi).ceil();
+                            let mut req_h = (h * dpi).ceil();
+                            let longest = req_w.max(req_h);
+                            if longest > max_dim as f32 {
+                                let fit = max_dim as f32 / longest;
+                                req_w = (req_w * fit).floor();
+                                req_h = (req_h * fit).floor();
+                            }
+                            let target_w = req_w.max(1.0).min(max_dim as f32) as u32;
+                            let target_h = req_h.max(1.0).min(max_dim as f32) as u32;
+                            let made_canvas = self.target_pool.acquire(
+                                &mut *host.borrow_mut(),
+                                target_w,
+                                target_h,
+                            );
+                            let cap_pair = made_canvas.and_then(|canvas| {
+                                let r = host
+                                    .borrow_mut()
+                                    .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
+                                Some((canvas, r))
+                            });
+                            if let Some((canvas, mut cap_renderer)) = cap_pair {
+                                let sx = target_w as f32 / w;
+                                let sy = target_h as f32 / h;
+                                let inv_world = RenderMat2D(*world.values())
+                                    .invert()
+                                    .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+                                let inv_mat = Mat2D::new(
+                                    inv_world.0[0],
+                                    inv_world.0[1],
+                                    inv_world.0[2],
+                                    inv_world.0[3],
+                                    inv_world.0[4],
+                                    inv_world.0[5],
+                                );
+                                let capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
+                                cap_renderer.transform(RenderMat2D(*capture_xform.values()));
+                                captured_host = Some(host);
+                                captured_canvas = Some(canvas);
+                                captured_renderer = Some(cap_renderer);
+                            }
+                        }
+                    }
+                }
+                effect_stack.push(ActiveOffscreenCapture {
+                    kind: CaptureKind::Filter { node, filter_id },
+                    host: captured_host,
+                    canvas: captured_canvas,
+                    renderer: captured_renderer,
+                    width: w,
+                    height: h,
+                    world,
+                    opacity: composite_opacity,
+                    world_opacity,
+                    finished: false,
+                });
+                return;
+            }
+            DrawOp::PopFilter { node, filter_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+                    return;
+                }
+                if effect_stack
+                    .last()
+                    .is_some_and(|c| c.kind == CaptureKind::Filter { node, filter_id })
+                    && let Some(mut capture) = effect_stack.pop()
+                {
+                    capture.finish_content();
+                    let Some(source_canvas) = capture.canvas.as_ref() else {
+                        return;
+                    };
+                    let renderer: &mut dyn Renderer = match effect_stack
+                        .iter_mut()
+                        .rev()
+                        .find_map(|c| c.renderer.as_deref_mut())
+                    {
+                        Some(r) => r,
+                        None => root_renderer,
+                    };
+                    let flight_blur = flights.render_override(node).and_then(|o| o.filter_blur);
+                    if let Some(filtered_canvas) = filters.execute_element_filter(
+                        filter_id,
+                        source_canvas,
+                        flight_blur,
+                        factory,
+                    ) {
+                        composite_captured_canvas(&capture, &filtered_canvas, renderer);
+                        stats.filters_applied = stats.filters_applied.saturating_add(1);
+                    } else {
+                        // Graceful degradation when ORE is absent (headless/recording) or fails:
+                        // composite captured source unfiltered so UI remains visible.
+                        composite_captured_canvas(&capture, source_canvas, renderer);
+                    }
+                }
+                return;
+            }
             DrawOp::ChildCtx(child_ctx) => {
                 self.draw_ctx(
                     child_ctx,
@@ -3599,6 +3910,7 @@ impl DrawOrder {
                     videos,
                     scripts,
                     shaders,
+                    filters,
                     models,
                     scene3d,
                     input,
@@ -3636,6 +3948,7 @@ impl DrawOrder {
                     layout,
                     flights,
                     shaders,
+                    filters,
                     &self.ctxs,
                     &self.owner_to_clips,
                     &self.clips,
@@ -3654,6 +3967,7 @@ impl DrawOrder {
                     videos,
                     scripts,
                     shaders,
+                    filters,
                     models,
                     scene3d,
                     input,
@@ -3714,7 +4028,7 @@ impl DrawOrder {
             .find(|c| c.canvas.is_some())
             .map_or((1.0, None), |c| {
                 let owner = match c.kind {
-                    CaptureKind::Isolation(n) => Some(n),
+                    CaptureKind::Isolation(n) | CaptureKind::Filter { node: n, .. } => Some(n),
                     CaptureKind::ShaderEffect(_) => None,
                 };
                 (c.world_opacity, owner)
@@ -4896,6 +5210,7 @@ impl DrawOrder {
                     stats.scene3d_drawn = stats.scene3d_drawn.saturating_add(1);
                 }
             }
+            DrawOp::PushFilter { .. } | DrawOp::PopFilter { .. } => {}
         }
     }
 }
@@ -5490,6 +5805,7 @@ fn is_leaf_draw_kind(kind: NodeKind) -> bool {
             | NodeKind::BoxBorder
             | NodeKind::BoxShadow
             | NodeKind::BoxGradient
+            | NodeKind::BoxFilter
             | NodeKind::Clip
             | NodeKind::Text
             | NodeKind::TextInput
@@ -5540,6 +5856,7 @@ fn collect_lifted_node_ops(
     layout: &LayoutTable,
     flights: &FlightTable,
     shaders: &ShaderTable,
+    filters: &FilterTable,
     ctxs: &[StackingCtx],
     owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
@@ -5551,10 +5868,19 @@ fn collect_lifted_node_ops(
         return;
     }
     let effects = collect_direct_shader_effects(tree, shaders, node);
-    let isolates_opacity =
-        effects.is_empty() && node_has_opacity_isolation(tree, layout, transforms, node);
+    let node_filter = filters.active_element_filter_for(
+        node,
+        tree,
+        flights.render_override(node).and_then(|o| o.filter_blur),
+    );
+    let isolates_opacity = effects.is_empty()
+        && node_filter.is_none()
+        && node_has_opacity_isolation(tree, layout, transforms, node);
     for &shader_id in effects.iter().rev() {
         out.push(DrawOp::PushShaderEffect { node, shader_id });
+    }
+    if let Some(filter_id) = node_filter {
+        out.push(DrawOp::PushFilter { node, filter_id });
     }
     if isolates_opacity {
         out.push(DrawOp::PushIsolation { node });
@@ -5729,6 +6055,9 @@ fn collect_lifted_node_ops(
     }
     if isolates_opacity {
         out.push(DrawOp::PopIsolation { node });
+    }
+    if let Some(filter_id) = node_filter {
+        out.push(DrawOp::PopFilter { node, filter_id });
     }
     if !owner_is_full {
         for &(_, _, _, cid) in &pos_above {
@@ -6474,6 +6803,7 @@ fn subtree_needs_opacity_isolation(
     shapes: &ShapeTable,
     texts: &TextTable,
     shaders: &ShaderTable,
+    filters: &FilterTable,
     owner: NodeIdx,
     owner_is_full: bool,
 ) -> bool {
@@ -6519,6 +6849,7 @@ fn subtree_needs_opacity_isolation(
             // output. Bypass opacity capture for subtrees with ORE-dependent draws.
             if shaders.owner_paint_awake(node, tree).is_some()
                 || !collect_direct_shader_effects(tree, shaders, node).is_empty()
+                || filters.owner_has_any_active_filter(node, tree)
             {
                 return false;
             }

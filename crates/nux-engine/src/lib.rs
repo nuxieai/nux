@@ -17,6 +17,7 @@
 )]
 
 pub mod draw_order;
+pub mod filter;
 pub mod flight;
 pub mod id;
 pub mod input;
@@ -41,14 +42,23 @@ pub mod tree;
 pub mod video;
 
 pub use draw_order::{ClipEntry, DrawOp, DrawOrder, DrawStats, InterleavedDrawOp};
+pub use filter::{
+    BoxFilterEntry, FilterTable, PROP_BACKDROP_BLUR, PROP_BACKDROP_BRIGHTNESS,
+    PROP_BACKDROP_CONTRAST, PROP_BACKDROP_SATURATE, PROP_FILTER_BLUR, PROP_FILTER_BRIGHTNESS,
+    PROP_FILTER_CONTRAST, PROP_FILTER_DROP_SHADOW_BLUR, PROP_FILTER_DROP_SHADOW_COLOR,
+    PROP_FILTER_DROP_SHADOW_OFFSET_X, PROP_FILTER_DROP_SHADOW_OFFSET_Y, PROP_FILTER_GRAYSCALE,
+    PROP_FILTER_HUE_ROTATE, PROP_FILTER_INVERT, PROP_FILTER_SATURATE, PROP_FILTER_SEPIA,
+    TYPE_BOX_FILTER,
+};
 pub use flight::{
     FlightRenderOverride, FlightShadowOverride, FlightTable, LiveFlightRecord, LiveStepRecord,
     LiveStepUnitRecord, ResolvedSurfaceFlight, WorldRect,
 };
 pub use id::{
-    BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, Model3dId, NodeId, NodeIdx, ObjectRef,
-    PaintId, PathId, Scene3dId, ScriptId, ScrollId, SemanticId, ShaderId, ShapeId, SkinId,
-    StackingCtxId, TendonId, TextId, TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
+    BoneId, BoxId, CommandId, ConstraintId, DragId, FilterId, ImageId, Model3dId, NodeId, NodeIdx,
+    ObjectRef, PaintId, PathId, Scene3dId, ScriptId, ScrollId, SemanticId, ShaderId, ShapeId,
+    SkinId, StackingCtxId, TendonId, TextId, TextInputId, TextRunId, TextStyleId, VertexId,
+    VideoId,
 };
 pub use input::{InputTable, PointerOutcome, PressedLook, TextInputEntry};
 pub use layout::{CursorStyle, LayoutRect, LayoutSolveStats, LayoutTable, LeavingLayoutState};

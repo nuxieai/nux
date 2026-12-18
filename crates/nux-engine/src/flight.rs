@@ -55,6 +55,8 @@ pub const PROP_LIVE_FLIGHT_SHADOW_BLUE: u16 = 62044;
 pub const PROP_LIVE_FLIGHT_SHADOW_BLUR: u16 = 62045;
 pub const PROP_LIVE_FLIGHT_SHADOW_OFFSET_X: u16 = 62046;
 pub const PROP_LIVE_FLIGHT_SHADOW_OFFSET_Y: u16 = 62047;
+pub const PROP_LIVE_FLIGHT_FILTER_BLUR: u16 = 62048;
+pub const PROP_LIVE_FLIGHT_BACKDROP_BLUR: u16 = 62049;
 
 /// World-space bounding box snapshot used by surface flights and carried `Move` flights.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -86,6 +88,8 @@ pub struct LiveFlightRecord {
     pub shadow_blur: f32,
     pub shadow_offset_x: f32,
     pub shadow_offset_y: f32,
+    pub filter_blur: f32,
+    pub backdrop_blur: f32,
 }
 
 impl LiveFlightRecord {
@@ -107,7 +111,19 @@ impl LiveFlightRecord {
             shadow_blur: 0.0,
             shadow_offset_x: 0.0,
             shadow_offset_y: 0.0,
+            filter_blur: -1.0,
+            backdrop_blur: -1.0,
         }
+    }
+
+    #[inline]
+    pub fn active_filter_blur(&self) -> Option<f32> {
+        (self.filter_blur.is_finite() && self.filter_blur >= 0.0).then_some(self.filter_blur)
+    }
+
+    #[inline]
+    pub fn active_backdrop_blur(&self) -> Option<f32> {
+        (self.backdrop_blur.is_finite() && self.backdrop_blur >= 0.0).then_some(self.backdrop_blur)
     }
 
     #[inline]
@@ -177,6 +193,8 @@ pub struct FlightShadowOverride {
 pub struct FlightRenderOverride {
     pub opacity: Option<f32>,
     pub shadow: Option<FlightShadowOverride>,
+    pub filter_blur: Option<f32>,
+    pub backdrop_blur: Option<f32>,
 }
 
 /// Resolved input descriptor for starting an in-place surface flight (`BeginFlights`).
@@ -527,6 +545,16 @@ impl FlightTable {
                 r.shadow_offset_y = v;
                 c
             }
+            (PROP_LIVE_FLIGHT_FILTER_BLUR, BorrowedValue::Number(v)) => {
+                let c = r.filter_blur.to_bits() != v.to_bits();
+                r.filter_blur = v;
+                c
+            }
+            (PROP_LIVE_FLIGHT_BACKDROP_BLUR, BorrowedValue::Number(v)) => {
+                let c = r.backdrop_blur.to_bits() != v.to_bits();
+                r.backdrop_blur = v;
+                c
+            }
             _ => false,
         }
     }
@@ -782,6 +810,8 @@ impl FlightTable {
                 render_override: FlightRenderOverride {
                     opacity: None,
                     shadow: None,
+                    filter_blur: None,
+                    backdrop_blur: None,
                 },
             });
         }
@@ -1163,6 +1193,8 @@ impl FlightTable {
             let ro = FlightRenderOverride {
                 opacity: Some(blended_opacity),
                 shadow: rec.active_shadow(),
+                filter_blur: rec.active_filter_blur(),
+                backdrop_blur: rec.active_backdrop_blur(),
             };
             f.render_override = ro;
             self.render_overrides.insert(f.element, ro);
