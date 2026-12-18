@@ -437,6 +437,23 @@ impl Model3dTable {
         self.assets.get(&asset_id)
     }
 
+    /// Evict cached CPU and GPU state for `asset_id` when its stored revision is
+    /// superseded by `current_revision` (used when a retired 3D scene skips
+    /// eager re-baking of replacement `.glb` assets).
+    pub fn evict_superseded_asset(&mut self, asset_id: u32, current_revision: u64) -> bool {
+        let superseded = self
+            .assets
+            .get(&asset_id)
+            .is_some_and(|existing| existing.revision != current_revision);
+        if !superseded {
+            return false;
+        }
+        self.assets.remove(&asset_id);
+        self.asset_names.retain(|_, &mut id| id != asset_id);
+        self.gpu.invalidate_asset(asset_id);
+        true
+    }
+
     pub fn alloc_model(&mut self, node: NodeIdx) -> Model3dId {
         let entry = Model3dEntry {
             alive: true,

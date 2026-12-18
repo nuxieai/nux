@@ -1274,7 +1274,7 @@ impl ScriptTable {
     /// Instantiate any pending non-`Drawable` scripts (`Layout`, `PathEffect`,
     /// `TransitionCondition`, `Interpolator`) that do not depend on a parent box's
     /// solved dimensions (and may themselves participate in Taffy `measure`).
-    pub fn instantiate_pending_non_drawables(&mut self) {
+    pub fn instantiate_pending_non_drawables(&mut self) -> usize {
         let pending: Vec<ScriptId> = self
             .scripts
             .iter()
@@ -1289,9 +1289,11 @@ impl ScriptTable {
             })
             .map(|(i, _)| ScriptId(i as u32))
             .collect();
+        let count = pending.len();
         for sid in pending {
             let _ = self.instantiate_script(sid);
         }
+        count
     }
 
     /// Returns `true` if any live `Drawable` script is ready to instantiate.
@@ -1599,8 +1601,9 @@ impl ScriptTable {
     /// Instantiate any live scripts that have a bound `asset_id` and are not yet
     /// initialized (invoked at the end of an `NXCB` batch so all sibling
     /// `ScriptInput*` values are populated before `init(self)` runs).
-    pub fn instantiate_pending(&mut self) {
+    pub fn instantiate_pending(&mut self) -> usize {
         if !cfg!(feature = "scripting-luau") && self.external_backend.is_none() {
+            let mut count = 0usize;
             for s in &mut self.scripts {
                 if s.alive
                     && s.asset_id != u32::MAX
@@ -1613,9 +1616,10 @@ impl ScriptTable {
                     s.initialized = false;
                     s.init_attempted = true;
                     s.last_error = Some(ScriptError::Unsupported);
+                    count = count.saturating_add(1);
                 }
             }
-            return;
+            return count;
         }
         let pending: Vec<ScriptId> = self
             .scripts
@@ -1630,9 +1634,11 @@ impl ScriptTable {
             })
             .map(|(i, _)| ScriptId(i as u32))
             .collect();
+        let count = pending.len();
         for sid in pending {
             let _ = self.instantiate_script(sid);
         }
+        count
     }
 
     pub fn set_input_property(

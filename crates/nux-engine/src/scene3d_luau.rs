@@ -156,11 +156,20 @@ pub(crate) fn scene3d_vm_boot_counts() -> (usize, usize) {
 /// `Vm::load` check for oversized chunks or environment-dependent import keys).
 const SAFE_ZERO_VM_LOAD_HEAP_BYTES: usize = crate::script::DEFAULT_SCRIPT_VM_MEMORY_BYTES / 2;
 
+pub(super) fn load_heap_fits_hardened_vm_zero_boot(
+    estimated_load_heap_bytes: usize,
+    chunk_name_bytes: usize,
+) -> bool {
+    estimated_load_heap_bytes.saturating_add(chunk_name_bytes.saturating_add(40))
+        <= SAFE_ZERO_VM_LOAD_HEAP_BYTES
+}
+
 pub(super) fn summary_fits_hardened_vm_zero_boot(
     summary: &nux_luau_vm::BytecodeModuleSummary,
+    chunk_name_bytes: usize,
 ) -> bool {
     !summary.has_env_dependent_constants
-        && summary.estimated_load_heap_bytes <= SAFE_ZERO_VM_LOAD_HEAP_BYTES
+        && load_heap_fits_hardened_vm_zero_boot(summary.estimated_load_heap_bytes, chunk_name_bytes)
 }
 
 impl Scene3dVmState {
@@ -175,7 +184,7 @@ impl Scene3dVmState {
         let Ok(summary) = nux_luau_vm::validate_bytecode_summary(bytecode) else {
             return false;
         };
-        if summary_fits_hardened_vm_zero_boot(&summary) {
+        if summary_fits_hardened_vm_zero_boot(&summary, b"validate".len()) {
             return true;
         }
         #[cfg(test)]
@@ -202,7 +211,9 @@ impl Scene3dVmState {
         // with zero module-scope side effects — no throwaway probe VM is needed as
         // long as its estimated load heap fits cleanly inside the hardened VM and it
         // has no environment-dependent import table template keys.
-        if summary.main_returns_pure_closure && summary_fits_hardened_vm_zero_boot(&summary) {
+        if summary.main_returns_pure_closure
+            && summary_fits_hardened_vm_zero_boot(&summary, name.len())
+        {
             return true;
         }
         #[cfg(test)]

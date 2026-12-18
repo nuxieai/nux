@@ -488,6 +488,12 @@ impl EngineAssetStore {
         }
     }
 
+    fn evict_superseded_models3d_in_scene(&self, scene: &mut Scene) {
+        for m in &self.models3d {
+            scene.evict_superseded_model3d_asset(m.asset_id, m.revision);
+        }
+    }
+
     fn sync_into_scene(&self, scene: &mut Scene) {
         self.sync_into_scene_with_models(scene, true);
     }
@@ -1147,6 +1153,7 @@ pub struct EngineWriter<'a> {
 
 impl<'a> EngineWriter<'a> {
     pub fn apply_command_buffer(&mut self, bytes: &[u8]) -> Result<BatchReceipt, ApplyError> {
+        let rev_before = self.scene.revision();
         let receipt = self.scene.apply_command_buffer(bytes)?;
         const MAX_RECORDED_BYTES: usize = 1024 * 1024;
         if !*self.recorded_batches_overflowed {
@@ -1164,6 +1171,7 @@ impl<'a> EngineWriter<'a> {
             || receipt.written > 0
             || !receipt.played.is_empty()
             || !receipt.ended.is_empty()
+            || receipt.revision != rev_before
         {
             self.wrote = true;
         }
@@ -1483,14 +1491,17 @@ impl EnginePlayer {
             self.synced_asset_revision.set(store.revision);
             if scene_uses_3d {
                 self.synced_models3d_revision.set(store.models3d_revision);
+            } else if store.models3d_revision != self.synced_models3d_revision.get() {
+                store.evict_superseded_models3d_in_scene(&mut self.scene);
             }
-        } else if scene_uses_3d
-            && !store.models3d.is_empty()
-            && store.models3d_revision != self.synced_models3d_revision.get()
-        {
-            store.sync_models3d_into_scene(&mut self.scene);
-            self.scene.instantiate_pending_scripts();
-            self.synced_models3d_revision.set(store.models3d_revision);
+        } else if store.models3d_revision != self.synced_models3d_revision.get() {
+            if scene_uses_3d && !store.models3d.is_empty() {
+                store.sync_models3d_into_scene(&mut self.scene);
+                self.scene.instantiate_pending_scripts();
+                self.synced_models3d_revision.set(store.models3d_revision);
+            } else if !scene_uses_3d {
+                store.evict_superseded_models3d_in_scene(&mut self.scene);
+            }
         }
     }
 
