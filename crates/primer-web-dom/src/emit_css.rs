@@ -210,6 +210,22 @@ impl CssEmitter {
                 self.keyframes.push(kf);
             }
         }
+        for (idx, follow) in tables.follows.iter().enumerate() {
+            if !matches!(follow.source, primer_plan::FollowRef::Presentation) {
+                continue;
+            }
+            let start = follow.parts.start as usize;
+            let end = follow.parts.end().unwrap_or(follow.parts.start) as usize;
+            let Some(parts) = tables.follow_parts.get(start..end) else {
+                continue;
+            };
+            if let Some(kf) = build_keyframes(
+                &format!("pr-kf-f{idx}"),
+                parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
+            ) {
+                self.keyframes.push(kf);
+            }
+        }
     }
 
     /// Produces the full stylesheet string (base rules + deduplicated classes + `@keyframes`).

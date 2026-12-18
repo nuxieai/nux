@@ -1152,50 +1152,77 @@ component SvgCard
         "expected WebDomError::Unsupported for svg press, got {svg_err:?}"
     );
 
-    let moveend_pr = r#"
+    // Phase 4c: `presentation="custom"`, `presentation-timing=`, `presentationend=`,
+    // dynamic `shared-element=`, `animation-timeline="-primer-presentation"`, and in-page
+    // `-primer-exit-animation=` all compile cleanly to AOT web DOM.
+    let custom_pres_pr = r##"
 routes nav
   first "/"
   second "/second"
 
 event client opened()
 
+keyframes fade_in
+  0% opacity=0
+  100% opacity=1
+
+keyframes fade_out
+  0% opacity=1
+  100% opacity=0
+
 component App
   state landed = 0
+  state picked = "card-1"
   on opened
     start
   action start
     nav = push(nav, path("first"))
+  action go_back
+    nav = back(nav)
   action on_landed
     landed = landed + 1
   view
     for e in stack(nav) key=e.id
       if e.name == "first"
-        First() presentation="cover"
+        First(picked=picked) presentation="cover"
       if e.name == "second"
-        Second() presentation="custom" presentationend=on_landed
+        Second(picked=picked, back=go_back) presentation="custom" presentation-timing="320ms -primer-spring(0.25) / 200ms ease-in" swipe="back_btn down" presentationend=on_landed
 
 component First
+  props
+    picked: string
+  state show_chip = true
   view
     column
-      text "First"
+      box shared-element=`hero-${picked}` width=120 height=80 background-color="#2255dd"
+      if show_chip
+        box width=40 height=20 -primer-exit-animation="fade_out 180ms ease-in"
+          text "Chip"
 
 component Second
+  props
+    picked: string
+    back: action
   view
     column
-      text "Second"
-"#;
-    let moveend_plan = compile_source(&[("main.pr", moveend_pr)], "main");
-    let moveend_err =
-        compile_plan(&moveend_plan).expect_err("route moveend must return Unsupported");
-    match moveend_err {
-        primer_web_dom::WebDomError::Unsupported(reason) => {
-            assert!(
-                reason.contains("moveend"),
-                "expected moveend in unsupported reason, got: {reason}"
-            );
-        }
-        other => panic!("expected WebDomError::Unsupported for route moveend, got {other:?}"),
-    }
+      box shared-element=`hero-${picked}` width=300 height=180 background-color="#2255dd"
+      box width=100 height=30 animation="fade_in" animation-timeline="-primer-presentation"
+      button id="back_btn" press=back
+        text "Back"
+"##;
+    let custom_plan = compile_source(&[("main.pr", custom_pres_pr)], "main");
+    let custom_bundle =
+        compile_plan(&custom_plan).expect("custom presentation + presentationend + shared-element must compile to AOT web DOM");
+    assert!(custom_bundle.module_js.contains("presentation: \"custom\""));
+    assert!(custom_bundle.module_js.contains("swipeMode: \"down\""));
+    assert!(custom_bundle.module_js.contains("presentationEnd:"));
+    assert!(custom_bundle.module_js.contains("onPresentationEnd:"));
+    assert!(custom_bundle.module_js.contains("spring-bounce"));
+    assert!(custom_bundle.module_js.contains("\"data-shared-element\":"));
+    assert!(custom_bundle.module_js.contains("\"data-pr-pres-kf\": \"pr-kf-f0\""));
+    assert!(custom_bundle.module_js.contains("\"data-pr-exit-kf\": \"pr-kf-x0\""));
+    assert!(custom_bundle.styles_css.contains("@keyframes pr-kf-x0"));
+    assert!(custom_bundle.styles_css.contains("@keyframes pr-kf-f0"));
 }
 
 fn compile_app_source(source: &str, host_modules: &[&str]) -> primer_web_dom::WebDomBundle {
