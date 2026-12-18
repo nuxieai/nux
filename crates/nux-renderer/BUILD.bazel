@@ -98,6 +98,23 @@ rust_test(
 )
 
 rust_test(
+    name = "nux-renderer__test_css_filter_ore_recording",
+    crate_name = "css_filter_ore_recording",
+    crate_root = "tests/css_filter_ore_recording.rs",
+    srcs = _test_sources,
+    compile_data = _compile_data,
+    data = _compile_data + [":nux-renderer__test__build_script"],
+    env = {"OUT_DIR": "$(rootpath :nux-renderer__test__build_script)"},
+    edition = "2021",
+    version = "0.11.0",
+    crate_features = ["default", "native-webgl2-experimental", "ore-gl", "renderer-webgl2", "rive-decoders", "webgl2-test-support", "with-rive-tools"],
+    deps = [":nux-renderer__test"] + ["//crates/nux-image-codec:nux-image-codec__test", "//crates/nux-ore-metal:nux-ore-metal__test", "//crates/nux-render-api:nux-render-api__test", "//crates/nux-render-stream:nux-render-stream__test", "//crates/nux-runtime:nux-runtime__test", "//tools/pixel-compare:pixel-compare__test"] + crate_deps(["bytemuck", "png", "regex", "sha2", "smallvec"], package_name = "bazel/cargo/nux-renderer") + select({"//bazel:android": [], "//bazel:ios": crate_deps(["block2", "objc2", "objc2-core-foundation", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:linux": [], "//bazel:macos": crate_deps(["block2", "objc2", "objc2-core-foundation", "objc2-foundation", "objc2-metal", "objc2-quartz-core"], package_name = "bazel/cargo/nux-renderer"), "//bazel:windows": [], "//conditions:default": []}) + [":nux-renderer__test__build_script"],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-renderer"),
+    rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-renderer"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+    lint_config = ":cargo_lints",
+)
+
+rust_test(
     name = "nux-renderer__test_fill_tessellation_cache",
     crate_name = "fill_tessellation_cache",
     crate_root = "tests/fill_tessellation_cache.rs",

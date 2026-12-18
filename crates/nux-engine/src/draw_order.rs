@@ -1238,8 +1238,9 @@ struct ActiveOffscreenCapture {
     renderer: Option<Box<dyn Renderer>>,
     width: f32,
     height: f32,
-    /// Effective device-pixel scale (`target_px / logical_pt`) of this capture.
-    capture_scale: f32,
+    /// Effective per-axis device-pixel scales (`target_px / logical_pt`) of this capture.
+    capture_scale_x: f32,
+    capture_scale_y: f32,
     world: Mat2D,
     /// Inherited render opacity of the capture owner (applied once at composite time).
     opacity: f32,
@@ -2487,7 +2488,9 @@ impl DrawOrder {
         if pushed_owner_clip {
             out.push(InterleavedDrawOp::Op(DrawOp::PopClip));
         }
-        if let Some(filter_id) = owner_filter {
+        if owner != NodeIdx::ROOT
+            && let Some(filter_id) = owner_filter
+        {
             out.push(InterleavedDrawOp::Op(DrawOp::PopFilter {
                 node: owner,
                 filter_id,
@@ -2523,6 +2526,12 @@ impl DrawOrder {
                     marker_ancestors,
                     out,
                 );
+            }
+            if let Some(filter_id) = owner_filter {
+                out.push(InterleavedDrawOp::Op(DrawOp::PopFilter {
+                    node: owner,
+                    filter_id,
+                }));
             }
         } else {
             if !owner_is_full {
@@ -3475,7 +3484,8 @@ impl DrawOrder {
                         renderer: captured_renderer,
                         width: w,
                         height: h,
-                        capture_scale: self.pixel_ratio.max(1.0),
+                        capture_scale_x: self.pixel_ratio.max(1.0),
+                        capture_scale_y: self.pixel_ratio.max(1.0),
                         world,
                         opacity: composite_opacity,
                         world_opacity,
@@ -3689,7 +3699,8 @@ impl DrawOrder {
                     renderer: captured_renderer,
                     width: w,
                     height: h,
-                    capture_scale: self.pixel_ratio.max(1.0),
+                    capture_scale_x: self.pixel_ratio.max(1.0),
+                    capture_scale_y: self.pixel_ratio.max(1.0),
                     world,
                     opacity: composite_opacity,
                     world_opacity,
@@ -3768,7 +3779,8 @@ impl DrawOrder {
                 let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
                 let mut w = base_w;
                 let mut h = base_h;
-                let mut capture_scale = self.pixel_ratio.max(1.0);
+                let mut capture_scale_x = self.pixel_ratio.max(1.0);
+                let mut capture_scale_y = self.pixel_ratio.max(1.0);
                 let mut world = transforms.world(node);
                 let allow_capture = !interleaved || factory.ore().is_some();
                 let inside_active_capture = effect_stack.iter().any(|c| c.canvas.is_some());
@@ -3836,7 +3848,8 @@ impl DrawOrder {
                             if let Some((canvas, mut cap_renderer)) = cap_pair {
                                 let sx = target_w as f32 / w;
                                 let sy = target_h as f32 / h;
-                                capture_scale = (sx + sy) * 0.5;
+                                capture_scale_x = sx;
+                                capture_scale_y = sy;
                                 let inv_world = RenderMat2D(*world.values())
                                     .invert()
                                     .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
@@ -3864,7 +3877,8 @@ impl DrawOrder {
                     renderer: captured_renderer,
                     width: w,
                     height: h,
-                    capture_scale,
+                    capture_scale_x,
+                    capture_scale_y,
                     world,
                     opacity: composite_opacity,
                     world_opacity,
@@ -3898,7 +3912,8 @@ impl DrawOrder {
                     if let Some(filtered_canvas) = filters.execute_element_filter(
                         filter_id,
                         source_canvas,
-                        capture.capture_scale,
+                        capture.capture_scale_x,
+                        capture.capture_scale_y,
                         flight_blur,
                         factory,
                     ) {
@@ -6820,7 +6835,9 @@ fn subtree_has_active_ore_dependency(
             NodeKind::Box => {
                 if shaders.owner_paint_awake(node, tree).is_some()
                     || !collect_direct_shader_effects(tree, shaders, node).is_empty()
-                    || filters.owner_has_any_active_filter(node, tree)
+                    || filters
+                        .active_element_filter_for(node, tree, None)
+                        .is_some()
                 {
                     return true;
                 }
@@ -6937,7 +6954,9 @@ fn subtree_needs_opacity_isolation(
             // output. Bypass opacity capture for subtrees with ORE-dependent draws.
             if shaders.owner_paint_awake(node, tree).is_some()
                 || !collect_direct_shader_effects(tree, shaders, node).is_empty()
-                || filters.owner_has_any_active_filter(node, tree)
+                || filters
+                    .active_element_filter_for(node, tree, None)
+                    .is_some()
             {
                 return false;
             }

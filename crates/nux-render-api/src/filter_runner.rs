@@ -65,8 +65,8 @@ pub const BUILTIN_CSS_FILTER_RSTB: &[u8] = include_bytes!("../shaders/css_filter
 /// SHA-256 of the exact repository-embedded `shaders/css_filter.rstb` binary.
 /// Native Metal/Vulkan provenance is granted ONLY when bytes match this digest.
 pub const BUILTIN_CSS_FILTER_SHA256: [u8; 32] = [
-    0x9d, 0x71, 0x9b, 0xb5, 0x72, 0x15, 0xbf, 0x6e, 0x7f, 0x16, 0x9c, 0x25, 0xb3, 0xc1, 0x55, 0xf1,
-    0x9e, 0xb3, 0xfc, 0x37, 0xf8, 0xc5, 0x50, 0x5e, 0x1f, 0xb2, 0xc7, 0xcf, 0x54, 0xa9, 0x50, 0x0f,
+    0x22, 0xce, 0xd7, 0xfe, 0x83, 0x75, 0xa3, 0x80, 0xb2, 0xaa, 0xe4, 0xb1, 0x50, 0x8b, 0xe9, 0x4a,
+    0x29, 0x4e, 0x90, 0x3c, 0x4d, 0x83, 0xbe, 0x90, 0xa0, 0x5b, 0x94, 0x6b, 0x60, 0x0b, 0xdc, 0x2d,
 ];
 
 /// Row-major `5x4` CSS RGBA color matrix applied in straight-alpha space:
@@ -489,6 +489,7 @@ struct ScratchTex {
 /// Per-element retained output and intermediate scratch targets for CSS filters.
 #[derive(Default)]
 pub struct FilterSurfaceState {
+    ore_key: Option<(usize, TextureFormat)>,
     output: Option<RetainedTarget>,
     downsample_chain: Vec<ScratchTex>,
     ping_a: Option<ScratchTex>,
@@ -499,12 +500,20 @@ pub struct FilterSurfaceState {
 
 impl FilterSurfaceState {
     pub fn clear(&mut self) {
+        self.ore_key = None;
         self.output = None;
         self.downsample_chain.clear();
         self.ping_a = None;
         self.ping_b = None;
         self.shadow_tmp = None;
         self.ubos.clear();
+    }
+
+    fn ensure_ore_key(&mut self, key: (usize, TextureFormat)) {
+        if self.ore_key != Some(key) {
+            self.clear();
+            self.ore_key = Some(key);
+        }
     }
 
     /// Approximate GPU target bytes currently retained by this filter surface.
@@ -535,6 +544,7 @@ struct CompiledPassPipeline {
 }
 
 struct CompiledFilterPipelines {
+    ore_key: (usize, TextureFormat),
     _shader: ExactGpuCanvasShaderOccurrence,
     downsample: CompiledPassPipeline,
     gaussian: CompiledPassPipeline,
@@ -559,10 +569,11 @@ impl FilterGpuCache {
         self.pipelines = None;
     }
 
-    fn ensure_pipelines(&mut self, ore: &OreContextHandle) -> Result<(), String> {
-        if self.pipelines.is_some() {
-            return Ok(());
-        }
+    fn ensure_pipelines(
+        &mut self,
+        ore: &OreContextHandle,
+    ) -> Result<(usize, TextureFormat), String> {
+        let ore_ptr = Rc::as_ptr(ore) as *const () as usize;
         let (profile, target_format) = {
             let ctx = ore.borrow();
             (
@@ -570,8 +581,12 @@ impl FilterGpuCache {
                 ctx.canvasTargetFormat(),
             )
         };
-        self.pipelines = Some(compile_filter_pipelines(ore, profile, target_format)?);
-        Ok(())
+        let key = (ore_ptr, target_format);
+        if self.pipelines.as_ref().is_some_and(|p| p.ore_key == key) {
+            return Ok(key);
+        }
+        self.pipelines = Some(compile_filter_pipelines(ore, key, profile, target_format)?);
+        Ok(key)
     }
 
     /// Executes an element CSS `filter:` chain (`blur`, `drop-shadow`, and/or
@@ -600,7 +615,18 @@ impl FilterGpuCache {
         let Some(ore) = factory.ore() else {
             return Ok(None);
         };
-        self.ensure_pipelines(&ore)?;
+        // Preflight aggregate GPU target bytes (output + blur chain + optional shadow
+        // intermediate) against the unified 64 MiB shader-target cap so extreme 4K
+        // captures degrade gracefully instead of over-allocating VRAM.
+        let est_bytes = estimate_element_filter_bytes(src_w, src_h, spec);
+        if est_bytes > crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES {
+            return Err(format!(
+                "css_filter target allocation ({est_bytes} bytes) exceeds {} byte budget",
+                crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES
+            ));
+        }
+        let ore_key = self.ensure_pipelines(&ore)?;
+        state.ensure_ore_key(ore_key);
         ensure_retained_target(factory, &ore, &mut state.output, src_w, src_h)?;
 
         let Some(pipelines) = self.pipelines.as_ref() else {
@@ -798,7 +824,8 @@ impl FilterGpuCache {
         let Some(ore) = factory.ore() else {
             return Ok(None);
         };
-        self.ensure_pipelines(&ore)?;
+        let ore_key = self.ensure_pipelines(&ore)?;
+        state.ensure_ore_key(ore_key);
 
         let has_blur = spec.blur_px.is_finite() && spec.blur_px > 0.01;
         let has_cm = !spec.color_matrix.is_identity();
@@ -1328,8 +1355,45 @@ fn wrap_canvas_for_sampling(
     }
 }
 
+fn estimate_element_filter_bytes(src_w: u32, src_h: u32, spec: &CssFilterSpec) -> u64 {
+    let base = u64::from(src_w) * u64::from(src_h) * 4;
+    // Output target + source capture already held by the caller.
+    let mut total = base.saturating_mul(2);
+    let has_blur = spec.blur_px.is_finite() && spec.blur_px > 0.01;
+    let shadow = spec.drop_shadow.filter(|s| s.is_active());
+    if shadow.is_some() && has_blur {
+        // Dedicated `shadow_tmp` intermediate.
+        total = total.saturating_add(base);
+    }
+    let mut blur_peak = 0u64;
+    for r in [
+        has_blur.then_some(spec.blur_px),
+        shadow
+            .filter(|s| s.blur_px.is_finite() && s.blur_px > 0.01)
+            .map(|s| s.blur_px),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let sched = plan_gaussian_schedule(r, spec.min_decimation_k);
+        let mut chain_bytes = 0u64;
+        let (mut mw, mut mh) = (src_w, src_h);
+        for _ in 0..sched.decimation_k {
+            mw = mw.div_ceil(2).max(1);
+            mh = mh.div_ceil(2).max(1);
+            chain_bytes = chain_bytes.saturating_add(u64::from(mw) * u64::from(mh) * 4);
+        }
+        // `ping_a` + optional `ping_b` at working resolution.
+        let work = u64::from(mw) * u64::from(mh) * 4;
+        chain_bytes = chain_bytes.saturating_add(work.saturating_mul(2));
+        blur_peak = blur_peak.max(chain_bytes);
+    }
+    total.saturating_add(blur_peak)
+}
+
 fn compile_filter_pipelines(
     ore: &OreContextHandle,
+    ore_key: (usize, TextureFormat),
     profile: GpuCanvasShaderProfile,
     format: TextureFormat,
 ) -> Result<CompiledFilterPipelines, String> {
@@ -1448,6 +1512,7 @@ fn compile_filter_pipelines(
         .ok_or_else(|| format!("css_filter sampler failed: {}", ctx.lastError()))?;
 
     Ok(CompiledFilterPipelines {
+        ore_key,
         _shader: shader,
         downsample,
         gaussian,
