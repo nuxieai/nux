@@ -261,18 +261,46 @@ impl CompiledPbrPipelines {
     }
 }
 
+/// Returns the ORE device's confirmed maximum MSAA sample count, falling back
+/// to `1` while a deferred context has not yet been bound to a device
+/// (`!ctx.featuresKnown()`).
+pub(crate) fn ore_confirmed_max_samples(ctx: &dyn ContextApi) -> u32 {
+    if ctx.featuresKnown() {
+        ctx.features().maxSamples.max(1)
+    } else {
+        1
+    }
+}
+
+/// Default hardware MSAA sample count for `<model3d>` and `<scene3d>` passes.
+pub const MODEL3D_MSAA_SAMPLES: u32 = 4;
+/// Pixel area threshold above which `<model3d>` falls back to 1x to bound GPU memory.
+const MODEL3D_MSAA_MAX_PIXELS: u64 = 2_097_152;
+
 pub(crate) struct RetainedDepthTarget {
     pub(crate) _texture: AnyResourceHandle,
     pub(crate) view: AnyResourceHandle,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) sample_count: u32,
 }
 
-/// Per-`<model3d>` instance retained GPU targets (color canvas, depth buffer,
-/// and per-draw UBO ring so deferred recorded passes never alias uniform data).
+pub(crate) struct RetainedMsaaColorTarget {
+    pub(crate) _texture: AnyResourceHandle,
+    pub(crate) view: AnyResourceHandle,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: TextureFormat,
+    pub(crate) sample_count: u32,
+}
+
+/// Per-`<model3d>` instance retained GPU targets (color canvas, optional MSAA
+/// color target, depth buffer, and per-draw UBO ring so deferred recorded passes
+/// never alias uniform data).
 #[derive(Default)]
 pub struct Model3dSurfaceState {
     color: Option<RetainedTarget>,
+    msaa_color: Option<RetainedMsaaColorTarget>,
     depth: Option<RetainedDepthTarget>,
     draw_ubos: Vec<AnyResourceHandle>,
     dynamic_vbs: Vec<Option<(AnyResourceHandle, u32)>>,
@@ -305,7 +333,7 @@ impl SharedModel3dAssetCache {
 /// instances owned by a scene.
 #[derive(Default)]
 pub struct Model3dGpuCache {
-    pipelines: Option<CompiledPbrPipelines>,
+    pipelines: HashMap<u32, CompiledPbrPipelines>,
     uploaded_assets: SharedModel3dAssetCache,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
@@ -333,7 +361,7 @@ impl Model3dGpuCache {
     }
 
     pub fn clear(&mut self) {
-        self.pipelines = None;
+        self.pipelines.clear();
         self.uploaded_assets.0.borrow_mut().clear();
         self.fallback_white_tex = None;
         self.fallback_normal_tex = None;
@@ -355,26 +383,38 @@ impl Model3dGpuCache {
         let Some(ore) = factory.ore() else {
             return Ok(None);
         };
-        let (profile, target_format) = {
+        let (profile, target_format, max_samples) = {
             let ctx = ore.borrow();
             (
                 profile_for_target(ctx.shaderTarget()),
                 ctx.canvasTargetFormat(),
+                ore_confirmed_max_samples(&*ctx),
             )
         };
 
-        if self.pipelines.is_none() {
-            self.pipelines = Some(compile_pbr_pipelines(
+        let sample_count = if max_samples >= MODEL3D_MSAA_SAMPLES
+            && u64::from(params.width).saturating_mul(u64::from(params.height))
+                <= MODEL3D_MSAA_MAX_PIXELS
+        {
+            MODEL3D_MSAA_SAMPLES
+        } else {
+            1
+        };
+
+        if !self.pipelines.contains_key(&sample_count) {
+            let compiled = compile_pbr_pipelines(
                 &ore,
                 params.pbr_shader_rstb,
                 profile,
                 target_format,
-            )?);
+                sample_count,
+            )?;
+            self.pipelines.insert(sample_count, compiled);
         }
 
         ensure_retained_target(factory, &ore, &mut state.color, params.width, params.height)?;
 
-        let Some(pipelines) = self.pipelines.as_ref() else {
+        let Some(pipelines) = self.pipelines.get(&sample_count) else {
             return Ok(None);
         };
 
@@ -557,7 +597,26 @@ impl Model3dGpuCache {
 
         let bind_groups: Vec<AnyResourceHandle> = {
             let mut ctx = ore.borrow_mut();
-            ensure_depth_target(&mut *ctx, &mut state.depth, params.width, params.height)?;
+            ensure_depth_target_msaa(
+                &mut *ctx,
+                &mut state.depth,
+                params.width,
+                params.height,
+                sample_count,
+            )?;
+            if sample_count > 1 {
+                ensure_msaa_color_target(
+                    &mut *ctx,
+                    &mut state.msaa_color,
+                    params.width,
+                    params.height,
+                    target_format,
+                    sample_count,
+                    "nux.model3d.msaa_color",
+                )?;
+            } else {
+                state.msaa_color = None;
+            }
             if self.fallback_white_tex.is_none() {
                 self.fallback_white_tex = Some(make_solid_1x1_texture(
                     &mut *ctx,
@@ -750,11 +809,16 @@ impl Model3dGpuCache {
             label: Some(MODEL3D_LABEL),
             ..RenderPassDesc::default()
         };
+        let msaa_view = state.msaa_color.as_ref().map(|m| &m.view);
         pass_desc.colorAttachments[0] = ColorAttachment {
-            view: Some(&color_target.view),
-            resolveTarget: None,
+            view: Some(msaa_view.unwrap_or(&color_target.view)),
+            resolveTarget: msaa_view.map(|_| &color_target.view),
             loadOp: LoadOp::clear,
-            storeOp: StoreOp::store,
+            storeOp: if msaa_view.is_some() {
+                StoreOp::discard
+            } else {
+                StoreOp::store
+            },
             clearColor: ClearColor {
                 r: 0.0,
                 g: 0.0,
@@ -1064,9 +1128,20 @@ pub(crate) fn ensure_depth_target(
     width: u32,
     height: u32,
 ) -> Result<(), String> {
+    ensure_depth_target_msaa(ctx, slot, width, height, 1)
+}
+
+pub(crate) fn ensure_depth_target_msaa(
+    ctx: &mut dyn ContextApi,
+    slot: &mut Option<RetainedDepthTarget>,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> Result<(), String> {
+    let samples = sample_count.max(1);
     if slot
         .as_ref()
-        .is_some_and(|d| d.width == width && d.height == height)
+        .is_some_and(|d| d.width == width && d.height == height && d.sample_count == samples)
     {
         return Ok(());
     }
@@ -1079,7 +1154,7 @@ pub(crate) fn ensure_depth_target(
             format: TextureFormat::depth32float,
             renderTarget: true,
             numMipmaps: 1,
-            sampleCount: 1,
+            sampleCount: samples,
             label: Some("nux.model3d.depth"),
             ..TextureDesc::default()
         })
@@ -1101,6 +1176,59 @@ pub(crate) fn ensure_depth_target(
         view,
         width,
         height,
+        sample_count: samples,
+    });
+    Ok(())
+}
+
+pub(crate) fn ensure_msaa_color_target(
+    ctx: &mut dyn ContextApi,
+    slot: &mut Option<RetainedMsaaColorTarget>,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    sample_count: u32,
+    label: &str,
+) -> Result<(), String> {
+    let samples = sample_count.max(2);
+    if slot.as_ref().is_some_and(|t| {
+        t.width == width && t.height == height && t.format == format && t.sample_count == samples
+    }) {
+        return Ok(());
+    }
+    ctx.clearLastError();
+    let tex = ctx
+        .makeTexture(&TextureDesc {
+            width,
+            height,
+            depthOrArrayLayers: 1,
+            format,
+            renderTarget: true,
+            numMipmaps: 1,
+            sampleCount: samples,
+            label: Some(label),
+            ..TextureDesc::default()
+        })
+        .ok_or_else(|| format!("{label} texture failed: {}", ctx.lastError()))?;
+    ctx.clearLastError();
+    let view = ctx
+        .makeTextureView(&TextureViewDesc {
+            texture: Some(&tex),
+            dimension: TextureViewDimension::texture2D,
+            aspect: TextureAspect::all,
+            baseMipLevel: 0,
+            mipCount: 1,
+            baseLayer: 0,
+            layerCount: 1,
+        })
+        .ok_or_else(|| format!("{label} view failed: {}", ctx.lastError()))?;
+    *slot = Some(RetainedMsaaColorTarget {
+        _texture: tex,
+        view,
+        width,
+        height,
+        format,
+        sample_count: samples,
     });
     Ok(())
 }
@@ -1110,6 +1238,7 @@ fn compile_pbr_pipelines(
     rstb_bytes: &[u8],
     profile: GpuCanvasShaderProfile,
     format: TextureFormat,
+    sample_count: u32,
 ) -> Result<CompiledPbrPipelines, String> {
     let artifact = decode_builtin_pbr_artifact(rstb_bytes, profile)?;
     let shader = {
@@ -1229,7 +1358,7 @@ fn compile_pbr_pipelines(
                 depthWriteEnabled: !alpha_blend,
                 ..DepthStencilState::default()
             },
-            sampleCount: 1,
+            sampleCount: sample_count.max(1),
             bindGroupLayouts: Some(&layout_refs),
             bindGroupLayoutCount: layout_refs.len() as u32,
             label: Some(MODEL3D_LABEL),
