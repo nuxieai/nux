@@ -5,6 +5,7 @@ use nux_kernels::css_layout::paint::overflow_clip_contains;
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, vec2d::Vec2D};
 use nux_render_api::ColorInt;
 
+use crate::draw_order::{DrawOrder, NodeIsolation};
 use crate::id::{BoxId, DragId, NodeIdx, ScrollId, TextId, TextInputId};
 use crate::layout::LayoutTable;
 use crate::nxcb::BorrowedValue;
@@ -13,6 +14,7 @@ use crate::scroll::{
     VelocityEstimator, held_displacement,
 };
 use crate::semantics::SemanticsTable;
+use crate::shader::ShaderTable;
 use crate::text::TextTable;
 use crate::transform::TransformTable;
 use crate::tree::{NodeFlags, NodeKind, TreeTable};
@@ -1042,11 +1044,14 @@ impl InputTable {
     ///
     /// Respects CSS elliptical rounded clips and skips sleeping, collapsed,
     /// hidden-in-place, and leaving subtrees.
+    #[allow(clippy::too_many_arguments)]
     pub fn hit_test(
         tree: &TreeTable,
         transforms: &TransformTable,
         layout: &LayoutTable,
         texts: &TextTable,
+        draw_order: &DrawOrder,
+        shaders: &ShaderTable,
         x: f32,
         y: f32,
     ) -> Option<NodeIdx> {
@@ -1055,18 +1060,24 @@ impl InputTable {
             transforms,
             layout,
             texts,
+            draw_order,
+            shaders,
             NodeIdx::ROOT,
             Vec2D::new(x, y),
+            true,
         )
     }
 
     /// Front-to-back reverse paint-order hit-test collecting every drawn node
     /// whose geometry or layout box contains `(x, y)`, along with its world AABB.
+    #[allow(clippy::too_many_arguments)]
     pub fn hit_test_all_with_bounds(
         tree: &TreeTable,
         transforms: &TransformTable,
         layout: &LayoutTable,
         texts: &TextTable,
+        draw_order: &DrawOrder,
+        shaders: &ShaderTable,
         x: f32,
         y: f32,
     ) -> Vec<(NodeIdx, Aabb)> {
@@ -1076,8 +1087,11 @@ impl InputTable {
             transforms,
             layout,
             texts,
+            draw_order,
+            shaders,
             NodeIdx::ROOT,
             Vec2D::new(x, y),
+            true,
             &mut out,
         );
         out
@@ -1093,10 +1107,14 @@ impl InputTable {
         texts: &TextTable,
         semantics: &SemanticsTable,
         scrolls: &mut ScrollTable,
+        draw_order: &DrawOrder,
+        shaders: &ShaderTable,
         x: f32,
         y: f32,
     ) -> PointerOutcome {
-        self.pointer_down_with_id(tree, transforms, layout, texts, semantics, scrolls, x, y, 0)
+        self.pointer_down_with_id(
+            tree, transforms, layout, texts, semantics, scrolls, draw_order, shaders, x, y, 0,
+        )
     }
 
     /// Handle pointer down at `(x, y)` for `pointer_id`.
@@ -1109,12 +1127,14 @@ impl InputTable {
         texts: &TextTable,
         semantics: &SemanticsTable,
         scrolls: &mut ScrollTable,
+        draw_order: &DrawOrder,
+        shaders: &ShaderTable,
         x: f32,
         y: f32,
         pointer_id: i32,
     ) -> PointerOutcome {
         let pos = Vec2D::new(x, y);
-        let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
+        let hit = Self::hit_test(tree, transforms, layout, texts, draw_order, shaders, x, y);
 
         // Preserve any active scroll, drag, press, or slider gesture owned by
         // another pointer so secondary multitouch pointers (e.g. a second finger
@@ -1280,11 +1300,15 @@ impl InputTable {
         layout: &LayoutTable,
         texts: &TextTable,
         scrolls: &mut ScrollTable,
+        draw_order: &DrawOrder,
+        shaders: &ShaderTable,
         x: f32,
         y: f32,
         dt: f32,
     ) -> PointerOutcome {
-        self.pointer_move_with_id(tree, transforms, layout, texts, scrolls, x, y, dt, 0)
+        self.pointer_move_with_id(
+            tree, transforms, layout, texts, scrolls, draw_order, shaders, x, y, dt, 0,
+        )
     }
 
     /// Handle pointer move at `(x, y)` with frame step `dt` for `pointer_id`.
@@ -1296,6 +1320,8 @@ impl InputTable {
         layout: &LayoutTable,
         texts: &TextTable,
         scrolls: &mut ScrollTable,
+        draw_order: &DrawOrder,
+        shaders: &ShaderTable,
         x: f32,
         y: f32,
         dt: f32,
@@ -1331,7 +1357,7 @@ impl InputTable {
             self.pressed_node = None;
         }
         if self.gesture_pointer_id.is_some_and(|gid| gid != pointer_id) {
-            let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
+            let hit = Self::hit_test(tree, transforms, layout, texts, draw_order, shaders, x, y);
             return PointerOutcome {
                 hit,
                 pressed_node: None,
@@ -1599,7 +1625,7 @@ impl InputTable {
             }
         }
 
-        let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
+        let hit = Self::hit_test(tree, transforms, layout, texts, draw_order, shaders, x, y);
         if let Some(origin) = self.press_origin {
             let still_inside = hit
                 .and_then(|n| find_ancestor_with_flag(tree, n, NodeFlags::PRESSABLE))
@@ -1635,10 +1661,14 @@ impl InputTable {
         layout: &LayoutTable,
         texts: &TextTable,
         scrolls: &mut ScrollTable,
+        draw_order: &DrawOrder,
+        shaders: &ShaderTable,
         x: f32,
         y: f32,
     ) -> PointerOutcome {
-        self.pointer_up_with_id(tree, transforms, layout, texts, scrolls, x, y, 0)
+        self.pointer_up_with_id(
+            tree, transforms, layout, texts, scrolls, draw_order, shaders, x, y, 0,
+        )
     }
 
     /// Handle pointer up at `(x, y)` for `pointer_id`. Emits `slide` when releasing a
@@ -1652,12 +1682,14 @@ impl InputTable {
         layout: &LayoutTable,
         texts: &TextTable,
         scrolls: &mut ScrollTable,
+        draw_order: &DrawOrder,
+        shaders: &ShaderTable,
         x: f32,
         y: f32,
         pointer_id: i32,
     ) -> PointerOutcome {
         self.pointer_up_with_id_and_idle(
-            tree, transforms, layout, texts, scrolls, x, y, pointer_id, 0.0,
+            tree, transforms, layout, texts, scrolls, draw_order, shaders, x, y, pointer_id, 0.0,
         )
     }
 
@@ -1671,6 +1703,8 @@ impl InputTable {
         layout: &LayoutTable,
         texts: &TextTable,
         scrolls: &mut ScrollTable,
+        draw_order: &DrawOrder,
+        shaders: &ShaderTable,
         x: f32,
         y: f32,
         pointer_id: i32,
@@ -1708,7 +1742,7 @@ impl InputTable {
             };
         }
 
-        let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
+        let hit = Self::hit_test(tree, transforms, layout, texts, draw_order, shaders, x, y);
         if self.gesture_pointer_id.is_some_and(|gid| gid != pointer_id) {
             return PointerOutcome {
                 hit,
@@ -1922,16 +1956,23 @@ pub(crate) fn find_input_box_text_input(tree: &TreeTable, node: NodeIdx) -> Opti
     None
 }
 
-/// Stacking sort key `(tier, z_index, above_rank)` for true stacking contexts
-/// matching `draw_order.rs` paint order (`0` = negative z-index stacking context,
-/// `2` = non-negative z-index / opacity stacking context, `3` = `fadeOutside == 3`).
-/// Returns `None` for non-stacking children so the common case stays zero-alloc.
+#[derive(Clone, Copy)]
+enum HitStackingLayer {
+    Negative(i32),
+    Z0,
+    Positive(i32),
+    Above(i32, f32),
+}
+
+/// Stacking layer classification for true stacking contexts matching
+/// `draw_order.rs` paint order. Returns `None` for non-stacking children so the
+/// common case stays zero-alloc.
 #[inline]
-fn child_stacking_key(
+fn child_stacking_layer(
     tree: &TreeTable,
     layout: &LayoutTable,
     child: NodeIdx,
-) -> Option<(u8, i32, f32)> {
+) -> Option<HitStackingLayer> {
     if tree.kind(child) != NodeKind::Box {
         return None;
     }
@@ -1945,15 +1986,15 @@ fn child_stacking_key(
         return None;
     }
     let z_index = z_opt.unwrap_or(0);
-    let above_rank = layout.above_rank(box_id);
-    let tier = if fade_outside == 3 {
-        3
+    if fade_outside == 3 {
+        Some(HitStackingLayer::Above(z_index, layout.above_rank(box_id)))
     } else if z_index < 0 {
-        0
+        Some(HitStackingLayer::Negative(z_index))
+    } else if z_index > 0 {
+        Some(HitStackingLayer::Positive(z_index))
     } else {
-        2
-    };
-    Some((tier, z_index, above_rank))
+        Some(HitStackingLayer::Z0)
+    }
 }
 
 #[inline]
@@ -1962,7 +2003,14 @@ fn is_positioned_box(tree: &TreeTable, layout: &LayoutTable, node: NodeIdx) -> b
 }
 
 #[inline]
-fn is_box_clipping(tree: &TreeTable, layout: &LayoutTable, node: NodeIdx) -> bool {
+fn is_viewport_box(tree: &TreeTable, layout: &LayoutTable, node: NodeIdx) -> bool {
+    tree.kind(node) == NodeKind::Box && layout.is_viewport(BoxId(tree.payload(node)))
+}
+
+/// Geometric box-clipping predicate for pointer containment (includes
+/// `HAS_SCROLL` viewports); stacking isolation uses `DrawOrder::node_isolation`.
+#[inline]
+fn is_box_geometrically_clipped(tree: &TreeTable, layout: &LayoutTable, node: NodeIdx) -> bool {
     if tree.kind(node) != NodeKind::Box {
         return false;
     }
@@ -1987,7 +2035,7 @@ fn box_clip_allows(
     node: NodeIdx,
     point: Vec2D,
 ) -> bool {
-    if is_box_clipping(tree, layout, node) {
+    if is_box_geometrically_clipped(tree, layout, node) {
         let box_id = BoxId(tree.payload(node));
         let Some(local) = world_to_local(transforms.world(node), point) else {
             return false;
@@ -2003,87 +2051,173 @@ fn box_clip_allows(
 #[allow(clippy::too_many_arguments)]
 fn collect_hoisted_layers(
     tree: &TreeTable,
+    transforms: &TransformTable,
     layout: &LayoutTable,
+    draw_order: &DrawOrder,
+    shaders: &ShaderTable,
     parent: NodeIdx,
+    skip_zero_opacity: bool,
+    collect_nonzero: bool,
     collect_z0: bool,
+    collect_above: bool,
     order: &mut usize,
-    pos_gt0: &mut Vec<(u8, i32, f32, usize, NodeIdx)>,
+    pos_above: &mut Vec<(i32, f32, usize, NodeIdx)>,
+    pos_gt0: &mut Vec<(i32, usize, NodeIdx)>,
     pos_z0: &mut Vec<HitZ0Node>,
     neg_ctxs: &mut Vec<(i32, usize, NodeIdx)>,
 ) {
+    if !collect_nonzero && !collect_z0 && !collect_above {
+        return;
+    }
     let mut child = tree.first_child(parent);
     while child.is_some() {
         let flags = tree.flags(child);
-        if !flags.intersects(NodeFlags(
+        let visible_for_pass = !flags.intersects(NodeFlags(
             NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
-        )) {
-            if let Some((tier, z_index, above_rank)) = child_stacking_key(tree, layout, child) {
-                if tier == 0 {
-                    let idx = *order;
-                    *order += 1;
-                    neg_ctxs.push((z_index, idx, child));
-                } else if tier == 2 && z_index == 0 {
-                    if collect_z0 {
-                        pos_z0.push(HitZ0Node::Ctx(child));
+        )) && (!skip_zero_opacity
+            || transforms
+                .opacity
+                .get(child.as_usize())
+                .copied()
+                .unwrap_or(1.0)
+                > 0.0);
+        if visible_for_pass {
+            if let Some(layer) = child_stacking_layer(tree, layout, child) {
+                match layer {
+                    HitStackingLayer::Above(z_index, above_rank) => {
+                        if collect_above {
+                            let idx = *order;
+                            *order += 1;
+                            pos_above.push((z_index, above_rank, idx, child));
+                        }
                     }
-                } else {
-                    let idx = *order;
-                    *order += 1;
-                    pos_gt0.push((tier, z_index, above_rank, idx, child));
+                    HitStackingLayer::Negative(z_index) => {
+                        if collect_nonzero {
+                            let idx = *order;
+                            *order += 1;
+                            neg_ctxs.push((z_index, idx, child));
+                        }
+                    }
+                    HitStackingLayer::Positive(z_index) => {
+                        if collect_nonzero {
+                            let idx = *order;
+                            *order += 1;
+                            pos_gt0.push((z_index, idx, child));
+                        }
+                    }
+                    HitStackingLayer::Z0 => {
+                        if collect_z0 {
+                            pos_z0.push(HitZ0Node::Ctx(child));
+                        }
+                    }
                 }
             } else if is_positioned_box(tree, layout, child) {
                 if collect_z0 {
                     pos_z0.push(HitZ0Node::PositionedAuto(child));
                 }
-                // Non-clipping positioned `z-index: auto` boxes hoist only
-                // non-zero stacking contexts (`z < 0`, `z > 0`, `fadeOutside == 3`)
-                // to the enclosing true stacking context (CSS 2.1 Appendix E Step 8).
-                if !is_box_clipping(tree, layout, child) {
-                    collect_hoisted_layers(
-                        tree, layout, child, false, order, pos_gt0, pos_z0, neg_ctxs,
-                    );
+                match draw_order.node_isolation(tree, layout, shaders, child) {
+                    NodeIsolation::Full => {}
+                    NodeIsolation::ClipAllowsAbove => {
+                        if collect_above {
+                            collect_hoisted_layers(
+                                tree,
+                                transforms,
+                                layout,
+                                draw_order,
+                                shaders,
+                                child,
+                                skip_zero_opacity,
+                                false,
+                                false,
+                                true,
+                                order,
+                                pos_above,
+                                pos_gt0,
+                                pos_z0,
+                                neg_ctxs,
+                            );
+                        }
+                    }
+                    NodeIsolation::None => {
+                        if collect_nonzero || collect_above {
+                            collect_hoisted_layers(
+                                tree,
+                                transforms,
+                                layout,
+                                draw_order,
+                                shaders,
+                                child,
+                                skip_zero_opacity,
+                                collect_nonzero,
+                                false,
+                                collect_above,
+                                order,
+                                pos_above,
+                                pos_gt0,
+                                pos_z0,
+                                neg_ctxs,
+                            );
+                        }
+                    }
                 }
-            } else if !is_box_clipping(tree, layout, child) {
-                collect_hoisted_layers(
-                    tree, layout, child, collect_z0, order, pos_gt0, pos_z0, neg_ctxs,
-                );
+            } else {
+                match draw_order.node_isolation(tree, layout, shaders, child) {
+                    NodeIsolation::Full => {}
+                    NodeIsolation::ClipAllowsAbove => {
+                        if collect_above {
+                            collect_hoisted_layers(
+                                tree,
+                                transforms,
+                                layout,
+                                draw_order,
+                                shaders,
+                                child,
+                                skip_zero_opacity,
+                                false,
+                                false,
+                                true,
+                                order,
+                                pos_above,
+                                pos_gt0,
+                                pos_z0,
+                                neg_ctxs,
+                            );
+                        }
+                    }
+                    NodeIsolation::None => {
+                        collect_hoisted_layers(
+                            tree,
+                            transforms,
+                            layout,
+                            draw_order,
+                            shaders,
+                            child,
+                            skip_zero_opacity,
+                            collect_nonzero,
+                            collect_z0,
+                            collect_above,
+                            order,
+                            pos_above,
+                            pos_gt0,
+                            pos_z0,
+                            neg_ctxs,
+                        );
+                    }
+                }
             }
         }
         child = tree.next_sibling(child);
     }
 }
 
-fn collect_local_z0(
-    tree: &TreeTable,
-    layout: &LayoutTable,
-    parent: NodeIdx,
-    pos_z0: &mut Vec<HitZ0Node>,
-) {
-    let mut child = tree.first_child(parent);
-    while child.is_some() {
-        let flags = tree.flags(child);
-        if !flags.intersects(NodeFlags(
-            NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
-        )) {
-            if let Some((tier, z_index, _)) = child_stacking_key(tree, layout, child) {
-                if tier == 2 && z_index == 0 {
-                    pos_z0.push(HitZ0Node::Ctx(child));
-                }
-            } else if is_positioned_box(tree, layout, child) {
-                pos_z0.push(HitZ0Node::PositionedAuto(child));
-            } else if !is_box_clipping(tree, layout, child) {
-                collect_local_z0(tree, layout, child, pos_z0);
-            }
-        }
-        child = tree.next_sibling(child);
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn hit_test_in_flow(
     tree: &TreeTable,
     transforms: &TransformTable,
     layout: &LayoutTable,
     texts: &TextTable,
+    draw_order: &DrawOrder,
+    shaders: &ShaderTable,
     node: NodeIdx,
     point: Vec2D,
 ) -> Option<NodeIdx> {
@@ -2093,14 +2227,30 @@ fn hit_test_in_flow(
     )) {
         return None;
     }
-    if is_box_clipping(tree, layout, node) {
-        return hit_test_subtree(tree, transforms, layout, texts, node, point);
+    let iso = draw_order.node_isolation(tree, layout, shaders, node);
+    if iso != NodeIsolation::None {
+        return hit_test_subtree(
+            tree,
+            transforms,
+            layout,
+            texts,
+            draw_order,
+            shaders,
+            node,
+            point,
+            iso == NodeIsolation::Full,
+        );
+    }
+    if !box_clip_allows(tree, transforms, layout, node, point) {
+        return None;
     }
     let mut child = tree.last_child(node);
     while child.is_some() {
-        if child_stacking_key(tree, layout, child).is_none()
+        if child_stacking_layer(tree, layout, child).is_none()
             && !is_positioned_box(tree, layout, child)
-            && let Some(hit) = hit_test_in_flow(tree, transforms, layout, texts, child, point)
+            && let Some(hit) = hit_test_in_flow(
+                tree, transforms, layout, texts, draw_order, shaders, child, point,
+            )
         {
             return Some(hit);
         }
@@ -2109,11 +2259,14 @@ fn hit_test_in_flow(
     hit_test_self(tree, transforms, layout, texts, node, point)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hit_test_positioned_auto(
     tree: &TreeTable,
     transforms: &TransformTable,
     layout: &LayoutTable,
     texts: &TextTable,
+    draw_order: &DrawOrder,
+    shaders: &ShaderTable,
     node: NodeIdx,
     point: Vec2D,
 ) -> Option<NodeIdx> {
@@ -2123,19 +2276,53 @@ fn hit_test_positioned_auto(
     )) {
         return None;
     }
-    if is_box_clipping(tree, layout, node) {
-        return hit_test_subtree(tree, transforms, layout, texts, node, point);
+    let iso = draw_order.node_isolation(tree, layout, shaders, node);
+    if iso != NodeIsolation::None {
+        return hit_test_subtree(
+            tree,
+            transforms,
+            layout,
+            texts,
+            draw_order,
+            shaders,
+            node,
+            point,
+            iso == NodeIsolation::Full,
+        );
     }
-    let mut local_z0: Vec<HitZ0Node> = Vec::new();
-    collect_local_z0(tree, layout, node, &mut local_z0);
+    if !box_clip_allows(tree, transforms, layout, node, point) {
+        return None;
+    }
+    let mut pos_above = Vec::new();
+    let mut pos_gt0 = Vec::new();
+    let mut local_z0 = Vec::new();
+    let mut neg_ctxs = Vec::new();
+    let mut order = 0usize;
+    collect_hoisted_layers(
+        tree,
+        transforms,
+        layout,
+        draw_order,
+        shaders,
+        node,
+        false,
+        false,
+        true,
+        false,
+        &mut order,
+        &mut pos_above,
+        &mut pos_gt0,
+        &mut local_z0,
+        &mut neg_ctxs,
+    );
     for &item in local_z0.iter().rev() {
         let hit = match item {
-            HitZ0Node::Ctx(child_ctx) => {
-                hit_test_subtree(tree, transforms, layout, texts, child_ctx, point)
-            }
-            HitZ0Node::PositionedAuto(child_pos) => {
-                hit_test_positioned_auto(tree, transforms, layout, texts, child_pos, point)
-            }
+            HitZ0Node::Ctx(child_ctx) => hit_test_subtree(
+                tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
+            ),
+            HitZ0Node::PositionedAuto(child_pos) => hit_test_positioned_auto(
+                tree, transforms, layout, texts, draw_order, shaders, child_pos, point,
+            ),
         };
         if hit.is_some() {
             return hit;
@@ -2143,9 +2330,11 @@ fn hit_test_positioned_auto(
     }
     let mut child = tree.last_child(node);
     while child.is_some() {
-        if child_stacking_key(tree, layout, child).is_none()
+        if child_stacking_layer(tree, layout, child).is_none()
             && !is_positioned_box(tree, layout, child)
-            && let Some(hit) = hit_test_in_flow(tree, transforms, layout, texts, child, point)
+            && let Some(hit) = hit_test_in_flow(
+                tree, transforms, layout, texts, draw_order, shaders, child, point,
+            )
         {
             return Some(hit);
         }
@@ -2218,13 +2407,17 @@ fn hit_test_self(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hit_test_subtree(
     tree: &TreeTable,
     transforms: &TransformTable,
     layout: &LayoutTable,
     texts: &TextTable,
+    draw_order: &DrawOrder,
+    shaders: &ShaderTable,
     node: NodeIdx,
     point: Vec2D,
+    collect_above: bool,
 ) -> Option<NodeIdx> {
     let flags = tree.flags(node);
     if flags.intersects(NodeFlags(
@@ -2232,97 +2425,160 @@ fn hit_test_subtree(
     )) {
         return None;
     }
-    if !box_clip_allows(tree, transforms, layout, node, point) {
-        return None;
-    }
+    let clip_ok = box_clip_allows(tree, transforms, layout, node, point);
+    let node_is_viewport = node != NodeIdx::ROOT && is_viewport_box(tree, layout, node);
 
     // Collect hoisted child stacking layers in forward tree order across
-    // non-stacking, non-clipping wrappers (matching draw_order.rs / CSS 2.1
+    // non-stacking, non-isolating wrappers (matching draw_order.rs / CSS 2.1
     // Appendix E Step 8). All Vecs stay zero-allocation when empty.
-    let mut pos_gt0: Vec<(u8, i32, f32, usize, NodeIdx)> = Vec::new();
+    let mut pos_above: Vec<(i32, f32, usize, NodeIdx)> = Vec::new();
+    let mut pos_gt0: Vec<(i32, usize, NodeIdx)> = Vec::new();
     let mut pos_z0: Vec<HitZ0Node> = Vec::new();
     let mut neg_ctxs: Vec<(i32, usize, NodeIdx)> = Vec::new();
     let mut order = 0usize;
+
+    if !clip_ok {
+        if collect_above && !node_is_viewport && draw_order.has_above_ctxs() {
+            collect_hoisted_layers(
+                tree,
+                transforms,
+                layout,
+                draw_order,
+                shaders,
+                node,
+                false,
+                false,
+                false,
+                true,
+                &mut order,
+                &mut pos_above,
+                &mut pos_gt0,
+                &mut pos_z0,
+                &mut neg_ctxs,
+            );
+            if !pos_above.is_empty() {
+                pos_above.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.total_cmp(&a.1))
+                        .then_with(|| b.2.cmp(&a.2))
+                });
+                for &(_, _, _, child_ctx) in &pos_above {
+                    if let Some(hit) = hit_test_subtree(
+                        tree, transforms, layout, texts, draw_order, shaders, child_ctx, point,
+                        true,
+                    ) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
     collect_hoisted_layers(
         tree,
+        transforms,
         layout,
+        draw_order,
+        shaders,
         node,
+        false,
         true,
+        true,
+        collect_above,
         &mut order,
+        &mut pos_above,
         &mut pos_gt0,
         &mut pos_z0,
         &mut neg_ctxs,
     );
 
-    // 1. Positive z-index & fadeOutside==3 stacking contexts (front-to-back).
-    if !pos_gt0.is_empty() {
-        pos_gt0.sort_by(|a, b| {
+    // 1. `fadeOutside == 3` above-list stacking contexts (front-to-back).
+    if !pos_above.is_empty() {
+        pos_above.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.2.total_cmp(&a.2))
-                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
         });
-        for &(_, _, _, _, child_ctx) in &pos_gt0 {
-            if let Some(hit) = hit_test_subtree(tree, transforms, layout, texts, child_ctx, point) {
+        for &(_, _, _, child_ctx) in &pos_above {
+            if let Some(hit) = hit_test_subtree(
+                tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
+            ) {
                 return Some(hit);
             }
         }
     }
 
-    // 2. CSS Step 8 (z-level 0): positioned `z-index: auto` boxes and `z-index: 0` /
+    // 2. Positive z-index stacking contexts (front-to-back).
+    if !pos_gt0.is_empty() {
+        pos_gt0.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for &(_, _, child_ctx) in &pos_gt0 {
+            if let Some(hit) = hit_test_subtree(
+                tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
+            ) {
+                return Some(hit);
+            }
+        }
+    }
+
+    // 3. CSS Step 8 (z-level 0): positioned `z-index: auto` boxes and `z-index: 0` /
     //    `opacity < 1` stacking contexts interleaved in reverse tree order.
     for &item in pos_z0.iter().rev() {
         let hit = match item {
-            HitZ0Node::Ctx(child_ctx) => {
-                hit_test_subtree(tree, transforms, layout, texts, child_ctx, point)
-            }
-            HitZ0Node::PositionedAuto(child_pos) => {
-                hit_test_positioned_auto(tree, transforms, layout, texts, child_pos, point)
-            }
+            HitZ0Node::Ctx(child_ctx) => hit_test_subtree(
+                tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
+            ),
+            HitZ0Node::PositionedAuto(child_pos) => hit_test_positioned_auto(
+                tree, transforms, layout, texts, draw_order, shaders, child_pos, point,
+            ),
         };
         if hit.is_some() {
             return hit;
         }
     }
 
-    // 3. Normal in-flow non-positioned descendants in reverse tree order.
+    // 4. Normal in-flow non-positioned descendants in reverse tree order.
     let mut child = tree.last_child(node);
     while child.is_some() {
-        if child_stacking_key(tree, layout, child).is_none()
+        if child_stacking_layer(tree, layout, child).is_none()
             && !is_positioned_box(tree, layout, child)
-            && let Some(hit) = hit_test_in_flow(tree, transforms, layout, texts, child, point)
+            && let Some(hit) = hit_test_in_flow(
+                tree, transforms, layout, texts, draw_order, shaders, child, point,
+            )
         {
             return Some(hit);
         }
         child = tree.prev_sibling(child);
     }
 
-    let neg_behind_self = node == NodeIdx::ROOT || flags.contains(NodeFlags::IS_STACKING_CTX);
+    let neg_behind_self = node == NodeIdx::ROOT
+        || flags.contains(NodeFlags::IS_STACKING_CTX)
+        || child_stacking_layer(tree, layout, node).is_some();
     if neg_behind_self {
-        // 4a. Stacking context owner itself (paints in front of negative z-index children).
+        // 5a. Stacking context owner itself (paints in front of negative z-index children).
         if let Some(hit) = hit_test_self(tree, transforms, layout, texts, node, point) {
             return Some(hit);
         }
-        // 5a. Negative z-index stacking contexts (front-to-back; painted behind owner).
+        // 6a. Negative z-index stacking contexts (front-to-back; painted behind owner).
         if !neg_ctxs.is_empty() {
             neg_ctxs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
             for &(_, _, child_ctx) in &neg_ctxs {
-                if let Some(hit) =
-                    hit_test_subtree(tree, transforms, layout, texts, child_ctx, point)
-                {
+                if let Some(hit) = hit_test_subtree(
+                    tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
+                ) {
                     return Some(hit);
                 }
             }
         }
     } else {
-        // 4b. Isolated non-stacking clipping container paints negative z-index children
-        //     after its own box paint and inside its clip.
+        // 5b. Isolated non-stacking container paints negative z-index children
+        //     after its own box paint and inside its isolation scope.
         if !neg_ctxs.is_empty() {
             neg_ctxs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
             for &(_, _, child_ctx) in &neg_ctxs {
-                if let Some(hit) =
-                    hit_test_subtree(tree, transforms, layout, texts, child_ctx, point)
-                {
+                if let Some(hit) = hit_test_subtree(
+                    tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
+                ) {
                     return Some(hit);
                 }
             }
@@ -2356,13 +2612,169 @@ fn transform_local_bounds(world: Mat2D, width: f32, height: f32) -> Aabb {
     Aabb::new(min_x, min_y, max_x, max_y)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_hits_in_flow(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    texts: &TextTable,
+    draw_order: &DrawOrder,
+    shaders: &ShaderTable,
+    node: NodeIdx,
+    point: Vec2D,
+    out: &mut Vec<(NodeIdx, Aabb)>,
+) {
+    let flags = tree.flags(node);
+    if flags.intersects(NodeFlags(
+        NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
+    )) {
+        return;
+    }
+    if transforms
+        .opacity
+        .get(node.as_usize())
+        .copied()
+        .unwrap_or(1.0)
+        <= 0.0
+    {
+        return;
+    }
+    let iso = draw_order.node_isolation(tree, layout, shaders, node);
+    if iso != NodeIsolation::None {
+        collect_hits_subtree(
+            tree,
+            transforms,
+            layout,
+            texts,
+            draw_order,
+            shaders,
+            node,
+            point,
+            iso == NodeIsolation::Full,
+            out,
+        );
+        return;
+    }
+    if !box_clip_allows(tree, transforms, layout, node, point) {
+        return;
+    }
+    let mut child = tree.last_child(node);
+    while child.is_some() {
+        if child_stacking_layer(tree, layout, child).is_none()
+            && !is_positioned_box(tree, layout, child)
+        {
+            collect_hits_in_flow(
+                tree, transforms, layout, texts, draw_order, shaders, child, point, out,
+            );
+        }
+        child = tree.prev_sibling(child);
+    }
+    collect_hits_self(tree, transforms, layout, texts, node, point, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_hits_positioned_auto(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    texts: &TextTable,
+    draw_order: &DrawOrder,
+    shaders: &ShaderTable,
+    node: NodeIdx,
+    point: Vec2D,
+    out: &mut Vec<(NodeIdx, Aabb)>,
+) {
+    let flags = tree.flags(node);
+    if flags.intersects(NodeFlags(
+        NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
+    )) {
+        return;
+    }
+    if transforms
+        .opacity
+        .get(node.as_usize())
+        .copied()
+        .unwrap_or(1.0)
+        <= 0.0
+    {
+        return;
+    }
+    let iso = draw_order.node_isolation(tree, layout, shaders, node);
+    if iso != NodeIsolation::None {
+        collect_hits_subtree(
+            tree,
+            transforms,
+            layout,
+            texts,
+            draw_order,
+            shaders,
+            node,
+            point,
+            iso == NodeIsolation::Full,
+            out,
+        );
+        return;
+    }
+    if !box_clip_allows(tree, transforms, layout, node, point) {
+        return;
+    }
+    let mut pos_above = Vec::new();
+    let mut pos_gt0 = Vec::new();
+    let mut local_z0 = Vec::new();
+    let mut neg_ctxs = Vec::new();
+    let mut order = 0usize;
+    collect_hoisted_layers(
+        tree,
+        transforms,
+        layout,
+        draw_order,
+        shaders,
+        node,
+        true,
+        false,
+        true,
+        false,
+        &mut order,
+        &mut pos_above,
+        &mut pos_gt0,
+        &mut local_z0,
+        &mut neg_ctxs,
+    );
+    for &item in local_z0.iter().rev() {
+        match item {
+            HitZ0Node::Ctx(child_ctx) => collect_hits_subtree(
+                tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true, out,
+            ),
+            HitZ0Node::PositionedAuto(child_pos) => collect_hits_positioned_auto(
+                tree, transforms, layout, texts, draw_order, shaders, child_pos, point, out,
+            ),
+        }
+    }
+    let mut child = tree.last_child(node);
+    while child.is_some() {
+        if child_stacking_layer(tree, layout, child).is_none()
+            && !is_positioned_box(tree, layout, child)
+        {
+            collect_hits_in_flow(
+                tree, transforms, layout, texts, draw_order, shaders, child, point, out,
+            );
+        }
+        child = tree.prev_sibling(child);
+    }
+    collect_hits_self(tree, transforms, layout, texts, node, point, out);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_hits_subtree(
     tree: &TreeTable,
     transforms: &TransformTable,
     layout: &LayoutTable,
     texts: &TextTable,
+    draw_order: &DrawOrder,
+    shaders: &ShaderTable,
     node: NodeIdx,
     point: Vec2D,
+    collect_above: bool,
     out: &mut Vec<(NodeIdx, Aabb)>,
 ) {
     let flags = tree.flags(node);
@@ -2376,35 +2788,152 @@ fn collect_hits_subtree(
         return;
     }
 
-    let kind = tree.kind(node);
-    if kind == NodeKind::Box {
-        let box_id = BoxId(tree.payload(node));
-        if flags.intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::HAS_SCROLL.0))
-            || layout.box_clips_overflow(box_id)
-        {
-            let Some(local) = world_to_local(transforms.world(node), point) else {
-                return;
-            };
-            let rect = layout.solved_rect(box_id);
-            let bounds = Aabb::new(0.0, 0.0, rect.width, rect.height);
-            let radii = layout.box_radii(box_id);
-            if !overflow_clip_contains(local, bounds, radii, (true, true)) {
-                return;
+    let clip_ok = box_clip_allows(tree, transforms, layout, node, point);
+    let node_is_viewport = node != NodeIdx::ROOT && is_viewport_box(tree, layout, node);
+    let mut pos_above: Vec<(i32, f32, usize, NodeIdx)> = Vec::new();
+    let mut pos_gt0: Vec<(i32, usize, NodeIdx)> = Vec::new();
+    let mut pos_z0: Vec<HitZ0Node> = Vec::new();
+    let mut neg_ctxs: Vec<(i32, usize, NodeIdx)> = Vec::new();
+    let mut order = 0usize;
+
+    if !clip_ok {
+        if collect_above && !node_is_viewport && draw_order.has_above_ctxs() {
+            collect_hoisted_layers(
+                tree,
+                transforms,
+                layout,
+                draw_order,
+                shaders,
+                node,
+                true,
+                false,
+                false,
+                true,
+                &mut order,
+                &mut pos_above,
+                &mut pos_gt0,
+                &mut pos_z0,
+                &mut neg_ctxs,
+            );
+            if !pos_above.is_empty() {
+                pos_above.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.total_cmp(&a.1))
+                        .then_with(|| b.2.cmp(&a.2))
+                });
+                for &(_, _, _, child_ctx) in &pos_above {
+                    collect_hits_subtree(
+                        tree, transforms, layout, texts, draw_order, shaders, child_ctx, point,
+                        true, out,
+                    );
+                }
             }
         }
+        return;
     }
 
-    // Visit children in reverse sibling (front-to-back paint) order.
+    collect_hoisted_layers(
+        tree,
+        transforms,
+        layout,
+        draw_order,
+        shaders,
+        node,
+        true,
+        true,
+        true,
+        collect_above,
+        &mut order,
+        &mut pos_above,
+        &mut pos_gt0,
+        &mut pos_z0,
+        &mut neg_ctxs,
+    );
+
+    if !pos_above.is_empty() {
+        pos_above.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        for &(_, _, _, child_ctx) in &pos_above {
+            collect_hits_subtree(
+                tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true, out,
+            );
+        }
+    }
+    if !pos_gt0.is_empty() {
+        pos_gt0.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for &(_, _, child_ctx) in &pos_gt0 {
+            collect_hits_subtree(
+                tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true, out,
+            );
+        }
+    }
+    for &item in pos_z0.iter().rev() {
+        match item {
+            HitZ0Node::Ctx(child_ctx) => collect_hits_subtree(
+                tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true, out,
+            ),
+            HitZ0Node::PositionedAuto(child_pos) => collect_hits_positioned_auto(
+                tree, transforms, layout, texts, draw_order, shaders, child_pos, point, out,
+            ),
+        }
+    }
     let mut child = tree.last_child(node);
     while child.is_some() {
-        collect_hits_subtree(tree, transforms, layout, texts, child, point, out);
+        if child_stacking_layer(tree, layout, child).is_none()
+            && !is_positioned_box(tree, layout, child)
+        {
+            collect_hits_in_flow(
+                tree, transforms, layout, texts, draw_order, shaders, child, point, out,
+            );
+        }
         child = tree.prev_sibling(child);
     }
 
+    let neg_behind_self = node == NodeIdx::ROOT
+        || flags.contains(NodeFlags::IS_STACKING_CTX)
+        || child_stacking_layer(tree, layout, node).is_some();
+    if neg_behind_self {
+        collect_hits_self(tree, transforms, layout, texts, node, point, out);
+        if !neg_ctxs.is_empty() {
+            neg_ctxs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for &(_, _, child_ctx) in &neg_ctxs {
+                collect_hits_subtree(
+                    tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
+                    out,
+                );
+            }
+        }
+    } else {
+        if !neg_ctxs.is_empty() {
+            neg_ctxs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for &(_, _, child_ctx) in &neg_ctxs {
+                collect_hits_subtree(
+                    tree, transforms, layout, texts, draw_order, shaders, child_ctx, point, true,
+                    out,
+                );
+            }
+        }
+        collect_hits_self(tree, transforms, layout, texts, node, point, out);
+    }
+}
+
+fn collect_hits_self(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    texts: &TextTable,
+    node: NodeIdx,
+    point: Vec2D,
+    out: &mut Vec<(NodeIdx, Aabb)>,
+) {
     if !tree.node_is_css_visible(node) {
         return;
     }
-    match kind {
+    let ni = node.as_usize();
+    match tree.kind(node) {
         NodeKind::Text => {
             let text_id = TextId(tree.payload(node));
             let world = transforms.world(node);
