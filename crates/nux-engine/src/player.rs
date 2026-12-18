@@ -2337,6 +2337,57 @@ mod tests {
     }
 
     #[test]
+    fn collect_subtree_text_respects_css_visibility_override_and_prunes_collapsed() {
+        use crate::input::{PROP_TEXT_INPUT_MULTILINE, PROP_TEXT_INPUT_TEXT, TYPE_TEXT_INPUT};
+        use crate::nxcb::NxcbBuilder;
+        use crate::scene::TYPE_LAYOUT_COMPONENT;
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let file = EngineFile::new_empty(200.0, 400.0).expect("empty file");
+        let mut player = file.instantiate(0).expect("player");
+        let _ = player.set_layout_size(200.0, 400.0);
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            // Hidden container (`visibility: hidden`).
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::VISIBILITY, 1)
+            // Child inheriting hidden visibility.
+            .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(13, TYPE_TEXT_INPUT, Some(ObjectRef::Id(12)), None)
+            .set_text(ObjectRef::Id(13), PROP_TEXT_INPUT_TEXT, "Hidden inside hidden")
+            .set_bool(ObjectRef::Id(13), PROP_TEXT_INPUT_MULTILINE, false)
+            // Child opting back into `visibility: visible`.
+            .create(14, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), Some(ObjectRef::Id(12)))
+            .create(15, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(14)), None)
+            .set_unsigned(ObjectRef::Id(15), css_keys::VISIBILITY, 0)
+            .create(16, TYPE_TEXT_INPUT, Some(ObjectRef::Id(14)), None)
+            .set_text(ObjectRef::Id(16), PROP_TEXT_INPUT_TEXT, "Visible inside hidden")
+            .set_bool(ObjectRef::Id(16), PROP_TEXT_INPUT_MULTILINE, false)
+            // Collapsed container (`display: none`) containing an explicit `visibility: visible` child.
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), Some(ObjectRef::Id(10)))
+            .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 3)
+            .create(22, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(20)), None)
+            .create(23, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(23), css_keys::VISIBILITY, 0)
+            .create(24, TYPE_TEXT_INPUT, Some(ObjectRef::Id(22)), None)
+            .set_text(ObjectRef::Id(24), PROP_TEXT_INPUT_TEXT, "Hidden by collapsed branch")
+            .set_bool(ObjectRef::Id(24), PROP_TEXT_INPUT_MULTILINE, false);
+
+        player.apply_command_buffer(&b.finish()).expect("apply");
+        player.refresh_layout();
+
+        assert_eq!(
+            player.scene.collect_subtree_text(0),
+            vec!["Visible inside hidden"]
+        );
+        let collapsed_child = player.scene.command_slot(22).expect("collapsed child slot");
+        assert!(player.scene.collect_subtree_text(collapsed_child).is_empty());
+    }
+
+    #[test]
     fn component_origin_pivot_visibility_override_artboard_block_and_shared_artboards() {
         use crate::nxcb::NxcbBuilder;
         use crate::scene::{
