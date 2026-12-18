@@ -162,9 +162,35 @@ pub struct Scene3dScriptModuleSummary {
     /// True iff any proto in the module reads Scene3D-exclusive globals
     /// (`Quat` or `Mesh3D`).
     pub references_scene3d_globals: bool,
-    /// True iff static validation proves the chunk fits within the hardened VM
-    /// heap budget without environment-dependent import table keys.
+    /// Conservative upper bound on `Vm::load` heap bytes for the bytecode itself
+    /// (excluding the interned chunk name).
+    pub estimated_load_heap_bytes: usize,
+    /// True iff any constant requires live VM environment lookup during load.
+    pub has_env_dependent_constants: bool,
+    /// True iff static validation proves the chunk (for an empty chunk name)
+    /// fits within the hardened VM heap budget without environment-dependent
+    /// import table keys.
     pub fits_hardened_vm_zero_boot: bool,
+}
+
+impl Scene3dScriptModuleSummary {
+    /// Returns `true` iff this validated module together with `chunk_name` fits
+    /// within the hardened VM zero-boot load-heap ceiling.
+    pub fn fits_hardened_vm_zero_boot_for_name(&self, chunk_name: &str) -> bool {
+        #[cfg(feature = "scripting-luau")]
+        {
+            !self.has_env_dependent_constants
+                && luau_bindings::load_heap_fits_hardened_vm_zero_boot(
+                    self.estimated_load_heap_bytes,
+                    chunk_name.len(),
+                )
+        }
+        #[cfg(not(feature = "scripting-luau"))]
+        {
+            let _ = chunk_name;
+            false
+        }
+    }
 }
 
 /// Shadow mode on `<scene3d>`.
@@ -3384,8 +3410,10 @@ impl Scene3dTable {
             Ok(Scene3dScriptModuleSummary {
                 main_returns_pure_closure: summary.main_returns_pure_closure,
                 references_scene3d_globals: summary.references_scene3d_globals,
+                estimated_load_heap_bytes: summary.estimated_load_heap_bytes,
+                has_env_dependent_constants: summary.has_env_dependent_constants,
                 fits_hardened_vm_zero_boot: luau_bindings::summary_fits_hardened_vm_zero_boot(
-                    &summary,
+                    &summary, 0,
                 ),
             })
         }
@@ -3640,6 +3668,27 @@ impl Scene3dTable {
             }
         }
         invalidated_any
+    }
+
+    /// Evict cached CPU and GPU state for `asset_id` when its stored revision is
+    /// superseded by `current_revision` (used when a retired 3D scene skips
+    /// eager re-baking of replacement `.glb` assets).
+    pub fn evict_superseded_model_asset(&mut self, asset_id: u32, current_revision: u64) -> bool {
+        let mut reg = self.registry.borrow_mut();
+        let superseded = reg
+            .models_by_id
+            .get(&asset_id)
+            .is_some_and(|existing| existing.revision != current_revision);
+        if !superseded {
+            return false;
+        }
+        reg.models_by_id.remove(&asset_id);
+        reg.model_prim_bounds.remove(&asset_id);
+        reg.model_prim_morph_bounds.remove(&asset_id);
+        reg.model_names.retain(|_, &mut id| id != asset_id);
+        drop(reg);
+        self.gpu.invalidate_model_asset(asset_id);
+        true
     }
 
     pub fn sync_model_asset(&mut self, asset: RegisteredModel3dAsset) -> bool {
@@ -17450,7 +17499,7 @@ mod tests {
         );
 
         let mut scene = Scene::with_size(200.0, 200.0);
-        scene.register_script_bytecode(1, "pure.luau", pure_enveloped);
+        scene.register_script_bytecode(1, "pure.luau", pure_enveloped.clone());
         scene
             .apply_command_buffer(&build_scene3d_box_batch(1, false))
             .expect("apply");
@@ -17581,6 +17630,18 @@ mod tests {
             "huge.luau",
             &huge_env
         ));
+
+        // Oversized chunk name exceeding the 32 MiB hardened VM memory budget must
+        // bypass zero-VM admission and fail cleanly when `Vm::load` interns it.
+        let oversized_name = "n".repeat(crate::script::DEFAULT_SCRIPT_VM_MEMORY_BYTES);
+        assert!(
+            !summary.fits_hardened_vm_zero_boot_for_name(&oversized_name),
+            "chunk name length must be accounted for in zero-VM load-heap admission"
+        );
+        assert!(
+            !Scene3dTable::validate_scene3d_enveloped_module(&oversized_name, &pure_enveloped),
+            "oversized chunk name must be rejected by Scene3dTable::validate_scene3d_enveloped_module"
+        );
     }
 
     #[test]
@@ -17805,6 +17866,227 @@ mod tests {
             }),
             "canvas factory staged alongside 3D lazy sync must observe resolved 200px width: {:?}",
             s4.script_events
+        );
+
+        // 5. Late-arriving canvas script bytecode staged on a pre-existing `<canvas>` node
+        //    must advance `scene.revision()` so static drawables invalidate redraw caches.
+        let mut file5 = EngineFile::new_empty(400.0, 400.0).expect("file5");
+        let mut player5 = file5.instantiate(0).expect("player5");
+        let mut late_canvas = NxcbBuilder::new();
+        late_canvas.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        late_canvas.create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None);
+        late_canvas.set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1);
+        late_canvas.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 160.0);
+        late_canvas.set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1);
+        late_canvas.set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 160.0);
+        late_canvas.create(
+            3,
+            crate::script::TYPE_SCRIPTED_DRAWABLE,
+            Some(ObjectRef::Id(1)),
+            None,
+        );
+        late_canvas.set_unsigned(
+            ObjectRef::Id(3),
+            crate::script::PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            777,
+        );
+        player5
+            .apply_command_buffer(&late_canvas.finish())
+            .expect("create waiting canvas");
+        let _ = player5
+            .step(&EngineStepInput::default())
+            .expect("initial step before late script");
+        let rev_before_late_canvas = player5.scene.revision();
+        let static_canvas = compile_luau(r#"return function() return { draw = function() end } end"#);
+        let mut static_canvas_env = vec![0u8];
+        static_canvas_env.extend_from_slice(&static_canvas);
+        file5.register_script_with_id(777, "late_static.luau", static_canvas_env);
+        player5.sync_assets();
+        assert!(
+            player5.scene.revision() > rev_before_late_canvas,
+            "staging and instantiating a late canvas script must bump scene revision for redraw invalidation"
+        );
+
+        // 6. Empty driver batch that triggers lazy GLB sync + Scene3D init must mark
+        //    `EngineWriter::wrote()` and settle in the same driver round.
+        let mut file6 = EngineFile::new_empty(400.0, 400.0).expect("file6");
+        let (sid6, _) = file6.register_script("driver_late.luau", {
+            let mut env = vec![0u8];
+            env.extend_from_slice(&compile_luau(
+                r#"
+                return function(scene)
+                    return {
+                        init = function(self)
+                            local m = scene:model("driver_late.glb")
+                            scene:spawn(m)
+                            scene:emit("driver_settled", 1)
+                        end,
+                    }
+                end
+                "#,
+            ));
+            env
+        });
+        let mut player6 = file6.instantiate(0).expect("player6");
+        player6
+            .apply_command_buffer(&build_scene3d_box_batch(sid6, false))
+            .expect("create scene3d waiting on driver_late.glb");
+        let _ = player6
+            .step(&EngineStepInput::default())
+            .expect("step before driver_late.glb");
+        // Register the late GLB inside driver round 0 and apply an empty batch to
+        // exercise lazy sync settling in the same driver round.
+        let wrote_flag = std::rc::Rc::new(std::cell::Cell::new(false));
+        struct MidStepGlbDriver {
+            ran: bool,
+            file: EngineFile,
+            glb: Vec<u8>,
+            wrote_flag: std::rc::Rc<std::cell::Cell<bool>>,
+            empty_batch: Vec<u8>,
+        }
+        impl crate::player::EngineDriver for MidStepGlbDriver {
+            fn drive(
+                &mut self,
+                round: crate::player::EngineDriverRound<'_>,
+                writer: &mut crate::player::EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if round.index == 0 && !self.ran {
+                    self.ran = true;
+                    self.file
+                        .register_model3d_validated("driver_late.glb", self.glb.clone())
+                        .expect("register driver_late.glb mid-round");
+                    writer
+                        .apply_command_buffer(&self.empty_batch)
+                        .map_err(|e| format!("{e:?}"))?;
+                    self.wrote_flag.set(writer.wrote());
+                }
+                Ok(())
+            }
+        }
+        player6.set_driver(Some(Box::new(MidStepGlbDriver {
+            ran: false,
+            file: file6.clone(),
+            glb: minimal_test_glb(),
+            wrote_flag: std::rc::Rc::clone(&wrote_flag),
+            empty_batch: empty_batch.clone(),
+        })));
+        let s6 = player6
+            .step(&EngineStepInput::default())
+            .expect("step with mid-round GLB + empty batch");
+        assert!(
+            wrote_flag.get(),
+            "empty batch triggering lazy GLB sync must mark EngineWriter::wrote()"
+        );
+        assert!(
+            s6.driver_wrote,
+            "EngineStepOutput must report driver_wrote when lazy sync mutated scene"
+        );
+        assert!(
+            s6.script_events.iter().any(|e| e.name == "driver_settled"),
+            "Scene3D controller initialized during empty driver batch must settle in the same step: {:?}",
+            s6.script_events
+        );
+
+        // 7. Replacing a GLB asset after retiring the last 3D node must release strong
+        //    references to the superseded `BakedScene` without eagerly baking the replacement.
+        let mut file7 = EngineFile::new_empty(400.0, 400.0).expect("file7");
+        let (mid7, _) = file7
+            .register_model3d_validated("replaceable.glb", minimal_test_glb())
+            .expect("register v1 replaceable.glb");
+        let mut player7 = file7.instantiate(0).expect("player7");
+        let mut m7_create = NxcbBuilder::new();
+        m7_create.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        m7_create.create(2, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None);
+        m7_create.set_unsigned(ObjectRef::Id(2), PROP_MODEL3D_ASSET_ID, mid7);
+        player7
+            .apply_command_buffer(&m7_create.finish())
+            .expect("mount replaceable model");
+        let weak_v1_baked = std::sync::Arc::downgrade(
+            &player7
+                .scene
+                .models
+                .registered_asset(mid7)
+                .expect("v1 synced into models")
+                .baked,
+        );
+        assert!(weak_v1_baked.upgrade().is_some());
+
+        // Retire the last 3D node so player7 becomes 2D-only again.
+        let mut m7_drop = NxcbBuilder::new();
+        m7_drop.drop_element(ObjectRef::Id(1));
+        player7
+            .apply_command_buffer(&m7_drop.finish())
+            .expect("drop replaceable model");
+        assert!(!player7.scene.has_live_3d_nodes());
+
+        // Replace asset `mid7` with a new unbaked GLB payload and sync player7.
+        reset_glb_bake_count();
+        let mut glb_v2 = minimal_test_glb();
+        glb_v2.extend_from_slice(&[0u8; 4]); // distinct bytes so store drops v1 cached Arc
+        file7.register_model3d_with_id(mid7, "replaceable.glb", glb_v2);
+        player7.sync_assets();
+        assert_eq!(
+            glb_bake_count(),
+            0,
+            "retired 3D scene must not eagerly bake replacement GLB"
+        );
+        assert!(
+            weak_v1_baked.upgrade().is_none(),
+            "superseded GLB BakedScene must be evicted from retired 3D scene caches"
+        );
+        assert!(
+            player7.scene.models.registered_asset(mid7).is_none(),
+            "superseded model must be removed from Model3dTable"
+        );
+
+        // 8. `apply_command_buffer` receipt revision must match final `scene.revision()`
+        //    even when a canvas resize callback bumps revision at the end of the batch.
+        let mut file8 = EngineFile::new_empty(400.0, 400.0).expect("file8");
+        let resize_canvas = compile_luau(
+            r#"
+            return function()
+                return {
+                    resize = function(self, w, h) end,
+                    draw = function(self, r) end,
+                }
+            end
+            "#,
+        );
+        let mut resize_canvas_env = vec![0u8];
+        resize_canvas_env.extend_from_slice(&resize_canvas);
+        let (cid8, _) = file8.register_script("resize_rev.luau", resize_canvas_env);
+        let mut player8 = file8.instantiate(0).expect("player8");
+        let mut c8 = NxcbBuilder::new();
+        c8.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+        c8.create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None);
+        c8.set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1);
+        c8.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0);
+        c8.set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1);
+        c8.set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0);
+        c8.create(
+            3,
+            crate::script::TYPE_SCRIPTED_DRAWABLE,
+            Some(ObjectRef::Id(1)),
+            None,
+        );
+        c8.set_unsigned(
+            ObjectRef::Id(3),
+            crate::script::PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            cid8,
+        );
+        let r8_init = player8
+            .apply_command_buffer(&c8.finish())
+            .expect("create resizable canvas");
+        assert_eq!(r8_init.revision, player8.scene.revision());
+        let mut c8_resize = NxcbBuilder::new();
+        c8_resize.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 220.0);
+        let r8_resize = player8
+            .apply_command_buffer(&c8_resize.finish())
+            .expect("resize canvas width");
+        assert_eq!(
+            r8_resize.revision,
+            player8.scene.revision(),
+            "batch receipt revision must capture post-layout/post-resize revision bumps"
         );
     }
 }

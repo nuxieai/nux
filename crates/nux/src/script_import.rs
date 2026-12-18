@@ -571,7 +571,7 @@ impl EngineScriptHost {
         //    scripts that guard optional 3D globals like `if Quat ~= nil`),
         //    without booting `<canvas>` `ScriptVm` upfront for `<scene3d>`
         //    controllers.
-        if summary.main_returns_pure_closure && summary.fits_hardened_vm_zero_boot {
+        if summary.main_returns_pure_closure && summary.fits_hardened_vm_zero_boot_for_name(name) {
             self.bound_render_context = Some(candidate_context);
             self.programs.remove(name);
             self.pending_scripts.insert(name.to_owned(), bytes.to_vec());

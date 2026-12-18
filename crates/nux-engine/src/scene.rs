@@ -1360,23 +1360,34 @@ impl Scene {
         }
     }
 
+    pub(crate) fn evict_superseded_model3d_asset(
+        &mut self,
+        asset_id: u32,
+        current_revision: u64,
+    ) {
+        self.models.evict_superseded_asset(asset_id, current_revision);
+        self.scene3d
+            .evict_superseded_model_asset(asset_id, current_revision);
+    }
+
     /// Instantiate any pending `<canvas>` or `<scene3d>` controllers whose assets
     /// have now been synchronized, solving layout first when a `<scene3d>` or `<canvas>` is ready
     /// so `factory`, `init`, and the initial `update` observe resolved dimensions.
     pub(crate) fn instantiate_pending_scripts(&mut self) {
-        self.instantiate_pending_canvas_scripts_with_layout();
+        let instantiated_canvas = self.instantiate_pending_canvas_scripts_with_layout();
         let has_interactive_script = self.scripts.sync_interactive_flags(&mut self.tree);
         let instantiated_scene3d = self.instantiate_pending_scene3d_with_layout();
-        if instantiated_scene3d > 0 {
+        if instantiated_canvas > 0 || instantiated_scene3d > 0 {
             self.revision = self.revision.saturating_add(1);
-        } else if has_interactive_script {
+        }
+        if has_interactive_script && instantiated_scene3d == 0 {
             self.resolve_layout_and_transforms();
         }
         self.sync_script_drawable_sizes();
     }
 
-    fn instantiate_pending_canvas_scripts_with_layout(&mut self) {
-        self.scripts.instantiate_pending_non_drawables();
+    fn instantiate_pending_canvas_scripts_with_layout(&mut self) -> usize {
+        let mut instantiated = self.scripts.instantiate_pending_non_drawables();
         if self.scripts.has_pending_instantiation(&self.tree) {
             self.resolve_layout_and_transforms();
             for (sid, snode) in self.scripts.pending_instantiation_nodes(&self.tree) {
@@ -1384,8 +1395,9 @@ impl Scene {
                 self.scripts.sync_initial_size(sid, w, h);
             }
         }
-        self.scripts.instantiate_pending();
+        instantiated = instantiated.saturating_add(self.scripts.instantiate_pending());
         self.drain_scene3d_events_ordered();
+        instantiated
     }
 
     fn sync_script_drawable_sizes(&mut self) -> bool {
@@ -6045,15 +6057,18 @@ impl Scene {
         let mut receipt = self.apply_validated_stream(&stream, create_count, box_count);
         self.scene3d.advance_batch_seq();
         self.sync_lazy_models3d_if_present();
-        receipt.revision = self.revision;
-        self.instantiate_pending_canvas_scripts_with_layout();
+        let instantiated_canvas = self.instantiate_pending_canvas_scripts_with_layout();
         let has_interactive_script = self.scripts.sync_interactive_flags(&mut self.tree);
         let instantiated_scene3d = self.instantiate_pending_scene3d_with_layout();
+        if !receipt.structural_changed && (instantiated_canvas > 0 || instantiated_scene3d > 0) {
+            self.revision = self.revision.saturating_add(1);
+        }
         if has_interactive_script && instantiated_scene3d == 0 {
             self.resolve_layout_and_transforms();
         }
         self.sync_script_drawable_sizes();
         self.videos.flush_script_video_commands();
+        receipt.revision = self.revision;
         Ok(receipt)
     }
 
