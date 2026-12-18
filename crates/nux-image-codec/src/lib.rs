@@ -494,10 +494,18 @@ pub fn validate_encoded_image_with_policy(
     data: &[u8],
     policy: ImageAdmissionPolicy,
 ) -> Option<DecodedImageDimensions> {
-    let decoded = decode_image_rgba_portable(data, Some(MAX_DECODED_IMAGE_BYTES), Some(policy))?;
-    let dimensions = DecodedImageDimensions {
-        width: decoded.width,
-        height: decoded.height,
+    if data.len() > MAX_ENCODED_IMAGE_BYTES || data.len() > policy.max_encoded_bytes {
+        return None;
+    }
+    let dimensions = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        validate_portable_png(data, Some(MAX_DECODED_IMAGE_BYTES), policy)?
+    } else {
+        let decoded =
+            decode_image_rgba_portable(data, Some(MAX_DECODED_IMAGE_BYTES), Some(policy))?;
+        DecodedImageDimensions {
+            width: decoded.width,
+            height: decoded.height,
+        }
     };
     #[cfg(target_vendor = "apple")]
     if !apple_imageio_admits_dimensions(data, dimensions) {
@@ -675,19 +683,6 @@ fn decode_portable_png_rgba(
         return None;
     }
     reader.finish().ok()?;
-    if policy.is_some() {
-        let max_uncompressed_bytes = output_buffer_size
-            .saturating_mul(2)
-            .saturating_add(
-                usize::try_from(expected.height)
-                    .unwrap_or(0)
-                    .saturating_mul(2),
-            )
-            .saturating_add(64 * 1024);
-        if !verify_png_idat_zlib_and_checksums(data, max_uncompressed_bytes) {
-            return None;
-        }
-    }
     decoded.truncate(info.buffer_size());
     let mut pixels = match (info.color_type, info.bit_depth) {
         (png::ColorType::Rgba, png::BitDepth::Eight) => decoded,
@@ -812,13 +807,142 @@ fn is_complete_png_container(data: &[u8]) -> bool {
     false
 }
 
-/// Verify complete `IDAT` zlib stream integrity (including Adler-32 checksum
-/// verification even when the 4-byte zlib trailer sits in a separate trailing
-/// `IDAT` chunk or is truncated right after the last pixel row) and all chunk
-/// CRCs through `IEND` using a fixed 64 KiB sliding window.
-fn verify_png_idat_zlib_and_checksums(data: &[u8], max_uncompressed_bytes: usize) -> bool {
+struct PngScanlineValidator {
+    passes: [(usize, u32); 7],
+    pass_count: usize,
+    pass_idx: usize,
+    row_offset: usize,
+    expected_total_bytes: usize,
+}
+
+impl PngScanlineValidator {
+    fn from_info(info: &png::Info<'_>) -> Option<Self> {
+        let mut passes = [(0usize, 0u32); 7];
+        let mut pass_count = 0usize;
+        let mut expected_total_bytes = 0usize;
+        if !info.interlaced {
+            let row_len = info.raw_row_length_from_width(info.width);
+            if row_len == 0 {
+                return None;
+            }
+            let h = usize::try_from(info.height).ok()?;
+            expected_total_bytes = row_len.checked_mul(h)?;
+            passes[0] = (row_len, info.height);
+            pass_count = 1;
+        } else {
+            const ADAM7: [(u32, u32, u32, u32); 7] = [
+                (0, 0, 8, 8),
+                (4, 0, 8, 8),
+                (0, 4, 4, 8),
+                (2, 0, 4, 4),
+                (0, 2, 2, 4),
+                (1, 0, 2, 2),
+                (0, 1, 1, 2),
+            ];
+            for (x_off, y_off, x_step, y_step) in ADAM7 {
+                let w = if info.width > x_off {
+                    info.width
+                        .checked_sub(x_off)?
+                        .checked_sub(1)?
+                        .checked_div(x_step)?
+                        .checked_add(1)?
+                } else {
+                    0
+                };
+                let h = if info.height > y_off {
+                    info.height
+                        .checked_sub(y_off)?
+                        .checked_sub(1)?
+                        .checked_div(y_step)?
+                        .checked_add(1)?
+                } else {
+                    0
+                };
+                if w > 0 && h > 0 {
+                    let row_len = info.raw_row_length_from_width(w);
+                    if row_len == 0 {
+                        return None;
+                    }
+                    let pass_bytes = row_len.checked_mul(usize::try_from(h).ok()?)?;
+                    expected_total_bytes = expected_total_bytes.checked_add(pass_bytes)?;
+                    let slot = passes.get_mut(pass_count)?;
+                    *slot = (row_len, h);
+                    pass_count = pass_count.checked_add(1)?;
+                }
+            }
+        }
+        Some(Self {
+            passes,
+            pass_count,
+            pass_idx: 0,
+            row_offset: 0,
+            expected_total_bytes,
+        })
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut off = 0usize;
+        while off < bytes.len() && self.pass_idx < self.pass_count {
+            let Some((row_len, remaining_lines)) = self.passes.get_mut(self.pass_idx) else {
+                return false;
+            };
+            if *remaining_lines == 0 {
+                self.pass_idx = self.pass_idx.saturating_add(1);
+                self.row_offset = 0;
+                continue;
+            }
+            let cur_row_len = *row_len;
+            if self.row_offset == 0 {
+                let Some(&filter_byte) = bytes.get(off) else {
+                    return false;
+                };
+                if filter_byte > 4 {
+                    return false;
+                }
+                off = off.saturating_add(1);
+                self.row_offset = 1;
+                if self.row_offset == cur_row_len {
+                    *remaining_lines = remaining_lines.saturating_sub(1);
+                    self.row_offset = 0;
+                }
+            } else {
+                let need = cur_row_len.saturating_sub(self.row_offset);
+                let avail = bytes.len().saturating_sub(off);
+                let step = need.min(avail);
+                off = off.saturating_add(step);
+                self.row_offset = self.row_offset.saturating_add(step);
+                if self.row_offset == cur_row_len {
+                    *remaining_lines = remaining_lines.saturating_sub(1);
+                    self.row_offset = 0;
+                }
+            }
+        }
+        true
+    }
+
+    fn is_complete(&self) -> bool {
+        self.passes
+            .get(..self.pass_count)
+            .is_some_and(|active| active.iter().all(|&(_, rem)| rem == 0))
+    }
+}
+
+/// Single-pass strict PNG admission validator using a fixed 64 KiB sliding
+/// window (zero full-frame pixel allocation): verifies header dimensions and
+/// policy, palette/transparency consistency, every critical and ancillary chunk
+/// CRC through `IEND`, complete `IDAT` zlib stream + Adler-32 checksum across
+/// arbitrary `IDAT` chunk boundaries, scanline filter types, and exact frame
+/// byte count (including Adam7 interlaced PNGs and APNG containers).
+fn validate_portable_png(
+    data: &[u8],
+    max_decoded_bytes: Option<usize>,
+    policy: ImageAdmissionPolicy,
+) -> Option<DecodedImageDimensions> {
     const WINDOW_BYTES: usize = 32 * 1024;
     const SCRATCH_BYTES: usize = 64 * 1024;
+    if !is_complete_png_container(data) {
+        return None;
+    }
     let mut options = png::DecodeOptions::default();
     options.set_ignore_adler32(false);
     options.set_ignore_crc(false);
@@ -826,15 +950,18 @@ fn verify_png_idat_zlib_and_checksums(data: &[u8], max_uncompressed_bytes: usize
     let mut decoder = png::StreamingDecoder::new_with_options(options);
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
-    let Some(mut scratch) = zeroed_buffer(SCRATCH_BYTES) else {
-        return false;
-    };
+    let mut scratch = zeroed_buffer(SCRATCH_BYTES)?;
     let mut region = png::UnfilterRegion::default();
     let mut remaining = data;
+    let mut expected: Option<DecodedImageDimensions> = None;
+    let mut scanlines: Option<PngScanlineValidator> = None;
+    let mut max_uncompressed_bytes = 0usize;
     let mut total_decompressed = 0usize;
     let mut zero_progress_steps = 0usize;
+    let mut saw_idat_chunk = false;
     let mut saw_idat_flushed = false;
     let mut saw_iend = false;
+
     while !remaining.is_empty() {
         // Keep `region.filled <= WINDOW_BYTES < SCRATCH_BYTES` so `png`'s
         // `ZlibStream::finish()` never hits its full-buffer early return and
@@ -852,22 +979,60 @@ fn verify_png_idat_zlib_and_checksums(data: &[u8], max_uncompressed_bytes: usize
         } else {
             decoder.update(remaining, None)
         };
-        let Ok((consumed, decoded)) = step else {
-            return false;
-        };
+        let (consumed, decoded) = step.ok()?;
         let produced = region.filled.saturating_sub(prev_filled);
-        total_decompressed = total_decompressed.saturating_add(produced);
-        if total_decompressed > max_uncompressed_bytes {
-            return false;
+        if produced > 0 {
+            total_decompressed = total_decompressed.saturating_add(produced);
+            if total_decompressed > max_uncompressed_bytes {
+                return None;
+            }
+            let validator = scanlines.as_mut()?;
+            let new_bytes = scratch.get(prev_filled..region.filled)?;
+            if !validator.feed(new_bytes) {
+                return None;
+            }
         }
         match decoded {
+            png::Decoded::ChunkComplete(png::chunk::IHDR) => {
+                let info = decoder.info()?;
+                let dims = DecodedImageDimensions {
+                    width: info.width,
+                    height: info.height,
+                };
+                decoded_rgba_len_with_limit(dims.width, dims.height, max_decoded_bytes)?;
+                if !policy.admits_dimensions(dims) {
+                    return None;
+                }
+                let validator = PngScanlineValidator::from_info(info)?;
+                max_uncompressed_bytes = validator.expected_total_bytes.saturating_add(64 * 1024);
+                expected = Some(dims);
+                scanlines = Some(validator);
+            }
+            png::Decoded::ChunkBegin(_, png::chunk::IDAT) if !saw_idat_chunk => {
+                saw_idat_chunk = true;
+                let info = decoder.info()?;
+                if info.color_type == png::ColorType::Indexed {
+                    let palette = info.palette.as_ref()?;
+                    if palette.is_empty() || palette.len().checked_rem(3)? != 0 {
+                        return None;
+                    }
+                    if let Some(trns) = info.trns.as_ref()
+                        && trns.len() > palette.len().checked_div(3)?
+                    {
+                        return None;
+                    }
+                }
+            }
             png::Decoded::ImageData => {}
             png::Decoded::ImageDataFlushed => {
-                // `StreamingDecoder` emits `ImageDataFlushed` after the initial
-                // `IDAT` sequence and again after each APNG `fdAT` sequence.
-                saw_idat_flushed = true;
+                if !saw_idat_flushed {
+                    if !scanlines.as_ref()?.is_complete() {
+                        return None;
+                    }
+                    saw_idat_flushed = true;
+                }
             }
-            png::Decoded::BadAncillaryChunk(_) => return false,
+            png::Decoded::BadAncillaryChunk(_) => return None,
             png::Decoded::ChunkComplete(png::chunk::IEND) => {
                 saw_iend = true;
                 break;
@@ -880,17 +1045,14 @@ fn verify_png_idat_zlib_and_checksums(data: &[u8], max_uncompressed_bytes: usize
             // validly advance internal decoder state with zero bytes consumed,
             // followed immediately by a byte-consuming CRC or chunk header step.
             if zero_progress_steps > 2 {
-                return false;
+                return None;
             }
         } else {
             zero_progress_steps = 0;
         }
-        let Some(next) = remaining.get(consumed..) else {
-            return false;
-        };
-        remaining = next;
+        remaining = remaining.get(consumed..)?;
     }
-    saw_idat_flushed && saw_iend
+    (saw_idat_chunk && saw_idat_flushed && saw_iend).then_some(expected?)
 }
 
 #[cfg(target_vendor = "apple")]
@@ -1424,6 +1586,7 @@ fn decode_apple_image_rgba(
         unsafe { CFRelease(image) };
         return None;
     }
+    const UNDRAWN_PREMUL_SENTINEL: [u8; 4] = [0xff, 0xff, 0xff, 0x00];
     let Some(mut pixels) = zeroed_buffer(byte_count) else {
         unsafe {
             CGColorSpaceRelease(color_space);
@@ -1431,8 +1594,25 @@ fn decode_apple_image_rgba(
         }
         return None;
     };
+    if require_complete {
+        // Seed impossible premultiplied RGBA sentinel pixels (`R=G=B=255, A=0`)
+        // at the first and last pixels. When `CGContextDrawImage` with
+        // `BLEND_MODE_COPY` into `ALPHA_PREMULTIPLIED_LAST` succeeds, every
+        // pixel is overwritten with valid premultiplied output (opaque sources
+        // write `A=255`, transparent pixels write `R=G=B=0` when `A=0`). If
+        // Apple ImageIO fails silently during lazy pixel materialization (e.g.
+        // corrupt/truncated `IDAT` or JPEG scan inside a complete container),
+        // the sentinel stays untouched and we fail closed with zero extra RAM.
+        if let Some(first) = pixels.get_mut(..4) {
+            first.copy_from_slice(&UNDRAWN_PREMUL_SENTINEL);
+        }
+        let last_start = pixels.len().saturating_sub(4);
+        if let Some(last) = pixels.get_mut(last_start..) {
+            last.copy_from_slice(&UNDRAWN_PREMUL_SENTINEL);
+        }
+    }
     let bitmap_info = BYTE_ORDER_32_BIG
-        | if opaque {
+        | if !require_complete && opaque {
             ALPHA_NONE_SKIP_LAST
         } else {
             ALPHA_PREMULTIPLIED_LAST
@@ -1468,6 +1648,14 @@ fn decode_apple_image_rgba(
         );
         CGContextRelease(context);
         CFRelease(image);
+    }
+    if require_complete {
+        let last_start = pixels.len().saturating_sub(4);
+        if pixels.get(..4) == Some(&UNDRAWN_PREMUL_SENTINEL[..])
+            || pixels.get(last_start..) == Some(&UNDRAWN_PREMUL_SENTINEL[..])
+        {
+            return None;
+        }
     }
     Some((width, height, pixels))
 }
@@ -2499,6 +2687,93 @@ mod tests {
         ) as usize;
         bad_trns_crc_png[trns_type + 4 + trns_len] ^= 0x01; // corrupt tRNS CRC
         assert_eq!(validate_encoded_image(&bad_trns_crc_png), None);
+
+        // 11b. 2x1 PNG with truncated IDAT stream inside valid chunk CRCs and IEND
+        //      must fail BOTH `validate_encoded_image` AND runtime `decode_image_rgba`
+        //      (including on Apple ImageIO, where `CGContextDrawImage` fails silently).
+        let truncated_idat_png = build_split_idat_png(&[&one_idat_payload[..4]]);
+        assert_eq!(validate_encoded_image(&truncated_idat_png), None);
+        assert_eq!(decode_image_rgba(&truncated_idat_png), None);
+
+        // 11c. Valid Adam7 interlaced PNG must pass single-pass admission and decode;
+        //      valid transparent `[255, 255, 255, 0]` straight-alpha pixels must NOT
+        //      trip the premultiplied sentinel on Apple ImageIO; short-row and bad-filter
+        //      PNGs must fail strict admission.
+        let test_zlib_stored = |raw: &[u8]| -> Vec<u8> {
+            let mut z = Vec::with_capacity(raw.len() + 11);
+            z.extend_from_slice(&[0x78, 0x01]); // zlib header (no compression)
+            let len = u16::try_from(raw.len()).expect("small test payload");
+            z.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+            z.extend_from_slice(&len.to_le_bytes());
+            z.extend_from_slice(&(!len).to_le_bytes());
+            z.extend_from_slice(raw);
+            let mut s1 = 1u32;
+            let mut s2 = 0u32;
+            for &b in raw {
+                s1 = (s1 + u32::from(b)) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            let adler = (s2 << 16) | s1;
+            z.extend_from_slice(&adler.to_be_bytes());
+            z
+        };
+        let make_raw_png = |w: u32, h: u32, interlaced: bool, raw_scanlines: &[u8]| -> Vec<u8> {
+            let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+            let mut push_chunk = |tag: &[u8; 4], payload: &[u8]| {
+                out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                let crc_start = out.len();
+                out.extend_from_slice(tag);
+                out.extend_from_slice(payload);
+                let crc = test_png_crc32(&out[crc_start..]);
+                out.extend_from_slice(&crc.to_be_bytes());
+            };
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, u8::from(interlaced)]); // 8-bit RGBA
+            push_chunk(b"IHDR", &ihdr);
+            let z = test_zlib_stored(raw_scanlines);
+            push_chunk(b"IDAT", &z);
+            push_chunk(b"IEND", &[]);
+            out
+        };
+
+        // 5x3 Adam7 RGBA: passes with non-empty dims are
+        //   P0 (1x1), P1 (1x1), P3 (1x1), P4 (3x1), P5 (2x2), P6 (5x1).
+        // Seed first pixel (P0 at (0,0)) and last pixel (P4 at (4,2)) with straight [255,255,255,0].
+        let mut adam7_raw = Vec::new();
+        adam7_raw.extend_from_slice(&[0, 255, 255, 255, 0]); // P0 (0,0)
+        adam7_raw.extend_from_slice(&[0, 10, 20, 30, 255]); // P1 (4,0)
+        adam7_raw.extend_from_slice(&[0, 40, 50, 60, 255]); // P3 (2,0)
+        adam7_raw.extend_from_slice(&[0, 1, 2, 3, 255, 4, 5, 6, 255, 255, 255, 255, 0]); // P4 (0,2),(2,2),(4,2)
+        adam7_raw.extend_from_slice(&[0, 7, 8, 9, 255, 10, 11, 12, 255]); // P5 row 0
+        adam7_raw.extend_from_slice(&[0, 13, 14, 15, 255, 16, 17, 18, 255]); // P5 row 1
+        adam7_raw.extend_from_slice(&[
+            0, 1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255, 4, 4, 4, 255, 5, 5, 5, 255,
+        ]); // P6 row 0 (y=1)
+        let adam7_png = make_raw_png(5, 3, true, &adam7_raw);
+        assert_eq!(
+            validate_encoded_image(&adam7_png),
+            Some(DecodedImageDimensions {
+                width: 5,
+                height: 3,
+            })
+        );
+        let decoded_adam7 = decode_image_rgba(&adam7_png).expect("adam7 PNG decodes");
+        assert_eq!((decoded_adam7.width, decoded_adam7.height), (5, 3));
+        assert_eq!(&decoded_adam7.pixels[..4], &[0, 0, 0, 0]);
+        assert_eq!(
+            &decoded_adam7.pixels[decoded_adam7.pixels.len() - 4..],
+            &[0, 0, 0, 0]
+        );
+
+        // Valid zlib stream containing only 1 row for a 2x2 PNG must fail strict admission.
+        let short_rows_png = make_raw_png(2, 2, false, &[0, 255, 0, 0, 255, 0, 255, 0, 255]);
+        assert_eq!(validate_encoded_image(&short_rows_png), None);
+
+        // Valid zlib stream with an invalid scanline filter byte (99) must fail strict admission.
+        let bad_filter_png = make_raw_png(2, 1, false, &[99, 255, 0, 0, 255, 0, 255, 0, 255]);
+        assert_eq!(validate_encoded_image(&bad_filter_png), None);
 
         // 12. Animated WebP `ANMF` whose `ALPH` chunk is followed by a non-`VP8 ` chunk
         //     wrapping an oversized VP8 payload must be rejected by inner-frame verification
