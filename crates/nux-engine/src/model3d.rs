@@ -316,9 +316,12 @@ impl Model3dTable {
         true
     }
 
-    /// Validates that `glb_bytes` parses and bakes cleanly as a binary glTF asset.
+    /// Validates that `glb_bytes` parses and bakes cleanly as a binary glTF asset
+    /// without packing discarded GPU vertex/index staging buffers.
     pub fn validate_glb(glb_bytes: &[u8]) -> Result<(), String> {
-        Self::bake_glb(glb_bytes).map(|_| ())
+        let model = nux_model3d::read(glb_bytes).map_err(|e| e.to_string())?;
+        let _ = try_bake_model(&model).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Parses, validates, and bakes `glb_bytes` into a reusable [`Arc<BakedModel3d>`].
@@ -518,21 +521,39 @@ impl Model3dTable {
         glb_bytes: &[u8],
         revision: u64,
     ) -> Result<Arc<Model>, String> {
+        self.register_glb_asset_revision_with_status(asset_id, name, glb_bytes, revision)
+            .map(|(model, _)| model)
+    }
+
+    pub(crate) fn register_glb_asset_revision_with_status(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        glb_bytes: &[u8],
+        revision: u64,
+    ) -> Result<(Arc<Model>, bool), String> {
         let name = name.into();
         if revision != 0
             && let Some(existing) = self.assets.get_mut(&asset_id)
             && existing.revision == revision
         {
+            let mut alias_changed = existing.name != name;
             if !existing.name.is_empty()
                 && existing.name != name
                 && self.asset_names.get(&existing.name) == Some(&asset_id)
             {
                 self.asset_names.remove(&existing.name);
+                alias_changed = true;
             }
             if !name.is_empty() {
-                self.asset_names.insert(name.clone(), asset_id);
+                let prev_owner = self.asset_names.insert(name.clone(), asset_id);
+                if prev_owner != Some(asset_id) {
+                    alias_changed = true;
+                }
             }
-            existing.name = name;
+            if alias_changed {
+                existing.name = name;
+            }
             let model = Arc::clone(&existing.model);
             for m in &mut self.models {
                 if !m.alive {
@@ -547,10 +568,10 @@ impl Model3dTable {
                     }
                 }
             }
-            return Ok(model);
+            return Ok((model, alias_changed));
         }
         let baked_asset = BakedModel3d::from_glb(glb_bytes)?;
-        Ok(self.register_baked_asset_revision(asset_id, name, baked_asset, revision))
+        Ok(self.register_baked_asset_revision_with_status(asset_id, name, baked_asset, revision))
     }
 
     pub fn registered_asset(&self, asset_id: u32) -> Option<&RegisteredModel3dAsset> {

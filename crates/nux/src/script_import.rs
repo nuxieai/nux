@@ -656,15 +656,22 @@ pub struct EngineScriptBackend {
     persistent_context: Option<nux_render_api::PersistentFactoryContext>,
 }
 
+fn resolve_persistent_context(
+    factory: &Rc<RefCell<Box<dyn Factory>>>,
+    cached: &Option<nux_render_api::PersistentFactoryContext>,
+) -> Option<nux_render_api::PersistentFactoryContext> {
+    match factory.try_borrow() {
+        Ok(f) => f.persistent_context(),
+        Err(_) => cached.clone(),
+    }
+}
+
 impl EngineScriptBackend {
     pub fn new(
         host: Rc<RefCell<EngineScriptHost>>,
         factory: Rc<RefCell<Box<dyn Factory>>>,
     ) -> Self {
-        let persistent_context = factory
-            .try_borrow()
-            .ok()
-            .and_then(|f| f.persistent_context());
+        let persistent_context = resolve_persistent_context(&factory, &None);
         Self::with_persistent_context(host, factory, persistent_context)
     }
 
@@ -721,12 +728,8 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
                         "missing registered script '{name}'"
                     )));
                 }
-                let persistent = self.persistent_context.clone().or_else(|| {
-                    self.factory
-                        .try_borrow()
-                        .ok()
-                        .and_then(|f| f.persistent_context())
-                });
+                let persistent =
+                    resolve_persistent_context(&self.factory, &self.persistent_context);
                 let mut host = self.host.borrow_mut();
                 host.set_pixel_ratio(pixel_ratio);
                 let program = if let Some(mut ctx) = persistent {
@@ -745,12 +748,7 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
         let mut script_host = nux_runtime::NoopScriptHost;
         // Release `self.factory` before invoking Luau so nested `Input<Component>`
         // artboards that instantiate child scripts never re-borrow `self.factory`.
-        let persistent = self.persistent_context.clone().or_else(|| {
-            self.factory
-                .try_borrow()
-                .ok()
-                .and_then(|f| f.persistent_context())
-        });
+        let persistent = resolve_persistent_context(&self.factory, &self.persistent_context);
         let inner = if let Some(mut ctx) = persistent.clone() {
             vm.instantiate_registered_script_with_factory_and_size(
                 &program,
@@ -824,6 +822,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         template: Option<nux_engine::ScriptArtboardTemplate>,
         init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
     ) {
+        let persistent = resolve_persistent_context(&self.factory, &self.persistent_context);
         if let Some(tpl) = template {
             let _ = self.inner.set_artboard_input(
                 name,
@@ -831,7 +830,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
                     tpl,
                     Rc::clone(&self.host),
                     Rc::clone(&self.factory),
-                    self.persistent_context.clone(),
+                    persistent,
                     init,
                     self.pixel_ratio,
                 )),
@@ -868,12 +867,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         // Release `self.factory` before invoking `init(self, context)` so scripts
         // calling `self.card:instance()` on a nested `Input<Component>` canvas do not
         // re-borrow `self.factory`.
-        let persistent = self.persistent_context.clone().or_else(|| {
-            self.factory
-                .try_borrow()
-                .ok()
-                .and_then(|f| f.persistent_context())
-        });
+        let persistent = resolve_persistent_context(&self.factory, &self.persistent_context);
         if let Some(mut ctx) = persistent {
             return self
                 .inner
@@ -1309,11 +1303,12 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
         _view_model: Option<ScriptViewModel>,
     ) -> std::result::Result<Box<dyn nux_runtime::ScriptArtboard>, ScriptError> {
         let dpr = self.host.borrow().pixel_ratio();
+        let persistent = resolve_persistent_context(&self.factory, &self.persistent_context);
         Ok(Box::new(Self::new(
             self.template.clone(),
             Rc::clone(&self.host),
             Rc::clone(&self.factory),
-            self.persistent_context.clone(),
+            persistent,
             self.scene_init.clone(),
             dpr,
         )))

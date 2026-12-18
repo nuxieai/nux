@@ -497,6 +497,8 @@ impl EngineAssetStore {
                 ) {
                     changed_ids.insert(m.asset_id);
                 }
+            } else if scene.evict_superseded_model3d_asset(m.asset_id, m.revision) {
+                changed_ids.insert(m.asset_id);
             }
         }
         scene.finish_bulk_model3d_sync(&changed_ids);
@@ -507,7 +509,7 @@ impl EngineAssetStore {
             return;
         }
         for m in &self.models3d {
-            scene.evict_superseded_model3d_asset(m.asset_id, m.revision);
+            let _ = scene.evict_superseded_model3d_asset(m.asset_id, m.revision);
         }
     }
 

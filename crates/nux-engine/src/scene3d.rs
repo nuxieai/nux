@@ -18534,5 +18534,103 @@ end
                 "new alias \"new\" must resolve to ID 17 (sync_before_remount={sync_before_remount})"
             );
         }
+
+        // 15. Replacing a cached GLB with invalid bytes must evict the superseded
+        //     asset identically on retire+remount whether `sync_assets()` ran before
+        //     remounting or not.
+        for sync_before_remount in [false, true] {
+            let mut file15 = EngineFile::new_empty(400.0, 400.0).expect("file15");
+            file15
+                .register_model3d_validated_with_id(27, "fragile", &glb_a)
+                .expect("register 27 fragile");
+            let mut player15 = file15.instantiate(0).expect("player15");
+            let mut b1 = NxcbBuilder::new();
+            b1.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+            b1.create(2, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None);
+            b1.set_asset(ObjectRef::Id(2), PROP_MODEL3D_ASSET_ID, "fragile");
+            player15
+                .apply_command_buffer(&b1.finish())
+                .expect("mount fragile");
+            assert!(player15.scene.models.registered_asset(27).is_some());
+
+            let mut b_del = NxcbBuilder::new();
+            b_del.drop_element(ObjectRef::Id(1));
+            player15
+                .apply_command_buffer(&b_del.finish())
+                .expect("retire fragile");
+            assert!(!player15.scene.has_live_3d_nodes());
+
+            // Overwrite ID 27 with invalid GLB bytes via unchecked `register_model3d_with_id`.
+            file15.register_model3d_with_id(27, "fragile", b"not-a-glb".to_vec());
+            if sync_before_remount {
+                player15.sync_assets();
+            }
+
+            let mut b2 = NxcbBuilder::new();
+            b2.create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+            b2.create(4, TYPE_MODEL3D, Some(ObjectRef::Id(3)), None);
+            b2.set_asset(ObjectRef::Id(4), PROP_MODEL3D_ASSET_ID, "fragile");
+            player15
+                .apply_command_buffer(&b2.finish())
+                .expect("remount fragile");
+            assert!(
+                player15.scene.models.registered_asset(27).is_none(),
+                "failed GLB replacement must evict superseded asset regardless of sync_before_remount={sync_before_remount}"
+            );
+            let remount_node = player15
+                .scene
+                .resolve_ref(ObjectRef::Id(4))
+                .expect("remount fragile node");
+            let remount_mid = crate::id::Model3dId(player15.scene.tree.payload(remount_node));
+            assert_eq!(
+                player15
+                    .scene
+                    .models
+                    .model(remount_mid)
+                    .and_then(|e| e.asset_id),
+                None,
+                "failed GLB replacement must clear name-bound model ID regardless of sync_before_remount={sync_before_remount}"
+            );
+        }
+
+        // 16. Raw `Scene::register_model3d_asset_revision` must detect alias ownership
+        //     changes on same-revision cache hits (ID 1 "foo" -> ID 2 "foo" -> replay
+        //     ID 1 "foo" rev 1), updating both `Scene3dTable.model_names` and `scene.revision()`.
+        let mut scene16 = Scene::new();
+        scene16
+            .register_model3d_asset_revision(1, "foo", &glb_a, 1)
+            .expect("raw 1 foo");
+        scene16
+            .register_model3d_asset_revision(2, "foo", &glb_b, 1)
+            .expect("raw 2 foo");
+        assert_eq!(
+            scene16
+                .scene3d
+                .registry
+                .borrow()
+                .model_names
+                .get("foo")
+                .copied(),
+            Some(2)
+        );
+        let rev16_before = scene16.revision();
+        scene16
+            .register_model3d_asset_revision(1, "foo", &glb_a, 1)
+            .expect("raw replay 1 foo");
+        assert_eq!(
+            scene16
+                .scene3d
+                .registry
+                .borrow()
+                .model_names
+                .get("foo")
+                .copied(),
+            Some(1),
+            "raw GLB same-revision replay must update Scene3dTable model_names"
+        );
+        assert!(
+            scene16.revision() > rev16_before,
+            "raw GLB same-revision alias replay must bump scene.revision()"
+        );
     }
 }

@@ -1369,10 +1369,14 @@ impl Scene {
         &mut self,
         asset_id: u32,
         current_revision: u64,
-    ) {
-        self.models.evict_superseded_asset(asset_id, current_revision);
-        self.scene3d
+    ) -> bool {
+        let m = self
+            .models
+            .evict_superseded_asset(asset_id, current_revision);
+        let s = self
+            .scene3d
             .evict_superseded_model_asset(asset_id, current_revision);
+        m || s
     }
 
     /// Instantiate any pending `<canvas>` or `<scene3d>` controllers whose assets
@@ -1563,15 +1567,10 @@ impl Scene {
         glb_bytes: &[u8],
         revision: u64,
     ) -> Result<std::sync::Arc<nux_model3d::Model>, String> {
-        let name = name.into();
-        let prev = self
+        let (model, changed) = self
             .models
-            .registered_asset(asset_id)
-            .map(|a| (a.revision, a.name.clone()));
-        let model = self
-            .models
-            .register_glb_asset_revision(asset_id, name.clone(), glb_bytes, revision)?;
-        if revision == 0 || prev.as_ref().is_none_or(|(r, n)| *r != revision || n != &name) {
+            .register_glb_asset_revision_with_status(asset_id, name, glb_bytes, revision)?;
+        if changed {
             if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
                 self.scene3d.sync_model_asset(reg);
             }

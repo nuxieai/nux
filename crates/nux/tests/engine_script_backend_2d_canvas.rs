@@ -1406,4 +1406,57 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
         .is_err(),
         "Scene3D-only module must fail cleanly on <canvas> without panicking on borrowed factory"
     );
+    drop(_active_draw_borrow);
+
+    // Replacing the boxed factory inside the shared `Rc<RefCell<Box<dyn Factory>>>`
+    // from persistent factory A to persistent factory B must reject already-compiled
+    // instantiation and `init()` instead of bypassing verification via the cached context.
+    let swap_factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let swap_host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    let init_canvas = compile_luau_envelope(
+        br#"
+        return function(ctx)
+            return {
+                init = function(self, context) return true end,
+                draw = function(self, r) end,
+            }
+        end
+        "#,
+    );
+    {
+        let mut f = swap_factory.borrow_mut();
+        swap_host
+            .borrow_mut()
+            .register_script("ctx_swap.luau", &init_canvas, f.as_mut())
+            .expect("register ctx_swap.luau");
+    }
+    let mut swap_backend = EngineScriptBackend::new(Rc::clone(&swap_host), Rc::clone(&swap_factory));
+    // First instantiate under factory A so the program is already compiled.
+    let mut inst_a = nux::engine::ExternalScriptBackend::instantiate(
+        &mut swap_backend,
+        2,
+        "ctx_swap.luau",
+        &init_canvas,
+        nux::engine::ScriptProtocol::Drawable,
+    )
+    .expect("instantiate under factory A");
+    // Swap the shared cell's boxed factory to a distinct persistent factory B.
+    *swap_factory.borrow_mut() = Box::new(PersistentFactory::new(RecordingFactory::new()));
+    assert!(
+        nux::engine::ExternalScriptBackend::instantiate(
+            &mut swap_backend,
+            2,
+            "ctx_swap.luau",
+            &init_canvas,
+            nux::engine::ScriptProtocol::Drawable,
+        )
+        .is_err(),
+        "already-compiled instantiation must reject a swapped persistent factory B"
+    );
+    assert!(
+        inst_a.init().is_err(),
+        "init() must reject a swapped persistent factory B"
+    );
 }
