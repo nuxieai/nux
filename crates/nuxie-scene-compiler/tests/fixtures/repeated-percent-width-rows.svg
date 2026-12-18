@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320.0 80">
+  <rect width="320.0" height="80" fill="#13263d"/>
+  <rect id="row" x="42.0" y="5" width="236.0" height="70" fill="#dbeafe"/>
+  <rect id="label" x="56.0" y="5.0" width="96.0" height="24.0" fill="#2563eb"/>
+  <rect id="price" x="212.0" y="5.0" width="52.0" height="24.0" fill="#ef4444"/>
+</svg>

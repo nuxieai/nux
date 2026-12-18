@@ -1,0 +1,25 @@
+# Generated dependency metadata. Rust sources stay in their owning package.
+[package]
+name = "scripted-resource-compiler"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+"base64" = { "version" = "0.22" }
+"naga" = { "version" = "=29.0.3", "features" = ["glsl-out", "msl-out", "spv-out", "wgsl-in"] }
+"nux-luau-ast" = { "path" = "../nux-luau-ast" }
+"nux-luau-common" = { "path" = "../nux-luau-common" }
+"nux-luau-compiler" = { "path" = "../nux-luau-compiler" }
+"nux-luau-vm" = { "path" = "../nux-luau-vm" }
+"nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false, "features" = ["with-rive-tools"] }
+"serde" = { "version" = "1", "features" = ["derive"] }
+"serde_json" = { "version" = "1" }
+"sha2" = { "version" = "0.10" }

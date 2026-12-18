@@ -1,0 +1,18 @@
+[package]
+name = "rive-compiler-svg"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+rive-compiler-core = { path = "../rive-compiler-core" }
+roxmltree = { version = "0.21", default-features = false, features = ["std", "positions"] }
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+svgtypes = { version = "0.16", default-features = false, features = ["std"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+nux-binary = { path = "../nux-binary" }

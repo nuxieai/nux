@@ -1,0 +1,74 @@
+{
+  "componentId": "component.match-parity",
+  "componentName": "MatchParityCard",
+  "viewModelId": "vm.match-parity",
+  "viewModelInstanceId": "vmi.match-parity",
+  "viewModelPathId": 103,
+  "propertyName": "variant",
+  "propertyId": 3,
+  "wireProperty": {
+    "type": "string",
+    "defaultValue": "primary"
+  },
+  "componentProps": {
+    "variant": {
+      "type": "enum",
+      "values": ["primary", "secondary", "destructive"],
+      "defaultValue": "primary"
+    }
+  },
+  "inSetSource": "secondary",
+  "outOfSetSource": "renamed-away",
+  "styleExpression": {
+    "kind": "Object",
+    "entries": [
+      {
+        "key": "backgroundColor",
+        "value": {
+          "kind": "Match",
+          "source": {
+            "kind": "Path",
+            "root": "vm",
+            "segments": [{ "type": "prop", "name": "variant" }],
+            "pathRef": { "kind": "ids", "pathIds": [103, 3] }
+          },
+          "cases": [
+            {
+              "key": "primary",
+              "value": { "kind": "Literal", "value": "#93c5fd" }
+            },
+            {
+              "key": "secondary",
+              "value": { "kind": "Literal", "value": "#fbbf24" }
+            },
+            {
+              "key": "destructive",
+              "value": { "kind": "Literal", "value": "#f87171" }
+            }
+          ]
+        }
+      },
+      {
+        "key": "padding",
+        "value": {
+          "kind": "Match",
+          "source": {
+            "kind": "Path",
+            "root": "vm",
+            "segments": [{ "type": "prop", "name": "variant" }],
+            "pathRef": { "kind": "ids", "pathIds": [103, 3] }
+          },
+          "cases": [
+            { "key": "primary", "value": { "kind": "Literal", "value": 4 } },
+            { "key": "secondary", "value": { "kind": "Literal", "value": 12 } }
+          ],
+          "default": { "kind": "Literal", "value": 7 }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "inSet": { "backgroundColor": "#fbbf24", "padding": 12 },
+    "fallback": { "backgroundColor": "#93c5fd", "padding": 7 }
+  }
+}

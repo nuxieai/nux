@@ -1,0 +1,60 @@
+[
+  { "type_key": 23, "properties": [] },
+  {
+    "type_key": 435,
+    "properties": [
+      { "key": 557, "value": { "String": "vm.motion" } }
+    ]
+  },
+  {
+    "type_key": 431,
+    "properties": [
+      { "key": 557, "value": { "String": "duration" } }
+    ]
+  },
+  {
+    "type_key": 437,
+    "properties": [
+      { "key": 566, "value": { "Uint": 0 } }
+    ]
+  },
+  {
+    "type_key": 442,
+    "properties": [
+      { "key": 554, "value": { "Uint": 0 } },
+      { "key": 575, "value": { "Double": 0.0 } }
+    ]
+  },
+  {
+    "type_key": 1,
+    "properties": [
+      { "key": 4, "value": { "String": "Main" } },
+      { "key": 7, "value": { "Double": 1920.0 } },
+      { "key": 8, "value": { "Double": 1080.0 } },
+      { "key": 583, "value": { "Uint": 0 } }
+    ]
+  },
+  { "type_key": 53, "properties": [] },
+  { "type_key": 57, "properties": [] },
+  { "type_key": 63, "properties": [] },
+  {
+    "type_key": 65,
+    "properties": [
+      { "key": 151, "value": { "Uint": 2 } },
+      { "key": 152, "value": { "Uint": 0 } },
+      { "key": 158, "value": { "Uint": 0 } },
+      { "key": 160, "value": { "Uint": 0 } },
+      { "key": 537, "value": { "Uint": 1 } }
+    ]
+  },
+  {
+    "type_key": 447,
+    "properties": [
+      { "key": 586, "value": { "Uint": 158 } },
+      { "key": 587, "value": { "Uint": 0 } },
+      { "key": 588, "value": { "Bytes": [0, 0] } }
+    ]
+  },
+  { "type_key": 62, "properties": [] },
+  { "type_key": 64, "properties": [] }
+]
