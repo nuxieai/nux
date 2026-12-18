@@ -3679,6 +3679,20 @@ impl Scene3dTable {
         !self.registry.borrow().models_by_id.is_empty()
     }
 
+    /// Returns `true` iff any live `<scene3d>` entry has already initialized,
+    /// failed initialization, queued waiting model specs, or spawned entities
+    /// (meaning model asset updates must notify live worlds/controllers rather
+    /// than only populating the registry).
+    pub fn has_active_worlds(&self) -> bool {
+        self.entries.iter().any(|e| {
+            e.alive
+                && (e.initialized
+                    || e.init_failed
+                    || !e.waiting_models.is_empty()
+                    || !e.world.borrow().alive.is_empty())
+        })
+    }
+
     /// Evict cached CPU and GPU state for `asset_id` when its stored revision is
     /// superseded by `current_revision` (used when a retired 3D scene skips
     /// eager re-baking of replacement `.glb` assets).
@@ -3701,28 +3715,23 @@ impl Scene3dTable {
     }
 
     pub fn sync_model_asset(&mut self, asset: RegisteredModel3dAsset) -> bool {
+        self.sync_model_asset_inner(asset, true)
+    }
+
+    /// Populate the Scene3D asset registry and invalidate GPU cache for `asset`
+    /// without scanning `self.entries` (used during initial bulk mount when no
+    /// `<scene3d>` controller has initialized yet, keeping initial mount O(M+N)).
+    pub(crate) fn sync_model_asset_registry_only(&mut self, asset: RegisteredModel3dAsset) {
+        let _ = self.sync_model_asset_inner(asset, false);
+    }
+
+    fn sync_model_asset_inner(
+        &mut self,
+        asset: RegisteredModel3dAsset,
+        update_entries: bool,
+    ) -> bool {
         let aid = asset.asset_id;
         let name = asset.name.clone();
-        let new_anims: Vec<(Option<String>, f32)> = asset
-            .model
-            .animations
-            .iter()
-            .map(|c| (c.name.clone(), c.duration))
-            .collect();
-        let mut new_node_indices: HashMap<String, usize> = HashMap::new();
-        for (ni, n) in asset.model.nodes.iter().enumerate() {
-            if let Some(ref bname) = n.name {
-                // Match `Model::find_node_by_name` first-match semantics for duplicate names.
-                new_node_indices.entry(bname.clone()).or_insert(ni);
-            }
-        }
-        let mut new_mat_indices: HashMap<String, usize> = HashMap::new();
-        for (mi, m) in asset.model.materials.iter().enumerate() {
-            if let Some(ref mname) = m.name {
-                new_mat_indices.entry(mname.clone()).or_insert(mi);
-            }
-        }
-        let new_model = std::sync::Arc::clone(&asset.model);
         // Precompute local-space rest AABB per baked primitive once on registration
         // so `draw_scene3d` shadow-bounds calculations never re-scan mesh vertices.
         let prim_bounds: Vec<([f32; 3], [f32; 3])> = asset
@@ -3807,6 +3816,38 @@ impl Scene3dTable {
                 Some((base_min, base_max, deltas))
             })
             .collect();
+        if !update_entries {
+            self.gpu.invalidate_model_asset(aid);
+            let mut reg = self.registry.borrow_mut();
+            reg.model_names.retain(|_, &mut id| id != aid);
+            if !name.is_empty() {
+                reg.model_names.insert(name, aid);
+            }
+            reg.model_prim_bounds.insert(aid, prim_bounds);
+            reg.model_prim_morph_bounds.insert(aid, prim_morph_bounds);
+            reg.models_by_id.insert(aid, asset);
+            return false;
+        }
+        let new_anims: Vec<(Option<String>, f32)> = asset
+            .model
+            .animations
+            .iter()
+            .map(|c| (c.name.clone(), c.duration))
+            .collect();
+        let mut new_node_indices: HashMap<String, usize> = HashMap::new();
+        for (ni, n) in asset.model.nodes.iter().enumerate() {
+            if let Some(ref bname) = n.name {
+                // Match `Model::find_node_by_name` first-match semantics for duplicate names.
+                new_node_indices.entry(bname.clone()).or_insert(ni);
+            }
+        }
+        let mut new_mat_indices: HashMap<String, usize> = HashMap::new();
+        for (mi, m) in asset.model.materials.iter().enumerate() {
+            if let Some(ref mname) = m.name {
+                new_mat_indices.entry(mname.clone()).or_insert(mi);
+            }
+        }
+        let new_model = std::sync::Arc::clone(&asset.model);
         self.gpu.invalidate_model_asset(aid);
         let mut reg = self.registry.borrow_mut();
         // Record aliases previously owned by this ID that are being removed/renamed.
@@ -18273,6 +18314,58 @@ mod tests {
         assert_ne!(
             first_ptr, second_ptr,
             "syncing a second EngineFile's distinct GLB at the same explicit ID and revision 1 must replace the cached asset"
+        );
+
+        // 12. Replaying cached file A ("foo" -> ID 1) after file B ("foo" -> ID 2) into
+        //     the same Scene must propagate the alias ownership change to both Model3dTable
+        //     and Scene3dTable and advance `scene.revision()`.
+        let mut file12a = EngineFile::new_empty(400.0, 400.0).expect("file12a");
+        file12a
+            .register_model3d_validated_with_id(1, "foo", &glb_a)
+            .expect("file12a foo->1");
+        let mut file12b = EngineFile::new_empty(400.0, 400.0).expect("file12b");
+        file12b
+            .register_model3d_validated_with_id(2, "foo", &glb_b)
+            .expect("file12b foo->2");
+        let mut scene12 = Scene::new();
+        file12a.sync_into_scene(&mut scene12);
+        assert_eq!(
+            scene12
+                .scene3d
+                .registry
+                .borrow()
+                .model_names
+                .get("foo")
+                .copied(),
+            Some(1)
+        );
+        file12b.sync_into_scene(&mut scene12);
+        assert_eq!(
+            scene12
+                .scene3d
+                .registry
+                .borrow()
+                .model_names
+                .get("foo")
+                .copied(),
+            Some(2)
+        );
+        let rev_before_replay = scene12.revision();
+        file12a.sync_into_scene(&mut scene12);
+        assert_eq!(
+            scene12
+                .scene3d
+                .registry
+                .borrow()
+                .model_names
+                .get("foo")
+                .copied(),
+            Some(1),
+            "replaying cached GLB alias change must update Scene3dTable model_names"
+        );
+        assert!(
+            scene12.revision() > rev_before_replay,
+            "replaying cached GLB alias change must bump scene.revision()"
         );
     }
 }

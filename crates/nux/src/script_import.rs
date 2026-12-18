@@ -598,7 +598,9 @@ impl EngineScriptHost {
             if nux_engine::scene3d::Scene3dTable::validate_scene3d_enveloped_module(name, bytes) {
                 self.bound_render_context = Some(candidate_context);
                 self.programs.remove(name);
-                self.pending_scripts.insert(name.to_owned(), bytes.to_vec());
+                // Proven to fail in `<canvas>` `ScriptVm` (unconditional 3D global
+                // indexing at module load); do not enqueue for canvas compilation.
+                self.pending_scripts.remove(name);
                 return Ok(());
             }
         }
@@ -648,6 +650,10 @@ impl Default for EngineScriptHost {
 pub struct EngineScriptBackend {
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
+    /// Cached persistent context belonging to this backend's own `factory` so
+    /// draw-time lazy compilation never re-borrows `self.factory` while still
+    /// enforcing cross-context identity checks against `self.host`.
+    persistent_context: Option<nux_render_api::PersistentFactoryContext>,
 }
 
 impl EngineScriptBackend {
@@ -655,7 +661,12 @@ impl EngineScriptBackend {
         host: Rc<RefCell<EngineScriptHost>>,
         factory: Rc<RefCell<Box<dyn Factory>>>,
     ) -> Self {
-        Self { host, factory }
+        let persistent_context = factory.borrow().persistent_context();
+        Self {
+            host,
+            factory,
+            persistent_context,
+        }
     }
 }
 
@@ -699,7 +710,10 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
                         "missing registered script '{name}'"
                     )));
                 }
-                let persistent = self.factory.borrow().persistent_context();
+                let persistent = self
+                    .persistent_context
+                    .clone()
+                    .or_else(|| self.factory.borrow().persistent_context());
                 let mut host = self.host.borrow_mut();
                 host.set_pixel_ratio(pixel_ratio);
                 let program = if let Some(mut ctx) = persistent {
@@ -718,7 +732,10 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
         let mut script_host = nux_runtime::NoopScriptHost;
         // Release `self.factory` before invoking Luau so nested `Input<Component>`
         // artboards that instantiate child scripts never re-borrow `self.factory`.
-        let persistent = self.factory.borrow().persistent_context();
+        let persistent = self
+            .persistent_context
+            .clone()
+            .or_else(|| self.factory.borrow().persistent_context());
         let inner = if let Some(mut ctx) = persistent {
             vm.instantiate_registered_script_with_factory_and_size(
                 &program,

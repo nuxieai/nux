@@ -1175,4 +1175,45 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
         h.register_script("verify_seed.luau", &expected_first_script, f.as_mut())
             .expect("subsequent canvas registration must observe math.randomseed(42)");
     }
+
+    // Replacing a live canvas script with a Scene3D-only module (`local q = Quat.identity()`)
+    // must not enqueue it in `pending_scripts` or panic on a mutably-borrowed `factory`
+    // if `EngineScriptBackend::instantiate` runs during a draw pass.
+    let replace_factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let replace_host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    let scene3d_only_module = compile_luau_envelope(
+        br#"
+        local q = Quat.identity()
+        return function(scene)
+            return { init = function(self) local _ = q end }
+        end
+        "#,
+    );
+    {
+        let mut f = replace_factory.borrow_mut();
+        let mut h = replace_host.borrow_mut();
+        h.register_script("swap.luau", &pure_canvas, f.as_mut())
+            .expect("register initial pure canvas script");
+        h.register_script("swap.luau", &scene3d_only_module, f.as_mut())
+            .expect("replace with Scene3D-only module");
+    }
+    let mut replace_backend = EngineScriptBackend::new(
+        Rc::clone(&replace_host),
+        Rc::clone(&replace_factory),
+    );
+    // Hold an active mutable borrow on `replace_factory` (simulating `draw_with_renderer`)!
+    let _active_draw_borrow = replace_factory.borrow_mut();
+    assert!(
+        nux::engine::ExternalScriptBackend::instantiate(
+            &mut replace_backend,
+            1,
+            "swap.luau",
+            &scene3d_only_module,
+            nux::engine::ScriptProtocol::Drawable,
+        )
+        .is_err(),
+        "Scene3D-only module must fail cleanly on <canvas> without panicking on borrowed factory"
+    );
 }

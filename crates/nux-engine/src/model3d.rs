@@ -339,6 +339,16 @@ impl Model3dTable {
             .0
     }
 
+    pub(crate) fn register_baked_asset_revision_with_status(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        baked_asset: Arc<BakedModel3d>,
+        revision: u64,
+    ) -> (Arc<Model>, bool) {
+        self.register_baked_asset_revision_inner(asset_id, name.into(), baked_asset, revision, true)
+    }
+
     /// Registers a pre-baked [`Arc<BakedModel3d>`] without scanning `self.models`
     /// so bulk synchronization can resolve all live model bindings in a single
     /// O(nodes) pass via [`Self::rebind_live_models_after_bulk_sync`].
@@ -371,13 +381,17 @@ impl Model3dTable {
             && existing.revision == revision
             && Arc::ptr_eq(&existing.baked, &baked_asset.baked)
         {
+            let mut alias_changed = false;
             if !name.is_empty() {
-                self.asset_names.insert(name.clone(), asset_id);
+                let prev_owner = self.asset_names.insert(name.clone(), asset_id);
+                if prev_owner != Some(asset_id) {
+                    alias_changed = true;
+                }
                 if rebind_models {
                     for m in &mut self.models {
                         if m.alive
-                            && m.asset_id.is_none()
                             && m.asset_name.as_deref() == Some(name.as_str())
+                            && (m.asset_id.is_none() || (alias_changed && m.asset_id != Some(asset_id)))
                         {
                             m.asset_id = Some(asset_id);
                             m.dirty = true;
@@ -386,7 +400,7 @@ impl Model3dTable {
                     }
                 }
             }
-            return (Arc::clone(&existing.model), false);
+            return (Arc::clone(&existing.model), alias_changed);
         }
 
         if !name.is_empty() {

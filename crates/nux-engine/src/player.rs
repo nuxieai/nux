@@ -475,6 +475,7 @@ impl EngineAssetStore {
         if self.models3d.is_empty() {
             return;
         }
+        let update_scene3d_entries = scene.scene3d.has_active_worlds();
         let mut changed_ids = std::collections::HashSet::new();
         for (slot, m) in self.models3d.iter().enumerate() {
             if let Some(baked) = m.baked_or_bake() {
@@ -492,6 +493,7 @@ impl EngineAssetStore {
                     effective_name,
                     baked,
                     m.revision,
+                    update_scene3d_entries,
                 ) {
                     changed_ids.insert(m.asset_id);
                 }
