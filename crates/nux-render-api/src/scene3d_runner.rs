@@ -262,6 +262,13 @@ struct UploadedProceduralMesh {
 struct PipelineVariantSet {
     group0_layout: AnyResourceHandle,
     group1_layout: Option<AnyResourceHandle>,
+    vs_mod: AnyResourceHandle,
+    vs_entry: String,
+    fs_mod: AnyResourceHandle,
+    fs_entry: String,
+    format: TextureFormat,
+    instanced: bool,
+    label: String,
     opaque_ccw: AnyResourceHandle,
     opaque_cw: AnyResourceHandle,
     opaque_double_sided_ccw: AnyResourceHandle,
@@ -270,13 +277,57 @@ struct PipelineVariantSet {
     blend_cw: AnyResourceHandle,
     blend_double_sided_ccw: AnyResourceHandle,
     blend_double_sided_cw: AnyResourceHandle,
-    add_ccw: AnyResourceHandle,
-    add_cw: AnyResourceHandle,
-    add_double_sided_ccw: AnyResourceHandle,
-    add_double_sided_cw: AnyResourceHandle,
+    add_ccw: Option<AnyResourceHandle>,
+    add_cw: Option<AnyResourceHandle>,
+    add_double_sided_ccw: Option<AnyResourceHandle>,
+    add_double_sided_cw: Option<AnyResourceHandle>,
 }
 
 impl PipelineVariantSet {
+    fn ensure_additive_variant(
+        &mut self,
+        ctx: &mut dyn ContextApi,
+        double_sided: bool,
+        mirrored: bool,
+    ) -> Result<(), String> {
+        let already_compiled = match (double_sided, mirrored) {
+            (true, false) => self.add_double_sided_ccw.is_some(),
+            (true, true) => self.add_double_sided_cw.is_some(),
+            (false, false) => self.add_ccw.is_some(),
+            (false, true) => self.add_cw.is_some(),
+        };
+        if already_compiled {
+            return Ok(());
+        }
+        let winding = if mirrored {
+            FaceWinding::clockwise
+        } else {
+            FaceWinding::counterClockwise
+        };
+        let pipe = build_single_color_pipeline(
+            ctx,
+            &self.vs_mod,
+            &self.vs_entry,
+            &self.fs_mod,
+            &self.fs_entry,
+            &self.group0_layout,
+            self.group1_layout.as_ref(),
+            self.format,
+            self.instanced,
+            &self.label,
+            Scene3dBlendMode::Additive,
+            double_sided,
+            winding,
+        )?;
+        match (double_sided, mirrored) {
+            (true, false) => self.add_double_sided_ccw = Some(pipe),
+            (true, true) => self.add_double_sided_cw = Some(pipe),
+            (false, false) => self.add_ccw = Some(pipe),
+            (false, true) => self.add_cw = Some(pipe),
+        }
+        Ok(())
+    }
+
     fn pipeline_for(
         &self,
         blend_mode: Scene3dBlendMode,
@@ -292,10 +343,20 @@ impl PipelineVariantSet {
             (Scene3dBlendMode::AlphaBlend, true, true) => &self.blend_double_sided_cw,
             (Scene3dBlendMode::AlphaBlend, false, false) => &self.blend_ccw,
             (Scene3dBlendMode::AlphaBlend, false, true) => &self.blend_cw,
-            (Scene3dBlendMode::Additive, true, false) => &self.add_double_sided_ccw,
-            (Scene3dBlendMode::Additive, true, true) => &self.add_double_sided_cw,
-            (Scene3dBlendMode::Additive, false, false) => &self.add_ccw,
-            (Scene3dBlendMode::Additive, false, true) => &self.add_cw,
+            (Scene3dBlendMode::Additive, true, false) => self
+                .add_double_sided_ccw
+                .as_ref()
+                .unwrap_or(&self.blend_double_sided_ccw),
+            (Scene3dBlendMode::Additive, true, true) => self
+                .add_double_sided_cw
+                .as_ref()
+                .unwrap_or(&self.blend_double_sided_cw),
+            (Scene3dBlendMode::Additive, false, false) => {
+                self.add_ccw.as_ref().unwrap_or(&self.blend_ccw)
+            }
+            (Scene3dBlendMode::Additive, false, true) => {
+                self.add_cw.as_ref().unwrap_or(&self.blend_cw)
+            }
         }
     }
 }
@@ -312,6 +373,14 @@ impl CompiledScene3dPipelines {
             set
         } else {
             &self.non_instanced
+        }
+    }
+
+    fn variants_mut(&mut self, instanced: bool) -> &mut PipelineVariantSet {
+        if instanced && let Some(ref mut set) = self.instanced {
+            set
+        } else {
+            &mut self.non_instanced
         }
     }
 }
@@ -1346,6 +1415,42 @@ impl Scene3dGpuCache {
         }
 
         // ---- Pass 1: Main color + depth PBR / Material3D pass ----
+        if ordered_indices
+            .iter()
+            .any(|&idx| params.draws[idx].blend_mode == Scene3dBlendMode::Additive)
+        {
+            let mut ctx = ore.borrow_mut();
+            for &draw_idx in &ordered_indices {
+                let draw = &params.draws[draw_idx];
+                if draw.blend_mode != Scene3dBlendMode::Additive {
+                    continue;
+                }
+                let wants_inst = effective_draw_instance_count(draw) > 0;
+                let custom_mat_id = draw
+                    .custom_material
+                    .as_ref()
+                    .map(|m| m.asset_id)
+                    .filter(|aid| {
+                        self.custom_materials
+                            .get(aid)
+                            .is_some_and(|p| !wants_inst || p.instanced.is_some())
+                    });
+                let target_pipes = if let Some(aid) = custom_mat_id {
+                    self.custom_materials.get_mut(&aid)
+                } else {
+                    self.pbr_pipelines.as_mut()
+                };
+                if let Some(pipes) = target_pipes {
+                    let use_inst = wants_inst && pipes.instanced.is_some();
+                    pipes.variants_mut(use_inst).ensure_additive_variant(
+                        &mut *ctx,
+                        draw.double_sided,
+                        draw.mirrored,
+                    )?;
+                }
+            }
+        }
+
         let Some(pbr_pipes) = self.pbr_pipelines.as_ref() else {
             return Ok(None);
         };
@@ -2280,8 +2385,84 @@ fn build_color_variant_set(
         Some(fs_entry),
     );
 
-    let layout_refs_1 = [Some(&group0_layout)];
-    let layout_refs_2 = [Some(&group0_layout), group1_layout.as_ref()];
+    let mut build_variant = |blend_mode: Scene3dBlendMode,
+                             double_sided: bool,
+                             winding: FaceWinding|
+     -> Result<AnyResourceHandle, String> {
+        build_single_color_pipeline(
+            ctx,
+            vs_mod,
+            vs_entry,
+            fs_mod,
+            fs_entry,
+            &group0_layout,
+            group1_layout.as_ref(),
+            format,
+            instanced,
+            label,
+            blend_mode,
+            double_sided,
+            winding,
+        )
+    };
+
+    let opaque_ccw = build_variant(Scene3dBlendMode::Opaque, false, FaceWinding::counterClockwise)?;
+    let opaque_cw = build_variant(Scene3dBlendMode::Opaque, false, FaceWinding::clockwise)?;
+    let opaque_double_sided_ccw =
+        build_variant(Scene3dBlendMode::Opaque, true, FaceWinding::counterClockwise)?;
+    let opaque_double_sided_cw =
+        build_variant(Scene3dBlendMode::Opaque, true, FaceWinding::clockwise)?;
+    let blend_ccw =
+        build_variant(Scene3dBlendMode::AlphaBlend, false, FaceWinding::counterClockwise)?;
+    let blend_cw = build_variant(Scene3dBlendMode::AlphaBlend, false, FaceWinding::clockwise)?;
+    let blend_double_sided_ccw =
+        build_variant(Scene3dBlendMode::AlphaBlend, true, FaceWinding::counterClockwise)?;
+    let blend_double_sided_cw =
+        build_variant(Scene3dBlendMode::AlphaBlend, true, FaceWinding::clockwise)?;
+
+    Ok(PipelineVariantSet {
+        group0_layout,
+        group1_layout,
+        vs_mod: vs_mod.clone(),
+        vs_entry: vs_entry.to_owned(),
+        fs_mod: fs_mod.clone(),
+        fs_entry: fs_entry.to_owned(),
+        format,
+        instanced,
+        label: label.to_owned(),
+        opaque_ccw,
+        opaque_cw,
+        opaque_double_sided_ccw,
+        opaque_double_sided_cw,
+        blend_ccw,
+        blend_cw,
+        blend_double_sided_ccw,
+        blend_double_sided_cw,
+        add_ccw: None,
+        add_cw: None,
+        add_double_sided_ccw: None,
+        add_double_sided_cw: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_color_pipeline(
+    ctx: &mut dyn ContextApi,
+    vs_mod: &AnyResourceHandle,
+    vs_entry: &str,
+    fs_mod: &AnyResourceHandle,
+    fs_entry: &str,
+    group0_layout: &AnyResourceHandle,
+    group1_layout: Option<&AnyResourceHandle>,
+    format: TextureFormat,
+    instanced: bool,
+    label: &str,
+    blend_mode: Scene3dBlendMode,
+    double_sided: bool,
+    winding: FaceWinding,
+) -> Result<AnyResourceHandle, String> {
+    let layout_refs_1 = [Some(group0_layout)];
+    let layout_refs_2 = [Some(group0_layout), group1_layout];
     let (layout_slice, layout_count): (&[Option<&AnyResourceHandle>], u32) =
         if group1_layout.is_some() {
             (&layout_refs_2, 2)
@@ -2317,86 +2498,44 @@ fn build_color_variant_set(
         (&buffers_single, 1)
     };
 
-    let mut build_variant = |blend_mode: Scene3dBlendMode,
-                             double_sided: bool,
-                             winding: FaceWinding|
-     -> Result<AnyResourceHandle, String> {
-        let transparent = blend_mode.is_transparent();
-        let mut desc = PipelineDesc {
-            vertexModule: Some(vs_mod),
-            vertexEntryPoint: Some(vs_entry),
-            fragmentModule: Some(fs_mod),
-            fragmentEntryPoint: Some(fs_entry),
-            vertexBuffers: Some(vb_slice),
-            vertexBufferCount: vb_count,
-            topology: PrimitiveTopology::triangleList,
-            indexFormat: IndexFormat::uint32,
-            cullMode: if double_sided {
-                CullMode::none
-            } else {
-                CullMode::back
-            },
-            winding,
-            colorCount: 1,
-            depthStencil: DepthStencilState {
-                format: TextureFormat::depth32float,
-                depthCompare: CompareFunction::less,
-                depthWriteEnabled: !transparent,
-                ..DepthStencilState::default()
-            },
-            sampleCount: 1,
-            bindGroupLayouts: Some(layout_slice),
-            bindGroupLayoutCount: layout_count,
-            label: Some(label),
-            ..PipelineDesc::default()
-        };
-        desc.colorTargets[0] = ColorTargetState {
-            format,
-            blendEnabled: transparent,
-            blend: scene3d_blend_state(blend_mode),
-            writeMask: ColorWriteMask::all,
-        };
-        let mut error = String::new();
-        ctx.makePipeline(&desc, Some(&mut error))
-            .ok_or_else(|| format!("{label} pipeline failed: {error}"))
+    let transparent = blend_mode.is_transparent();
+    let mut desc = PipelineDesc {
+        vertexModule: Some(vs_mod),
+        vertexEntryPoint: Some(vs_entry),
+        fragmentModule: Some(fs_mod),
+        fragmentEntryPoint: Some(fs_entry),
+        vertexBuffers: Some(vb_slice),
+        vertexBufferCount: vb_count,
+        topology: PrimitiveTopology::triangleList,
+        indexFormat: IndexFormat::uint32,
+        cullMode: if double_sided {
+            CullMode::none
+        } else {
+            CullMode::back
+        },
+        winding,
+        colorCount: 1,
+        depthStencil: DepthStencilState {
+            format: TextureFormat::depth32float,
+            depthCompare: CompareFunction::less,
+            depthWriteEnabled: !transparent,
+            ..DepthStencilState::default()
+        },
+        sampleCount: 1,
+        bindGroupLayouts: Some(layout_slice),
+        bindGroupLayoutCount: layout_count,
+        label: Some(label),
+        ..PipelineDesc::default()
     };
-
-    let opaque_ccw = build_variant(Scene3dBlendMode::Opaque, false, FaceWinding::counterClockwise)?;
-    let opaque_cw = build_variant(Scene3dBlendMode::Opaque, false, FaceWinding::clockwise)?;
-    let opaque_double_sided_ccw =
-        build_variant(Scene3dBlendMode::Opaque, true, FaceWinding::counterClockwise)?;
-    let opaque_double_sided_cw =
-        build_variant(Scene3dBlendMode::Opaque, true, FaceWinding::clockwise)?;
-    let blend_ccw =
-        build_variant(Scene3dBlendMode::AlphaBlend, false, FaceWinding::counterClockwise)?;
-    let blend_cw = build_variant(Scene3dBlendMode::AlphaBlend, false, FaceWinding::clockwise)?;
-    let blend_double_sided_ccw =
-        build_variant(Scene3dBlendMode::AlphaBlend, true, FaceWinding::counterClockwise)?;
-    let blend_double_sided_cw =
-        build_variant(Scene3dBlendMode::AlphaBlend, true, FaceWinding::clockwise)?;
-    let add_ccw = build_variant(Scene3dBlendMode::Additive, false, FaceWinding::counterClockwise)?;
-    let add_cw = build_variant(Scene3dBlendMode::Additive, false, FaceWinding::clockwise)?;
-    let add_double_sided_ccw =
-        build_variant(Scene3dBlendMode::Additive, true, FaceWinding::counterClockwise)?;
-    let add_double_sided_cw =
-        build_variant(Scene3dBlendMode::Additive, true, FaceWinding::clockwise)?;
-
-    Ok(PipelineVariantSet {
-        group0_layout,
-        group1_layout,
-        opaque_ccw,
-        opaque_cw,
-        opaque_double_sided_ccw,
-        opaque_double_sided_cw,
-        blend_ccw,
-        blend_cw,
-        blend_double_sided_ccw,
-        blend_double_sided_cw,
-        add_ccw,
-        add_cw,
-        add_double_sided_ccw,
-        add_double_sided_cw,
-    })
+    desc.colorTargets[0] = ColorTargetState {
+        format,
+        blendEnabled: transparent,
+        blend: scene3d_blend_state(blend_mode),
+        writeMask: ColorWriteMask::all,
+    };
+    let mut error = String::new();
+    ctx.makePipeline(&desc, Some(&mut error))
+        .ok_or_else(|| format!("{label} pipeline failed: {error}"))
 }
 
 fn compile_scene3d_color_shader(
