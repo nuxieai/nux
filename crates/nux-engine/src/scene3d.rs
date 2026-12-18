@@ -6542,7 +6542,7 @@ impl Scene3dTable {
                                     };
                                     if draw.skin.is_some() || !prim.morph_targets.is_empty() {
                                         let vcount =
-                                            prim.positions.len().min(MAX_BAKED_VERTICES) as u64;
+                                            bm.vertices.len().max(prim.positions.len()).min(MAX_BAKED_VERTICES) as u64;
                                         estimated_deform_bytes = estimated_deform_bytes
                                             .saturating_add(vcount.saturating_mul(
                                                 PbrVertex::STRIDE_BYTES as u64,
