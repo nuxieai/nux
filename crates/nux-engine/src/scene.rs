@@ -1586,14 +1586,11 @@ impl Scene {
         baked: std::sync::Arc<crate::model3d::BakedModel3d>,
         revision: u64,
     ) -> std::sync::Arc<nux_model3d::Model> {
-        let unchanged = revision != 0
-            && self.models.registered_asset(asset_id).is_some_and(|a| {
-                a.revision == revision && std::sync::Arc::ptr_eq(&a.baked, &baked.baked)
-            });
-        let model = self
+        let name = name.into();
+        let (model, changed) = self
             .models
-            .register_baked_asset_revision(asset_id, name, baked, revision);
-        if !unchanged {
+            .register_baked_asset_revision_with_status(asset_id, name, baked, revision);
+        if changed {
             if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
                 self.scene3d.sync_model_asset(reg);
             }
@@ -1605,20 +1602,27 @@ impl Scene {
 
     /// Bulk-sync variant of [`Self::register_baked_model3d_asset_revision`] that
     /// defers per-node `<model3d>` binding scans until the caller invokes
-    /// `self.models.rebind_live_models_after_bulk_sync` once at the end.
+    /// `self.models.rebind_live_models_after_bulk_sync` once at the end, and
+    /// optionally updates only the Scene3D registry when no Scene3D worlds are
+    /// active yet (keeping initial bulk mount O(M + N)).
     pub(crate) fn register_baked_model3d_asset_revision_deferred(
         &mut self,
         asset_id: u32,
         name: impl Into<String>,
         baked: std::sync::Arc<crate::model3d::BakedModel3d>,
         revision: u64,
+        update_scene3d_entries: bool,
     ) -> bool {
         let (_, changed) = self
             .models
             .register_baked_asset_revision_deferred(asset_id, name, baked, revision);
         if changed {
             if let Some(reg) = self.models.registered_asset(asset_id).cloned() {
-                self.scene3d.sync_model_asset(reg);
+                if update_scene3d_entries {
+                    self.scene3d.sync_model_asset(reg);
+                } else {
+                    self.scene3d.sync_model_asset_registry_only(reg);
+                }
             }
             self.draw_order.mark_all_dirty();
             self.revision = self.revision.saturating_add(1);
