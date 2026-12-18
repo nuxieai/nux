@@ -6675,11 +6675,39 @@ impl Scene {
                     if !parent_kind.is_layout_box() {
                         return Err(err(BatchProblem::ParentNotLayoutBox(parent)));
                     }
-                    // Cycle check: cannot move `id` under itself or its own descendants.
-                    if let Some(p_idx) = parent_existing
-                        && self.tree.is_ancestor_or_self(idx, p_idx)
-                    {
-                        return Err(err(BatchProblem::MoveUnderItself(id)));
+                    // Cycle check against the post-batch tree (respecting prior moves and
+                    // newly created parents in the same batch).
+                    let mut cursor = Some(parent);
+                    while let Some(cur_ref) = cursor {
+                        if let ObjectRef::Id(cid) = cur_ref
+                            && let Some((_, _, new_parent)) = lookup_created(&batch_created, cid)
+                        {
+                            cursor = Some(new_parent);
+                            continue;
+                        }
+                        let Some(cur_idx) = self.resolve_ref(cur_ref) else {
+                            break;
+                        };
+                        if cur_idx == idx {
+                            return Err(err(BatchProblem::MoveUnderItself(id)));
+                        }
+                        if let Some(&moved_p) = moved_parents.get(&cur_idx) {
+                            cursor = Some(moved_p);
+                        } else {
+                            let mut walk = self.tree.parent(cur_idx);
+                            let mut next_ref = None;
+                            while walk.is_some() {
+                                if walk == idx {
+                                    return Err(err(BatchProblem::MoveUnderItself(id)));
+                                }
+                                if let Some(&mp) = moved_parents.get(&walk) {
+                                    next_ref = Some(mp);
+                                    break;
+                                }
+                                walk = self.tree.parent(walk);
+                            }
+                            cursor = next_ref;
+                        }
                     }
                     if let Some(after_ref) = after {
                         let (after_existing, _, _, after_is_new) =
@@ -7657,7 +7685,9 @@ impl Scene {
                     self.flights
                         .note_node_moved(idx, &self.tree, &self.layout, &self.transforms);
                     if self.tree.move_node(idx, parent_idx, after_idx) {
-                        if !self.tree.flags(idx).contains(NodeFlags::IS_STACKING_CTX) {
+                        if old_ctx != new_ctx
+                            && !self.tree.flags(idx).contains(NodeFlags::IS_STACKING_CTX)
+                        {
                             propagate_stacking_ctx(&mut self.tree, idx, new_ctx);
                         }
                         if self.tree.kind(idx) == NodeKind::Box {
@@ -22792,6 +22822,50 @@ mod tests {
             rec7b.find("color=0xff0000ff").expect("blue")
                 < rec7b.find("color=0xff00ff00").expect("green"),
             "dropping external ClippingShape source must invalidate clip owner context:\n{rec7b}"
+        );
+
+        // 8. Creating a new unrelated shape after retiring a clip source does not resurrect stale clip_source slot.
+        let mut b7_reuse = NxcbBuilder::new();
+        b7_reuse
+            .create(
+                29,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(20)),
+            )
+            .create(30, TYPE_SHAPE, Some(ObjectRef::Id(29)), None)
+            .create(31, TYPE_RECTANGLE, Some(ObjectRef::Id(30)), None);
+        s_dr.apply_command_buffer(&b7_reuse.finish())
+            .expect("reuse slot");
+        s_dr.advance(0.0);
+        let mut f7c = RecordingFactory::new();
+        let mut r7c = f7c.make_renderer();
+        let _ = s_dr.draw(&mut r7c, &mut f7c);
+        let rec7c = f7c.canonical_recording().stream().to_owned();
+        assert!(
+            rec7c.find("color=0xff0000ff").expect("blue")
+                < rec7c.find("color=0xff00ff00").expect("green"),
+            "reused NodeIdx slot must not resurrect retired ClippingShape source:\n{rec7c}"
+        );
+
+        // 9. Cyclic two-move batch (A under B, B under A) is rejected cleanly before mutating.
+        let mut s_cyc = Scene::with_size(100.0, 100.0);
+        let mut b8 = NxcbBuilder::new();
+        b8.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(10)),
+            );
+        s_cyc.apply_command_buffer(&b8.finish()).expect("cyc setup");
+        let mut b8_cyc = NxcbBuilder::new();
+        b8_cyc
+            .move_element(ObjectRef::Id(10), ObjectRef::Id(20), None)
+            .move_element(ObjectRef::Id(20), ObjectRef::Id(10), None);
+        assert!(
+            s_cyc.apply_command_buffer(&b8_cyc.finish()).is_err(),
+            "cyclic Move batch must be rejected before applying mutations"
         );
     }
 

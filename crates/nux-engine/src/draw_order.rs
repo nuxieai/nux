@@ -1150,6 +1150,7 @@ pub struct DrawOrder {
     clips: Vec<ClipEntry>,
     free_clips: Vec<u32>,
     owner_to_clips: FastMap<NodeIdx, Vec<u32>>,
+    source_to_clips: FastMap<NodeIdx, Vec<u32>>,
     scratch_neg: Vec<(i32, usize, StackingCtxId)>,
     scratch_z0: Vec<Z0Entry>,
     scratch_pos: Vec<(i32, usize, StackingCtxId)>,
@@ -1255,6 +1256,7 @@ impl DrawOrder {
             clips: Vec::new(),
             free_clips: Vec::new(),
             owner_to_clips: FastMap::default(),
+            source_to_clips: FastMap::default(),
             scratch_neg: Vec::new(),
             scratch_z0: Vec::new(),
             scratch_pos: Vec::new(),
@@ -1413,43 +1415,80 @@ impl DrawOrder {
         id
     }
 
-    pub fn retire_clip(&mut self, id: u32) {
-        if let Some(c) = self.clips.get_mut(id as usize)
-            && c.alive
-        {
-            c.alive = false;
-            if let Some(list) = self.owner_to_clips.get_mut(&c.owner_node) {
-                list.retain(|&cid| cid != id);
-                if list.is_empty() {
-                    self.owner_to_clips.remove(&c.owner_node);
-                }
+    fn detach_clip_source(&mut self, id: u32, src: NodeIdx) {
+        if let Some(list) = self.source_to_clips.get_mut(&src) {
+            list.retain(|&cid| cid != id);
+            if list.is_empty() {
+                self.source_to_clips.remove(&src);
             }
-            self.free_clips.push(id);
         }
     }
 
-    /// Dirty stacking contexts of any live `ClippingShape` owners whose clip
-    /// source (direct shape or container holding a shape child) is retired.
+    pub fn retire_clip(&mut self, id: u32) {
+        let detached = if let Some(c) = self.clips.get_mut(id as usize)
+            && c.alive
+        {
+            c.alive = false;
+            let owner = c.owner_node;
+            let src = c.source_node.take();
+            if let Some(list) = self.owner_to_clips.get_mut(&owner) {
+                list.retain(|&cid| cid != id);
+                if list.is_empty() {
+                    self.owner_to_clips.remove(&owner);
+                }
+            }
+            self.free_clips.push(id);
+            src
+        } else {
+            None
+        };
+        if let Some(src) = detached {
+            self.detach_clip_source(id, src);
+        }
+    }
+
+    /// Clear direct clip-source references and dirty affected `ClippingShape`
+    /// owners in O(1) when a node (or a shape child of a clip-source container)
+    /// is retired, preventing stale slot reuse across `TreeTable` generations.
     pub fn mark_clip_owners_dirty_for_retired_node(&mut self, tree: &TreeTable, retired: NodeIdx) {
-        if self.clips.is_empty() {
+        if self.source_to_clips.is_empty() {
             return;
         }
-        let retired_parent = tree.parent(retired);
         let mut to_dirty: Vec<StackingCtxId> = Vec::new();
-        for clip in &self.clips {
-            if !clip.alive || !clip.is_visible {
-                continue;
+        if let Some(clip_ids) = self.source_to_clips.remove(&retired) {
+            for cid in clip_ids {
+                if let Some(clip) = self.clips.get_mut(cid as usize)
+                    && clip.alive
+                {
+                    clip.source_node = None;
+                    let owner = clip.owner_node;
+                    if tree.is_idx_alive(owner) {
+                        to_dirty.push(tree.stacking_ctx(owner));
+                        let owner_parent = tree.parent(owner);
+                        if owner_parent.is_some() {
+                            to_dirty.push(tree.stacking_ctx(owner_parent));
+                        }
+                    }
+                }
             }
-            let Some(src) = clip.source_node else {
-                continue;
-            };
-            if src == retired || (retired_parent.is_some() && src == retired_parent) {
-                let owner = clip.owner_node;
-                if tree.is_idx_alive(owner) {
-                    to_dirty.push(tree.stacking_ctx(owner));
-                    let owner_parent = tree.parent(owner);
-                    if owner_parent.is_some() {
-                        to_dirty.push(tree.stacking_ctx(owner_parent));
+        }
+        if tree.kind(retired) == NodeKind::Shape {
+            let retired_parent = tree.parent(retired);
+            if retired_parent.is_some()
+                && let Some(clip_ids) = self.source_to_clips.get(&retired_parent)
+            {
+                for &cid in clip_ids {
+                    if let Some(clip) = self.clips.get(cid as usize)
+                        && clip.alive
+                    {
+                        let owner = clip.owner_node;
+                        if tree.is_idx_alive(owner) {
+                            to_dirty.push(tree.stacking_ctx(owner));
+                            let owner_parent = tree.parent(owner);
+                            if owner_parent.is_some() {
+                                to_dirty.push(tree.stacking_ctx(owner_parent));
+                            }
+                        }
                     }
                 }
             }
@@ -1475,7 +1514,14 @@ impl DrawOrder {
         match (property, value) {
             (PROP_CLIP_SOURCE_ID, _) => {
                 if c.source_node != resolved_source {
+                    let prev = c.source_node;
                     c.source_node = resolved_source;
+                    if let Some(old_src) = prev {
+                        self.detach_clip_source(id, old_src);
+                    }
+                    if let Some(new_src) = resolved_source {
+                        self.source_to_clips.entry(new_src).or_default().push(id);
+                    }
                     true
                 } else {
                     false
