@@ -77,7 +77,7 @@ pub use scene3d_runner::{
     material3d_artifact_supports_instancing, sort_scene3d_draw_indices,
 };
 pub use serializing::{SerializingFactory, SerializingRenderer};
-pub use shader_asset::ShaderAssetError;
+pub use shader_asset::{RstbTargetProfile, ShaderAssetError, slice_enveloped_rstb, slice_rstb};
 pub use shader_hook_runner::{
     MAX_SHADER_AGGREGATE_TARGET_BYTES, PAINT_META_BYTE_SIZE, PAINT_VERTEX_STRIDE, PaintGlyphMeta,
     PaintVertex, ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookPassParams,

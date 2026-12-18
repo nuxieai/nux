@@ -38,8 +38,8 @@ use crate::shader::reflect::{
     encode_binding_map_blob, identity_binding_map_entries, reflect_validated_bindings,
 };
 use crate::shader::rstb::{
-    RstbSection, RstbVariant, WholeModuleEntry, encode_per_entry_source_container,
-    encode_rstb_container, encode_whole_module_source_container,
+    MAX_SHADER_MODULE_BYTES, RstbSection, RstbVariant, WholeModuleEntry,
+    encode_per_entry_source_container, encode_rstb_container, encode_whole_module_source_container,
 };
 use crate::shader::vulkan::{
     TARGET_VULKAN_SPIRV_BINDING_MAP, TARGET_VULKAN_SPIRV_SOURCE, assemble_vulkan,
@@ -161,6 +161,11 @@ fn assemble_browser(
     reflected: &[crate::shader::reflect::ReflectedBinding],
     wgsl: &str,
 ) -> Result<BrowserAssembly, ShaderAssemblyError> {
+    if wgsl.is_empty() || wgsl.len() > MAX_SHADER_MODULE_BYTES {
+        return Err(ShaderAssemblyError(format!(
+            "WGSL module size must be between 1 and {MAX_SHADER_MODULE_BYTES} bytes"
+        )));
+    }
     let entries = module
         .entry_points
         .iter()
@@ -177,6 +182,14 @@ fn assemble_browser(
 
     let binding_map = identity_binding_map_entries(reflected);
     let webgl2 = assemble_webgl2(module, info, reflected)?;
+    if webgl2.entries.iter().any(|entry| {
+        entry.stage != 2
+            && (entry.source.is_empty() || entry.source.len() > MAX_SHADER_MODULE_BYTES)
+    }) {
+        return Err(ShaderAssemblyError(format!(
+            "WebGL2 GLSL module size must be between 1 and {MAX_SHADER_MODULE_BYTES} bytes"
+        )));
+    }
     let glsl_source = encode_per_entry_source_container(&webgl2.entries)
         .ok_or_else(|| ShaderAssemblyError("GLSL entries exceed RSTB v4 wire limits".into()))?;
     let web_gpu_variants = vec![

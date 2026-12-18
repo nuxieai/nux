@@ -455,3 +455,327 @@ fn canonical_standalone_reference_builds_verifies_shaders_and_completes_key_rota
         "tampered shader asset must fail nux verify:\n{tamper_out}"
     );
 }
+
+#[test]
+fn build_shader_target_flag_slices_reference_aurora_shader_with_runtime_parity() {
+    use nux_cli::WRONG;
+    use nux_render_api::shader_asset::{
+        APPLE_METAL_BINDING_MAP_TARGET, RstbTargetProfile, VULKAN_SPIRV_BINDING_MAP_TARGET,
+        WEBGL2_BINDING_MAP_TARGET, WEBGL2_FRAGMENT_FIXUP_TARGET, WEBGL2_VERTEX_FIXUP_TARGET,
+        WGSL_BINDING_MAP_TARGET, decode_binding_map, decode_per_entry_glsl,
+        decode_whole_module_wgsl, slice_enveloped_rstb, validate_gl_fixup,
+    };
+    use nux_render_api::{
+        GpuCanvasAppleMetalShader, GpuCanvasShaderProvenance, GpuCanvasVulkanSpirVShader,
+    };
+
+    let tmp = TempDir::new("shader-target");
+    let src = tmp.path.join("standalone-reference");
+    write_reference_fixture(&src);
+    let src_s = src.to_str().unwrap();
+
+    // Build all four shader target profiles into separate standalone directories.
+    let mut built_shaders: Vec<(RstbTargetProfile, Vec<u8>, serde_json::Value)> = Vec::new();
+    for (flag_val, profile) in [
+        ("all", RstbTargetProfile::All),
+        ("apple", RstbTargetProfile::AppleMetal),
+        ("android", RstbTargetProfile::AndroidVulkan),
+        ("web", RstbTargetProfile::Web),
+    ] {
+        let out_dir = tmp.path.join(format!("out-{flag_val}"));
+        let (code, stdout) = call(&[
+            "build",
+            src_s,
+            out_dir.to_str().unwrap(),
+            "--standalone",
+            "--shader-target",
+            flag_val,
+            "--created-at",
+            "2026-12-18T00:00:00Z",
+        ]);
+        assert_eq!(code, CLEAN, "nux build --shader-target {flag_val} failed:\n{stdout}");
+
+        let manifest_bytes = fs::read(out_dir.join("manifest.json")).unwrap();
+        let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+        let parsed = nux_bundle_verify::parse_manifest_with_size_policy(
+            &manifest_bytes,
+            nux_bundle_verify::ManifestSizePolicy::standalone(),
+        )
+        .expect("sliced manifest must satisfy nux-bundle-verify");
+        let shader_asset = parsed
+            .assets
+            .iter()
+            .find(|asset| asset.kind == "shader")
+            .expect("reference fixture must contain aurora.wgsl shader asset");
+        let shader_bytes = fs::read(out_dir.join(&shader_asset.key)).unwrap();
+        verify_shader_bytes(shader_asset, &shader_bytes)
+            .expect("sliced shader asset must satisfy verify_shader_bytes");
+        built_shaders.push((profile, shader_bytes, manifest_json));
+    }
+
+    let (_, ref all_bytes, ref all_manifest) = built_shaders[0];
+    let (_, ref apple_bytes, ref apple_manifest) = built_shaders[1];
+    let (_, ref android_bytes, ref android_manifest) = built_shaders[2];
+    let (_, ref web_bytes, ref web_manifest) = built_shaders[3];
+
+    // Cross-crate parity: `nux_render_api::shader_asset::slice_enveloped_rstb`
+    // must match `primer_folder` / `scripted_resource_compiler` byte-for-byte.
+    assert_eq!(
+        *apple_bytes,
+        slice_enveloped_rstb(all_bytes, RstbTargetProfile::AppleMetal).unwrap()
+    );
+    assert_eq!(
+        *android_bytes,
+        slice_enveloped_rstb(all_bytes, RstbTargetProfile::AndroidVulkan).unwrap()
+    );
+    assert_eq!(
+        *web_bytes,
+        slice_enveloped_rstb(all_bytes, RstbTargetProfile::Web).unwrap()
+    );
+
+    // Manifest `compiler.shaderTargets` and `capabilities.hasNativeShaders` reflect the selected profile.
+    assert_eq!(
+        all_manifest["compiler"]["shaderTargets"],
+        serde_json::json!(["wgsl", "glsl", "metal", "spirv"])
+    );
+    assert_eq!(all_manifest["capabilities"]["hasNativeShaders"], serde_json::json!(true));
+    assert_eq!(
+        apple_manifest["compiler"]["shaderTargets"],
+        serde_json::json!(["metal"])
+    );
+    assert_eq!(apple_manifest["capabilities"]["hasNativeShaders"], serde_json::json!(true));
+    assert_eq!(
+        android_manifest["compiler"]["shaderTargets"],
+        serde_json::json!(["spirv"])
+    );
+    assert_eq!(android_manifest["capabilities"]["hasNativeShaders"], serde_json::json!(true));
+    assert_eq!(
+        web_manifest["compiler"]["shaderTargets"],
+        serde_json::json!(["wgsl", "glsl"])
+    );
+    assert_eq!(web_manifest["capabilities"]["hasNativeShaders"], serde_json::json!(false));
+
+    // Significant size reduction on the real compiled aurora.wgsl shader.
+    assert!(
+        apple_bytes.len() * 2 < all_bytes.len(),
+        "expected AppleMetal ({} B) to be >2x smaller than All ({} B)",
+        apple_bytes.len(),
+        all_bytes.len()
+    );
+    assert!(
+        android_bytes.len() * 2 < all_bytes.len(),
+        "expected AndroidVulkan ({} B) to be >2x smaller than All ({} B)",
+        android_bytes.len(),
+        all_bytes.len()
+    );
+    assert!(
+        web_bytes.len() < all_bytes.len(),
+        "expected Web ({} B) to be smaller than All ({} B)",
+        web_bytes.len(),
+        all_bytes.len()
+    );
+
+    let expected_nxif = RstbIndex::parse(all_bytes)
+        .unwrap()
+        .decode_nux_interface()
+        .unwrap()
+        .expect("aurora.wgsl must embed NXIF");
+
+    // AppleMetal slice decodes under matching provenance and rejects unsliced provenance.
+    let apple_idx = RstbIndex::parse(apple_bytes).unwrap();
+    assert!(apple_idx.variant(APPLE_METAL_SOURCE_TARGET).is_some());
+    assert!(apple_idx.variant(APPLE_METAL_BINDING_MAP_TARGET).is_some());
+    assert!(apple_idx.supplemental_reflection().is_some());
+    assert!(apple_idx.variant(WGSL_SOURCE_TARGET).is_none());
+    assert!(apple_idx.variant(WEBGL2_SOURCE_TARGET).is_none());
+    assert!(apple_idx.variant(VULKAN_SPIRV_SOURCE_TARGET).is_none());
+    assert_eq!(apple_idx.decode_nux_interface().unwrap(), Some(expected_nxif.clone()));
+    let all_prov =
+        unsafe { GpuCanvasShaderProvenance::for_verified_artifact_bytes_unchecked(all_bytes) }
+            .unwrap();
+    let apple_prov =
+        unsafe { GpuCanvasShaderProvenance::for_verified_artifact_bytes_unchecked(apple_bytes) }
+            .unwrap();
+    assert!(GpuCanvasAppleMetalShader::decode("aurora", apple_bytes, all_prov.clone(), 1).is_err());
+    let decoded_metal =
+        GpuCanvasAppleMetalShader::decode("aurora", apple_bytes, apple_prov.clone(), 1)
+            .expect("AppleMetal slice must pass full MSL + supplemental reflection decode");
+    assert!(!decoded_metal.entries().is_empty());
+
+    // AndroidVulkan slice decodes under matching provenance and drops section 128.
+    let android_idx = RstbIndex::parse(android_bytes).unwrap();
+    assert!(android_idx.variant(VULKAN_SPIRV_SOURCE_TARGET).is_some());
+    assert!(android_idx.variant(VULKAN_SPIRV_BINDING_MAP_TARGET).is_some());
+    assert!(android_idx.supplemental_reflection().is_none());
+    assert!(android_idx.variant(WGSL_SOURCE_TARGET).is_none());
+    assert!(android_idx.variant(APPLE_METAL_SOURCE_TARGET).is_none());
+    assert_eq!(android_idx.decode_nux_interface().unwrap(), Some(expected_nxif.clone()));
+    let android_prov =
+        unsafe { GpuCanvasShaderProvenance::for_verified_artifact_bytes_unchecked(android_bytes) }
+            .unwrap();
+    assert!(GpuCanvasVulkanSpirVShader::decode("aurora", android_bytes, all_prov, 2).is_err());
+    let decoded_vk =
+        GpuCanvasVulkanSpirVShader::decode("aurora", android_bytes, android_prov.clone(), 2)
+            .expect("AndroidVulkan slice must pass full SPIR-V + binding map decode");
+    assert!(!decoded_vk.entries().is_empty());
+
+    // Web slice decodes both WebGPU and WebGL2 without native provenance.
+    let web_idx = RstbIndex::parse(web_bytes).unwrap();
+    assert!(web_idx.variant(APPLE_METAL_SOURCE_TARGET).is_none());
+    assert!(web_idx.variant(VULKAN_SPIRV_SOURCE_TARGET).is_none());
+    assert!(web_idx.supplemental_reflection().is_none());
+    assert_eq!(web_idx.decode_nux_interface().unwrap(), Some(expected_nxif.clone()));
+    decode_whole_module_wgsl(
+        "aurora",
+        web_idx.variant(WGSL_SOURCE_TARGET).unwrap(),
+        web_idx.variant(WGSL_BINDING_MAP_TARGET).unwrap(),
+        3,
+        web_idx.texture_sampler_pairs().to_vec(),
+        std::sync::Arc::from(web_idx.entry_bindings()),
+    )
+    .expect("Web slice must decode WebGPU WGSL");
+    decode_per_entry_glsl("aurora", web_idx.variant(WEBGL2_SOURCE_TARGET).unwrap())
+        .expect("Web slice must decode WebGL2 GLSL");
+    decode_binding_map("aurora", web_idx.variant(WEBGL2_BINDING_MAP_TARGET).unwrap())
+        .expect("Web slice must decode WebGL2 binding map");
+    validate_gl_fixup(
+        "aurora",
+        "vertex",
+        web_idx.variant(WEBGL2_VERTEX_FIXUP_TARGET).unwrap(),
+    )
+    .expect("Web slice vertex fixup must validate");
+    validate_gl_fixup(
+        "aurora",
+        "fragment",
+        web_idx.variant(WEBGL2_FRAGMENT_FIXUP_TARGET).unwrap(),
+    )
+    .expect("Web slice fragment fixup must validate");
+
+    // nux-engine `Scene::register_shader_asset_with_provenance` accepts every sliced payload.
+    let mut scene = nux::engine::Scene::with_size(320.0, 200.0);
+    assert_eq!(
+        scene
+            .register_shader_asset_with_provenance(
+                10,
+                "shaders/aurora_apple.wgsl",
+                apple_bytes.clone(),
+                Some(apple_prov),
+            )
+            .expect("nux-engine must register AppleMetal sliced hook shader"),
+        expected_nxif
+    );
+    assert_eq!(
+        scene
+            .register_shader_asset_with_provenance(
+                11,
+                "shaders/aurora_android.wgsl",
+                android_bytes.clone(),
+                Some(android_prov),
+            )
+            .expect("nux-engine must register AndroidVulkan sliced hook shader"),
+        expected_nxif
+    );
+    assert_eq!(
+        scene
+            .register_shader_asset(12, "shaders/aurora_web.wgsl", web_bytes.clone())
+            .expect("nux-engine must register Web sliced hook shader"),
+        expected_nxif
+    );
+
+    // CLI error handling: invalid value, missing value, duplicate flag.
+    let bad_out = tmp.path.join("bad-target");
+    let (code, msg) = call(&[
+        "build",
+        src_s,
+        bad_out.to_str().unwrap(),
+        "--shader-target",
+        "dx12",
+    ]);
+    assert_eq!(code, WRONG, "{msg}");
+    assert!(msg.contains("command.bad_value"), "{msg}");
+
+    let (code, msg) = call(&["build", src_s, bad_out.to_str().unwrap(), "--shader-target"]);
+    assert_eq!(code, WRONG, "{msg}");
+    assert!(msg.contains("command.no_value"), "{msg}");
+
+    let (code, msg) = call(&[
+        "build",
+        src_s,
+        bad_out.to_str().unwrap(),
+        "--shader-target",
+        "apple",
+        "--shader-target",
+        "web",
+    ]);
+    assert_eq!(code, WRONG, "{msg}");
+    assert!(msg.contains("command.flag_twice"), "{msg}");
+
+    // `--web-dom` rejects native-only shader targets (`apple`, `android`), while accepting `web`.
+    for native_target in ["apple", "android"] {
+        let (code, msg) = call(&[
+            "build",
+            src_s,
+            bad_out.to_str().unwrap(),
+            "--standalone",
+            "--web-dom",
+            "--shader-target",
+            native_target,
+        ]);
+        assert_eq!(code, WRONG, "--web-dom --shader-target {native_target} must fail:\n{msg}");
+        assert!(msg.contains("command.bad_value"), "{msg}");
+    }
+    let web_dom_out = tmp.path.join("out-web-dom-sliced");
+    let (code, msg) = call(&[
+        "build",
+        src_s,
+        web_dom_out.to_str().unwrap(),
+        "--standalone",
+        "--web-dom",
+        "--shader-target",
+        "web",
+        "--created-at",
+        "2026-12-18T00:00:00Z",
+    ]);
+    assert_eq!(code, CLEAN, "--web-dom --shader-target web must succeed:\n{msg}");
+    let web_dom_manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(web_dom_out.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        web_dom_manifest["compiler"]["shaderTargets"],
+        serde_json::json!(["wgsl", "glsl"])
+    );
+    assert_eq!(
+        web_dom_manifest["capabilities"]["hasNativeShaders"],
+        serde_json::json!(false)
+    );
+
+    // Oversized (>1 MiB) WGSL hook shader must be refused consistently with REFUSED (exit 1)
+    // by both `nux check` and `nux build` (never exit 2 / command.unreadable).
+    let padded_src = tmp.path.join("padded-src");
+    write_reference_fixture(&padded_src);
+    let padded_shader_path = padded_src.join("shaders/aurora.wgsl");
+    let mut padded_wgsl = fs::read_to_string(&padded_shader_path).unwrap();
+    padded_wgsl.push_str("\n// ");
+    padded_wgsl.push_str(&"a".repeat(1024 * 1024 + 64));
+    padded_wgsl.push('\n');
+    fs::write(&padded_shader_path, padded_wgsl).unwrap();
+
+    let padded_src_s = padded_src.to_str().unwrap();
+    let (check_code, check_msg) = call(&["check", padded_src_s, "--standalone"]);
+    assert_eq!(
+        check_code, REFUSED,
+        "oversized WGSL must be refused by `nux check`:\n{check_msg}"
+    );
+    assert!(!check_msg.contains("command.unreadable"), "{check_msg}");
+
+    for extra_args in [&[][..], &["--shader-target", "web"][..], &["--shader-target", "apple"][..]] {
+        let out_dir = tmp.path.join("padded-out");
+        let mut args = vec!["build", padded_src_s, out_dir.to_str().unwrap(), "--standalone"];
+        args.extend_from_slice(extra_args);
+        let (build_code, build_msg) = call(&args);
+        assert_eq!(
+            build_code, REFUSED,
+            "oversized WGSL must be refused by `nux build {extra_args:?}` with REFUSED (exit 1):\n{build_msg}"
+        );
+        assert!(!build_msg.contains("command.unreadable"), "{build_msg}");
+    }
+}

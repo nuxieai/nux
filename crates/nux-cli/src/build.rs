@@ -37,7 +37,7 @@ use primer_compile::refusals::Refused;
 use primer_compile::{Asset, ExternalPackages, ResolvedMedia, json_string};
 use primer_folder::{
     BundleManifestOptions, CompileOptions, Compiled, DrawnKind, Folder, MEDIA_ASSET_PREFIX,
-    Publication, ROOT, Role, Stored, WebDomFile, media_asset_hash,
+    Publication, ROOT, Role, RstbTargetProfile, Stored, WebDomFile, media_asset_hash,
 };
 
 use crate::check::{
@@ -59,6 +59,7 @@ pub(crate) const USAGE: &str = "  nux build <folder> <out> [--json] [--root <nam
             [--standalone | --platform <standalone|nuxie>]
             [--format <bundle|delivery>] [--bundle-id <id>] [--version <n>]
             [--created-at <rfc3339>] [--expires-at <rfc3339> | --expires-in <duration>]
+            [--shader-target <all|apple|android|web>]
             [--recordings] [--web-dom] [--archive]
             [--sign-key <path|env:VAR>] [--key-id <id>] [--signed-at <rfc3339>]
       Compiles the folder as nux check does and writes what a device runs
@@ -69,6 +70,8 @@ pub(crate) const USAGE: &str = "  nux build <folder> <out> [--json] [--root <nam
       compile-time gate and emits the canonical `nux.bundle.v2` manifest (no server bytes).
       With --platform nuxie, --format delivery, or --experience <id>, emits
       `nuxie.nux-publication.v1`.
+      With --shader-target, slices compiled RSTB v4 shader payloads to the selected
+      backend profile (`all`, `apple`, `android`, or `web`; default `all`).
       With --archive, packs the bundle into a single deterministic `.nux` archive
       file at <out> (mutually exclusive with --format delivery, --experience, and --platform nuxie).
       With --sign-key, signs manifest.json with Ed25519 and writes signature.json
@@ -91,6 +94,8 @@ pub(crate) const CREATED_AT_FLAG: &str = "--created-at";
 pub(crate) const EXPIRES_AT_FLAG: &str = "--expires-at";
 /// Relative expiration duration from `createdAt` (e.g. `30d`, `24h`) in `nux.bundle.v2`.
 pub(crate) const EXPIRES_IN_FLAG: &str = "--expires-in";
+/// Opt-in flag slicing compiled RSTB v4 shaders to a single platform target.
+pub(crate) const SHADER_TARGET_FLAG: &str = "--shader-target";
 /// Opt-in flag writing compiled recordings beside the shipped build under `recordings/`.
 pub(crate) const RECORDINGS_FLAG: &str = "--recordings";
 /// Opt-in flag writing AOT web DOM bundle beside the shipped build under `web-dom/`.
@@ -141,6 +146,8 @@ struct Asked {
     expires_at: Option<String>,
     /// Optional positive duration in seconds from `createdAt` for `expiresAt`.
     expires_in_secs: Option<i64>,
+    /// Target platform profile for compiled RSTB v4 shader slicing.
+    shader_target: RstbTargetProfile,
     /// Whether to write compiled `.nuxrec` artifacts under `recordings/`.
     recordings: bool,
     /// Whether to write AOT web DOM artifacts under `web-dom/`.
@@ -184,6 +191,24 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
             &[Said::about_line(
                 &said::BAD_VALUE,
                 "`--recordings` cannot be combined with `--archive`".to_owned(),
+            )],
+        );
+    }
+    if asked.web_dom
+        && matches!(
+            asked.shader_target,
+            RstbTargetProfile::AppleMetal | RstbTargetProfile::AndroidVulkan
+        )
+    {
+        return said::say(
+            out,
+            asked.json,
+            &[Said::about_line(
+                &said::BAD_VALUE,
+                format!(
+                    "`{WEB_DOM_FLAG}` cannot be combined with `{SHADER_TARGET_FLAG} {}` (Web DOM bundles require browser shader targets: use `{SHADER_TARGET_FLAG} web` or `{SHADER_TARGET_FLAG} all`)",
+                    asked.shader_target.as_str()
+                ),
             )],
         );
     }
@@ -481,7 +506,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
                 .chain(item.poster.iter().map(|poster| poster.path.as_str()))
         })
         .collect();
-    let publication = primer_folder::publication(&built, |path| {
+    let publication = primer_folder::publication_for_target(&built, asked.shader_target, |path| {
         if path.starts_with(MEDIA_ASSET_PREFIX) && !resolved_media_paths.contains(path) {
             return Err(format!(
                 "generated media asset `{path}` was not resolved and verified from `media.lock`"
@@ -1058,6 +1083,7 @@ fn asked(args: &[OsString]) -> Result<Asked, Said> {
     let mut created_at: Option<(String, i64)> = None;
     let mut expires_at: Option<String> = None;
     let mut expires_in_secs: Option<i64> = None;
+    let mut shader_target: Option<RstbTargetProfile> = None;
     let mut recordings = false;
     let mut web_dom = false;
     let mut archive = false;
@@ -1261,6 +1287,34 @@ fn asked(args: &[OsString]) -> Result<Asked, Said> {
                     ));
                 }
             }
+        } else if arg == SHADER_TARGET_FLAG {
+            if shader_target.is_some() {
+                return Err(twice(SHADER_TARGET_FLAG));
+            }
+            match rest.next().filter(|value| !is_flag(value)) {
+                Some(value) => {
+                    let s = lossy(value);
+                    match RstbTargetProfile::parse_name(&s) {
+                        Some(profile) => shader_target = Some(profile),
+                        None => {
+                            return Err(Said::about_line(
+                                &said::BAD_VALUE,
+                                format!(
+                                    "`{SHADER_TARGET_FLAG}` takes `all`, `apple`, `android`, or `web`, not `{s}`"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    return Err(Said::about_line(
+                        &said::NO_VALUE,
+                        format!(
+                            "`{SHADER_TARGET_FLAG}` has no target (`all`, `apple`, `android`, or `web`) after it"
+                        ),
+                    ));
+                }
+            }
         } else if arg == RECORDINGS_FLAG {
             if recordings {
                 return Err(twice(RECORDINGS_FLAG));
@@ -1363,6 +1417,7 @@ fn asked(args: &[OsString]) -> Result<Asked, Said> {
         created_at,
         expires_at,
         expires_in_secs,
+        shader_target: shader_target.unwrap_or(RstbTargetProfile::All),
         recordings,
         web_dom,
         archive,

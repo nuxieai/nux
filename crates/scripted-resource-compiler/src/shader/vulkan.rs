@@ -12,7 +12,9 @@ use crate::shader::reflect::{
     BindingMapEntry, ReflectedBinding, SLOT_ABSENT, STAGE_COMPUTE, STAGE_FRAGMENT, STAGE_VERTEX,
     encode_binding_map_blob,
 };
-use crate::shader::rstb::{WholeModuleEntry, encode_whole_module_source_container};
+use crate::shader::rstb::{
+    MAX_SHADER_MODULE_BYTES, WholeModuleEntry, encode_whole_module_source_container,
+};
 
 pub(crate) const TARGET_VULKAN_SPIRV_SOURCE: u8 = 5;
 pub(crate) const TARGET_VULKAN_SPIRV_BINDING_MAP: u8 = 13;
@@ -140,6 +142,11 @@ pub(crate) fn assemble_vulkan(
     let mut source = Vec::with_capacity(words.len() * std::mem::size_of::<u32>());
     for word in words {
         source.extend_from_slice(&word.to_le_bytes());
+    }
+    if source.is_empty() || source.len() > MAX_SHADER_MODULE_BYTES {
+        return Err(ShaderAssemblyError(format!(
+            "Vulkan SPIR-V module size must be between 1 and {MAX_SHADER_MODULE_BYTES} bytes"
+        )));
     }
     let source_container = encode_whole_module_source_container(&entries, &source)
         .ok_or_else(|| ShaderAssemblyError("Vulkan SPIR-V exceeds RSTB v4 wire limits".into()))?;

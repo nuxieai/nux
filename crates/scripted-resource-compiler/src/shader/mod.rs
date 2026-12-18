@@ -113,10 +113,11 @@ pub(crate) fn validate_compiled_rstb(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate either the established WebGPU-only request or the additive
-/// browser-plus-native publish artifact. Selecting by the exact target table
-/// preserves old-editor compatibility while ensuring each accepted shape is
-/// reproducible byte-for-byte from its embedded authored WGSL.
+/// Validate the established WebGPU-only request, the canonical 6-target Web
+/// slice (WebGPU + WebGL2), or the additive 10-target browser-plus-native
+/// publish artifact. Selecting by the exact target table preserves old-editor
+/// compatibility while ensuring each accepted shape is reproducible
+/// byte-for-byte from its embedded authored WGSL.
 pub(crate) fn validate_compiled_or_publish_rstb(bytes: &[u8]) -> Result<(), String> {
     use assemble::{
         TARGET_WGSL_BINDING_MAP, TARGET_WGSL_SOURCE, assemble_publish_shader_asset,
@@ -128,7 +129,10 @@ pub(crate) fn validate_compiled_or_publish_rstb(bytes: &[u8]) -> Result<(), Stri
     };
     use metal::{TARGET_METAL_BINDING_MAP, TARGET_METAL_SOURCE};
     use nxif::{SECTION_NUX_INTERFACE, decode_shader_interface};
-    use rstb::{decode_rstb_container, decode_whole_module_source_container};
+    use rstb::{
+        RstbTargetProfile, decode_rstb_container, decode_whole_module_source_container,
+        slice_rstb_container,
+    };
     use vulkan::{TARGET_VULKAN_SPIRV_BINDING_MAP, TARGET_VULKAN_SPIRV_SOURCE};
 
     let Some(decoded) = decode_rstb_container(bytes) else {
@@ -139,6 +143,14 @@ pub(crate) fn validate_compiled_or_publish_rstb(bytes: &[u8]) -> Result<(), Stri
         .iter()
         .map(|variant| variant.target)
         .collect::<Vec<_>>();
+    let web_targets = [
+        TARGET_WGSL_SOURCE,
+        TARGET_WGSL_BINDING_MAP,
+        TARGET_GLSL_SOURCE,
+        TARGET_GLSL_BINDING_MAP,
+        TARGET_GLSL_VERTEX_FIXUP,
+        TARGET_GLSL_FRAGMENT_FIXUP,
+    ];
     let publish_targets = [
         TARGET_WGSL_SOURCE,
         TARGET_WGSL_BINDING_MAP,
@@ -151,7 +163,8 @@ pub(crate) fn validate_compiled_or_publish_rstb(bytes: &[u8]) -> Result<(), Stri
         TARGET_VULKAN_SPIRV_SOURCE,
         TARGET_VULKAN_SPIRV_BINDING_MAP,
     ];
-    if targets != publish_targets {
+    let is_web_slice = targets == web_targets;
+    if !is_web_slice && targets != publish_targets {
         return validate_compiled_rstb(bytes);
     }
 
@@ -167,7 +180,7 @@ pub(crate) fn validate_compiled_or_publish_rstb(bytes: &[u8]) -> Result<(), Stri
     if nxif_sections.len() > 1 {
         return Err("contains duplicate NXIF metadata sections".into());
     }
-    let expected = if let Some(nxif_section) = nxif_sections.first() {
+    let expected_publish = if let Some(nxif_section) = nxif_sections.first() {
         let claimed = decode_shader_interface(&nxif_section.payload)
             .ok_or_else(|| "contains an invalid NXIF shader interface section".to_string())?;
         reassemble_validated_hook_rstb(source, &claimed, true)
@@ -176,11 +189,19 @@ pub(crate) fn validate_compiled_or_publish_rstb(bytes: &[u8]) -> Result<(), Stri
         assemble_publish_shader_asset(source)
             .map_err(|error| format!("contains invalid publish WGSL: {error}"))?
     };
+    let expected = if is_web_slice {
+        slice_rstb_container(&expected_publish, RstbTargetProfile::Web)
+            .map_err(|error| format!("contains invalid Web-sliced WGSL: {error}"))?
+    } else {
+        expected_publish
+    };
     if expected != bytes {
-        return Err(
+        return Err(if is_web_slice {
+            "does not match the canonical WebGPU and WebGL2 Web shader slice".into()
+        } else {
             "does not match the canonical WebGPU, WebGL2, Apple Metal, and Vulkan publish artifact"
-                .into(),
-        );
+                .into()
+        });
     }
     Ok(())
 }
