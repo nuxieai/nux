@@ -427,10 +427,25 @@ fn mint_shader_provenance(
 pub struct EngineScriptHost {
     vm: Option<Rc<ScriptVm>>,
     bound_render_context: Option<nux_render_api::PersistentFactoryContext>,
+    /// Stack of `factory.persistent_context()` snapshots captured from the active
+    /// `&mut dyn Factory` passed into `draw(...)` so nested draw-time component
+    /// instantiation verifies against the live draw factory without re-borrowing
+    /// the outer `Rc<RefCell<Box<dyn Factory>>>`.
+    active_draw_contexts: Rc<RefCell<Vec<Option<nux_render_api::PersistentFactoryContext>>>>,
     pixel_ratio: std::cell::Cell<f32>,
     shaders: HashMap<String, (Vec<u8>, Option<GpuCanvasShaderProvenance>)>,
     programs: HashMap<String, nux_scripting::vm::ScriptProgram>,
     pending_scripts: HashMap<String, Vec<u8>>,
+}
+
+struct ActiveDrawContextGuard {
+    stack: Rc<RefCell<Vec<Option<nux_render_api::PersistentFactoryContext>>>>,
+}
+
+impl Drop for ActiveDrawContextGuard {
+    fn drop(&mut self) {
+        self.stack.borrow_mut().pop();
+    }
 }
 
 impl EngineScriptHost {
@@ -438,11 +453,26 @@ impl EngineScriptHost {
         Self {
             vm: None,
             bound_render_context: None,
+            active_draw_contexts: Rc::new(RefCell::new(Vec::new())),
             pixel_ratio: std::cell::Cell::new(1.0),
             shaders: HashMap::new(),
             programs: HashMap::new(),
             pending_scripts: HashMap::new(),
         }
+    }
+
+    fn push_active_draw_context(
+        &self,
+        ctx: Option<nux_render_api::PersistentFactoryContext>,
+    ) -> ActiveDrawContextGuard {
+        self.active_draw_contexts.borrow_mut().push(ctx);
+        ActiveDrawContextGuard {
+            stack: Rc::clone(&self.active_draw_contexts),
+        }
+    }
+
+    fn active_draw_context(&self) -> Option<Option<nux_render_api::PersistentFactoryContext>> {
+        self.active_draw_contexts.borrow().last().cloned()
     }
 
     /// Returns `true` when the `<canvas>` `ScriptVm` has been initialized.
@@ -650,19 +680,32 @@ impl Default for EngineScriptHost {
 pub struct EngineScriptBackend {
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
-    /// Cached persistent context belonging to this backend's own `factory` so
-    /// draw-time lazy compilation never re-borrows `self.factory` while still
-    /// enforcing cross-context identity checks against `self.host`.
-    persistent_context: Option<nux_render_api::PersistentFactoryContext>,
 }
 
-fn resolve_persistent_context(
+enum ActiveFactoryContext {
+    Persistent(nux_render_api::PersistentFactoryContext),
+    UnborrowedNonPersistent,
+}
+
+fn resolve_active_factory_context(
+    host: &Rc<RefCell<EngineScriptHost>>,
     factory: &Rc<RefCell<Box<dyn Factory>>>,
-    cached: &Option<nux_render_api::PersistentFactoryContext>,
-) -> Option<nux_render_api::PersistentFactoryContext> {
-    match factory.try_borrow() {
-        Ok(f) => f.persistent_context(),
-        Err(_) => cached.clone(),
+) -> std::result::Result<ActiveFactoryContext, nux_engine::ScriptError> {
+    if let Ok(f) = factory.try_borrow() {
+        return Ok(match f.persistent_context() {
+            Some(ctx) => ActiveFactoryContext::Persistent(ctx),
+            None => ActiveFactoryContext::UnborrowedNonPersistent,
+        });
+    }
+    match host.borrow().active_draw_context() {
+        Some(Some(ctx)) => Ok(ActiveFactoryContext::Persistent(ctx)),
+        Some(None) => Err(nux_engine::ScriptError::Runtime(
+            "scripted files require a PersistentFactory renderer context".to_owned(),
+        )),
+        None => Err(nux_engine::ScriptError::Runtime(
+            "cannot verify scripting renderer context while factory is mutably borrowed outside draw"
+                .to_owned(),
+        )),
     }
 }
 
@@ -671,20 +714,7 @@ impl EngineScriptBackend {
         host: Rc<RefCell<EngineScriptHost>>,
         factory: Rc<RefCell<Box<dyn Factory>>>,
     ) -> Self {
-        let persistent_context = resolve_persistent_context(&factory, &None);
-        Self::with_persistent_context(host, factory, persistent_context)
-    }
-
-    fn with_persistent_context(
-        host: Rc<RefCell<EngineScriptHost>>,
-        factory: Rc<RefCell<Box<dyn Factory>>>,
-        persistent_context: Option<nux_render_api::PersistentFactoryContext>,
-    ) -> Self {
-        Self {
-            host,
-            factory,
-            persistent_context,
-        }
+        Self { host, factory }
     }
 }
 
@@ -728,15 +758,17 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
                         "missing registered script '{name}'"
                     )));
                 }
-                let persistent =
-                    resolve_persistent_context(&self.factory, &self.persistent_context);
+                let active = resolve_active_factory_context(&self.host, &self.factory)?;
                 let mut host = self.host.borrow_mut();
                 host.set_pixel_ratio(pixel_ratio);
-                let program = if let Some(mut ctx) = persistent {
-                    host.compile_pending_script(name, &mut ctx)
-                } else {
-                    let mut factory = self.factory.borrow_mut();
-                    host.compile_pending_script(name, factory.as_mut())
+                let program = match active {
+                    ActiveFactoryContext::Persistent(mut ctx) => {
+                        host.compile_pending_script(name, &mut ctx)
+                    }
+                    ActiveFactoryContext::UnborrowedNonPersistent => {
+                        let mut factory = self.factory.borrow_mut();
+                        host.compile_pending_script(name, factory.as_mut())
+                    }
                 }
                 .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))?;
                 let vm = host.vm.as_ref().map(Rc::clone).ok_or_else(|| {
@@ -748,32 +780,32 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
         let mut script_host = nux_runtime::NoopScriptHost;
         // Release `self.factory` before invoking Luau so nested `Input<Component>`
         // artboards that instantiate child scripts never re-borrow `self.factory`.
-        let persistent = resolve_persistent_context(&self.factory, &self.persistent_context);
-        let inner = if let Some(mut ctx) = persistent.clone() {
-            vm.instantiate_registered_script_with_factory_and_size(
-                &program,
-                &mut script_host,
-                &mut ctx,
-                width,
-                height,
-            )
-            .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))?
-        } else {
-            let mut factory = self.factory.borrow_mut();
-            vm.instantiate_registered_script_with_factory_and_size(
-                &program,
-                &mut script_host,
-                factory.as_mut(),
-                width,
-                height,
-            )
-            .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))?
+        let inner = match resolve_active_factory_context(&self.host, &self.factory)? {
+            ActiveFactoryContext::Persistent(mut ctx) => vm
+                .instantiate_registered_script_with_factory_and_size(
+                    &program,
+                    &mut script_host,
+                    &mut ctx,
+                    width,
+                    height,
+                )
+                .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))?,
+            ActiveFactoryContext::UnborrowedNonPersistent => {
+                let mut factory = self.factory.borrow_mut();
+                vm.instantiate_registered_script_with_factory_and_size(
+                    &program,
+                    &mut script_host,
+                    factory.as_mut(),
+                    width,
+                    height,
+                )
+                .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))?
+            }
         };
         Ok(Box::new(EngineScriptInstanceAdapter {
             inner,
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
-            persistent_context: persistent,
             pixel_ratio,
         }))
     }
@@ -783,7 +815,6 @@ struct EngineScriptInstanceAdapter {
     inner: Box<dyn ScriptInstance>,
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
-    persistent_context: Option<nux_render_api::PersistentFactoryContext>,
     pixel_ratio: f32,
 }
 
@@ -822,7 +853,6 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         template: Option<nux_engine::ScriptArtboardTemplate>,
         init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
     ) {
-        let persistent = resolve_persistent_context(&self.factory, &self.persistent_context);
         if let Some(tpl) = template {
             let _ = self.inner.set_artboard_input(
                 name,
@@ -830,7 +860,6 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
                     tpl,
                     Rc::clone(&self.host),
                     Rc::clone(&self.factory),
-                    persistent,
                     init,
                     self.pixel_ratio,
                 )),
@@ -867,17 +896,18 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         // Release `self.factory` before invoking `init(self, context)` so scripts
         // calling `self.card:instance()` on a nested `Input<Component>` canvas do not
         // re-borrow `self.factory`.
-        let persistent = resolve_persistent_context(&self.factory, &self.persistent_context);
-        if let Some(mut ctx) = persistent {
-            return self
+        match resolve_active_factory_context(&self.host, &self.factory)? {
+            ActiveFactoryContext::Persistent(mut ctx) => self
                 .inner
                 .call_init_with_factory(&mut host, &mut ctx)
-                .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()));
+                .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string())),
+            ActiveFactoryContext::UnborrowedNonPersistent => {
+                let mut factory = self.factory.borrow_mut();
+                self.inner
+                    .call_init_with_factory(&mut host, factory.as_mut())
+                    .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))
+            }
         }
-        let mut factory = self.factory.borrow_mut();
-        self.inner
-            .call_init_with_factory(&mut host, factory.as_mut())
-            .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))
     }
 
     fn advance(&mut self, dt: f32) -> std::result::Result<bool, nux_engine::ScriptError> {
@@ -1053,6 +1083,10 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         {
             return;
         }
+        let _draw_ctx_guard = self
+            .host
+            .borrow()
+            .push_active_draw_context(factory.persistent_context());
         let mut host = nux_runtime::NoopScriptHost;
         let _ = self.inner.call_draw(factory, renderer, &mut host);
     }
@@ -1182,7 +1216,6 @@ struct EngineScriptArtboard {
     template: nux_engine::ScriptArtboardTemplate,
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
-    persistent_context: Option<nux_render_api::PersistentFactoryContext>,
     scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
     scene: Rc<RefCell<nux_engine::Scene>>,
     frame_origin: bool,
@@ -1193,7 +1226,6 @@ impl EngineScriptArtboard {
         template: nux_engine::ScriptArtboardTemplate,
         host: Rc<RefCell<EngineScriptHost>>,
         factory: Rc<RefCell<Box<dyn Factory>>>,
-        persistent_context: Option<nux_render_api::PersistentFactoryContext>,
         scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
         pixel_ratio: f32,
     ) -> Self {
@@ -1201,10 +1233,9 @@ impl EngineScriptArtboard {
         scene.set_pixel_ratio(pixel_ratio);
         scene
             .scripts
-            .set_external_backend(Box::new(EngineScriptBackend::with_persistent_context(
+            .set_external_backend(Box::new(EngineScriptBackend::new(
                 Rc::clone(&host),
                 Rc::clone(&factory),
-                persistent_context.clone(),
             )));
         if let Some(init) = scene_init.as_ref() {
             init(&mut scene);
@@ -1219,7 +1250,6 @@ impl EngineScriptArtboard {
             template,
             host,
             factory,
-            persistent_context,
             scene_init,
             scene: Rc::new(RefCell::new(scene)),
             frame_origin: true,
@@ -1233,7 +1263,6 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
             template: self.template.clone(),
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
-            persistent_context: self.persistent_context.clone(),
             scene_init: self.scene_init.clone(),
             scene: Rc::clone(&self.scene),
             frame_origin: self.frame_origin,
@@ -1303,12 +1332,10 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
         _view_model: Option<ScriptViewModel>,
     ) -> std::result::Result<Box<dyn nux_runtime::ScriptArtboard>, ScriptError> {
         let dpr = self.host.borrow().pixel_ratio();
-        let persistent = resolve_persistent_context(&self.factory, &self.persistent_context);
         Ok(Box::new(Self::new(
             self.template.clone(),
             Rc::clone(&self.host),
             Rc::clone(&self.factory),
-            persistent,
             self.scene_init.clone(),
             dpr,
         )))
@@ -1326,6 +1353,10 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
         factory: &mut dyn Factory,
         renderer: &mut dyn nux_render_api::Renderer,
     ) -> std::result::Result<(), ScriptError> {
+        let _draw_ctx_guard = self
+            .host
+            .borrow()
+            .push_active_draw_context(factory.persistent_context());
         self.scene.borrow_mut().draw(renderer, factory);
         Ok(())
     }

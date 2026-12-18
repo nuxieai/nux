@@ -1459,4 +1459,23 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
         inst_a.init().is_err(),
         "init() must reject a swapped persistent factory B"
     );
+
+    // Even when the swapped factory B is mutably borrowed outside draw, instantiation
+    // must fail closed rather than reusing factory A's stale cached context.
+    let mut deferred_backend =
+        EngineScriptBackend::new(Rc::clone(&swap_host), Rc::clone(&swap_factory));
+    {
+        let _borrowed_b = swap_factory.borrow_mut();
+        assert!(
+            nux::engine::ExternalScriptBackend::instantiate(
+                &mut deferred_backend,
+                2,
+                "ctx_swap.luau",
+                &init_canvas,
+                nux::engine::ScriptProtocol::Drawable,
+            )
+            .is_err(),
+            "mutably borrowed swapped factory B outside draw must reject instantiation"
+        );
+    }
 }

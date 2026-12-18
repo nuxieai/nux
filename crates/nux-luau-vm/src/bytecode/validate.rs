@@ -76,7 +76,7 @@ enum ConstantKind {
     Boolean,
     Number { is_nan: bool },
     String(StringTag),
-    Import,
+    Import { is_scene3d_root: bool },
     Table,
     Closure(u8),
     Vector { has_nan: bool },
@@ -549,7 +549,15 @@ fn proto_unconditionally_requires_scene3d(code: &[u32], constants: &[ConstantKin
                 let root_id = ((aux >> 20) & 1023) as usize;
                 let is_scene3d_root = constants.get(root_id)
                     == Some(&ConstantKind::String(StringTag::Scene3dExclusive));
-                if is_scene3d_root {
+                let d_idx = usize::try_from(insn_d(insn)).ok();
+                // In a safe environment `GETIMPORT` returns a non-nil cached `K[D]`
+                // without consulting globals; only treat it as an unconditional
+                // Scene3D global lookup when `K[D]` is guaranteed nil in `<canvas>`.
+                let kv_is_nil_in_canvas = matches!(
+                    d_idx.and_then(|idx| constants.get(idx)),
+                    Some(ConstantKind::Nil | ConstantKind::Import { is_scene3d_root: true })
+                );
+                if is_scene3d_root && kv_is_nil_in_canvas {
                     if count >= 2 {
                         return true;
                     }
@@ -639,7 +647,9 @@ fn validate_constant(
                     )));
                 }
             }
-            Ok((ConstantKind::Import, 0))
+            let is_scene3d_root = previous_constants.get(ids[0])
+                == Some(&ConstantKind::String(StringTag::Scene3dExclusive));
+            Ok((ConstantKind::Import { is_scene3d_root }, 0))
         }
         tag::CONSTANT_TABLE => {
             let keys = cursor.read_count("table constant key count", 1)?;
@@ -726,7 +736,7 @@ fn validate_table_template_key(
                 "{what} {key} is not a valid table key"
             )));
         }
-        Some(ConstantKind::Import) => {
+        Some(ConstantKind::Import { .. }) => {
             *has_import_table_keys = true;
         }
         _ => {}
@@ -823,7 +833,7 @@ impl StreamChecker<'_> {
     fn string_k(&mut self, index: i64) -> Result<StringTag, BytecodeValidationError> {
         match self.konst(index)? {
             ConstantKind::String(tag) => Ok(tag),
-            ConstantKind::Import => {
+            ConstantKind::Import { .. } => {
                 self.has_env_dependent_constants = true;
                 Ok(StringTag::Other)
             }
@@ -834,7 +844,7 @@ impl StreamChecker<'_> {
     fn number_k(&mut self, index: i64) -> Result<(), BytecodeValidationError> {
         match self.konst(index)? {
             ConstantKind::Number { .. } => Ok(()),
-            ConstantKind::Import => {
+            ConstantKind::Import { .. } => {
                 self.has_env_dependent_constants = true;
                 Ok(())
             }
@@ -1115,7 +1125,7 @@ fn validate_instruction_stream(
                     c.reg(a)?;
                     match c.konst(d)? {
                         ConstantKind::Table => {}
-                        ConstantKind::Import => {
+                        ConstantKind::Import { .. } => {
                             c.has_env_dependent_constants = true;
                         }
                         _ => return Err(c.fail("constant is not a table")),

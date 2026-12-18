@@ -3705,16 +3705,93 @@ impl Scene3dTable {
         if !superseded {
             return false;
         }
+        let mut removed_name: Option<String> = None;
         if let Some(removed) = reg.models_by_id.remove(&asset_id)
             && !removed.name.is_empty()
             && reg.model_names.get(&removed.name) == Some(&asset_id)
         {
             reg.model_names.remove(&removed.name);
+            removed_name = Some(removed.name);
         }
         reg.model_prim_bounds.remove(&asset_id);
         reg.model_prim_morph_bounds.remove(&asset_id);
         drop(reg);
         self.gpu.invalidate_model_asset(asset_id);
+        let mut failed_ids: Vec<Scene3dId> = Vec::new();
+        for (entry_idx, e) in self.entries.iter_mut().enumerate() {
+            if !e.alive {
+                continue;
+            }
+            {
+                let mut w = e.world.borrow_mut();
+                for idx in 0..w.alive.len() {
+                    if !w.alive[idx] {
+                        continue;
+                    }
+                    let matches_model = matches!(
+                        w.source[idx],
+                        EntityGeometrySource::Model { asset_id: aid, .. } if aid == asset_id
+                    );
+                    if !matches_model {
+                        continue;
+                    }
+                    w.dirty_world[idx] = true;
+                    w.anim_bounds_dirty[idx] = true;
+                    w.deform_fallback_draws[idx].clear();
+                    if let Some(anim) = w.anim_state[idx].as_mut() {
+                        anim.clip_index = None;
+                        anim.playing = false;
+                        anim.time = 0.0;
+                        anim.bone_overrides.clear();
+                    }
+                }
+                w.dirty_transforms = true;
+                w.dirty_render = true;
+            }
+            if e.initialized && !e.init_failed {
+                let matching: Vec<(String, ScriptInputValue)> = e
+                    .inputs
+                    .iter()
+                    .filter(|(_, v)| match v {
+                        ScriptInputValue::Model3d(Some(spec)) => {
+                            spec.matches_asset(asset_id, removed_name.as_deref().unwrap_or(""))
+                        }
+                        _ => false,
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if !matching.is_empty() {
+                    #[cfg(feature = "scripting-luau")]
+                    let mut write_err: Option<ScriptError> = None;
+                    #[cfg(feature = "scripting-luau")]
+                    if let Some(vm) = e.vm_state.as_mut() {
+                        for (k, v) in &matching {
+                            if let Err(err) = vm.write_input(k, v, &e.slot_videos, &e.world) {
+                                write_err = Some(err);
+                                break;
+                            }
+                        }
+                        if write_err.is_none() && vm.has_advance() {
+                            e.advance_wants_time = true;
+                        }
+                    }
+                    #[cfg(feature = "scripting-luau")]
+                    if let Some(err) = write_err {
+                        e.fail_runtime(err);
+                        failed_ids.push(Scene3dId(entry_idx as u32));
+                    } else {
+                        e.inputs_dirty = true;
+                    }
+                    #[cfg(not(feature = "scripting-luau"))]
+                    {
+                        e.inputs_dirty = true;
+                    }
+                }
+            }
+        }
+        for fid in failed_ids {
+            self.finish_entry_failure(fid);
+        }
         true
     }
 
@@ -18427,20 +18504,14 @@ end
             .expect("mount scene3d b");
         scene13.advance(0.016);
         let s3d_node13 = scene13
-            .resolve_ref(ObjectRef::Id(2))
+            .resolve_ref(ObjectRef::Id(3))
             .expect("scene3d node13");
         let s3d_id13 = Scene3dId(scene13.tree.payload(s3d_node13));
+        let entry13 = scene13.scene3d.entry(s3d_id13).expect("entry13");
         assert!(
-            scene13
-                .scene3d
-                .entry(s3d_id13)
-                .and_then(|e| e.last_error.as_ref())
-                .is_none(),
+            entry13.initialized && entry13.last_error.is_none(),
             "scene:model(\"b\") must initialize after same-revision cached rename: {:?}",
-            scene13
-                .scene3d
-                .entry(s3d_id13)
-                .and_then(|e| e.last_error.as_ref())
+            entry13.last_error
         );
 
         // 14. Renaming an explicit ID (17: "old" -> "new") after retiring the last
@@ -18632,5 +18703,75 @@ end
             scene16.revision() > rev16_before,
             "raw GLB same-revision alias replay must bump scene.revision()"
         );
+
+        // 17. Evicting a failed GLB replacement on a live initialized Scene3D world
+        //     must mark `dirty_render`, `dirty_transforms`, and affected entity bounds
+        //     dirty so stale cached offscreen pixels and bounds are never reused.
+        let mut file17 = EngineFile::new_empty(400.0, 400.0).expect("file17");
+        let (mid17, _) = file17
+            .register_model3d_validated("live_evict.glb", &glb_a)
+            .expect("register live_evict.glb");
+        let (sid17, _) = file17.register_script("live_evict_s3d.luau", {
+            let mut env = vec![0u8];
+            env.extend_from_slice(&compile_luau(
+                r#"
+                return function(scene)
+                    return {
+                        init = function(self)
+                            local m = scene:model("live_evict.glb")
+                            scene:spawn(m)
+                        end,
+                    }
+                end
+                "#,
+            ));
+            env
+        });
+        let mut player17 = file17.instantiate(0).expect("player17");
+        player17
+            .apply_command_buffer(&build_scene3d_box_batch(sid17, false))
+            .expect("mount live scene3d");
+        let _ = player17.step(&EngineStepInput::default()).expect("init step");
+        let s3d_node17 = player17
+            .scene
+            .resolve_ref(ObjectRef::Id(3))
+            .expect("scene3d node17");
+        let s3d_id17 = Scene3dId(player17.scene.tree.payload(s3d_node17));
+        {
+            let entry = player17.scene.scene3d.entry(s3d_id17).expect("entry17");
+            let mut w = entry.world.borrow_mut();
+            w.dirty_render = false;
+            w.dirty_transforms = false;
+            for idx in 0..w.alive.len() {
+                if w.alive[idx] {
+                    w.dirty_world[idx] = false;
+                    w.anim_bounds_dirty[idx] = false;
+                }
+            }
+        }
+        // Overwrite `mid17` with invalid bytes and sync the live player.
+        file17.register_model3d_with_id(mid17, "live_evict.glb", b"corrupt-glb".to_vec());
+        player17.sync_assets();
+        {
+            let entry = player17.scene.scene3d.entry(s3d_id17).expect("entry17");
+            let w = entry.world.borrow();
+            assert!(
+                w.dirty_render && w.dirty_transforms,
+                "evicting a failed GLB replacement must invalidate live Scene3D render & transform dirty flags"
+            );
+            let mut checked_entity = false;
+            for idx in 0..w.alive.len() {
+                if w.alive[idx]
+                    && matches!(w.source[idx], EntityGeometrySource::Model { asset_id, .. } if asset_id == mid17)
+                {
+                    assert!(
+                        w.dirty_world[idx] && w.anim_bounds_dirty[idx],
+                        "evicting a failed GLB replacement must invalidate spawned entity bounds"
+                    );
+                    checked_entity = true;
+                }
+            }
+            assert!(checked_entity, "expected spawned model entity in world17");
+        }
     }
 }
