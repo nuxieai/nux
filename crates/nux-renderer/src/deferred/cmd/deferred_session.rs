@@ -6,7 +6,7 @@ use super::{
     deferred_render_factory::*, deferred_render_resource::SharedRenderCommandBuffer,
     foreign_image_registry::ForeignImageRegistry, render_commands::*, render_handle::*,
 };
-use crate::authored_ore_shader::{profile_for_target, ExactGpuCanvasShaderOccurrence};
+use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
 use crate::deferred::ore::ore_deferred_context::DeferredOreContext;
 use nux_ore_metal::context::ContextApi;
 pub use nux_ore_metal::context::ReplayCaps;
@@ -754,6 +754,41 @@ impl Factory for DeferredSession {
     }
     fn deferred_canvas_host(&mut self) -> Option<DeferredCanvasHostHandle> {
         Some(Rc::new(RefCell::new(self.clone())))
+    }
+    fn make_deferred_render_canvas(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+        #[cfg(any(
+            feature = "native-vulkan-experimental",
+            feature = "renderer-vulkan",
+            feature = "renderer-webgpu",
+            feature = "renderer-webgl2",
+            feature = "renderer-metal"
+        ))]
+        {
+            if self.render_context.borrow().is_none() {
+                return Err(RenderCanvasError::unsupported());
+            }
+            let canvas = crate::exact_source_adapter::ExactSourceRenderCanvas::new_deferred(
+                self.canvas_retirer.clone(),
+                width,
+                height,
+            );
+            Ok(Box::new(canvas))
+        }
+        #[cfg(not(any(
+            feature = "native-vulkan-experimental",
+            feature = "renderer-vulkan",
+            feature = "renderer-webgpu",
+            feature = "renderer-webgl2",
+            feature = "renderer-metal"
+        )))]
+        {
+            let _ = (width, height);
+            Err(RenderCanvasError::unsupported())
+        }
     }
     fn gpu_canvas_shader_profile(&self) -> GpuCanvasShaderProfile {
         profile_for_target(self.ore_context.borrow().shaderTarget())

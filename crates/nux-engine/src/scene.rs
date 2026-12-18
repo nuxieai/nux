@@ -6440,6 +6440,8 @@ impl Scene {
         let mut dropped_set: FastSet<NodeIdx> = FastSet::default();
         // Existing nodes moved by this batch (NodeIdx -> new_parent).
         let mut moved_parents: FastMap<NodeIdx, ObjectRef> = FastMap::default();
+        // Parent references that already received a `BoxFilter` in this batch.
+        let mut batch_filter_parents: FastSet<ObjectRef> = FastSet::default();
         let mut box_count = 0usize;
 
         #[inline]
@@ -6614,10 +6616,7 @@ impl Scene {
                             .and_then(|p| self.filters.owner_filter(p))
                             .and_then(|fid| self.filters.entry(fid))
                             .is_some_and(|e| is_dropped(e.node, &dropped_roots).is_none());
-                        let batch_dup_filter = batch_created
-                            .iter()
-                            .any(|&(_, _, bk, bp)| bk == NodeKind::BoxFilter && bp == parent_ref);
-                        if existing_filter_alive || batch_dup_filter {
+                        if existing_filter_alive || !batch_filter_parents.insert(parent_ref) {
                             return Err(err(BatchProblem::RefusedKind {
                                 kind,
                                 reason: "owner already has a BoxFilter",

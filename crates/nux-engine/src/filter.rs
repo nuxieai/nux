@@ -148,32 +148,39 @@ impl BoxFilterEntry {
         blur > 0.01 || !self.backdrop_color_matrix().is_identity()
     }
 
-    /// Builds the device-pixel [`CssFilterSpec`] for this entry, applying an optional
-    /// `LiveFlight` `filterBlur` override when present.
+    /// Builds the device-pixel [`CssFilterSpec`] for this entry, applying per-axis
+    /// capture scales `(scale_x, scale_y)` and an optional `LiveFlight` `filterBlur` override.
     pub fn build_element_spec(
         &self,
-        dpi: f32,
+        scale_x: f32,
+        scale_y: f32,
         flight_blur_override: Option<f32>,
     ) -> Option<CssFilterSpec> {
-        let scale = if dpi.is_finite() && dpi > 0.0 {
-            dpi.max(0.01)
+        let sx = if scale_x.is_finite() && scale_x > 0.0 {
+            scale_x.max(0.01)
         } else {
             1.0
         };
+        let sy = if scale_y.is_finite() && scale_y > 0.0 {
+            scale_y.max(0.01)
+        } else {
+            sx
+        };
+        let blur_scale = (sx + sy) * 0.5;
         let blur_pt = clamp_blur_pt(flight_blur_override.unwrap_or(self.filter_blur));
         let drop_shadow = if ((self.drop_shadow_color >> 24) & 0xFF) != 0 {
             let ds_blur_pt = clamp_blur_pt(self.drop_shadow_blur);
             Some(DropShadowSpec {
-                offset_x_px: finite_or_zero(self.drop_shadow_offset_x) * scale,
-                offset_y_px: finite_or_zero(self.drop_shadow_offset_y) * scale,
-                blur_px: ds_blur_pt * scale,
+                offset_x_px: finite_or_zero(self.drop_shadow_offset_x) * sx,
+                offset_y_px: finite_or_zero(self.drop_shadow_offset_y) * sy,
+                blur_px: ds_blur_pt * blur_scale,
                 color: self.drop_shadow_color,
             })
         } else {
             None
         };
         let spec = CssFilterSpec {
-            blur_px: blur_pt * scale,
+            blur_px: blur_pt * blur_scale,
             color_matrix: self.element_color_matrix(),
             drop_shadow,
             min_decimation_k: 0,
@@ -489,17 +496,23 @@ impl FilterTable {
         &mut self,
         id: FilterId,
         source_canvas: &RenderCanvasHandle,
-        capture_scale: f32,
+        capture_scale_x: f32,
+        capture_scale_y: f32,
         flight_blur_override: Option<f32>,
         factory: &mut dyn Factory,
     ) -> Option<RenderCanvasHandle> {
-        let scale = if capture_scale.is_finite() && capture_scale > 0.0 {
-            capture_scale
+        let sx = if capture_scale_x.is_finite() && capture_scale_x > 0.0 {
+            capture_scale_x
         } else {
             self.pixel_ratio
         };
+        let sy = if capture_scale_y.is_finite() && capture_scale_y > 0.0 {
+            capture_scale_y
+        } else {
+            sx
+        };
         let entry = self.entries.get_mut(id.as_usize()).filter(|e| e.alive)?;
-        let spec = entry.build_element_spec(scale, flight_blur_override)?;
+        let spec = entry.build_element_spec(sx, sy, flight_blur_override)?;
         match self.gpu_cache.execute_element_filter(
             factory,
             &mut entry.element_surface,

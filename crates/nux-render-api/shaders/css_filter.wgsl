@@ -146,20 +146,15 @@ fn fs_drop_shadow(in: VertOut) -> @location(0) vec4<f32> {
     let base_uv = u.uv_rect.xy + in.uv * u.uv_rect.zw;
     let sh_uv = base_uv - u.shadow_params.xy;
 
-    let sh_inside = sh_uv.x >= u.uv_bounds.x
-        && sh_uv.x <= u.uv_bounds.z
-        && sh_uv.y >= u.uv_bounds.y
-        && sh_uv.y <= u.uv_bounds.w;
+    let sh_inside = sh_uv.x >= 0.0
+        && sh_uv.x <= 1.0
+        && sh_uv.y >= 0.0
+        && sh_uv.y <= 1.0;
     let sh_sample = textureSample(src_tex, src_sampler, clamp_uv(sh_uv));
     let shadow_a = select(0.0, sh_sample.a, sh_inside) * u.shadow_color.a;
     let shadow = vec4<f32>(u.shadow_color.rgb * shadow_a, shadow_a);
 
-    let sharp_inside = base_uv.x >= u.uv_bounds.x
-        && base_uv.x <= u.uv_bounds.z
-        && base_uv.y >= u.uv_bounds.y
-        && base_uv.y <= u.uv_bounds.w;
-    let sharp_sample = textureSample(aux_tex, aux_sampler, clamp_uv(base_uv));
-    let sharp = select(vec4<f32>(0.0), sharp_sample, sharp_inside);
+    let sharp = textureSample(aux_tex, aux_sampler, clamp_uv(base_uv));
 
     let composed = sharp + shadow * (1.0 - sharp.a);
     if (u.pass_info.w > 0.5) {
