@@ -403,3 +403,202 @@ fn interleaved_ore_and_resume_canvas_replay_in_chronological_order() {
         ]
     );
 }
+
+#[test]
+fn interleaved_replay_defers_screen_until_offscreen_completes_and_restores_interrupted_transform() {
+    use nux_ore_metal::types::{BufferDesc, BufferUsage};
+    use nux_render_api::{Mat2D, PersistentFactory, PersistentFactoryContext, RecordingFactory};
+    use nux_renderer::deferred::cmd::deferred_replayer::{
+        DeferredFrameSink, DeferredReplayer, take_frame,
+    };
+    use nux_renderer::deferred::cmd::render_replay::RendererOwner;
+
+    let mut session = DeferredSession::with_caps(ReplayCaps::default());
+    let img_a: Rc<dyn RenderImage> = Rc::from(NullFactory::new().decode_image(&[]).expect("img a"));
+    let img_b: Rc<dyn RenderImage> = Rc::from(NullFactory::new().decode_image(&[]).expect("img b"));
+    let outer: RenderCanvasHandle = Rc::new(RefCell::new(Box::new(DummyCanvas(128, 128, img_a))));
+    let inner: RenderCanvasHandle = Rc::new(RefCell::new(Box::new(DummyCanvas(64, 64, img_b))));
+    let screen = session.screen_renderer(0);
+
+    // 0. Native CAPI entry points record `screen.save()` BEFORE scene draw opens offscreen canvases.
+    screen.borrow_mut().save();
+
+    // 1. Open outer canvas and install a 2x capture transform.
+    let mut outer_r = session
+        .begin_canvas_content(outer.clone(), 0)
+        .expect("outer begin");
+    outer_r.transform(Mat2D([2.0, 0.0, 0.0, 2.0, 10.0, 20.0]));
+
+    // 2. Open nested inner canvas, draw, close it.
+    {
+        let mut inner_r = session
+            .begin_canvas_content(inner.clone(), 0)
+            .expect("inner begin");
+        inner_r.save();
+        inner_r.restore();
+    }
+    session.end_canvas_content(&inner);
+
+    // 3. Record inner ORE filter pass and flush interleaved ORE boundary while outer is still open.
+    {
+        let mut ore = session.ore_context.borrow_mut();
+        let _ = ore.makeBuffer(&BufferDesc {
+            size: 64,
+            usage: BufferUsage::uniform,
+            data: None,
+            immutable: false,
+            label: None,
+        });
+    }
+    session.flush_interleaved_ore();
+
+    // 4. Composite onto outer canvas (must see the restored 2x capture transform on replay!).
+    outer_r.save();
+    outer_r.restore();
+    drop(outer_r);
+    session.end_canvas_content(&outer);
+
+    // 5. Finish screen draw.
+    screen.borrow_mut().restore();
+
+    let frame = take_frame(&mut session);
+
+    struct InspectSink {
+        factory: PersistentFactory<RecordingFactory>,
+        events: Rc<RefCell<Vec<&'static str>>>,
+        preserve_transforms: Rc<RefCell<Vec<Mat2D>>>,
+        ore: OreContextHandle,
+    }
+    struct TrackingRenderer {
+        inner: nux_render_api::RecordingRenderer,
+        log: Rc<RefCell<Vec<Mat2D>>>,
+    }
+    impl Renderer for TrackingRenderer {
+        fn save(&mut self) {
+            self.inner.save();
+        }
+        fn restore(&mut self) {
+            self.inner.restore();
+        }
+        fn transform(&mut self, m: Mat2D) {
+            self.log.borrow_mut().push(m);
+            self.inner.transform(m);
+        }
+        fn draw_path(
+            &mut self,
+            p: &dyn nux_render_api::RenderPath,
+            paint: &dyn nux_render_api::RenderPaint,
+        ) {
+            self.inner.draw_path(p, paint);
+        }
+        fn clip_path(&mut self, p: &dyn nux_render_api::RenderPath) {
+            self.inner.clip_path(p);
+        }
+        fn draw_image(
+            &mut self,
+            i: Option<&dyn RenderImage>,
+            s: nux_render_api::ImageSampler,
+            b: nux_render_api::BlendMode,
+            o: f32,
+        ) {
+            self.inner.draw_image(i, s, b, o);
+        }
+        fn draw_image_mesh(
+            &mut self,
+            i: Option<&dyn RenderImage>,
+            s: nux_render_api::ImageSampler,
+            v: Option<&dyn nux_render_api::RenderBuffer>,
+            uv: Option<&dyn nux_render_api::RenderBuffer>,
+            idx: Option<&dyn nux_render_api::RenderBuffer>,
+            vc: u32,
+            ic: u32,
+            b: nux_render_api::BlendMode,
+            o: f32,
+        ) {
+            self.inner.draw_image_mesh(i, s, v, uv, idx, vc, ic, b, o);
+        }
+        fn modulate_opacity(&mut self, o: f32) {
+            self.inner.modulate_opacity(o);
+        }
+    }
+    impl DeferredFrameSink for InspectSink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory
+                .persistent_context()
+                .expect("recording persistent context")
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            self.factory.persistent_context()
+        }
+        fn ore_context(&mut self) -> Option<OreContextHandle> {
+            Some(Rc::clone(&self.ore))
+        }
+        fn begin_screen_frame(&mut self, _target: u64) -> Option<RendererOwner> {
+            self.events.borrow_mut().push("begin_screen");
+            let r = RecordingFactory::new().make_renderer();
+            Some(Rc::new(RefCell::new(Box::new(r) as Box<dyn Renderer>)))
+        }
+        fn begin_ore_frame(&mut self) {
+            self.events.borrow_mut().push("begin_ore");
+        }
+        fn end_ore_frame(&mut self) {
+            self.events.borrow_mut().push("end_ore");
+        }
+        fn begin_canvas_content(
+            &mut self,
+            _canvas: RenderCanvasHandle,
+            _clear_color: u32,
+        ) -> Option<RendererOwner> {
+            self.events.borrow_mut().push("begin_canvas_clear");
+            let r = RecordingFactory::new().make_renderer();
+            Some(Rc::new(RefCell::new(Box::new(r) as Box<dyn Renderer>)))
+        }
+        fn begin_canvas_content_preserving(
+            &mut self,
+            _canvas: RenderCanvasHandle,
+        ) -> Option<RendererOwner> {
+            self.events.borrow_mut().push("begin_canvas_preserve");
+            let r = TrackingRenderer {
+                inner: RecordingFactory::new().make_renderer(),
+                log: Rc::clone(&self.preserve_transforms),
+            };
+            Some(Rc::new(RefCell::new(Box::new(r) as Box<dyn Renderer>)))
+        }
+        fn end_canvas_content(&mut self) {
+            self.events.borrow_mut().push("end_canvas");
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let preserve_transforms = Rc::new(RefCell::new(Vec::new()));
+    let replay_ore = DeferredSession::with_caps(ReplayCaps::default())
+        .ore_context
+        .clone();
+    let mut sink = InspectSink {
+        factory: PersistentFactory::new(RecordingFactory::new()),
+        events: Rc::clone(&events),
+        preserve_transforms: Rc::clone(&preserve_transforms),
+        ore: replay_ore,
+    };
+    DeferredReplayer::default().replay_frame(&frame, &mut sink);
+    assert_eq!(
+        events.borrow().as_slice(),
+        &[
+            "begin_canvas_clear",
+            "end_canvas",
+            "begin_canvas_clear",
+            "end_canvas",
+            "begin_ore",
+            "end_ore",
+            "begin_canvas_preserve",
+            "end_canvas",
+            "begin_screen",
+        ],
+        "screen frame must open strictly AFTER all offscreen canvas and interleaved ORE segments"
+    );
+    assert_eq!(
+        preserve_transforms.borrow().as_slice(),
+        &[Mat2D([2.0, 0.0, 0.0, 2.0, 10.0, 20.0])],
+        "resumed interrupted outer canvas must restore its recorded capture transform"
+    );
+}

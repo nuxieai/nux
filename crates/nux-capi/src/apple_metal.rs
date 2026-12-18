@@ -1030,7 +1030,14 @@ impl DeferredFrameSink for AppleMetalFrameSink<'_> {
     }
 
     fn begin_ore_frame(&mut self) {
+        if self.failure.is_some() {
+            return;
+        }
         self.ore_frame = Some(OreFrame::begin(self.native.ore()));
+    }
+
+    fn ore_frame_ready(&self) -> bool {
+        self.failure.is_none() && self.ore_frame.is_some()
     }
 
     fn end_ore_frame(&mut self) {

@@ -31,9 +31,13 @@ pub struct DeferredSegment {
     pub end: u32,
     // Opened by begin_canvas_content. Replay keeps a canvas's last frame only.
     pub starts_frame: bool,
-    // Opened by resume_canvas_content (or resumed after an interleaved ORE
-    // segment). Replay preserves existing pixels (`LoadAction::preserveRenderTarget`).
+    // Opened by resume_canvas_content or reopened after an interleaved ORE
+    // boundary. Replay preserves existing pixels (`LoadAction::preserveRenderTarget`).
     pub preserve_contents: bool,
+    // True when a canvas was interrupted mid-frame (by a nested canvas or
+    // interleaved ORE boundary) so interleaved replay restores its active
+    // transform/clip/modulation stack on resume.
+    pub restore_state: bool,
 }
 
 pub struct PendingDestroyBytes {
@@ -75,6 +79,7 @@ pub struct SessionRouting {
     active_begin: u32,
     active_starts_frame: bool,
     active_preserve_contents: bool,
+    active_restore_state: bool,
     open_screen: u64,
     has_open_screen: bool,
     canvas_stack: Vec<u64>,
@@ -98,6 +103,7 @@ impl SessionRouting {
             active_begin: 0,
             active_starts_frame: false,
             active_preserve_contents: false,
+            active_restore_state: false,
             open_screen: 0,
             has_open_screen: false,
             canvas_stack: Vec::new(),
@@ -140,6 +146,7 @@ impl SessionRouting {
                     end: self.stream_size(),
                     starts_frame: false,
                     preserve_contents: false,
+                    restore_state: false,
                 });
             }
             return;
@@ -158,6 +165,7 @@ impl SessionRouting {
             end: self.stream_size(),
             starts_frame: self.active_starts_frame,
             preserve_contents: self.active_preserve_contents,
+            restore_state: self.active_restore_state,
         });
     }
     pub fn close_open_range(&mut self) {
@@ -198,6 +206,7 @@ impl SessionRouting {
         self.route_to(u64::from(id));
         self.active_starts_frame = true;
         self.active_preserve_contents = false;
+        self.active_restore_state = false;
         id
     }
     pub fn resume_canvas_content(&mut self, canvas: RenderCanvasHandle) -> u32 {
@@ -214,6 +223,7 @@ impl SessionRouting {
         self.route_to(u64::from(id));
         self.active_starts_frame = false;
         self.active_preserve_contents = true;
+        self.active_restore_state = false;
         self.has_interleaved_ore = true;
         id
     }
@@ -236,6 +246,7 @@ impl SessionRouting {
             end: ore_stream_len,
             starts_frame: false,
             preserve_contents: false,
+            restore_state: false,
         });
         self.ore_stream_offset = ore_stream_len;
         self.has_ore_marker = true;
@@ -244,6 +255,7 @@ impl SessionRouting {
             self.route_to(canvas_id);
             self.active_starts_frame = false;
             self.active_preserve_contents = true;
+            self.active_restore_state = true;
         } else if was_open_screen {
             self.reopen_unrouted_range();
         }
@@ -261,6 +273,7 @@ impl SessionRouting {
                 end: self.stream_size(),
                 starts_frame: false,
                 preserve_contents: false,
+                restore_state: false,
             });
         }
         all
@@ -274,6 +287,7 @@ impl SessionRouting {
         self.active_begin = 0;
         self.active_starts_frame = false;
         self.active_preserve_contents = false;
+        self.active_restore_state = false;
         self.open_screen = 0;
         self.has_open_screen = false;
         self.canvas_stack.clear();
@@ -305,8 +319,13 @@ impl DeferredRouteHost for SessionRouting {
                 clear_color,
             },
         );
+        // Ordinary routing back to an outer canvas preserves dependency
+        // scheduling on non-interleaved frames (`active_preserve_contents = false`),
+        // while `active_restore_state = true` tells interleaved replay to restore
+        // the interrupted canvas's renderer stack if an ORE split occurred.
         self.active_starts_frame = false;
-        self.active_preserve_contents = true;
+        self.active_preserve_contents = false;
+        self.active_restore_state = true;
     }
 }
 
