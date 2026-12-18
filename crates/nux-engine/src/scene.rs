@@ -13584,6 +13584,151 @@ mod tests {
     }
 
     #[test]
+    fn recycled_node_idx_after_leaf_retire_does_not_inherit_stale_leaf_solved_rect() {
+        use std::rc::Rc;
+
+        use nux_render_api::{RenderImage, RenderImageSizeState};
+
+        use crate::media::{PROP_IMAGE_ASSET_ID, TYPE_IMAGE};
+        use crate::script::TYPE_SCRIPTED_DRAWABLE;
+
+        struct StubImg {
+            size: RenderImageSizeState,
+            w: u32,
+            h: u32,
+        }
+        impl StubImg {
+            fn new(w: u32, h: u32) -> Rc<Self> {
+                Rc::new(Self {
+                    size: RenderImageSizeState::default(),
+                    w,
+                    h,
+                })
+            }
+        }
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Self::new(self.w, self.h)
+            }
+            fn image_identity(&self) -> usize {
+                ((self.w as usize) << 16) | (self.h as usize)
+            }
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+        }
+
+        let mut scene = Scene::with_size(320.0, 200.0);
+        scene.register_image(7, StubImg::new(25, 36));
+        scene.set_root_css_property(css_keys::DISPLAY, BorrowedValue::Unsigned(1));
+
+        let mut b1 = NxcbBuilder::new();
+        b1.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(11, TYPE_LAYOUT_STYLE, Some(ObjectRef::Id(10)), None)
+            .create(
+                12,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                Some(ObjectRef::Id(11)),
+            )
+            .set_unsigned(ObjectRef::Id(12), css_keys::DISPLAY, 1)
+            .set_number(ObjectRef::Id(12), css_keys::WIDTH_KIND + 1, 320.0)
+            .set_unsigned(ObjectRef::Id(12), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(12), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(12), css_keys::HEIGHT_KIND, 1)
+            .create(15, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(16, TYPE_LAYOUT_STYLE, Some(ObjectRef::Id(15)), None)
+            .create(
+                17,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(15)),
+                Some(ObjectRef::Id(16)),
+            )
+            .set_number(ObjectRef::Id(17), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(17), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(17), css_keys::HEIGHT_KIND + 1, 36.0)
+            .set_unsigned(ObjectRef::Id(17), css_keys::HEIGHT_KIND, 1);
+        for img_id in [20u64, 22, 24, 26] {
+            b1.create(img_id, TYPE_IMAGE, Some(ObjectRef::Id(15)), None)
+                .create(img_id + 1, 1066, Some(ObjectRef::Id(img_id)), None)
+                .set_unsigned(ObjectRef::Id(img_id), PROP_IMAGE_ASSET_ID, 7);
+        }
+        scene.apply_command_buffer(&b1.finish()).expect("mount images");
+        scene.advance(0.0);
+
+        let img_indices: Vec<NodeIdx> = [20u64, 22, 24, 26]
+            .into_iter()
+            .map(|id| scene.resolve_ref(ObjectRef::Id(id)).expect("image node"))
+            .collect();
+        for &img_idx in &img_indices {
+            let img_rect = scene.layout.leaf_solved_rect(img_idx);
+            assert!(
+                img_rect.width > 0.0 && img_rect.height > 0.0,
+                "live Image leaf must record a non-zero leaf_solved_rect; got {img_rect:?}"
+            );
+        }
+
+        let mut b2 = NxcbBuilder::new();
+        b2.drop_element(ObjectRef::Id(15));
+        scene.apply_command_buffer(&b2.finish()).expect("drop image host");
+        for &img_idx in &img_indices {
+            assert_eq!(
+                scene.layout.leaf_solved_rect(img_idx),
+                LayoutRect::default(),
+                "retiring a leaf node must clear leaf_solved_rect for its NodeIdx"
+            );
+        }
+
+        // Mount a new 320x200 box hosting ScriptedDrawables so at least one
+        // recycles a dropped Image leaf NodeIdx, and verify every one resolves
+        // to the parent 320x200 box dimensions.
+        let mut b3 = NxcbBuilder::new();
+        b3.create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(31, TYPE_LAYOUT_STYLE, Some(ObjectRef::Id(30)), None)
+            .create(
+                32,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(30)),
+                Some(ObjectRef::Id(31)),
+            )
+            .set_number(ObjectRef::Id(32), css_keys::WIDTH_KIND + 1, 320.0)
+            .set_unsigned(ObjectRef::Id(32), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(32), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(32), css_keys::HEIGHT_KIND, 1);
+        for cid in 40..=49 {
+            b3.create(cid, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(30)), None);
+        }
+        scene.apply_command_buffer(&b3.finish()).expect("mount canvases");
+        scene.advance(0.0);
+
+        let mut recycled = false;
+        for cid in 40..=49 {
+            let canvas_idx = scene.resolve_ref(ObjectRef::Id(cid)).expect("canvas node");
+            if img_indices.contains(&canvas_idx) {
+                recycled = true;
+            }
+            assert_eq!(
+                scene.scene3d_node_size(canvas_idx),
+                (320.0, 200.0),
+                "ScriptedDrawable reusing a retired leaf NodeIdx must resolve its parent box dimensions"
+            );
+        }
+        assert!(
+            recycled,
+            "expected at least one new ScriptedDrawable to recycle a dropped leaf NodeIdx in {img_indices:?}"
+        );
+    }
+
+    #[test]
     fn fast_schema_classification_and_css_validation_match_schema_table() {
         // Verify classify_create_kind agrees with full schema ancestor walk on EVERY schema definition.
         for def in nux_schema::generated::DEFINITIONS {
