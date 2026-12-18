@@ -1116,11 +1116,13 @@ impl Scene {
         let shaders_changed = self.shaders.set_pixel_ratio(pixel_ratio);
         let filters_changed = self.filters.set_pixel_ratio(pixel_ratio);
         let draw_order_changed = self.draw_order.set_pixel_ratio(pixel_ratio);
+        let model3d_changed = self.models.set_pixel_ratio(pixel_ratio);
         if scene3d_changed
             || scripts_changed
             || shaders_changed
             || filters_changed
             || draw_order_changed
+            || model3d_changed
         {
             self.revision = self.revision.saturating_add(1);
             true

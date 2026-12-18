@@ -155,7 +155,7 @@ impl ShaderReadFlags {
 /// - bit 2: `reads_shadow`
 /// - bit 3: `unlit`
 /// - bit 4: `double_sided`
-/// - bits 5..=6: `alpha_mode` (`0 = Opaque`, `1 = Mask`, `2 = Blend`; `3` rejected)
+/// - bits 5..=6: `alpha_mode` (`0 = Opaque`, `1 = Mask`, `2 = Blend`, `3 = Add`)
 /// - bit 7: reserved `0`
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Material3dFlags {
@@ -164,7 +164,7 @@ pub struct Material3dFlags {
     pub reads_shadow: bool,
     pub unlit: bool,
     pub double_sided: bool,
-    /// 0 = Opaque, 1 = Mask, 2 = Blend
+    /// 0 = Opaque, 1 = Mask, 2 = Blend, 3 = Add
     pub alpha_mode: u8,
 }
 
@@ -172,13 +172,14 @@ impl Material3dFlags {
     pub const ALPHA_OPAQUE: u8 = 0;
     pub const ALPHA_MASK: u8 = 1;
     pub const ALPHA_BLEND: u8 = 2;
+    pub const ALPHA_ADD: u8 = 3;
 
     pub fn from_bits(bits: u8) -> Option<Self> {
         if (bits & 0x80) != 0 {
             return None;
         }
         let alpha_mode = (bits >> 5) & 0x03;
-        if alpha_mode > Self::ALPHA_BLEND {
+        if alpha_mode > Self::ALPHA_ADD {
             return None;
         }
         Some(Self {
@@ -951,7 +952,7 @@ pub fn encode_shader_interface(iface: &ShaderInterface) -> Result<Vec<u8>, Shade
         plan_multipass_dag(&iface.passes).map_err(ShaderAssetError::new)?;
     }
     if iface.hook_kind == ShaderHookKind::Material3d
-        && iface.material_flags.alpha_mode > Material3dFlags::ALPHA_BLEND
+        && iface.material_flags.alpha_mode > Material3dFlags::ALPHA_ADD
     {
         return Err(ShaderAssetError::new("NXIF invalid material3d alpha_mode"));
     }
@@ -1800,9 +1801,17 @@ mod tests {
         let expected_bits: u8 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (2 << 5);
         assert_eq!(flags.to_bits(), expected_bits);
         assert_eq!(Material3dFlags::from_bits(expected_bits), Some(flags));
-        // Reject reserved bit 7 and alpha_mode == 3.
+        // Verify alpha_mode == ALPHA_ADD (3) round-trips and reserved bit 7 is rejected.
+        let add_flags = Material3dFlags {
+            alpha_mode: Material3dFlags::ALPHA_ADD,
+            unlit: true,
+            ..Material3dFlags::default()
+        };
+        assert_eq!(
+            Material3dFlags::from_bits(add_flags.to_bits()),
+            Some(add_flags)
+        );
         assert_eq!(Material3dFlags::from_bits(0x80), None);
-        assert_eq!(Material3dFlags::from_bits(3 << 5), None);
 
         // Encode/decode v3 round-trip.
         let mat_iface = ShaderInterface {
@@ -1851,9 +1860,10 @@ mod tests {
         let mut bad_reserved = v3_bytes.clone();
         *bad_reserved.last_mut().unwrap() |= 0x80;
         assert!(decode_shader_interface(&bad_reserved).is_err());
-        let mut bad_alpha = v3_bytes.clone();
-        *bad_alpha.last_mut().unwrap() = 3 << 5;
-        assert!(decode_shader_interface(&bad_alpha).is_err());
+        let mut add_alpha = v3_bytes.clone();
+        *add_alpha.last_mut().unwrap() = 3 << 5;
+        let decoded_add = decode_shader_interface(&add_alpha).expect("alpha=add decodes");
+        assert_eq!(decoded_add.material_flags.alpha_mode, Material3dFlags::ALPHA_ADD);
         let mut trailing = v3_bytes.clone();
         trailing.push(0);
         assert!(decode_shader_interface(&trailing).is_err());
@@ -1866,7 +1876,7 @@ mod tests {
 
         // Reject invalid alpha_mode on encode.
         let mut invalid_mat = mat_iface.clone();
-        invalid_mat.material_flags.alpha_mode = 3;
+        invalid_mat.material_flags.alpha_mode = 4;
         assert!(encode_shader_interface(&invalid_mat).is_err());
     }
 }

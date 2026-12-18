@@ -1391,6 +1391,31 @@ fn fs_material(in: NuxFrag3d) -> NuxMaterialOut {
             }
         );
 
+        // 3b. Additive Material3D via @hook material3d alpha=add unlit double_sided.
+        let add_mat = r#"
+/// @hook material3d alpha=add unlit double_sided
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    return nux_unlit(vec3<f32>(1.0, 0.4, 0.8), 0.7);
+}
+"#;
+        let add_assembled = assemble_hook_publish_artifact(
+            add_mat,
+            ShaderHookKind::Material3d,
+            ShaderGeometryKind::Custom,
+        )
+        .expect("additive material3d should compile");
+        assert_eq!(
+            add_assembled.interface.material_flags,
+            Material3dFlags {
+                has_vertex_hook: false,
+                supports_instancing: true,
+                reads_shadow: false,
+                unlit: true,
+                double_sided: true,
+                alpha_mode: Material3dFlags::ALPHA_ADD,
+            }
+        );
+
         // 4. Reject invalid Group 1 texture binding 5 (Material3D cap is 1..=4).
         let too_many_tex = r#"
 /// @hook material3d

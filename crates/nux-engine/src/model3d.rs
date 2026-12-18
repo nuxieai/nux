@@ -165,6 +165,7 @@ pub struct Model3dTable {
     free_models: Vec<Model3dId>,
     node_to_model: FastMap<NodeIdx, Model3dId>,
     gpu: Model3dGpuCache,
+    pixel_ratio: f32,
     /// Captured interactive orbit gesture: `(model_node, pointer_id, last_x, last_y, viewport_height)`.
     active_orbit: Option<(NodeIdx, i32, f32, f32, f32)>,
     pub(crate) flush_ore_before_draw: bool,
@@ -189,6 +190,7 @@ impl Model3dTable {
             free_models: Vec::new(),
             node_to_model: FastMap::default(),
             gpu: Model3dGpuCache::new_with_shared_assets(shared_assets),
+            pixel_ratio: 1.0,
             active_orbit: None,
             flush_ore_before_draw: false,
         }
@@ -201,6 +203,31 @@ impl Model3dTable {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.models.is_empty()
+    }
+
+    #[inline]
+    pub fn pixel_ratio(&self) -> f32 {
+        self.pixel_ratio
+    }
+
+    /// Update the display scale (`pixel_ratio`) for all `<model3d>` offscreen targets.
+    pub fn set_pixel_ratio(&mut self, pixel_ratio: f32) -> bool {
+        let pr = if pixel_ratio.is_finite() && pixel_ratio > 0.0 {
+            pixel_ratio.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        if (self.pixel_ratio - pr).abs() <= 1e-4 {
+            return false;
+        }
+        self.pixel_ratio = pr;
+        for entry in &mut self.models {
+            if !entry.alive {
+                continue;
+            }
+            entry.dirty = true;
+        }
+        true
     }
 
     /// Validates that `glb_bytes` parses and bakes cleanly as a binary glTF asset.
@@ -1225,8 +1252,9 @@ impl Model3dTable {
             return false;
         };
 
-        let pixel_w = (width.round() as u32).clamp(1, 4096);
-        let pixel_h = (height.round() as u32).clamp(1, 4096);
+        let pr = self.pixel_ratio.clamp(0.5, 4.0);
+        let pixel_w = ((width * pr).round() as u32).clamp(1, 4096);
+        let pixel_h = ((height * pr).round() as u32).clamp(1, 4096);
 
         let mut prim_views: Vec<Model3dMeshPrimitiveData<'_>> =
             Vec::with_capacity(asset.baked_bytes.len() + 1);
