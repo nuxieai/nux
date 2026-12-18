@@ -288,7 +288,7 @@ fn first_webp_frame_container(data: &[u8]) -> Option<Vec<u8>> {
 /// no PNG/JPEG/WebP recognizer or portable-header preflight precedes ImageIO.
 #[cfg(target_vendor = "apple")]
 pub fn decode_apple_bitmap(data: &[u8]) -> Option<DecodedBitmap> {
-    let (width, height, pixels) = decode_apple_image_rgba(data, None)?;
+    let (width, height, pixels) = decode_apple_image_rgba(data, None, false)?;
     Some(DecodedBitmap {
         width,
         height,
@@ -508,13 +508,16 @@ fn decode_image_rgba_internal(
     }
     #[cfg(target_vendor = "apple")]
     {
+        if !is_complete_apple_image_container(data) {
+            return None;
+        }
         let expected = preflight_encoded_image_with_limit(data, max_decoded_bytes)?;
         if let Some(policy) = policy
             && !policy.admits_dimensions(expected)
         {
             return None;
         }
-        let (width, height, pixels) = decode_apple_image_rgba(data, max_decoded_bytes)?;
+        let (width, height, pixels) = decode_apple_image_rgba(data, max_decoded_bytes, true)?;
         if (width, height) != (expected.width, expected.height)
             || pixels.len() != decoded_rgba_len_with_limit(width, height, max_decoded_bytes)?
         {
@@ -704,6 +707,8 @@ unsafe extern "C" {
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
     fn CFRelease(cf: *const c_void);
     fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *const c_void;
+    fn CGImageSourceGetStatus(source: *const c_void) -> i32;
+    fn CGImageSourceGetStatusAtIndex(source: *const c_void, index: usize) -> i32;
     fn CGImageSourceCreateImageAtIndex(
         source: *const c_void,
         index: usize,
@@ -729,10 +734,278 @@ unsafe extern "C" {
 }
 
 #[cfg(target_vendor = "apple")]
+fn is_complete_png_container(data: &[u8]) -> bool {
+    const IEND_CRC: [u8; 4] = [0xae, 0x42, 0x60, 0x82];
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let mut offset = 8usize;
+    let mut chunk_index = 0usize;
+    let mut seen_idat = false;
+    while let Some(header) = data.get(offset..).and_then(|rest| rest.get(..8)) {
+        let Ok(header): Result<&[u8; 8], _> = header.try_into() else {
+            return false;
+        };
+        let [l0, l1, l2, l3, t0, t1, t2, t3] = *header;
+        let Ok(chunk_len) = usize::try_from(u32::from_be_bytes([l0, l1, l2, l3])) else {
+            return false;
+        };
+        let Some(payload_start) = offset.checked_add(8) else {
+            return false;
+        };
+        let Some(payload_end) = payload_start.checked_add(chunk_len) else {
+            return false;
+        };
+        let Some(crc_end) = payload_end.checked_add(4) else {
+            return false;
+        };
+        let Some(crc_bytes) = data.get(payload_end..crc_end) else {
+            return false;
+        };
+        let chunk_type = [t0, t1, t2, t3];
+        if chunk_index == 0 && (chunk_type != *b"IHDR" || chunk_len != 13) {
+            return false;
+        }
+        if chunk_type == *b"IDAT" && chunk_len > 0 {
+            seen_idat = true;
+        }
+        if chunk_type == *b"IEND" {
+            return seen_idat && chunk_len == 0 && crc_bytes == IEND_CRC;
+        }
+        offset = crc_end;
+        chunk_index = chunk_index.saturating_add(1);
+    }
+    false
+}
+
+#[cfg(target_vendor = "apple")]
+fn is_complete_jpeg_container(data: &[u8]) -> bool {
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return false;
+    }
+    let mut offset = 2usize;
+    let mut seen_sof = false;
+    let mut seen_sos = false;
+    let mut pending_marker: Option<u8> = None;
+    loop {
+        let marker = if let Some(marker) = pending_marker.take() {
+            marker
+        } else {
+            if data.get(offset) != Some(&0xff) {
+                return false;
+            }
+            while data.get(offset) == Some(&0xff) {
+                let Some(next) = offset.checked_add(1) else {
+                    return false;
+                };
+                offset = next;
+            }
+            let Some(&marker) = data.get(offset) else {
+                return false;
+            };
+            let Some(next) = offset.checked_add(1) else {
+                return false;
+            };
+            offset = next;
+            marker
+        };
+        match marker {
+            0xd9 => return seen_sof && seen_sos,
+            0x00 | 0xd8 => return false,
+            0x01 | 0xd0..=0xd7 => {}
+            _ => {
+                let Some(len_bytes) = data.get(offset..).and_then(|rest| rest.get(..2)) else {
+                    return false;
+                };
+                let Ok(len_bytes): Result<&[u8; 2], _> = len_bytes.try_into() else {
+                    return false;
+                };
+                let seg_len = usize::from(u16::from_be_bytes(*len_bytes));
+                if seg_len < 2 {
+                    return false;
+                }
+                let Some(next_offset) = offset.checked_add(seg_len) else {
+                    return false;
+                };
+                if next_offset > data.len() {
+                    return false;
+                }
+                offset = next_offset;
+                if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+                    seen_sof = true;
+                }
+                if marker == 0xda {
+                    seen_sos = true;
+                    // Scan entropy-coded bytes until the next non-stuffed, non-RST marker.
+                    loop {
+                        let Some(&byte) = data.get(offset) else {
+                            return false;
+                        };
+                        let Some(next) = offset.checked_add(1) else {
+                            return false;
+                        };
+                        offset = next;
+                        if byte != 0xff {
+                            continue;
+                        }
+                        while data.get(offset) == Some(&0xff) {
+                            let Some(next) = offset.checked_add(1) else {
+                                return false;
+                            };
+                            offset = next;
+                        }
+                        let Some(&next_byte) = data.get(offset) else {
+                            return false;
+                        };
+                        let Some(next) = offset.checked_add(1) else {
+                            return false;
+                        };
+                        offset = next;
+                        if next_byte == 0x00 || matches!(next_byte, 0xd0..=0xd7) {
+                            continue;
+                        }
+                        pending_marker = Some(next_byte);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn is_complete_webp_container(data: &[u8]) -> bool {
+    let Some(header) = data.get(..12) else {
+        return false;
+    };
+    let Ok(header): Result<&[u8; 12], _> = header.try_into() else {
+        return false;
+    };
+    let [
+        b'R',
+        b'I',
+        b'F',
+        b'F',
+        s0,
+        s1,
+        s2,
+        s3,
+        b'W',
+        b'E',
+        b'B',
+        b'P',
+    ] = *header
+    else {
+        return false;
+    };
+    let Ok(riff_size) = usize::try_from(u32::from_le_bytes([s0, s1, s2, s3])) else {
+        return false;
+    };
+    if riff_size < 4 {
+        return false;
+    }
+    let Some(riff_end) = riff_size.checked_add(8) else {
+        return false;
+    };
+    if riff_end > data.len() {
+        return false;
+    }
+    let mut offset = 12usize;
+    let mut seen_image_chunk = false;
+    while offset < riff_end {
+        let Some(chunk_header) = data.get(offset..).and_then(|rest| rest.get(..8)) else {
+            return false;
+        };
+        let Ok(chunk_header): Result<&[u8; 8], _> = chunk_header.try_into() else {
+            return false;
+        };
+        let [c0, c1, c2, c3, n0, n1, n2, n3] = *chunk_header;
+        let Ok(chunk_size) = usize::try_from(u32::from_le_bytes([n0, n1, n2, n3])) else {
+            return false;
+        };
+        let Some(payload_start) = offset.checked_add(8) else {
+            return false;
+        };
+        let Some(chunk_end) = payload_start.checked_add(chunk_size) else {
+            return false;
+        };
+        if chunk_end > riff_end {
+            return false;
+        }
+        let Some(payload) = data.get(payload_start..chunk_end) else {
+            return false;
+        };
+        match [c0, c1, c2, c3] {
+            [b'V', b'P', b'8', b' '] => {
+                let Some(vp8_head) = payload.get(..10) else {
+                    return false;
+                };
+                let Ok(vp8_head): Result<&[u8; 10], _> = vp8_head.try_into() else {
+                    return false;
+                };
+                let [ft0, ft1, ft2, sc0, sc1, sc2, _, _, _, _] = *vp8_head;
+                if (ft0 & 1) != 0 || [sc0, sc1, sc2] != [0x9d, 0x01, 0x2a] {
+                    return false;
+                }
+                let Ok(first_part_size) =
+                    usize::try_from(u32::from_le_bytes([ft0, ft1, ft2, 0]) >> 5)
+                else {
+                    return false;
+                };
+                let Some(min_payload) = 10usize.checked_add(first_part_size) else {
+                    return false;
+                };
+                if chunk_size < min_payload {
+                    return false;
+                }
+                seen_image_chunk = true;
+            }
+            [b'V', b'P', b'8', b'L'] => {
+                if payload.len() < 5 || payload.first() != Some(&0x2f) {
+                    return false;
+                }
+                seen_image_chunk = true;
+            }
+            [b'A', b'N', b'M', b'F'] => {
+                if payload.len() < 16 {
+                    return false;
+                }
+                seen_image_chunk = true;
+            }
+            _ => {}
+        }
+        let pad = chunk_size & 1;
+        let Some(next_offset) = chunk_end.checked_add(pad) else {
+            return false;
+        };
+        if next_offset > riff_end {
+            return false;
+        }
+        offset = next_offset;
+    }
+    seen_image_chunk && offset == riff_end
+}
+
+#[cfg(target_vendor = "apple")]
+fn is_complete_apple_image_container(data: &[u8]) -> bool {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        is_complete_png_container(data)
+    } else if data.starts_with(&[0xff, 0xd8]) {
+        is_complete_jpeg_container(data)
+    } else if is_webp_container(data) {
+        is_complete_webp_container(data)
+    } else {
+        false
+    }
+}
+
+#[cfg(target_vendor = "apple")]
 fn decode_apple_image_rgba(
     data: &[u8],
     max_decoded_bytes: Option<usize>,
+    require_complete: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    const IMAGE_STATUS_COMPLETE: i32 = 0;
     const ALPHA_PREMULTIPLIED_LAST: u32 = 1;
     const ALPHA_NONE: u32 = 0;
     const ALPHA_NONE_SKIP_LAST: u32 = 5;
@@ -749,6 +1022,14 @@ fn decode_apple_image_rgba(
     unsafe { CFRelease(encoded) };
     if source.is_null() {
         return None;
+    }
+    if require_complete {
+        let source_status = unsafe { CGImageSourceGetStatus(source) };
+        let index_status = unsafe { CGImageSourceGetStatusAtIndex(source, 0) };
+        if source_status != IMAGE_STATUS_COMPLETE || index_status != IMAGE_STATUS_COMPLETE {
+            unsafe { CFRelease(source) };
+            return None;
+        }
     }
     let image = unsafe { CGImageSourceCreateImageAtIndex(source, 0, std::ptr::null()) };
     unsafe { CFRelease(source) };
@@ -1456,8 +1737,58 @@ mod tests {
         ];
         let mut portable = jpeg_decoder::Decoder::new(std::io::Cursor::new(encoded));
         assert!(portable.decode().is_ok());
-        assert!(super::decode_apple_image_rgba(&encoded, None).is_none());
+        assert!(super::decode_apple_image_rgba(&encoded, None, true).is_none());
         assert!(decode_image_rgba(&encoded).is_none());
+    }
+
+    #[test]
+    fn rejects_truncated_png_jpeg_and_webp_that_pass_header_preflight() {
+        // 1. Truncated PNG that has complete IHDR + partial IDAT (passes header preflight, lacks IEND).
+        let png_fixture = include_bytes!("../../nux-capi/tests/fixtures/external-image.png");
+        let truncated_png = &png_fixture[..55];
+        assert!(preflight_encoded_image(truncated_png).is_some());
+        assert_eq!(decode_image_rgba(truncated_png), None);
+        assert_eq!(decode_image_rgba_unbounded(truncated_png), None);
+        assert_eq!(validate_encoded_image(truncated_png), None);
+
+        // 2. Truncated JPEG that passes SOF header preflight but ends mid-scan before EOI.
+        let stream = include_str!(
+            "../../../fixtures/renderer/streams/riv/clipping_and_draw_order.rive-stream"
+        );
+        let jpeg_fixture = stream
+            .lines()
+            .find_map(|line| line.strip_prefix("decodeImage "))
+            .and_then(|line| line.split_once("data="))
+            .map(|(_, hex)| {
+                hex.as_bytes()
+                    .chunks_exact(2)
+                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .expect("fixture JPEG");
+        let truncated_jpeg = &jpeg_fixture[..jpeg_fixture.len() / 2];
+        assert!(preflight_encoded_image(truncated_jpeg).is_some());
+        assert_eq!(decode_image_rgba(truncated_jpeg), None);
+        assert_eq!(decode_image_rgba_unbounded(truncated_jpeg), None);
+        assert_eq!(validate_encoded_image(truncated_jpeg), None);
+
+        // 3. Truncated WebP that preserves VP8L header (passes header preflight) but cuts payload short.
+        let mut webp_fixture = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp_fixture)
+            .encode(
+                &[
+                    240, 120, 60, 128, 10, 20, 30, 255, 40, 50, 60, 200, 70, 80, 90, 255,
+                ],
+                2,
+                2,
+                image_webp::ColorType::Rgba8,
+            )
+            .expect("WebP encodes");
+        let truncated_webp = &webp_fixture[..webp_fixture.len() - 2];
+        assert!(preflight_encoded_image(truncated_webp).is_some());
+        assert_eq!(decode_image_rgba(truncated_webp), None);
+        assert_eq!(decode_image_rgba_unbounded(truncated_webp), None);
+        assert_eq!(validate_encoded_image(truncated_webp), None);
     }
 
     #[test]
