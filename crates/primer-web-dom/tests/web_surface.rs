@@ -1170,3 +1170,101 @@ component Placeholder
         "id=\"checkout_slot\" on a component use must not satisfy DOM element check: {ids:?}"
     );
 }
+
+#[test]
+fn emits_declared_persisted_slots_for_optional_shape_and_map_types() {
+    let source = r#"
+shape UserProfile
+  name: string
+  coupon: option<string>
+
+routes nav
+  quiz "/"  surface="web"
+
+event web landed()
+
+component PersistedDemo
+  state ephemeral = "temp"
+  state note: option<string> = none persist
+  state profile: UserProfile = UserProfile(name="Ada", coupon=none) persist
+  state scores: option<map(enum<"starter", "pro">, option<number>)> = none persist
+  state selected_tier: enum<"starter", "pro"> = "starter" persist
+
+  on landed
+    open_quiz
+
+  action open_quiz
+    nav = push(nav, path("quiz"))
+
+  view
+    for e in stack(nav) key=e.id
+      Quiz(name=profile.name)
+
+component Quiz
+  props
+    name: string
+  view
+    column
+      text name
+"#;
+    let (_, bundle) = compile_source(source, "persisted_slots_demo");
+    let slots = &bundle.manifest.declared_persisted_slots;
+    assert!(
+        !slots.contains_key("ephemeral"),
+        "non-persisted slot must be excluded: {slots:?}"
+    );
+    assert!(
+        !slots.contains_key("nav"),
+        "router slot must be excluded: {slots:?}"
+    );
+    assert_eq!(slots.len(), 4, "expected 4 persisted slots: {slots:?}");
+    assert_eq!(
+        slots.get("note"),
+        Some(&primer_web_dom::DeclaredEntryType::Optional(Box::new(
+            primer_web_dom::DeclaredEntryType::Text
+        )))
+    );
+    assert_eq!(
+        slots.get("profile"),
+        Some(&primer_web_dom::DeclaredEntryType::Shape {
+            fields: vec![
+                ("name".to_owned(), primer_web_dom::DeclaredEntryType::Text),
+                (
+                    "coupon".to_owned(),
+                    primer_web_dom::DeclaredEntryType::Optional(Box::new(
+                        primer_web_dom::DeclaredEntryType::Text
+                    )),
+                ),
+            ],
+        })
+    );
+    assert_eq!(
+        slots.get("scores"),
+        Some(&primer_web_dom::DeclaredEntryType::Optional(Box::new(
+            primer_web_dom::DeclaredEntryType::Map {
+                key: Box::new(primer_web_dom::DeclaredEntryType::Enum {
+                    values: vec!["starter".to_owned(), "pro".to_owned()],
+                }),
+                value: Box::new(primer_web_dom::DeclaredEntryType::Optional(Box::new(
+                    primer_web_dom::DeclaredEntryType::Number
+                ))),
+            }
+        )))
+    );
+    assert_eq!(
+        slots.get("selected_tier"),
+        Some(&primer_web_dom::DeclaredEntryType::Enum {
+            values: vec!["starter".to_owned(), "pro".to_owned()],
+        })
+    );
+
+    let json = bundle.manifest.to_json();
+    assert!(
+        json.contains("\"declaredPersistedSlots\": {\"note\": {\"kind\": \"optional\", \"inner\": {\"kind\": \"text\"}}"),
+        "manifest JSON must serialize declaredPersistedSlots:\n{json}"
+    );
+    assert!(
+        bundle.module_js.contains("\"declaredPersistedSlots\":"),
+        "bundle.mjs export const manifest must include declaredPersistedSlots"
+    );
+}
