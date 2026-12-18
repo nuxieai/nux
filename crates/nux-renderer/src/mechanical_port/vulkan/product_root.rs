@@ -390,6 +390,28 @@ impl VulkanProductBackend {
         self.vulkan_context().pipelineCacheDataSize()
     }
 
+    pub(crate) fn try_pipeline_cache_data_size(&mut self) -> Result<usize, RendererError> {
+        self.vulkan_context()
+            .tryPipelineCacheDataSize()
+            .map_err(|result| {
+                RendererError::Device(format!("vkGetPipelineCacheData size query failed: {result:?}"))
+            })
+    }
+
+    pub(crate) fn try_pipeline_cache_data_up_to(
+        &mut self,
+        capacity: usize,
+    ) -> Result<Result<Vec<u8>, usize>, (usize, RendererError)> {
+        self.vulkan_context()
+            .tryPipelineCacheDataUpTo(capacity)
+            .map_err(|(last_size, result)| {
+                (
+                    last_size,
+                    RendererError::Device(format!("vkGetPipelineCacheData failed: {result:?}")),
+                )
+            })
+    }
+
     pub(crate) fn pipeline_cache_data(&mut self, merge_with: &[u8]) -> Vec<u8> {
         self.vulkan_context().pipelineCacheData(merge_with)
     }

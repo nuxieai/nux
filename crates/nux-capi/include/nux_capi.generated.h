@@ -4770,6 +4770,27 @@ NuxStatus nux_renderer_android_vulkan_detach_surface(struct NuxAndroidVulkanRend
 NuxStatus nux_renderer_android_vulkan_free(struct NuxAndroidVulkanRenderer *renderer);
 #endif
 
+#if defined(NUX_CAPI_ANDROID_VULKAN)
+/**
+ * Copies the renderer's `VkPipelineCache` bytes for persistence across runs.
+ *
+ * Always writes the required byte length to `*out_len` (0 if the Vulkan
+ * driver does not expose a pipeline cache). Pass `out_buf == NULL` with
+ * `capacity == 0` to query the required byte length (`NUX_STATUS_OK`).
+ * Passing `out_buf == NULL` with `capacity != 0` returns
+ * `NUX_STATUS_NULL_ARGUMENT`. If `out_buf` is non-null and
+ * `capacity < *out_len`, returns `NUX_STATUS_LIMIT_EXCEEDED` without copying
+ * partial data while leaving the required byte length in `*out_len`.
+ * Returns `NUX_STATUS_RUNTIME_ERROR` if the Vulkan driver reports a read
+ * failure while exporting a non-empty cache.
+ */
+NuxStatus nux_renderer_android_vulkan_pipeline_cache_copy(const struct NuxAndroidVulkanRenderer *renderer,
+                                                          uint8_t *out_buf,
+                                                          size_t capacity,
+                                                          size_t *out_len,
+                                                          struct NuxCapiResult **out_result);
+#endif
+
 #if (defined(NUX_CAPI_ANDROID_VULKAN) && defined(__ANDROID__))
 /**
  * Renders into the attached surface without CPU pixel readback. A successful
@@ -4851,6 +4872,29 @@ NuxStatus nux_renderer_new_android_vulkan(uint32_t pixel_width,
                                           uint32_t pixel_height,
                                           struct NuxAndroidVulkanRenderer **out_renderer,
                                           struct NuxCapiResult **out_result);
+#endif
+
+#if defined(NUX_CAPI_ANDROID_VULKAN)
+/**
+ * Creates a headless Vulkan renderer at the requested pixel extent, seeding
+ * its `VkPipelineCache` with unmodified bytes previously exported by
+ * `nux_renderer_android_vulkan_pipeline_cache_copy`.
+ *
+ * Incompatible cache headers (from a different Vulkan device, driver, or
+ * cache header version) or buffers shorter than the Vulkan cache header are
+ * discarded and an empty cache is created. Callers persisting cache bytes to
+ * disk should ensure atomic, integrity-checked storage because Vulkan header
+ * validation verifies device/driver identity rather than payload checksums.
+ * Passing `NULL` with `cache_len == 0` is equivalent to
+ * `nux_renderer_new_android_vulkan`; passing `NULL` with `cache_len != 0`
+ * fails with `NUX_STATUS_NULL_ARGUMENT`.
+ */
+NuxStatus nux_renderer_new_android_vulkan_with_cache(uint32_t pixel_width,
+                                                     uint32_t pixel_height,
+                                                     const uint8_t *cache_bytes,
+                                                     size_t cache_len,
+                                                     struct NuxAndroidVulkanRenderer **out_renderer,
+                                                     struct NuxCapiResult **out_result);
 #endif
 
 #if (defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__)))
