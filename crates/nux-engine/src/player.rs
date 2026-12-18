@@ -449,15 +449,14 @@ impl EngineAssetStore {
         &mut self,
         explicit_id: Option<u32>,
         name: &str,
-        bytes: Vec<u8>,
+        bytes: &[u8],
     ) -> Result<(u32, bool), String> {
-        let baked = if let Some(cached) = self.find_cached_baked_model3d(explicit_id, name, &bytes)
-        {
+        let baked = if let Some(cached) = self.find_cached_baked_model3d(explicit_id, name, bytes) {
             cached
         } else {
-            Model3dTable::bake_glb(&bytes)?
+            Model3dTable::bake_glb(bytes)?
         };
-        Ok(self.register_model3d(explicit_id, name, bytes, Some(baked)))
+        Ok(self.register_model3d(explicit_id, name, bytes.to_vec(), Some(baked)))
     }
 
     fn register_artboard_template(&mut self, template: ScriptArtboardTemplate) {
@@ -489,6 +488,9 @@ impl EngineAssetStore {
     }
 
     fn evict_superseded_models3d_in_scene(&self, scene: &mut Scene) {
+        if !scene.has_cached_models3d() {
+            return;
+        }
         for m in &self.models3d {
             scene.evict_superseded_model3d_asset(m.asset_id, m.revision);
         }
@@ -826,11 +828,11 @@ impl EngineFile {
     pub fn register_model3d_validated(
         &mut self,
         name: &str,
-        bytes: Vec<u8>,
+        bytes: impl AsRef<[u8]>,
     ) -> Result<(u32, bool), String> {
         self.assets
             .borrow_mut()
-            .register_model3d_validated(None, name, bytes)
+            .register_model3d_validated(None, name, bytes.as_ref())
     }
 
     /// Register or update a binary glTF (`.glb`) 3D model asset with an explicit
@@ -852,11 +854,11 @@ impl EngineFile {
         &mut self,
         asset_id: u32,
         name: &str,
-        bytes: Vec<u8>,
+        bytes: impl AsRef<[u8]>,
     ) -> Result<(u32, bool), String> {
         self.assets
             .borrow_mut()
-            .register_model3d_validated(Some(asset_id), name, bytes)
+            .register_model3d_validated(Some(asset_id), name, bytes.as_ref())
     }
 
     /// Look up registered `.glb` model payload bytes by name.
@@ -1494,14 +1496,13 @@ impl EnginePlayer {
             } else if store.models3d_revision != self.synced_models3d_revision.get() {
                 store.evict_superseded_models3d_in_scene(&mut self.scene);
             }
-        } else if store.models3d_revision != self.synced_models3d_revision.get() {
-            if scene_uses_3d && !store.models3d.is_empty() {
-                store.sync_models3d_into_scene(&mut self.scene);
-                self.scene.instantiate_pending_scripts();
-                self.synced_models3d_revision.set(store.models3d_revision);
-            } else if !scene_uses_3d {
-                store.evict_superseded_models3d_in_scene(&mut self.scene);
-            }
+        } else if scene_uses_3d
+            && !store.models3d.is_empty()
+            && store.models3d_revision != self.synced_models3d_revision.get()
+        {
+            store.sync_models3d_into_scene(&mut self.scene);
+            self.scene.instantiate_pending_scripts();
+            self.synced_models3d_revision.set(store.models3d_revision);
         }
     }
 

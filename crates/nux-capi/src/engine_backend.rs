@@ -319,7 +319,7 @@ impl EngineFileBackend {
         }
         self.engine
             .borrow_mut()
-            .register_model3d_validated(name, bytes.to_vec())
+            .register_model3d_validated(name, bytes)
             .map_err(|_| NuxStatus::ImportError)
     }
 
@@ -335,7 +335,7 @@ impl EngineFileBackend {
         }
         self.engine
             .borrow_mut()
-            .register_model3d_validated_with_id(asset_id, name, bytes.to_vec())
+            .register_model3d_validated_with_id(asset_id, name, bytes)
             .map_err(|_| NuxStatus::ImportError)
     }
 

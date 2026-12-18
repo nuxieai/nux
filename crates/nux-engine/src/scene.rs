@@ -1360,6 +1360,11 @@ impl Scene {
         }
     }
 
+    #[inline]
+    pub(crate) fn has_cached_models3d(&self) -> bool {
+        self.models.has_cached_assets() || self.scene3d.has_cached_model_assets()
+    }
+
     pub(crate) fn evict_superseded_model3d_asset(
         &mut self,
         asset_id: u32,
