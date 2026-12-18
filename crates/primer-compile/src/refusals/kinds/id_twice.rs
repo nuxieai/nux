@@ -8,8 +8,8 @@ pub(crate) const ORDER: u32 = 55;
 pub const ID_TWICE: Kind = Kind {
     id: "id.twice",
     unit: Unit::Place,
-    rule: "An `id` names one object of a component's scene, so it is written once in a view, across both sides of an `if` too. The same `id` on two components pairs them for Magic Move.",
-    fix: "Give each its own id. The same id on two components is a Magic Move pair; inside one view it is a mistake.",
+    rule: "An `id` names one object of a component's scene for controls, accessibility, and tests, so it is written once in a view, across both sides of an `if` too. Use `shared-element=` to pair hero elements across components for Magic Move.",
+    fix: "Give each element its own `id`. Use `shared-element=` to pair elements across components for Magic Move.",
     wrong: wrong(main!("\
 routes nav
   home \"/\"
