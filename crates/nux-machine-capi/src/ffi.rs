@@ -222,7 +222,7 @@ pub const NUX_MACHINE_PRESENTATION_SHEET: u32 = 1;
 pub const NUX_MACHINE_PRESENTATION_COVER: u32 = 2;
 pub const NUX_MACHINE_PRESENTATION_FADE: u32 = 3;
 pub const NUX_MACHINE_PRESENTATION_NONE: u32 = 4;
-pub const NUX_MACHINE_PRESENTATION_MOVE: u32 = 5;
+pub const NUX_MACHINE_PRESENTATION_CUSTOM: u32 = 5;
 
 // Heights a sheet may rest at.
 pub const NUX_MACHINE_DETENT_MEDIUM: u32 = 0;
@@ -704,7 +704,7 @@ fn presentation(presentation: Presentation) -> u32 {
         Presentation::Cover => NUX_MACHINE_PRESENTATION_COVER,
         Presentation::Fade => NUX_MACHINE_PRESENTATION_FADE,
         Presentation::None => NUX_MACHINE_PRESENTATION_NONE,
-        Presentation::Custom => NUX_MACHINE_PRESENTATION_MOVE,
+        Presentation::Custom => NUX_MACHINE_PRESENTATION_CUSTOM,
     }
 }
 
@@ -3643,17 +3643,31 @@ pub unsafe extern "C" fn nux_machine_scene_row_phase(
 }
 
 /// # Safety
-/// `session` must be NULL or a live session.
+/// `session` must be NULL or a live session; `out_started` valid for a write.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_machine_move_scrub(
+pub unsafe extern "C" fn nux_machine_presentation_begin_interactive(
     session: *mut NuxMachineSession,
     journey: u64,
     instance: u64,
-    progress: f32,
+    gesture_code: u32,
+    out_started: *mut bool,
 ) -> u32 {
     ffi_guard(|| {
         with_session(session, |s| {
-            code(s.move_scrub(session::Presentation { journey, instance }, progress))
+            if out_started.is_null() {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            let Some(gesture) = gesture(gesture_code) else {
+                return NUX_MACHINE_WRONG_KIND;
+            };
+            match s.presentation_begin_interactive(session::Presentation { journey, instance }, gesture) {
+                Ok(started) => {
+                    // SAFETY: checked non-NULL; the caller promises it is valid.
+                    unsafe { put(out_started, started) };
+                    NUX_MACHINE_OK
+                }
+                Err(found) => status(found),
+            }
         })
     })
 }
@@ -3661,7 +3675,23 @@ pub unsafe extern "C" fn nux_machine_move_scrub(
 /// # Safety
 /// `session` must be NULL or a live session.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nux_machine_move_release(
+pub unsafe extern "C" fn nux_machine_presentation_scrub(
+    session: *mut NuxMachineSession,
+    journey: u64,
+    instance: u64,
+    progress: f32,
+) -> u32 {
+    ffi_guard(|| {
+        with_session(session, |s| {
+            code(s.presentation_scrub(session::Presentation { journey, instance }, progress))
+        })
+    })
+}
+
+/// # Safety
+/// `session` must be NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_presentation_release(
     session: *mut NuxMachineSession,
     journey: u64,
     instance: u64,
@@ -3670,7 +3700,46 @@ pub unsafe extern "C" fn nux_machine_move_release(
 ) -> u32 {
     ffi_guard(|| {
         with_session(session, |s| {
-            code(s.move_release(session::Presentation { journey, instance }, commit, velocity))
+            code(s.presentation_release(session::Presentation { journey, instance }, commit, velocity))
+        })
+    })
+}
+
+/// # Safety
+/// `session` must be NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_presentation_force_settle_interactive(
+    session: *mut NuxMachineSession,
+) -> u32 {
+    ffi_guard(|| with_session(session, |s| code(s.presentation_force_settle_interactive())))
+}
+
+/// # Safety
+/// `session` must be NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_presentation_begin_native_interactive(
+    session: *mut NuxMachineSession,
+    journey: u64,
+    instance: u64,
+) -> u32 {
+    ffi_guard(|| {
+        with_session(session, |s| {
+            code(s.presentation_begin_native_interactive(session::Presentation { journey, instance }))
+        })
+    })
+}
+
+/// # Safety
+/// `session` must be NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_presentation_end_native_interactive(
+    session: *mut NuxMachineSession,
+    journey: u64,
+    instance: u64,
+) -> u32 {
+    ffi_guard(|| {
+        with_session(session, |s| {
+            code(s.presentation_end_native_interactive(session::Presentation { journey, instance }))
         })
     })
 }

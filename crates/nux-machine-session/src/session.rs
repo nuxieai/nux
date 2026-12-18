@@ -55,7 +55,7 @@
 
 use core::fmt::Write as _;
 use core::mem;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use nux_client_host::device_resource::DEVICE;
 use nux_client_host::{BeforeStart, Device, DiskError, LetGo, OnDisk, Track};
@@ -68,7 +68,7 @@ use nux_machine::{
 };
 use primer_plan::limits::{MAX_KNOWN_SIZE, PlanLimits};
 use primer_plan::{
-    BytesError, ComponentId, ComponentTransition, Detent, EntryId, FlightSizeMode, LoadError, Number, On, Plain, Plan, PresentationTiming, Provides, ReadId, RegionId, RegionKind, ResourceId, RowId, SceneAsset, Shows, Swipe, TAP_EVENT, Tables, TimingCurve, TimingHalf, TypeId, TypeKind, Value, decode_plan, field as plan_field,
+    BytesError, ComponentId, ComponentTransition, Detent, EntryId, FlightSizeMode, HandlerId, LoadError, Number, On, Plain, Plan, PresentationTiming, Provides, ReadId, RegionId, RegionKind, ResourceId, RowId, SceneAsset, Shows, Swipe, SwipeMode, TAP_EVENT, Tables, TimingCurve, TimingHalf, TypeId, TypeKind, Value, decode_plan, field as plan_field,
     property::{look as plan_look, words},
 };
 use nux_scene_driver::{
@@ -76,7 +76,7 @@ use nux_scene_driver::{
     find_handler, live_control_state, platform_control_at, resolve_surface_shared_pairs, row_key, select_menu_css_id_at, select_menu_for_press, sync_dynamic_select_displays,
     surface_begin_flights_operations, surface_carried_path_root, surface_drop_flight_records_operations, surface_drop_operations_excluding_views, surface_end_flights_operations, surface_field_heard,
     surface_opacity_operations, surface_opacity_operations_excluding_views, surface_operations, surface_presentation_progress_operations, surface_press_heard, surface_report_heard, surface_row_operations_with_roots, surface_row_root, surface_row_root_box_and_style_ids,
-    surface_row_root_opacities, surface_script_event_heard, surface_shared_elements, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_video_events_armed, surface_video_heard,
+    surface_row_root_opacities, surface_script_event_heard, surface_shared_elements, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_transition_drag_operations, surface_video_events_armed, surface_video_heard,
     VIDEO_TYPE_KEY, VideoEvent,
 };
 
@@ -528,13 +528,40 @@ pub struct Session {
     /// actually carried into an entering row, so reverse exit only carries an
     /// instance back to its original lower identity even if dynamic keys change.
     surface_carried_paths: BTreeMap<u64, Vec<(u64, Vec<nux_machine::Step>, Vec<nux_machine::Step>)>>,
-    /// Active timed empty-surface `fade` / `move` transitions keyed by the
+    /// Active timed empty-surface `fade` / `custom` transitions keyed by the
     /// transitioning row's instance id. Driven directly from `Session::now`
     /// in [`Session::apply_page`].
     surface_fades: BTreeMap<u64, SurfaceFade>,
-    /// Entering `move` instances whose transition just landed in this round
-    /// and should deliver `EventKind::MoveEnd` if their route defines `moveend=`.
-    pending_move_ends: Vec<Instance>,
+    /// Active Wake-Beneath Lazy-Commit interactive back/dismiss gesture on an
+    /// in-scene `"custom"` or `"fade"` route (spec §5.3). Zero `Record` mutation
+    /// occurs until the spring settles to commit (`p = 0.0`).
+    interactive_back: Option<InteractiveBack>,
+    /// Native platform interactive transition fence (UIKit interactive pop /
+    /// sheet drag, Android predictive back) sharing the unified FIFO external
+    /// event queue (`UNIV-5611`).
+    native_interactive: Option<Presentation>,
+    /// Completed `InteractiveBack` commits queued during `apply_page` to run
+    /// at the end of `round` without reentrancy.
+    pending_interactive_commits: Vec<PendingInteractiveCommit>,
+    /// Rows whose exit transition already settled interactively to `0.0`: when
+    /// `leave` sees an instance in this set, it marks `Leaving.left = true` so
+    /// no second exit animation replays.
+    already_settled_exits: BTreeSet<u64>,
+    /// FIFO queue of external events (`CallArrival`, `Wake`, programmatic
+    /// deliveries) held while `interactive_back` or `native_interactive` is
+    /// active (`UNIV-5611`), flushed in order once the gesture settles.
+    queued_external: VecDeque<QueuedExternalEvent>,
+    /// Internal reentrancy flag allowing commit/drain deliveries to bypass the
+    /// interactive queue fence.
+    bypass_interactive_fence: bool,
+    /// Last applied `(mode_bits, travel.to_bits())` emitted via
+    /// `PROP_TRANSITION_DRAG_MODE`/`TRAVEL` per live in-scene route instance so
+    /// unchanged frames emit zero redundant drag-config ops.
+    last_transition_drag: BTreeMap<u64, (u32, u32)>,
+    /// Entering `custom` or `fade` instances whose transition just landed in
+    /// this round and should deliver `EventKind::PresentationEnd` if their
+    /// route defines `presentationend=`.
+    pending_presentation_ends: Vec<Instance>,
     /// Per-page next monotonic command ID high-water mark for command-created
     /// `LiveFlight` records on empty surfaces, synchronized with
     /// `nux-machine`'s shared `InstanceView::next_id` sequence on each native
@@ -634,11 +661,12 @@ struct SurfaceMoveSpec {
     from_root_opacity_pinned: bool,
 }
 
-/// Timing driver for an active [`SurfaceFade`]: automatic timed playback,
-/// interactive finger-driven scrub (`move_scrub`), or post-release settle
-/// (`move_release`).
+/// Timing driver for an active [`SurfaceFade`] or [`InteractiveBack`]:
+/// automatic timed playback, interactive finger-driven scrub
+/// (`presentation_scrub`), or analytical 3-regime damped spring settle
+/// (`presentation_release`).
 #[derive(Clone, Copy, Debug)]
-enum FadeClock {
+enum PresentationClock {
     Timed {
         started_at: Moment,
         duration_ms: u32,
@@ -646,26 +674,128 @@ enum FadeClock {
     Interactive {
         progress: f32,
     },
-    Settling {
-        from_progress: f32,
-        to_progress: f32,
+    SpringSettling {
+        target: f32,
+        x0: f64,
+        v0: f64,
+        omega0: f64,
+        zeta: f64,
         started_at: Moment,
-        duration_ms: u32,
+        rest_ms: u64,
         commit: bool,
     },
 }
 
+impl PresentationClock {
+    /// Evaluate `(value, velocity)` at `now`.
+    fn eval_at(&self, now: Moment, curve: TimingCurve) -> (f32, f32) {
+        match *self {
+            PresentationClock::Timed { started_at, duration_ms } => {
+                let elapsed_ms = now.0.saturating_sub(started_at.0).max(0) as u64;
+                (eval_timing_half(elapsed_ms, duration_ms, curve), 0.0)
+            }
+            PresentationClock::Interactive { progress } => (progress, 0.0),
+            PresentationClock::SpringSettling {
+                target,
+                x0,
+                v0,
+                omega0,
+                zeta,
+                started_at,
+                rest_ms,
+                ..
+            } => {
+                let elapsed_ms = now.0.saturating_sub(started_at.0).max(0) as u64;
+                if rest_ms == 0 || elapsed_ms >= rest_ms {
+                    return (target, 0.0);
+                }
+                let t = (elapsed_ms as f64) / 1000.0;
+                let (x, v) = spring_eval_ivp(omega0, zeta, x0, v0, t);
+                ((f64::from(target) + x) as f32, v as f32)
+            }
+        }
+    }
+
+    fn is_done(&self, now: Moment) -> bool {
+        match *self {
+            PresentationClock::Timed { started_at, duration_ms } => {
+                let elapsed_ms = now.0.saturating_sub(started_at.0).max(0) as u64;
+                elapsed_ms >= u64::from(duration_ms)
+            }
+            PresentationClock::Interactive { .. } => false,
+            PresentationClock::SpringSettling { started_at, rest_ms, .. } => {
+                let elapsed_ms = now.0.saturating_sub(started_at.0).max(0) as u64;
+                elapsed_ms >= rest_ms
+            }
+        }
+    }
+
+    fn is_committed(&self) -> bool {
+        match *self {
+            PresentationClock::Timed { .. } => true,
+            PresentationClock::Interactive { .. } => false,
+            PresentationClock::SpringSettling { commit, .. } => commit,
+        }
+    }
+}
+
+/// Action to dispatch once a Wake-Beneath `InteractiveBack` settles to commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InteractiveAction {
+    Close { instance: Instance },
+    Press { instance: Instance, handler: HandlerId },
+}
+
+/// Active Wake-Beneath Lazy-Commit interactive back/dismiss presentation
+/// (`progress = 1.0` resting on top -> `progress = 0.0` fully dismissed).
+struct InteractiveBack {
+    page: u64,
+    top_id: u64,
+    top_comp: ComponentId,
+    under_id: u64,
+    under_comp: ComponentId,
+    reduce_motion: bool,
+    /// True when the `swipe=` control's action does NOT pop `top` (e.g., opens
+    /// a confirmation dialog): rubberbands softly without waking `under` or
+    /// fading `top` away, and dispatches `action` on release commit.
+    presses_only: bool,
+    action: InteractiveAction,
+    timing: TimingHalf,
+    clock: PresentationClock,
+    pairs: Vec<ResolvedFlightPair>,
+    carried: Vec<ResolvedCarryPair>,
+    active_copies: Vec<SurfaceFlightCopy>,
+    from_root_opacity_pinned: bool,
+    woke_under: bool,
+    dirty: bool,
+    last_now: Option<Moment>,
+    last_progress: f32,
+}
+
+/// Settled interactive commit handed from `apply_page` to `round`'s post-apply
+/// phase so `Record` mutation never re-enters an engine `apply` callback.
+struct PendingInteractiveCommit {
+    top_id: u64,
+    under_id: u64,
+    action: InteractiveAction,
+    carried: Vec<ResolvedCarryPair>,
+}
+
+/// External event held in FIFO order while an interactive gesture is active.
+struct QueuedExternalEvent {
+    kind: EventKind,
+    side: Side,
+    now: Moment,
+}
+
 /// Active timed or interactive opacity fade (and optional native `InPlaceFlight`
 /// move) for an in-scene row on a zero-`.riv` empty command-built surface
-/// (`presentation="fade"` or `presentation="move"`, including the plain fade
-/// played under Reduce Motion per `plans/nux-motion-plan.md`).
+/// (`presentation="fade"` or `presentation="custom"`, including the plain fade
+/// played under Reduce Motion).
 struct SurfaceFade {
     page: u64,
     component: ComponentId,
     half: Half,
-    /// True when the transitioning row uses `presentation="custom"`, even if
-    /// Reduce Motion plays a plain fade without flight copies.
-    is_move: bool,
     /// Captured `environment.reduce_motion` at transition start so mid-flight
     /// toggles leave the running transition undisturbed.
     reduce_motion: bool,
@@ -677,9 +807,8 @@ struct SurfaceFade {
     to_factor: f32,
     last_factor: f32,
     last_eased: f32,
-    base_duration_ms: u32,
     timing: TimingHalf,
-    clock: FadeClock,
+    clock: PresentationClock,
     dirty: bool,
     last_now: Option<Moment>,
     completed: bool,
@@ -688,6 +817,162 @@ struct SurfaceFade {
 const SPRING_REST_TOLERANCE: f64 = 1e-3;
 const SPRING_CRITICAL_REST: f64 = 9.233_413_476_451_586;
 const SPRING_CRITICAL_EPS: f64 = 1e-4;
+const SPRING_MAX_SETTLE_S: f64 = 10.0;
+const MAX_RELEASE_VELOCITY: f64 = 25.0;
+const SPRING_DEFAULT_SETTLE_STIFFNESS: f64 = 300.0;
+const SPRING_DEFAULT_SETTLE_DAMPING: f64 = 30.0;
+const SPRING_DEFAULT_SETTLE_MASS: f64 = 1.0;
+
+/// Resolve `(omega0, zeta)` for velocity-injected spring settling from a route's
+/// [`TimingCurve`]. CSS `CubicBezier` routes fall back to the default lightly
+/// damped settle spring (`k = 300, c = 30, m = 1`) so finger velocity is always
+/// preserved on release (spec §5.1).
+fn spring_params_from_curve(curve: TimingCurve) -> (f64, f64) {
+    match curve {
+        TimingCurve::SpringPhysics { stiffness, damping, mass } => {
+            let k = f64::from(stiffness).max(1e-6);
+            let m = f64::from(mass).max(1e-6);
+            let c = f64::from(damping).max(0.0);
+            let w = (k / m).sqrt();
+            let z = c / (2.0 * (k * m).sqrt());
+            (w, z)
+        }
+        TimingCurve::SpringBounce { duration_ms, bounce } => {
+            let dur = (f64::from(duration_ms) / 1000.0).max(1e-4);
+            let b = f64::from(bounce).clamp(-0.999, 0.999);
+            let z = if b >= 0.0 {
+                (1.0 - b).clamp(1e-3, 1e3)
+            } else {
+                (1.0 / (1.0 + b)).clamp(1e-3, 1e3)
+            };
+            let w = oscillator_rest(1.0, z) / dur;
+            (w, z)
+        }
+        TimingCurve::CubicBezier(_) => {
+            let k = SPRING_DEFAULT_SETTLE_STIFFNESS;
+            let m = SPRING_DEFAULT_SETTLE_MASS;
+            let c = SPRING_DEFAULT_SETTLE_DAMPING;
+            ((k / m).sqrt(), c / (2.0 * (k * m).sqrt()))
+        }
+    }
+}
+
+/// Analytical 3-regime damped harmonic oscillator IVP solver matching
+/// `nux-engine/src/motion.rs::spring_eval_ivp` bit-for-bit.
+fn spring_eval_ivp(omega0: f64, zeta: f64, x0: f64, v0: f64, t: f64) -> (f64, f64) {
+    if !t.is_finite() || t <= 0.0 || !omega0.is_finite() || omega0 <= 0.0 {
+        return (x0, v0);
+    }
+    let z = if zeta.is_finite() && zeta >= 0.0 { zeta } else { 1.0 };
+    if z < 1.0 - SPRING_CRITICAL_EPS {
+        let wd = omega0 * (1.0 - z * z).sqrt();
+        let a = x0;
+        let b = (v0 + z * omega0 * x0) / wd;
+        let decay = (-z * omega0 * t).exp();
+        let (sin_wt, cos_wt) = (wd * t).sin_cos();
+        let x = decay * (a * cos_wt + b * sin_wt);
+        let v = decay * ((b * wd - z * omega0 * a) * cos_wt - (a * wd + z * omega0 * b) * sin_wt);
+        (x, v)
+    } else if z > 1.0 + SPRING_CRITICAL_EPS {
+        let s = (z * z - 1.0).sqrt();
+        let r1 = omega0 / (z + s);
+        let gap = 2.0 * omega0 * s;
+        let r2 = r1 + gap;
+        let e1 = (-r1 * t).exp();
+        let em = (-gap * t).exp_m1();
+        let k = (r1 * x0 + v0) / gap;
+        let x = e1 * (x0 - k * em);
+        let v = e1 * (v0 + r2 * k * em);
+        (x, v)
+    } else {
+        let a = x0;
+        let b = v0 + omega0 * x0;
+        let decay = (-omega0 * t).exp();
+        let x = decay * (a + b * t);
+        let v = decay * (v0 - omega0 * b * t);
+        (x, v)
+    }
+}
+
+/// Conservative rest time in seconds for an IVP damped harmonic oscillator to
+/// satisfy `|x(tau)| < 1e-3` and `|v(tau)| < 1e-3` for all `tau >= t`, bounded
+/// by [`SPRING_MAX_SETTLE_S`] (matching `nux-engine/src/motion.rs::spring_ivp_rest_time`).
+fn spring_ivp_rest_time(omega0: f64, zeta: f64, x0: f64, v0: f64) -> f64 {
+    if x0.abs() < SPRING_REST_TOLERANCE && v0.abs() < SPRING_REST_TOLERANCE {
+        return 0.0;
+    }
+    if !omega0.is_finite() || omega0 <= 0.0 || !zeta.is_finite() || zeta <= 0.0 {
+        return SPRING_MAX_SETTLE_S;
+    }
+    let tol = SPRING_REST_TOLERANCE;
+    if zeta < 1.0 - SPRING_CRITICAL_EPS {
+        let wd = omega0 * (1.0 - zeta * zeta).sqrt();
+        let a = x0;
+        let b = (v0 + zeta * omega0 * x0) / wd;
+        let env_x = a.hypot(b);
+        let env_v = (b * wd - zeta * omega0 * a).hypot(a * wd + zeta * omega0 * b);
+        let m = env_x.max(env_v);
+        if m <= tol {
+            return 0.0;
+        }
+        ((m / tol).ln() / (zeta * omega0)).clamp(0.0, SPRING_MAX_SETTLE_S)
+    } else if zeta > 1.0 + SPRING_CRITICAL_EPS {
+        let s = (zeta * zeta - 1.0).sqrt();
+        let r1 = omega0 / (zeta + s);
+        let gap = 2.0 * omega0 * s;
+        let r2 = r1 + gap;
+        let c2 = -(r1 * x0 + v0) / gap;
+        let c1 = x0 - c2;
+        let env_at = |t: f64| -> f64 {
+            let e1 = (-r1 * t).exp();
+            let e2 = (-r2 * t).exp();
+            let bx = c1.abs() * e1 + c2.abs() * e2;
+            let bv = (r1 * c1.abs()) * e1 + (r2 * c2.abs()) * e2;
+            bx.max(bv)
+        };
+        if env_at(0.0) <= tol {
+            return 0.0;
+        }
+        let m = (c1.abs() + c2.abs()).max(r1 * c1.abs() + r2 * c2.abs());
+        let mut hi = ((m / tol).ln() / r1).clamp(0.0, SPRING_MAX_SETTLE_S);
+        let mut lo = 0.0;
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if env_at(mid) <= tol {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    } else {
+        let a = x0;
+        let b = v0 + omega0 * x0;
+        let env_at = |t: f64| -> f64 {
+            let decay = (-omega0 * t).exp();
+            let bx = decay * (a.abs() + b.abs() * t);
+            let bv = decay * (v0.abs() + (omega0 * b).abs() * t);
+            bx.max(bv)
+        };
+        if env_at(0.0) <= tol {
+            return 0.0;
+        }
+        let mut hi = 1.0 / omega0;
+        while hi < SPRING_MAX_SETTLE_S && env_at(hi) > tol {
+            hi = (hi * 2.0).min(SPRING_MAX_SETTLE_S);
+        }
+        let mut lo = 0.0;
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if env_at(mid) <= tol {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    }
+}
 
 fn oscillator_remaining(w: f64, z: f64, t: f64) -> f64 {
     if !t.is_finite() || t <= 0.0 || !w.is_finite() || w <= 0.0 {
@@ -782,18 +1067,7 @@ fn eval_timing_half(elapsed_ms: u64, duration_ms: u32, curve: TimingCurve) -> f3
 
 impl SurfaceFade {
     fn eased_at(&self, now: Moment) -> f32 {
-        match self.clock {
-            FadeClock::Timed { started_at, duration_ms } => {
-                let elapsed_ms = now.0.saturating_sub(started_at.0).max(0) as u64;
-                eval_timing_half(elapsed_ms, duration_ms, self.timing.curve)
-            }
-            FadeClock::Interactive { progress } => progress.clamp(0.0, 1.0),
-            FadeClock::Settling { from_progress, to_progress, started_at, duration_ms, .. } => {
-                let elapsed_ms = now.0.saturating_sub(started_at.0).max(0) as u64;
-                let eased_t = eval_timing_half(elapsed_ms, duration_ms, self.timing.curve);
-                from_progress + (to_progress - from_progress) * eased_t
-            }
-        }
+        self.clock.eval_at(now, self.timing.curve).0
     }
 
     fn factor_at(&self, now: Moment) -> f32 {
@@ -802,21 +1076,11 @@ impl SurfaceFade {
     }
 
     fn is_done(&self, now: Moment) -> bool {
-        match self.clock {
-            FadeClock::Timed { started_at, duration_ms } | FadeClock::Settling { started_at, duration_ms, .. } => {
-                let elapsed_ms = now.0.saturating_sub(started_at.0).max(0) as u64;
-                elapsed_ms >= u64::from(duration_ms)
-            }
-            FadeClock::Interactive { .. } => false,
-        }
+        self.clock.is_done(now)
     }
 
     fn is_committed(&self) -> bool {
-        match self.clock {
-            FadeClock::Timed { .. } => true,
-            FadeClock::Interactive { .. } => false,
-            FadeClock::Settling { commit, .. } => commit,
-        }
+        self.clock.is_committed()
     }
 }
 
@@ -844,6 +1108,25 @@ fn cubic_bezier_ease(curve: [f32; 4], t: f32) -> f32 {
         }
     }
     eval(y1, y2, 0.5 * (lo + hi))
+}
+
+fn should_queue_behind_interactive(kind: &EventKind) -> bool {
+    !matches!(
+        kind,
+        EventKind::Environment { .. }
+            | EventKind::Place { .. }
+            | EventKind::Carried { .. }
+            | EventKind::PresentationEnd { .. }
+    )
+}
+
+fn locale_is_rtl(locale: &str) -> bool {
+    let lang = locale
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(lang.as_str(), "ar" | "he" | "iw" | "fa" | "ur" | "ps" | "yi" | "dv")
 }
 
 /// Locate the index of the nested component node matching `path` (from route
@@ -1683,7 +1966,14 @@ impl Session {
             surface_carried_in: BTreeSet::new(),
             surface_carried_paths: BTreeMap::new(),
             surface_fades: BTreeMap::new(),
-            pending_move_ends: Vec::new(),
+            interactive_back: None,
+            native_interactive: None,
+            pending_interactive_commits: Vec::new(),
+            already_settled_exits: BTreeSet::new(),
+            queued_external: VecDeque::new(),
+            bypass_interactive_fence: false,
+            last_transition_drag: BTreeMap::new(),
+            pending_presentation_ends: Vec::new(),
             surface_flight_next_ids: BTreeMap::new(),
             surface_interrupted_flight_records: BTreeMap::new(),
             surface_interrupted_flight_states: BTreeMap::new(),
@@ -1720,6 +2010,9 @@ impl Session {
         plan: Plan,
         pairs: &[(ElementKey, ElementKey)],
     ) -> Result<Vec<nux_machine::Write>, AdoptRefused> {
+        if self.interactive_back.is_some() || self.native_interactive.is_some() {
+            let _ = self.presentation_force_settle_interactive();
+        }
         crate::adopt::adopt_session(self, plan, pairs)
     }
 
@@ -1942,6 +2235,7 @@ impl Session {
     pub(crate) fn has_active_transitions(&self) -> bool {
         !self.leaving.is_empty()
             || !self.surface_fades.is_empty()
+            || self.interactive_back.is_some()
             || !self.surface_pre_flushed.is_empty()
             || !self.surface_interrupted_flight_records.is_empty()
     }
@@ -2249,6 +2543,14 @@ impl Session {
 
     fn deliver_on_side_inner(&mut self, kind: EventKind, side: Side, now: Moment, restoring_local: bool) -> Result<(), Status> {
         let now = self.standalone_now(now);
+        if self.is_interactive_fenced()
+            && !self.bypass_interactive_fence
+            && !restoring_local
+            && should_queue_behind_interactive(&kind)
+        {
+            self.queued_external.push_back(QueuedExternalEvent { kind, side, now });
+            return Ok(());
+        }
         self.stepped_on_side_inner(kind, side, now, restoring_local)?;
         self.tell_places(now)
     }
@@ -2432,7 +2734,14 @@ impl Session {
         self.surface_carried_in.clear();
         self.surface_carried_paths.clear();
         self.surface_fades.clear();
-        self.pending_move_ends.clear();
+        self.interactive_back = None;
+        self.native_interactive = None;
+        self.pending_interactive_commits.clear();
+        self.already_settled_exits.clear();
+        self.queued_external.clear();
+        self.bypass_interactive_fence = false;
+        self.last_transition_drag.clear();
+        self.pending_presentation_ends.clear();
         self.surface_flight_next_ids.clear();
         self.surface_interrupted_flight_records.clear();
         self.surface_interrupted_flight_states.clear();
@@ -3057,9 +3366,13 @@ impl Session {
         } else {
             None
         };
+        let already_settled = self.already_settled_exits.remove(&instance.0);
+        if already_settled {
+            self.halves.insert(instance.0, Half::Exited);
+        }
         self.leaving.insert(
             instance.0,
-            Leaving { page: bottom.0, beneath, component, presented: presented_as, timing, exit, held, held_seq, held_refs, last_view, interrupted_factor, left: false },
+            Leaving { page: bottom.0, beneath, component, presented: presented_as, timing, exit, held, held_seq, held_refs, last_view, interrupted_factor, left: already_settled },
         );
     }
 
@@ -3094,7 +3407,14 @@ impl Session {
         self.surface_carried_in.clear();
         self.surface_carried_paths.clear();
         self.surface_fades.clear();
-        self.pending_move_ends.clear();
+        self.interactive_back = None;
+        self.native_interactive = None;
+        self.pending_interactive_commits.clear();
+        self.already_settled_exits.clear();
+        self.queued_external.clear();
+        self.bypass_interactive_fence = false;
+        self.last_transition_drag.clear();
+        self.pending_presentation_ends.clear();
         self.surface_flight_next_ids.clear();
         self.surface_interrupted_flight_records.clear();
         self.surface_interrupted_flight_states.clear();
@@ -3314,11 +3634,17 @@ impl Session {
         });
         let left = self.leaving.values().any(|one| one.page == bottom.0 && (one.left || !one.held.is_empty()));
         let surface_fades = self.surface_pending_ops.get(&bottom.0).is_some_and(|ops| !ops.is_empty())
+            || !self.pending_interactive_commits.is_empty()
+            || self.interactive_back.as_ref().is_some_and(|back| {
+                back.page == bottom.0
+                    && !back.presses_only
+                    && (back.dirty || (!matches!(back.clock, PresentationClock::Interactive { .. }) && back.last_now != Some(self.now)))
+            })
             || self.surface_fades.iter().any(|(row, fade)| {
                 fade.page == bottom.0
                     && !self.waiting.contains(row)
                     && !fade.completed
-                    && (fade.dirty || (!matches!(fade.clock, FadeClock::Interactive { .. }) && fade.last_now != Some(self.now)))
+                    && (fade.dirty || (!matches!(fade.clock, PresentationClock::Interactive { .. }) && fade.last_now != Some(self.now)))
             });
         Ok(rows || left || surface_fades)
     }
@@ -3431,6 +3757,9 @@ impl Session {
             return Ok(false);
         }
         self.waiting.remove(&presentation.instance);
+        if self.leaving.get(&presentation.instance).is_some_and(|one| one.left) {
+            return Ok(false);
+        }
         let played = match phase {
             Phase::Idle => self.played(presentation, &at),
             Phase::Entering | Phase::Exiting => {
@@ -3534,7 +3863,6 @@ impl Session {
                 page: at.page.0,
                 component,
                 half,
-                is_move: at.presented == primer_plan::Presentation::Custom,
                 reduce_motion: self.device.alive.view.environment.reduce_motion,
                 under,
                 move_spec,
@@ -3542,9 +3870,8 @@ impl Session {
                 to_factor,
                 last_factor: from_factor,
                 last_eased: 0.0,
-                base_duration_ms: duration_ms,
                 timing: active_half,
-                clock: FadeClock::Timed { started_at: self.now, duration_ms },
+                clock: PresentationClock::Timed { started_at: self.now, duration_ms },
                 dirty: true,
                 last_now: None,
                 completed: false,
@@ -3723,58 +4050,536 @@ impl Session {
         Ok(())
     }
 
-    /// Drive an active `move` transition interactively at finger progress
-    /// `progress` in `[0.0, 1.0]` (`FadeClock::Interactive`). Marks the fade
-    /// dirty so the next engine round applies the updated opacity and flight
-    /// transforms without advancing the wall clock.
-    pub fn move_scrub(&mut self, presentation: Presentation, progress: f32) -> Result<(), Status> {
+    /// Whether an interactive presentation gesture (`interactive_back` or
+    /// `native_interactive`) currently fences external machine deliveries
+    /// (`UNIV-5611`).
+    fn is_interactive_fenced(&self) -> bool {
+        self.interactive_back.is_some() || self.native_interactive.is_some()
+    }
+
+    /// Return the presentation currently being scrubbed or spring-settled by an
+    /// active Wake-Beneath [`InteractiveBack`], if any.
+    pub fn interactive_back_active(&self) -> Option<Presentation> {
+        self.interactive_back.as_ref().map(|b| Presentation {
+            journey: self.journey,
+            instance: b.top_id,
+        })
+    }
+
+    /// Pure, read-only probe checking whether pressing `(instance, handler)`
+    /// removes `top` from the stack while keeping `under` alive on the stack
+    /// (zero mutation, zero effects run).
+    fn probe_press_pops_to(&self, instance: Instance, handler: HandlerId, top: Instance, under: Instance) -> bool {
+        let Some(record) = self.device.alive.copy.as_ref().filter(|r| r.ended().is_none()).cloned() else {
+            return false;
+        };
+        let event = Event {
+            now: self.now,
+            side: Side::Client,
+            plan: self.plan.name(),
+            generation: record.generation(),
+            kind: EventKind::Scene {
+                instance,
+                path: Vec::new(),
+                heard: Heard::Handler(handler),
+                values: Vec::new(),
+            },
+        };
+        let result = step(&self.plan, record, self.device.alive.view.clone(), event);
+        if result.record.ended().is_some() {
+            return false;
+        }
+        let after = result.record.stack();
+        !after.iter().any(|s| s.instance == top) && after.iter().any(|s| s.instance == under)
+    }
+
+    /// Begin (or re-catch mid-settle) a Wake-Beneath Lazy-Commit interactive
+    /// back/dismiss gesture on an in-scene `"custom"` or `"fade"` route
+    /// (spec §5.3).
+    ///
+    /// Returns `Ok(true)` when the gesture is admitted and active, or
+    /// `Ok(false)` when `swipe_would` reports `Stays` or the row is not an
+    /// interactive top in-scene route. Zero `Record` state is mutated here.
+    pub fn presentation_begin_interactive(&mut self, presentation: Presentation, gesture: Gesture) -> Result<bool, Status> {
+        let at = self.row_at(presentation)?;
+        if at.left.is_some() {
+            return Ok(false);
+        }
+        // Mid-settle re-catch or idempotent re-begin on the same presentation.
+        if let Some(back) = self.interactive_back.as_mut() {
+            if back.top_id == presentation.instance {
+                let (cur_p, _) = back.clock.eval_at(self.now, back.timing.curve);
+                back.clock = PresentationClock::Interactive { progress: cur_p };
+                back.dirty = true;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if !matches!(at.presented, primer_plan::Presentation::Custom | primer_plan::Presentation::Fade) {
+            return Ok(false);
+        }
+        let stack = self.stack();
+        let Some(index) = stack.iter().position(|on| on.instance.0 == presentation.instance) else {
+            return Ok(false);
+        };
+        if index == 0 || index.saturating_add(1) != stack.len() {
+            return Ok(false);
+        }
+        let under_entry = stack[index - 1];
+        let t = self.plan.tables();
+        if native_page(t, &stack, under_entry.instance) != Some(at.page) {
+            return Ok(false);
+        }
+        let Some(top_comp) = self.component_of(Instance(presentation.instance)) else {
+            return Ok(false);
+        };
+        let Some(under_comp) = self.component_of(under_entry.instance) else {
+            return Ok(false);
+        };
+        let Some(does) = self.swipe_would(index, gesture) else {
+            return Ok(false);
+        };
+        let (action, would_pop) = match does {
+            SwipeDoes::Stays => return Ok(false),
+            SwipeDoes::Closes { instance } => (InteractiveAction::Close { instance }, true),
+            SwipeDoes::Presses { instance, handler } => {
+                let pops = self.probe_press_pops_to(instance, handler, Instance(presentation.instance), under_entry.instance);
+                (InteractiveAction::Press { instance, handler }, pops)
+            }
+        };
+        let is_custom = at.presented == primer_plan::Presentation::Custom;
+        let reduce_motion = self.device.alive.view.environment.reduce_motion;
+        let initial_progress = self
+            .surface_fades
+            .get(&presentation.instance)
+            .map(|f| if f.last_now.is_some() { f.last_factor } else { f.factor_at(self.now) })
+            .unwrap_or(1.0);
+        if self.surface_fades.contains_key(&presentation.instance) {
+            let keep_flights = would_pop && is_custom && !reduce_motion;
+            self.finish_surface_fade(presentation.instance, false, keep_flights, false);
+        }
+        let (pairs, carried) = if would_pop && is_custom && !reduce_motion {
+            let mut resolved = self.resolve_shared_between(under_entry.instance, under_comp, Instance(presentation.instance), top_comp);
+            resolved.carried.retain(|pair| {
+                self.surface_carried_paths.get(&presentation.instance).is_some_and(|entries| {
+                    entries.iter().any(|(orig_other, orig_lower, orig_upper)| {
+                        *orig_other == under_entry.instance.0
+                            && *orig_lower == pair.lower_path
+                            && *orig_upper == pair.upper_path
+                    })
+                })
+            });
+            (resolved.flights, resolved.carried)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let timing = self
+            .presentation_timing(presentation, &at)
+            .map(|pt| pt.exit)
+            .unwrap_or_else(|| PresentationTiming::default_timing().exit);
+        self.interactive_back = Some(InteractiveBack {
+            page: at.page.0,
+            top_id: presentation.instance,
+            top_comp,
+            under_id: under_entry.instance.0,
+            under_comp,
+            reduce_motion,
+            presses_only: !would_pop,
+            action,
+            timing,
+            clock: PresentationClock::Interactive { progress: initial_progress },
+            pairs,
+            carried,
+            active_copies: Vec::new(),
+            from_root_opacity_pinned: false,
+            woke_under: false,
+            dirty: true,
+            last_now: None,
+            last_progress: initial_progress,
+        });
+        Ok(true)
+    }
+
+    /// Drive an active interactive presentation (Wake-Beneath `InteractiveBack`
+    /// or an active `SurfaceFade`) at finger progress `progress`
+    /// (`1.0` resting on top -> `0.0` dismissed for `InteractiveBack`, or
+    /// `0.0 -> 1.0` for an entering `SurfaceFade`).
+    pub fn presentation_scrub(&mut self, presentation: Presentation, progress: f32) -> Result<(), Status> {
         self.row_at(presentation)?;
         if !progress.is_finite() {
             return Err(Status::ReplyDoesNotFit);
         }
+        if let Some(back) = self.interactive_back.as_mut()
+            && back.top_id == presentation.instance
+        {
+            back.clock = PresentationClock::Interactive { progress };
+            back.dirty = true;
+            return Ok(());
+        }
         if let Some(fade) = self.surface_fades.get_mut(&presentation.instance)
-            && fade.is_move
             && !fade.completed
         {
-            fade.clock = FadeClock::Interactive { progress: progress.clamp(0.0, 1.0) };
+            fade.clock = PresentationClock::Interactive { progress };
             fade.dirty = true;
         }
         Ok(())
     }
 
-    /// Release an interactively scrubbed `move` transition, settling smoothly
-    /// toward `1.0` (`commit = true`) or back to `0.0` (`commit = false`) with
-    /// optional release `velocity` (progress units per second).
-    pub fn move_release(&mut self, presentation: Presentation, commit: bool, velocity: f32) -> Result<(), Status> {
+    /// Release an interactively scrubbed presentation, settling smoothly via
+    /// the analytical 3-regime velocity-injected damped spring (`spec §5.1`).
+    ///
+    /// For Wake-Beneath `InteractiveBack`, `commit = true` settles toward `0.0`
+    /// (dismissed) and `commit = false` settles back to `1.0` (cancelled);
+    /// `velocity` is in presentation progress units/sec (negative toward `0.0`).
+    /// For an entering `SurfaceFade`, `commit = true` settles toward `1.0` and
+    /// `commit = false` settles back to `0.0`.
+    pub fn presentation_release(&mut self, presentation: Presentation, commit: bool, velocity: f32) -> Result<(), Status> {
         self.row_at(presentation)?;
         if !velocity.is_finite() {
             return Err(Status::ReplyDoesNotFit);
         }
+        if self.interactive_back.as_ref().is_some_and(|b| b.top_id == presentation.instance) {
+            let presses_only = self.interactive_back.as_ref().is_some_and(|b| b.presses_only);
+            if presses_only {
+                let Some(back) = self.interactive_back.take() else {
+                    return Ok(());
+                };
+                if commit {
+                    self.dispatch_interactive_action(back.action, false)?;
+                }
+                self.drain_queued_external()?;
+                return Ok(());
+            }
+            if let Some(back) = self.interactive_back.as_mut() {
+                let (cur_p, cur_v) = back.clock.eval_at(self.now, back.timing.curve);
+                let target = if commit { 0.0_f32 } else { 1.0_f32 };
+                let x0 = f64::from(cur_p) - f64::from(target);
+                let raw_v = if matches!(back.clock, PresentationClock::SpringSettling { .. }) && velocity == 0.0 {
+                    f64::from(cur_v)
+                } else {
+                    f64::from(velocity)
+                };
+                let v0 = raw_v.clamp(-MAX_RELEASE_VELOCITY, MAX_RELEASE_VELOCITY);
+                let (omega0, zeta) = spring_params_from_curve(back.timing.curve);
+                let rest_ms = if back.reduce_motion {
+                    0
+                } else {
+                    let rest_s = spring_ivp_rest_time(omega0, zeta, x0, v0);
+                    (rest_s * 1000.0).ceil().max(0.0) as u64
+                };
+                back.clock = PresentationClock::SpringSettling {
+                    target,
+                    x0,
+                    v0,
+                    omega0,
+                    zeta,
+                    started_at: self.now,
+                    rest_ms,
+                    commit,
+                };
+                back.dirty = true;
+            }
+            return Ok(());
+        }
         if let Some(fade) = self.surface_fades.get_mut(&presentation.instance)
-            && fade.is_move
             && !fade.completed
         {
-            let from_progress = fade.eased_at(self.now).clamp(0.0, 1.0);
-            let to_progress = if commit { 1.0 } else { 0.0 };
-            let dist = (to_progress - from_progress).abs();
-            let duration_ms = if fade.base_duration_ms == 0 || dist <= 1e-4 {
+            let (cur_p, cur_v) = fade.clock.eval_at(self.now, fade.timing.curve);
+            let target = if commit { 1.0_f32 } else { 0.0_f32 };
+            let x0 = f64::from(cur_p) - f64::from(target);
+            let raw_v = if matches!(fade.clock, PresentationClock::SpringSettling { .. }) && velocity == 0.0 {
+                f64::from(cur_v)
+            } else {
+                f64::from(velocity)
+            };
+            let v0 = raw_v.clamp(-MAX_RELEASE_VELOCITY, MAX_RELEASE_VELOCITY);
+            let (omega0, zeta) = spring_params_from_curve(fade.timing.curve);
+            let rest_ms = if fade.reduce_motion {
                 0
             } else {
-                let base_ms = (fade.base_duration_ms as f32 * dist).round();
-                let directed = if commit { velocity } else { -velocity };
-                let adjusted = if directed > 0.01 { (dist / directed * 1000.0).min(base_ms) } else { base_ms };
-                adjusted.clamp(80.0, (fade.base_duration_ms.max(80)) as f32).round() as u32
+                let rest_s = spring_ivp_rest_time(omega0, zeta, x0, v0);
+                (rest_s * 1000.0).ceil().max(0.0) as u64
             };
-            fade.clock = FadeClock::Settling {
-                from_progress,
-                to_progress,
+            fade.clock = PresentationClock::SpringSettling {
+                target,
+                x0,
+                v0,
+                omega0,
+                zeta,
                 started_at: self.now,
-                duration_ms,
+                rest_ms,
                 commit,
             };
             fade.dirty = true;
         }
         Ok(())
+    }
+
+    /// Begin a native platform interactive transition fence (UIKit interactive
+    /// pop/sheet or Android predictive back) so external events queue FIFO
+    /// behind it (`UNIV-5611`).
+    pub fn presentation_begin_native_interactive(&mut self, presentation: Presentation) -> Result<(), Status> {
+        self.row_at(presentation)?;
+        self.native_interactive = Some(presentation);
+        Ok(())
+    }
+
+    /// End the native platform interactive transition fence and flush any
+    /// queued external events in FIFO order.
+    pub fn presentation_end_native_interactive(&mut self, presentation: Presentation) -> Result<(), Status> {
+        if self.ended.is_some() {
+            return Err(Status::Ended);
+        }
+        if self.native_interactive == Some(presentation) {
+            self.native_interactive = None;
+            self.drain_queued_external()?;
+        }
+        Ok(())
+    }
+
+    /// Force-settle any active interactive presentation (app backgrounding,
+    /// `Adopt` hot-reload, or host teardown, spec §5.3.6):
+    /// - If in `SettlingCommit`, commits immediately (`already_settled = true`).
+    /// - If in `Scrubbing` or `SettlingCancel`, cancels immediately, restores
+    ///   `top` opacity/progress, and re-sleeps `under`.
+    /// - Clears any `native_interactive` fence and flushes queued external events.
+    pub fn presentation_force_settle_interactive(&mut self) -> Result<(), Status> {
+        self.native_interactive = None;
+        if let Some(back) = self.interactive_back.take() {
+            let should_commit = matches!(back.clock, PresentationClock::SpringSettling { commit: true, .. });
+            if back.presses_only {
+                if should_commit {
+                    self.dispatch_interactive_action(back.action, false)?;
+                }
+            } else if should_commit {
+                self.queue_interactive_end_flights(&back);
+                self.execute_interactive_commit(PendingInteractiveCommit {
+                    top_id: back.top_id,
+                    under_id: back.under_id,
+                    action: back.action,
+                    carried: back.carried,
+                })?;
+                self.flush_already_settled_leaving(back.page, back.top_id);
+            } else {
+                self.queue_interactive_cancel_ops(&back);
+            }
+        }
+        self.drain_queued_external()
+    }
+
+    fn queue_interactive_end_flights(&mut self, back: &InteractiveBack) {
+        let mut record_ids = self.surface_interrupted_flight_records.remove(&back.page).unwrap_or_default();
+        self.surface_interrupted_flight_states.remove(&back.page);
+        record_ids.extend(back.active_copies.iter().map(|c| c.record_id));
+        if !record_ids.is_empty()
+            && let Ok(end_ops) = surface_end_flights_operations(&record_ids)
+        {
+            self.surface_pending_ops.entry(back.page).or_default().extend(end_ops);
+        }
+    }
+
+    fn queue_interactive_cancel_ops(&mut self, back: &InteractiveBack) {
+        self.queue_interactive_end_flights(back);
+        let mut ops = Vec::new();
+        if let Some(iv) = self.device.alive.view.of(Instance(back.top_id)) {
+            if let Ok(restored) = surface_opacity_operations(&self.plan, back.top_comp, iv, 1.0) {
+                ops.extend(self.translate_ops_for_page(back.page, restored));
+            }
+            let settled_progress = surface_presentation_progress_operations(&self.plan, back.top_comp, iv, 1.0);
+            if !settled_progress.is_empty() {
+                ops.extend(self.translate_ops_for_page(back.page, settled_progress));
+            }
+        }
+        let sleep_under = if back.woke_under
+            && let Some(under_iv) = self.device.alive.view.of(Instance(back.under_id))
+            && under_iv.asleep
+            && let Ok(sleeps) = surface_sleep_operations(&self.plan, back.under_comp, under_iv, true)
+        {
+            ops.extend(self.translate_ops_for_page(back.page, sleeps));
+            Some((back.under_id, back.under_comp))
+        } else {
+            None
+        };
+        if !ops.is_empty() {
+            self.surface_pending_ops.entry(back.page).or_default().extend(ops);
+        }
+        crate::peer::mirror_presentation_end_to_peers(
+            self,
+            back.page,
+            back.top_id,
+            back.top_comp,
+            true,
+            sleep_under,
+        );
+    }
+
+    fn dispatch_interactive_action(&mut self, action: InteractiveAction, already_settled_top: bool) -> Result<(), Status> {
+        let kind = match action {
+            InteractiveAction::Close { instance } => EventKind::Closed { instance },
+            InteractiveAction::Press { instance, handler } => EventKind::Scene {
+                instance,
+                path: Vec::new(),
+                heard: Heard::Handler(handler),
+                values: Vec::new(),
+            },
+        };
+        if already_settled_top {
+            let top = match action {
+                InteractiveAction::Close { instance } | InteractiveAction::Press { instance, .. } => instance.0,
+            };
+            self.already_settled_exits.insert(top);
+        }
+        let prev_bypass = self.bypass_interactive_fence;
+        self.bypass_interactive_fence = true;
+        let res = self.deliver(kind, self.now);
+        self.bypass_interactive_fence = prev_bypass;
+        res
+    }
+
+    fn execute_interactive_commit(&mut self, commit: PendingInteractiveCommit) -> Result<(), Status> {
+        if self.ended.is_some() || !self.record_open() {
+            return Ok(());
+        }
+        self.already_settled_exits.insert(commit.top_id);
+        let prev_bypass = self.bypass_interactive_fence;
+        self.bypass_interactive_fence = true;
+        let kind = match commit.action {
+            InteractiveAction::Close { instance } => EventKind::Closed { instance },
+            InteractiveAction::Press { instance, handler } => EventKind::Scene {
+                instance,
+                path: Vec::new(),
+                heard: Heard::Handler(handler),
+                values: Vec::new(),
+            },
+        };
+        let res = self.deliver(kind, self.now);
+        self.bypass_interactive_fence = prev_bypass;
+        res?;
+        // If `top` carried any `transferable` component, transfer it cleanly
+        // back into `under` via `EventKind::Carried` before `top`'s subtree is
+        // dropped by `apply_page` / `flush_already_settled_leaving`.
+        if !commit.carried.is_empty()
+            && self.leaving.contains_key(&commit.top_id)
+            && self.device.alive.view.of(Instance(commit.under_id)).is_some()
+        {
+            let row = Instance(commit.top_id);
+            let other = Instance(commit.under_id);
+            for pair in commit.carried {
+                if !self.record_open() {
+                    break;
+                }
+                let (from, from_path) = (row, pair.upper_path.clone());
+                let (into, into_path) = (other, pair.lower_path.clone());
+                if !self.carry_taken((from, &from_path), (into, &into_path)) {
+                    continue;
+                }
+                self.fields.carried((from, &from_path), (into, &into_path));
+                let prev_bypass = self.bypass_interactive_fence;
+                self.bypass_interactive_fence = true;
+                let carried_res = self.deliver(Self::carried_event((from, &from_path), (into, &into_path)), self.now);
+                self.bypass_interactive_fence = prev_bypass;
+                carried_res?;
+                if let Some(entries) = self.surface_carried_paths.get_mut(&row.0) {
+                    entries.retain(|(orig_other, orig_lower, orig_upper)| {
+                        !(*orig_other == other.0 && *orig_lower == pair.lower_path && *orig_upper == pair.upper_path)
+                    });
+                    if entries.is_empty() {
+                        self.surface_carried_paths.remove(&row.0);
+                        self.surface_carried_in.remove(&row.0);
+                    }
+                } else {
+                    self.surface_carried_in.remove(&row.0);
+                }
+                if let Some(leaving) = self.leaving.get_mut(&from.0)
+                    && let Some(updated) = self.device.alive.view.left.iter().find(|one| one.view.instance == from)
+                {
+                    leaving.last_view = Some(updated.view.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Immediately tear down an `already_settled` leaving row into
+    /// `surface_pending_ops` (used by `presentation_force_settle_interactive`
+    /// so `self.leaving` is empty before `Session::adopt` or backgrounding).
+    fn flush_already_settled_leaving(&mut self, bottom: u64, instance: u64) {
+        if !self.leaving.get(&instance).is_some_and(|one| one.left) {
+            return;
+        }
+        let Some(mut one) = self.leaving.remove(&instance) else {
+            return;
+        };
+        let component = one.component;
+        let last_view = one.last_view.take();
+        self.removed.entry(bottom).or_default().insert(instance);
+        self.halves.remove(&instance);
+        self.steps.remove(&instance);
+        self.created_video_ids.remove(&instance);
+        self.video_timeupdate_at.retain(|(inst, _, _), _| *inst != instance);
+        self.begun.remove(&instance);
+        self.surface_carried_in.remove(&instance);
+        self.surface_carried_paths.remove(&instance);
+        self.last_transition_drag.remove(&instance);
+        self.fields.retain(|f| f.0 != instance);
+        if let Some(view) = last_view.as_ref() {
+            let stack = on_stack(self.device.alive.copy.as_ref());
+            let page_live = page_entries(self.plan.tables(), &stack, Instance(bottom));
+            let surviving = page_live
+                .iter()
+                .filter_map(|&row| self.device.alive.view.of(row))
+                .chain(
+                    self.leaving
+                        .values()
+                        .filter(|other| other.page == bottom)
+                        .filter_map(|other| other.last_view.as_ref()),
+                );
+            if let Ok(teardown) = surface_drop_operations_excluding_views(&self.plan, component, view, surviving) {
+                let translated = self.translate_ops_for_page(bottom, teardown);
+                self.surface_pending_ops.entry(bottom).or_default().extend(translated);
+            }
+        }
+    }
+
+    fn deliver_pending_interactive_commits(&mut self) -> Result<bool, Status> {
+        let commits = mem::take(&mut self.pending_interactive_commits);
+        if commits.is_empty() {
+            return Ok(false);
+        }
+        for commit in commits {
+            self.execute_interactive_commit(commit)?;
+        }
+        self.drain_queued_external()?;
+        Ok(true)
+    }
+
+    fn drain_queued_external(&mut self) -> Result<(), Status> {
+        if self.is_interactive_fenced() || self.queued_external.is_empty() {
+            return Ok(());
+        }
+        let queued = mem::take(&mut self.queued_external);
+        let prev_bypass = self.bypass_interactive_fence;
+        self.bypass_interactive_fence = true;
+        let mut result = Ok(());
+        for ev in queued {
+            if self.ended.is_some() {
+                break;
+            }
+            if matches!(ev.kind, EventKind::Wake)
+                && self.record_open()
+                && self.device.alive.copy.as_ref().and_then(Record::wake) == Some(ev.now)
+            {
+                if let Err(err) = self.wake_at(ev.now) {
+                    result = Err(err);
+                    break;
+                }
+            } else if let Err(err) = self.deliver_on_side_inner(ev.kind, ev.side, ev.now, false) {
+                result = Err(err);
+                break;
+            }
+        }
+        self.bypass_interactive_fence = prev_bypass;
+        result
     }
 
     /// Land and drop any native empty-surface `LiveFlight` records that were
@@ -3918,7 +4723,7 @@ impl Session {
                 ops.extend(self.translate_ops_for_page(prev.page, settled_progress));
             }
         }
-        if sleep_under
+        let slept_under = if sleep_under
             && let Some((under_id, under_comp)) = prev.under
             && !self.surface_fades.values().any(|f| f.under.is_some_and(|(id, _)| id == under_id))
             && let Some(under_iv) = self.device.alive.view.of(Instance(under_id))
@@ -3926,10 +4731,21 @@ impl Session {
             && let Ok(sleeps) = surface_sleep_operations(&self.plan, under_comp, under_iv, true)
         {
             ops.extend(self.translate_ops_for_page(prev.page, sleeps));
-        }
+            Some((under_id, under_comp))
+        } else {
+            None
+        };
         if !ops.is_empty() {
             self.surface_pending_ops.entry(prev.page).or_default().extend(ops);
         }
+        crate::peer::mirror_presentation_end_to_peers(
+            self,
+            prev.page,
+            instance,
+            prev.component,
+            restore_opacity,
+            slept_under,
+        );
         true
     }
 
@@ -4184,7 +5000,7 @@ impl Session {
             spec.carried = taken_carried;
             fade.dirty = true;
             fade.last_now = None;
-            if let FadeClock::Timed { started_at, .. } = &mut fade.clock {
+            if let PresentationClock::Timed { started_at, .. } = &mut fade.clock {
                 *started_at = now;
             }
         }
@@ -4328,7 +5144,9 @@ impl Session {
             }
             Err(other) => Err(other),
         }
-        .and_then(|()| self.deliver_pending_move_ends())
+        .and_then(|()| self.deliver_pending_interactive_commits().map(|_| ()))
+        .and_then(|()| self.drain_queued_external())
+        .and_then(|()| self.deliver_pending_presentation_ends())
         .and_then(|()| self.tell_places(self.now));
         // A round is no [`Delivery`]: only a round applies what is held,
         // through its driver. Its reports are deliveries all the same, so
@@ -4339,8 +5157,14 @@ impl Session {
         if self.current(page) {
             self.apply_page(page.instance, apply)?;
             self.page_applied(page.instance);
-            if !self.pending_move_ends.is_empty() {
-                self.deliver_pending_move_ends()?;
+            if !self.pending_interactive_commits.is_empty()
+                || !self.pending_presentation_ends.is_empty()
+                || (!self.is_interactive_fenced() && !self.queued_external.is_empty())
+            {
+                let _ = self.deliver_pending_interactive_commits()?;
+                self.drain_queued_external()?;
+                self.deliver_pending_presentation_ends()?;
+                self.tell_places(self.now)?;
                 self.after_delivery()?;
                 if self.current(page) {
                     self.apply_page(page.instance, apply)?;
@@ -4357,8 +5181,8 @@ impl Session {
     /// Deliver `EventKind::PresentationEnd` for any entering `custom` or `fade`
     /// presentation that landed during this round, when its route is still live
     /// and declares `presentationend=`.
-    fn deliver_pending_move_ends(&mut self) -> Result<(), Status> {
-        let pending = mem::take(&mut self.pending_move_ends);
+    fn deliver_pending_presentation_ends(&mut self) -> Result<(), Status> {
+        let pending = mem::take(&mut self.pending_presentation_ends);
         for instance in pending {
             if self.ended.is_some() || !self.record_open() {
                 break;
@@ -4416,6 +5240,15 @@ impl Session {
     }
 
     fn deliver_one_report(&mut self, page: Presentation, report: &Reported<'_>) -> Result<(), Status> {
+        // Keep both `top` and peeking `under` inert to stray engine pointer
+        // reports while a Wake-Beneath interactive presentation gesture is active.
+        if self
+            .interactive_back
+            .as_ref()
+            .is_some_and(|back| back.page == page.instance && !back.presses_only)
+        {
+            return Ok(());
+        }
         let Some(event) = report.event else {
             return Ok(());
         };
@@ -4597,6 +5430,11 @@ impl Session {
                         !spec.waiting_for_carry && (!spec.pairs.is_empty() || !spec.carried.is_empty())
                     })
                     && !self.leaving.get(row_id).is_some_and(|one| one.left)
+            }) || self.interactive_back.as_ref().is_some_and(|back| {
+                back.page == bottom
+                    && !back.presses_only
+                    && back.last_now.is_none()
+                    && (!back.pairs.is_empty() || !back.carried.is_empty())
             });
             if has_first_paint_flight {
                 max_scheduled_alloc = max_scheduled_alloc.max(self.surface_page_next_id(bottom));
@@ -4829,13 +5667,36 @@ impl Session {
                         }
                     }
                 }
+                let peer_wake = if first_paint && half == Half::Entered {
+                    under
+                } else if first_paint && half == Half::Exited {
+                    move_info.as_ref().map(|(other_id, other_comp, ..)| (*other_id, *other_comp))
+                } else {
+                    None
+                };
+                crate::peer::mirror_presentation_frame_to_peers(
+                    self,
+                    bottom,
+                    row_id,
+                    component,
+                    factor,
+                    pres_progress,
+                    peer_wake,
+                );
                 if let Some((other_id, other_comp, pairs, carried, waiting_for_carry, mut existing_copies, from_root_opacity_pinned)) = move_info {
                     if waiting_for_carry {
                         // Mount round before `row_begun` delivers `EventKind::Carried`:
                         // keep interrupted flight records intact and defer `BeginFlights`.
                     } else if first_paint {
                         let interrupted_states = self.surface_interrupted_flight_states.remove(&bottom);
-                        let row_iv = row_iv_for_ops;
+                        let row_iv = match half {
+                            Half::Entered => self.device.alive.view.of(Instance(row_id)),
+                            Half::Exited => self
+                                .leaving
+                                .get(&row_id)
+                                .and_then(|one| one.last_view.as_ref())
+                                .or_else(|| self.device.alive.view.of(Instance(row_id))),
+                        };
                         let other_iv = self
                             .device
                             .alive
@@ -5325,7 +6186,7 @@ impl Session {
                     if committed {
                         self.halves.insert(row_id, half);
                         if half == Half::Entered {
-                            self.pending_move_ends.push(Instance(row_id));
+                            self.pending_presentation_ends.push(Instance(row_id));
                         }
                     } else {
                         self.finish_surface_fade(row_id, false, false, false);
@@ -5334,6 +6195,400 @@ impl Session {
                                 if !apply(operation) {
                                     self.fail(FaultCode::EngineFailed);
                                     return Err(Status::Faulted);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Drive active Wake-Beneath Lazy-Commit `InteractiveBack` on `bottom` (spec §5.3).
+            let should_drive_interactive = self.interactive_back.as_ref().is_some_and(|back| {
+                back.page == bottom
+                    && !back.presses_only
+                    && (back.dirty || back.last_now != Some(self.now) || scheduled_nonempty)
+            });
+            if should_drive_interactive {
+                let (
+                    first_paint,
+                    p,
+                    flight_progress,
+                    pres_progress,
+                    done,
+                    committed,
+                    top_id,
+                    top_comp,
+                    under_id,
+                    under_comp,
+                    pairs,
+                    carried,
+                    mut existing_copies,
+                    from_root_opacity_pinned,
+                ) = {
+                    let back = self.interactive_back.as_mut().expect("checked interactive_back");
+                    let first_paint = back.last_now.is_none();
+                    let (p, _) = back.clock.eval_at(self.now, back.timing.curve);
+                    let done = back.clock.is_done(self.now);
+                    let committed = back.clock.is_committed();
+                    let flight_progress = 1.0 - p;
+                    let pres_progress = if back.reduce_motion {
+                        if done && committed { 0.0 } else { 1.0 }
+                    } else {
+                        p
+                    };
+                    back.last_now = Some(self.now);
+                    back.dirty = false;
+                    back.last_progress = p;
+                    let pairs = if first_paint { back.pairs.clone() } else { Vec::new() };
+                    let carried = if first_paint { back.carried.clone() } else { Vec::new() };
+                    let existing_copies = if first_paint {
+                        Vec::new()
+                    } else {
+                        mem::take(&mut back.active_copies)
+                    };
+                    (
+                        first_paint,
+                        p,
+                        flight_progress,
+                        pres_progress,
+                        done,
+                        committed,
+                        back.top_id,
+                        back.top_comp,
+                        back.under_id,
+                        back.under_comp,
+                        pairs,
+                        carried,
+                        existing_copies,
+                        back.from_root_opacity_pinned,
+                    )
+                };
+                if first_paint
+                    && let Some(under_iv) = self.device.alive.view.of(Instance(under_id))
+                    && let Ok(wakes) = surface_sleep_operations(&self.plan, under_comp, under_iv, false)
+                {
+                    for operation in &self.translate_ops_for_page(bottom, wakes) {
+                        if !apply(operation) {
+                            self.fail(FaultCode::EngineFailed);
+                            return Err(Status::Faulted);
+                        }
+                    }
+                    if let Some(back) = self.interactive_back.as_mut() {
+                        back.woke_under = true;
+                    }
+                }
+                let opacity_clamped = p.clamp(0.0, 1.0);
+                if let Some(top_iv) = self.device.alive.view.of(Instance(top_id)) {
+                    if let Ok(ops) = surface_opacity_operations(&self.plan, top_comp, top_iv, opacity_clamped) {
+                        for operation in &self.translate_ops_for_page(bottom, ops) {
+                            if !apply(operation) {
+                                self.fail(FaultCode::EngineFailed);
+                                return Err(Status::Faulted);
+                            }
+                        }
+                    }
+                    let progress_ops = surface_presentation_progress_operations(&self.plan, top_comp, top_iv, pres_progress);
+                    if !progress_ops.is_empty() {
+                        for operation in &self.translate_ops_for_page(bottom, progress_ops) {
+                            if !apply(operation) {
+                                self.fail(FaultCode::EngineFailed);
+                                return Err(Status::Faulted);
+                            }
+                        }
+                    }
+                }
+                crate::peer::mirror_presentation_frame_to_peers(
+                    self,
+                    bottom,
+                    top_id,
+                    top_comp,
+                    opacity_clamped,
+                    pres_progress,
+                    first_paint.then_some((under_id, under_comp)),
+                );
+                if first_paint {
+                    let interrupted_states = self.surface_interrupted_flight_states.remove(&bottom);
+                    let top_iv = self.device.alive.view.of(Instance(top_id));
+                    let under_iv = self.device.alive.view.of(Instance(under_id));
+                    let top_root = top_iv.and_then(|iv| surface_row_root(&self.plan, top_comp, iv));
+                    let under_root = under_iv.and_then(|iv| surface_row_root(&self.plan, under_comp, iv));
+                    let carried_resolved: Vec<(Option<u64>, Option<u64>)> = carried
+                        .iter()
+                        .map(|pair| {
+                            let beneath_el = under_iv.and_then(|iv| surface_carried_path_root(&self.plan, under_comp, iv, &pair.lower_path));
+                            let upper_el = top_iv.and_then(|iv| surface_carried_path_root(&self.plan, top_comp, iv, &pair.upper_path));
+                            (beneath_el, upper_el)
+                        })
+                        .collect();
+                    let mut copies = Vec::new();
+                    let mut seeded_from_interrupted = false;
+                    let mut key_counter: u32 = 0;
+                    let mut seed_controls = |element_id: u64,
+                                             default_fade: (f32, f32),
+                                             default_root_opacity: (f32, f32),
+                                             default_corners: Option<[[f32; 4]; 2]>| {
+                        if let Some(prev) = interrupted_states.as_ref().and_then(|map| map.get(&element_id)) {
+                            seeded_from_interrupted = true;
+                            let seeded_fade = (prev.fade, default_fade.1);
+                            let seeded_root = (prev.root_opacity, default_root_opacity.1);
+                            let seeded_corners = match (default_corners, prev.corners) {
+                                (Some([_, target]), Some(live)) => Some([live, target]),
+                                (other, _) => other,
+                            };
+                            (seeded_fade, seeded_root, seeded_corners)
+                        } else {
+                            (default_fade, default_root_opacity, default_corners)
+                        }
+                    };
+                    for pair in &pairs {
+                        let beneath_el = pair.lower_box_id;
+                        let upper_el = pair.upper_box_id;
+                        let upper_paints_opaque = pair.upper_paints_opaque;
+                        if beneath_el == upper_el {
+                            continue;
+                        }
+                        let Some(lower_rec_id) = self.surface_alloc_flight_id(bottom) else {
+                            self.fail(FaultCode::EngineFailed);
+                            return Err(Status::Faulted);
+                        };
+                        let Some(upper_rec_id) = self.surface_alloc_flight_id(bottom) else {
+                            self.fail(FaultCode::EngineFailed);
+                            return Err(Status::Faulted);
+                        };
+                        key_counter = key_counter.saturating_add(1);
+                        let lower_key = key_counter;
+                        key_counter = key_counter.saturating_add(1);
+                        let upper_key = key_counter;
+                        let from_root = top_root.filter(|&(r, _)| r != upper_el);
+                        let to_root = under_root.filter(|&(r, _)| r != beneath_el);
+                        let default_root_opacity = (
+                            from_root.map_or(1.0, |(_, a)| a),
+                            to_root.map_or(1.0, |(_, a)| a),
+                        );
+                        let back_outline = pair.outline.map(|[beneath_r, upper_r]| [upper_r, beneath_r]);
+                        let (lower_fade, lower_root_opacity, lower_corners) = seed_controls(
+                            beneath_el,
+                            if pair.holds { (1.0, 1.0) } else { (0.0, 1.0) },
+                            default_root_opacity,
+                            back_outline,
+                        );
+                        let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
+                            upper_el,
+                            (1.0, 0.0),
+                            default_root_opacity,
+                            back_outline,
+                        );
+                        copies.push(SurfaceFlightCopy {
+                            record_id: lower_rec_id,
+                            key: lower_key,
+                            size_mode: pair.lower_size_mode,
+                            element_id: beneath_el,
+                            from_id: upper_el,
+                            to_id: beneath_el,
+                            anchor_id: upper_el,
+                            from_row_root: from_root.map(|(r, _)| r),
+                            to_row_root: to_root.map(|(r, _)| r),
+                            fade: lower_fade,
+                            root_opacity: lower_root_opacity,
+                            held_under_upper_fade: (pair.holds && upper_paints_opaque).then_some(upper_fade),
+                            corners: lower_corners,
+                        });
+                        copies.push(SurfaceFlightCopy {
+                            record_id: upper_rec_id,
+                            key: upper_key,
+                            size_mode: pair.upper_size_mode,
+                            element_id: upper_el,
+                            from_id: upper_el,
+                            to_id: beneath_el,
+                            anchor_id: upper_el,
+                            from_row_root: from_root.map(|(r, _)| r),
+                            to_row_root: to_root.map(|(r, _)| r),
+                            fade: upper_fade,
+                            root_opacity: upper_root_opacity,
+                            held_under_upper_fade: None,
+                            corners: upper_corners,
+                        });
+                    }
+                    // For any carried `transferable` component still living in `top`,
+                    // fly its living root (`upper_el`) visually toward `under`'s slot
+                    // (`beneath_el`) while hiding `under`'s placeholder without
+                    // mutating `Record` or relocating the component in `View`.
+                    for (beneath_el, upper_el) in carried_resolved {
+                        if let (Some(beneath_el), Some(upper_el)) = (beneath_el, upper_el)
+                            && upper_el != beneath_el
+                        {
+                            let Some(lower_rec_id) = self.surface_alloc_flight_id(bottom) else {
+                                self.fail(FaultCode::EngineFailed);
+                                return Err(Status::Faulted);
+                            };
+                            let Some(upper_rec_id) = self.surface_alloc_flight_id(bottom) else {
+                                self.fail(FaultCode::EngineFailed);
+                                return Err(Status::Faulted);
+                            };
+                            key_counter = key_counter.saturating_add(1);
+                            let lower_key = key_counter;
+                            key_counter = key_counter.saturating_add(1);
+                            let upper_key = key_counter;
+                            let from_root = top_root.filter(|&(r, _)| r != upper_el);
+                            let to_root = under_root.filter(|&(r, _)| r != beneath_el);
+                            let default_root_opacity = (
+                                from_root.map_or(1.0, |(_, a)| a),
+                                to_root.map_or(1.0, |(_, a)| a),
+                            );
+                            let (upper_fade, upper_root_opacity, upper_corners) = seed_controls(
+                                upper_el,
+                                (1.0, 1.0),
+                                default_root_opacity,
+                                None,
+                            );
+                            copies.push(SurfaceFlightCopy {
+                                record_id: lower_rec_id,
+                                key: lower_key,
+                                size_mode: FlightSizeMode::Scale,
+                                element_id: beneath_el,
+                                from_id: upper_el,
+                                to_id: beneath_el,
+                                anchor_id: upper_el,
+                                from_row_root: from_root.map(|(r, _)| r),
+                                to_row_root: to_root.map(|(r, _)| r),
+                                fade: (0.0, 0.0),
+                                root_opacity: default_root_opacity,
+                                held_under_upper_fade: None,
+                                corners: None,
+                            });
+                            copies.push(SurfaceFlightCopy {
+                                record_id: upper_rec_id,
+                                key: upper_key,
+                                size_mode: FlightSizeMode::Layout,
+                                element_id: upper_el,
+                                from_id: upper_el,
+                                to_id: beneath_el,
+                                anchor_id: upper_el,
+                                from_row_root: from_root.map(|(r, _)| r),
+                                to_row_root: to_root.map(|(r, _)| r),
+                                fade: upper_fade,
+                                root_opacity: upper_root_opacity,
+                                held_under_upper_fade: None,
+                                corners: upper_corners,
+                            });
+                        }
+                    }
+                    if !copies.is_empty() {
+                        if let Ok(begin_ops) = surface_begin_flights_operations(&copies) {
+                            let begin_ops = self.translate_ops_for_page(bottom, begin_ops);
+                            for operation in &begin_ops {
+                                if !apply(operation) {
+                                    self.fail(FaultCode::EngineFailed);
+                                    return Err(Status::Faulted);
+                                }
+                            }
+                        }
+                        if let Some(stashed) = self.surface_interrupted_flight_records.remove(&bottom)
+                            && !stashed.is_empty()
+                            && let Ok(drop_ops) = surface_drop_flight_records_operations(&stashed)
+                        {
+                            for operation in &drop_ops {
+                                if !apply(operation) {
+                                    self.fail(FaultCode::EngineFailed);
+                                    return Err(Status::Faulted);
+                                }
+                            }
+                        }
+                        if flight_progress.abs() > 1e-6
+                            && let Ok(step_ops) = surface_step_flights_operations(&copies, flight_progress)
+                        {
+                            for operation in &step_ops {
+                                if !apply(operation) {
+                                    self.fail(FaultCode::EngineFailed);
+                                    return Err(Status::Faulted);
+                                }
+                            }
+                        }
+                        if let Some(back) = self.interactive_back.as_mut() {
+                            back.active_copies = copies;
+                            back.from_root_opacity_pinned = seeded_from_interrupted;
+                        }
+                    } else if let Some(stashed) = self.surface_interrupted_flight_records.remove(&bottom)
+                        && let Ok(end_ops) = surface_end_flights_operations(&stashed)
+                    {
+                        for operation in &end_ops {
+                            if !apply(operation) {
+                                self.fail(FaultCode::EngineFailed);
+                                return Err(Status::Faulted);
+                            }
+                        }
+                    }
+                } else if !existing_copies.is_empty() {
+                    let need_from = !from_root_opacity_pinned && existing_copies.iter().any(|c| c.from_row_root.is_some());
+                    let need_to = existing_copies.iter().any(|c| c.to_row_root.is_some());
+                    if need_from
+                        && let Some(iv) = self.device.alive.view.of(Instance(top_id))
+                    {
+                        row_root_opacities_cache
+                            .entry(top_id)
+                            .or_insert_with(|| surface_row_root_opacities(&self.plan, top_comp, iv));
+                    }
+                    if need_to
+                        && let Some(iv) = self.device.alive.view.of(Instance(under_id))
+                    {
+                        row_root_opacities_cache
+                            .entry(under_id)
+                            .or_insert_with(|| surface_row_root_opacities(&self.plan, under_comp, iv));
+                    }
+                    let from_opacities = need_from.then(|| row_root_opacities_cache.get(&top_id)).flatten();
+                    let to_opacities = need_to.then(|| row_root_opacities_cache.get(&under_id)).flatten();
+                    for copy in &mut existing_copies {
+                        if let Some(map) = from_opacities
+                            && let Some(from_root_id) = copy.from_row_root
+                            && let Some(&a) = map.get(&from_root_id)
+                        {
+                            copy.root_opacity.0 = a;
+                        }
+                        if let Some(map) = to_opacities
+                            && let Some(to_root_id) = copy.to_row_root
+                            && let Some(&a) = map.get(&to_root_id)
+                        {
+                            copy.root_opacity.1 = a;
+                        }
+                    }
+                    let step_ops = surface_step_flights_operations(&existing_copies, flight_progress);
+                    if let Some(back) = self.interactive_back.as_mut() {
+                        back.active_copies = existing_copies;
+                    }
+                    if let Ok(step_ops) = step_ops {
+                        for operation in &step_ops {
+                            if !apply(operation) {
+                                self.fail(FaultCode::EngineFailed);
+                                return Err(Status::Faulted);
+                            }
+                        }
+                    }
+                }
+                if done {
+                    if let Some(back) = self.interactive_back.take() {
+                        if committed {
+                            self.queue_interactive_end_flights(&back);
+                            if let Some(pending_ops) = self.surface_pending_ops.remove(&bottom) {
+                                for operation in &pending_ops {
+                                    if !apply(operation) {
+                                        self.fail(FaultCode::EngineFailed);
+                                        return Err(Status::Faulted);
+                                    }
+                                }
+                            }
+                            self.pending_interactive_commits.push(PendingInteractiveCommit {
+                                top_id: back.top_id,
+                                under_id: back.under_id,
+                                action: back.action,
+                                carried: back.carried,
+                            });
+                        } else {
+                            self.queue_interactive_cancel_ops(&back);
+                            if let Some(pending_ops) = self.surface_pending_ops.remove(&bottom) {
+                                for operation in &pending_ops {
+                                    if !apply(operation) {
+                                        self.fail(FaultCode::EngineFailed);
+                                        return Err(Status::Faulted);
+                                    }
                                 }
                             }
                         }
@@ -5407,6 +6662,83 @@ impl Session {
                         self.fail(FaultCode::EngineFailed);
                         return Err(Status::Faulted);
                     }
+                }
+            }
+            // Synchronize `PROP_TRANSITION_DRAG_MODE` (62051) and
+            // `PROP_TRANSITION_DRAG_TRAVEL` (62052) on live in-scene rows of
+            // `bottom` so `nux-engine`'s pointer arbiter handles interactive
+            // pop/dismiss gestures on enabled `"custom"`/`"fade"` routes.
+            let rtl_bit: u32 = if locale_is_rtl(&self.device.alive.view.environment.locale) { 0x100 } else { 0 };
+            let t = self.plan.tables();
+            let live_page_rows = page_entries(t, &stack, Instance(bottom));
+            let top_index = stack.len().checked_sub(1);
+            let mut drag_ops_to_apply: Vec<Operation> = Vec::new();
+            for row in &live_page_rows {
+                if row.0 == bottom || self.waiting.contains(&row.0) {
+                    continue;
+                }
+                let Some(idx) = stack.iter().position(|on| on.instance == *row) else {
+                    continue;
+                };
+                let Some(on) = stack.get(idx) else {
+                    continue;
+                };
+                let Some(comp) = Stacked::component(on, t) else {
+                    continue;
+                };
+                let desired_mode: u32 = if Some(idx) == top_index && idx > 0 {
+                    match on.shown {
+                        nux_machine::Shown::Entry(route) => match t.stack_routes.get(route.index()) {
+                            Some(sr)
+                                if matches!(sr.presentation, primer_plan::Presentation::Custom | primer_plan::Presentation::Fade) =>
+                            {
+                                match sr.swipe {
+                                    Swipe::Control { mode, .. } => {
+                                        let gesture = match mode {
+                                            SwipeMode::Down => Gesture::Down,
+                                            SwipeMode::ContentLeft | SwipeMode::EdgeLeft => Gesture::Back,
+                                        };
+                                        let enabled = !matches!(
+                                            self.swipe_would(idx, gesture),
+                                            None | Some(SwipeDoes::Stays)
+                                        );
+                                        if enabled {
+                                            match mode {
+                                                SwipeMode::ContentLeft => 1 | rtl_bit,
+                                                SwipeMode::EdgeLeft => 2 | rtl_bit,
+                                                SwipeMode::Down => 3,
+                                            }
+                                        } else {
+                                            0
+                                        }
+                                    }
+                                    Swipe::None | Swipe::Unsaid => 0,
+                                }
+                            }
+                            _ => 0,
+                        },
+                        nux_machine::Shown::Route(_) => 0,
+                    }
+                } else {
+                    0
+                };
+                let travel: f32 = 0.0;
+                let key = (desired_mode, travel.to_bits());
+                let prev = self.last_transition_drag.get(&row.0).copied().unwrap_or((0, 0.0_f32.to_bits()));
+                if prev != key
+                    && let Some(iv) = self.device.alive.view.of(*row)
+                {
+                    let ops = surface_transition_drag_operations(&self.plan, comp, iv, desired_mode, travel);
+                    if !ops.is_empty() {
+                        drag_ops_to_apply.extend(self.translate_ops_for_page(bottom, ops));
+                        self.last_transition_drag.insert(row.0, key);
+                    }
+                }
+            }
+            for operation in &drag_ops_to_apply {
+                if !apply(operation) {
+                    self.fail(FaultCode::EngineFailed);
+                    return Err(Status::Faulted);
                 }
             }
             Ok(())
@@ -7406,6 +8738,11 @@ impl Delivery<'_> {
                 return Err(Status::NoRecord);
             };
             let now = Moment(now);
+            if s.is_interactive_fenced() {
+                let now = s.standalone_now(now);
+                s.queued_external.push_back(QueuedExternalEvent { kind: EventKind::Wake, side: Side::Client, now });
+                return Ok(());
+            }
             if s.record_open() && record.wake() == Some(now) {
                 return s.wake_at(now).map(|_| ());
             }
@@ -7452,6 +8789,9 @@ impl Delivery<'_> {
         self.run(|s| {
             if s.world.here == here && s.device_holds(KnownFact::Here, here) {
                 return Ok(());
+            }
+            if !here && (s.interactive_back.is_some() || s.native_interactive.is_some()) {
+                s.presentation_force_settle_interactive()?;
             }
             let now = s.standalone_now(Moment(now));
             s.preflight_standalone_presence(here, now)?;
@@ -15778,7 +17118,7 @@ component Second
 
             // Scrub interactively to 0.5: even advancing wall clock by 10s must NOT finish while Interactive,
             // and holding a finger still (no further scrub) does not report `holds_writes` on the next tick.
-            s.move_scrub(second, 0.5).unwrap();
+            s.presentation_scrub(second, 0.5).unwrap();
             assert!(s.holds_writes(first).unwrap());
             s.set_now(11_000);
             s.round(first, true, &[], &mut |_| true).unwrap();
@@ -15800,15 +17140,15 @@ component Second
             s.round(first, true, &[spurious], &mut |_| true).unwrap();
             assert_eq!(s.slot("landed"), Ok(SlotValue::Number(0.0)), "in-place `#f` flight must not fire route `moveend=`");
 
-            // Release with commit=true: settles and fires `moveend=on_landed` ONCE!
-            s.move_release(second, true, 1.0).unwrap();
-            s.set_now(12_000);
+            // Release with commit=true: settles via 3-regime spring and fires `presentationend=on_landed` ONCE!
+            s.presentation_release(second, true, 1.0).unwrap();
+            s.set_now(13_000);
             s.round(first, true, &[], &mut |_| true).unwrap();
             assert_eq!(s.half(second), Ok(Some(Half::Entered)));
-            assert_eq!(s.slot("landed"), Ok(SlotValue::Number(1.0)), "`moveend=` must fire exactly once on committed settle");
+            assert_eq!(s.slot("landed"), Ok(SlotValue::Number(1.0)), "`presentationend=` must fire exactly once on committed settle");
         }
 
-        // Case 2: Interactive scrub at 0.4 + release(commit=false) settles back to 0.0 WITHOUT firing `moveend=`
+        // Case 2: Interactive scrub at 0.4 + release(commit=false) settles back to 0.0 WITHOUT firing `presentationend=`
         // and keeps `first` (`under`) awake instead of putting it to sleep and blanking the screen.
         {
             let (mut s, _) = Session::open(&plan_bytes).expect("open");
@@ -15824,14 +17164,14 @@ component Second
             assert_eq!(s.write_phase(second, Phase::Entering), Ok(true));
             s.round(first, true, &[], &mut |_| true).unwrap();
 
-            s.move_scrub(second, 0.4).unwrap();
+            s.presentation_scrub(second, 0.4).unwrap();
             s.round(first, true, &[], &mut |_| true).unwrap();
             let first_iv = s.device.alive.view.of(Instance(first.instance)).unwrap().clone();
             let sleep_ops = nux_scene_driver::surface_sleep_operations(&s.plan, first_comp, &first_iv, true).unwrap();
             let expected_sleep_ops = s.translate_ops_for_page(first.instance, sleep_ops);
             assert!(!expected_sleep_ops.is_empty(), "expected non-empty sleep ops for under row");
 
-            s.move_release(second, false, 1.0).unwrap();
+            s.presentation_release(second, false, -1.0).unwrap();
             s.set_now(5_000);
             let mut cancel_ops = Vec::new();
             s.round(first, true, &[], &mut |op| {
@@ -17824,5 +19164,388 @@ component Faded
         assert_eq!(s.write_phase(faded, Phase::Idle), Ok(true));
         s.round(list, true, &[], &mut |_| true).unwrap();
         assert_eq!(s.slot("fade_landed"), Ok(SlotValue::Number(1.0)), "fade presentationend fires once on landing");
+    }
+
+    #[test]
+    fn phase2_wake_beneath_interactive_back_cancel_recatch_and_commit_with_for_shared_element_and_carry() {
+        const SRC: &str = r##"routes nav
+  list "/"
+  detail "/detail"
+
+event client started()
+
+shape Card
+  id: string
+  label: string
+
+keyframes slide_in
+  0% translate="0 40"
+  100% translate="0 0"
+
+component App
+  state picked = "b"
+  state back_commits = 0
+
+  on started
+    open_list
+
+  action open_list
+    nav = push(nav, path("list"))
+
+  action open_detail
+    nav = push(nav, path("detail"))
+
+  action go_back
+    back_commits = back_commits + 1
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "list"
+        List(go_detail=open_detail) presentation="cover"
+      if e.name == "detail"
+        Detail(item_id=picked, go_back=go_back) presentation="custom" presentation-timing="300ms -primer-spring(0.45)" swipe="back_btn"
+
+component Badge transferable
+  props
+    title: string
+  state taps = 0
+  view
+    box width=80 height=40 background-color="#33aa55"
+      text title
+
+component List
+  props
+    go_detail: action
+  state cards: Card[] = [Card(id="a", label="A"), Card(id="b", label="B")]
+  view
+    column width=390 height=844
+      for card in cards key=card.id
+        box shared-element=`card-${card.id}` width=120 height=60 background-color="#2255dd"
+          text card.label
+      Badge(title="Live") shared-element="live-badge"
+      button id="go_detail" press=go_detail
+        text "Detail"
+
+component Detail
+  props
+    item_id: string
+    go_back: action
+  view
+    column width=390 height=844
+      box shared-element=`card-${item_id}` width=320 height=200 background-color="#2255dd"
+      Badge(title="Live") shared-element="live-badge"
+      box width=120 height=40 animation="slide_in" animation-timeline="-primer-presentation"
+      button id="back_btn" press=go_back
+        text "Back"
+"##;
+        let files = [("main.pr", SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "phase2-back", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("started", 100).unwrap();
+        let list = s.presented(0).unwrap().presentation;
+        s.round(list, true, &[], &mut |_| true).unwrap();
+
+        let list_comp = s.plan.tables().stack_routes[0].component;
+        let go_detail = univ_8368_created_id(&s, &names, list, list_comp, "go_detail");
+        s.delivery().unwrap().scene_press(list, PressTarget::Created(go_detail), &[], 1_000).unwrap();
+        let detail = s.presented(1).unwrap().presentation;
+
+        // Finish entering transition so Detail rests on top with transferable Badge carried in.
+        assert_eq!(s.write_phase(detail, Phase::Entering), Ok(true));
+        let mut mount_ops = Vec::new();
+        s.round(list, true, &[], &mut |op| {
+            mount_ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        s.delivery().unwrap().row_begun(detail, 1_000).unwrap();
+        s.set_now(1_400);
+        s.round(list, true, &[], &mut |op| {
+            mount_ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        assert_eq!(s.write_phase(detail, Phase::Idle), Ok(true));
+        s.round(list, true, &[], &mut |op| {
+            mount_ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        // Verify PROP_TRANSITION_DRAG_MODE (62051) was emitted as ContentLeft (1).
+        assert!(
+            mount_ops.iter().any(|op| matches!(
+                op,
+                Operation::SetCreated {
+                    property: nux_scene_driver::PROP_TRANSITION_DRAG_MODE,
+                    value: primer_plan::property::Written::Unsigned(1),
+                    ..
+                }
+            )),
+            "expected PROP_TRANSITION_DRAG_MODE=1 (ContentLeft) on top custom swipe route"
+        );
+
+        // 1. Cancel path: Wake-Beneath interactive back leaves Record untouched.
+        assert_eq!(s.presentation_begin_interactive(detail, Gesture::Back), Ok(true));
+        assert_eq!(s.interactive_back_active(), Some(detail));
+        let mut begin_ops = Vec::new();
+        s.set_now(2_000);
+        s.round(list, true, &[], &mut |op| {
+            begin_ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        assert!(
+            begin_ops.iter().any(|op| matches!(op, Operation::Commands { .. })),
+            "interactive back must emit BeginFlights commands for dynamic shared-element + carried transferable"
+        );
+        assert!(
+            !s.interactive_back.as_ref().unwrap().active_copies.is_empty(),
+            "interactive back must populate active flight copies"
+        );
+        // Scrub to 0.4: zero Record mutation, back_commits still 0, stack still [list, detail].
+        s.presentation_scrub(detail, 0.4).unwrap();
+        s.set_now(2_050);
+        s.round(list, true, &[], &mut |_| true).unwrap();
+        assert_eq!(s.slot("back_commits"), Ok(SlotValue::Number(0.0)));
+        assert_eq!(s.stack().len(), 2);
+
+        // Release cancel (commit=false) with positive velocity toward 1.0.
+        s.presentation_release(detail, false, 2.5).unwrap();
+        s.set_now(4_000);
+        let mut cancel_ops = Vec::new();
+        s.round(list, true, &[], &mut |op| {
+            cancel_ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        assert_eq!(s.interactive_back_active(), None);
+        assert_eq!(s.slot("back_commits"), Ok(SlotValue::Number(0.0)));
+        assert_eq!(s.stack().len(), 2, "cancelled interactive back must leave stack untouched");
+        assert!(
+            cancel_ops.iter().any(|op| matches!(op, Operation::Commands { .. })),
+            "cancelled interactive back must emit EndFlights commands"
+        );
+
+        // 2. Mid-settle re-catch & reverse into high-velocity commit.
+        assert_eq!(s.presentation_begin_interactive(detail, Gesture::Back), Ok(true));
+        s.set_now(5_000);
+        s.round(list, true, &[], &mut |_| true).unwrap();
+        s.presentation_scrub(detail, 0.5).unwrap();
+        s.set_now(5_020);
+        s.round(list, true, &[], &mut |_| true).unwrap();
+        // Start settling back toward cancel (1.0)...
+        s.presentation_release(detail, false, 1.5).unwrap();
+        s.set_now(5_060);
+        s.round(list, true, &[], &mut |_| true).unwrap();
+        assert_eq!(s.interactive_back_active(), Some(detail), "still mid-settle at +40ms");
+        // ...re-grab mid-settle and reverse to commit with strong negative velocity!
+        assert_eq!(s.presentation_begin_interactive(detail, Gesture::Back), Ok(true));
+        s.presentation_scrub(detail, 0.35).unwrap();
+        s.set_now(5_080);
+        s.round(list, true, &[], &mut |_| true).unwrap();
+        s.presentation_release(detail, true, -6.0).unwrap();
+
+        let mut saw_overshoot_pres = false;
+        let mut saw_overshoot_flight = false;
+        for dt in [20i64, 50, 90, 140, 200, 350, 2000] {
+            s.set_now(5_080 + dt);
+            let mut ops = Vec::new();
+            s.round(list, true, &[], &mut |op| {
+                ops.push(op.clone());
+                true
+            })
+            .unwrap();
+            for op in &ops {
+                if let Operation::SetCreated { property, value: primer_plan::property::Written::Number(v), .. } = op {
+                    if *property == nux_scene_driver::PROP_PRESENTATION_PROGRESS && *v < 0.0 {
+                        saw_overshoot_pres = true;
+                    }
+                    if *property == 62033 && *v > 1.0 {
+                        saw_overshoot_flight = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_overshoot_pres, "high-velocity spring settle toward 0.0 must overshoot < 0.0 on PROP_PRESENTATION_PROGRESS");
+        assert!(saw_overshoot_flight, "high-velocity spring settle must overshoot > 1.0 on LiveFlight progress");
+        assert_eq!(s.interactive_back_active(), None);
+        assert_eq!(s.slot("back_commits"), Ok(SlotValue::Number(1.0)), "commit must fire swipe action exactly once");
+        assert_eq!(s.stack().len(), 1, "committed interactive back must pop Detail");
+        assert!(s.leaving.is_empty(), "already_settled interactive commit must drop Detail immediately with no second exit animation");
+        assert!(s.surface_fades.is_empty(), "already_settled interactive commit must not start a replay SurfaceFade");
+    }
+
+    #[test]
+    fn phase2_presses_only_confirm_external_queue_background_adopt_and_peer_mirroring() {
+        const SRC: &str = r##"routes nav
+  home "/"
+  confirm "/confirm"
+  detail "/detail"
+
+event client started()
+
+component App
+  state confirm_prompts = 0
+  state detail_pops = 0
+  state wakes = 0
+
+  on started
+    open_home
+
+  action open_home
+    nav = push(nav, path("home"))
+
+  action open_confirm
+    nav = push(nav, path("confirm"))
+
+  action open_detail
+    nav = push(nav, path("detail"))
+
+  action ask_confirm
+    confirm_prompts = confirm_prompts + 1
+
+  action pop_detail
+    detail_pops = detail_pops + 1
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(go_confirm=open_confirm, go_detail=open_detail) presentation="cover"
+      if e.name == "confirm"
+        ConfirmPage(on_back=ask_confirm) presentation="custom" swipe="back_btn"
+      if e.name == "detail"
+        DetailPage(on_back=pop_detail) presentation="fade" swipe="back_btn"
+
+component Home
+  props
+    go_confirm: action
+    go_detail: action
+  view
+    column width=390 height=844
+      button id="go_confirm" press=go_confirm
+        text "Confirm"
+      button id="go_detail" press=go_detail
+        text "Detail"
+
+component ConfirmPage
+  props
+    on_back: action
+  view
+    column width=390 height=844
+      button id="back_btn" press=on_back
+        text "Back"
+
+component DetailPage
+  props
+    on_back: action
+  view
+    column width=390 height=844
+      button id="back_btn" press=on_back
+        text "Back"
+"##;
+        let files = [("main.pr", SRC)];
+        let (plan, names, _scene) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "phase2-edge", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+        let (mut s, _) = Session::open(&plan_bytes).expect("open");
+        s.delivery().unwrap().start("started", 100).unwrap();
+        let home = s.presented(0).unwrap().presentation;
+        s.round(home, true, &[], &mut |_| true).unwrap();
+
+        // Attach a Duo peer display to verify peer mirroring during InteractiveBack.
+        let peer_id = s
+            .attach_peer_display(crate::peer::PeerDisplayConfig::new(Place::default()))
+            .expect("attach peer");
+        s.peer_round(peer_id, home, true, &[], &mut |_| true).unwrap();
+
+        let home_comp = s.plan.tables().stack_routes[0].component;
+        // 1. Presses-only (`ask_confirm` does NOT pop ConfirmPage): must NOT wake under or launch flights.
+        let go_confirm = univ_8368_created_id(&s, &names, home, home_comp, "go_confirm");
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_confirm), &[], 500).unwrap();
+        let confirm = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(confirm, Phase::Idle), Ok(false));
+        s.round(home, true, &[], &mut |_| true).unwrap();
+
+        assert_eq!(s.presentation_begin_interactive(confirm, Gesture::Back), Ok(true));
+        assert!(s.interactive_back.as_ref().unwrap().presses_only);
+        // Cancel does nothing.
+        s.presentation_release(confirm, false, 0.0).unwrap();
+        assert_eq!(s.slot("confirm_prompts"), Ok(SlotValue::Number(0.0)));
+        // Commit fires ask_confirm once without popping ConfirmPage.
+        assert_eq!(s.presentation_begin_interactive(confirm, Gesture::Back), Ok(true));
+        s.presentation_release(confirm, true, -2.0).unwrap();
+        assert_eq!(s.slot("confirm_prompts"), Ok(SlotValue::Number(1.0)));
+        assert_eq!(s.stack().len(), 2);
+
+        // 2. Push DetailPage (`fade` + `swipe="back_btn"`), verify peer mirroring, FIFO external event queue,
+        //    backgrounding (`presence(false)`), and `adopt` mid-scrub!
+        let go_detail = univ_8368_created_id(&s, &names, home, home_comp, "go_detail");
+        s.delivery().unwrap().closed(confirm.instance, 600).unwrap();
+        s.left(confirm).unwrap();
+        s.round(home, true, &[], &mut |_| true).unwrap();
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_detail), &[], 700).unwrap();
+        let detail = s.presented(1).unwrap().presentation;
+        assert_eq!(s.write_phase(detail, Phase::Idle), Ok(false));
+        s.round(home, true, &[], &mut |_| true).unwrap();
+        s.peer_round(peer_id, home, true, &[], &mut |_| true).unwrap();
+
+        // Begin interactive back on DetailPage -> queue an external press behind the fence!
+        assert_eq!(s.presentation_begin_interactive(detail, Gesture::Back), Ok(true));
+        s.presentation_scrub(detail, 0.5).unwrap();
+        s.set_now(800);
+        s.round(home, true, &[], &mut |_| true).unwrap();
+        let mut peer_ops = Vec::new();
+        s.peer_round(peer_id, home, true, &[], &mut |op| {
+            peer_ops.push(op.clone());
+            true
+        })
+        .unwrap();
+        assert!(
+            peer_ops.iter().any(|op| matches!(
+                op,
+                Operation::SetCreated {
+                    property: nux_scene_driver::PROP_PRESENTATION_PROGRESS,
+                    value: primer_plan::property::Written::Number(v),
+                    ..
+                } if (*v - 0.5).abs() < 1e-3
+            )),
+            "Duo peer must mirror InteractiveBack scrubbed PROP_PRESENTATION_PROGRESS"
+        );
+
+        // Deliver an external event while fenced: must be queued, NOT mutate Record yet!
+        s.delivery().unwrap().scene_press(home, PressTarget::Created(go_confirm), &[], 850).unwrap();
+        assert_eq!(s.stack().len(), 2, "external delivery must queue behind active InteractiveBack");
+
+        // App backgrounding (`presence(false)`) mid-scrub force-cancels InteractiveBack and flushes the queued event!
+        s.delivery().unwrap().presence(false, 900).unwrap();
+        assert_eq!(s.interactive_back_active(), None, "presence(false) must force-settle active InteractiveBack");
+        s.round(home, true, &[], &mut |_| true).unwrap();
+        // Verify adopt mid-scrub cleanly cancels InteractiveBack and succeeds without IncompatibleSurface!
+        s.delivery().unwrap().presence(true, 1_000).unwrap();
+        let top = s.presented(s.stack().len() - 1).unwrap().presentation;
+        assert_eq!(s.presentation_begin_interactive(top, Gesture::Back), Ok(true));
+        s.presentation_scrub(top, 0.6).unwrap();
+        s.set_now(1_050);
+        s.round(home, true, &[], &mut |_| true).unwrap();
+        let (plan2, _, _) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "phase2-edge", version: 2 },
+        )
+        .unwrap();
+        s.adopt(plan2, &[]).expect("adopt mid-scrub must cleanly force-cancel InteractiveBack and succeed");
+        assert_eq!(s.interactive_back_active(), None);
     }
 }

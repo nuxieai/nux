@@ -33,8 +33,9 @@ use nux_machine::{
 use primer_plan::{ComponentId, Plan, RegionKind, Value, property::words};
 use nux_scene_driver::{
     Fields, Operation, PressReport, PressTarget, SceneTarget, Segment, Stacked, SwipeDirection, SwipeReport, SwipeTarget,
-    Uncarried, surface_drop_operations, surface_field_heard, surface_operations, surface_press_heard,
-    surface_row_operations_with_roots, surface_script_event_heard, surface_slide_heard, surface_swipe_heard,
+    Uncarried, surface_drop_operations, surface_field_heard, surface_opacity_operations, surface_operations,
+    surface_presentation_progress_operations, surface_press_heard, surface_row_operations_with_roots,
+    surface_script_event_heard, surface_sleep_operations, surface_slide_heard, surface_swipe_heard,
 };
 
 use crate::input::{
@@ -872,6 +873,83 @@ pub(crate) fn mirror_release_keyframes_to_peers(session: &mut Session, presentat
             {
                 peer.push_ops(presentation.instance, ops, true);
             }
+        }
+        session.peers.insert(id, peer);
+    }
+}
+
+/// Mirror a live in-scene presentation frame (from an active `SurfaceFade` or
+/// Wake-Beneath `InteractiveBack`) onto every attached Duo peer display.
+pub(crate) fn mirror_presentation_frame_to_peers(
+    session: &mut Session,
+    bottom: u64,
+    row_id: u64,
+    component: ComponentId,
+    opacity: f32,
+    pres_progress: f32,
+    wake_under: Option<(u64, ComponentId)>,
+) {
+    if session.peers.is_empty() || !session.is_empty_surface() {
+        return;
+    }
+    let ids: Vec<DisplayId> = session.peers.keys().copied().collect();
+    for id in ids {
+        let Some(mut peer) = session.peers.remove(&id) else { continue };
+        let mut ops = Vec::new();
+        if let Some((under_id, under_comp)) = wake_under
+            && let Some(under_iv) = peer.view.of(Instance(under_id))
+            && let Ok(wakes) = surface_sleep_operations(&session.plan, under_comp, under_iv, false)
+        {
+            ops.extend(wakes);
+        }
+        if let Some(row_iv) = peer.view.of(Instance(row_id)) {
+            if let Ok(opacity_ops) = surface_opacity_operations(&session.plan, component, row_iv, opacity.clamp(0.0, 1.0)) {
+                ops.extend(opacity_ops);
+            }
+            ops.extend(surface_presentation_progress_operations(&session.plan, component, row_iv, pres_progress));
+        }
+        if !ops.is_empty() {
+            peer.push_ops(bottom, ops, true);
+        }
+        session.peers.insert(id, peer);
+    }
+}
+
+/// Mirror the end/cancellation of an in-scene presentation (`SurfaceFade` or
+/// `InteractiveBack`) onto every attached Duo peer display, restoring resting
+/// opacity/progress and re-sleeping a covered `under` row when appropriate.
+pub(crate) fn mirror_presentation_end_to_peers(
+    session: &mut Session,
+    bottom: u64,
+    row_id: u64,
+    component: ComponentId,
+    restore_opacity: bool,
+    sleep_under: Option<(u64, ComponentId)>,
+) {
+    if session.peers.is_empty() || !session.is_empty_surface() {
+        return;
+    }
+    let ids: Vec<DisplayId> = session.peers.keys().copied().collect();
+    for id in ids {
+        let Some(mut peer) = session.peers.remove(&id) else { continue };
+        let mut ops = Vec::new();
+        if restore_opacity
+            && let Some(row_iv) = peer.view.of(Instance(row_id))
+        {
+            if let Ok(restored) = surface_opacity_operations(&session.plan, component, row_iv, 1.0) {
+                ops.extend(restored);
+            }
+            ops.extend(surface_presentation_progress_operations(&session.plan, component, row_iv, 1.0));
+        }
+        if let Some((under_id, under_comp)) = sleep_under
+            && let Some(under_iv) = peer.view.of(Instance(under_id))
+            && under_iv.asleep
+            && let Ok(sleeps) = surface_sleep_operations(&session.plan, under_comp, under_iv, true)
+        {
+            ops.extend(sleeps);
+        }
+        if !ops.is_empty() {
+            peer.push_ops(bottom, ops, true);
         }
         session.peers.insert(id, peer);
     }
