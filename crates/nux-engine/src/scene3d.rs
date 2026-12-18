@@ -6464,19 +6464,29 @@ impl Scene3dTable {
         let (procedural_mesh_bytes, active_instance_bytes, sample_count) = {
             let reg = self.registry.borrow();
             let w = world_rc.borrow();
+            let use_contact = w.shadow_mode == Scene3dShadowMode::Contact;
+            let use_dir = w.shadow_mode == Scene3dShadowMode::Directional;
+            let msaa_target_bytes = estimate_scene3d_target_bytes_with_samples(
+                pixel_w,
+                pixel_h,
+                use_dir,
+                4,
+            );
+            let mut msaa_feasible = self.gpu.select_sample_count(
+                factory,
+                pixel_w,
+                pixel_h,
+                use_dir,
+                0,
+            ) >= 4;
+            let msaa_non_target_budget =
+                MAX_SCENE3D_AGGREGATE_GPU_BYTES.saturating_sub(msaa_target_bytes);
+
             let mut proc_mesh_seen = vec![false; w.meshes.len()];
             let mut procedural_mesh_bytes: u64 = 0;
             let mut estimated_deform_bytes: u64 = 0;
             let mut estimated_draws: u64 = 0;
-            let use_contact = w.shadow_mode == Scene3dShadowMode::Contact;
-            let use_dir = w.shadow_mode == Scene3dShadowMode::Directional;
-            let max_mat_ubo: u64 = w
-                .materials
-                .iter()
-                .filter(|m| m.alive)
-                .map(|m| m.ubo_bytes.len() as u64)
-                .max()
-                .unwrap_or(0);
+            let mut draw_budget_left: usize = MAX_SCENE3D_DRAWS_PER_FRAME;
             for i in 0..w.alive.len() {
                 if !w.alive[i] || !w.visible[i] {
                     continue;
@@ -6493,18 +6503,32 @@ impl Scene3dTable {
                                     .saturating_add(m.vertex_bytes.len() as u64)
                                     .saturating_add(m.index_bytes.len() as u64);
                             }
-                            estimated_draws = estimated_draws
-                                .saturating_add(if use_contact && w.cast_shadow[i] { 2 } else { 1 });
+                            if msaa_feasible && draw_budget_left > 0 {
+                                let d = if use_contact && w.cast_shadow[i] { 2 } else { 1 };
+                                let take = d.min(draw_budget_left);
+                                draw_budget_left -= take;
+                                estimated_draws = estimated_draws.saturating_add(take as u64);
+                            }
                         }
                     }
                     EntityGeometrySource::Model { asset_id, .. } => {
-                        if let Some(asset) = reg.models_by_id.get(&asset_id) {
-                            let draw_cnt = asset.baked.draws.len() as u64;
-                            estimated_draws = estimated_draws.saturating_add(draw_cnt).saturating_add(
-                                u64::from(use_contact && w.cast_shadow[i] && draw_cnt > 0),
+                        if msaa_feasible
+                            && draw_budget_left > 0
+                            && let Some(asset) = reg.models_by_id.get(&asset_id)
+                        {
+                            let prim_draws = asset.baked.draws.len().min(draw_budget_left);
+                            draw_budget_left = draw_budget_left.saturating_sub(prim_draws);
+                            let cs_draw = usize::from(
+                                use_contact
+                                    && w.cast_shadow[i]
+                                    && prim_draws > 0
+                                    && draw_budget_left > 0,
                             );
+                            draw_budget_left = draw_budget_left.saturating_sub(cs_draw);
+                            estimated_draws =
+                                estimated_draws.saturating_add((prim_draws + cs_draw) as u64);
                             if w.anim_state[i].is_some() {
-                                for draw in &asset.baked.draws {
+                                for draw in asset.baked.draws.iter().take(prim_draws) {
                                     let Some(bm) = asset.baked.meshes.get(draw.mesh_index) else {
                                         continue;
                                     };
@@ -6517,11 +6541,19 @@ impl Scene3dTable {
                                         continue;
                                     };
                                     if draw.skin.is_some() || !prim.morph_targets.is_empty() {
-                                        let vcount = prim.positions.len().min(MAX_BAKED_VERTICES) as u64;
+                                        let vcount =
+                                            prim.positions.len().min(MAX_BAKED_VERTICES) as u64;
                                         estimated_deform_bytes = estimated_deform_bytes
-                                            .saturating_add(
-                                                vcount.saturating_mul(PbrVertex::STRIDE_BYTES as u64),
-                                            );
+                                            .saturating_add(vcount.saturating_mul(
+                                                PbrVertex::STRIDE_BYTES as u64,
+                                            ));
+                                        if procedural_mesh_bytes
+                                            .saturating_add(estimated_deform_bytes)
+                                            > msaa_non_target_budget
+                                        {
+                                            msaa_feasible = false;
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -6538,12 +6570,6 @@ impl Scene3dTable {
                 let b_inst_bytes =
                     (b.active_count as u64).saturating_mul(u64::from(SCENE3D_INSTANCE_STRIDE));
                 active_instance_bytes = active_instance_bytes.saturating_add(b_inst_bytes);
-                let mat_may_be_transparent = b
-                    .material
-                    .filter(|&m| w.material_renderable(m))
-                    .is_some_and(|m| {
-                        resolve_material_flags(&w, Some(m.slot as usize), 0, false, 0.5).0 >= 2
-                    });
                 let mut batch_draw_cnt: u64 = 0;
                 let mut transparent_prim_cnt: u64 = 0;
                 match b.source {
@@ -6558,13 +6584,45 @@ impl Scene3dTable {
                                     .saturating_add(m.vertex_bytes.len() as u64)
                                     .saturating_add(m.index_bytes.len() as u64);
                             }
-                            batch_draw_cnt = 1;
-                            transparent_prim_cnt = u64::from(mat_may_be_transparent);
+                            if msaa_feasible && draw_budget_left > 0 {
+                                batch_draw_cnt = 1;
+                                let mat_may_be_transparent = b
+                                    .material
+                                    .filter(|&m| w.material_renderable(m))
+                                    .is_some_and(|m| {
+                                        resolve_material_flags(
+                                            &w,
+                                            Some(m.slot as usize),
+                                            0,
+                                            false,
+                                            0.5,
+                                        )
+                                        .0 >= 2
+                                    });
+                                transparent_prim_cnt = u64::from(mat_may_be_transparent);
+                            }
                         }
                     }
                     EntityGeometrySource::Model { asset_id, .. } => {
-                        if let Some(asset) = reg.models_by_id.get(&asset_id) {
-                            batch_draw_cnt = asset.baked.draws.len() as u64;
+                        if msaa_feasible
+                            && draw_budget_left > 0
+                            && let Some(asset) = reg.models_by_id.get(&asset_id)
+                        {
+                            let capped_prims = asset.baked.draws.len().min(draw_budget_left);
+                            batch_draw_cnt = capped_prims as u64;
+                            let mat_may_be_transparent = b
+                                .material
+                                .filter(|&m| w.material_renderable(m))
+                                .is_some_and(|m| {
+                                    resolve_material_flags(
+                                        &w,
+                                        Some(m.slot as usize),
+                                        0,
+                                        false,
+                                        0.5,
+                                    )
+                                    .0 >= 2
+                                });
                             transparent_prim_cnt = if mat_may_be_transparent {
                                 batch_draw_cnt
                             } else {
@@ -6572,59 +6630,76 @@ impl Scene3dTable {
                                     .baked
                                     .draws
                                     .iter()
+                                    .take(capped_prims)
                                     .filter(|d| d.alpha_mode >= 2)
                                     .count() as u64
                             };
                         }
                     }
                 }
-                if batch_draw_cnt > 0 {
+                if msaa_feasible && batch_draw_cnt > 0 {
                     let opaque_prim_cnt = batch_draw_cnt.saturating_sub(transparent_prim_cnt);
-                    // Reserve per-primitive sorted/split instance streams (each transparent
-                    // primitive builds its own sorted stream; opaque primitives share at most
-                    // one mixed-handedness split stream) plus optional contact-shadow quads.
                     let extra_streams = transparent_prim_cnt
                         .saturating_add(u64::from(opaque_prim_cnt > 0))
                         .saturating_add(u64::from(use_contact && b.cast_shadow));
                     extra_batch_instance_bytes = extra_batch_instance_bytes
                         .saturating_add(extra_streams.saturating_mul(b_inst_bytes));
-                    // Transparent primitives can emit up to 1 subdraw per instance when
-                    // interleaved or alternating winding; opaque primitives split at most 2x.
                     let worst_subdraws = transparent_prim_cnt
                         .saturating_mul(b.active_count as u64)
                         .saturating_add(opaque_prim_cnt.saturating_mul(2))
                         .saturating_add(u64::from(use_contact && b.cast_shadow));
-                    estimated_draws = estimated_draws.saturating_add(worst_subdraws);
+                    let take = worst_subdraws.min(draw_budget_left as u64) as usize;
+                    draw_budget_left = draw_budget_left.saturating_sub(take);
+                    estimated_draws = estimated_draws.saturating_add(take as u64);
+                    if procedural_mesh_bytes
+                        .saturating_add(active_instance_bytes)
+                        .saturating_add(extra_batch_instance_bytes)
+                        .saturating_add(estimated_deform_bytes)
+                        > msaa_non_target_budget
+                    {
+                        msaa_feasible = false;
+                    }
                 }
             }
-            let per_draw_ubo_upper = (SCENE3D_UBO_BYTE_SIZE as u64)
-                .saturating_add(if use_dir {
-                    SCENE3D_SHADOW_UBO_BYTE_SIZE as u64
+            let sample_count = if msaa_feasible {
+                let max_mat_ubo: u64 = w
+                    .materials
+                    .iter()
+                    .filter(|m| m.alive)
+                    .map(|m| m.ubo_bytes.len() as u64)
+                    .max()
+                    .unwrap_or(0);
+                let per_draw_ubo_upper = (SCENE3D_UBO_BYTE_SIZE as u64)
+                    .saturating_add(if use_dir {
+                        SCENE3D_SHADOW_UBO_BYTE_SIZE as u64
+                    } else {
+                        0
+                    })
+                    .saturating_add(max_mat_ubo);
+                let estimated_ubo_bytes = estimated_draws
+                    .min(MAX_SCENE3D_DRAWS_PER_FRAME as u64)
+                    .saturating_mul(per_draw_ubo_upper);
+                let estimated_contact_quad = if use_contact {
+                    contact_shadow_quad_bytes_est
                 } else {
                     0
-                })
-                .saturating_add(max_mat_ubo);
-            let estimated_ubo_bytes = estimated_draws
-                .min(MAX_SCENE3D_DRAWS_PER_FRAME as u64)
-                .saturating_mul(per_draw_ubo_upper);
-            let estimated_contact_quad = if use_contact {
-                contact_shadow_quad_bytes_est
+                };
+                let reserved_bytes = procedural_mesh_bytes
+                    .saturating_add(active_instance_bytes)
+                    .saturating_add(extra_batch_instance_bytes)
+                    .saturating_add(estimated_deform_bytes)
+                    .saturating_add(estimated_ubo_bytes)
+                    .saturating_add(estimated_contact_quad);
+                self.gpu.select_sample_count(
+                    factory,
+                    pixel_w,
+                    pixel_h,
+                    use_dir,
+                    reserved_bytes,
+                )
             } else {
-                0
+                1
             };
-            let reserved_bytes = procedural_mesh_bytes
-                .saturating_add(active_instance_bytes)
-                .saturating_add(extra_batch_instance_bytes)
-                .saturating_add(estimated_deform_bytes)
-                .saturating_add(estimated_ubo_bytes)
-                .saturating_add(estimated_contact_quad);
-            let sample_count = self.gpu.select_sample_count(
-                factory,
-                pixel_w,
-                pixel_h,
-                use_dir,
-                reserved_bytes,
-            );
             let mut mat_ids: Vec<u32> = Vec::new();
             let mut mat_specs: Vec<(
                 u32,
