@@ -36,8 +36,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use core::fmt::{self, Write as _};
 
 use primer_plan::{
-    AnsweredBy, Builtin, Detent, Instr, IslandRow, Mode, On, Place, Plan, Provides, RowId,
-    SceneAsset, Schedule, Swipe, Tables, TypeId, TypeKind, decode_plan,
+    AnsweredBy, Builtin, Detent, FollowRef, Instr, IslandRow, Mode, On, Place, Plan, Presentation,
+    Provides, RowId, SceneAsset, Schedule, Swipe, SwipeMode, Tables, TimingCurve, TimingHalf,
+    TypeId, TypeKind, decode_plan,
 };
 
 use crate::emit_css::{CssEmitter, packaged_font_family};
@@ -501,7 +502,11 @@ pub fn compile_plan_with_options_app(
 /// execute faithfully in AOT DOM fail closed with [`WebDomError::Unsupported`]
 /// so the publish pipeline can emit a Phase 1 Slim WASM fallback descriptor.
 fn validate_supported_dom_subset(tables: &Tables, app_profile: bool) -> Result<(), WebDomError> {
-    if !tables.follows.is_empty() {
+    if tables
+        .follows
+        .iter()
+        .any(|f| !matches!(f.source, FollowRef::Presentation))
+    {
         return Err(WebDomError::Unsupported(
             "follow animations (scroll/drag animation-timeline) are not supported in AOT web DOM"
                 .to_owned(),
@@ -543,12 +548,6 @@ fn validate_supported_dom_subset(tables: &Tables, app_profile: bool) -> Result<(
                 "builtin function #{num} is not supported in AOT web DOM"
             )));
         }
-    }
-
-    if tables.stack_routes.iter().any(|route| route.presentationend.is_some()) {
-        return Err(WebDomError::Unsupported(
-            "route moveend callbacks are not supported in AOT web DOM".to_owned(),
-        ));
     }
 
     if !tables.faces.is_empty() {
@@ -1069,6 +1068,31 @@ fn emit_route_tables(tables: &Tables, out: &mut String) {
             Swipe::None => "\"none\"".to_owned(),
             Swipe::Control { id, .. } => js_string(tables.string(id).unwrap_or("")),
         };
+        let swipe_mode_prop = match sr.swipe {
+            Swipe::Control { mode, .. }
+                if matches!(sr.presentation, Presentation::Custom | Presentation::Fade) =>
+            {
+                let mode_str = match mode {
+                    SwipeMode::ContentLeft => "content-left",
+                    SwipeMode::EdgeLeft => "edge-left",
+                    SwipeMode::Down => "down",
+                };
+                format!(", swipeMode: {}", js_string(mode_str))
+            }
+            _ => String::new(),
+        };
+        let timing_prop = match sr.timing {
+            Some(pt) => format!(
+                ", timing: {{ enter: {}, exit: {} }}",
+                emit_timing_half_js(pt.enter),
+                emit_timing_half_js(pt.exit),
+            ),
+            None => String::new(),
+        };
+        let pres_end_prop = match sr.presentationend {
+            Some(act) => format!(", presentationEnd: {}", act.index()),
+            None => String::new(),
+        };
         let mut detents: Vec<String> = Vec::new();
         for did in sr.detents.iter() {
             if let Some(drow) = tables.detents.get(did.index()) {
@@ -1085,7 +1109,7 @@ fn emit_route_tables(tables: &Tables, out: &mut String) {
         let surface = sr.surface.name();
         let _ = writeln!(
             out,
-            "  {{ name: {}, path: {}, surface: {}, presentation: {}, parent: {parent}, fills: [{}], swipe: {swipe}, detents: [{}] }},",
+            "  {{ name: {}, path: {}, surface: {}, presentation: {}, parent: {parent}, fills: [{}], swipe: {swipe}{swipe_mode_prop}, detents: [{}]{timing_prop}{pres_end_prop} }},",
             js_string(name),
             js_string(path),
             js_string(surface),
@@ -1095,6 +1119,29 @@ fn emit_route_tables(tables: &Tables, out: &mut String) {
         );
     }
     out.push_str("];\n\n");
+}
+
+fn emit_timing_half_js(half: TimingHalf) -> String {
+    let curve_js = match half.curve {
+        TimingCurve::CubicBezier([x1, y1, x2, y2]) => format!(
+            "{{ kind: \"cubic-bezier\", values: [{}, {}, {}, {}] }}",
+            js_number(f64::from(x1)),
+            js_number(f64::from(y1)),
+            js_number(f64::from(x2)),
+            js_number(f64::from(y2)),
+        ),
+        TimingCurve::SpringBounce { duration_ms, bounce } => format!(
+            "{{ kind: \"spring-bounce\", durationMs: {duration_ms}, bounce: {} }}",
+            js_number(f64::from(bounce)),
+        ),
+        TimingCurve::SpringPhysics { stiffness, damping, mass } => format!(
+            "{{ kind: \"spring-physics\", stiffness: {}, damping: {}, mass: {} }}",
+            js_number(f64::from(stiffness)),
+            js_number(f64::from(damping)),
+            js_number(f64::from(mass)),
+        ),
+    };
+    format!("{{ durationMs: {}, curve: {curve_js} }}", half.duration_ms)
 }
 
 fn emit_known_signals(tables: &Tables, ctx: &mut EmitCtx, out: &mut String) {
@@ -1389,7 +1436,17 @@ fn emit_root_view(tables: &Tables, ctx: &mut EmitCtx, out: &mut String) {
         }
         out.push_str("      default: return null;\n");
         out.push_str("    }\n");
-        out.push_str("  });\n\n");
+        let has_pres_end = tables
+            .stack_routes
+            .iter()
+            .any(|sr| sr.presentationend.is_some());
+        if has_pres_end {
+            out.push_str(
+                "  }, { onPresentationEnd: (_entry, route) => { if (typeof route.presentationEnd === \"number\" && actions[route.presentationEnd]) actions[route.presentationEnd](); } });\n\n",
+            );
+        } else {
+            out.push_str("  });\n\n");
+        }
     } else if !tables.routes.is_empty() {
         let h_sym = ctx.use_rt("h");
         let each_sym = ctx.use_rt("each");

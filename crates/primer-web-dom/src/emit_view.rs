@@ -2370,8 +2370,88 @@ fn build_common_props_vec(
 
     // App-profile overlays, `data-*` attributes, hatch marker, and desktop events.
     push_app_element_props(tables, idx, el_id, objects, handlers, &mut props, ctx);
+    // Presentation & motion attributes (`data-shared-element`, `-primer-exit-animation`,
+    // `animation-timeline="-primer-presentation"`).
+    push_presentation_motion_props(tables, el_id, &mut props, ctx);
 
     props
+}
+
+fn push_presentation_motion_props(
+    tables: &Tables,
+    el_id: ElementId,
+    props: &mut Vec<String>,
+    ctx: &mut EmitCtx,
+) {
+    if let Some(shared) = tables
+        .shared_elements
+        .iter()
+        .find(|row| row.target == primer_plan::SharedElementTarget::Element(el_id))
+    {
+        match shared.key {
+            primer_plan::SharedElementKey::Static(sid) => {
+                if let Some(key_str) = tables.string(sid)
+                    && !key_str.is_empty()
+                {
+                    props.push(format!("\"data-shared-element\": {}", js_string(key_str)));
+                }
+            }
+            primer_plan::SharedElementKey::Binding(bid) => {
+                if let Some(b) = tables.bindings.get(bid.index()) {
+                    let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
+                    props.push(format!(
+                        "\"data-shared-element\": () => {{ const _se = String({expr}); return _se.length > 0 ? _se : null; }}"
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some((exit_idx, exit)) = tables
+        .exit_animations
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row.element == el_id)
+    {
+        let start = exit.objects.start as usize;
+        let end = exit.objects.end().unwrap_or(exit.objects.start) as usize;
+        let mut duration_ms = 250u32;
+        if let Some(objs) = tables.exit_objects.get(start..end)
+            && let Some(anim) = objs.get(exit.definition as usize)
+        {
+            let c_start = anim.constants.start as usize;
+            let c_end = anim.constants.end().unwrap_or(anim.constants.start) as usize;
+            if let Some(consts) = tables.exit_constants.get(c_start..c_end) {
+                let fps = find_uint(consts, keys::PROP_ANIMATION_FPS).unwrap_or(60).max(1);
+                let frames = find_uint(consts, keys::PROP_ANIMATION_DURATION).unwrap_or(15);
+                let ms = u64::from(frames).saturating_mul(1000) / u64::from(fps);
+                duration_ms = ms.min(u64::from(u32::MAX)) as u32;
+            }
+        }
+        props.push(format!("\"data-pr-exit-kf\": {}", js_string(&format!("pr-kf-x{exit_idx}"))));
+        props.push(format!("\"data-pr-exit-ms\": {}", js_string(&duration_ms.to_string())));
+    }
+
+    if let Some((follow_idx, _)) = tables.follows.iter().enumerate().find(|(_, row)| {
+        if !matches!(row.source, primer_plan::FollowRef::Presentation) {
+            return false;
+        }
+        let t_start = row.targets.start as usize;
+        let t_end = row.targets.end().unwrap_or(row.targets.start) as usize;
+        tables
+            .follow_targets
+            .get(t_start..t_end)
+            .is_some_and(|targets| {
+                targets.iter().any(|t| {
+                    matches!(t.target, primer_plan::FollowRef::Made { element, .. } if element == el_id)
+                })
+            })
+    }) {
+        props.push(format!(
+            "\"data-pr-pres-kf\": {}",
+            js_string(&format!("pr-kf-f{follow_idx}"))
+        ));
+    }
 }
 
 fn emit_id_expr(idx: &ComponentIndex<'_>, raw_id: &str) -> String {
