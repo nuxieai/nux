@@ -6538,7 +6538,14 @@ impl Scene3dTable {
                 let b_inst_bytes =
                     (b.active_count as u64).saturating_mul(u64::from(SCENE3D_INSTANCE_STRIDE));
                 active_instance_bytes = active_instance_bytes.saturating_add(b_inst_bytes);
+                let mat_may_be_transparent = b
+                    .material
+                    .filter(|&m| w.material_renderable(m))
+                    .is_some_and(|m| {
+                        resolve_material_flags(&w, Some(m.slot as usize), 0, false, 0.5).0 >= 2
+                    });
                 let mut batch_draw_cnt: u64 = 0;
+                let mut transparent_prim_cnt: u64 = 0;
                 match b.source {
                     EntityGeometrySource::Empty => {}
                     EntityGeometrySource::Mesh(mh) => {
@@ -6552,27 +6559,42 @@ impl Scene3dTable {
                                     .saturating_add(m.index_bytes.len() as u64);
                             }
                             batch_draw_cnt = 1;
+                            transparent_prim_cnt = u64::from(mat_may_be_transparent);
                         }
                     }
                     EntityGeometrySource::Model { asset_id, .. } => {
                         if let Some(asset) = reg.models_by_id.get(&asset_id) {
                             batch_draw_cnt = asset.baked.draws.len() as u64;
+                            transparent_prim_cnt = if mat_may_be_transparent {
+                                batch_draw_cnt
+                            } else {
+                                asset
+                                    .baked
+                                    .draws
+                                    .iter()
+                                    .filter(|d| d.alpha_mode >= 2)
+                                    .count() as u64
+                            };
                         }
                     }
                 }
                 if batch_draw_cnt > 0 {
-                    // Reserve extra copy for potential transparent-instance sorting/splitting
-                    // and contact-shadow instanced quads.
-                    extra_batch_instance_bytes = extra_batch_instance_bytes
-                        .saturating_add(b_inst_bytes)
-                        .saturating_add(if use_contact && b.cast_shadow {
-                            b_inst_bytes
-                        } else {
-                            0
-                        });
-                    estimated_draws = estimated_draws
-                        .saturating_add(batch_draw_cnt)
+                    let opaque_prim_cnt = batch_draw_cnt.saturating_sub(transparent_prim_cnt);
+                    // Reserve per-primitive sorted/split instance streams (each transparent
+                    // primitive builds its own sorted stream; opaque primitives share at most
+                    // one mixed-handedness split stream) plus optional contact-shadow quads.
+                    let extra_streams = transparent_prim_cnt
+                        .saturating_add(u64::from(opaque_prim_cnt > 0))
                         .saturating_add(u64::from(use_contact && b.cast_shadow));
+                    extra_batch_instance_bytes = extra_batch_instance_bytes
+                        .saturating_add(extra_streams.saturating_mul(b_inst_bytes));
+                    // Transparent primitives can emit up to 1 subdraw per instance when
+                    // interleaved or alternating winding; opaque primitives split at most 2x.
+                    let worst_subdraws = transparent_prim_cnt
+                        .saturating_mul(b.active_count as u64)
+                        .saturating_add(opaque_prim_cnt.saturating_mul(2))
+                        .saturating_add(u64::from(use_contact && b.cast_shadow));
+                    estimated_draws = estimated_draws.saturating_add(worst_subdraws);
                 }
             }
             let per_draw_ubo_upper = (SCENE3D_UBO_BYTE_SIZE as u64)
