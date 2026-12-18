@@ -2267,3 +2267,168 @@ fn value_as_bool(value: BorrowedValue<'_>) -> Option<bool> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nux_render_api::shader_asset::{
+        APPLE_METAL_BINDING_MAP_TARGET, APPLE_METAL_SOURCE_TARGET, ENTRY_BINDINGS_SECTION,
+        NUX_INTERFACE_SECTION, RSTB_MAGIC, RSTB_VERSION, RstbTargetProfile,
+        SUPPLEMENTAL_REFLECTION_SECTION, VULKAN_SPIRV_BINDING_MAP_TARGET,
+        VULKAN_SPIRV_SOURCE_TARGET, WEBGL2_BINDING_MAP_TARGET, WEBGL2_FRAGMENT_FIXUP_TARGET,
+        WEBGL2_SOURCE_TARGET, WEBGL2_VERTEX_FIXUP_TARGET, WGSL_BINDING_MAP_TARGET,
+        WGSL_SOURCE_TARGET, slice_enveloped_rstb,
+    };
+    use nux_render_api::{
+        Material3dFlags, ShaderGeometryKind, ShaderHookKind, ShaderReadFlags,
+        encode_shader_interface,
+    };
+
+    fn sample_enveloped_all_targets() -> (Vec<u8>, ShaderInterface) {
+        let iface = ShaderInterface {
+            hook_kind: ShaderHookKind::Surface,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags {
+                uses_time: true,
+                ..ShaderReadFlags::default()
+            },
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: Vec::new(),
+            material_flags: Material3dFlags::default(),
+        };
+        let nxif = encode_shader_interface(&iface).unwrap();
+        let whole_module = |src: &[u8]| -> Vec<u8> {
+            let mut b = vec![1u8, 1u8]; // 1 fragment entry
+            b.extend_from_slice(&(7u16).to_le_bytes());
+            b.extend_from_slice(b"fs_main");
+            b.extend_from_slice(&(7u16).to_le_bytes());
+            b.extend_from_slice(b"fs_main");
+            b.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            b.extend_from_slice(src);
+            b
+        };
+        let per_entry = |src: &[u8]| -> Vec<u8> {
+            let mut b = vec![1u8, 1u8]; // 1 fragment entry
+            b.extend_from_slice(&(7u16).to_le_bytes());
+            b.extend_from_slice(b"fs_main");
+            b.extend_from_slice(&(4u16).to_le_bytes());
+            b.extend_from_slice(b"main");
+            b.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            b.extend_from_slice(src);
+            b
+        };
+        let wgsl_blob = whole_module(b"wgsl");
+        let glsl_blob = per_entry(b"#version 300 es\nvoid main(){}");
+        let msl_blob = whole_module(b"msl");
+        let spv_blob = whole_module(&[0x03, 0x02, 0x23, 0x07]);
+        // Canonical empty BindingMap v3 header (12 bytes).
+        let bmap: Vec<u8> = vec![3, 2, 18, 0, 0, 0, 0, 0, 9, 0, 0, 0];
+        // SHA-256 digests of `msl_blob` and `bmap` above for Metal supplemental reflection.
+        const MSL_SHA256: [u8; 32] = [
+            221, 121, 70, 81, 201, 45, 194, 137, 150, 207, 149, 208, 211, 26, 107, 140, 119, 245,
+            252, 169, 16, 218, 42, 34, 104, 243, 223, 9, 71, 219, 19, 105,
+        ];
+        const BMAP_SHA256: [u8; 32] = [
+            243, 41, 21, 53, 92, 67, 255, 85, 239, 229, 13, 156, 104, 28, 221, 155, 122, 225, 21,
+            221, 88, 173, 143, 28, 7, 238, 41, 56, 37, 214, 26, 133,
+        ];
+        let mut refl = vec![1u8]; // SUPPLEMENTAL_REFLECTION_VERSION
+        refl.extend_from_slice(&MSL_SHA256);
+        refl.extend_from_slice(&BMAP_SHA256);
+        refl.push(1); // 1 entry: fs_main
+        refl.push(1); // stage = Fragment
+        refl.extend_from_slice(&(7u16).to_le_bytes());
+        refl.extend_from_slice(b"fs_main");
+        refl.extend_from_slice(&(7u16).to_le_bytes());
+        refl.extend_from_slice(b"fs_main");
+        for wg in [1u32, 1, 1] {
+            refl.extend_from_slice(&wg.to_le_bytes());
+        }
+        refl.extend_from_slice(&[0, 0]); // 0 inputs, 0 outputs
+        refl.extend_from_slice(&0u16.to_le_bytes()); // 0 bindings
+
+        let mut entry_bindings = vec![1u8, 1u8]; // 1 fragment entry
+        entry_bindings.extend_from_slice(&(7u16).to_le_bytes());
+        entry_bindings.extend_from_slice(b"fs_main");
+        entry_bindings.push(0); // 0 bindings
+
+        let variants: &[(u8, &[u8])] = &[
+            (WGSL_SOURCE_TARGET, &wgsl_blob),
+            (WGSL_BINDING_MAP_TARGET, &bmap),
+            (WEBGL2_SOURCE_TARGET, &glsl_blob),
+            (WEBGL2_BINDING_MAP_TARGET, &bmap),
+            (WEBGL2_VERTEX_FIXUP_TARGET, b"\x01\x00\x00"),
+            (WEBGL2_FRAGMENT_FIXUP_TARGET, b"\x01\x00\x00"),
+            (APPLE_METAL_SOURCE_TARGET, &msl_blob),
+            (APPLE_METAL_BINDING_MAP_TARGET, &bmap),
+            (VULKAN_SPIRV_SOURCE_TARGET, &spv_blob),
+            (VULKAN_SPIRV_BINDING_MAP_TARGET, &bmap),
+        ];
+        let sections: &[(u8, &[u8])] = &[
+            (ENTRY_BINDINGS_SECTION, &entry_bindings),
+            (SUPPLEMENTAL_REFLECTION_SECTION, &refl),
+            (NUX_INTERFACE_SECTION, &nxif),
+        ];
+
+        let mut out = vec![0u8];
+        out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+        out.push(variants.len() as u8);
+        out.push(sections.len() as u8);
+        let mut offset = 0u32;
+        for &(target, blob) in variants {
+            out.push(target);
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            offset += blob.len() as u32;
+        }
+        for &(tag, payload) in sections {
+            out.push(tag);
+            out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        for &(_, blob) in variants {
+            out.extend_from_slice(blob);
+        }
+        (out, iface)
+    }
+
+    #[test]
+    fn shader_table_registers_sliced_platform_envelopes() {
+        let (full, expected_iface) = sample_enveloped_all_targets();
+        let apple = slice_enveloped_rstb(&full, RstbTargetProfile::AppleMetal).unwrap();
+        let android = slice_enveloped_rstb(&full, RstbTargetProfile::AndroidVulkan).unwrap();
+        let web = slice_enveloped_rstb(&full, RstbTargetProfile::Web).unwrap();
+
+        let mut table = ShaderTable::new();
+        assert_eq!(
+            table
+                .register_shader_asset(1, "fx/apple.wgsl", apple.clone())
+                .unwrap(),
+            expected_iface
+        );
+        assert!(table.asset_matches(1, "fx/apple.wgsl", &apple, None));
+        assert!(!table.asset_matches(1, "fx/apple.wgsl", &full, None));
+
+        assert_eq!(
+            table
+                .register_shader_asset(2, "fx/android.wgsl", android.clone())
+                .unwrap(),
+            expected_iface
+        );
+        assert!(table.asset_matches(2, "fx/android.wgsl", &android, None));
+
+        assert_eq!(
+            table
+                .register_shader_asset(3, "fx/web.wgsl", web.clone())
+                .unwrap(),
+            expected_iface
+        );
+        assert!(table.asset_matches(3, "fx/web.wgsl", &web, None));
+
+        // Truncated or malformed sliced envelopes fail closed.
+        assert!(table.register_shader_asset(4, "fx/bad.wgsl", apple[..10].to_vec()).is_err());
+    }
+}

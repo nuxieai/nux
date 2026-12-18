@@ -993,3 +993,139 @@ component Home
     assert_eq!(err.path, poster_path);
     assert!(err.error.contains("not a valid PNG, JPEG, or WebP"), "{}", err.error);
 }
+
+#[test]
+fn publication_for_target_slices_shaders_and_records_manifest_shader_targets() {
+    use primer_folder::{RstbTargetProfile, publication_for_target};
+
+    let source = "\
+use shader from \"nux/graphics\"
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      shader \"shaders/aurora.wgsl\" width=320 height=200
+";
+    let wgsl = r#"
+struct Inputs {
+    /// default=1.0
+    speed: f32,
+}
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let t = nux.time * input.speed;
+    let v = 0.5 + 0.5 * sin(in.uv.x * 6.28 + t + nux_noise2d(in.uv * 4.0));
+    return vec4<f32>(v, in.uv.y, 1.0 - v, 1.0);
+}
+"#;
+    let files = [("main.pr", source), ("shaders/aurora.wgsl", wgsl)];
+    let assets = [Asset { path: "shaders/aurora.wgsl", kind: AssetKind::Shader, bytes: wgsl.len() as u64 }];
+    let built = match compile(&Folder { root: "main", header: HEADER, files: &files, assets: &assets, drawings: &[] }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("{}", refused.text(&files)),
+    };
+    let read = |path: &str| match path {
+        "shaders/aurora.wgsl" => Ok(wgsl.as_bytes().to_vec()),
+        other => Err(format!("missing {other}")),
+    };
+
+    let default_pub = publication(&built, read).unwrap();
+    let all_pub = publication_for_target(&built, RstbTargetProfile::All, read).unwrap();
+    assert_eq!(all_pub, default_pub, "publication() must match publication_for_target(All)");
+
+    let apple_pub = publication_for_target(&built, RstbTargetProfile::AppleMetal, read).unwrap();
+    let android_pub = publication_for_target(&built, RstbTargetProfile::AndroidVulkan, read).unwrap();
+    let web_pub = publication_for_target(&built, RstbTargetProfile::Web, read).unwrap();
+
+    // Plan bytes stay identical across target profiles.
+    assert_eq!(apple_pub.plan, all_pub.plan);
+    assert_eq!(android_pub.plan, all_pub.plan);
+    assert_eq!(web_pub.plan, all_pub.plan);
+
+    let all_shader = &all_pub.drawn[0].file;
+    let apple_shader = &apple_pub.drawn[0].file;
+    let android_shader = &android_pub.drawn[0].file;
+    let web_shader = &web_pub.drawn[0].file;
+
+    // Sliced outputs match direct slice_enveloped_rstb byte-for-byte.
+    assert_eq!(
+        apple_shader.bytes,
+        scripted_resource_compiler::slice_enveloped_rstb(&all_shader.bytes, RstbTargetProfile::AppleMetal).unwrap()
+    );
+    assert_eq!(
+        android_shader.bytes,
+        scripted_resource_compiler::slice_enveloped_rstb(&all_shader.bytes, RstbTargetProfile::AndroidVulkan).unwrap()
+    );
+    assert_eq!(
+        web_shader.bytes,
+        scripted_resource_compiler::slice_enveloped_rstb(&all_shader.bytes, RstbTargetProfile::Web).unwrap()
+    );
+
+    // Distinct digests & substantial size reduction for native slices.
+    assert_ne!(apple_shader.sha256, all_shader.sha256);
+    assert_ne!(android_shader.sha256, all_shader.sha256);
+    assert_ne!(web_shader.sha256, all_shader.sha256);
+    assert!(apple_shader.bytes.len() * 2 < all_shader.bytes.len());
+    assert!(android_shader.bytes.len() * 2 < all_shader.bytes.len());
+    assert!(web_shader.bytes.len() < all_shader.bytes.len());
+
+    // `bundle_manifest_v2` automatically derives `compiler.shaderTargets` and
+    // `capabilities.hasNativeShaders` from the publication's retained target profile.
+    assert_eq!(default_pub.shader_target(), RstbTargetProfile::All);
+    assert_eq!(apple_pub.shader_target(), RstbTargetProfile::AppleMetal);
+    assert_eq!(android_pub.shader_target(), RstbTargetProfile::AndroidVulkan);
+    assert_eq!(web_pub.shader_target(), RstbTargetProfile::Web);
+
+    let opts = primer_folder::BundleManifestOptions {
+        bundle_id: Some("com.acme.sliced"),
+        version: Some(1),
+        mode: "standalone",
+        created_at: "2026-12-18T00:00:00Z",
+        expires_at: None,
+        compiler_version: "0.12.0",
+        compiler_commit: None,
+        web_dom: &[],
+    };
+    let key = |role: Role, file: &Stored| match role {
+        Role::Plan => "plan.bin".to_owned(),
+        Role::Drawn => format!("sha256/{}", file.sha256),
+    };
+    let m_all = all_pub.bundle_manifest_v2(&built, key, &opts);
+    let m_default = default_pub.bundle_manifest_v2(&built, key, &opts);
+    assert_eq!(m_all, m_default);
+    assert!(m_all.contains("\"shaderTargets\":[\"wgsl\",\"glsl\",\"metal\",\"spirv\"]"), "{m_all}");
+    assert!(m_all.contains("\"hasNativeShaders\":true"), "{m_all}");
+
+    let m_apple = apple_pub.bundle_manifest_v2(&built, key, &opts);
+    assert!(m_apple.contains("\"shaderTargets\":[\"metal\"]"), "{m_apple}");
+    assert!(m_apple.contains("\"hasNativeShaders\":true"), "{m_apple}");
+    assert!(m_apple.contains(&apple_shader.sha256), "{m_apple}");
+
+    let m_android = android_pub.bundle_manifest_v2(&built, key, &opts);
+    assert!(m_android.contains("\"shaderTargets\":[\"spirv\"]"), "{m_android}");
+    assert!(m_android.contains("\"hasNativeShaders\":true"), "{m_android}");
+    assert!(m_android.contains(&android_shader.sha256), "{m_android}");
+
+    let m_web = web_pub.bundle_manifest_v2(&built, key, &opts);
+    assert!(m_web.contains("\"shaderTargets\":[\"wgsl\",\"glsl\"]"), "{m_web}");
+    assert!(m_web.contains("\"hasNativeShaders\":false"), "{m_web}");
+    assert!(m_web.contains(&web_shader.sha256), "{m_web}");
+
+    // Invalid WGSL is still refused regardless of target profile.
+    assert!(publication_for_target(&built, RstbTargetProfile::AppleMetal, |_| Ok(b"broken wgsl".to_vec())).is_err());
+}

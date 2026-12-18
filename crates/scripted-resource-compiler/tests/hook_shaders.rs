@@ -1360,3 +1360,133 @@ fn multipass_per_pass_feedback_rejects_invalid_targets_and_collisions() {
         assert!(res.is_err(), "case '{label}' should be rejected");
     }
 }
+
+#[test]
+fn per_platform_rstb_slicing_shrinks_real_hook_and_raw_shaders_and_preserves_nxif() {
+    use scripted_resource_compiler::{
+        RstbTargetProfile, assemble_wgsl_publish_shader_artifact, slice_enveloped_rstb, slice_rstb,
+    };
+
+    let aurora_hook = r#"
+struct Inputs {
+    /// default=1.2 range=0.1..4.0
+    speed: f32,
+    /// color default=#6366f1
+    primary: vec4<f32>,
+    /// color default=#ec4899
+    accent: vec4<f32>,
+}
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let t = nux.time * input.speed;
+    let wave = 0.5 + 0.5 * sin(in.uv.x * 6.28318 + t + nux_fbm2d(in.uv * 4.0 + vec2<f32>(t * 0.2, 0.0)));
+    let col = mix(input.primary.rgb, input.accent.rgb, wave);
+    return vec4<f32>(col, 1.0);
+}
+"#;
+    let published = assemble_hook_wgsl_publish_artifact(
+        aurora_hook,
+        ShaderHookKind::Surface,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("aurora hook shader must compile");
+
+    let mut enveloped = Vec::with_capacity(1 + published.rstb.len());
+    enveloped.push(0);
+    enveloped.extend_from_slice(&published.rstb);
+
+    let all = slice_enveloped_rstb(&enveloped, RstbTargetProfile::All).unwrap();
+    assert_eq!(all, enveloped, "All profile must preserve canonical enveloped bytes");
+
+    let apple = slice_enveloped_rstb(&enveloped, RstbTargetProfile::AppleMetal).unwrap();
+    let android = slice_enveloped_rstb(&enveloped, RstbTargetProfile::AndroidVulkan).unwrap();
+    let web = slice_enveloped_rstb(&enveloped, RstbTargetProfile::Web).unwrap();
+
+    // Verify exact target sets per profile.
+    assert_eq!(rstb_variant_targets(&apple[1..]), vec![2, 10]);
+    assert_eq!(rstb_variant_targets(&android[1..]), vec![5, 13]);
+    assert_eq!(rstb_variant_targets(&web[1..]), vec![0, 16, 1, 11, 14, 15]);
+
+    // Canonical WGSL validator accepts the 6-target Web slice and rejects tampered Web slices.
+    validate_wgsl_shader_rstb(&web[1..]).expect("canonical hook Web slice must validate");
+    let mut tampered_web = web[1..].to_vec();
+    let last = tampered_web.len() - 1;
+    tampered_web[last] ^= 0xff;
+    assert!(
+        validate_wgsl_shader_rstb(&tampered_web).is_err(),
+        "tampered hook Web slice must be rejected"
+    );
+
+    // Verify NXIF reflection survives every platform slice losslessly.
+    for (label, sliced) in [("apple", &apple), ("android", &android), ("web", &web)] {
+        assert_eq!(sliced[0], 0, "{label} must keep unsigned envelope prefix");
+        let iface = extract_shader_interface_from_rstb(&sliced[1..])
+            .unwrap_or_else(|| panic!("{label} slice missing decodable NXIF"));
+        assert_eq!(iface, published.interface, "{label} NXIF must match original");
+    }
+
+    // Real hook shaders should shrink substantially when sliced to single native backends.
+    assert!(
+        apple.len() * 2 < enveloped.len(),
+        "expected AppleMetal slice ({}) to be < 50% of full ({})",
+        apple.len(),
+        enveloped.len()
+    );
+    assert!(
+        android.len() * 2 < enveloped.len(),
+        "expected AndroidVulkan slice ({}) to be < 50% of full ({})",
+        android.len(),
+        enveloped.len()
+    );
+    assert!(
+        web.len() < enveloped.len(),
+        "expected Web slice ({}) to be smaller than full ({})",
+        web.len(),
+        enveloped.len()
+    );
+
+    // Raw canvas shader (no NXIF) slices cleanly across all profiles too.
+    let raw_wgsl = include_str!("../fixtures/ubo_triangle.wgsl");
+    let raw_rstb = assemble_wgsl_publish_shader_artifact(raw_wgsl).unwrap();
+    let raw_apple = slice_rstb(&raw_rstb, RstbTargetProfile::AppleMetal).unwrap();
+    let raw_android = slice_rstb(&raw_rstb, RstbTargetProfile::AndroidVulkan).unwrap();
+    let raw_web = slice_rstb(&raw_rstb, RstbTargetProfile::Web).unwrap();
+    assert_eq!(rstb_variant_targets(&raw_apple), vec![2, 10]);
+    assert_eq!(rstb_variant_targets(&raw_android), vec![5, 13]);
+    assert_eq!(rstb_variant_targets(&raw_web), vec![0, 16, 1, 11, 14, 15]);
+    assert!(extract_shader_interface_from_rstb(&raw_apple).is_none());
+    validate_wgsl_shader_rstb(&raw_web).expect("canonical raw Web slice must validate");
+    let mut tampered_raw_web = raw_web.clone();
+    let last = tampered_raw_web.len() - 1;
+    tampered_raw_web[last] ^= 0xff;
+    assert!(
+        validate_wgsl_shader_rstb(&tampered_raw_web).is_err(),
+        "tampered raw Web slice must be rejected"
+    );
+
+    // Fail-closed checks: signed envelope, truncated, missing required target.
+    let mut signed = vec![0x80];
+    signed.extend(std::iter::repeat_n(0x55, 64));
+    signed.extend_from_slice(&published.rstb);
+    assert!(slice_enveloped_rstb(&signed, RstbTargetProfile::AppleMetal).is_err());
+    assert!(slice_enveloped_rstb(&apple, RstbTargetProfile::AndroidVulkan).is_err());
+    assert!(slice_enveloped_rstb(&enveloped[..12], RstbTargetProfile::Web).is_err());
+
+    // Appending a >1 MiB comment produces an oversized WGSL module that fails at compile time
+    // across all assembly entry points (matching Metal's 1 MiB module limit).
+    let mut padded_hook = String::from(aurora_hook);
+    padded_hook.push_str("\n// ");
+    padded_hook.push_str(&"a".repeat(1024 * 1024 + 64));
+    padded_hook.push('\n');
+    let err = assemble_hook_wgsl_publish_artifact(
+        &padded_hook,
+        ShaderHookKind::Surface,
+        ShaderGeometryKind::Quad,
+    )
+    .expect_err("hook shader exceeding 1 MiB WGSL module limit must be rejected at compile time");
+    assert!(
+        err.to_string().contains("1048576"),
+        "expected module size diagnostic, got: {err}"
+    );
+}

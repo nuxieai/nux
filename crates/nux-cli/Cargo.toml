@@ -43,7 +43,7 @@ local_if_nux_libraries = true
 inputs = [{ position = 0 }]
 
 [package.metadata.bazel.run.bin.nux.commands.build]
-options = { "--json" = 0, "--root" = 1, "--experience" = 1, "--standalone" = 0, "--platform" = 1, "--format" = 1, "--bundle-id" = 1, "--version" = 1, "--created-at" = 1, "--expires-at" = 1, "--expires-in" = 1, "--recordings" = 0, "--web-dom" = 0, "--archive" = 0, "--help" = 0, "-h" = 0 }
+options = { "--json" = 0, "--root" = 1, "--experience" = 1, "--standalone" = 0, "--platform" = 1, "--format" = 1, "--bundle-id" = 1, "--version" = 1, "--created-at" = 1, "--expires-at" = 1, "--expires-in" = 1, "--shader-target" = 1, "--recordings" = 0, "--web-dom" = 0, "--archive" = 0, "--help" = 0, "-h" = 0 }
 local_options = ["--sign-key", "--key-id", "--signed-at", "--lib"]
 local_env_vars = ["SOURCE_DATE_EPOCH"]
 local_if_nux_signing_env = true

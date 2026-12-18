@@ -1665,3 +1665,149 @@ fn capi_forwards_scene3d_script_events_and_audio_commands_through_driver_and_ste
         nux_file_free(file);
     }
 }
+
+#[test]
+fn c_api_register_shader_accepts_per_platform_sliced_rstb_envelopes() {
+    use nux::render_api::shader_asset::{
+        APPLE_METAL_BINDING_MAP_TARGET, APPLE_METAL_SOURCE_TARGET, ENTRY_BINDINGS_SECTION,
+        NUX_INTERFACE_SECTION, RSTB_MAGIC, RSTB_VERSION, RstbTargetProfile,
+        SUPPLEMENTAL_REFLECTION_SECTION, VULKAN_SPIRV_BINDING_MAP_TARGET,
+        VULKAN_SPIRV_SOURCE_TARGET, WEBGL2_BINDING_MAP_TARGET, WEBGL2_FRAGMENT_FIXUP_TARGET,
+        WEBGL2_SOURCE_TARGET, WEBGL2_VERTEX_FIXUP_TARGET, WGSL_BINDING_MAP_TARGET,
+        WGSL_SOURCE_TARGET, slice_enveloped_rstb,
+    };
+    use nux_capi::{nux_file_new_empty, nux_file_register_shader};
+    use sha2::Digest as _;
+
+    let mut nxif = Vec::new();
+    nxif.extend_from_slice(b"NXIF");
+    nxif.push(1); // version
+    nxif.push(0); // hook_kind = Surface
+    nxif.push(0); // geometry = Quad
+    nxif.push(1); // uses_time = true
+    nxif.extend_from_slice(&0u32.to_le_bytes()); // ubo_size = 0
+    nxif.push(0); // input_count = 0
+    nxif.push(0); // texture_count = 0
+
+    let whole_module = |src: &[u8]| -> Vec<u8> {
+        let mut b = vec![1u8, 1u8]; // 1 fragment entry
+        b.extend_from_slice(&(7u16).to_le_bytes());
+        b.extend_from_slice(b"fs_main");
+        b.extend_from_slice(&(7u16).to_le_bytes());
+        b.extend_from_slice(b"fs_main");
+        b.extend_from_slice(&(src.len() as u32).to_le_bytes());
+        b.extend_from_slice(src);
+        b
+    };
+    let per_entry = |src: &[u8]| -> Vec<u8> {
+        let mut b = vec![1u8, 1u8]; // 1 fragment entry
+        b.extend_from_slice(&(7u16).to_le_bytes());
+        b.extend_from_slice(b"fs_main");
+        b.extend_from_slice(&(4u16).to_le_bytes());
+        b.extend_from_slice(b"main");
+        b.extend_from_slice(&(src.len() as u32).to_le_bytes());
+        b.extend_from_slice(src);
+        b
+    };
+    let wgsl_blob = whole_module(b"wgsl");
+    let glsl_blob = per_entry(b"#version 300 es\nvoid main(){}");
+    let msl_blob = whole_module(b"msl");
+    let spv_blob = whole_module(&[0x03, 0x02, 0x23, 0x07]);
+    let bmap: Vec<u8> = vec![3, 2, 18, 0, 0, 0, 0, 0, 9, 0, 0, 0];
+    let mut refl = vec![1u8];
+    refl.extend_from_slice(&sha2::Sha256::digest(&msl_blob));
+    refl.extend_from_slice(&sha2::Sha256::digest(&bmap));
+    refl.push(1);
+    refl.push(1);
+    refl.extend_from_slice(&(7u16).to_le_bytes());
+    refl.extend_from_slice(b"fs_main");
+    refl.extend_from_slice(&(7u16).to_le_bytes());
+    refl.extend_from_slice(b"fs_main");
+    for wg in [1u32, 1, 1] {
+        refl.extend_from_slice(&wg.to_le_bytes());
+    }
+    refl.extend_from_slice(&[0, 0]);
+    refl.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut entry_bindings = vec![1u8, 1u8];
+    entry_bindings.extend_from_slice(&(7u16).to_le_bytes());
+    entry_bindings.extend_from_slice(b"fs_main");
+    entry_bindings.push(0);
+
+    let variants: &[(u8, &[u8])] = &[
+        (WGSL_SOURCE_TARGET, &wgsl_blob),
+        (WGSL_BINDING_MAP_TARGET, &bmap),
+        (WEBGL2_SOURCE_TARGET, &glsl_blob),
+        (WEBGL2_BINDING_MAP_TARGET, &bmap),
+        (WEBGL2_VERTEX_FIXUP_TARGET, b"\x01\x00\x00"),
+        (WEBGL2_FRAGMENT_FIXUP_TARGET, b"\x01\x00\x00"),
+        (APPLE_METAL_SOURCE_TARGET, &msl_blob),
+        (APPLE_METAL_BINDING_MAP_TARGET, &bmap),
+        (VULKAN_SPIRV_SOURCE_TARGET, &spv_blob),
+        (VULKAN_SPIRV_BINDING_MAP_TARGET, &bmap),
+    ];
+    let sections: &[(u8, &[u8])] = &[
+        (ENTRY_BINDINGS_SECTION, &entry_bindings),
+        (SUPPLEMENTAL_REFLECTION_SECTION, &refl),
+        (NUX_INTERFACE_SECTION, &nxif),
+    ];
+
+    let mut full = vec![0u8];
+    full.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+    full.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+    full.push(variants.len() as u8);
+    full.push(sections.len() as u8);
+    let mut offset = 0u32;
+    for &(target, blob) in variants {
+        full.push(target);
+        full.extend_from_slice(&offset.to_le_bytes());
+        full.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        offset += blob.len() as u32;
+    }
+    for &(tag, payload) in sections {
+        full.push(tag);
+        full.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        full.extend_from_slice(payload);
+    }
+    for &(_, blob) in variants {
+        full.extend_from_slice(blob);
+    }
+
+    let callbacks = NuxRenderCallbacks::default();
+    let mut file: *mut NuxFile = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_file_new_empty(200.0, 200.0, &callbacks, &mut file) },
+        NuxStatus::Ok
+    );
+
+    for (name, profile) in [
+        ("shaders/apple.wgsl", RstbTargetProfile::AppleMetal),
+        ("shaders/android.wgsl", RstbTargetProfile::AndroidVulkan),
+        ("shaders/web.wgsl", RstbTargetProfile::Web),
+    ] {
+        let sliced = slice_enveloped_rstb(&full, profile).unwrap();
+        let name_view = NuxStringView {
+            data: name.as_ptr().cast(),
+            len: name.len(),
+        };
+        assert_eq!(
+            unsafe { nux_file_register_shader(file, name_view, sliced.as_ptr(), sliced.len()) },
+            NuxStatus::Ok,
+            "nux_file_register_shader failed for {profile}"
+        );
+    }
+
+    // Truncated envelope still fails closed through the C API.
+    let bad_name = "shaders/bad.wgsl";
+    let bad_view = NuxStringView {
+        data: bad_name.as_ptr().cast(),
+        len: bad_name.len(),
+    };
+    let bad_bytes = &full[..8];
+    assert_eq!(
+        unsafe { nux_file_register_shader(file, bad_view, bad_bytes.as_ptr(), bad_bytes.len()) },
+        NuxStatus::ImportError
+    );
+
+    unsafe { nux_file_free(file) };
+}

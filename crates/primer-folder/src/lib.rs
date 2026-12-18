@@ -47,9 +47,10 @@ pub use publication::{
     BUNDLE_MANIFEST_SCHEMA, BundleManifestOptions, Drawn, DrawnKind, ENGINE_API_VERSION,
     MANIFEST_SCHEMA, Publication, Role, ShaderCompileSpec, Stored, Unread, WebDomFile,
     compile_hook_shader_asset, compile_script_asset, compile_shader_asset,
-    compile_shader_asset_for_spec, publication, validate_model3d_asset,
+    compile_shader_asset_for_spec, compile_shader_asset_for_target, publication,
+    publication_for_target, validate_model3d_asset,
 };
-pub use scripted_resource_compiler::{ShaderGeometryKind, ShaderHookKind};
+pub use scripted_resource_compiler::{RstbTargetProfile, ShaderGeometryKind, ShaderHookKind};
 pub use nux_machine::{HOLDOUT_VARIANT_ID, PlanExperiment, PlanExperimentVariant};
 pub use primer_plan::Goal;
 /// A file the views draw, as [`Built::scene_assets`] lists them.

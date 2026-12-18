@@ -118,6 +118,8 @@ pub struct Publication {
     /// Each file the views draw, once, in the order the views number them.
     /// A face the platform fills is no file of the folder, so is not here.
     pub drawn: Vec<Drawn>,
+    /// The RSTB v4 shader target profile used to produce compiled shader assets.
+    shader_target: scripted_resource_compiler::RstbTargetProfile,
 }
 
 /// A file the views draw that the host could not read: its path in the
@@ -142,6 +144,30 @@ fn wrap_unsigned_envelope(compiled: Vec<u8>) -> Vec<u8> {
     out.push(0);
     out.extend_from_slice(&compiled);
     out
+}
+
+/// Compiles a `.wgsl` shader into bare multi-target RSTB v4 bytes before
+/// applying the unsigned `SignedContentHeader` envelope.
+fn compile_bare_shader_rstb_for_spec(
+    source: &str,
+    spec: Option<ShaderCompileSpec>,
+) -> Result<Vec<u8>, String> {
+    match spec {
+        Some(ShaderCompileSpec::RawCanvas) => {
+            scripted_resource_compiler::assemble_wgsl_publish_shader_artifact(source)
+                .map_err(|error| error.to_string())
+        }
+        Some(ShaderCompileSpec::Hook {
+            hook_kind,
+            geometry,
+        }) => scripted_resource_compiler::assemble_hook_wgsl_publish_artifact(
+            source, hook_kind, geometry,
+        )
+        .map(|artifact| artifact.rstb)
+        .map_err(|error| error.to_string()),
+        None => scripted_resource_compiler::assemble_auto_wgsl_publish_shader_artifact(source)
+            .map_err(|error| error.to_string()),
+    }
 }
 
 /// Compiles a `.luau` drawing script into the enveloped Luau bytecode bytes
@@ -171,26 +197,51 @@ pub fn compile_shader_asset_for_spec(
     source: &str,
     spec: Option<ShaderCompileSpec>,
 ) -> Result<Vec<u8>, String> {
-    match spec {
-        Some(ShaderCompileSpec::RawCanvas) => {
-            let rstb = scripted_resource_compiler::assemble_wgsl_publish_shader_artifact(source)
-                .map_err(|error| error.to_string())?;
-            Ok(wrap_unsigned_envelope(rstb))
-        }
-        Some(ShaderCompileSpec::Hook {
-            hook_kind,
-            geometry,
-        }) => compile_hook_shader_asset(source, hook_kind, geometry),
-        None => compile_shader_asset(source),
+    compile_shader_asset_for_target(
+        source,
+        spec,
+        scripted_resource_compiler::RstbTargetProfile::All,
+    )
+}
+
+/// Compiles a `.wgsl` shader into enveloped RSTB v4 bytes sliced for `target`,
+/// honoring an explicit [`ShaderCompileSpec`] when known.
+///
+/// Always compiles and validates all GPU backends before slicing so authoring
+/// and publish diagnostics stay identical across targets. Slicing happens on
+/// the bare RSTB container before adding the 1-byte unsigned envelope so a
+/// full multi-target container at `MAX_RSTB_BYTES` can still slice cleanly for
+/// a single platform while enforcing `MAX_RSTB_BYTES` on the final emitted
+/// enveloped asset.
+pub fn compile_shader_asset_for_target(
+    source: &str,
+    spec: Option<ShaderCompileSpec>,
+    target: scripted_resource_compiler::RstbTargetProfile,
+) -> Result<Vec<u8>, String> {
+    let bare_rstb = compile_bare_shader_rstb_for_spec(source, spec)?;
+    let sliced = scripted_resource_compiler::slice_rstb(&bare_rstb, target)
+        .map_err(|error| error.to_string())?;
+    let max_bytes = scripted_resource_compiler::MAX_RSTB_BYTES;
+    if sliced
+        .len()
+        .checked_add(1)
+        .is_none_or(|enveloped_len| enveloped_len > max_bytes)
+    {
+        return Err(format!(
+            "compiled ShaderAsset envelope exceeds {max_bytes} bytes"
+        ));
     }
+    Ok(wrap_unsigned_envelope(sliced))
 }
 
 /// Compiles a `.wgsl` shader into the enveloped multi-target RSTB bytes
 /// accepted by `ShaderAsset::decode` across WebGPU, WebGL2, Metal, and Vulkan.
 pub fn compile_shader_asset(source: &str) -> Result<Vec<u8>, String> {
-    let rstb = scripted_resource_compiler::assemble_auto_wgsl_publish_shader_artifact(source)
-        .map_err(|error| error.to_string())?;
-    Ok(wrap_unsigned_envelope(rstb))
+    compile_shader_asset_for_target(
+        source,
+        None,
+        scripted_resource_compiler::RstbTargetProfile::All,
+    )
 }
 
 /// Compiles a Primer declarative hook `.wgsl` shader (`Surface`, `LayerEffect`,
@@ -201,11 +252,14 @@ pub fn compile_hook_shader_asset(
     hook_kind: scripted_resource_compiler::ShaderHookKind,
     geometry: scripted_resource_compiler::ShaderGeometryKind,
 ) -> Result<Vec<u8>, String> {
-    let artifact = scripted_resource_compiler::assemble_hook_wgsl_publish_artifact(
-        source, hook_kind, geometry,
+    compile_shader_asset_for_target(
+        source,
+        Some(ShaderCompileSpec::Hook {
+            hook_kind,
+            geometry,
+        }),
+        scripted_resource_compiler::RstbTargetProfile::All,
     )
-    .map_err(|error| error.to_string())?;
-    Ok(wrap_unsigned_envelope(artifact.rstb))
 }
 
 /// What a host stores of `built`, each file the views draw read by `read`
@@ -213,7 +267,17 @@ pub fn compile_hook_shader_asset(
 /// enveloped Luau bytecode and `.wgsl` shaders into enveloped multi-target
 /// RSTB payloads before hashing and storage. The first file `read` cannot give
 /// or that fails compilation stops it.
-pub fn publication(built: &Built, mut read: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Publication, Unread> {
+pub fn publication(built: &Built, read: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Publication, Unread> {
+    publication_for_target(built, scripted_resource_compiler::RstbTargetProfile::All, read)
+}
+
+/// Like [`publication`], slicing compiled `.wgsl` RSTB v4 shader payloads to
+/// the backend variants and sections required by `shader_target`.
+pub fn publication_for_target(
+    built: &Built,
+    shader_target: scripted_resource_compiler::RstbTargetProfile,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<Publication, Unread> {
     let mut drawn = Vec::new();
     for (path, kind) in built.scene_assets.iter().filter_map(drawn_file) {
         let raw = read(path).map_err(|error| Unread { path: path.clone(), error })?;
@@ -227,7 +291,8 @@ pub fn publication(built: &Built, mut read: impl FnMut(&str) -> Result<Vec<u8>, 
                 let source = std::str::from_utf8(&raw)
                     .map_err(|_| Unread { path: path.clone(), error: "shader is not UTF-8 text".to_owned() })?;
                 let spec = built.shader_specs.get(path.as_str()).copied();
-                compile_shader_asset_for_spec(source, spec).map_err(|error| Unread { path: path.clone(), error })?
+                compile_shader_asset_for_target(source, spec, shader_target)
+                    .map_err(|error| Unread { path: path.clone(), error })?
             }
             DrawnKind::Model3d => {
                 validate_model3d_asset(&raw)
@@ -260,6 +325,7 @@ pub fn publication(built: &Built, mut read: impl FnMut(&str) -> Result<Vec<u8>, 
         plan: Stored::of(built.plan.clone()),
         server: built.server.clone().map(Stored::of),
         drawn,
+        shader_target,
     })
 }
 
@@ -404,6 +470,11 @@ fn content_type(path: &str) -> &'static str {
 }
 
 impl Publication {
+    /// Returns the RSTB v4 shader target profile retained by this publication.
+    pub const fn shader_target(&self) -> scripted_resource_compiler::RstbTargetProfile {
+        self.shader_target
+    }
+
     /// The manifest a phone reads, one JSON value of the schema
     /// [`MANIFEST_SCHEMA`] followed by a line break: the plan, the views,
     /// and each file the views draw as `assets`, each with where the host
@@ -440,8 +511,9 @@ impl Publication {
     /// The canonical standalone bundle manifest (`nux.bundle.v2`), emitted as
     /// compact, deterministic UTF-8 JSON with sorted keys and no trailing
     /// newline. Binds `plan.bin`, all drawn assets (with `shaderSpec` for
-    /// compiled shaders), optional `webDom.files[]`, compiler metadata,
-    /// runtime floor (`engineApi`, `planFormat`), and derived `capabilities`.
+    /// compiled shaders), optional `webDom.files[]`, compiler metadata (derived
+    /// from [`Self::shader_target`]), runtime floor (`engineApi`, `planFormat`),
+    /// and derived `capabilities`.
     pub fn bundle_manifest_v2(
         &self,
         built: &Built,
@@ -495,7 +567,13 @@ impl Publication {
             compiler_fields.push(format!("\"commit\":{}", json_string(commit)));
         }
         compiler_fields.push("\"name\":\"nux\"".to_owned());
-        compiler_fields.push("\"shaderTargets\":[\"wgsl\",\"glsl\",\"metal\",\"spirv\"]".to_owned());
+        let shader_targets_json: Vec<String> = self
+            .shader_target
+            .manifest_shader_targets()
+            .iter()
+            .map(|target| json_string(target))
+            .collect();
+        compiler_fields.push(format!("\"shaderTargets\":[{}]", shader_targets_json.join(",")));
         compiler_fields.push(format!("\"version\":{}", json_string(opts.compiler_version)));
         fields.push(format!("\"compiler\":{{{}}}", compiler_fields.join(",")));
 
@@ -615,7 +693,8 @@ impl Publication {
             .collect();
 
         let has_model3d = self.drawn.iter().any(|d| d.kind == DrawnKind::Model3d);
-        let has_native_shaders = self.drawn.iter().any(|d| d.kind == DrawnKind::Shader);
+        let has_native_shaders = self.shader_target.includes_native_targets()
+            && self.drawn.iter().any(|d| d.kind == DrawnKind::Shader);
         let has_scripts = self.drawn.iter().any(|d| d.kind == DrawnKind::Script);
 
         let libraries_json: Vec<String> = libraries.into_iter().map(json_string).collect();

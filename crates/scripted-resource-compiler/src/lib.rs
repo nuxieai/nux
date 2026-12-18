@@ -64,6 +64,9 @@ pub use shader::nxif::{
     ShaderPassSpec, ShaderReadFlags, TextureSlot, UniformField, UniformFieldKind,
     decode_shader_interface, parse_pass_prev_read,
 };
+pub use shader::rstb::RstbTargetProfile;
+/// Maximum byte length admitted for a compiled RSTB v4 shader container or envelope.
+pub const MAX_RSTB_BYTES: usize = shader::rstb::MAX_RSTB_BYTES;
 pub use shader::spatial::{
     GpuCanvasSpatialAnalysis, GpuCanvasTransformBinding, analyze_gpu_canvas_spatial,
 };
@@ -1970,6 +1973,26 @@ pub fn assemble_wgsl_built_in_vulkan_shader_artifact(
 /// WebGPU whole-module source / identity-map formats emitted by this compiler.
 pub fn validate_wgsl_shader_rstb(rstb: &[u8]) -> Result<(), ScriptedResourceCompileError> {
     shader::validate_compiled_or_publish_rstb(rstb).map_err(ScriptedResourceCompileError::Wgsl)
+}
+
+/// Slice a bare canonical RSTB v4 shader payload to the backend variants and
+/// metadata sections required by `profile`.
+pub fn slice_rstb(
+    rstb_bytes: &[u8],
+    profile: RstbTargetProfile,
+) -> Result<Vec<u8>, ScriptedResourceCompileError> {
+    shader::rstb::slice_rstb_container(rstb_bytes, profile)
+        .map_err(|error| ScriptedResourceCompileError::Wgsl(error.to_string()))
+}
+
+/// Slice an unsigned `[0u8]`-enveloped RSTB v4 shader payload to the backend
+/// variants and metadata sections required by `profile`.
+pub fn slice_enveloped_rstb(
+    enveloped_bytes: &[u8],
+    profile: RstbTargetProfile,
+) -> Result<Vec<u8>, ScriptedResourceCompileError> {
+    shader::rstb::slice_enveloped_rstb_container(enveloped_bytes, profile)
+        .map_err(|error| ScriptedResourceCompileError::Wgsl(error.to_string()))
 }
 
 #[cfg(test)]
