@@ -926,14 +926,13 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
             "registering Scene3D scripts must not boot the <canvas> ScriptVm"
         );
 
-        // Invalid bytecode, truncated signed envelope, and throwing Scene3D module must all fail
-        // without booting the `<canvas>` ScriptVm or clobbering existing registrations.
+        // Invalid bytecode and truncated signed envelopes must fail without booting
+        // the `<canvas>` ScriptVm or clobbering existing registrations.
         assert!(h.register_script("bad.luau", &bad_bytecode, f.as_mut()).is_err());
         assert!(h.register_script("trunc.luau", &trunc_signed, f.as_mut()).is_err());
-        assert!(h.register_script("pure.luau", &throwing_s3d, f.as_mut()).is_err());
         assert!(
             !h.has_canvas_vm(),
-            "invalid bytecode and Scene3D module errors must not boot the <canvas> ScriptVm"
+            "invalid bytecode refusals must not boot the <canvas> ScriptVm"
         );
     }
 
@@ -967,10 +966,54 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
         "running a Scene3D-only experience must never boot the <canvas> ScriptVm"
     );
 
-    // Non-Scene3D malformed modules (`error(...)`, `return 42`) still fail immediately on register.
+    // Canvas factories that guard optional 3D globals (`if Quat ~= nil then ... end`)
+    // must remain mountable on `<canvas>` (both pure factories and module-scope checks).
+    let optional_3d_canvas = compile_luau_envelope(
+        br#"
+        return function(context)
+            local mode = (Quat ~= nil) and "3d" or "2d"
+            return {
+                init = function(self)
+                    context:emit("canvas_mode", mode)
+                    return true
+                end,
+                draw = function(self, renderer) end,
+            }
+        end
+        "#,
+    );
+    let module_optional_3d_canvas = compile_luau_envelope(
+        br#"
+        local has_3d = (Quat ~= nil)
+        local p = Path.new()
+        return function(context)
+            local _ = p
+            return {
+                init = function(self)
+                    context:emit("canvas_mod_mode", has_3d and "3d" or "2d")
+                    return true
+                end,
+                draw = function(self, renderer) end,
+            }
+        end
+        "#,
+    );
     {
         let mut f = factory.borrow_mut();
         let mut h = host.borrow_mut();
+        h.register_script("opt3d_canvas.luau", &optional_3d_canvas, f.as_mut())
+            .expect("register pure canvas factory referencing optional Quat");
+        assert!(
+            !h.has_canvas_vm(),
+            "pure canvas factory referencing Quat must stay lazy until a <canvas> mounts it"
+        );
+        h.register_script(
+            "mod_opt3d_canvas.luau",
+            &module_optional_3d_canvas,
+            f.as_mut(),
+        )
+        .expect("register module-scope canvas script referencing optional Quat + Path");
+        assert!(h.register_script("pure.luau", &throwing_s3d, f.as_mut()).is_err());
         assert!(
             h.register_script("broken.luau", &throwing_canvas, f.as_mut())
                 .is_err()
@@ -980,4 +1023,50 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
                 .is_err()
         );
     }
+
+    // Mount both optional-3D canvas scripts on `<canvas>` nodes and confirm they run cleanly.
+    let mut canvas_file = EngineFile::new_empty(200.0, 200.0).expect("canvas file");
+    let (cid1, _) = canvas_file.register_script("opt3d_canvas.luau", optional_3d_canvas);
+    let (cid2, _) = canvas_file.register_script("mod_opt3d_canvas.luau", module_optional_3d_canvas);
+    let canvas_backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut canvas_player = canvas_file
+        .instantiate_with_script_backend(0, Some(canvas_backend))
+        .expect("instantiate canvas player");
+    let mut cb = NxcbBuilder::new();
+    cb.create(1, 409, Some(ObjectRef::Loaded(0)), None);
+    cb.create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None);
+    cb.set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, cid1);
+    cb.create(3, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(2)), None);
+    cb.set_text(ObjectRef::Id(3), PROP_COMPONENT_NAME, "canvas_mode");
+    cb.set_unsigned(ObjectRef::Id(3), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 3);
+    cb.create(4, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None);
+    cb.set_unsigned(ObjectRef::Id(4), PROP_SCRIPTED_DRAWABLE_ASSET_ID, cid2);
+    cb.create(5, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(4)), None);
+    cb.set_text(ObjectRef::Id(5), PROP_COMPONENT_NAME, "canvas_mod_mode");
+    cb.set_unsigned(ObjectRef::Id(5), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 3);
+    canvas_player
+        .apply_command_buffer(&cb.finish())
+        .expect("apply canvas scripts");
+    let canvas_out = canvas_player
+        .step(&EngineStepInput::default())
+        .expect("step canvas scripts");
+    assert!(
+        canvas_out.script_events.iter().any(|e| {
+            e.name == "canvas_mode"
+                && e.payload == ScriptEventPayload::String("2d".to_owned())
+        }),
+        "pure canvas factory referencing optional Quat must instantiate on <canvas>: {:?}",
+        canvas_out.script_events
+    );
+    assert!(
+        canvas_out.script_events.iter().any(|e| {
+            e.name == "canvas_mod_mode"
+                && e.payload == ScriptEventPayload::String("2d".to_owned())
+        }),
+        "module-scope canvas script referencing optional Quat + Path must instantiate on <canvas>: {:?}",
+        canvas_out.script_events
+    );
 }

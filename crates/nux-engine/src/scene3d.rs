@@ -17276,15 +17276,24 @@ mod tests {
             .expect("model3d scene synced asset")
             .clone();
 
-        // Scene 3: mounts <scene3d> that spawns hero.glb -> shares exact same Arc<Model> & Arc<BakedScene>.
+        // Scene 3: mounts <scene3d> that guards `scene:model("hero.glb")` inside `pcall`
+        // during `init()`. Because models must sync strictly BEFORE Scene3D controllers
+        // initialize, `pcall` succeeds on the very first boot (1 VM boot total) and shares
+        // the exact same Arc<Model> & Arc<BakedScene>.
+        use luau_bindings::{reset_scene3d_vm_boot_counts, scene3d_vm_boot_counts};
         let luau = r#"
             return function(scene)
                 return {
                     init = function(self)
-                        local m = scene:model("hero.glb")
-                        assert(m ~= nil, "hero.glb must be available in Scene3D")
-                        scene:spawn(m)
-                        scene:emit("mounted", 1)
+                        local ok, m = pcall(function()
+                            return scene:model("hero.glb")
+                        end)
+                        if ok and m ~= nil then
+                            scene:spawn(m)
+                            scene:emit("mounted", 1)
+                        else
+                            scene:emit("missing", 1)
+                        end
                     end,
                 }
             end
@@ -17293,6 +17302,7 @@ mod tests {
         enveloped.extend_from_slice(&compile_luau(luau));
         let (script_id, _) = file.register_script("s3d.luau", enveloped);
 
+        reset_scene3d_vm_boot_counts();
         let mut player_s3d = file.instantiate(0).expect("scene3d scene");
         player_s3d
             .apply_command_buffer(&build_scene3d_box_batch(script_id, false))
@@ -17302,7 +17312,17 @@ mod tests {
             .expect("scene3d step");
         assert!(
             step_out.script_events.iter().any(|e| e.name == "mounted"),
-            "Scene3D controller must see lazily synced cached GLB on init"
+            "Scene3D controller calling pcall(scene:model) in init() must see GLB on first boot: {:?}",
+            step_out.script_events
+        );
+        assert!(
+            !step_out.script_events.iter().any(|e| e.name == "missing"),
+            "Scene3D init() must not observe missing GLB before sync"
+        );
+        assert_eq!(
+            scene3d_vm_boot_counts(),
+            (0, 1),
+            "Scene3D controller must initialize cleanly in a single VM boot without retry"
         );
         let reg_b = player_s3d
             .scene
@@ -17311,7 +17331,33 @@ mod tests {
             .expect("scene3d scene synced asset")
             .clone();
 
-        // Scene 4: second <model3d> scene (simulating a subscene / sibling screen).
+        // Scene 3b: artboard with `init_nxcb` containing `<scene3d>` also syncs GLB strictly
+        // before controller `init()` runs during `instantiate()`.
+        let mut s3d_def = crate::player::EngineArtboardDef::empty("s3d_init", 400.0, 400.0);
+        s3d_def.init_nxcb = build_scene3d_box_batch(script_id, false);
+        let mut init_file = EngineFile::from_artboards(vec![s3d_def]);
+        init_file
+            .register_model3d_validated("hero.glb", glb.clone())
+            .expect("register hero.glb on init_file");
+        let mut enveloped_init = vec![0u8];
+        enveloped_init.extend_from_slice(&compile_luau(luau));
+        init_file.register_script_with_id(script_id, "s3d.luau", enveloped_init);
+        reset_scene3d_vm_boot_counts();
+        let mut player_init_nxcb = init_file.instantiate(0).expect("instantiate init_nxcb");
+        let init_step = player_init_nxcb
+            .step(&EngineStepInput::default())
+            .expect("init_nxcb step");
+        assert!(
+            init_step.script_events.iter().any(|e| e.name == "mounted"),
+            "init_nxcb Scene3D controller must see GLB during instantiate(): {:?}",
+            init_step.script_events
+        );
+        assert_eq!(scene3d_vm_boot_counts(), (0, 1));
+
+        // Reset bake count check to original `file` (which baked once before `init_file` baked once).
+        assert_eq!(glb_bake_count(), 2);
+
+        // Scene 4: second <model3d> scene (simulating a subscene / sibling screen) on `file`.
         let mut player_sub = file.instantiate(0).expect("subscene");
         player_sub
             .apply_command_buffer(&model3d_nxcb)
@@ -17323,15 +17369,33 @@ mod tests {
             .expect("subscene synced asset")
             .clone();
 
+        // Scene 5: standalone `EngineFile::sync_into_scene(&mut scene)` before applying NXCB
+        // must eagerly sync models so standalone scenes see GLBs without an EnginePlayer.
+        let mut standalone = Scene::with_size(400.0, 400.0);
+        file.sync_into_scene(&mut standalone);
+        assert!(
+            standalone.models.registered_asset(asset_id).is_some(),
+            "explicit EngineFile::sync_into_scene must sync models for standalone scenes"
+        );
+        standalone
+            .apply_command_buffer(&model3d_nxcb)
+            .expect("standalone apply model3d");
+        let reg_d = standalone
+            .models
+            .registered_asset(asset_id)
+            .expect("standalone synced asset")
+            .clone();
+
         assert_eq!(
             glb_bake_count(),
-            1,
-            "GLB baking must execute exactly once across registration + multiple scenes/subscenes"
+            2,
+            "GLB baking must not re-run across multiple scenes, subscenes, or standalone syncs"
         );
         assert!(std::sync::Arc::ptr_eq(&reg_a.model, &reg_b.model));
         assert!(std::sync::Arc::ptr_eq(&reg_a.baked, &reg_b.baked));
         assert!(std::sync::Arc::ptr_eq(&reg_a.baked_bytes, &reg_b.baked_bytes));
         assert!(std::sync::Arc::ptr_eq(&reg_a.baked, &reg_c.baked));
+        assert!(std::sync::Arc::ptr_eq(&reg_a.baked, &reg_d.baked));
     }
 
     #[test]
@@ -17397,6 +17461,42 @@ mod tests {
             &[0, 0xff, 0xfe]
         ));
         assert!(!crate::script::ScriptTable::validate_bytecode(&[0, 0xff, 0xfe]));
+
+        // A pure-closure chunk whose child proto contains an out-of-range register
+        // (`MOVE R0, R9` with `maxstacksize = 2`) must be rejected by structural
+        // validation with zero VM boots and must not overwrite a valid registration.
+        let mut bad_child_raw = vec![
+            3u8, 0, 2, // v3, 0 strings, 2 protos
+            2, 0, 0, 0, 2, // proto 0: maxstacksize=2, sizecode=2
+        ];
+        const OP_MOVE: u32 = 6;
+        const OP_RETURN: u32 = 22;
+        const OP_DUPCLOSURE: u32 = 64;
+        let bad_move: u32 = OP_MOVE | (9u32 << 16);
+        let ret0: u32 = OP_RETURN | (1u32 << 16);
+        bad_child_raw.extend_from_slice(&bad_move.to_le_bytes());
+        bad_child_raw.extend_from_slice(&ret0.to_le_bytes());
+        bad_child_raw.extend_from_slice(&[
+            0, 0, 0, 0, 0, 0, // proto 0 k/p/debug
+            2, 0, 0, 0, 2, // proto 1 (main): maxstacksize=2, sizecode=2
+        ]);
+        let dupclosure: u32 = OP_DUPCLOSURE;
+        let ret1: u32 = OP_RETURN | (2u32 << 16);
+        bad_child_raw.extend_from_slice(&dupclosure.to_le_bytes());
+        bad_child_raw.extend_from_slice(&ret1.to_le_bytes());
+        bad_child_raw.extend_from_slice(&[
+            1, 7, 0, // sizek=1, CONSTANT_CLOSURE(7), fid=0
+            0, 0, 0, 0, 0, // sizep..debug
+            1, // main=1
+        ]);
+        let mut bad_child_env = vec![0u8];
+        bad_child_env.extend_from_slice(&bad_child_raw);
+        assert!(Scene3dTable::inspect_enveloped_script_bytecode(&bad_child_env).is_err());
+        assert!(!Scene3dTable::validate_scene3d_enveloped_module(
+            "bad_child.luau",
+            &bad_child_env
+        ));
+        assert!(!crate::script::ScriptTable::validate_bytecode(&bad_child_env));
         assert_eq!(
             scene3d_vm_boot_counts(),
             (0, 0),
