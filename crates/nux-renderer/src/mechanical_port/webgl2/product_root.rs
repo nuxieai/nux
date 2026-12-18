@@ -185,6 +185,13 @@ impl WebGl2ProductBackend {
                 "exact WebGL2 frame ownership mismatch".into(),
             ));
         }
+        let execution = self.execution_domain();
+        if !execution.isLive() {
+            self.abort_frame();
+            return Err(RendererError::Device(
+                "exact WebGL2 context lost before flush".into(),
+            ));
+        }
         if !self.screen_suspended {
             self.prepare_for_2d_gl();
             let resources = FlushResources {
@@ -199,21 +206,36 @@ impl WebGl2ProductBackend {
         }
         self.implementation_mut().unbindGLInternalResources();
         self.internal_resources_unbound = true;
-        if readback {
-            unsafe { &mut *self.target.get() }.bindDestinationFramebuffer(GL_READ_FRAMEBUFFER);
-        }
-        let execution = self.execution_domain();
-        let error = execution.withCurrent(|| execution.finishAndGetError());
         self.active_frame = false;
         self.screen_suspended = false;
+        if !readback {
+            // Skip `gl.finish()` + `gl.getError()` on non-readback presentation
+            // frames: upstream `RenderContextGLImpl` never calls `glFinish()`
+            // per frame, and forcing a synchronous GPU-process IPC round-trip
+            // stalls the browser main thread on every frame. Still surface
+            // browser WebGL context loss via non-blocking `isContextLost()`.
+            if !execution.isLive() || execution.withCurrent(|| execution.isContextLost()) {
+                return Err(RendererError::Device(
+                    "exact WebGL2 context lost during presentation".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        if !execution.isLive() {
+            return Err(RendererError::Device(
+                "exact WebGL2 context lost before readback".into(),
+            ));
+        }
+        unsafe { &mut *self.target.get() }.bindDestinationFramebuffer(GL_READ_FRAMEBUFFER);
+        let error = execution.withCurrent(|| execution.finishAndGetError());
         if error != GL_NONE {
             return Err(RendererError::Device(format!(
                 "exact WebGL2 post-flush error: {error:#x}"
             )));
         }
-        Ok(readback.then(|| {
-            execution.withCurrent(|| execution.readPixelsRGBA8(0, 0, self.width, self.height))
-        }))
+        Ok(Some(execution.withCurrent(|| {
+            execution.readPixelsRGBA8(0, 0, self.width, self.height)
+        })))
     }
 }
 
@@ -230,6 +252,12 @@ impl ExactSourceBackend for WebGl2ProductBackend {
         if self.active_frame {
             return Err(RendererError::Device(
                 "exact WebGL2 context already has an active frame".into(),
+            ));
+        }
+        let execution = self.execution_domain();
+        if !execution.isLive() || execution.withCurrent(|| execution.isContextLost()) {
+            return Err(RendererError::Device(
+                "exact WebGL2 context lost before frame".into(),
             ));
         }
         // finish_frame_inner releases the shared context's texture bindings,

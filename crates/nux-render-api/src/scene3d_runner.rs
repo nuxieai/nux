@@ -325,34 +325,32 @@ struct PipelineVariantSet {
     sample_count: u32,
     instanced: bool,
     label: String,
-    opaque_ccw: AnyResourceHandle,
-    opaque_cw: AnyResourceHandle,
-    opaque_double_sided_ccw: AnyResourceHandle,
-    opaque_double_sided_cw: AnyResourceHandle,
-    blend_ccw: AnyResourceHandle,
-    blend_cw: AnyResourceHandle,
-    blend_double_sided_ccw: AnyResourceHandle,
-    blend_double_sided_cw: AnyResourceHandle,
-    add_ccw: Option<AnyResourceHandle>,
-    add_cw: Option<AnyResourceHandle>,
-    add_double_sided_ccw: Option<AnyResourceHandle>,
-    add_double_sided_cw: Option<AnyResourceHandle>,
+    /// Lazily compiled `(blend_mode, double_sided, mirrored)` permutations
+    /// indexed by [`Self::variant_index`]. Keeping all 12 slots on-demand
+    /// avoids 16+ synchronous pipeline compiles on first Scene3D mount.
+    variants: [Option<AnyResourceHandle>; 12],
 }
 
 impl PipelineVariantSet {
-    fn ensure_additive_variant(
+    #[inline]
+    fn variant_index(blend_mode: Scene3dBlendMode, double_sided: bool, mirrored: bool) -> usize {
+        let blend_idx = match blend_mode {
+            Scene3dBlendMode::Opaque => 0,
+            Scene3dBlendMode::AlphaBlend => 1,
+            Scene3dBlendMode::Additive => 2,
+        };
+        blend_idx * 4 + usize::from(double_sided) * 2 + usize::from(mirrored)
+    }
+
+    fn ensure_variant(
         &mut self,
         ctx: &mut dyn ContextApi,
+        blend_mode: Scene3dBlendMode,
         double_sided: bool,
         mirrored: bool,
     ) -> Result<(), String> {
-        let already_compiled = match (double_sided, mirrored) {
-            (true, false) => self.add_double_sided_ccw.is_some(),
-            (true, true) => self.add_double_sided_cw.is_some(),
-            (false, false) => self.add_ccw.is_some(),
-            (false, true) => self.add_cw.is_some(),
-        };
-        if already_compiled {
+        let idx = Self::variant_index(blend_mode, double_sided, mirrored);
+        if self.variants[idx].is_some() {
             return Ok(());
         }
         let winding = if mirrored {
@@ -372,16 +370,11 @@ impl PipelineVariantSet {
             self.sample_count,
             self.instanced,
             &self.label,
-            Scene3dBlendMode::Additive,
+            blend_mode,
             double_sided,
             winding,
         )?;
-        match (double_sided, mirrored) {
-            (true, false) => self.add_double_sided_ccw = Some(pipe),
-            (true, true) => self.add_double_sided_cw = Some(pipe),
-            (false, false) => self.add_ccw = Some(pipe),
-            (false, true) => self.add_cw = Some(pipe),
-        }
+        self.variants[idx] = Some(pipe);
         Ok(())
     }
 
@@ -390,31 +383,8 @@ impl PipelineVariantSet {
         blend_mode: Scene3dBlendMode,
         double_sided: bool,
         mirrored: bool,
-    ) -> &AnyResourceHandle {
-        match (blend_mode, double_sided, mirrored) {
-            (Scene3dBlendMode::Opaque, true, false) => &self.opaque_double_sided_ccw,
-            (Scene3dBlendMode::Opaque, true, true) => &self.opaque_double_sided_cw,
-            (Scene3dBlendMode::Opaque, false, false) => &self.opaque_ccw,
-            (Scene3dBlendMode::Opaque, false, true) => &self.opaque_cw,
-            (Scene3dBlendMode::AlphaBlend, true, false) => &self.blend_double_sided_ccw,
-            (Scene3dBlendMode::AlphaBlend, true, true) => &self.blend_double_sided_cw,
-            (Scene3dBlendMode::AlphaBlend, false, false) => &self.blend_ccw,
-            (Scene3dBlendMode::AlphaBlend, false, true) => &self.blend_cw,
-            (Scene3dBlendMode::Additive, true, false) => self
-                .add_double_sided_ccw
-                .as_ref()
-                .unwrap_or(&self.blend_double_sided_ccw),
-            (Scene3dBlendMode::Additive, true, true) => self
-                .add_double_sided_cw
-                .as_ref()
-                .unwrap_or(&self.blend_double_sided_cw),
-            (Scene3dBlendMode::Additive, false, false) => {
-                self.add_ccw.as_ref().unwrap_or(&self.blend_ccw)
-            }
-            (Scene3dBlendMode::Additive, false, true) => {
-                self.add_cw.as_ref().unwrap_or(&self.blend_cw)
-            }
-        }
+    ) -> Option<&AnyResourceHandle> {
+        self.variants[Self::variant_index(blend_mode, double_sided, mirrored)].as_ref()
     }
 }
 
@@ -444,20 +414,54 @@ impl CompiledScene3dPipelines {
 
 struct ShadowVariantSet {
     group0_layout: AnyResourceHandle,
-    ccw: AnyResourceHandle,
-    cw: AnyResourceHandle,
-    double_sided_ccw: AnyResourceHandle,
-    double_sided_cw: AnyResourceHandle,
+    vs_mod: AnyResourceHandle,
+    vs_entry: String,
+    fs_mod: AnyResourceHandle,
+    fs_entry: String,
+    instanced: bool,
+    /// Lazily compiled `(double_sided, mirrored)` shadow permutations indexed
+    /// by [`Self::variant_index`].
+    variants: [Option<AnyResourceHandle>; 4],
 }
 
 impl ShadowVariantSet {
-    fn pipeline_for(&self, double_sided: bool, mirrored: bool) -> &AnyResourceHandle {
-        match (double_sided, mirrored) {
-            (true, false) => &self.double_sided_ccw,
-            (true, true) => &self.double_sided_cw,
-            (false, false) => &self.ccw,
-            (false, true) => &self.cw,
+    #[inline]
+    fn variant_index(double_sided: bool, mirrored: bool) -> usize {
+        usize::from(double_sided) * 2 + usize::from(mirrored)
+    }
+
+    fn ensure_variant(
+        &mut self,
+        ctx: &mut dyn ContextApi,
+        double_sided: bool,
+        mirrored: bool,
+    ) -> Result<(), String> {
+        let idx = Self::variant_index(double_sided, mirrored);
+        if self.variants[idx].is_some() {
+            return Ok(());
         }
+        let winding = if mirrored {
+            FaceWinding::clockwise
+        } else {
+            FaceWinding::counterClockwise
+        };
+        let pipe = build_single_shadow_pipeline(
+            ctx,
+            &self.vs_mod,
+            &self.vs_entry,
+            &self.fs_mod,
+            &self.fs_entry,
+            &self.group0_layout,
+            self.instanced,
+            double_sided,
+            winding,
+        )?;
+        self.variants[idx] = Some(pipe);
+        Ok(())
+    }
+
+    fn pipeline_for(&self, double_sided: bool, mirrored: bool) -> Option<&AnyResourceHandle> {
+        self.variants[Self::variant_index(double_sided, mirrored)].as_ref()
     }
 }
 
@@ -465,6 +469,24 @@ struct CompiledShadowPipelines {
     _shader: ExactGpuCanvasShaderOccurrence,
     non_instanced: ShadowVariantSet,
     instanced: Option<ShadowVariantSet>,
+}
+
+impl CompiledShadowPipelines {
+    fn variants(&self, instanced: bool) -> &ShadowVariantSet {
+        if instanced && let Some(ref set) = self.instanced {
+            set
+        } else {
+            &self.non_instanced
+        }
+    }
+
+    fn variants_mut(&mut self, instanced: bool) -> &mut ShadowVariantSet {
+        if instanced && let Some(ref mut set) = self.instanced {
+            set
+        } else {
+            &mut self.non_instanced
+        }
+    }
 }
 
 struct RetainedShadowColorTarget {
@@ -1146,27 +1168,167 @@ impl Scene3dGpuCache {
             }
         }
 
-        ensure_retained_target(factory, &ore, &mut state.color, width, height)?;
+        // Lazily compile ONLY the exact built-in PBR, custom Material3d
+        // `Additive`, and directional shadow pipeline variants referenced by
+        // this frame's drawable submissions BEFORE releasing/allocating any
+        // render targets or uploading new geometry so a compilation failure
+        // never leaves an unrendered replacement canvas or excess retained GPU
+        // allocations, while target replacement still precedes geometry uploads
+        // to stay strictly within the 64 MiB Scene3D GPU memory budget.
+        let shadow_casters: Vec<(usize, usize)> = if want_shadow {
+            ordered_indices
+                .iter()
+                .enumerate()
+                .filter_map(|(slot_idx, &draw_idx)| {
+                    if draw_casts_directional_shadow(&params.draws[draw_idx]) {
+                        Some((slot_idx, draw_idx))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !ordered_indices.is_empty() {
+            let uploaded_assets = self.uploaded_assets.0.borrow();
+            let mut frame_assets_by_id: HashMap<u32, &Scene3dAssetUpload<'_>> =
+                HashMap::with_capacity(params.assets.len());
+            for asset in params.assets {
+                frame_assets_by_id.entry(asset.asset_id).or_insert(asset);
+            }
+            let draw_will_resolve = |draw: &Scene3dPassDraw<'_>| -> bool {
+                match draw.geometry {
+                    Scene3dGeometryRef::ProceduralMesh {
+                        mesh_id,
+                        vertex_bytes,
+                        index_bytes,
+                        index_count,
+                        ..
+                    } => {
+                        (!vertex_bytes.is_empty() && !index_bytes.is_empty() && index_count > 0)
+                            || unique_proc_meshes.contains_key(&mesh_id)
+                            || state.procedural_meshes.contains_key(&mesh_id)
+                    }
+                    Scene3dGeometryRef::ModelPrimitive {
+                        asset_id,
+                        primitive_index,
+                        ..
+                    } => {
+                        if let Some(asset) = uploaded_assets.get(&asset_id) {
+                            asset
+                                .primitives
+                                .get(primitive_index)
+                                .is_some_and(Option::is_some)
+                        } else {
+                            frame_assets_by_id
+                                .get(&asset_id)
+                                .and_then(|a| a.primitives.get(primitive_index))
+                                .is_some_and(|p| {
+                                    !p.vertex_bytes.is_empty()
+                                        && !p.index_bytes.is_empty()
+                                        && p.index_count > 0
+                                })
+                        }
+                    }
+                }
+            };
+            let mut ctx = ore.borrow_mut();
+            for &draw_idx in &ordered_indices {
+                let draw = &params.draws[draw_idx];
+                if !draw_will_resolve(draw) {
+                    continue;
+                }
+                let wants_inst = effective_draw_instance_count(draw) > 0;
+                let custom_mat_id = draw
+                    .custom_material
+                    .as_ref()
+                    .map(|m| m.asset_id)
+                    .filter(|&aid| {
+                        self.custom_materials
+                            .get(&(aid, sample_count))
+                            .is_some_and(|p| !wants_inst || p.instanced.is_some())
+                    });
+                if let Some(aid) = custom_mat_id {
+                    if draw.blend_mode == Scene3dBlendMode::Additive
+                        && let Some(pipes) = self.custom_materials.get_mut(&(aid, sample_count))
+                    {
+                        let use_inst = wants_inst && pipes.instanced.is_some();
+                        pipes.variants_mut(use_inst).ensure_variant(
+                            &mut *ctx,
+                            Scene3dBlendMode::Additive,
+                            draw.double_sided,
+                            draw.mirrored,
+                        )?;
+                    }
+                } else if let Some(pbr_pipes) = self.pbr_pipelines.get_mut(&sample_count) {
+                    let use_inst = wants_inst && pbr_pipes.instanced.is_some();
+                    pbr_pipes.variants_mut(use_inst).ensure_variant(
+                        &mut *ctx,
+                        draw.blend_mode,
+                        draw.double_sided,
+                        draw.mirrored,
+                    )?;
+                }
+            }
+            if want_shadow
+                && !shadow_casters.is_empty()
+                && let Some(ref mut shadow_pipes) = self.shadow_pipelines
+            {
+                for &(_, draw_idx) in &shadow_casters {
+                    let draw = &params.draws[draw_idx];
+                    if !draw_will_resolve(draw) {
+                        continue;
+                    }
+                    let wants_inst = effective_draw_instance_count(draw) > 0;
+                    let use_inst = wants_inst && shadow_pipes.instanced.is_some();
+                    shadow_pipes.variants_mut(use_inst).ensure_variant(
+                        &mut *ctx,
+                        draw.double_sided,
+                        draw.mirrored,
+                    )?;
+                }
+            }
+        }
+
+        // Replace/allocate retained color, depth, MSAA, and shadow targets
+        // BEFORE uploading new geometry so switching 4x -> 1x releases old MSAA
+        // targets before geometry upload (staying within the 64 MiB cap), and
+        // clean up any replaced color canvas if a later target allocation fails.
+        let color_replaced = ensure_retained_target(factory, &ore, &mut state.color, width, height)?;
 
         // Upload any not-yet-uploaded glTF assets and update changed procedural meshes.
         {
             let mut ctx = ore.borrow_mut();
-            ensure_depth_target_msaa(&mut *ctx, &mut state.depth, width, height, sample_count)?;
-            if sample_count > 1 {
-                ensure_msaa_color_target(
-                    &mut *ctx,
-                    &mut state.msaa_color,
-                    width,
-                    height,
-                    target_format,
-                    sample_count,
-                    "nux.scene3d.msaa_color",
-                )?;
-            } else {
-                state.msaa_color = None;
-            }
-            if want_shadow {
-                ensure_shadow_targets(&mut *ctx, &mut state.shadow_color, &mut state.shadow_depth)?;
+            let target_alloc_result = (|| -> Result<(), String> {
+                ensure_depth_target_msaa(&mut *ctx, &mut state.depth, width, height, sample_count)?;
+                if sample_count > 1 {
+                    ensure_msaa_color_target(
+                        &mut *ctx,
+                        &mut state.msaa_color,
+                        width,
+                        height,
+                        target_format,
+                        sample_count,
+                        "nux.scene3d.msaa_color",
+                    )?;
+                } else {
+                    state.msaa_color = None;
+                }
+                if want_shadow {
+                    ensure_shadow_targets(
+                        &mut *ctx,
+                        &mut state.shadow_color,
+                        &mut state.shadow_depth,
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = target_alloc_result {
+                if color_replaced {
+                    state.color = None;
+                }
+                return Err(err);
             }
 
             if self.fallback_white_tex.is_none() {
@@ -1382,17 +1544,7 @@ impl Scene3dGpuCache {
             && let (Some(shadow_color), Some(shadow_depth)) =
                 (state.shadow_color.as_ref(), state.shadow_depth.as_ref())
         {
-            let shadow_casters: Vec<(usize, usize)> = ordered_indices
-                .iter()
-                .enumerate()
-                .filter_map(|(slot_idx, &draw_idx)| {
-                    if draw_casts_directional_shadow(&params.draws[draw_idx]) {
-                        Some((slot_idx, draw_idx))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let shadow_pipes: &CompiledShadowPipelines = shadow_pipes;
 
             let shadow_bgs: Vec<AnyResourceHandle> = {
                 let mut ctx = ore.borrow_mut();
@@ -1531,15 +1683,12 @@ impl Scene3dGpuCache {
                     let eff_inst = effective_draw_instance_count(draw);
                     let use_inst =
                         inst_vb.is_some() && eff_inst > 0 && shadow_pipes.instanced.is_some();
-                    let variant_set = if use_inst {
-                        shadow_pipes
-                            .instanced
-                            .as_ref()
-                            .unwrap_or(&shadow_pipes.non_instanced)
-                    } else {
-                        &shadow_pipes.non_instanced
+                    let variant_set = shadow_pipes.variants(use_inst);
+                    let Some(pipeline) =
+                        variant_set.pipeline_for(draw.double_sided, draw.mirrored)
+                    else {
+                        continue;
                     };
-                    let pipeline = variant_set.pipeline_for(draw.double_sided, draw.mirrored);
                     pass.setPipeline(Some(pipeline));
                     pass.setBindGroup(0, Some(&shadow_bgs[si]), None, 0);
                     pass.setVertexBuffer(0, Some(vb), 0);
@@ -1555,42 +1704,6 @@ impl Scene3dGpuCache {
         }
 
         // ---- Pass 1: Main color + depth PBR / Material3D pass ----
-        if ordered_indices
-            .iter()
-            .any(|&idx| params.draws[idx].blend_mode == Scene3dBlendMode::Additive)
-        {
-            let mut ctx = ore.borrow_mut();
-            for &draw_idx in &ordered_indices {
-                let draw = &params.draws[draw_idx];
-                if draw.blend_mode != Scene3dBlendMode::Additive {
-                    continue;
-                }
-                let wants_inst = effective_draw_instance_count(draw) > 0;
-                let custom_mat_id = draw
-                    .custom_material
-                    .as_ref()
-                    .map(|m| m.asset_id)
-                    .filter(|&aid| {
-                        self.custom_materials
-                            .get(&(aid, sample_count))
-                            .is_some_and(|p| !wants_inst || p.instanced.is_some())
-                    });
-                let target_pipes = if let Some(aid) = custom_mat_id {
-                    self.custom_materials.get_mut(&(aid, sample_count))
-                } else {
-                    self.pbr_pipelines.get_mut(&sample_count)
-                };
-                if let Some(pipes) = target_pipes {
-                    let use_inst = wants_inst && pipes.instanced.is_some();
-                    pipes.variants_mut(use_inst).ensure_additive_variant(
-                        &mut *ctx,
-                        draw.double_sided,
-                        draw.mirrored,
-                    )?;
-                }
-            }
-        }
-
         let Some(pbr_pipes) = self.pbr_pipelines.get(&sample_count) else {
             return Ok(None);
         };
@@ -1902,8 +2015,11 @@ impl Scene3dGpuCache {
                     .and_then(|aid| self.custom_materials.get(&(aid, sample_count)))
                     .unwrap_or(pbr_pipes);
                 let variant_set = pipes.variants(use_inst);
-                let pipeline =
-                    variant_set.pipeline_for(draw.blend_mode, draw.double_sided, draw.mirrored);
+                let Some(pipeline) =
+                    variant_set.pipeline_for(draw.blend_mode, draw.double_sided, draw.mirrored)
+                else {
+                    continue;
+                };
                 pass.setPipeline(Some(pipeline));
                 pass.setBindGroup(0, Some(bg0), None, 0);
                 if let Some(bg1) = bg1 {
@@ -2534,42 +2650,6 @@ fn build_color_variant_set(
         Some(fs_entry),
     );
 
-    let mut build_variant = |blend_mode: Scene3dBlendMode,
-                             double_sided: bool,
-                             winding: FaceWinding|
-     -> Result<AnyResourceHandle, String> {
-        build_single_color_pipeline(
-            ctx,
-            vs_mod,
-            vs_entry,
-            fs_mod,
-            fs_entry,
-            &group0_layout,
-            group1_layout.as_ref(),
-            format,
-            sample_count,
-            instanced,
-            label,
-            blend_mode,
-            double_sided,
-            winding,
-        )
-    };
-
-    let opaque_ccw = build_variant(Scene3dBlendMode::Opaque, false, FaceWinding::counterClockwise)?;
-    let opaque_cw = build_variant(Scene3dBlendMode::Opaque, false, FaceWinding::clockwise)?;
-    let opaque_double_sided_ccw =
-        build_variant(Scene3dBlendMode::Opaque, true, FaceWinding::counterClockwise)?;
-    let opaque_double_sided_cw =
-        build_variant(Scene3dBlendMode::Opaque, true, FaceWinding::clockwise)?;
-    let blend_ccw =
-        build_variant(Scene3dBlendMode::AlphaBlend, false, FaceWinding::counterClockwise)?;
-    let blend_cw = build_variant(Scene3dBlendMode::AlphaBlend, false, FaceWinding::clockwise)?;
-    let blend_double_sided_ccw =
-        build_variant(Scene3dBlendMode::AlphaBlend, true, FaceWinding::counterClockwise)?;
-    let blend_double_sided_cw =
-        build_variant(Scene3dBlendMode::AlphaBlend, true, FaceWinding::clockwise)?;
-
     Ok(PipelineVariantSet {
         group0_layout,
         group1_layout,
@@ -2581,18 +2661,7 @@ fn build_color_variant_set(
         sample_count: sample_count.max(1),
         instanced,
         label: label.to_owned(),
-        opaque_ccw,
-        opaque_cw,
-        opaque_double_sided_ccw,
-        opaque_double_sided_cw,
-        blend_ccw,
-        blend_cw,
-        blend_double_sided_ccw,
-        blend_double_sided_cw,
-        add_ccw: None,
-        add_cw: None,
-        add_double_sided_ccw: None,
-        add_double_sided_cw: None,
+        variants: std::array::from_fn(|_| None),
     })
 }
 
@@ -2757,14 +2826,51 @@ fn compile_custom_material_pipelines(
     sample_count: u32,
 ) -> Result<CompiledScene3dPipelines, String> {
     let artifact = decode_hook_artifact(asset_id, artifact_bytes, provenance, profile)?;
-    compile_scene3d_color_shader(
+    let mut compiled = compile_scene3d_color_shader(
         ore,
         &artifact,
         profile,
         format,
         sample_count,
         "nuxie.scene3d.material",
-    )
+    )?;
+    // Validate custom Material3d shaders eagerly across `Opaque` and
+    // `AlphaBlend` inside `prepare_custom_materials_for_samples` BEFORE
+    // `draw_scene3d` bakes alpha mode, culling, UBOs, and shadow eligibility
+    // into draw packets or caches surfaces (leaving `Additive` lazy until an
+    // additive draw requests it, and keeping built-in PBR and Shadow 100%
+    // lazy). If only the instanced entry fails pipeline validation, drop
+    // `instanced` so instancing fallback is decided before packet construction.
+    let mut ctx = ore.borrow_mut();
+    for blend_mode in [Scene3dBlendMode::Opaque, Scene3dBlendMode::AlphaBlend] {
+        for double_sided in [false, true] {
+            for mirrored in [false, true] {
+                compiled
+                    .non_instanced
+                    .ensure_variant(&mut *ctx, blend_mode, double_sided, mirrored)?;
+            }
+        }
+    }
+    if let Some(inst) = compiled.instanced.as_mut() {
+        let mut inst_ok = true;
+        'inst_validate: for blend_mode in [Scene3dBlendMode::Opaque, Scene3dBlendMode::AlphaBlend] {
+            for double_sided in [false, true] {
+                for mirrored in [false, true] {
+                    if inst
+                        .ensure_variant(&mut *ctx, blend_mode, double_sided, mirrored)
+                        .is_err()
+                    {
+                        inst_ok = false;
+                        break 'inst_validate;
+                    }
+                }
+            }
+        }
+        if !inst_ok {
+            compiled.instanced = None;
+        }
+    }
+    Ok(compiled)
 }
 
 fn build_shadow_variant_set(
@@ -2787,7 +2893,31 @@ fn build_shadow_variant_set(
         Some(fs_entry),
     )
     .ok_or_else(|| "scene3d shadow shader missing Group 0 bind group layout".to_owned())?;
-    let layout_refs = [Some(&group0_layout)];
+
+    Ok(ShadowVariantSet {
+        group0_layout,
+        vs_mod: vs_mod.clone(),
+        vs_entry: vs_entry.to_owned(),
+        fs_mod: fs_mod.clone(),
+        fs_entry: fs_entry.to_owned(),
+        instanced,
+        variants: std::array::from_fn(|_| None),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_shadow_pipeline(
+    ctx: &mut dyn ContextApi,
+    vs_mod: &AnyResourceHandle,
+    vs_entry: &str,
+    fs_mod: &AnyResourceHandle,
+    fs_entry: &str,
+    group0_layout: &AnyResourceHandle,
+    instanced: bool,
+    double_sided: bool,
+    winding: FaceWinding,
+) -> Result<AnyResourceHandle, String> {
+    let layout_refs = [Some(group0_layout)];
 
     let pos_attr = [
         VertexAttribute {
@@ -2867,59 +2997,43 @@ fn build_shadow_variant_set(
         (&buffers_single, 1)
     };
 
-    let mut build_variant =
-        |double_sided: bool, winding: FaceWinding| -> Result<AnyResourceHandle, String> {
-            let mut desc = PipelineDesc {
-                vertexModule: Some(vs_mod),
-                vertexEntryPoint: Some(vs_entry),
-                fragmentModule: Some(fs_mod),
-                fragmentEntryPoint: Some(fs_entry),
-                vertexBuffers: Some(vb_slice),
-                vertexBufferCount: vb_count,
-                topology: PrimitiveTopology::triangleList,
-                indexFormat: IndexFormat::uint32,
-                cullMode: if double_sided {
-                    CullMode::none
-                } else {
-                    CullMode::back
-                },
-                winding,
-                colorCount: 1,
-                depthStencil: DepthStencilState {
-                    format: TextureFormat::depth32float,
-                    depthCompare: CompareFunction::less,
-                    depthWriteEnabled: true,
-                    ..DepthStencilState::default()
-                },
-                sampleCount: 1,
-                bindGroupLayouts: Some(&layout_refs),
-                bindGroupLayoutCount: layout_refs.len() as u32,
-                label: Some(SCENE3D_SHADOW_LABEL),
-                ..PipelineDesc::default()
-            };
-            desc.colorTargets[0] = ColorTargetState {
-                format: TextureFormat::rgba8unorm,
-                blendEnabled: false,
-                blend: BlendState::default(),
-                writeMask: ColorWriteMask::all,
-            };
-            let mut error = String::new();
-            ctx.makePipeline(&desc, Some(&mut error))
-                .ok_or_else(|| format!("scene3d shadow pipeline failed: {error}"))
-        };
-
-    let ccw = build_variant(false, FaceWinding::counterClockwise)?;
-    let cw = build_variant(false, FaceWinding::clockwise)?;
-    let double_sided_ccw = build_variant(true, FaceWinding::counterClockwise)?;
-    let double_sided_cw = build_variant(true, FaceWinding::clockwise)?;
-
-    Ok(ShadowVariantSet {
-        group0_layout,
-        ccw,
-        cw,
-        double_sided_ccw,
-        double_sided_cw,
-    })
+    let mut desc = PipelineDesc {
+        vertexModule: Some(vs_mod),
+        vertexEntryPoint: Some(vs_entry),
+        fragmentModule: Some(fs_mod),
+        fragmentEntryPoint: Some(fs_entry),
+        vertexBuffers: Some(vb_slice),
+        vertexBufferCount: vb_count,
+        topology: PrimitiveTopology::triangleList,
+        indexFormat: IndexFormat::uint32,
+        cullMode: if double_sided {
+            CullMode::none
+        } else {
+            CullMode::back
+        },
+        winding,
+        colorCount: 1,
+        depthStencil: DepthStencilState {
+            format: TextureFormat::depth32float,
+            depthCompare: CompareFunction::less,
+            depthWriteEnabled: true,
+            ..DepthStencilState::default()
+        },
+        sampleCount: 1,
+        bindGroupLayouts: Some(&layout_refs),
+        bindGroupLayoutCount: layout_refs.len() as u32,
+        label: Some(SCENE3D_SHADOW_LABEL),
+        ..PipelineDesc::default()
+    };
+    desc.colorTargets[0] = ColorTargetState {
+        format: TextureFormat::rgba8unorm,
+        blendEnabled: false,
+        blend: BlendState::default(),
+        writeMask: ColorWriteMask::all,
+    };
+    let mut error = String::new();
+    ctx.makePipeline(&desc, Some(&mut error))
+        .ok_or_else(|| format!("scene3d shadow pipeline failed: {error}"))
 }
 
 fn compile_scene3d_shadow_pipelines(
@@ -3496,6 +3610,394 @@ mod tests {
                 0,
             ),
             1
+        );
+    }
+
+    #[test]
+    fn lazy_color_and_shadow_variant_sets_compile_zero_pipelines_eagerly_and_cache_per_permutation() {
+        use nux_ore_metal::context::{Context, ContextApi, FrameDescriptor, ShaderTarget};
+        use nux_ore_metal::gpu_resource::ResourceHandle;
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc,
+            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use std::cell::RefCell;
+        use std::ffi::c_void;
+
+        struct CountingOreContext {
+            base: Context,
+            pipeline_compiles: usize,
+        }
+
+        impl CountingOreContext {
+            fn new() -> Self {
+                Self {
+                    base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+                    pipeline_compiles: 0,
+                }
+            }
+        }
+
+        impl ContextApi for CountingOreContext {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, message: &str) {
+                self.base.setLastError(message);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, desc: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                let mut module = nux_ore_metal::new_shader_module_backend_base();
+                module.applyBindingMapFromDesc(desc);
+                Some(ResourceHandle::new(None, module).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                Some(ResourceHandle::new(None, nux_ore_metal::new_bind_group_layout_backend_base()).erase())
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                self.pipeline_compiles += 1;
+                let base = nux_ore_metal::new_pipeline_backend_base_without_manager(desc)?;
+                Some(ResourceHandle::new(None, base).erase())
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+        }
+
+        let ctx_concrete = Rc::new(RefCell::new(CountingOreContext::new()));
+        let ore: OreContextHandle = ctx_concrete.clone();
+
+        // Compiling both PBR (non-instanced + instanced) and Shadow (non-instanced
+        // + instanced) must compile ZERO pipelines eagerly (previously 24).
+        let mut pbr = compile_scene3d_pbr_pipelines(
+            &ore,
+            nux_model3d::SCENE3D_PBR_SHADER_RSTB,
+            GpuCanvasShaderProfile::WebGpu,
+            TextureFormat::rgba8unorm,
+            1,
+        )
+        .expect("compile PBR shader metadata");
+        let mut shadow = compile_scene3d_shadow_pipelines(
+            &ore,
+            nux_model3d::SCENE3D_SHADOW_SHADER_RSTB,
+            GpuCanvasShaderProfile::WebGpu,
+        )
+        .expect("compile shadow shader metadata");
+        assert!(pbr.instanced.is_some());
+        assert!(shadow.instanced.is_some());
+        assert_eq!(
+            ctx_concrete.borrow().pipeline_compiles,
+            0,
+            "Scene3D shader setup must compile zero render pipelines eagerly"
+        );
+
+        // First draw compiles only its exact (blend_mode, double_sided, mirrored)
+        // variant; repeat ensures hit the cache with zero extra compiles.
+        {
+            let mut ctx = ctx_concrete.borrow_mut();
+            pbr.variants_mut(false)
+                .ensure_variant(&mut *ctx, Scene3dBlendMode::Opaque, false, false)
+                .expect("opaque ccw");
+            pbr.variants_mut(false)
+                .ensure_variant(&mut *ctx, Scene3dBlendMode::Opaque, false, false)
+                .expect("cached opaque ccw");
+        }
+        assert_eq!(ctx_concrete.borrow().pipeline_compiles, 1);
+        assert!(pbr.variants(false).pipeline_for(Scene3dBlendMode::Opaque, false, false).is_some());
+        assert!(pbr.variants(false).pipeline_for(Scene3dBlendMode::AlphaBlend, false, false).is_none());
+        assert!(pbr.variants(true).pipeline_for(Scene3dBlendMode::Opaque, false, false).is_none());
+
+        // Distinct blend/cull/winding/instancing combinations compile once each.
+        {
+            let mut ctx = ctx_concrete.borrow_mut();
+            pbr.variants_mut(false)
+                .ensure_variant(&mut *ctx, Scene3dBlendMode::AlphaBlend, true, true)
+                .expect("blend double-sided cw");
+            pbr.variants_mut(true)
+                .ensure_variant(&mut *ctx, Scene3dBlendMode::Additive, false, true)
+                .expect("instanced additive cw");
+            shadow
+                .variants_mut(false)
+                .ensure_variant(&mut *ctx, false, false)
+                .expect("shadow ccw");
+            shadow
+                .variants_mut(false)
+                .ensure_variant(&mut *ctx, false, false)
+                .expect("cached shadow ccw");
+            shadow
+                .variants_mut(true)
+                .ensure_variant(&mut *ctx, true, true)
+                .expect("instanced shadow double-sided cw");
+        }
+        assert_eq!(ctx_concrete.borrow().pipeline_compiles, 5);
+        assert!(shadow.variants(false).pipeline_for(false, false).is_some());
+        assert!(shadow.variants(false).pipeline_for(true, false).is_none());
+        assert!(shadow.variants(true).pipeline_for(true, true).is_some());
+    }
+
+    #[test]
+    fn custom_material_eviction_ensures_pbr_fallback_for_earlier_draws_sharing_material() {
+        use nux_ore_metal::context::{Context, ContextApi, FrameDescriptor, ShaderTarget};
+        use nux_ore_metal::gpu_resource::ResourceHandle;
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc,
+            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use std::cell::RefCell;
+        use std::ffi::c_void;
+
+        struct SelectiveFailOreContext {
+            base: Context,
+            fail_custom_blend_enabled: bool,
+            fail_all_custom: bool,
+            fail_custom_instanced: bool,
+        }
+
+        impl SelectiveFailOreContext {
+            fn new() -> Self {
+                Self {
+                    base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+                    fail_custom_blend_enabled: false,
+                    fail_all_custom: false,
+                    fail_custom_instanced: false,
+                }
+            }
+        }
+
+        impl ContextApi for SelectiveFailOreContext {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, message: &str) {
+                self.base.setLastError(message);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, desc: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                let mut module = nux_ore_metal::new_shader_module_backend_base();
+                module.applyBindingMapFromDesc(desc);
+                Some(ResourceHandle::new(None, module).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                Some(
+                    ResourceHandle::new(None, nux_ore_metal::new_bind_group_layout_backend_base())
+                        .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                error: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                let is_custom = desc.label == Some("nuxie.scene3d.material");
+                if is_custom
+                    && (self.fail_all_custom
+                        || (self.fail_custom_instanced && desc.vertexBufferCount == 2)
+                        || (self.fail_custom_blend_enabled && desc.colorTargets[0].blendEnabled))
+                {
+                    if let Some(err) = error {
+                        *err = "injected custom pipeline compile failure".to_owned();
+                    }
+                    return None;
+                }
+                let base = nux_ore_metal::new_pipeline_backend_base_without_manager(desc)?;
+                Some(ResourceHandle::new(None, base).erase())
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+        }
+
+        // 1. Eager validation inside `compile_custom_material_pipelines` rejects
+        //    non-compilable custom shaders up front and drops failing instanced
+        //    entry points before draw packets are constructed.
+        let ctx_fail_all = Rc::new(RefCell::new({
+            let mut c = SelectiveFailOreContext::new();
+            c.fail_all_custom = true;
+            c
+        }));
+        let ore_fail_all: OreContextHandle = ctx_fail_all.clone();
+        assert!(
+            compile_custom_material_pipelines(
+                &ore_fail_all,
+                1,
+                nux_model3d::SCENE3D_PBR_SHADER_RSTB,
+                None,
+                GpuCanvasShaderProfile::WebGpu,
+                TextureFormat::rgba8unorm,
+                1,
+            )
+            .is_err(),
+            "custom material whose canonical pipeline fails must fail prepare up front"
+        );
+
+        let ctx_fail_inst = Rc::new(RefCell::new({
+            let mut c = SelectiveFailOreContext::new();
+            c.fail_custom_instanced = true;
+            c
+        }));
+        let ore_fail_inst: OreContextHandle = ctx_fail_inst.clone();
+        let mut compiled_no_inst = compile_custom_material_pipelines(
+            &ore_fail_inst,
+            2,
+            nux_model3d::SCENE3D_PBR_SHADER_RSTB,
+            None,
+            GpuCanvasShaderProfile::WebGpu,
+            TextureFormat::rgba8unorm,
+            1,
+        )
+        .expect("non-instanced custom material should still succeed");
+        assert!(
+            compiled_no_inst.instanced.is_none(),
+            "instanced variant set must be dropped up front when its canonical pipeline fails"
+        );
+        assert!(
+            compiled_no_inst
+                .non_instanced
+                .pipeline_for(Scene3dBlendMode::Opaque, false, false)
+                .is_some()
+                && compiled_no_inst
+                    .non_instanced
+                    .pipeline_for(Scene3dBlendMode::AlphaBlend, false, false)
+                    .is_some()
+                && compiled_no_inst
+                    .non_instanced
+                    .pipeline_for(Scene3dBlendMode::Additive, false, false)
+                    .is_none(),
+            "custom material preflight should compile Opaque + AlphaBlend (8 variants) and keep Additive lazy"
+        );
+        compiled_no_inst
+            .non_instanced
+            .ensure_variant(&mut *ore_fail_inst.borrow_mut(), Scene3dBlendMode::Additive, false, false)
+            .expect("custom additive variant should compile lazily on demand");
+        assert!(
+            compiled_no_inst
+                .non_instanced
+                .pipeline_for(Scene3dBlendMode::Additive, false, false)
+                .is_some()
+        );
+
+        // 2. When a non-default variant (e.g. AlphaBlend) of a custom material
+        //    fails pipeline compilation, `compile_custom_material_pipelines`
+        //    rejects the custom material up front during prepare (before any
+        //    draw packets, shadows, or retained surfaces are built).
+        let ctx_blend_fail = Rc::new(RefCell::new({
+            let mut c = SelectiveFailOreContext::new();
+            c.fail_custom_blend_enabled = true;
+            c
+        }));
+        let ore_blend_fail: OreContextHandle = ctx_blend_fail.clone();
+        assert!(
+            compile_custom_material_pipelines(
+                &ore_blend_fail,
+                42,
+                nux_model3d::SCENE3D_PBR_SHADER_RSTB,
+                None,
+                GpuCanvasShaderProfile::WebGpu,
+                TextureFormat::rgba8unorm,
+                1,
+            )
+            .is_err(),
+            "custom material failing any blend/cull variant must fail up front before packet construction"
         );
     }
 }

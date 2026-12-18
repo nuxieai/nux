@@ -3709,87 +3709,11 @@ pub(crate) fn initGPUObjects(context: &mut RenderContextWebGPUImpl) {
     );
     *context.m_nullTextureView = makeView(&context.m_nullTexture);
 
-    let colorRamp = newColorRampPipeline(context);
-    let tessellate = newTessellatePipeline(context);
-    let featherAtlas = newFeatherAtlasPipeline(context);
-    *context.m_colorRampPipeline = Some(Box::new(colorRamp));
-    *context.m_tessellatePipeline = Some(Box::new(tessellate));
-    *context.m_featherAtlasPipeline = Some(Box::new(featherAtlas));
-    prewarmAtomicUbershaderPipelines(context);
-}
-
-fn prewarmAtomicUbershaderPipelines(context: &mut RenderContextWebGPUImpl) {
-    use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp::{
-        DrawContents, DrawType, InterlockMode, ShaderFeatures, ShaderMiscFlags,
-    };
-
-    if !context.platformFeatures().supportsAtomicMode
-        || !context.platformFeatures().avoidFixedFunctionAtomicColorOutput
-    {
-        return;
-    }
-
-    const ATOMIC_PREWARM_SPECS: [(DrawType, ShaderMiscFlags); 9] = [
-        (
-            DrawType::renderPassInitialize,
-            ShaderMiscFlags::storeColorClear,
-        ),
-        (
-            DrawType::renderPassInitialize,
-            ShaderMiscFlags::loadColorFromDstTexture,
-        ),
-        (DrawType::renderPassInitialize, ShaderMiscFlags::none),
-        (DrawType::midpointFanPatches, ShaderMiscFlags::none),
-        (DrawType::interiorTriangulation, ShaderMiscFlags::none),
-        (DrawType::featherAtlasBlit, ShaderMiscFlags::none),
-        (DrawType::imageRect, ShaderMiscFlags::none),
-        (DrawType::imageMesh, ShaderMiscFlags::none),
-        (
-            DrawType::renderPassResolve,
-            ShaderMiscFlags::coalescedResolveAndTransfer,
-        ),
-    ];
-
-    for (drawType, shaderMiscFlags) in ATOMIC_PREWARM_SPECS {
-        let shaderFeatures = atomicUbershaderFeatures(
-            ShaderFeatures::NONE,
-            drawType,
-            shaderMiscFlags,
-            false,
-            context.platformFeatures(),
-        );
-        for framebufferFormat in [TextureFormat::BGRA8Unorm, TextureFormat::RGBA8Unorm] {
-            let key = drawPipelineKey(
-                drawType,
-                shaderFeatures,
-                InterlockMode::atomics,
-                shaderMiscFlags,
-                DrawContents::none,
-                false,
-                nux_render_api::BlendMode::SrcOver,
-                framebufferFormat,
-                false,
-                false,
-                context.platformFeatures(),
-            );
-            if !context.m_drawPipelines.contains_key(&key) {
-                let pipeline = newDrawPipeline(
-                    context,
-                    drawType,
-                    shaderFeatures,
-                    InterlockMode::atomics,
-                    shaderMiscFlags,
-                    DrawContents::none,
-                    nux_render_api::BlendMode::SrcOver,
-                    false,
-                    framebufferFormat,
-                    false,
-                    false,
-                );
-                context.m_drawPipelines.insert(key, pipeline);
-            }
-        }
-    }
+    // Helper pipelines (color ramp, tessellate, feather atlas) and atomic
+    // ubershader draw pipelines are compiled lazily on first use during flush
+    // instead of executing 22 synchronous CreateRenderPipeline calls during
+    // context startup. `atomicUbershaderFeatures` and `m_wgslShaderModules`
+    // still collapse feature-bit churn and cache compiled WGSL modules.
 }
 
 fn makeTexture(
@@ -4065,6 +3989,10 @@ unsafe fn encodeOffscreenPasses(
     use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_hpp as gpu;
 
     if desc.gradDataHeight > 0 {
+        if context.m_colorRampPipeline.is_none() {
+            let colorRamp = newColorRampPipeline(context);
+            *context.m_colorRampPipeline = Some(Box::new(colorRamp));
+        }
         let pipeline = context
             .m_colorRampPipeline
             .as_ref()
@@ -4111,6 +4039,10 @@ unsafe fn encodeOffscreenPasses(
     }
 
     if desc.tessVertexSpanCount > 0 {
+        if context.m_tessellatePipeline.is_none() {
+            let tessellate = newTessellatePipeline(context);
+            *context.m_tessellatePipeline = Some(Box::new(tessellate));
+        }
         let pipeline = context
             .m_tessellatePipeline
             .as_ref()
@@ -4175,6 +4107,10 @@ unsafe fn encodeOffscreenPasses(
     }
 
     if desc.featherAtlasFillBatchCount | desc.featherAtlasStrokeBatchCount != 0 {
+        if context.m_featherAtlasPipeline.is_none() {
+            let featherAtlas = newFeatherAtlasPipeline(context);
+            *context.m_featherAtlasPipeline = Some(Box::new(featherAtlas));
+        }
         let pipeline = context
             .m_featherAtlasPipeline
             .as_ref()
