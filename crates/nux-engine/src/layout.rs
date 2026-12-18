@@ -564,7 +564,10 @@ impl LayoutTable {
 
     #[inline]
     pub fn hover_border_color(&self, id: BoxId) -> Option<u32> {
-        self.hover_border_color.get(id.as_usize()).copied().flatten()
+        self.hover_border_color
+            .get(id.as_usize())
+            .copied()
+            .flatten()
     }
 
     #[inline]
@@ -845,6 +848,12 @@ impl LayoutTable {
         } else {
             Some(self.css_slot_value(id, keys::Z_INDEX).round() as i32)
         }
+    }
+
+    /// Whether this box is CSS-positioned (`position: relative` or `position: absolute`).
+    #[inline]
+    pub fn is_positioned(&self, id: BoxId) -> bool {
+        matches!(self.css_slot_value(id, keys::POSITION) as u8, 1 | 2)
     }
 
     /// CSS `fadeOutside` mode (`0=in-screen, 1=outside-faded, 2=outside-own, 3=above-list`).
