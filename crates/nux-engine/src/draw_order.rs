@@ -3826,8 +3826,12 @@ impl DrawOrder {
                         owner_clip_axes,
                     )
                     .map(|(x0, y0, x1, y1)| (x0 - pad_l, y0 - pad_t, x1 + pad_r, y1 + pad_b));
-                    let final_bounds = raw_bounds
-                        .and_then(|b| clamp_bounds_to_viewport(transforms, node, b, max_pad));
+                    let final_bounds = if inside_active_capture {
+                        raw_bounds
+                    } else {
+                        raw_bounds
+                            .and_then(|b| clamp_bounds_to_viewport(transforms, node, b, max_pad))
+                    };
                     if let Some((min_x, min_y, max_x, max_y)) = final_bounds {
                         w = (max_x - min_x).max(0.0);
                         h = (max_y - min_y).max(0.0);
@@ -6505,18 +6509,24 @@ fn compute_subtree_local_painted_bounds(
         };
         let rel = inv_owner * transforms.world(node);
         let m = rel.values();
+        let node_filter_pad = filters
+            .active_element_filter_for(node, tree, None)
+            .and_then(|fid| filters.entry(fid))
+            .map(|e| e.element_halo_outset_pt(None));
+        let mut sub_bounds = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        let dst_bounds: &mut (f32, f32, f32, f32) = if node_filter_pad.is_some() {
+            &mut sub_bounds
+        } else {
+            bounds
+        };
         if cw > 0.0 && ch > 0.0 && tree.node_is_css_visible(node) {
-            let (mut lx0, mut ly0, mut lx1, mut ly1) =
+            let (lx0, ly0, lx1, ly1) =
                 box_local_paint_bounds_with_shadows(tree, layout, shapes, node, cw, ch);
-            if let Some(fid) = filters.active_element_filter_for(node, tree, None)
-                && let Some(entry) = filters.entry(fid)
-            {
-                let (pl, pt, pr, pb) = entry.element_halo_outset_pt(None);
-                lx0 -= pl;
-                ly0 -= pt;
-                lx1 += pr;
-                ly1 += pb;
-            }
             let mut nmin_x = f32::INFINITY;
             let mut nmin_y = f32::INFINITY;
             let mut nmax_x = f32::NEG_INFINITY;
@@ -6541,57 +6551,82 @@ fn compute_subtree_local_painted_bounds(
                     None => (nmin_y, nmax_y),
                 };
                 if cx0 < cx1 && cy0 < cy1 {
-                    bounds.0 = bounds.0.min(cx0);
-                    bounds.1 = bounds.1.min(cy0);
-                    bounds.2 = bounds.2.max(cx1);
-                    bounds.3 = bounds.3.max(cy1);
+                    dst_bounds.0 = dst_bounds.0.min(cx0);
+                    dst_bounds.1 = dst_bounds.1.min(cy0);
+                    dst_bounds.2 = dst_bounds.2.max(cx1);
+                    dst_bounds.3 = dst_bounds.3.max(cy1);
                 }
             }
         }
         let (dcx, dcy) = box_clip_axes(tree, layout, node);
-        if dcx && dcy {
-            return true;
+        if !(dcx && dcy) {
+            let mut next_clip_x = clip_x;
+            let mut next_clip_y = clip_y;
+            if (dcx || dcy) && m[1].abs() <= 1e-5 && m[2].abs() <= 1e-5 {
+                let bx0 = m[4];
+                let bx1 = m[0] * cw.max(0.0) + m[4];
+                let by0 = m[5];
+                let by1 = m[3] * ch.max(0.0) + m[5];
+                if dcx && bx0.is_finite() && bx1.is_finite() {
+                    next_clip_x = intersect_interval(next_clip_x, (bx0, bx1));
+                }
+                if dcy && by0.is_finite() && by1.is_finite() {
+                    next_clip_y = intersect_interval(next_clip_y, (by0, by1));
+                }
+            }
+            let empty_clip = next_clip_x.is_some_and(|(lo, hi)| lo >= hi)
+                || next_clip_y.is_some_and(|(lo, hi)| lo >= hi);
+            if !empty_clip {
+                let mut child = tree.first_child(node);
+                while child.is_some() {
+                    if !visit(
+                        tree,
+                        layout,
+                        transforms,
+                        shapes,
+                        texts,
+                        media,
+                        videos,
+                        shaders,
+                        filters,
+                        inv_owner,
+                        child,
+                        next_clip_x,
+                        next_clip_y,
+                        dst_bounds,
+                    ) {
+                        return false;
+                    }
+                    child = tree.next_sibling(child);
+                }
+            }
         }
-        let mut next_clip_x = clip_x;
-        let mut next_clip_y = clip_y;
-        if (dcx || dcy) && m[1].abs() <= 1e-5 && m[2].abs() <= 1e-5 {
-            let bx0 = m[4];
-            let bx1 = m[0] * cw.max(0.0) + m[4];
-            let by0 = m[5];
-            let by1 = m[3] * ch.max(0.0) + m[5];
-            if dcx && bx0.is_finite() && bx1.is_finite() {
-                next_clip_x = intersect_interval(next_clip_x, (bx0, bx1));
+        if let Some((pl, pt, pr, pb)) = node_filter_pad
+            && sub_bounds.0 <= sub_bounds.2
+            && sub_bounds.1 <= sub_bounds.3
+        {
+            // Expand the entire painted subtree of this filtered descendant by its
+            // halo scaled into owner-local space so nested blur/shadow halos accumulate.
+            let scale_x = m[0].hypot(m[1]).max(1.0);
+            let scale_y = m[2].hypot(m[3]).max(1.0);
+            let sx0 = sub_bounds.0 - pl * scale_x;
+            let sy0 = sub_bounds.1 - pt * scale_y;
+            let sx1 = sub_bounds.2 + pr * scale_x;
+            let sy1 = sub_bounds.3 + pb * scale_y;
+            let (cx0, cx1) = match clip_x {
+                Some((lo, hi)) => (sx0.max(lo), sx1.min(hi)),
+                None => (sx0, sx1),
+            };
+            let (cy0, cy1) = match clip_y {
+                Some((lo, hi)) => (sy0.max(lo), sy1.min(hi)),
+                None => (sy0, sy1),
+            };
+            if cx0 < cx1 && cy0 < cy1 {
+                bounds.0 = bounds.0.min(cx0);
+                bounds.1 = bounds.1.min(cy0);
+                bounds.2 = bounds.2.max(cx1);
+                bounds.3 = bounds.3.max(cy1);
             }
-            if dcy && by0.is_finite() && by1.is_finite() {
-                next_clip_y = intersect_interval(next_clip_y, (by0, by1));
-            }
-            if next_clip_x.is_some_and(|(lo, hi)| lo >= hi)
-                || next_clip_y.is_some_and(|(lo, hi)| lo >= hi)
-            {
-                return true;
-            }
-        }
-        let mut child = tree.first_child(node);
-        while child.is_some() {
-            if !visit(
-                tree,
-                layout,
-                transforms,
-                shapes,
-                texts,
-                media,
-                videos,
-                shaders,
-                filters,
-                inv_owner,
-                child,
-                next_clip_x,
-                next_clip_y,
-                bounds,
-            ) {
-                return false;
-            }
-            child = tree.next_sibling(child);
         }
         true
     }

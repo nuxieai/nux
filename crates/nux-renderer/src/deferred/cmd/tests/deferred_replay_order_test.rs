@@ -130,6 +130,7 @@ fn frame(factory: &DeferredFactory, begin: u32, end: u32, canvas: u64) -> Deferr
                 end: begin,
                 starts_frame: false,
                 preserve_contents: false,
+                restore_state: false,
             },
             DeferredSegment {
                 target: SegmentTarget::Canvas,
@@ -138,6 +139,7 @@ fn frame(factory: &DeferredFactory, begin: u32, end: u32, canvas: u64) -> Deferr
                 end,
                 starts_frame: false,
                 preserve_contents: false,
+                restore_state: false,
             },
             DeferredSegment {
                 target: SegmentTarget::Screen,
@@ -146,6 +148,7 @@ fn frame(factory: &DeferredFactory, begin: u32, end: u32, canvas: u64) -> Deferr
                 end: b.command_bytes().len() as u32,
                 starts_frame: false,
                 preserve_contents: false,
+                restore_state: false,
             },
         ],
         ..Default::default()
@@ -523,6 +526,7 @@ fn a_replayed_restore_past_its_renderers_saves_is_dropped() {
             end: split,
             starts_frame: false,
             preserve_contents: false,
+            restore_state: false,
         },
         DeferredSegment {
             target: SegmentTarget::Screen,
@@ -531,6 +535,7 @@ fn a_replayed_restore_past_its_renderers_saves_is_dropped() {
             end: frame.commands.len() as u32,
             starts_frame: false,
             preserve_contents: false,
+            restore_state: false,
         },
     ];
     let mut sink = DepthSink {
