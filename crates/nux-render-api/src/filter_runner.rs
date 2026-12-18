@@ -23,7 +23,7 @@
 
 use std::rc::Rc;
 
-use nux_ore_metal::bind_group_layout::{bindingMapForStages, makeBindGroupLayoutFromBindingMap};
+use nux_ore_metal::bind_group_layout::{bindingMapForEntries, makeBindGroupLayoutFromBindingMap};
 use nux_ore_metal::context::ContextApi;
 use nux_ore_metal::gpu_resource::AnyResourceHandle;
 use nux_ore_metal::ore_cmd::ore_deferred_render_pass::beginRecordedRenderPass;
@@ -55,8 +55,9 @@ pub const MAX_GAUSSIAN_TAP_PAIRS: usize = 5;
 const MAX_DISCRETE_HALF_RADIUS: usize = MAX_GAUSSIAN_TAP_PAIRS * 2;
 /// Maximum working-mip sigma before advancing one 2x decimation level.
 const MAX_WORKING_SIGMA_PX: f32 = 4.2;
-/// Maximum decimation pyramid levels (`1/2 .. 1/32`).
-const MAX_DECIMATION_LEVELS: u32 = 5;
+/// Maximum decimation pyramid levels (`1/2 .. 1/128`), keeping working `sigma_eff <= 4.2`
+/// even for `64pt` blur at `8x` DPI (`512px`).
+const MAX_DECIMATION_LEVELS: u32 = 7;
 
 /// Embedded, unsigned-enveloped 4-backend RSTB v4 shader artifact for CSS filters.
 pub const BUILTIN_CSS_FILTER_RSTB: &[u8] = include_bytes!("../shaders/css_filter.rstb");
@@ -492,6 +493,7 @@ pub struct FilterSurfaceState {
     downsample_chain: Vec<ScratchTex>,
     ping_a: Option<ScratchTex>,
     ping_b: Option<ScratchTex>,
+    shadow_tmp: Option<ScratchTex>,
     ubos: Vec<AnyResourceHandle>,
 }
 
@@ -501,6 +503,7 @@ impl FilterSurfaceState {
         self.downsample_chain.clear();
         self.ping_a = None;
         self.ping_b = None;
+        self.shadow_tmp = None;
         self.ubos.clear();
     }
 
@@ -518,6 +521,9 @@ impl FilterSurfaceState {
         }
         if let Some(b) = &self.ping_b {
             total = total.saturating_add(u64::from(b.width) * u64::from(b.height) * 4);
+        }
+        if let Some(s) = &self.shadow_tmp {
+            total = total.saturating_add(u64::from(s.width) * u64::from(s.height) * 4);
         }
         total
     }
@@ -622,12 +628,17 @@ impl FilterGpuCache {
         // and composite tinted shadow under sharp source.
         // If blur or color-matrix also follows (or stands alone), chain cleanly into `out_view`.
         if let Some(ds) = shadow {
-            let need_post_stage = has_blur || has_cm;
-            let ds_target_view = if need_post_stage {
+            let ds_target_view = if has_blur {
                 let mut ctx = ore.borrow_mut();
-                ensure_scratch_tex(&mut *ctx, &mut state.ping_b, src_w, src_h, target_format)?;
+                ensure_scratch_tex(
+                    &mut *ctx,
+                    &mut state.shadow_tmp,
+                    src_w,
+                    src_h,
+                    target_format,
+                )?;
                 state
-                    .ping_b
+                    .shadow_tmp
                     .as_ref()
                     .map(|t| t.view.clone())
                     .ok_or_else(|| {
@@ -1359,7 +1370,12 @@ fn compile_filter_pipelines(
                       fs_entry: &str,
                       label: &'static str|
      -> Result<CompiledPassPipeline, String> {
-        let bmap = bindingMapForStages(vs_mod.shaderModuleBase(), fs_mod.shaderModuleBase());
+        let bmap = bindingMapForEntries(
+            vs_mod.shaderModuleBase(),
+            Some(vs_entry.as_str()),
+            fs_mod.shaderModuleBase(),
+            Some(fs_entry),
+        );
         let layout = makeBindGroupLayoutFromBindingMap(
             ctx,
             &bmap,
@@ -1486,7 +1502,9 @@ mod tests {
 
     #[test]
     fn gaussian_schedule_normalizes_to_unity_and_caps_working_sigma() {
-        for r_px in [0.5, 2.0, 4.2, 6.0, 12.0, 24.0, 48.0, 96.0, 192.0] {
+        for r_px in [
+            0.5, 2.0, 4.2, 6.0, 12.0, 24.0, 48.0, 96.0, 192.0, 256.0, 512.0,
+        ] {
             let s = plan_gaussian_schedule(r_px, 0);
             let sum =
                 s.center_weight + 2.0 * s.pair_weights[..s.pair_count].iter().copied().sum::<f32>();
@@ -1494,11 +1512,24 @@ mod tests {
                 (sum - 1.0).abs() < 1e-4,
                 "r_px={r_px}: Gaussian weight sum {sum} must equal 1.0"
             );
-            if r_px <= 128.0 {
+            assert!(
+                s.sigma_eff <= MAX_WORKING_SIGMA_PX + 1e-3,
+                "r_px={r_px}: sigma_eff={} exceeded cap (k={})",
+                s.sigma_eff,
+                s.decimation_k
+            );
+            // Effective discrete variance in full-res device pixels should match r_px^2 closely
+            // once r_px >= 2px (when tail truncation at 10 texels is negligible).
+            if r_px >= 2.0 {
+                let scale = (1u32 << s.decimation_k) as f32;
+                let mut var_working = 0.0f32;
+                for j in 0..s.pair_count {
+                    var_working += 2.0 * s.pair_weights[j] * s.pair_offsets[j] * s.pair_offsets[j];
+                }
+                let eff_sigma = var_working.sqrt() * scale;
                 assert!(
-                    s.sigma_eff <= MAX_WORKING_SIGMA_PX + 1e-3,
-                    "r_px={r_px}: sigma_eff={} exceeded cap",
-                    s.sigma_eff
+                    (eff_sigma - r_px).abs() / r_px < 0.08,
+                    "r_px={r_px}: effective sigma {eff_sigma} drifted too far from target"
                 );
             }
         }

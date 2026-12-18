@@ -1,0 +1,264 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use nux_ore_metal::context::{ContextApi, ReplayCaps, ShaderTarget};
+use nux_ore_metal::types::{Features, TextureFormat};
+use nux_render_api::{
+    BackdropFilterSpec, ColorInt, ColorMatrix5x4, CssFilterSpec, DeferredCanvasHost,
+    DeferredCanvasHostHandle, DropShadowSpec, Factory, FilterGpuCache, FilterSurfaceState,
+    NullFactory, OreContextHandle, RenderCanvas, RenderCanvasError, RenderCanvasFrame,
+    RenderCanvasFrameMode, RenderCanvasHandle, RenderImage, Renderer,
+};
+use nux_renderer::deferred::cmd::deferred_session::DeferredSession;
+
+struct DummyCanvas(u32, u32, Rc<dyn RenderImage>);
+impl RenderCanvas for DummyCanvas {
+    fn is_backed(&self) -> bool {
+        true
+    }
+    fn width(&self) -> u32 {
+        self.0
+    }
+    fn height(&self) -> u32 {
+        self.1
+    }
+    fn render_image(&self) -> Rc<dyn RenderImage> {
+        Rc::clone(&self.2)
+    }
+    fn begin_frame_with_mode(
+        &mut self,
+        _: ColorInt,
+        _: RenderCanvasFrameMode,
+    ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+        Err(RenderCanvasError::unsupported())
+    }
+}
+
+struct DummyHost;
+impl DeferredCanvasHost for DummyHost {
+    fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+        let img: Rc<dyn RenderImage> =
+            Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+        Some(Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img)))))
+    }
+    fn content_canvas_image(&mut self, canvas: &RenderCanvasHandle) -> Option<Rc<dyn RenderImage>> {
+        Some(canvas.borrow().render_image())
+    }
+    fn begin_canvas_content(
+        &mut self,
+        _: RenderCanvasHandle,
+        _: ColorInt,
+    ) -> Option<Box<dyn Renderer>> {
+        None
+    }
+    fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+}
+
+struct FilterTestFactory {
+    session: DeferredSession,
+    host: DeferredCanvasHostHandle,
+}
+
+impl Factory for FilterTestFactory {
+    fn ore(&mut self) -> Option<OreContextHandle> {
+        self.session.ore()
+    }
+    fn make_render_canvas(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+        let img: Rc<dyn RenderImage> =
+            Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+        Ok(Box::new(DummyCanvas(width, height, img)))
+    }
+    fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+        Some(Rc::clone(&self.host))
+    }
+    fn make_render_buffer(
+        &mut self,
+        ty: nux_render_api::RenderBufferType,
+        flags: nux_render_api::RenderBufferFlags,
+        size: usize,
+    ) -> Box<dyn nux_render_api::RenderBuffer> {
+        self.session.make_render_buffer(ty, flags, size)
+    }
+    fn make_linear_gradient(
+        &mut self,
+        sx: f32,
+        sy: f32,
+        ex: f32,
+        ey: f32,
+        colors: &[ColorInt],
+        stops: &[f32],
+    ) -> Box<dyn nux_render_api::RenderShader> {
+        self.session
+            .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+    }
+    fn make_radial_gradient(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        colors: &[ColorInt],
+        stops: &[f32],
+    ) -> Box<dyn nux_render_api::RenderShader> {
+        self.session.make_radial_gradient(cx, cy, r, colors, stops)
+    }
+    fn make_render_path(
+        &mut self,
+        raw: nux_render_api::RawPath,
+        rule: nux_render_api::FillRule,
+    ) -> Box<dyn nux_render_api::RenderPath> {
+        self.session.make_render_path(raw, rule)
+    }
+    fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+        self.session.make_empty_render_path()
+    }
+    fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+        self.session.make_render_paint()
+    }
+    fn decode_image(
+        &mut self,
+        data: &[u8],
+    ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+        self.session.decode_image(data)
+    }
+}
+
+#[test]
+fn css_filter_runner_records_all_passes_cleanly_across_all_four_backends() {
+    for target in [
+        ShaderTarget::wgsl,
+        ShaderTarget::glsl,
+        ShaderTarget::msl,
+        ShaderTarget::spirv,
+    ] {
+        let caps = ReplayCaps {
+            features: Features::default(),
+            featuresKnown: true,
+            shaderTarget: target,
+            canvasTargetFormat: TextureFormat::rgba8unorm,
+        };
+        let session = DeferredSession::with_caps(caps);
+        let ore = session.ore_context.clone();
+        let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(DummyHost));
+        let source_canvas = host
+            .borrow_mut()
+            .make_content_canvas(160, 120)
+            .expect("source content canvas");
+        let mut factory = FilterTestFactory { session, host };
+        let mut cache = FilterGpuCache::new();
+        let mut state = FilterSurfaceState::default();
+
+        // 1. Blur-only pass (downsampling + separable Gaussian H/V).
+        let blur_spec = CssFilterSpec {
+            blur_px: 12.0,
+            color_matrix: ColorMatrix5x4::IDENTITY,
+            drop_shadow: None,
+            min_decimation_k: 0,
+        };
+        let out = cache
+            .execute_element_filter(&mut factory, &mut state, &source_canvas, &blur_spec)
+            .unwrap_or_else(|e| panic!("target {target:?} blur failed: {e}"));
+        assert!(out.is_some(), "target {target:?} blur returned None");
+        assert!(
+            ore.borrow().lastError().is_empty(),
+            "target {target:?} blur ORE error: {}",
+            ore.borrow().lastError()
+        );
+
+        // 2. Single-pass color matrix only.
+        let cm_spec = CssFilterSpec {
+            blur_px: 0.0,
+            color_matrix: ColorMatrix5x4::then(
+                ColorMatrix5x4::brightness(1.2),
+                ColorMatrix5x4::saturate(1.6),
+            ),
+            drop_shadow: None,
+            min_decimation_k: 0,
+        };
+        let out = cache
+            .execute_element_filter(&mut factory, &mut state, &source_canvas, &cm_spec)
+            .unwrap_or_else(|e| panic!("target {target:?} color_matrix failed: {e}"));
+        assert!(
+            out.is_some(),
+            "target {target:?} color_matrix returned None"
+        );
+        assert!(
+            ore.borrow().lastError().is_empty(),
+            "target {target:?} color_matrix ORE error: {}",
+            ore.borrow().lastError()
+        );
+
+        // 3. Drop-shadow-only pass (small shadow blur k == 0).
+        let ds_spec = CssFilterSpec {
+            blur_px: 0.0,
+            color_matrix: ColorMatrix5x4::IDENTITY,
+            drop_shadow: Some(DropShadowSpec {
+                offset_x_px: 4.0,
+                offset_y_px: 6.0,
+                blur_px: 3.0,
+                color: 0x8000_0000,
+            }),
+            min_decimation_k: 0,
+        };
+        let out = cache
+            .execute_element_filter(&mut factory, &mut state, &source_canvas, &ds_spec)
+            .unwrap_or_else(|e| panic!("target {target:?} drop_shadow failed: {e}"));
+        assert!(out.is_some(), "target {target:?} drop_shadow returned None");
+        assert!(
+            ore.borrow().lastError().is_empty(),
+            "target {target:?} drop_shadow ORE error: {}",
+            ore.borrow().lastError()
+        );
+
+        // 4. Combined drop-shadow (k == 0) + element blur + fused color matrix
+        // (exercises separate `shadow_tmp` intermediate without aliasing `ping_b`).
+        let combined_spec = CssFilterSpec {
+            blur_px: 8.0,
+            color_matrix: ColorMatrix5x4::contrast(1.15),
+            drop_shadow: Some(DropShadowSpec {
+                offset_x_px: 2.0,
+                offset_y_px: 4.0,
+                blur_px: 2.0,
+                color: 0xA010_2030,
+            }),
+            min_decimation_k: 0,
+        };
+        let out = cache
+            .execute_element_filter(&mut factory, &mut state, &source_canvas, &combined_spec)
+            .unwrap_or_else(|e| panic!("target {target:?} combined failed: {e}"));
+        assert!(out.is_some(), "target {target:?} combined returned None");
+        assert!(
+            ore.borrow().lastError().is_empty(),
+            "target {target:?} combined ORE error: {}",
+            ore.borrow().lastError()
+        );
+
+        // 5. Backdrop filter pass with ROI and Android-style min_decimation_k = 2.
+        let mut backdrop_state = FilterSurfaceState::default();
+        let backdrop_spec = BackdropFilterSpec {
+            blur_px: 20.0,
+            color_matrix: ColorMatrix5x4::saturate(1.8),
+            roi_uv: [0.1, 0.2, 0.5, 0.4],
+            min_decimation_k: 2,
+        };
+        let out = cache
+            .execute_backdrop_filter(
+                &mut factory,
+                &mut backdrop_state,
+                &source_canvas,
+                80,
+                48,
+                &backdrop_spec,
+            )
+            .unwrap_or_else(|e| panic!("target {target:?} backdrop failed: {e}"));
+        assert!(out.is_some(), "target {target:?} backdrop returned None");
+        assert!(
+            ore.borrow().lastError().is_empty(),
+            "target {target:?} backdrop ORE error: {}",
+            ore.borrow().lastError()
+        );
+    }
+}
