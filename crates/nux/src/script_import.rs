@@ -661,7 +661,18 @@ impl EngineScriptBackend {
         host: Rc<RefCell<EngineScriptHost>>,
         factory: Rc<RefCell<Box<dyn Factory>>>,
     ) -> Self {
-        let persistent_context = factory.borrow().persistent_context();
+        let persistent_context = factory
+            .try_borrow()
+            .ok()
+            .and_then(|f| f.persistent_context());
+        Self::with_persistent_context(host, factory, persistent_context)
+    }
+
+    fn with_persistent_context(
+        host: Rc<RefCell<EngineScriptHost>>,
+        factory: Rc<RefCell<Box<dyn Factory>>>,
+        persistent_context: Option<nux_render_api::PersistentFactoryContext>,
+    ) -> Self {
         Self {
             host,
             factory,
@@ -710,10 +721,12 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
                         "missing registered script '{name}'"
                     )));
                 }
-                let persistent = self
-                    .persistent_context
-                    .clone()
-                    .or_else(|| self.factory.borrow().persistent_context());
+                let persistent = self.persistent_context.clone().or_else(|| {
+                    self.factory
+                        .try_borrow()
+                        .ok()
+                        .and_then(|f| f.persistent_context())
+                });
                 let mut host = self.host.borrow_mut();
                 host.set_pixel_ratio(pixel_ratio);
                 let program = if let Some(mut ctx) = persistent {
@@ -732,11 +745,13 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
         let mut script_host = nux_runtime::NoopScriptHost;
         // Release `self.factory` before invoking Luau so nested `Input<Component>`
         // artboards that instantiate child scripts never re-borrow `self.factory`.
-        let persistent = self
-            .persistent_context
-            .clone()
-            .or_else(|| self.factory.borrow().persistent_context());
-        let inner = if let Some(mut ctx) = persistent {
+        let persistent = self.persistent_context.clone().or_else(|| {
+            self.factory
+                .try_borrow()
+                .ok()
+                .and_then(|f| f.persistent_context())
+        });
+        let inner = if let Some(mut ctx) = persistent.clone() {
             vm.instantiate_registered_script_with_factory_and_size(
                 &program,
                 &mut script_host,
@@ -760,6 +775,7 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
             inner,
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
+            persistent_context: persistent,
             pixel_ratio,
         }))
     }
@@ -769,6 +785,7 @@ struct EngineScriptInstanceAdapter {
     inner: Box<dyn ScriptInstance>,
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
+    persistent_context: Option<nux_render_api::PersistentFactoryContext>,
     pixel_ratio: f32,
 }
 
@@ -814,6 +831,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
                     tpl,
                     Rc::clone(&self.host),
                     Rc::clone(&self.factory),
+                    self.persistent_context.clone(),
                     init,
                     self.pixel_ratio,
                 )),
@@ -850,7 +868,12 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         // Release `self.factory` before invoking `init(self, context)` so scripts
         // calling `self.card:instance()` on a nested `Input<Component>` canvas do not
         // re-borrow `self.factory`.
-        let persistent = self.factory.borrow().persistent_context();
+        let persistent = self.persistent_context.clone().or_else(|| {
+            self.factory
+                .try_borrow()
+                .ok()
+                .and_then(|f| f.persistent_context())
+        });
         if let Some(mut ctx) = persistent {
             return self
                 .inner
@@ -1165,6 +1188,7 @@ struct EngineScriptArtboard {
     template: nux_engine::ScriptArtboardTemplate,
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
+    persistent_context: Option<nux_render_api::PersistentFactoryContext>,
     scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
     scene: Rc<RefCell<nux_engine::Scene>>,
     frame_origin: bool,
@@ -1175,6 +1199,7 @@ impl EngineScriptArtboard {
         template: nux_engine::ScriptArtboardTemplate,
         host: Rc<RefCell<EngineScriptHost>>,
         factory: Rc<RefCell<Box<dyn Factory>>>,
+        persistent_context: Option<nux_render_api::PersistentFactoryContext>,
         scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
         pixel_ratio: f32,
     ) -> Self {
@@ -1182,9 +1207,10 @@ impl EngineScriptArtboard {
         scene.set_pixel_ratio(pixel_ratio);
         scene
             .scripts
-            .set_external_backend(Box::new(EngineScriptBackend::new(
+            .set_external_backend(Box::new(EngineScriptBackend::with_persistent_context(
                 Rc::clone(&host),
                 Rc::clone(&factory),
+                persistent_context.clone(),
             )));
         if let Some(init) = scene_init.as_ref() {
             init(&mut scene);
@@ -1199,6 +1225,7 @@ impl EngineScriptArtboard {
             template,
             host,
             factory,
+            persistent_context,
             scene_init,
             scene: Rc::new(RefCell::new(scene)),
             frame_origin: true,
@@ -1212,6 +1239,7 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
             template: self.template.clone(),
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
+            persistent_context: self.persistent_context.clone(),
             scene_init: self.scene_init.clone(),
             scene: Rc::clone(&self.scene),
             frame_origin: self.frame_origin,
@@ -1285,6 +1313,7 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
             self.template.clone(),
             Rc::clone(&self.host),
             Rc::clone(&self.factory),
+            self.persistent_context.clone(),
             self.scene_init.clone(),
             dpr,
         )))

@@ -499,9 +499,7 @@ impl EngineAssetStore {
                 }
             }
         }
-        scene
-            .models
-            .rebind_live_models_after_bulk_sync(&changed_ids);
+        scene.finish_bulk_model3d_sync(&changed_ids);
     }
 
     fn evict_superseded_models3d_in_scene(&self, scene: &mut Scene) {
