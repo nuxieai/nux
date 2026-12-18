@@ -2081,7 +2081,14 @@ fn collect_hoisted_layers(
             if let Some(layer) = child_stacking_layer(tree, layout, child) {
                 match layer {
                     HitStackingLayer::Above(z_index, above_rank) => {
-                        if collect_above {
+                        if collect_above
+                            && transforms
+                                .opacity
+                                .get(child.as_usize())
+                                .copied()
+                                .unwrap_or(1.0)
+                                > 0.0
+                        {
                             let idx = *order;
                             *order += 1;
                             pos_above.push((z_index, above_rank, idx, child));
@@ -2450,6 +2457,7 @@ fn hit_test_subtree(
     )) {
         return None;
     }
+    let collect_above = collect_above && draw_order.has_above_ctxs();
     let clip_ok = box_clip_allows(tree, transforms, layout, node, point);
     let node_is_full = node != NodeIdx::ROOT
         && draw_order.node_isolation(tree, layout, shaders, node) == NodeIsolation::Full;
@@ -2464,7 +2472,7 @@ fn hit_test_subtree(
     let mut order = 0usize;
 
     if !clip_ok {
-        if collect_above && !node_is_full && draw_order.has_above_ctxs() {
+        if collect_above && !node_is_full {
             collect_hoisted_layers(
                 tree,
                 transforms,
@@ -2817,6 +2825,7 @@ fn collect_hits_subtree(
         return;
     }
 
+    let collect_above = collect_above && draw_order.has_above_ctxs();
     let clip_ok = box_clip_allows(tree, transforms, layout, node, point);
     let node_is_full = node != NodeIdx::ROOT
         && draw_order.node_isolation(tree, layout, shaders, node) == NodeIsolation::Full;
@@ -2827,7 +2836,7 @@ fn collect_hits_subtree(
     let mut order = 0usize;
 
     if !clip_ok {
-        if collect_above && !node_is_full && draw_order.has_above_ctxs() {
+        if collect_above && !node_is_full {
             collect_hoisted_layers(
                 tree,
                 transforms,

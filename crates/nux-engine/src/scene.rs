@@ -7647,13 +7647,18 @@ impl Scene {
                     };
                     let after_idx = after.and_then(|a| self.resolve_ref(a));
                     let old_parent = self.tree.parent(idx);
+                    let old_parent_ctx = if old_parent.is_some() {
+                        self.tree.stacking_ctx(old_parent)
+                    } else {
+                        StackingCtxId::ROOT
+                    };
                     let old_ctx = self.tree.stacking_ctx(idx);
                     let new_ctx = self.tree.stacking_ctx(parent_idx);
                     self.flights
                         .note_node_moved(idx, &self.tree, &self.layout, &self.transforms);
                     if self.tree.move_node(idx, parent_idx, after_idx) {
-                        if let Some(slot) = self.tree.stacking_ctx.get_mut(idx.as_usize()) {
-                            *slot = new_ctx;
+                        if !self.tree.flags(idx).contains(NodeFlags::IS_STACKING_CTX) {
+                            propagate_stacking_ctx(&mut self.tree, idx, new_ctx);
                         }
                         if self.tree.kind(idx) == NodeKind::Box {
                             if old_parent.is_some() && self.tree.kind(old_parent).is_layout_box() {
@@ -7665,6 +7670,7 @@ impl Scene {
                                     .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
                             }
                         }
+                        self.mark_stacking_ctx_dirty(old_parent_ctx);
                         self.mark_stacking_ctx_dirty(old_ctx);
                         self.mark_stacking_ctx_dirty(new_ctx);
                         receipt.moved.push(id);
@@ -7851,6 +7857,8 @@ impl Scene {
         {
             let mut stack = vec![idx];
             while let Some(cur) = stack.pop() {
+                self.draw_order
+                    .mark_clip_owners_dirty_for_retired_node(&self.tree, cur);
                 if self.tree.kind(cur) == NodeKind::ScriptInput {
                     let p = self.tree.parent(cur);
                     if p.is_some() && self.tree.kind(p) == NodeKind::Scene3d {
@@ -22555,6 +22563,236 @@ mod tests {
         let b_vp = crate::id::BoxId(s_pos.tree.payload(n_vp));
         assert!(s_pos.layout.is_positioned(b_rel) && !s_pos.layout.is_viewport(b_rel));
         assert!(!s_pos.layout.is_positioned(b_vp) && s_pos.layout.is_viewport(b_vp));
+
+        // 5. Transparent (opacity=0) fadeOutside==3 overlay does not intercept hits outside clip.
+        let mut s_tr = Scene::with_size(200.0, 200.0);
+        let mut b5 = NxcbBuilder::new();
+        b5.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_Y, 2)
+            .create(14, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(14), PROP_OPACITY, 0.0)
+            .create(
+                15,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(14)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(15), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(15), css_keys::INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::INSET_TOP_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::HEIGHT_KIND + 1, 60.0)
+            .set_number(ObjectRef::Id(15), css_keys::FADE_OUTSIDE, 3.0)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 100.0);
+        s_tr.apply_command_buffer(&b5.finish())
+            .expect("transparent above");
+        s_tr.advance(0.0);
+        let tr_later = s_tr.resolve_ref(ObjectRef::Id(20)).expect("tr_later");
+        assert_eq!(
+            s_tr.hit_test(100.0, 150.0),
+            Some(tr_later),
+            "opacity=0 fadeOutside==3 overlay must not intercept pointer hits outside clip"
+        );
+
+        // 6. Moving a non-context subtree into another stacking context propagates stacking_ctx
+        //    so later POSITION changes dirty the actual enclosing context.
+        let mut s_mv = Scene::with_size(200.0, 200.0);
+        let mut b6 = NxcbBuilder::new();
+        b6.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::Z_INDEX, 1.0)
+            .create(
+                12,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                13,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(12)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(13), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(13), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(13), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(14, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(12)), None)
+            .create(
+                15,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(14)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(15), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(16, TYPE_FILL, Some(ObjectRef::Id(14)), None)
+            .create(17, TYPE_SOLID_COLOR, Some(ObjectRef::Id(16)), None)
+            .set_color(ObjectRef::Id(17), PROP_SOLID_COLOR_VALUE, 0xff00_ff00)
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(22, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_SOLID_COLOR, Some(ObjectRef::Id(22)), None)
+            .set_color(ObjectRef::Id(23), PROP_SOLID_COLOR_VALUE, 0xff00_00ff);
+        s_mv.apply_command_buffer(&b6.finish()).expect("move setup");
+        s_mv.advance(0.0);
+        let mut f6 = RecordingFactory::new();
+        let mut r6 = f6.make_renderer();
+        let _ = s_mv.draw(&mut r6, &mut f6);
+        let mut b6_mv = NxcbBuilder::new();
+        b6_mv.move_element(ObjectRef::Id(12), ObjectRef::Id(10), None);
+        s_mv.apply_command_buffer(&b6_mv.finish())
+            .expect("move wrapper");
+        s_mv.advance(0.0);
+        let mut f6b = RecordingFactory::new();
+        let mut r6b = f6b.make_renderer();
+        let _ = s_mv.draw(&mut r6b, &mut f6b);
+        // Now flip grandchild 14 to position: absolute -> must dirty ctx(10) and paint green after blue!
+        let mut b6_pos = NxcbBuilder::new();
+        b6_pos.set_unsigned(ObjectRef::Id(15), css_keys::POSITION, 2);
+        s_mv.apply_command_buffer(&b6_pos.finish())
+            .expect("flip pos");
+        s_mv.advance(0.0);
+        let mut f6c = RecordingFactory::new();
+        let mut r6c = f6c.make_renderer();
+        let _ = s_mv.draw(&mut r6c, &mut f6c);
+        let rec6 = f6c.canonical_recording().stream().to_owned();
+        assert!(
+            rec6.find("color=0xff0000ff").expect("blue")
+                < rec6.find("color=0xff00ff00").expect("green"),
+            "POSITION change after Move must dirty new enclosing stacking context:\n{rec6}"
+        );
+
+        // 7. Dropping an external ClippingShape source in another stacking context dirties the clip owner.
+        let mut s_dr = Scene::with_size(200.0, 200.0);
+        let mut b7 = NxcbBuilder::new();
+        b7.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            // External clip source container in its own stacking context (z=1)
+            .create(2, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(3, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(2)), None)
+            .set_unsigned(ObjectRef::Id(3), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(3), css_keys::Z_INDEX, 1.0)
+            .create(4, TYPE_SHAPE, Some(ObjectRef::Id(2)), None)
+            .create(5, TYPE_RECTANGLE, Some(ObjectRef::Id(4)), None)
+            // Clipped owner holding z=10 green child
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(2)),
+            )
+            .create(11, TYPE_CLIPPING_SHAPE, Some(ObjectRef::Id(10)), None)
+            .set_id(ObjectRef::Id(11), PROP_CLIP_SOURCE_ID, ObjectRef::Id(4))
+            .create(14, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                15,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(14)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(15), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(15), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::Z_INDEX, 10.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(15), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(15), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(16, TYPE_FILL, Some(ObjectRef::Id(14)), None)
+            .create(17, TYPE_SOLID_COLOR, Some(ObjectRef::Id(16)), None)
+            .set_color(ObjectRef::Id(17), PROP_SOLID_COLOR_VALUE, 0xff00_ff00)
+            // Later sibling (blue)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(22, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_SOLID_COLOR, Some(ObjectRef::Id(22)), None)
+            .set_color(ObjectRef::Id(23), PROP_SOLID_COLOR_VALUE, 0xff00_00ff);
+        s_dr.apply_command_buffer(&b7.finish())
+            .expect("drop clip setup");
+        s_dr.advance(0.0);
+        let mut f7a = RecordingFactory::new();
+        let mut r7a = f7a.make_renderer();
+        let _ = s_dr.draw(&mut r7a, &mut f7a);
+        let rec7a = f7a.canonical_recording().stream().to_owned();
+        assert!(
+            rec7a.find("color=0xff00ff00").expect("green")
+                < rec7a.find("color=0xff0000ff").expect("blue"),
+            "while external clip source is live, z=10 stays isolated before blue"
+        );
+        // Drop external clip source container -> clip becomes inactive -> z=10 hoists after blue!
+        let mut b7_drop = NxcbBuilder::new();
+        b7_drop.drop_element(ObjectRef::Id(2));
+        s_dr.apply_command_buffer(&b7_drop.finish())
+            .expect("drop clip source");
+        s_dr.advance(0.0);
+        let mut f7b = RecordingFactory::new();
+        let mut r7b = f7b.make_renderer();
+        let _ = s_dr.draw(&mut r7b, &mut f7b);
+        let rec7b = f7b.canonical_recording().stream().to_owned();
+        assert!(
+            rec7b.find("color=0xff0000ff").expect("blue")
+                < rec7b.find("color=0xff00ff00").expect("green"),
+            "dropping external ClippingShape source must invalidate clip owner context:\n{rec7b}"
+        );
     }
 
     #[test]
