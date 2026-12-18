@@ -437,6 +437,11 @@ impl Model3dTable {
         self.assets.get(&asset_id)
     }
 
+    #[inline]
+    pub fn has_cached_assets(&self) -> bool {
+        !self.assets.is_empty()
+    }
+
     /// Evict cached CPU and GPU state for `asset_id` when its stored revision is
     /// superseded by `current_revision` (used when a retired 3D scene skips
     /// eager re-baking of replacement `.glb` assets).

@@ -3670,6 +3670,11 @@ impl Scene3dTable {
         invalidated_any
     }
 
+    #[inline]
+    pub fn has_cached_model_assets(&self) -> bool {
+        !self.registry.borrow().models_by_id.is_empty()
+    }
+
     /// Evict cached CPU and GPU state for `asset_id` when its stored revision is
     /// superseded by `current_revision` (used when a retired 3D scene skips
     /// eager re-baking of replacement `.glb` assets).

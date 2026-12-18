@@ -515,14 +515,22 @@ impl EngineScriptHost {
     fn compile_pending_script(
         &mut self,
         name: &str,
-        bytes: &[u8],
         factory: &mut dyn Factory,
     ) -> std::result::Result<nux_scripting::vm::ScriptProgram, ScriptError> {
+        if !self.pending_scripts.contains_key(name) {
+            return Err(ScriptError::new(format!(
+                "missing registered script '{name}'"
+            )));
+        }
         self.ensure_vm(factory)?;
         let vm = self
             .vm
             .as_ref()
             .ok_or_else(|| ScriptError::new("script VM unavailable"))?;
+        let bytes = self
+            .pending_scripts
+            .get(name)
+            .ok_or_else(|| ScriptError::new(format!("missing registered script '{name}'")))?;
         let program = vm.register_protocol_script_with_factory(name, bytes, factory)?;
         self.pending_scripts.remove(name);
         self.programs.insert(name.to_owned(), program.clone());
@@ -688,20 +696,19 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
             if let Some(pair) = existing {
                 pair
             } else {
-                let pending = self.host.borrow().pending_scripts.get(name).cloned();
-                let Some(pending_bytes) = pending else {
+                if !self.host.borrow().pending_scripts.contains_key(name) {
                     return Err(nux_engine::ScriptError::Runtime(format!(
                         "missing registered script '{name}'"
                     )));
-                };
+                }
                 let persistent = self.factory.borrow().persistent_context();
                 let mut host = self.host.borrow_mut();
                 host.set_pixel_ratio(pixel_ratio);
                 let program = if let Some(mut ctx) = persistent {
-                    host.compile_pending_script(name, &pending_bytes, &mut ctx)
+                    host.compile_pending_script(name, &mut ctx)
                 } else {
                     let mut factory = self.factory.borrow_mut();
-                    host.compile_pending_script(name, &pending_bytes, factory.as_mut())
+                    host.compile_pending_script(name, factory.as_mut())
                 }
                 .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))?;
                 let vm = host.vm.as_ref().map(Rc::clone).ok_or_else(|| {
