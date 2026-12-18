@@ -128,8 +128,10 @@ pub(super) struct RowShown {
     pub(super) swipe: SwipeDecl,
     /// Where the value of `swipe=` is written, when it names a control.
     pub(super) swipe_at: Option<Span>,
-    /// Optional 0-arg root action run when a `presentation="move"` route finishes landing.
-    pub(super) moveend: Option<usize>,
+    /// Optional 0-arg root action run when a `presentation="custom"` or `presentation="fade"` route finishes landing.
+    pub(super) presentationend: Option<usize>,
+    /// Optional explicit enter/exit timing for `presentation="custom"` or `presentation="fade"`.
+    pub(super) timing: Option<primer_plan::PresentationTiming>,
     pub(super) fills: Vec<Fill>,
 }
 
@@ -143,11 +145,18 @@ pub(super) struct RowWords<'a> {
     pub(super) presentation: Option<Written3<'a>>,
     pub(super) detent: Option<Written3<'a>>,
     pub(super) swipe: Option<Written3<'a>>,
-    pub(super) moveend: Option<Written3<'a>>,
+    pub(super) presentation_timing: Option<Written3<'a>>,
+    pub(super) presentationend: Option<Written3<'a>>,
 }
 
 /// The words of a row of the stack, which no other place takes.
-pub(super) const ROW_WORDS: &[&str] = &[words::PRESENTATION, words::DETENT, words::SWIPE, words::MOVEEND];
+pub(super) const ROW_WORDS: &[&str] = &[
+    words::PRESENTATION,
+    words::DETENT,
+    words::SWIPE,
+    words::PRESENTATION_TIMING,
+    words::PRESENTATIONEND,
+];
 
 /// The functions of the router: the one list of them, which a call's
 /// suggestions read too ([`Checker::names_in_reach`]).
@@ -1406,6 +1415,8 @@ impl<'a> Checker<'a> {
                 self.ruled(file, name.span, ids::PRESENTATION_PLACE, fix);
             }
             words::DETENT => self.ruled(file, name.span, ids::DETENT_PLACE, ids::DETENT_PLACE.remedy()),
+            words::PRESENTATION_TIMING => self.ruled(file, name.span, ids::PRESENTATION_TIMING_PLACE, ids::PRESENTATION_TIMING_PLACE.remedy()),
+            words::PRESENTATIONEND => self.ruled(file, name.span, ids::VIEW_EVENT, ids::VIEW_EVENT.remedy()),
             _ => self.ruled(file, name.span, ids::SWIPE_PLACE, ids::SWIPE_PLACE.remedy()),
         }
     }
@@ -1879,7 +1890,7 @@ impl<'a> Checker<'a> {
                 Ok(words::FADE) => Some(Presentation::Fade),
                 Ok(words::NONE) => Some(Presentation::None),
                 // The last of its words.
-                Ok(_) => Some(Presentation::Move),
+                Ok(_) => Some(Presentation::Custom),
                 Err(NoWord::Refused) => None,
                 Err(NoWord::WorkedOut) => {
                     let fix = Remedy::written(
@@ -1930,20 +1941,69 @@ impl<'a> Checker<'a> {
         }
         let mut swipe = SwipeDecl::Unsaid;
         let mut swipe_at = None;
-        // A sheet is swiped down and a pushed page from the edge; a cover
-        // has no swipe, and a row drawn inside the page beneath it is
-        // swiped as that page's row says.
+        let is_in_scene_timed = matches!(presentation, Presentation::Custom | Presentation::Fade);
         if let Some((name, value, _)) = row_words.swipe {
-            if presentation == Presentation::Cover || presentation.plan().in_scene() {
+            if matches!(presentation, Presentation::Cover | Presentation::None) {
                 self.ruled(file, name.span, ids::SWIPE_PLACE, ids::SWIPE_PLACE.remedy());
                 refused = true;
             } else {
                 match &value.kind {
                     syn::ExprKind::Name(word) if word == words::NONE => swipe = SwipeDecl::None,
                     syn::ExprKind::None => swipe = SwipeDecl::None,
-                    syn::ExprKind::Text(id) => {
-                        swipe = SwipeDecl::Control(id.clone());
-                        swipe_at = Some(value.span);
+                    syn::ExprKind::Text(raw) => {
+                        self.meter.charge(raw.len());
+                        let tokens: Vec<&str> = raw.split_whitespace().collect(); // unmetered: charged above
+                        if is_in_scene_timed {
+                            match tokens.as_slice() {
+                                [id] => {
+                                    swipe = SwipeDecl::Control {
+                                        id: (*id).to_owned(),
+                                        mode: primer_plan::SwipeMode::ContentLeft,
+                                    };
+                                    swipe_at = Some(value.span);
+                                }
+                                [id, mode_word] => {
+                                    let mode = match *mode_word {
+                                        words::SWIPE_CONTENT_LEFT => Some(primer_plan::SwipeMode::ContentLeft),
+                                        words::SWIPE_EDGE_LEFT => Some(primer_plan::SwipeMode::EdgeLeft),
+                                        words::SWIPE_DOWN => Some(primer_plan::SwipeMode::Down),
+                                        _ => None,
+                                    };
+                                    if let Some(mode) = mode {
+                                        swipe = SwipeDecl::Control { id: (*id).to_owned(), mode };
+                                        swipe_at = Some(value.span);
+                                    } else {
+                                        let message = format!(
+                                            "`{mode_word}` is not a swipe mode: write `\"{id}\"`, `\"{id} {}\"`, `\"{id} {}\"`, or `\"{id} {}\"`",
+                                            words::SWIPE_CONTENT_LEFT,
+                                            words::SWIPE_EDGE_LEFT,
+                                            words::SWIPE_DOWN
+                                        );
+                                        self.refuse(file, value.span, ids::ROW_FIXED, message, ids::ROW_FIXED.remedy());
+                                        refused = true;
+                                    }
+                                }
+                                _ => {
+                                    let message = format!(
+                                        "`{}=` on a `\"{}\"` or `\"{}\"` row takes a control id and optional mode (`{}`, `{}`, or `{}`)",
+                                        words::SWIPE,
+                                        words::CUSTOM,
+                                        words::FADE,
+                                        words::SWIPE_CONTENT_LEFT,
+                                        words::SWIPE_EDGE_LEFT,
+                                        words::SWIPE_DOWN
+                                    );
+                                    self.refuse(file, value.span, ids::ROW_FIXED, message, ids::ROW_FIXED.remedy());
+                                    refused = true;
+                                }
+                            }
+                        } else {
+                            swipe = SwipeDecl::Control {
+                                id: raw.clone(),
+                                mode: primer_plan::SwipeMode::ContentLeft,
+                            };
+                            swipe_at = Some(value.span);
+                        }
                     }
                     other => {
                         let id = match other {
@@ -1985,21 +2045,38 @@ impl<'a> Checker<'a> {
             self.ruled(file, at, ids::SWIPE_MISSING, fix);
             refused = true;
         }
-        let mut moveend = None;
-        if let Some((name, value, _)) = row_words.moveend {
-            if presentation != Presentation::Move {
-                let pres_word = match presentation {
-                    Presentation::Push => "push",
-                    Presentation::Sheet => "sheet",
-                    Presentation::Cover => "cover",
-                    Presentation::Fade => "fade",
-                    Presentation::Move => "move",
-                    Presentation::None => "none",
-                };
+        let mut timing = None;
+        if let Some((name, value, _)) = row_words.presentation_timing {
+            if !is_in_scene_timed {
+                self.ruled(file, name.span, ids::PRESENTATION_TIMING_PLACE, ids::PRESENTATION_TIMING_PLACE.remedy());
+                refused = true;
+            } else {
+                match &value.kind {
+                    syn::ExprKind::Text(written) => match self.parse_presentation_timing(file, written, value.span) {
+                        Some(parsed) => timing = Some(parsed),
+                        None => refused = true,
+                    },
+                    _ => {
+                        let message = format!(
+                            "`{}=` must be quoted literal text, such as `\"380ms -primer-spring(0.2)\"`",
+                            words::PRESENTATION_TIMING
+                        );
+                        self.refuse(file, value.span, ids::ROW_FIXED, message, ids::ROW_FIXED.remedy());
+                        refused = true;
+                    }
+                }
+            }
+        }
+        let mut presentationend = None;
+        if let Some((name, value, _)) = row_words.presentationend {
+            if !is_in_scene_timed {
+                let pres_word = presentation.plan().name();
                 let message = format!(
-                    "`{}=` goes on a route with `{}=\"move\"`, not `{}`",
-                    words::MOVEEND,
+                    "`{}=` goes on a route with `{}=\"{}\"` or `\"{}\"`, not `{}`",
+                    words::PRESENTATIONEND,
                     words::PRESENTATION,
+                    words::CUSTOM,
+                    words::FADE,
                     pres_word
                 );
                 self.refuse(file, name.span, ids::VIEW_EVENT, message, ids::VIEW_EVENT.remedy());
@@ -2007,10 +2084,10 @@ impl<'a> Checker<'a> {
             } else if let Some(press) = self.press(root, value) {
                 match press {
                     Press::Action { action, arguments, .. } if arguments.is_empty() => {
-                        moveend = Some(action);
+                        presentationend = Some(action);
                     }
                     _ => {
-                        let message = format!("`{}=` takes a zero-argument action of the root component", words::MOVEEND);
+                        let message = format!("`{}=` takes a zero-argument action of the root component", words::PRESENTATIONEND);
                         self.refuse(file, value.span, ids::VIEW_EVENT, message, ids::VIEW_EVENT.remedy());
                         refused = true;
                     }
@@ -2023,7 +2100,17 @@ impl<'a> Checker<'a> {
             return;
         }
         let presentation_at = row_words.presentation.map(|(_, value, _)| value.span);
-        let shown = RowShown { component: used, presentation, presentation_at, detents, swipe, swipe_at, moveend, fills: decl.fills };
+        let shown = RowShown {
+            component: used,
+            presentation,
+            presentation_at,
+            detents,
+            swipe,
+            swipe_at,
+            presentationend,
+            timing,
+            fills: decl.fills,
+        };
         if let Some(slot) = self.table.as_mut().and_then(|table| table.rows.get_mut(route)) {
             *slot = Some(shown);
         }
@@ -2188,7 +2275,7 @@ impl<'a> Checker<'a> {
             info.route_components = components;
         }
         for row in self.meter.each(rows.iter().flatten()) {
-            if let (SwipeDecl::Control(id), Some(at)) = (&row.swipe, row.swipe_at) {
+            if let (SwipeDecl::Control { id, .. }, Some(at)) = (&row.swipe, row.swipe_at) {
                 self.swipe_control(row, id, at);
             }
         }
@@ -2211,7 +2298,8 @@ impl<'a> Checker<'a> {
                     presentation_at: row.presentation_at,
                     detents: row.detents,
                     swipe: row.swipe,
-                    moveend: row.moveend,
+                    presentationend: row.presentationend,
+                    timing: row.timing,
                     fills: row.fills,
                     surface: route.row.surface,
                     parent: route.parent,
@@ -2299,7 +2387,7 @@ impl<'a> Checker<'a> {
     pub(super) fn swipe_step(&mut self, file: usize, at: Span) -> bool {
         let rows = self.table.as_ref().map(|table| table.rows.as_slice()).unwrap_or_default();
         let sheets: Vec<&SwipeDecl> = self.meter.each(rows.iter().flatten()).filter(|row| row.presentation == Presentation::Sheet).map(|row| &row.swipe).collect();
-        if sheets.iter().any(|swipe| matches!(swipe, SwipeDecl::Control(_))) { // unmetered: charged above
+        if sheets.iter().any(|swipe| matches!(swipe, SwipeDecl::Control { .. })) { // unmetered: charged above
             return true;
         }
         let fix = if sheets.is_empty() {
@@ -2332,6 +2420,190 @@ impl<'a> Checker<'a> {
     /// `expect route x` in a table program: a route of the table.
     pub(super) fn expected_entry(&mut self, file: usize, route: &'a syn::Name) -> Option<usize> {
         self.route_named(file, &route.text, route.span)
+    }
+
+    /// Parses `presentation-timing="<enter>"` or `"<enter> / <exit>"`.
+    fn parse_presentation_timing(
+        &mut self,
+        file: usize,
+        written: &str,
+        span: Span,
+    ) -> Option<primer_plan::PresentationTiming> {
+        self.meter.charge(written.len());
+        let halves: Vec<&str> = written.split('/').collect(); // unmetered: charged above
+        match halves.as_slice() {
+            [single] => {
+                let half = self.parse_presentation_timing_half(file, single.trim(), span)?;
+                Some(primer_plan::PresentationTiming::symmetric(half))
+            }
+            [enter_str, exit_str] => {
+                let enter = self.parse_presentation_timing_half(file, enter_str.trim(), span)?;
+                let exit = self.parse_presentation_timing_half(file, exit_str.trim(), span)?;
+                Some(primer_plan::PresentationTiming { enter, exit })
+            }
+            _ => {
+                let message = format!(
+                    "`{}=` takes one timing spec or two separated by `/` (`enter / exit`)",
+                    words::PRESENTATION_TIMING
+                );
+                self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+                None
+            }
+        }
+    }
+
+    /// Parses one half of `presentation-timing=`:
+    /// - `<duration>` (`> 0`) + optional CSS cubic/linear curve or `-primer-spring(bounce)`
+    /// - `-primer-spring(stiffness, damping, mass)` with no explicit duration
+    fn parse_presentation_timing_half(
+        &mut self,
+        file: usize,
+        text: &str,
+        span: Span,
+    ) -> Option<primer_plan::TimingHalf> {
+        use super::motion::{SpringSpec, parse_spring, read_curve, spring_physics_rest_ms, time};
+        use crate::checked::Curve;
+        use primer_plan::{DEFAULT_PRESENTATION_CURVE, TimingCurve, TimingHalf};
+
+        if text.is_empty() {
+            let message = format!("`{}=` cannot have an empty timing half", words::PRESENTATION_TIMING);
+            self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+            return None;
+        }
+        // Split tokens outside parentheses so `cubic-bezier(0.2, 0, 0, 1)` and `-primer-spring(320, 28, 1)` stay one token.
+        let mut tokens: Vec<&str> = Vec::new();
+        let mut depth = 0usize;
+        let mut start: Option<usize> = None;
+        for (byte, ch) in text.char_indices() { // unmetered: charged by caller
+            if ch.is_whitespace() && depth == 0 {
+                if let Some(s) = start.take() {
+                    if let Some(tok) = text.get(s..byte) {
+                        tokens.push(tok);
+                    }
+                }
+            } else {
+                if ch == '(' {
+                    depth = depth.saturating_add(1);
+                } else if ch == ')' {
+                    depth = depth.saturating_sub(1);
+                }
+                if start.is_none() {
+                    start = Some(byte);
+                }
+            }
+        }
+        if let Some(s) = start
+            && let Some(tok) = text.get(s..)
+        {
+            tokens.push(tok);
+        }
+
+        let mut duration_ms: Option<u32> = None;
+        let mut curve: Option<TimingCurve> = None;
+        let mut bounce_val: Option<f32> = None;
+        let mut physics_val: Option<(f32, f32, f32)> = None;
+
+        for tok in tokens {
+            let lower = tok.to_ascii_lowercase();
+            if let Some(ms) = time(tok) {
+                if duration_ms.is_some() {
+                    let message = format!("`{}=` writes two durations in one half", words::PRESENTATION_TIMING);
+                    self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+                    return None;
+                }
+                if !ms.is_finite() || ms <= 0.0 || ms > f64::from(u32::MAX) {
+                    let message = format!("`{tok}` is not a valid presentation duration: write a positive time such as `320ms`");
+                    self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+                    return None;
+                }
+                let rounded = ms.round() as u32;
+                if rounded == 0 {
+                    let message = format!("`{tok}` rounds to `0ms`: write a positive duration");
+                    self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+                    return None;
+                }
+                duration_ms = Some(rounded);
+            } else if lower.starts_with(words::SPRING) {
+                if curve.is_some() || bounce_val.is_some() || physics_val.is_some() {
+                    let message = format!("`{}=` writes two curves in one half", words::PRESENTATION_TIMING);
+                    self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+                    return None;
+                }
+                match parse_spring(tok) {
+                    Ok(SpringSpec::Bounce(b)) => bounce_val = Some(b),
+                    Ok(SpringSpec::Physics { stiffness, damping, mass }) => physics_val = Some((stiffness, damping, mass)),
+                    Err(message) => {
+                        self.meter.charge(message.len());
+                        self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+                        return None;
+                    }
+                }
+            } else if lower == "step-start" || lower == "step-end" || lower.starts_with("steps(") || lower.starts_with("linear(") {
+                let message = format!(
+                    "`{tok}` is not supported on `{}=`: use a smooth CSS curve (`ease-out`, `cubic-bezier(...)`) or `{}(...)`",
+                    words::PRESENTATION_TIMING,
+                    words::SPRING
+                );
+                self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+                return None;
+            } else if let Some(parsed_curve) = read_curve(tok) {
+                if curve.is_some() || bounce_val.is_some() || physics_val.is_some() {
+                    let message = format!("`{}=` writes two curves in one half", words::PRESENTATION_TIMING);
+                    self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+                    return None;
+                }
+                match parsed_curve {
+                    Curve::Linear => curve = Some(TimingCurve::CubicBezier([0.0, 0.0, 1.0, 1.0])),
+                    Curve::Cubic { x1, y1, x2, y2 } => curve = Some(TimingCurve::CubicBezier([x1, y1, x2, y2])),
+                    Curve::Hold | Curve::SpringBounce(_) => {
+                        let message = format!("`{tok}` is not a smooth presentation curve");
+                        self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+                        return None;
+                    }
+                }
+            } else {
+                let message = format!("`{tok}` is not a valid `{}=` token", words::PRESENTATION_TIMING);
+                self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+                return None;
+            }
+        }
+
+        if let Some((stiffness, damping, mass)) = physics_val {
+            if duration_ms.is_some() {
+                let message = format!(
+                    "3-argument `{}(stiffness, damping, mass)` runs until rest and cannot be paired with an explicit duration",
+                    words::SPRING
+                );
+                self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+                return None;
+            }
+            let rest_ms = spring_physics_rest_ms(stiffness, damping, mass);
+            return Some(TimingHalf {
+                duration_ms: rest_ms,
+                curve: TimingCurve::SpringPhysics { stiffness, damping, mass },
+            });
+        }
+
+        let Some(dur) = duration_ms else {
+            let message = format!(
+                "`{}=` requires a positive duration (such as `\"320ms ease-out\"`) or a 3-argument `{}(stiffness, damping, mass)`",
+                words::PRESENTATION_TIMING,
+                words::SPRING
+            );
+            self.refuse(file, span, ids::PRESENTATION_TIMING_VALUE, message, ids::PRESENTATION_TIMING_VALUE.remedy());
+            return None;
+        };
+
+        let final_curve = if let Some(bounce) = bounce_val {
+            TimingCurve::SpringBounce { duration_ms: dur, bounce }
+        } else {
+            curve.unwrap_or(TimingCurve::CubicBezier(DEFAULT_PRESENTATION_CURVE))
+        };
+
+        Some(TimingHalf {
+            duration_ms: dur,
+            curve: final_curve,
+        })
     }
 }
 

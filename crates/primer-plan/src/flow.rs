@@ -16,6 +16,7 @@ use crate::ids::{
 };
 use crate::instr::Code;
 use crate::property::ValueKind;
+use crate::scene::PresentationTiming;
 use crate::tables::Place;
 
 /// A row of `components`: one component. Its props, own slots, own actions,
@@ -452,13 +453,17 @@ impl crate::property::look::Weighed for FaceSlotRow {
 }
 
 /// Where an engine object named by a command-route follow motion lives in its
-/// component: loaded from the scene file or made by command.
+/// component: loaded from the scene file, made by command, or the enclosing
+/// route presentation's root progress source (`-primer-presentation`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FollowRef {
     /// An object of the scene file, resolved through `ComponentAddresses::objects`.
     File(ObjectId),
     /// The object at `position` among the objects of `element`.
     Made { element: ElementId, position: u32 },
+    /// The enclosing route's presentation progress (`animation-timeline="-primer-presentation"`).
+    /// Valid only for [`FollowRow::source`], never as a follow target.
+    Presentation,
 }
 
 /// A row of `follows`: one command-route follow motion (`PlayFollow` /
@@ -704,7 +709,7 @@ pub enum Presentation {
     /// ([`Presentation::in_scene`]).
     Fade,
     None,
-    Move,
+    Custom,
 }
 
 impl Presentation {
@@ -714,7 +719,7 @@ impl Presentation {
         Presentation::Cover,
         Presentation::Fade,
         Presentation::None,
-        Presentation::Move,
+        Presentation::Custom,
     ];
 
     /// The word the language uses.
@@ -725,18 +730,18 @@ impl Presentation {
             Presentation::Cover => "cover",
             Presentation::Fade => "fade",
             Presentation::None => "none",
-            Presentation::Move => "move",
+            Presentation::Custom => "custom",
         }
     }
 
     /// Whether a component shown this way is drawn inside the page beneath
     /// it, as a row of that page, rather than in a native page of its own:
-    /// true for `fade`, `none` and `move`, false for `push`, `sheet` and
+    /// true for `fade`, `none` and `custom`, false for `push`, `sheet` and
     /// `cover`. The one place this is written.
     pub fn in_scene(self) -> bool {
         match self {
             Presentation::Push | Presentation::Sheet | Presentation::Cover => false,
-            Presentation::Fade | Presentation::None | Presentation::Move => true,
+            Presentation::Fade | Presentation::None | Presentation::Custom => true,
         }
     }
 }
@@ -837,7 +842,7 @@ pub struct StackRouteRow {
     /// The component an entry of this route shows.
     pub component: ComponentId,
     /// Push, sheet or cover, each a native page of its own; or fade, none
-    /// or move, drawn inside the page beneath it
+    /// or custom, drawn inside the page beneath it
     /// ([`Presentation::in_scene`]).
     pub presentation: Presentation,
     /// The heights a sheet may rest at; at most
@@ -854,9 +859,13 @@ pub struct StackRouteRow {
     /// parent, in the parent's order. Empty for a row nested under none.
     /// `open` hands a parent its values by these, never by name.
     pub fills: Vec<u8>,
-    /// The root action (taking no parameters) run when a `move` transition
-    /// presenting this row lands, if any.
-    pub moveend: Option<ActionId>,
+    /// The root action (taking no parameters) run when a `custom` or `fade`
+    /// presentation entering this row lands, if any.
+    pub presentationend: Option<ActionId>,
+    /// Explicit enter/exit timing for `custom` or `fade` presentations, if
+    /// authored via `presentation-timing=`. `None` uses default timing
+    /// (`400ms cubic-bezier(0.4, 0, 0.2, 1)`).
+    pub timing: Option<PresentationTiming>,
     /// Which surface renders this route (`default` or `web`).
     pub surface: RouteSurface,
 }
@@ -901,13 +910,56 @@ impl Detent {
     }
 }
 
-/// What a swipe down on a sheet of the stack does: not said, nothing, or a
-/// press of the control with this id.
+/// Interactive gesture mode for a `swipe=` control on an in-scene presentation
+/// (`"custom"` or `"fade"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SwipeMode {
+    /// Full-width horizontal swipe back (RTL-aware), yielding to inner
+    /// horizontal scrollers with scroll room, sliders, canvases, and drags.
+    #[default]
+    ContentLeft,
+    /// Leading-edge-only horizontal swipe back, taking precedence over
+    /// non-captured inner horizontal scrollers.
+    EdgeLeft,
+    /// Downward drag-to-dismiss, yielding to vertical scrollers until at top.
+    Down,
+}
+
+impl SwipeMode {
+    pub const ALL: [SwipeMode; 3] = [SwipeMode::ContentLeft, SwipeMode::EdgeLeft, SwipeMode::Down];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SwipeMode::ContentLeft => "content-left",
+            SwipeMode::EdgeLeft => "edge-left",
+            SwipeMode::Down => "down",
+        }
+    }
+}
+
+/// What a swipe gesture on a route of the stack does: not said, nothing, or a
+/// press of the control with this id (and gesture mode for in-scene routes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Swipe {
     Unsaid,
     None,
-    Control(StrId),
+    Control { id: StrId, mode: SwipeMode },
+}
+
+impl Swipe {
+    pub fn control_id(self) -> Option<StrId> {
+        match self {
+            Swipe::Control { id, .. } => Some(id),
+            Swipe::Unsaid | Swipe::None => None,
+        }
+    }
+
+    pub fn mode(self) -> Option<SwipeMode> {
+        match self {
+            Swipe::Control { mode, .. } => Some(mode),
+            Swipe::Unsaid | Swipe::None => None,
+        }
+    }
 }
 
 /// The engine event a press is heard as: what a swipe's control's handler

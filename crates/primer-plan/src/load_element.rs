@@ -1363,6 +1363,13 @@ pub(crate) fn check_follows(
                 }
                 Ok(())
             }
+            FollowRef::Presentation => {
+                if table == Table::Follows {
+                    Ok(())
+                } else {
+                    Err(malformed(table, row, field, Problem::WrongKind))
+                }
+            }
         }
     };
     for (row, follow) in t.follows.iter().enumerate() {

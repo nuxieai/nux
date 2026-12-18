@@ -1465,6 +1465,7 @@ impl<'a> Checker<'a> {
             span: part.element.span,
             tag: part.element.tag.clone(),
             id: part.id.clone(),
+            shared_element: None,
             content: None,
             attributes: Vec::new(),
             class: None,

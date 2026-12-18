@@ -55,7 +55,7 @@
 pub mod commands;
 
 use primer_plan::property::{ValueKind, Written, words};
-use primer_plan::{MoveSizeMode, SceneAsset, field};
+use primer_plan::{FlightSizeMode, SceneAsset, SharedElementKey, SharedElementTarget, field};
 use nux_machine::{CommandValue, ComponentView, EventKind, Heard, Instance, InstanceView, Key, ObjectRef, OnStack, Presented, Shown, Step, View, Write};
 use primer_plan::limits::{MAX_EVENT_SIZE, MAX_VIEW_DEPTH};
 use primer_plan::{ArmRoute, ComponentId, ElementAt, EngineEventId, EngineValue, HandlerId, IslandRow, Number, ObjectId, Plan, RegionId, RegionKind, RowId, Shows, SlotFill, StrId, TAP_EVENT, Tables, Value};
@@ -1257,6 +1257,13 @@ const LIVE_FLIGHT_SIZE_MODE_PROPERTY_KEY: u16 = 62032;
 const LIVE_FLIGHT_PROGRESS_PROPERTY_KEY: u16 = 62033;
 const LIVE_FLIGHT_FADE_PROPERTY_KEY: u16 = 62036;
 const LIVE_FLIGHT_CORNER_KEYS: [u16; 4] = [62037, 62038, 62039, 62040];
+/// Fork-band schema key for presentation progress `0.0..1.0` (unclamped for
+/// spring overshoot) on a presented route's primary root box.
+pub const PROP_PRESENTATION_PROGRESS: u16 = 62050;
+/// Fork-band schema key for interactive transition drag mode bitmask.
+pub const PROP_TRANSITION_DRAG_MODE: u16 = 62051;
+/// Fork-band schema key for interactive transition drag travel in points.
+pub const PROP_TRANSITION_DRAG_TRAVEL: u16 = 62052;
 
 fn element_has_live_motion_on(
     plan: &Plan,
@@ -1956,6 +1963,117 @@ fn live_element_unsigned_property(
     val
 }
 
+/// Parent element inside `comp` for `element`, traversing both direct
+/// `ElementAt::Under` edges and conditional `ElementAt::Arm` holders.
+fn element_parent_in_comp(
+    plan: &Plan,
+    comp: ComponentId,
+    state: &ComponentView,
+    element: primer_plan::ElementId,
+) -> Option<primer_plan::ElementId> {
+    let t = plan.tables();
+    match t.elements.get(element.index()).map(|row| row.at) {
+        Some(ElementAt::Under { element: parent_el, .. }) => Some(parent_el),
+        Some(ElementAt::Arm(arm_id)) => {
+            let region = t.arms.get(arm_id.index())?.region;
+            let holder = t.regions.get(region.index())?.object;
+            if holder == ObjectId(0) {
+                None
+            } else {
+                object_element_in_comp(plan, comp, state, holder)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `element` participates in layout (not `display: none` on itself or
+/// any ancestor inside `comp`).
+fn live_element_has_layout(
+    plan: &Plan,
+    comp: ComponentId,
+    state: &ComponentView,
+    element: primer_plan::ElementId,
+    comp_site: Option<(ComponentId, &ComponentView, primer_plan::ArmId)>,
+    el_site: Option<(ComponentId, &ComponentView, primer_plan::ArmId, u32)>,
+) -> bool {
+    let max_steps = plan.tables().elements.len().max(1);
+    let mut current = element;
+    let mut current_site = el_site;
+    let mut depth = 0usize;
+    loop {
+        if live_element_unsigned_property(plan, comp, state, current, current_site, LAYOUT_CSS_DISPLAY_PROPERTY_KEY)
+            == Some(LAYOUT_CSS_DISPLAY_NONE)
+        {
+            return false;
+        }
+        depth = depth.saturating_add(1);
+        if depth > max_steps {
+            return false;
+        }
+        match element_parent_in_comp(plan, comp, state, current) {
+            Some(parent_el) => {
+                current = parent_el;
+                current_site = comp_site.and_then(|(pc, ps, arm)| {
+                    component_root_index_of(plan, comp, state, current).map(|r| (pc, ps, arm, r))
+                });
+            }
+            None => break,
+        }
+    }
+    true
+}
+
+/// Whether `element` is visible in layout/paint (not `display: none` and not
+/// `visibility: hidden` on itself or an un-overridden ancestor). Translucent
+/// elements (`opacity < 1.0`) remain visible and eligible to fly.
+fn live_element_is_visible(
+    plan: &Plan,
+    comp: ComponentId,
+    state: &ComponentView,
+    element: primer_plan::ElementId,
+    comp_site: Option<(ComponentId, &ComponentView, primer_plan::ArmId)>,
+    el_site: Option<(ComponentId, &ComponentView, primer_plan::ArmId, u32)>,
+) -> bool {
+    let own_visibility = live_element_unsigned_property(plan, comp, state, element, el_site, LAYOUT_CSS_VISIBILITY_PROPERTY_KEY);
+    if own_visibility == Some(LAYOUT_CSS_VISIBILITY_HIDDEN) {
+        return false;
+    }
+    let explicit_visible = own_visibility == Some(0);
+    let max_steps = plan.tables().elements.len().max(1);
+    let mut current = element;
+    let mut current_site = el_site;
+    let mut depth = 0usize;
+    loop {
+        if live_element_unsigned_property(plan, comp, state, current, current_site, LAYOUT_CSS_DISPLAY_PROPERTY_KEY)
+            == Some(LAYOUT_CSS_DISPLAY_NONE)
+        {
+            return false;
+        }
+        if current != element
+            && !explicit_visible
+            && live_element_unsigned_property(plan, comp, state, current, current_site, LAYOUT_CSS_VISIBILITY_PROPERTY_KEY)
+                == Some(LAYOUT_CSS_VISIBILITY_HIDDEN)
+        {
+            return false;
+        }
+        depth = depth.saturating_add(1);
+        if depth > max_steps {
+            return false;
+        }
+        match element_parent_in_comp(plan, comp, state, current) {
+            Some(parent_el) => {
+                current = parent_el;
+                current_site = comp_site.and_then(|(pc, ps, arm)| {
+                    component_root_index_of(plan, comp, state, current).map(|r| (pc, ps, arm, r))
+                });
+            }
+            None => break,
+        }
+    }
+    true
+}
+
 fn component_root_index_of(
     plan: &Plan,
     comp: ComponentId,
@@ -2193,6 +2311,713 @@ pub fn surface_flight_boxes_with_paint(
     out
 }
 
+/// One live mounted `shared-element=` declaration resolved on a presented
+/// screen instance (including inside `if`, `match`, `for`, and nested placed
+/// components).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveSharedElement {
+    /// Resolved non-empty string key (`SharedElementKey::Static` or live
+    /// `Value::Text` from `SharedElementKey::Binding`).
+    pub key: String,
+    /// Machine-space command ID of the element's `LayoutComponent` box (or for
+    /// a `Use(region)`, the placed child's single root `LayoutComponent` box).
+    pub box_id: u64,
+    /// Ancestor `box_id`s inside the same screen instance (outermost to parent)
+    /// used for runtime ancestor-rider suppression.
+    pub ancestors: Vec<u64>,
+    /// Whether this element and all its ancestors up to the row root are
+    /// visible and opaque (`paints_opaque`).
+    pub paints_opaque: bool,
+    /// Whether this element is visible (not `visibility: hidden`); when
+    /// multiple mounted elements share a key on one screen, visible elements
+    /// take priority over `visibility: hidden` ones.
+    pub visible: bool,
+    /// Size mode (`FlightSizeMode::Scale` or `FlightSizeMode::Layout`).
+    pub size_mode: FlightSizeMode,
+    /// Output of `flight_rules::solid` for this copy.
+    pub solid: bool,
+    /// Plain corner radii `[tl, tr, br, bl]` in points when `size_mode == Layout`
+    /// and corners are plain.
+    pub plain_corners: Option<[f32; 4]>,
+    /// Static rest pose `[translate, rotate, scale]`, or `None` when dynamic/animated.
+    pub rest_pose: Option<[[f32; 2]; 3]>,
+    /// When this `shared-element=` is on a `use` of a `transferable` component,
+    /// its component id and full `Vec<Step>` path from the route root.
+    pub transferable: Option<(ComponentId, Vec<Step>)>,
+}
+
+/// One matched non-carried shared-element flight pair resolved dynamically
+/// between a lower and upper screen instance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedFlightPair {
+    pub key: String,
+    pub lower_box_id: u64,
+    pub upper_box_id: u64,
+    pub lower_size_mode: FlightSizeMode,
+    pub upper_size_mode: FlightSizeMode,
+    pub lower_paints_opaque: bool,
+    pub upper_paints_opaque: bool,
+    /// Whether the lower copy holds opaque under the fading upper copy
+    /// (`lower.solid && upper.solid`).
+    pub holds: bool,
+    /// Shared interpolated corner radii `[lower, upper]` when both ends are
+    /// `Layout`, both have plain corners, and the corners differ.
+    pub outline: Option<[[f32; 4]; 2]>,
+}
+
+/// One matched carried `transferable` component use pair resolved dynamically
+/// between a lower and upper screen instance (including inside `for` loops and
+/// nested components).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedCarryPair {
+    pub key: String,
+    pub lower_box_id: u64,
+    pub upper_box_id: u64,
+    pub lower_path: Vec<Step>,
+    pub upper_path: Vec<Step>,
+    pub lower_size_mode: FlightSizeMode,
+    pub upper_size_mode: FlightSizeMode,
+}
+
+/// Result of pairing live `shared-element=` declarations across a lower and
+/// upper screen instance.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedSharedPairs {
+    pub flights: Vec<ResolvedFlightPair>,
+    pub carried: Vec<ResolvedCarryPair>,
+}
+
+fn live_made_element_id(plan: &Plan, comp: ComponentId, state: &ComponentView, element: primer_plan::ElementId) -> Option<u64> {
+    if let Some(before) = plan.instance_place(element) {
+        return state.made_with?.checked_add(before);
+    }
+    let t = plan.tables();
+    let (arm, before) = plan.element_place(element)?;
+    let region = t.arms.get(arm.index())?.region;
+    let row = t.regions.get(region.index())?;
+    let comp_row = t.components.get(comp.index())?;
+    let k = region.0.checked_sub(comp_row.regions.start)? as usize;
+    let position = arm.0.checked_sub(row.arms.start)?;
+    if state.showing.get(k).copied().flatten() != Some(position) {
+        return None;
+    }
+    state.made.get(k).copied().flatten()?.checked_add(before)
+}
+
+fn element_ancestors_in_comp(
+    plan: &Plan,
+    comp: ComponentId,
+    state: &ComponentView,
+    element: primer_plan::ElementId,
+) -> Vec<u64> {
+    let max_steps = plan.tables().elements.len().max(1);
+    let mut rev = Vec::new();
+    let mut cur = element;
+    let mut depth: usize = 0;
+    while depth < max_steps {
+        depth = depth.saturating_add(1);
+        match element_parent_in_comp(plan, comp, state, cur) {
+            Some(parent_el) => {
+                if let Some(id) = live_made_element_id(plan, comp, state, parent_el) {
+                    rev.push(id);
+                }
+                cur = parent_el;
+            }
+            None => break,
+        }
+    }
+    rev.reverse();
+    rev
+}
+
+fn object_element_in_comp(
+    plan: &Plan,
+    comp: ComponentId,
+    state: &ComponentView,
+    target_object: ObjectId,
+) -> Option<primer_plan::ElementId> {
+    if target_object == ObjectId(0) {
+        return None;
+    }
+    let t = plan.tables();
+    if state.made_with.is_some() {
+        for &element in plan.instance_content(comp) {
+            if t.element_objects_of(element).is_some_and(|objs| objs.iter().any(|o| o.object == Some(target_object))) {
+                return Some(element);
+            }
+        }
+    }
+    if let Some(regions) = t.regions_of(comp) {
+        for ((region, made_id), showing) in regions.iter().zip(&state.made).zip(&state.showing) {
+            if made_id.is_none() {
+                continue;
+            }
+            if let Some(arm_id) = showing.and_then(|arm| region.arms.nth(arm)) {
+                for &element in plan.arm_content(arm_id) {
+                    if t.element_objects_of(element).is_some_and(|objs| objs.iter().any(|o| o.object == Some(target_object))) {
+                        return Some(element);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the single live root `LayoutComponent` box command ID for a nested
+/// node subtree rooted at `start_idx` (or `None` if absent/multi-root).
+fn nested_subtree_single_root(
+    plan: &Plan,
+    component: ComponentId,
+    instance_view: &InstanceView,
+    start_idx: usize,
+) -> Option<(u64, bool, bool, bool)> {
+    let t = plan.tables();
+    type Meta = (ComponentId, Option<(ComponentId, Option<u32>)>, bool, bool);
+    let mut nodes: Vec<Option<Meta>> = Vec::with_capacity(instance_view.nested.len());
+    let mut found: Vec<(u64, bool, bool, bool)> = Vec::new();
+    for (idx, nested) in instance_view.nested.iter().enumerate() {
+        let parent_info = match nested.parent {
+            None => Some((component, None, true, false)),
+            Some(p) => nodes.get(p as usize).copied().flatten(),
+        };
+        let Some((parent_comp, parent_slot, parent_on_surface, parent_in_target)) = parent_info else {
+            nodes.push(None);
+            continue;
+        };
+        let Some(region) = t.regions.get(nested.step.region.index()) else {
+            nodes.push(None);
+            continue;
+        };
+        let (child_comp, my_slot, placed_on_surface, placed_arm) = if region.kind == RegionKind::Children {
+            let Some((slot_comp, caller)) = parent_slot else {
+                nodes.push(None);
+                continue;
+            };
+            let next_slot = caller.and_then(|c| nodes.get(c as usize).copied().flatten().and_then(|(_, s, _, _)| s));
+            (slot_comp, next_slot, true, None)
+        } else {
+            let arm_pos = match nested.step.key {
+                Key::Arm(arm) => arm,
+                Key::Row(_) => 0,
+            };
+            let arm_id = region.arms.nth(arm_pos);
+            let arm_row = arm_id.and_then(|arm| t.arms.get(arm.index()));
+            let Some(child_comp) = arm_row.and_then(|arm| match arm.shows {
+                Shows::Component { component, .. } => Some(component),
+                Shows::Object(_) => None,
+            }) else {
+                nodes.push(None);
+                continue;
+            };
+            let next_slot = arm_row.and_then(|arm| arm.slot).map(|fill| (fill.component, nested.parent));
+            let placed = arm_row.is_some_and(|arm| arm.route == ArmRoute::Created);
+            (child_comp, next_slot, placed, arm_id)
+        };
+        let on_surface = parent_on_surface && placed_on_surface;
+        let in_target = idx == start_idx || (parent_in_target && region.object == ObjectId(0));
+        if on_surface && in_target {
+            let parent_state = match nested.parent {
+                None => instance_view.state.as_ref(),
+                Some(p) => instance_view.nested.get(p as usize).map(|n| &n.state),
+            };
+            let site = placed_arm.and_then(|arm| parent_state.map(|ps| (parent_comp, ps, arm)));
+            let mut root_idx: u32 = 0;
+            if let Some(base) = nested.state.made_with {
+                for &element in plan.instance_content(child_comp) {
+                    if matches!(t.elements.get(element.index()).map(|row| row.at), Some(ElementAt::Instance { holder, .. }) if holder == ObjectId(0)) {
+                        let el_site = site.map(|(pc, ps, arm)| (pc, ps, arm, root_idx));
+                        root_idx = root_idx.saturating_add(1);
+                        if t.element_objects_of(element).and_then(|objs| objs.first()).is_some_and(|o| o.kind == LAYOUT_COMPONENT_KIND)
+                            && let Some(id) = plan.instance_place(element).and_then(|before| base.checked_add(before))
+                        {
+                            let opaque = live_element_paints_opaque(plan, child_comp, &nested.state, element, site, el_site, false);
+                            let eligible = live_element_has_layout(plan, child_comp, &nested.state, element, site, el_site);
+                            let visible = live_element_is_visible(plan, child_comp, &nested.state, element, site, el_site);
+                            found.push((id, opaque, eligible, visible));
+                        }
+                    }
+                }
+            }
+            if let Some(regions) = t.regions_of(child_comp) {
+                for ((r, made_id), showing) in regions.iter().zip(&nested.state.made).zip(&nested.state.showing) {
+                    if r.object != ObjectId(0) {
+                        continue;
+                    }
+                    let Some(&arm_base) = made_id.as_ref() else {
+                        continue;
+                    };
+                    let Some(arm_id) = showing.and_then(|arm| r.arms.nth(arm)) else {
+                        continue;
+                    };
+                    for &element in plan.arm_content(arm_id) {
+                        if matches!(t.elements.get(element.index()).map(|row| row.at), Some(ElementAt::Arm(_))) {
+                            let el_site = site.map(|(pc, ps, arm)| (pc, ps, arm, root_idx));
+                            root_idx = root_idx.saturating_add(1);
+                            if t.element_objects_of(element).and_then(|objs| objs.first()).is_some_and(|o| o.kind == LAYOUT_COMPONENT_KIND)
+                                && let Some((_, before)) = plan.element_place(element)
+                                && let Some(id) = arm_base.checked_add(before)
+                            {
+                                let opaque = live_element_paints_opaque(plan, child_comp, &nested.state, element, site, el_site, false);
+                                let eligible = live_element_has_layout(plan, child_comp, &nested.state, element, site, el_site);
+                                let visible = live_element_is_visible(plan, child_comp, &nested.state, element, site, el_site);
+                                found.push((id, opaque, eligible, visible));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        nodes.push(Some((child_comp, my_slot, on_surface, in_target)));
+    }
+    match found.as_slice() {
+        &[single] => Some(single),
+        _ => None,
+    }
+}
+
+/// Collect all live mounted `shared-element=` declarations across
+/// `(component, instance_view)` (including dynamic keys inside `if`, `match`,
+/// `for`, and nested placed components).
+pub fn surface_shared_elements(
+    plan: &Plan,
+    component: ComponentId,
+    instance_view: &InstanceView,
+) -> Vec<LiveSharedElement> {
+    let t = plan.tables();
+    let mut out = Vec::new();
+    let resolve_key = |comp: ComponentId, state: &ComponentView, key: SharedElementKey| -> Option<String> {
+        let s = match key {
+            SharedElementKey::Static(str_id) => t.string(str_id)?,
+            SharedElementKey::Binding(binding_id) => {
+                let comp_row = t.components.get(comp.index())?;
+                let local = binding_id.0.checked_sub(comp_row.bindings.start)? as usize;
+                match state.written.get(local)?.as_ref()? {
+                    Value::Text(text) => text.as_str(),
+                    _ => return None,
+                }
+            }
+        };
+        (!s.is_empty()).then(|| s.to_owned())
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    let collect_node = |node_idx: Option<u32>,
+                        comp: ComponentId,
+                        state: &ComponentView,
+                        site: Option<(ComponentId, &ComponentView, primer_plan::ArmId)>,
+                        is_row_component: bool,
+                        path: &[Step],
+                        parent_ancestors: &[u64],
+                        parent_opaque: bool,
+                        parent_has_layout: bool,
+                        parent_visible: bool,
+                        out: &mut Vec<LiveSharedElement>| {
+        if !parent_has_layout {
+            return;
+        }
+        for row in t.shared_elements_of(comp) {
+            let Some(key) = resolve_key(comp, state, row.key) else {
+                continue;
+            };
+            match row.target {
+                SharedElementTarget::Element(element) => {
+                    let Some(box_id) = live_made_element_id(plan, comp, state, element) else {
+                        continue;
+                    };
+                    let el_site = site.and_then(|(pc, ps, arm)| {
+                        component_root_index_of(plan, comp, state, element).map(|r| (pc, ps, arm, r))
+                    });
+                    if !live_element_has_layout(plan, comp, state, element, site, el_site) {
+                        continue;
+                    }
+                    let paints_opaque = parent_opaque
+                        && live_element_paints_opaque(plan, comp, state, element, site, el_site, is_row_component);
+                    let visible = parent_visible
+                        && live_element_is_visible(plan, comp, state, element, site, el_site);
+                    let mut ancestors = parent_ancestors.to_vec();
+                    ancestors.extend(element_ancestors_in_comp(plan, comp, state, element));
+                    out.push(LiveSharedElement {
+                        key,
+                        box_id,
+                        ancestors,
+                        paints_opaque,
+                        visible,
+                        size_mode: row.size_mode,
+                        solid: row.solid,
+                        plain_corners: row.plain_corners,
+                        rest_pose: row.rest_pose,
+                        transferable: None,
+                    });
+                }
+                SharedElementTarget::Use(arm_id) => {
+                    let Some(arm_row) = t.arms.get(arm_id.index()) else {
+                        continue;
+                    };
+                    let region = arm_row.region;
+                    let Some(region_row) = t.regions.get(region.index()) else {
+                        continue;
+                    };
+                    let Some(arm_pos) = arm_id.0.checked_sub(region_row.arms.start) else {
+                        continue;
+                    };
+                    let Some(child_idx) = instance_view.nested.iter().position(|n| {
+                        n.parent == node_idx && n.step.region == region && n.step.key == Key::Arm(arm_pos)
+                    }) else {
+                        continue;
+                    };
+                    let Some((box_id, child_opaque, child_eligible, child_visible)) =
+                        nested_subtree_single_root(plan, component, instance_view, child_idx)
+                    else {
+                        continue;
+                    };
+                    if !child_eligible {
+                        continue;
+                    }
+                    let mut ancestors = parent_ancestors.to_vec();
+                    let mut holder_opaque = parent_opaque;
+                    let mut holder_visible = parent_visible;
+                    if region_row.object != ObjectId(0)
+                        && let Some(holder_el) = object_element_in_comp(plan, comp, state, region_row.object)
+                    {
+                        let el_site = site.and_then(|(pc, ps, arm)| {
+                            component_root_index_of(plan, comp, state, holder_el).map(|r| (pc, ps, arm, r))
+                        });
+                        if !live_element_has_layout(plan, comp, state, holder_el, site, el_site) {
+                            continue;
+                        }
+                        ancestors.extend(element_ancestors_in_comp(plan, comp, state, holder_el));
+                        if let Some(holder_id) = live_made_element_id(plan, comp, state, holder_el) {
+                            ancestors.push(holder_id);
+                        }
+                        holder_opaque = holder_opaque
+                            && live_element_paints_opaque(plan, comp, state, holder_el, site, el_site, is_row_component);
+                        holder_visible = holder_visible
+                            && live_element_is_visible(plan, comp, state, holder_el, site, el_site);
+                    }
+                    let transferable = row.transferable.map(|tc| {
+                        let mut child_path = path.to_vec();
+                        child_path.push(Step { region, key: Key::Arm(arm_pos) });
+                        (tc, child_path)
+                    });
+                    out.push(LiveSharedElement {
+                        key,
+                        box_id,
+                        ancestors,
+                        paints_opaque: holder_opaque && child_opaque,
+                        visible: holder_visible && child_visible,
+                        size_mode: row.size_mode,
+                        solid: row.solid,
+                        plain_corners: row.plain_corners,
+                        rest_pose: row.rest_pose,
+                        transferable,
+                    });
+                }
+            }
+        }
+    };
+
+    if let Some(state) = instance_view.state.as_ref() {
+        collect_node(None, component, state, None, true, &[], &[], true, true, true, &mut out);
+    }
+
+    struct NodeWalk {
+        comp: ComponentId,
+        slot: Option<(ComponentId, Option<u32>)>,
+        on_surface: bool,
+        path: Vec<Step>,
+        ancestors: Vec<u64>,
+        opaque: bool,
+        has_layout: bool,
+        visible: bool,
+    }
+    let mut nodes: Vec<Option<NodeWalk>> = Vec::with_capacity(instance_view.nested.len());
+    for (idx, nested) in instance_view.nested.iter().enumerate() {
+        let (parent_comp, parent_slot, parent_on_surface, parent_path, parent_ancestors, parent_opaque, parent_has_layout, parent_visible) = match nested.parent {
+            None => (component, None, true, &[][..], &[][..], true, true, true),
+            Some(p) => match nodes.get(p as usize).and_then(Option::as_ref) {
+                Some(info) => (info.comp, info.slot, info.on_surface, info.path.as_slice(), info.ancestors.as_slice(), info.opaque, info.has_layout, info.visible),
+                None => {
+                    nodes.push(None);
+                    continue;
+                }
+            },
+        };
+        let Some(region) = t.regions.get(nested.step.region.index()) else {
+            nodes.push(None);
+            continue;
+        };
+        let (child_comp, my_slot, placed_on_surface, placed_arm) = if region.kind == RegionKind::Children {
+            let Some((slot_comp, caller)) = parent_slot else {
+                nodes.push(None);
+                continue;
+            };
+            let next_slot = caller.and_then(|c| nodes.get(c as usize).and_then(Option::as_ref).and_then(|n| n.slot));
+            (slot_comp, next_slot, true, None)
+        } else {
+            let arm_pos = match nested.step.key {
+                Key::Arm(arm) => arm,
+                Key::Row(_) => 0,
+            };
+            let arm_id = region.arms.nth(arm_pos);
+            let arm_row = arm_id.and_then(|arm| t.arms.get(arm.index()));
+            let Some(child_comp) = arm_row.and_then(|arm| match arm.shows {
+                Shows::Component { component, .. } => Some(component),
+                Shows::Object(_) => None,
+            }) else {
+                nodes.push(None);
+                continue;
+            };
+            let next_slot = arm_row.and_then(|arm| arm.slot).map(|fill| (fill.component, nested.parent));
+            let placed = arm_row.is_some_and(|arm| arm.route == ArmRoute::Created);
+            (child_comp, next_slot, placed, arm_id)
+        };
+        let on_surface = parent_on_surface && placed_on_surface;
+        let mut child_path = parent_path.to_vec();
+        child_path.push(nested.step.clone());
+        let mut child_ancestors = parent_ancestors.to_vec();
+        let mut child_opaque = parent_opaque;
+        let mut child_has_layout = parent_has_layout;
+        let mut child_visible = parent_visible;
+        let parent_state = match nested.parent {
+            None => instance_view.state.as_ref(),
+            Some(p) => instance_view.nested.get(p as usize).map(|n| &n.state),
+        };
+        if on_surface
+            && region.object != ObjectId(0)
+            && let Some(ps) = parent_state
+            && let Some(holder_el) = object_element_in_comp(plan, parent_comp, ps, region.object)
+        {
+            child_ancestors.extend(element_ancestors_in_comp(plan, parent_comp, ps, holder_el));
+            if let Some(holder_id) = live_made_element_id(plan, parent_comp, ps, holder_el) {
+                child_ancestors.push(holder_id);
+            }
+            child_opaque = child_opaque && live_element_paints_opaque(plan, parent_comp, ps, holder_el, None, None, nested.parent.is_none());
+            child_has_layout = child_has_layout && live_element_has_layout(plan, parent_comp, ps, holder_el, None, None);
+            child_visible = child_visible && live_element_is_visible(plan, parent_comp, ps, holder_el, None, None);
+        }
+        if on_surface && let Ok(idx_u32) = u32::try_from(idx) {
+            let site = placed_arm.and_then(|arm| parent_state.map(|ps| (parent_comp, ps, arm)));
+            collect_node(
+                Some(idx_u32),
+                child_comp,
+                &nested.state,
+                site,
+                false,
+                &child_path,
+                &child_ancestors,
+                child_opaque,
+                child_has_layout,
+                child_visible,
+                &mut out,
+            );
+        }
+        nodes.push(Some(NodeWalk {
+            comp: child_comp,
+            slot: my_slot,
+            on_surface,
+            path: child_path,
+            ancestors: child_ancestors,
+            opaque: child_opaque,
+            has_layout: child_has_layout,
+            visible: child_visible,
+        }));
+    }
+    out
+}
+
+/// Pair live `shared-element=` declarations between a `lower` and `upper`
+/// screen instance using first-visible-wins key matching (falling back to a
+/// lone `visibility: hidden` box when no visible box shares the key),
+/// rest-pose equality, physical box deduplication, runtime ancestor-rider
+/// suppression, and `transferable` carry detection.
+pub fn resolve_surface_shared_pairs(
+    lower: &[LiveSharedElement],
+    upper: &[LiveSharedElement],
+) -> ResolvedSharedPairs {
+    // Prefer the first visible element for each key; only fall back to a
+    // `visibility: hidden` element if no visible element on that side claims it.
+    let mut lower_by_key: std::collections::HashMap<&str, &LiveSharedElement> = std::collections::HashMap::new();
+    for el in lower {
+        if el.key.is_empty() {
+            continue;
+        }
+        lower_by_key
+            .entry(el.key.as_str())
+            .and_modify(|prev| {
+                if !prev.visible && el.visible {
+                    *prev = el;
+                }
+            })
+            .or_insert(el);
+    }
+    let mut upper_by_key: std::collections::HashMap<&str, &LiveSharedElement> = std::collections::HashMap::new();
+    let mut upper_key_order: Vec<&str> = Vec::new();
+    for u in upper {
+        if u.key.is_empty() {
+            continue;
+        }
+        match upper_by_key.entry(u.key.as_str()) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                upper_key_order.push(u.key.as_str());
+                slot.insert(u);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if !slot.get().visible && u.visible {
+                    slot.insert(u);
+                }
+            }
+        }
+    }
+    let mut used_lower_boxes: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut used_upper_boxes: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut candidates: Vec<(&LiveSharedElement, &LiveSharedElement)> = Vec::new();
+    for key in upper_key_order {
+        let Some(&u) = upper_by_key.get(key) else {
+            continue;
+        };
+        let Some(&l) = lower_by_key.get(key) else {
+            continue;
+        };
+        if used_lower_boxes.contains(&l.box_id) || used_upper_boxes.contains(&u.box_id) {
+            continue;
+        }
+        if let (Some(lp), Some(up)) = (l.rest_pose, u.rest_pose)
+            && lp == up
+        {
+            used_lower_boxes.insert(l.box_id);
+            used_upper_boxes.insert(u.box_id);
+            candidates.push((l, u));
+        }
+    }
+    let matched_lower: std::collections::HashSet<u64> = candidates.iter().map(|(l, _)| l.box_id).collect();
+    let matched_upper: std::collections::HashSet<u64> = candidates.iter().map(|(_, u)| u.box_id).collect();
+    let mut result = ResolvedSharedPairs::default();
+    for (l, u) in candidates {
+        let lower_rides = l.ancestors.iter().any(|id| matched_lower.contains(id));
+        let upper_rides = u.ancestors.iter().any(|id| matched_upper.contains(id));
+        if lower_rides || upper_rides {
+            continue;
+        }
+        if let (Some((lc, lpath)), Some((uc, upath))) = (&l.transferable, &u.transferable)
+            && lc == uc
+        {
+            result.carried.push(ResolvedCarryPair {
+                key: u.key.clone(),
+                lower_box_id: l.box_id,
+                upper_box_id: u.box_id,
+                lower_path: lpath.clone(),
+                upper_path: upath.clone(),
+                lower_size_mode: l.size_mode,
+                upper_size_mode: u.size_mode,
+            });
+            continue;
+        }
+        let outline = if l.size_mode == FlightSizeMode::Layout && u.size_mode == FlightSizeMode::Layout {
+            match (l.plain_corners, u.plain_corners) {
+                (Some(a), Some(b)) if a != b => Some([a, b]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        result.flights.push(ResolvedFlightPair {
+            key: u.key.clone(),
+            lower_box_id: l.box_id,
+            upper_box_id: u.box_id,
+            lower_size_mode: l.size_mode,
+            upper_size_mode: u.size_mode,
+            lower_paints_opaque: l.paints_opaque,
+            upper_paints_opaque: u.paints_opaque,
+            holds: l.solid && u.solid,
+            outline,
+        });
+    }
+    result
+}
+
+/// Resolve the single live root box command ID for a carried `transferable`
+/// component use at an arbitrary nested `path` on `(component, instance_view)`.
+pub fn surface_carried_path_root(
+    plan: &Plan,
+    component: ComponentId,
+    instance_view: &InstanceView,
+    path: &[Step],
+) -> Option<u64> {
+    if path.is_empty() {
+        return None;
+    }
+    let mut cur_parent: Option<u32> = None;
+    let mut found_idx: Option<usize> = None;
+    for step in path {
+        let idx = instance_view
+            .nested
+            .iter()
+            .position(|n| n.parent == cur_parent && n.step == *step)?;
+        cur_parent = Some(u32::try_from(idx).ok()?);
+        found_idx = Some(idx);
+    }
+    let idx = found_idx?;
+    nested_subtree_single_root(plan, component, instance_view, idx).map(|(id, _, _, _)| id)
+}
+
+/// Emit `PROP_PRESENTATION_PROGRESS` (62050) on `(component, instance_view)`'s
+/// primary root `LayoutComponent` box so `animation-timeline="-primer-presentation"`
+/// animations track the live presentation progress (unclamped for spring overshoot).
+pub fn surface_presentation_progress_operations(
+    plan: &Plan,
+    component: ComponentId,
+    instance_view: &InstanceView,
+    progress: f32,
+) -> Vec<Operation> {
+    let Some(state) = instance_view.state.as_ref() else {
+        return Vec::new();
+    };
+    let Some(root_id) = nux_machine::presentation_source_id(plan, component, state, &instance_view.nested) else {
+        return Vec::new();
+    };
+    let value = if progress.is_finite() { progress } else { 0.0 };
+    vec![Operation::SetCreated {
+        path: Vec::new(),
+        id: root_id,
+        property: PROP_PRESENTATION_PROGRESS,
+        value: Written::Number(value),
+    }]
+}
+
+/// Emit `PROP_TRANSITION_DRAG_MODE` (62051) and `PROP_TRANSITION_DRAG_TRAVEL` (62052)
+/// on `(component, instance_view)`'s primary root `LayoutComponent` box so the
+/// engine's pointer arbiter handles interactive pop/dismiss gestures.
+pub fn surface_transition_drag_operations(
+    plan: &Plan,
+    component: ComponentId,
+    instance_view: &InstanceView,
+    mode_bits: u32,
+    travel: f32,
+) -> Vec<Operation> {
+    let Some(state) = instance_view.state.as_ref() else {
+        return Vec::new();
+    };
+    let Some(root_id) = nux_machine::presentation_source_id(plan, component, state, &instance_view.nested) else {
+        return Vec::new();
+    };
+    let travel_val = if travel.is_finite() { travel.max(0.0) } else { 0.0 };
+    vec![
+        Operation::SetCreated {
+            path: Vec::new(),
+            id: root_id,
+            property: PROP_TRANSITION_DRAG_MODE,
+            value: Written::Unsigned(mode_bits),
+        },
+        Operation::SetCreated {
+            path: Vec::new(),
+            id: root_id,
+            property: PROP_TRANSITION_DRAG_TRAVEL,
+            value: Written::Number(travel_val),
+        },
+    ]
+}
+
 /// Collect `(authored_id, box_command_id)` for every live command-created
 /// element owned by `(component, instance_view)` on an empty surface whose
 /// resolved `LayoutCssStyle::flightKey` is nonzero.
@@ -2334,8 +3159,8 @@ pub struct SurfaceFlightCopy {
     pub record_id: u64,
     /// Nonzero key written to `LiveFlight::key`.
     pub key: u32,
-    /// Size mode (`MoveSizeMode::Scale` = 0, `MoveSizeMode::Layout` = 1).
-    pub size_mode: MoveSizeMode,
+    /// Size mode (`FlightSizeMode::Scale` = 0, `FlightSizeMode::Layout` = 1).
+    pub size_mode: FlightSizeMode,
     /// Command ID of the lifted copy (`from_id` or `to_id`).
     pub element_id: u64,
     /// Command ID of the departing endpoint.
@@ -2403,8 +3228,8 @@ pub fn surface_begin_flights_operations(copies: &[SurfaceFlightCopy]) -> Result<
     for copy in copies {
         let rec = commands::Reference::Id(copy.record_id);
         let size_mode = match copy.size_mode {
-            MoveSizeMode::Scale => 0u32,
-            MoveSizeMode::Layout => 1u32,
+            FlightSizeMode::Scale => 0u32,
+            FlightSizeMode::Layout => 1u32,
         };
         let initial_fade = copy_effective_fade(copy, 0.0);
         batch.push(commands::Command::Create {
@@ -2458,21 +3283,22 @@ pub fn surface_begin_flights_operations(copies: &[SurfaceFlightCopy]) -> Result<
 }
 
 /// Update `LiveFlight::progress`, `fade`, and any shared corner radii for
-/// eased progress `factor` in `[0.0, 1.0]` directly via [`Operation::SetCreated`]
-/// without encoding an `NXCB` command buffer.
+/// eased progress `factor` (unclamped on `progress` so spring curves overshoot
+/// naturally; clamped to `[0.0, 1.0]` on opacity and `>= 0.0` on corners)
+/// directly via [`Operation::SetCreated`] without encoding an `NXCB` command buffer.
 pub fn surface_step_flights_operations(copies: &[SurfaceFlightCopy], factor: f32) -> Result<Vec<Operation>, Uncarried> {
     if copies.is_empty() {
         return Ok(Vec::new());
     }
-    let f = factor.clamp(0.0, 1.0);
+    let progress = if factor.is_finite() { factor } else { 0.0 };
     let mut ops = Vec::with_capacity(copies.len().saturating_mul(6));
     for copy in copies {
-        let effective_fade = copy_effective_fade(copy, f);
+        let effective_fade = copy_effective_fade(copy, progress);
         ops.push(Operation::SetCreated {
             path: Vec::new(),
             id: copy.record_id,
             property: LIVE_FLIGHT_PROGRESS_PROPERTY_KEY,
-            value: Written::Number(f),
+            value: Written::Number(progress),
         });
         ops.push(Operation::SetCreated {
             path: Vec::new(),
@@ -2486,7 +3312,7 @@ pub fn surface_step_flights_operations(copies: &[SurfaceFlightCopy], factor: f32
                     path: Vec::new(),
                     id: copy.record_id,
                     property: corner_key,
-                    value: Written::Number(a + (b - a) * f),
+                    value: Written::Number((a + (b - a) * progress).max(0.0)),
                 });
             }
         }
@@ -6147,7 +6973,7 @@ end
         let copies = [SurfaceFlightCopy {
             record_id: 77,
             key: 1,
-            size_mode: MoveSizeMode::Scale,
+            size_mode: FlightSizeMode::Scale,
             element_id: 10,
             from_id: 10,
             to_id: 20,

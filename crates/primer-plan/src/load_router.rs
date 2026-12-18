@@ -100,7 +100,7 @@ pub(crate) fn check_router_rows(t: &Tables, meter: &mut Meter) -> Result<(), Mal
         if !route.detents.iter().all(|d| t.detents.get(d.index()).is_some_and(|r| r.route.index() == row)) {
             return Err(malformed(Table::StackRoutes, row, "detents", Problem::NotOwned));
         }
-        if let Swipe::Control(id) = route.swipe {
+        if let Swipe::Control { id, .. } = route.swipe {
             need(id.index() < strings, Table::StackRoutes, row, "swipe")?;
         }
         need(route.props.within(t.stack_props.len()), Table::StackRoutes, row, "props")?;
@@ -112,11 +112,14 @@ pub(crate) fn check_router_rows(t: &Tables, meter: &mut Meter) -> Result<(), Mal
         if !route.props.iter().all(|p| t.stack_props.get(p.index()).is_some_and(|r| r.route.index() == row)) {
             return Err(malformed(Table::StackRoutes, row, "props", Problem::NotOwned));
         }
-        if let Some(moveend) = route.moveend {
-            need(moveend.index() < t.actions.len(), Table::StackRoutes, row, "moveend")?;
-            if t.params(moveend).is_none_or(|params| !params.is_empty()) {
-                return Err(malformed(Table::StackRoutes, row, "moveend", Problem::WrongCount));
+        if let Some(presentationend) = route.presentationend {
+            need(presentationend.index() < t.actions.len(), Table::StackRoutes, row, "presentationend")?;
+            if t.params(presentationend).is_none_or(|params| !params.is_empty()) {
+                return Err(malformed(Table::StackRoutes, row, "presentationend", Problem::WrongCount));
             }
+        }
+        if let Some(timing) = route.timing {
+            crate::load::check_presentation_timing(timing, Table::StackRoutes, row, "timing")?;
         }
     }
     for (row, param) in t.path_params.iter().enumerate() {

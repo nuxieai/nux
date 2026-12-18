@@ -877,7 +877,7 @@ fn to_curve(curve: Ease) -> RecordingCurve {
         Ease::Curve(Curve::Linear) => RecordingCurve::Linear,
         Ease::Curve(Curve::Hold) => RecordingCurve::Hold,
         Ease::Curve(Curve::Cubic { x1, y1, x2, y2 }) => RecordingCurve::Cubic { x1, y1, x2, y2 },
-        Ease::Bounce(bounce) => RecordingCurve::SpringBounce(bounce),
+        Ease::Curve(Curve::SpringBounce(bounce)) | Ease::Bounce(bounce) => RecordingCurve::SpringBounce(bounce),
         Ease::Physics { stiffness, damping, mass } => RecordingCurve::SpringPhysics { stiffness, damping, mass },
     }
 }

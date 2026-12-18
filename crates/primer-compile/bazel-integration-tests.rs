@@ -99,6 +99,8 @@ mod suite_persist;
 mod suite_plan_bytes;
 #[path = "tests/prepared.rs"]
 mod suite_prepared;
+#[path = "tests/presentations_phase1.rs"]
+mod suite_presentations_phase1;
 #[path = "tests/read.rs"]
 mod suite_read;
 #[path = "tests/read_then_check.rs"]

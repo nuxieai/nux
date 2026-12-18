@@ -10,8 +10,8 @@ pub(crate) const ORDER: u32 = 318;
 pub const MOVE_ZERO_BOX: Kind = Kind {
     id: "move.zero_box",
     unit: Unit::Place,
-    rule: "A text or an icon with an `id` a `move` row flies scales its own box, so its box can't be zero: no `width`, `height`, `max-width`, `max-height` or `font-size` of 0.",
-    fix: "Remove the zero size, or remove the `id` so it fades with its page instead of flying.",
+    rule: "A text or an icon with `shared-element=` flown by a `custom` presentation scales its own box, so its box can't be zero: no `width`, `height`, `max-width`, `max-height` or `font-size` of 0.",
+    fix: "Remove the zero size, or remove `shared-element=` so it fades with its page instead of flying.",
     wrong: wrong(main!("\
 routes nav
   plans \"/\"
@@ -37,7 +37,7 @@ component Shop
       if e.name == \"plans\"
         Plans(choose=show_checkout)  presentation=\"cover\"
       if e.name == \"checkout\"
-        Checkout(close=step_back)  presentation=\"move\"
+        Checkout(close=step_back)  presentation=\"custom\"
 
 component Plans
   props
@@ -46,7 +46,7 @@ component Plans
   view
     column
       button id=\"plan\" press=choose
-        text \"Yearly\" id=\"name\"
+        text \"Yearly\" shared-element=\"name\"
 
 component Checkout
   props
@@ -54,7 +54,7 @@ component Checkout
 
   view
     column
-      text \"Yearly\" id=\"name\" height=0
+      text \"Yearly\" shared-element=\"name\" height=0
       button press=close
         text \"Back\"
 "), "0", 0, Stage::Writing),
@@ -83,7 +83,7 @@ component Shop
       if e.name == \"plans\"
         Plans(choose=show_checkout)  presentation=\"cover\"
       if e.name == \"checkout\"
-        Checkout(close=step_back)  presentation=\"move\"
+        Checkout(close=step_back)  presentation=\"custom\"
 
 component Plans
   props
@@ -92,7 +92,7 @@ component Plans
   view
     column
       button id=\"plan\" press=choose
-        text \"Yearly\" id=\"name\"
+        text \"Yearly\" shared-element=\"name\"
 
 component Checkout
   props
@@ -100,7 +100,7 @@ component Checkout
 
   view
     column
-      text \"Yearly\" id=\"name\"
+      text \"Yearly\" shared-element=\"name\"
       button press=close
         text \"Back\"
 "),

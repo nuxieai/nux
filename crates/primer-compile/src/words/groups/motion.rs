@@ -41,26 +41,32 @@ pub(crate) const WORDS: &[Word] = &[
     word(
         DRAG_TIMELINE,
         Place::Attribute,
-        "On a swipeable element, names a drag timeline and axis (`x`), such as `-primer-drag-timeline=\"--swipe x\"`.",
+        "On a swipeable element, names a drag timeline and axis (`x` or `y`), such as `-primer-drag-timeline=\"--swipe x\"`.",
         MOTION_DRAG,
     ),
     word(
         ANIMATION_TIMELINE,
         Place::Attribute,
-        "Drives an element's `animation=` from a scroll or drag timeline in the same component: `animation-timeline=\"--plans\"`.",
+        "Drives `animation=` from a scroll/drag timeline (`\"--plans\"`) or route presentation (`\"-primer-presentation\"`).",
         MOTION_SCROLL,
     ),
     word(
         ANIMATION_RANGE,
         Place::Attribute,
-        "Beside `animation-timeline`, sets where scroll or drag runs the animation: points (`\"0 160\"`), percents (`\"0% 50%\"`) or `\"normal\"`.",
+        "Beside `animation-timeline`, sets the range where scroll, drag, or presentation runs the animation.",
         MOTION_SCROLL,
     ),
     word(
         EXIT_ANIMATION,
         Place::Attribute,
-        "One-shot `keyframes` animation played as an element leaves an `if`, `match`, `for` or used component.",
+        "One-shot `keyframes` animation played as an element leaves an `if`, `match`, `for` or used non-route component.",
         MOTION_EXIT,
+    ),
+    word(
+        SHARED_ELEMENT,
+        Place::Attribute,
+        "Declares a static or dynamic hero flight key on an element or component use: `shared-element=\"hero\"`.",
+        MOVES,
     ),
     word(COLOR_SCHEME, Place::Attribute, "Fixes the scheme an element and everything in it is drawn in, `\"light\"` or `\"dark\"`, whatever the phone is set to: `color-scheme=\"dark\"`.", PLANS),
     word(KEY, Place::Attribute, "On a `for`, a value read from the item that is different for every row; a row keeps its state while its key stays in the list.", ROWS),
@@ -78,7 +84,19 @@ pub(crate) const WORDS: &[Word] = &[
     word(
         PRESENTATION,
         Place::Attribute,
-        "How a stack row shows: `\"push\"`, `\"sheet\"`, `\"cover\"`, `\"fade\"`, `\"none\"` or `\"move\"`. Unwritten is a push; the first arrives as a cover.",
+        "How a stack row shows: `\"push\"`, `\"sheet\"`, `\"cover\"`, `\"fade\"`, `\"none\"` or `\"custom\"`. Unwritten is a push; the first arrives as a cover.",
+        MOVES,
+    ),
+    word(
+        PRESENTATION_TIMING,
+        Place::Attribute,
+        "On a `\"custom\"` or `\"fade\"` row, sets enter and optional exit duration and curve or spring.",
+        MOVES,
+    ),
+    word(
+        PRESENTATIONEND,
+        Place::Attribute,
+        "On a `\"custom\"` or `\"fade\"` stack row, names a zero-argument root action run once after an entering presentation settles.",
         MOVES,
     ),
     word(
@@ -90,7 +108,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(
         SWIPE,
         Place::Attribute,
-        "On a sheet or push row, the `id` of the control a swipe presses: `swipe=\"close\"`. Where the page has none, the sheet closes or the page pops.",
+        "On a `\"sheet\"`, `\"push\"`, `\"custom\"`, or `\"fade\"` row, names the control `id` a swipe presses.",
         SHOP,
     ),
     word(NONE, Place::Attribute, "`swipe=none` on a row of the stack: no swipe closes that sheet, and no edge swipe pops that pushed page.", SHOP),

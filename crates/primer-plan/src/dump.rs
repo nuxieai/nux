@@ -398,6 +398,7 @@ fn write_dump(out: &mut impl Write, t: &Tables) -> fmt::Result {
     let follow_ref_text = |r: FollowRef| match r {
         FollowRef::File(o) => format!("file o{}", o.0),
         FollowRef::Made { element, position } => format!("made e{} position={position}", element.0),
+        FollowRef::Presentation => "presentation".to_owned(),
     };
     for (i, f) in t.follows.iter().enumerate() {
         let arm = f.arm.map_or_else(|| "none".to_owned(), |a| format!("m{}", a.0));
@@ -526,7 +527,10 @@ fn write_dump(out: &mut impl Write, t: &Tables) -> fmt::Result {
         let swipe = match r.swipe {
             Swipe::Unsaid => "unsaid".to_owned(),
             Swipe::None => "none".to_owned(),
-            Swipe::Control(s) => format!("s{}", s.0),
+            Swipe::Control { id, mode } => match mode {
+                crate::flow::SwipeMode::ContentLeft => format!("s{}", id.0),
+                _ => format!("s{}:{}", id.0, mode.name()),
+            },
         };
         // A row nested under none writes no parent, so a plan with no
         // nested rows keeps its dump and its name. A nested row writes its
@@ -535,14 +539,15 @@ fn write_dump(out: &mut impl Write, t: &Tables) -> fmt::Result {
             let fills: Vec<String> = r.fills.iter().map(u8::to_string).collect();
             format!(" parent=w{} fills=[{}]", p.0, fills.join(","))
         });
-        let moveend = r.moveend.map_or_else(String::new, |a| format!(" moveend=a{}", a.0));
+        let presentationend = r.presentationend.map_or_else(String::new, |a| format!(" presentationend=a{}", a.0));
+        let timing = r.timing.map_or_else(String::new, |tm| format!(" timing={}", timing_text(tm)));
         let surface = match r.surface {
             crate::flow::RouteSurface::Default => "",
             crate::flow::RouteSurface::Web => " surface=web",
         };
         writeln!(
             out,
-            "stack_route {i} name=s{} path=s{} params={} component=c{} presentation={} detents={} swipe={swipe} props={}{parent}{moveend}{surface}",
+            "stack_route {i} name=s{} path=s{} params={} component=c{} presentation={} detents={} swipe={swipe} props={}{parent}{presentationend}{timing}{surface}",
             r.name.0,
             r.path.0,
             rows(r.params),
@@ -849,52 +854,50 @@ fn write_dump(out: &mut impl Write, t: &Tables) -> fmt::Result {
         }
     }
     for (i, tr) in t.transitions.iter().enumerate() {
-        write!(out, "transition {i} component=c{}", tr.component.0)?;
-        if let Some(fade) = tr.fade {
-            write!(out, " fade={}/{}", fade.entering_ms, fade.exiting_ms)?;
-        }
-        writeln!(out, " steps={}", tr.steps.len())?;
-        for (j, step) in tr.steps.iter().enumerate() {
-            write!(out, "transition_step {i}.{j} beneath=c{} number=", step.beneath.0)?;
-            number(out, f64::from(step.number))?;
-            out.write_str(" forward=")?;
-            quote(out, &step.forward)?;
-            out.write_str(" back=")?;
-            quote(out, &step.back)?;
-            write!(out, " length_ms={} carried=[", step.length_ms)?;
-            for (k, c) in step.carried.iter().enumerate() {
-                if k > 0 {
-                    out.write_char(' ')?;
+        writeln!(out, "transition {i} component=c{} timing={}", tr.component.0, timing_text(tr.timing))?;
+    }
+    for (i, se) in t.shared_elements.iter().enumerate() {
+        let target = match se.target {
+            crate::scene::SharedElementTarget::Element(e) => format!("e{}", e.0),
+            crate::scene::SharedElementTarget::Use(a) => format!("a{}", a.0),
+        };
+        let key = match se.key {
+            crate::scene::SharedElementKey::Static(s) => format!("s{}", s.0),
+            crate::scene::SharedElementKey::Binding(b) => format!("b{}", b.0),
+        };
+        let size_mode = match se.size_mode {
+            crate::scene::FlightSizeMode::Scale => "scale",
+            crate::scene::FlightSizeMode::Layout => "layout",
+        };
+        write!(
+            out,
+            "shared_element {i} component=c{} target={target} key={key} size={size_mode} solid={}",
+            se.component.0, se.solid
+        )?;
+        if let Some(corners) = se.plain_corners {
+            out.write_str(" corners=(")?;
+            for (idx, c) in corners.iter().enumerate() {
+                if idx > 0 {
+                    out.write_char(',')?;
                 }
-                write!(out, "r{}->r{}", c.beneath.0, c.upper.0)?;
+                number(out, f64::from(*c))?;
             }
-            write!(out, "] pairs=[")?;
-            for (k, p) in step.pairs.iter().enumerate() {
-                if k > 0 {
-                    out.write_char(' ')?;
-                }
-                quote(out, &p.id)?;
-                let mode = |m| match m {
-                    crate::scene::MoveSizeMode::Scale => "scale",
-                    crate::scene::MoveSizeMode::Layout => "layout",
-                };
-                write!(out, ":{}/{}", mode(p.lower), mode(p.upper))?;
-                if p.holds {
-                    out.write_str(":holds")?;
-                }
-                if let Some([b, u]) = p.outline {
-                    out.write_str(":outline(")?;
-                    for (idx, c) in b.iter().chain(u.iter()).enumerate() {
-                        if idx > 0 {
-                            out.write_char(',')?;
-                        }
-                        number(out, f64::from(*c))?;
-                    }
-                    out.write_char(')')?;
-                }
-            }
-            writeln!(out, "]")?;
+            out.write_char(')')?;
         }
+        if let Some(pose) = se.rest_pose {
+            out.write_str(" pose=(")?;
+            for (idx, v) in pose.iter().flatten().enumerate() {
+                if idx > 0 {
+                    out.write_char(',')?;
+                }
+                number(out, f64::from(*v))?;
+            }
+            out.write_char(')')?;
+        }
+        if let Some(comp) = se.transferable {
+            write!(out, " transferable=c{}", comp.0)?;
+        }
+        out.write_char('\n')?;
     }
     for (i, instr) in t.code.iter().enumerate() {
         write!(out, "code {i} ")?;
@@ -1214,5 +1217,24 @@ fn value_kind_text(kind: ValueKind) -> String {
         ValueKind::ImageAsset => "image_asset".to_owned(),
         ValueKind::VideoAsset => "video_asset".to_owned(),
         ValueKind::PlaybackRate => "playback_rate".to_owned(),
+        ValueKind::FlightKey => "flight_key".to_owned(),
     }
+}
+
+fn timing_half_text(half: crate::scene::TimingHalf) -> String {
+    match half.curve {
+        crate::scene::TimingCurve::CubicBezier([x1, y1, x2, y2]) => {
+            format!("{}ms:cubic({x1},{y1},{x2},{y2})", half.duration_ms)
+        }
+        crate::scene::TimingCurve::SpringBounce { duration_ms, bounce } => {
+            format!("{duration_ms}ms:spring({bounce})")
+        }
+        crate::scene::TimingCurve::SpringPhysics { stiffness, damping, mass } => {
+            format!("{}ms:spring({stiffness},{damping},{mass})", half.duration_ms)
+        }
+    }
+}
+
+fn timing_text(timing: crate::scene::PresentationTiming) -> String {
+    format!("{}/{}", timing_half_text(timing.enter), timing_half_text(timing.exit))
 }

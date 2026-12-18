@@ -3,7 +3,7 @@
 main.pr:149:195 type.mismatch
   149 |         Paywall(headline=headline_text, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation=sheet swipe="close"
       |                                                                                                                                                                                                   ^^^^^
-  `presentation` takes one of "push", "sheet", "cover", "fade", "none" and "move", and `sheet` is the state `sheet`, a `boolean`
+  `presentation` takes one of "push", "sheet", "cover", "fade", "none" and "custom", and `sheet` is the state `sheet`, a `boolean`
   fix: To give the word, quote it: `presentation="sheet"`.
 
 main.test.pr:10:15 test.unknown_id

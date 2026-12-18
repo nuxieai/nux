@@ -1,15 +1,16 @@
-//! Scene metadata (`hearings`, `assets`, `transitions`) in a plan's bytes.
+//! Scene metadata (`hearings`, `assets`, `transitions`, `shared_elements`) in a plan's bytes.
 
 use super::{BytesError, MOST_ROWS, R, TEXT_BYTES, TagTable, W, read_id, write_id};
 use crate::limits::MAX_VALUE_SIZE;
-use crate::scene::{CarriedPair, ComponentTransition, FadeHalves, Hearing, MovePair, MoveSizeMode, MoveStep, SceneAsset};
+use crate::scene::{
+    ComponentTransition, FlightSizeMode, Hearing, PresentationTiming, SceneAsset, SharedElementKey, SharedElementRow,
+    SharedElementTarget, TimingCurve, TimingHalf,
+};
 
 pub(super) const HEARING_BYTES: usize = TEXT_BYTES + 4;
 pub(super) const ASSET_BYTES: usize = 2;
-pub(super) const TRANSITION_BYTES: usize = 4 + 1 + 4;
-const STEP_BYTES: usize = 8 + 2 * TEXT_BYTES + 4 + 4 + 4;
-const CARRIED_BYTES: usize = 8;
-const MOVE_PAIR_BYTES: usize = TEXT_BYTES + 4;
+pub(super) const TRANSITION_BYTES: usize = 4 + 2 * (4 + 1 + 8);
+pub(super) const SHARED_ELEMENT_BYTES: usize = 4 + 5 + 5 + 1 + 1 + 1 + 1 + 1;
 
 pub(super) fn write_hearing(w: &mut W, hearing: &Hearing) -> Result<(), BytesError> {
     let Hearing { event, values } = hearing;
@@ -87,121 +88,183 @@ pub(super) fn read_asset(r: &mut R<'_>) -> Result<SceneAsset, BytesError> {
     })
 }
 
-pub(super) fn write_transition(w: &mut W, row: &ComponentTransition) -> Result<(), BytesError> {
-    let ComponentTransition { component, fade, steps } = row;
-    write_id(w, *component);
-    if let Some(FadeHalves { entering_ms, exiting_ms }) = w.mark(*fade) {
-        w.u32(entering_ms);
-        w.u32(exiting_ms);
+fn write_timing_half(w: &mut W, half: TimingHalf) {
+    let TimingHalf { duration_ms, curve } = half;
+    w.u32(duration_ms);
+    match curve {
+        TimingCurve::CubicBezier([x1, y1, x2, y2]) => {
+            w.u8(1);
+            w.u32(x1.to_bits());
+            w.u32(y1.to_bits());
+            w.u32(x2.to_bits());
+            w.u32(y2.to_bits());
+        }
+        TimingCurve::SpringBounce { duration_ms, bounce } => {
+            w.u8(2);
+            w.u32(duration_ms);
+            w.u32(bounce.to_bits());
+        }
+        TimingCurve::SpringPhysics { stiffness, damping, mass } => {
+            w.u8(3);
+            w.u32(stiffness.to_bits());
+            w.u32(damping.to_bits());
+            w.u32(mass.to_bits());
+        }
     }
-    w.list("steps", steps, MOST_ROWS, write_step)
+}
+
+fn read_timing_half(r: &mut R<'_>) -> Result<TimingHalf, BytesError> {
+    let duration_ms = r.u32()?;
+    let curve = match r.u8()? {
+        1 => TimingCurve::CubicBezier([
+            f32::from_bits(r.u32()?),
+            f32::from_bits(r.u32()?),
+            f32::from_bits(r.u32()?),
+            f32::from_bits(r.u32()?),
+        ]),
+        2 => TimingCurve::SpringBounce {
+            duration_ms: r.u32()?,
+            bounce: f32::from_bits(r.u32()?),
+        },
+        3 => TimingCurve::SpringPhysics {
+            stiffness: f32::from_bits(r.u32()?),
+            damping: f32::from_bits(r.u32()?),
+            mass: f32::from_bits(r.u32()?),
+        },
+        found => return Err(BytesError::UnknownTag { table: TagTable::TimingCurve, found }),
+    };
+    Ok(TimingHalf { duration_ms, curve })
+}
+
+pub(super) fn write_presentation_timing(w: &mut W, timing: PresentationTiming) {
+    let PresentationTiming { enter, exit } = timing;
+    write_timing_half(w, enter);
+    write_timing_half(w, exit);
+}
+
+pub(super) fn read_presentation_timing(r: &mut R<'_>) -> Result<PresentationTiming, BytesError> {
+    let enter = read_timing_half(r)?;
+    let exit = read_timing_half(r)?;
+    Ok(PresentationTiming { enter, exit })
+}
+
+pub(super) fn write_transition(w: &mut W, row: &ComponentTransition) -> Result<(), BytesError> {
+    let ComponentTransition { component, timing } = row;
+    write_id(w, *component);
+    write_presentation_timing(w, *timing);
+    Ok(())
 }
 
 pub(super) fn read_transition(r: &mut R<'_>) -> Result<ComponentTransition, BytesError> {
     let component = read_id(r)?;
-    let fade = r.optional(|r| {
-        Ok(FadeHalves {
-            entering_ms: r.u32()?,
-            exiting_ms: r.u32()?,
-        })
-    })?;
-    let steps = r.list("steps", MOST_ROWS, STEP_BYTES, read_step)?;
-    Ok(ComponentTransition { component, fade, steps })
+    let timing = read_presentation_timing(r)?;
+    Ok(ComponentTransition { component, timing })
 }
 
-fn write_step(w: &mut W, step: &MoveStep) -> Result<(), BytesError> {
-    let MoveStep {
-        beneath,
-        number,
-        forward,
-        back,
-        length_ms,
-        carried,
-        pairs,
-    } = step;
-    write_id(w, *beneath);
-    w.u32(number.to_bits());
-    w.text("forward", forward, MAX_VALUE_SIZE)?;
-    w.text("back", back, MAX_VALUE_SIZE)?;
-    w.u32(*length_ms);
-    w.list("carried", carried, MOST_ROWS, |w, pair| {
-        let CarriedPair { beneath, upper } = pair;
-        write_id(w, *beneath);
-        write_id(w, *upper);
-        Ok(())
-    })?;
-    w.list("pairs", pairs, MOST_ROWS, write_move_pair)
-}
-
-fn read_step(r: &mut R<'_>) -> Result<MoveStep, BytesError> {
-    let beneath = read_id(r)?;
-    let number = f32::from_bits(r.u32()?);
-    let forward = r.text("forward", MAX_VALUE_SIZE)?;
-    let back = r.text("back", MAX_VALUE_SIZE)?;
-    let length_ms = r.u32()?;
-    let carried = r.list("carried", MOST_ROWS, CARRIED_BYTES, |r| {
-        Ok(CarriedPair {
-            beneath: read_id(r)?,
-            upper: read_id(r)?,
-        })
-    })?;
-    let pairs = r.list("pairs", MOST_ROWS, MOVE_PAIR_BYTES, read_move_pair)?;
-    Ok(MoveStep {
-        beneath,
-        number,
-        forward,
-        back,
-        length_ms,
-        carried,
-        pairs,
-    })
-}
-
-fn write_move_pair(w: &mut W, pair: &MovePair) -> Result<(), BytesError> {
-    let MovePair { id, lower, upper, holds, outline } = pair;
-    w.text("id", id, MAX_VALUE_SIZE)?;
-    w.u8(move_size_mode_tag(*lower));
-    w.u8(move_size_mode_tag(*upper));
-    w.flag(*holds);
-    match outline {
-        Some([beneath, own]) => {
-            w.flag(true);
-            for corner in beneath.iter().chain(own.iter()) {
-                w.u32(corner.to_bits());
-            }
+pub(super) fn write_shared_element(w: &mut W, row: &SharedElementRow) -> Result<(), BytesError> {
+    let SharedElementRow {
+        component,
+        target,
+        key,
+        size_mode,
+        solid,
+        plain_corners,
+        rest_pose,
+        transferable,
+    } = row;
+    write_id(w, *component);
+    match *target {
+        SharedElementTarget::Element(element) => {
+            w.u8(1);
+            write_id(w, element);
         }
-        None => w.flag(false),
+        SharedElementTarget::Use(region) => {
+            w.u8(2);
+            write_id(w, region);
+        }
+    }
+    match *key {
+        SharedElementKey::Static(s) => {
+            w.u8(1);
+            write_id(w, s);
+        }
+        SharedElementKey::Binding(b) => {
+            w.u8(2);
+            write_id(w, b);
+        }
+    }
+    w.u8(flight_size_mode_tag(*size_mode));
+    w.flag(*solid);
+    if let Some(corners) = w.mark(*plain_corners) {
+        for c in corners {
+            w.u32(c.to_bits());
+        }
+    }
+    if let Some(pose) = w.mark(*rest_pose) {
+        for pair in pose {
+            w.u32(pair[0].to_bits());
+            w.u32(pair[1].to_bits());
+        }
+    }
+    if let Some(comp) = w.mark(*transferable) {
+        write_id(w, comp);
     }
     Ok(())
 }
 
-fn read_move_pair(r: &mut R<'_>) -> Result<MovePair, BytesError> {
-    let id = r.text("id", MAX_VALUE_SIZE)?;
-    let lower = read_move_size_mode(r)?;
-    let upper = read_move_size_mode(r)?;
-    let holds = r.flag()?;
-    let outline = if r.flag()? {
-        Some([
-            [f32::from_bits(r.u32()?), f32::from_bits(r.u32()?), f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)],
-            [f32::from_bits(r.u32()?), f32::from_bits(r.u32()?), f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)],
-        ])
-    } else {
-        None
+pub(super) fn read_shared_element(r: &mut R<'_>) -> Result<SharedElementRow, BytesError> {
+    let component = read_id(r)?;
+    let target = match r.u8()? {
+        1 => SharedElementTarget::Element(read_id(r)?),
+        2 => SharedElementTarget::Use(read_id(r)?),
+        found => return Err(BytesError::UnknownTag { table: TagTable::SharedElementTarget, found }),
     };
-    Ok(MovePair { id, lower, upper, holds, outline })
+    let key = match r.u8()? {
+        1 => SharedElementKey::Static(read_id(r)?),
+        2 => SharedElementKey::Binding(read_id(r)?),
+        found => return Err(BytesError::UnknownTag { table: TagTable::SharedElementKey, found }),
+    };
+    let size_mode = read_flight_size_mode(r)?;
+    let solid = r.flag()?;
+    let plain_corners = r.optional(|r| {
+        Ok([
+            f32::from_bits(r.u32()?),
+            f32::from_bits(r.u32()?),
+            f32::from_bits(r.u32()?),
+            f32::from_bits(r.u32()?),
+        ])
+    })?;
+    let rest_pose = r.optional(|r| {
+        Ok([
+            [f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)],
+            [f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)],
+            [f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)],
+        ])
+    })?;
+    let transferable = r.optional(read_id)?;
+    Ok(SharedElementRow {
+        component,
+        target,
+        key,
+        size_mode,
+        solid,
+        plain_corners,
+        rest_pose,
+        transferable,
+    })
 }
 
-fn move_size_mode_tag(mode: MoveSizeMode) -> u8 {
+fn flight_size_mode_tag(mode: FlightSizeMode) -> u8 {
     match mode {
-        MoveSizeMode::Scale => 0,
-        MoveSizeMode::Layout => 1,
+        FlightSizeMode::Scale => 0,
+        FlightSizeMode::Layout => 1,
     }
 }
 
-fn read_move_size_mode(r: &mut R<'_>) -> Result<MoveSizeMode, BytesError> {
+fn read_flight_size_mode(r: &mut R<'_>) -> Result<FlightSizeMode, BytesError> {
     match r.u8()? {
-        0 => Ok(MoveSizeMode::Scale),
-        1 => Ok(MoveSizeMode::Layout),
-        found => Err(BytesError::UnknownTag { table: TagTable::MoveSizeMode, found }),
+        0 => Ok(FlightSizeMode::Scale),
+        1 => Ok(FlightSizeMode::Layout),
+        found => Err(BytesError::UnknownTag { table: TagTable::FlightSizeMode, found }),
     }
 }

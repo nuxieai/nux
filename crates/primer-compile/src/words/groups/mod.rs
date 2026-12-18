@@ -107,6 +107,7 @@ pub(crate) mod internal {
     pub(crate) use super::attributes::VOLUME;
     pub(crate) use super::builtins::BACK;
     pub(crate) use super::builtins::CURRENT;
+    pub(crate) use super::builtins::CUSTOM;
     pub(crate) use super::builtins::DEPTH;
     pub(crate) use super::builtins::DETENT;
     pub(crate) use super::builtins::EMPTY;
@@ -127,7 +128,6 @@ pub(crate) mod internal {
     pub(crate) use super::builtins::LARGE;
     pub(crate) use super::builtins::LOCATION;
     pub(crate) use super::builtins::MEDIUM;
-    pub(crate) use super::builtins::MOVE;
     pub(crate) use super::builtins::NOTFOUND;
     pub(crate) use super::builtins::OFFLINE;
     pub(crate) use super::builtins::PATH;
@@ -142,6 +142,9 @@ pub(crate) mod internal {
     pub(crate) use super::builtins::ROUTER_TYPES;
     pub(crate) use super::builtins::SHEET;
     pub(crate) use super::builtins::SINCE;
+    pub(crate) use super::builtins::SWIPE_CONTENT_LEFT;
+    pub(crate) use super::builtins::SWIPE_DOWN;
+    pub(crate) use super::builtins::SWIPE_EDGE_LEFT;
     pub(crate) use super::builtins::TOP;
     pub(crate) use super::component::ACTION;
     pub(crate) use super::component::DEFAULT_WORD;

@@ -316,14 +316,24 @@ impl Plan {
         &self.tables.assets
     }
 
-    /// Per-component transition metadata (`fade` and `move` steps).
+    /// Per-component transition timing (`fade` and `custom`).
     pub fn transitions(&self) -> &[crate::scene::ComponentTransition] {
         &self.tables.transitions
     }
 
-    /// Per-component transition metadata for `component`, if any.
+    /// Per-component transition timing for `component`, if any.
     pub fn transition(&self, component: ComponentId) -> Option<&crate::scene::ComponentTransition> {
         self.tables.transition(component)
+    }
+
+    /// Dynamic `shared-element=` declarations across components.
+    pub fn shared_elements(&self) -> &[crate::scene::SharedElementRow] {
+        &self.tables.shared_elements
+    }
+
+    /// Dynamic `shared-element=` declarations for `component`.
+    pub fn shared_elements_of(&self, component: ComponentId) -> &[crate::scene::SharedElementRow] {
+        self.tables.shared_elements_of(component)
     }
 
     /// Whether an action presents: its body holds a `go`. An action that
@@ -713,6 +723,7 @@ pub enum Table {
     Hearings,
     Assets,
     Transitions,
+    SharedElements,
     Strings,
     Code,
     Data,
@@ -793,6 +804,7 @@ impl Table {
             Table::Hearings => "hearings",
             Table::Assets => "assets",
             Table::Transitions => "transitions",
+            Table::SharedElements => "shared_elements",
             Table::Strings => "strings",
             Table::Code => "code",
             Table::Data => "data",
@@ -1471,31 +1483,7 @@ fn check_size(t: &Tables, limits: PlanLimits) -> Result<u32, Malformed> {
         }
     }
     size.rows(Table::Transitions, t.transitions.len())?;
-    for (row, transition) in t.transitions.iter().enumerate() {
-        for step in &transition.steps {
-            size.add(Table::Transitions, row, 1, 1)?;
-            for text in [&step.forward, &step.back] {
-                let m = Measure::text(text.len());
-                if !m.admitted() {
-                    return Err(malformed(Table::Transitions, row, "steps", Problem::TooLarge));
-                }
-                size.add(Table::Transitions, row, 1, m.size)?;
-            }
-            size.add(
-                Table::Transitions,
-                row,
-                step.carried.len(),
-                u32::try_from(step.carried.len()).unwrap_or(u32::MAX),
-            )?;
-            for pair in &step.pairs {
-                let m = Measure::text(pair.id.len());
-                if !m.admitted() {
-                    return Err(malformed(Table::Transitions, row, "pairs", Problem::TooLarge));
-                }
-                size.add(Table::Transitions, row, 1, m.size)?;
-            }
-        }
-    }
+    size.rows(Table::SharedElements, t.shared_elements.len())?;
     size.rows(Table::Code, t.code.len())?;
     for (row, text) in t.strings.iter().enumerate() {
         let measure = Measure::text(text.len());
@@ -1565,7 +1553,58 @@ pub(crate) fn inside(row: usize, start: u32, len: u32) -> bool {
     row >= start as usize && row < end
 }
 
-/// Checks `hearings`, `assets`, and `transitions` metadata tables.
+/// Validates one [`crate::scene::TimingHalf`].
+pub(crate) fn check_timing_half(
+    half: crate::scene::TimingHalf,
+    table: Table,
+    row: usize,
+    field: &'static str,
+) -> Result<(), Malformed> {
+    use crate::scene::TimingCurve;
+    if half.duration_ms == 0 {
+        return Err(malformed(table, row, field, Problem::OutOfRange));
+    }
+    match half.curve {
+        TimingCurve::CubicBezier([x1, y1, x2, y2]) => {
+            if ![x1, y1, x2, y2].iter().all(|v| v.is_finite()) {
+                return Err(malformed(table, row, field, Problem::NotFinite));
+            }
+            if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
+                return Err(malformed(table, row, field, Problem::OutOfRange));
+            }
+        }
+        TimingCurve::SpringBounce { duration_ms, bounce } => {
+            if !bounce.is_finite() {
+                return Err(malformed(table, row, field, Problem::NotFinite));
+            }
+            if duration_ms == 0 || duration_ms != half.duration_ms || !(-1.0..=1.0).contains(&bounce) {
+                return Err(malformed(table, row, field, Problem::OutOfRange));
+            }
+        }
+        TimingCurve::SpringPhysics { stiffness, damping, mass } => {
+            if ![stiffness, damping, mass].iter().all(|v| v.is_finite()) {
+                return Err(malformed(table, row, field, Problem::NotFinite));
+            }
+            if stiffness <= 0.0 || damping <= 0.0 || mass <= 0.0 {
+                return Err(malformed(table, row, field, Problem::OutOfRange));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a [`crate::scene::PresentationTiming`].
+pub(crate) fn check_presentation_timing(
+    timing: crate::scene::PresentationTiming,
+    table: Table,
+    row: usize,
+    field: &'static str,
+) -> Result<(), Malformed> {
+    check_timing_half(timing.enter, table, row, field)?;
+    check_timing_half(timing.exit, table, row, field)
+}
+
+/// Checks `hearings`, `assets`, `transitions`, and `shared_elements` metadata tables.
 fn check_scene_meta(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
     for (row, hearing) in t.hearings.iter().enumerate() {
         meter.charge(1usize.saturating_add(hearing.values.len()), Table::Hearings, row)?;
@@ -1588,43 +1627,76 @@ fn check_scene_meta(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
             }
         }
         prev_component = Some(transition.component);
-        let mut prev_beneath: Option<ComponentId> = None;
-        for step in &transition.steps {
-            meter.charge(1, Table::Transitions, row)?;
-            if step.beneath.index() >= t.components.len() {
-                return Err(malformed(Table::Transitions, row, "beneath", Problem::OutOfRange));
-            }
-            if let Some(prev) = prev_beneath {
-                if step.beneath == prev {
-                    return Err(malformed(Table::Transitions, row, "beneath", Problem::Duplicate));
+        check_presentation_timing(transition.timing, Table::Transitions, row, "timing")?;
+    }
+    let mut prev_shared_comp: Option<ComponentId> = None;
+    for (row, shared) in t.shared_elements.iter().enumerate() {
+        meter.charge(1, Table::SharedElements, row)?;
+        if shared.component.index() >= t.components.len() {
+            return Err(malformed(Table::SharedElements, row, "component", Problem::OutOfRange));
+        }
+        if prev_shared_comp.is_some_and(|prev| shared.component < prev) {
+            return Err(malformed(Table::SharedElements, row, "component", Problem::OutOfOrder));
+        }
+        prev_shared_comp = Some(shared.component);
+        match shared.target {
+            crate::scene::SharedElementTarget::Element(element) => {
+                match t.elements.get(element.index()) {
+                    Some(el) if el.component == shared.component => {}
+                    Some(_) => return Err(malformed(Table::SharedElements, row, "target", Problem::NotOwned)),
+                    None => return Err(malformed(Table::SharedElements, row, "target", Problem::OutOfRange)),
                 }
-                if step.beneath < prev {
-                    return Err(malformed(Table::Transitions, row, "beneath", Problem::OutOfOrder));
-                }
-            }
-            prev_beneath = Some(step.beneath);
-            if !step.number.is_finite() {
-                return Err(malformed(Table::Transitions, row, "number", Problem::NotFinite));
-            }
-            for pair in &step.carried {
-                meter.charge(1, Table::Transitions, row)?;
-                match t.regions.get(pair.beneath.index()) {
-                    Some(region) if region.component == step.beneath => {}
-                    _ => return Err(malformed(Table::Transitions, row, "carried.beneath", Problem::OutOfRange)),
-                }
-                match t.regions.get(pair.upper.index()) {
-                    Some(region) if region.component == transition.component => {}
-                    _ => return Err(malformed(Table::Transitions, row, "carried.upper", Problem::OutOfRange)),
+                if shared.transferable.is_some() {
+                    return Err(malformed(Table::SharedElements, row, "transferable", Problem::WrongKind));
                 }
             }
-            for pair in &step.pairs {
-                meter.charge(1, Table::Transitions, row)?;
-                if let Some([beneath, upper]) = pair.outline {
-                    if !beneath.iter().chain(upper.iter()).all(|c| c.is_finite()) {
-                        return Err(malformed(Table::Transitions, row, "pairs.outline", Problem::NotFinite));
+            crate::scene::SharedElementTarget::Use(arm) => {
+                match t.arms.get(arm.index()) {
+                    Some(arm_row) => {
+                        match t.regions.get(arm_row.region.index()) {
+                            Some(reg) if reg.component != shared.component => {
+                                return Err(malformed(Table::SharedElements, row, "target", Problem::NotOwned));
+                            }
+                            Some(_) => {}
+                            None => return Err(malformed(Table::SharedElements, row, "target", Problem::OutOfRange)),
+                        }
+                        if !matches!(arm_row.shows, Shows::Component { .. }) {
+                            return Err(malformed(Table::SharedElements, row, "target", Problem::WrongKind));
+                        }
                     }
+                    None => return Err(malformed(Table::SharedElements, row, "target", Problem::OutOfRange)),
+                }
+                if let Some(trans) = shared.transferable
+                    && trans.index() >= t.components.len()
+                {
+                    return Err(malformed(Table::SharedElements, row, "transferable", Problem::OutOfRange));
                 }
             }
+        }
+        match shared.key {
+            crate::scene::SharedElementKey::Static(s) => {
+                if s.index() >= t.strings.len() {
+                    return Err(malformed(Table::SharedElements, row, "key", Problem::OutOfRange));
+                }
+            }
+            crate::scene::SharedElementKey::Binding(b) => match t.bindings.get(b.index()) {
+                Some(binding) if binding.component == shared.component => {}
+                Some(_) => return Err(malformed(Table::SharedElements, row, "key", Problem::NotOwned)),
+                None => return Err(malformed(Table::SharedElements, row, "key", Problem::OutOfRange)),
+            },
+        }
+        if let Some(corners) = shared.plain_corners {
+            if !corners.iter().all(|c| c.is_finite()) {
+                return Err(malformed(Table::SharedElements, row, "plain_corners", Problem::NotFinite));
+            }
+            if !corners.iter().all(|c| *c >= 0.0) {
+                return Err(malformed(Table::SharedElements, row, "plain_corners", Problem::OutOfRange));
+            }
+        }
+        if let Some(pose) = shared.rest_pose
+            && !pose.iter().flatten().all(|v| v.is_finite())
+        {
+            return Err(malformed(Table::SharedElements, row, "rest_pose", Problem::NotFinite));
         }
     }
     Ok(())

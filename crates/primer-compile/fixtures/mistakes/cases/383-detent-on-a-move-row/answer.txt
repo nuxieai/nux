@@ -1,8 +1,8 @@
 == 383 detent-on-a-move-row (main.pr)
 
-main.pr:152:49 detent.place
-  152 |         Done(close=finish)  presentation="move" detent="medium"
-      |                                                 ^^^^^^
+main.pr:152:51 detent.place
+  152 |         Done(close=finish)  presentation="custom" detent="medium"
+      |                                                   ^^^^^^
   `detent=` is read on a sheet's row: only a sheet rests at a height.
   fix: Remove it; or, for a sheet, write `presentation="sheet"` on this row.
 

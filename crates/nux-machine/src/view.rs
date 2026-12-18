@@ -164,8 +164,8 @@ use primer_plan::limits::{
 };
 use primer_plan::{
     ActionId, ArmAt, ArmId, ArmPropFill, ArmPropId, ComponentId, Does, ElementId, ElementObjectId, EngineValue, EnvField, EventArgumentId,
-    ExitAnimationId, Fill, FollowId, InputId, Measure, MotionId, Number, ObjectId, OwnSlotId, OwnSlotRow, Plan, Presentation, PropRow, PropType,
-    Read, RegionId, RegionKind, RoutePropId, RowId, Shows, StackPropId, StrId, Tables, TextStyle, TypeId, TypeKind, Value, When,
+    ExitAnimationId, Fill, FollowId, InputId, Measure, MotionId, Number, ObjectId, OwnSlotId, OwnSlotRow, Plan, Presentation, PresentationTiming, PropRow, PropType,
+    Read, RegionId, RegionKind, RoutePropId, RowId, Shows, StackPropId, StrId, Tables, TextStyle, TimingCurve, TimingHalf, TypeId, TypeKind, Value, When,
 };
 
 use crate::effect::{CommandValue, Effect, ObjectRef, Write};
@@ -518,18 +518,18 @@ impl CarryValue {
     }
 
     pub(crate) fn lerp(self, end: Self, t: f32) -> Self {
-        let t = t.clamp(0.0, 1.0);
         match (self, end) {
             (Self::Number(a), Self::Number(b)) => {
                 if t <= 0.0 {
                     Self::Number(a)
-                } else if t >= 1.0 {
-                    Self::Number(b)
                 } else {
+                    // Keep numeric interpolation unclamped so spring / cubic-bezier
+                    // overshoot retargeting starts from the live displayed value.
                     Self::Number(a + (b - a) * t)
                 }
             }
             (Self::Color(a), Self::Color(b)) => {
+                let t = t.clamp(0.0, 1.0);
                 if t <= 0.0 {
                     Self::Color(a)
                 } else if t >= 1.0 {
@@ -557,14 +557,13 @@ impl CarryValue {
 
 /// Evaluate `cubic-bezier(x1, y1, x2, y2)` y-progress at normalized time `x`
 /// in `[0, 1]` using 18-step monotonic bisection.
-fn cubic_bezier_y(x: f32) -> f32 {
+fn cubic_bezier_y(x: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
     if x >= 1.0 {
         return 1.0;
     }
-    let [x1, y1, x2, y2] = made::CARRY_EASE_CURVE;
     let sample = |t: f32, p1: f32, p2: f32| -> f32 {
         let u = 1.0 - t;
         3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t
@@ -581,6 +580,118 @@ fn cubic_bezier_y(x: f32) -> f32 {
     sample(0.5 * (lo + hi), y1, y2)
 }
 
+const SPRING_REST_TOLERANCE: f64 = 1e-3;
+const SPRING_CRITICAL_REST: f64 = 9.233_413_476_451_586;
+const SPRING_CRITICAL_EPS: f64 = 1e-4;
+
+fn oscillator_remaining(w: f64, z: f64, t: f64) -> f64 {
+    if !t.is_finite() || t <= 0.0 || !w.is_finite() || w <= 0.0 {
+        return 1.0;
+    }
+    let z = if z.is_finite() && z >= 0.0 { z } else { 1.0 };
+    if z < 1.0 - SPRING_CRITICAL_EPS {
+        let wd = w * (1.0 - z * z).sqrt();
+        let decay = (-z * w * t).exp();
+        let (sin_wt, cos_wt) = (wd * t).sin_cos();
+        decay * (cos_wt + (z * w / wd) * sin_wt)
+    } else if z > 1.0 + SPRING_CRITICAL_EPS {
+        let s = (z * z - 1.0).sqrt();
+        let r1 = w / (z + s);
+        let gap = 2.0 * w * s;
+        let e1 = (-r1 * t).exp();
+        let em = (-gap * t).exp_m1();
+        let k = r1 / gap;
+        e1 * (1.0 - k * em)
+    } else {
+        (-w * t).exp() * (1.0 + w * t)
+    }
+}
+
+fn oscillator_rest(w: f64, z: f64) -> f64 {
+    if !(w > 0.0 && z > 0.0) || !w.is_finite() || !z.is_finite() {
+        return f64::INFINITY;
+    }
+    let below = 1.0 - z * z;
+    if z < 1.0 && below > 0.0 {
+        let reach = 1.0 / below.sqrt();
+        SPRING_CRITICAL_REST.min((reach / SPRING_REST_TOLERANCE).ln()) / (z * w)
+    } else if z > 1.0 && -below > 0.0 {
+        let s = (-below).sqrt();
+        let a = w / (z + s);
+        let gap = 2.0 * w * s;
+        let reach = (a + gap) / gap;
+        let mut t = SPRING_CRITICAL_REST.min((reach / SPRING_REST_TOLERANCE).ln()) / a;
+        for _ in 0..64 {
+            let slope = a * (a + gap) / gap * (-a * t).exp() * (-gap * t).exp_m1();
+            if !(slope < 0.0) {
+                break;
+            }
+            let step = (oscillator_remaining(w, z, t) - SPRING_REST_TOLERANCE) / slope;
+            t -= step;
+            if step.abs() <= t * 1e-15 {
+                break;
+            }
+        }
+        t
+    } else {
+        SPRING_CRITICAL_REST / w
+    }
+}
+
+/// Evaluate one [`TimingHalf`] curve at `elapsed_ms`, matching
+/// `nux-engine/src/motion.rs::spring_evaluate` bit-for-bit.
+fn timing_progress(elapsed_ms: i64, timing: TimingHalf) -> f32 {
+    if elapsed_ms <= 0 || timing.duration_ms == 0 {
+        return 0.0;
+    }
+    if elapsed_ms >= i64::from(timing.duration_ms) {
+        return 1.0;
+    }
+    let factor = (elapsed_ms as f64) / (timing.duration_ms as f64);
+    match timing.curve {
+        TimingCurve::CubicBezier(c) => cubic_bezier_y(factor as f32, c),
+        TimingCurve::SpringBounce { bounce, .. } => {
+            let b = f64::from(bounce).clamp(-0.999, 0.999);
+            let z = if b >= 0.0 { (1.0 - b).clamp(1e-3, 1e3) } else { (1.0 / (1.0 + b)).clamp(1e-3, 1e3) };
+            let rest = oscillator_rest(1.0, z);
+            let end_val = 1.0 - oscillator_remaining(1.0, z, rest);
+            let val = 1.0 - oscillator_remaining(1.0, z, factor * rest);
+            if end_val.abs() > 1e-12 { (val / end_val) as f32 } else { factor as f32 }
+        }
+        TimingCurve::SpringPhysics { stiffness, damping, mass } => {
+            let k = f64::from(stiffness).max(1e-6);
+            let m = f64::from(mass).max(1e-6);
+            let c = f64::from(damping).max(0.0);
+            let w = (k / m).sqrt();
+            let z = c / (2.0 * (k * m).sqrt());
+            let t = (elapsed_ms as f64) / 1000.0;
+            if t >= oscillator_rest(w, z) {
+                return 1.0;
+            }
+            (1.0 - oscillator_remaining(w, z, t)) as f32
+        }
+    }
+}
+
+/// Canonical cache key for a [`TimingCurve`] in [`CarryDefKey`] / [`CarryDefs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CarryCurveKey {
+    CubicBezier([u32; 4]),
+    SpringBounce { duration_ms: u32, bounce: u32 },
+    SpringPhysics([u32; 3]),
+}
+
+impl CarryCurveKey {
+    pub(crate) fn from_curve(curve: TimingCurve) -> Self {
+        let canon = |v: f32| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+        match curve {
+            TimingCurve::CubicBezier([x1, y1, x2, y2]) => Self::CubicBezier([canon(x1), canon(y1), canon(x2), canon(y2)]),
+            TimingCurve::SpringBounce { duration_ms, bounce } => Self::SpringBounce { duration_ms, bounce: canon(bounce) },
+            TimingCurve::SpringPhysics { stiffness, damping, mass } => Self::SpringPhysics([canon(stiffness), canon(damping), canon(mass)]),
+        }
+    }
+}
+
 /// One numeric or color property track eased across a carry flight.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CarryTrack {
@@ -592,17 +703,15 @@ pub struct CarryTrack {
 }
 
 impl CarryTrack {
-    /// Current eased value at `elapsed_ms` into a `duration_ms` flight along
-    /// [`made::CARRY_EASE_CURVE`].
-    pub(crate) fn value_at(&self, elapsed_ms: i64, duration_ms: u32) -> CarryValue {
-        if elapsed_ms <= 0 || duration_ms == 0 {
+    /// Current eased value at `elapsed_ms` along `timing`.
+    pub(crate) fn value_at(&self, elapsed_ms: i64, timing: TimingHalf) -> CarryValue {
+        if elapsed_ms <= 0 || timing.duration_ms == 0 {
             return self.start;
         }
-        if elapsed_ms >= i64::from(duration_ms) {
+        if elapsed_ms >= i64::from(timing.duration_ms) {
             return self.end;
         }
-        let x = (elapsed_ms as f32) / (duration_ms as f32);
-        let y = cubic_bezier_y(x);
+        let y = timing_progress(elapsed_ms, timing);
         self.start.lerp(self.end, y)
     }
 }
@@ -660,14 +769,15 @@ impl CarryTrackKey {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CarryDefKey {
     pub duration_ms: u32,
+    pub curve: CarryCurveKey,
     pub tracks: Vec<CarryTrackKey>,
 }
 
 /// Parentless carry-easing definition cache on an artboard-owning instance.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CarryDefs {
-    /// Shared `CubicEaseInterpolator` id for [`made::CARRY_EASE_CURVE`].
-    pub interpolator: Option<u64>,
+    /// Shared interpolator ids sorted by [`CarryCurveKey`].
+    pub interpolators: Vec<(CarryCurveKey, u64)>,
     /// Sorted by [`CarryDefKey`]: `(key, linear_animation_id)`.
     pub animations: Vec<(CarryDefKey, u64)>,
 }
@@ -675,7 +785,7 @@ pub struct CarryDefs {
 impl CarryDefs {
     /// View-size units charged for this cache in `fits`, `measured`, and `clone_charged`.
     pub(crate) fn units(&self) -> u32 {
-        let mut total = u32::from(self.interpolator.is_some()).saturating_add(1);
+        let mut total = u32::try_from(self.interpolators.len()).unwrap_or(u32::MAX).saturating_add(1);
         for (key, _) in &self.animations {
             total = total
                 .saturating_add(u32::try_from(key.tracks.len()).unwrap_or(u32::MAX))
@@ -688,14 +798,48 @@ impl CarryDefs {
     /// capping cached animations at [`MAX_CARRY_DEFS`].
     fn merge_from(&mut self, src: &Self, budget: &mut Budget) -> Result<(), Fault> {
         let view_fault = |trip: Trip| Fault::check(Body::View, trip);
-        if self.interpolator.is_none() {
-            self.interpolator = src.interpolator;
-        }
-        if src.animations.is_empty() {
+        if src.interpolators.is_empty() && src.animations.is_empty() {
             return Ok(());
         }
         let cost = self.units().saturating_add(src.units());
         budget.spend(cost, 0).map_err(view_fault)?;
+        if !src.interpolators.is_empty() {
+            let mut merged_interps: Vec<(CarryCurveKey, u64)> =
+                Vec::with_capacity(self.interpolators.len().saturating_add(src.interpolators.len()).min(MAX_CARRY_DEFS));
+            let (mut i, mut j) = (0usize, 0usize);
+            while merged_interps.len() < MAX_CARRY_DEFS {
+                match (self.interpolators.get(i), src.interpolators.get(j)) {
+                    (Some(&a), Some(&b)) => match a.0.cmp(&b.0) {
+                        Ordering::Less => {
+                            merged_interps.push(a);
+                            i = i.saturating_add(1);
+                        }
+                        Ordering::Greater => {
+                            merged_interps.push(b);
+                            j = j.saturating_add(1);
+                        }
+                        Ordering::Equal => {
+                            merged_interps.push(a);
+                            i = i.saturating_add(1);
+                            j = j.saturating_add(1);
+                        }
+                    },
+                    (Some(&a), None) => {
+                        merged_interps.push(a);
+                        i = i.saturating_add(1);
+                    }
+                    (None, Some(&b)) => {
+                        merged_interps.push(b);
+                        j = j.saturating_add(1);
+                    }
+                    (None, None) => break,
+                }
+            }
+            self.interpolators = merged_interps;
+        }
+        if src.animations.is_empty() {
+            return Ok(());
+        }
         if self.animations.is_empty() {
             let take = src.animations.len().min(MAX_CARRY_DEFS);
             if let Some(slice) = src.animations.get(..take) {
@@ -743,8 +887,39 @@ impl CarryDefs {
     /// into its page's bottom row), deduplicating by key and capping at
     /// [`MAX_CARRY_DEFS`].
     fn merge_from_in_place(&mut self, src: &Self) {
-        if self.interpolator.is_none() {
-            self.interpolator = src.interpolator;
+        if !src.interpolators.is_empty() {
+            let mut merged_interps: Vec<(CarryCurveKey, u64)> =
+                Vec::with_capacity(self.interpolators.len().saturating_add(src.interpolators.len()).min(MAX_CARRY_DEFS));
+            let (mut i, mut j) = (0usize, 0usize);
+            while merged_interps.len() < MAX_CARRY_DEFS {
+                match (self.interpolators.get(i), src.interpolators.get(j)) {
+                    (Some(&a), Some(&b)) => match a.0.cmp(&b.0) {
+                        Ordering::Less => {
+                            merged_interps.push(a);
+                            i = i.saturating_add(1);
+                        }
+                        Ordering::Greater => {
+                            merged_interps.push(b);
+                            j = j.saturating_add(1);
+                        }
+                        Ordering::Equal => {
+                            merged_interps.push(a);
+                            i = i.saturating_add(1);
+                            j = j.saturating_add(1);
+                        }
+                    },
+                    (Some(&a), None) => {
+                        merged_interps.push(a);
+                        i = i.saturating_add(1);
+                    }
+                    (None, Some(&b)) => {
+                        merged_interps.push(b);
+                        j = j.saturating_add(1);
+                    }
+                    (None, None) => break,
+                }
+            }
+            self.interpolators = merged_interps;
         }
         if src.animations.is_empty() {
             return;
@@ -810,7 +985,7 @@ pub struct SilencedTransition {
 }
 
 /// Active command-built `LinearAnimation` easing carried numeric/color
-/// bindings on a component instance across a `move` flight.
+/// bindings on a component instance across a `custom` presentation flight.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CarryEasing {
     pub motion: u64,
@@ -820,7 +995,7 @@ pub struct CarryEasing {
     pub paused_at: Option<Moment>,
     /// Cumulative milliseconds spent paused under `Command::Sleep`.
     pub paused_ms: u64,
-    pub duration_ms: u32,
+    pub timing: TimingHalf,
     pub tracks: Vec<CarryTrack>,
     /// `PropertyTransition` records silenced at take-off and restored when
     /// this carry easing ends or finishes.
@@ -1339,6 +1514,7 @@ fn fits(
     plan: &Plan,
     component: ComponentId,
     state: &ComponentView,
+    presentation_source: Option<u64>,
     owner_follow_defs: &[(FollowId, u64)],
     owner_motion_defs: &[(MotionId, u64)],
     rows: Option<(u32, TypeId)>,
@@ -1535,7 +1711,7 @@ fn fits(
                 if owner_follow_defs.binary_search_by_key(&follow_id, |(id, _)| *id).is_err() || *m == 0 || *m >= next_id {
                     return None;
                 }
-                if *source != made::resolve_follow_ref(plan, state, row.source) {
+                if *source != made::resolve_follow_ref(plan, state, presentation_source, row.source) {
                     return None;
                 }
             }
@@ -1603,8 +1779,8 @@ fn fits(
         }
     }
     if let Some(ce) = &state.carry_easing {
-        let valid_motion = (ce.motion != 0 && ce.motion < next_id && ce.duration_ms != 0)
-            || (ce.motion == 0 && ce.duration_ms == 0 && !ce.silenced_transitions.is_empty());
+        let valid_motion = (ce.motion != 0 && ce.motion < next_id && ce.timing.duration_ms != 0)
+            || (ce.motion == 0 && ce.timing.duration_ms == 0 && !ce.silenced_transitions.is_empty());
         if state.fresh
             || !valid_motion
             || ce.tracks.is_empty()
@@ -1637,13 +1813,15 @@ fn fits(
         }
     }
     if let Some(cd) = &state.carry_defs {
-        if cd.animations.len() > MAX_CARRY_DEFS {
+        if cd.interpolators.len() > MAX_CARRY_DEFS || cd.animations.len() > MAX_CARRY_DEFS {
             return None;
         }
-        if let Some(interp) = cd.interpolator
-            && (interp == 0 || interp >= next_id)
-        {
-            return None;
+        let mut prev_interp: Option<CarryCurveKey> = None;
+        for &(key, interp) in &cd.interpolators {
+            if interp == 0 || interp >= next_id || prev_interp.is_some_and(|p| p >= key) {
+                return None;
+            }
+            prev_interp = Some(key);
         }
         let units = cd.units();
         work.spend(units)?;
@@ -1898,7 +2076,8 @@ fn settle_tree(
     }
     let root_follow_defs = page_defs.map_or(state.follow_defs.as_slice(), |(f, _)| f);
     let root_motion_defs = page_defs.map_or(state.motion_defs.as_slice(), |(_, m)| m);
-    let (mut size, under) = fits(plan, component, state, root_follow_defs, root_motion_defs, None, false, room, next_id, work)?;
+    let presentation_source = made::presentation_source_id(plan, component, state, &nested);
+    let (mut size, under) = fits(plan, component, state, presentation_source, root_follow_defs, root_motion_defs, None, false, room, next_id, work)?;
     // The presented instance's required instances, and those found.
     let mut root = (under, 0u32);
     // Each instance's component, depth, required instances and those found,
@@ -1992,6 +2171,7 @@ fn settle_tree(
             plan,
             child,
             &node.state,
+            presentation_source,
             owner_follow_defs,
             owner_motion_defs,
             rows,
@@ -2152,6 +2332,7 @@ pub(crate) struct Carry {
     pub from: (Holder, usize),
     pub fresh: ComponentView,
     pub placed: Option<(Instance, ArmId, ComponentId)>,
+    pub timing: TimingHalf,
 }
 
 /// One detached descendant node from a carried or replaced subtree, carrying
@@ -2195,6 +2376,9 @@ pub(crate) struct CarriedPlaced {
     /// descendant grafted after it), sorted by `old_node`. Used in step 11 to
     /// ease changed numeric/color properties over the flight.
     pub take_off: Vec<CarryNodeTakeOff>,
+    /// Presentation timing half (`enter` on forward push, `exit` on pop back)
+    /// governing the carried subtree's easing curve and duration.
+    pub timing: TimingHalf,
 }
 
 /// Take-off binding snapshot for one node in a carried placed subtree.
@@ -2372,11 +2556,31 @@ pub(crate) fn carry_found(
             }
         }
     }
+    let timing = match holder {
+        Holder::Presented(_) => match stack.get(at).map(|on| on.shown) {
+            Some(Shown::Entry(route)) => t
+                .stack_routes
+                .get(route.index())
+                .and_then(|row| row.timing)
+                .unwrap_or_else(PresentationTiming::default_timing)
+                .enter,
+            _ => PresentationTiming::default_timing().enter,
+        },
+        Holder::Left(_) => match presented.shown {
+            Shown::Entry(route) => t
+                .stack_routes
+                .get(route.index())
+                .and_then(|row| row.timing)
+                .unwrap_or_else(PresentationTiming::default_timing)
+                .exit,
+            _ => PresentationTiming::default_timing().exit,
+        },
+    };
     let props = &from_view.nested.get(from_node)?.state.props;
     let size = props.iter().map(|value| value.measure().map_or(u32::MAX, |measure| measure.size)).fold(0u32, u32::saturating_add);
     budget.spend(size, 0).ok()?;
     let fresh = start_from(t, from_component, props.clone(), &[], Some((&view.environment, &from_view.place)), budget).ok()?;
-    Some(Carry { into: (at, into_node), from: (holder, from_node), fresh, placed })
+    Some(Carry { into: (at, into_node), from: (holder, from_node), fresh, placed, timing })
 }
 
 /// The instance `path` names under `view`, presented as `route`, when it is
@@ -2384,10 +2588,18 @@ pub(crate) fn carry_found(
 /// component, and its placing arm.
 fn used(t: &Tables, view: &InstanceView, route: OnStack, path: &[Step], budget: &mut Budget) -> Option<(usize, ComponentId, ArmId)> {
     let last = path.last()?;
-    if t.regions.get(last.region.index())?.kind != RegionKind::Use {
+    let region = t.regions.get(last.region.index())?;
+    if region.kind == RegionKind::Children {
         return None;
     }
-    let arm = t.arm_at(last.region, 0)?;
+    let arm_pos = match last.key {
+        Key::Arm(pos) => pos,
+        Key::Row(_) => 0,
+    };
+    let arm = t.arm_at(last.region, arm_pos)?;
+    if !matches!(t.arms.get(arm.index()).map(|a| a.shows), Some(Shows::Component { .. })) {
+        return None;
+    }
     let (Some(node), component) = find(t, view, route, path, budget)? else {
         return None;
     };
@@ -2403,7 +2615,7 @@ fn used(t: &Tables, view: &InstanceView, route: OnStack, path: &[Step], budget: 
 /// use, returns the replaced placeholder state so step 11 drops it and
 /// moves the carried subtree by command.
 pub(crate) fn carry(t: &Tables, view: &mut View, found: Carry) -> Option<CarriedPlaced> {
-    let Carry { into: (at, into_node), from: (holder, from_node), mut fresh, placed } = found;
+    let Carry { into: (at, into_node), from: (holder, from_node), mut fresh, placed, timing } = found;
     let shared_surface = view.shared_surface;
     let (target_next, target_kept_root, target_comps, into_chain) = {
         let target = view.instances.get(at)?;
@@ -2681,6 +2893,7 @@ pub(crate) fn carry(t: &Tables, view: &mut View, found: Carry) -> Option<Carried
         vacated,
         dropped_slots,
         take_off,
+        timing,
     })
 }
 
@@ -4736,14 +4949,14 @@ impl Bindings<'_> {
         // cleanly via direct `Write::SetId` without creating more parentless
         // runtime definitions.
         let pending_carries = core::mem::take(&mut out.pending_carry_easings);
-        let mut carry_defs: Vec<(Option<u32>, u64, Vec<Option<ObjectRef>>, Vec<CarryTrack>, Vec<SilencedTransition>)> =
+        let mut carry_defs: Vec<(Option<u32>, u64, Vec<Option<ObjectRef>>, TimingHalf, Vec<CarryTrack>, Vec<SilencedTransition>)> =
             Vec::with_capacity(pending_carries.len());
-        for (owner, tracks, silenced_transitions, cancel_targets) in pending_carries {
+        for (owner, timing, tracks, silenced_transitions, cancel_targets) in pending_carries {
             let (engine_path, engine_path_cost) = {
                 let (p, c) = out.engine_path(owner);
                 (p.to_vec(), c)
             };
-            match made::emit_carry_easing_def(self.plan, &mut out, owner, &tracks, made::CARRY_EASE_DURATION_MS, budget)? {
+            match made::emit_carry_easing_def(self.plan, &mut out, owner, &tracks, timing, budget)? {
                 Some((anim_id, targets, mut def_writes)) => {
                     out.writes.append(&mut def_writes);
                     // Silence active `PropertyTransition` records BEFORE emitting
@@ -4768,7 +4981,7 @@ impl Bindings<'_> {
                             value: start.to_command_value(),
                         });
                     }
-                    carry_defs.push((owner, anim_id, targets, tracks, silenced_transitions));
+                    carry_defs.push((owner, anim_id, targets, timing, tracks, silenced_transitions));
                 }
                 None => {
                     // Hard cap reached on cache miss: silence active
@@ -4806,7 +5019,7 @@ impl Bindings<'_> {
                             started_at: self.root.now,
                             paused_at: None,
                             paused_ms: 0,
-                            duration_ms: 0,
+                            timing: TimingHalf { duration_ms: 0, curve: timing.curve },
                             tracks,
                             silenced_transitions,
                         }));
@@ -4823,7 +5036,7 @@ impl Bindings<'_> {
             let mut motion_writes = made::reconcile_motions(self.plan, &mut out, owner, budget)?;
             out.writes.append(&mut motion_writes);
         }
-        for (owner, anim_id, targets, tracks, silenced_transitions) in carry_defs {
+        for (owner, anim_id, targets, timing, tracks, silenced_transitions) in carry_defs {
             let (motion, play_write) = made::emit_carry_easing_play(&mut out, owner, anim_id, targets, budget)?;
             out.writes.push(play_write);
             if let Some(state) = out.state_mut(owner) {
@@ -4832,7 +5045,7 @@ impl Bindings<'_> {
                     started_at: self.root.now,
                     paused_at: None,
                     paused_ms: 0,
-                    duration_ms: made::CARRY_EASE_DURATION_MS,
+                    timing,
                     tracks,
                     silenced_transitions,
                 }));
@@ -6120,7 +6333,7 @@ impl Bindings<'_> {
                 .and_then(|take_off| take_off.prev_easing.as_ref())
                 .is_some_and(|prev| {
                     let elapsed = prev.effective_elapsed_ms(self.root.now);
-                    elapsed < i64::from(prev.duration_ms) && prev.tracks.iter().any(|track| track.binding == offset)
+                    elapsed < i64::from(prev.timing.duration_ms) && prev.tracks.iter().any(|track| track.binding == offset)
                 });
             let remade = child_arm_remade
                 || restored_from_site
@@ -6312,8 +6525,9 @@ impl Bindings<'_> {
             }
         }
         if !carry_tracks.is_empty() {
+            let carry_timing = carried_for_view.map_or_else(|| PresentationTiming::default_timing().enter, |c| c.timing);
             out.pending_carry_easings
-                .push((owner, carry_tracks, silenced_transitions, cancel_targets));
+                .push((owner, carry_timing, carry_tracks, silenced_transitions, cancel_targets));
         } else if carry_take_off.is_none()
             && let Some(active) = out.state(owner).and_then(|s| s.carry_easing.as_ref())
         {
@@ -6338,7 +6552,7 @@ impl Bindings<'_> {
             let finished_with_silenced = !touches_eased
                 && active.paused_at.is_none()
                 && !active.silenced_transitions.is_empty()
-                && active.effective_elapsed_ms(self.root.now) >= i64::from(active.duration_ms);
+                && active.effective_elapsed_ms(self.root.now) >= i64::from(active.timing.duration_ms);
             if touches_eased
                 && let Some(ended) = out.state_mut(owner).and_then(|s| s.carry_easing.take())
             {
@@ -7168,7 +7382,7 @@ pub(crate) struct PlacedForCursor {
 pub(crate) struct Tree {
     root_component: ComponentId,
     root: Option<ComponentView>,
-    nested: Vec<Nested>,
+    pub(crate) nested: Vec<Nested>,
     components: Vec<ComponentId>,
     slots: Vec<Option<SlotContext>>,
     paths: Vec<(Vec<Step>, u32)>,
@@ -7224,7 +7438,7 @@ pub(crate) struct Tree {
     /// carried nodes, emitted as pooled `LinearAnimation` defs + `Play`
     /// commands at the end of step 11.
     #[allow(clippy::type_complexity)]
-    pub(crate) pending_carry_easings: Vec<(Option<u32>, Vec<CarryTrack>, Vec<SilencedTransition>, Vec<(u64, u16, CarryValue)>)>,
+    pub(crate) pending_carry_easings: Vec<(Option<u32>, TimingHalf, Vec<CarryTrack>, Vec<SilencedTransition>, Vec<(u64, u16, CarryValue)>)>,
     /// Whether this instance is being built on a shared command-built surface
     /// (`View::shared_surface`), where root-component motions with events must
     /// also use per-instance `#m <def_base> <orig>` tags so departing rows'
@@ -7818,7 +8032,7 @@ fn collect_carry_easing_sets(
         .map_err(view_fault)?;
     let prev_active = prev_easing.filter(|prev| {
         let elapsed = prev.effective_elapsed_ms(now);
-        elapsed < i64::from(prev.duration_ms)
+        elapsed < i64::from(prev.timing.duration_ms)
     });
     // Record any target object whose non-numeric/color sibling property (e.g.
     // `width_kind`: Auto/Points/Percent) changed in this binding so we snap
@@ -7865,7 +8079,7 @@ fn collect_carry_easing_sets(
                         .iter()
                         .find(|track| track.binding == binding_offset && track.property == property)
                 })
-                .map(|track| track.value_at(elapsed, prev.duration_ms))
+                .map(|track| track.value_at(elapsed, prev.timing))
                 .filter(|start| start.same_kind(end))
         });
         let Some(start) = mid_start.or(old_start) else {
@@ -8732,11 +8946,11 @@ mod tests {
         // Exact size is: 1 (instance) + 1 (bool slot) + 25 (follow_motions) + 1 (region) = 28.
         let expected_size = 28u32;
         let mut work = Work { done: 0 };
-        assert_eq!(fits(&plan, page, &state, &[], &[], None, false, expected_size, 1, &mut work), Some((expected_size, 0)));
+        assert_eq!(fits(&plan, page, &state, None, &[], &[], None, false, expected_size, 1, &mut work), Some((expected_size, 0)));
         assert!(work.done > follows_len as u32, "fits must charge work for follow_motions: {}", work.done);
 
         let mut work_tight = Work { done: 0 };
-        assert_eq!(fits(&plan, page, &state, &[], &[], None, false, expected_size - 1, 1, &mut work_tight), None);
+        assert_eq!(fits(&plan, page, &state, None, &[], &[], None, false, expected_size - 1, 1, &mut work_tight), None);
 
         // `measured` must count `follow_motions.len()` against both `budget` and `MAX_VIEW_SIZE`.
         let no_nested: &[Nested] = &[];
@@ -8822,11 +9036,11 @@ mod tests {
         // Exact size is: 1 (instance) + 1 (bool slot) + 25 (live_motions) + 1 (region) = 28.
         let expected_size = 28u32;
         let mut work = Work { done: 0 };
-        assert_eq!(fits(&plan, page, &state, &[], &[], None, false, expected_size, 1, &mut work), Some((expected_size, 0)));
+        assert_eq!(fits(&plan, page, &state, None, &[], &[], None, false, expected_size, 1, &mut work), Some((expected_size, 0)));
         assert!(work.done > motions_len as u32, "fits must charge work for live_motions: {}", work.done);
 
         let mut work_tight = Work { done: 0 };
-        assert_eq!(fits(&plan, page, &state, &[], &[], None, false, expected_size - 1, 1, &mut work_tight), None);
+        assert_eq!(fits(&plan, page, &state, None, &[], &[], None, false, expected_size - 1, 1, &mut work_tight), None);
 
         let no_nested: &[Nested] = &[];
         let mut exact_budget = Budget::with(expected_size);

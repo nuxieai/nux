@@ -206,6 +206,8 @@ pub enum Curve {
     /// `ease` and the other cubic curves, and `cubic-bezier(…)`, by its two
     /// control points, as the scene stores them ([`Curve::cubic`]).
     Cubic { x1: f32, y1: f32, x2: f32, y2: f32 },
+    /// `-primer-spring(bounce)` for fixed-length keyframe spans (`UNIV-7930`).
+    SpringBounce(f32),
 }
 
 impl Curve {
@@ -297,6 +299,7 @@ pub enum ScrollAxis {
 pub enum FollowAxis {
     Y,
     X,
+    Presentation,
 }
 
 impl FollowAxis {
@@ -304,6 +307,7 @@ impl FollowAxis {
         match self {
             Self::Y => 0,
             Self::X => 1,
+            Self::Presentation => 2,
         }
     }
 }

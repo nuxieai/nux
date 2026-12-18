@@ -100,7 +100,7 @@
 //! `stack_props`, `swipe_controls`, `swipe_sides`, `islands`, `handlers`,
 //! `arguments`, `entries`, `exits`, `entry_wait_reads`, the goal, `externs`, `mutations`,
 //! `refreshes`, `reads`, `prepared`, `resources`, `facts`, `tasks`,
-//! `hearings`, `assets`, `transitions`; then the
+//! `hearings`, `assets`, `transitions`, `shared_elements`; then the
 //! pools:
 //! `strings`, a list of texts; `code`, a list of instructions; `data`, a
 //! list of values.
@@ -264,7 +264,7 @@
 //! opacity, 14 platform display, 15 weight, 16 line height, 17 share,
 //! 18 size kind, 19 basis kind, 20 flex shrink, 21 flex basis length,
 //! 22 limit kind, 23 inset kind, 28 fraction, 31 image asset, 32 video
-//! asset, 33 playback rate: nothing more. 24 points,
+//! asset, 33 playback rate, 34 flight key: nothing more. 24 points,
 //! 25 percent: the side, a `u8`, then whether it is at least 0, a yes or
 //! no. 26 a property's words: a case of [keywords](#keywords). 27 a face:
 //! its table's position, a `u32`. 29 a gradient's stop: the stop's place
@@ -293,7 +293,7 @@
 //!
 //! ## Presentation
 //!
-//! 1 push, 2 sheet, 3 cover, 4 fade, 5 none, 6 move.
+//! 1 push, 2 sheet, 3 cover, 4 fade, 5 none, 6 custom.
 //!
 //! ## Detent
 //!
@@ -302,7 +302,7 @@
 //!
 //! ## Swipe
 //!
-//! 1 not said, 2 none: nothing more. 3 a control: its id, a string.
+//! 1 not said, 2 none: nothing more. 3 a control: its id, a string, then its mode (1 content-left, 2 edge-left, 3 down).
 //!
 //! ## Swipe disabled
 //!
@@ -516,8 +516,13 @@ pub use write::Writer;
 /// `views.bin` (UNIV-8605); version 31 adds `StackRouteRow.surface`
 /// (`RouteSurface`) and `EntryRow.entry_surface` (`EntrySurface`) (UNIV-8755);
 /// version 32 adds `ValueKind::Filter(FilterPart)` (tag 34) for CSS `filter`
-/// and `backdrop-filter` (`BoxFilter` `61006`).
-pub const PLAN_FORMAT_VERSION: u16 = 32;
+/// and `backdrop-filter` (`BoxFilter` `61006`); version 33 renames
+/// `Presentation::Move` to `Presentation::Custom`, `StackRouteRow.moveend` to
+/// `presentationend`, adds `StackRouteRow.timing`, `SwipeMode`,
+/// `FollowRef::Presentation`, `ValueKind::FlightKey` (tag 35), typed
+/// `PresentationTiming` on `ComponentTransition`, and the `shared_elements`
+/// table for dynamic `shared-element=` keys.
+pub const PLAN_FORMAT_VERSION: u16 = 33;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";
@@ -597,6 +602,7 @@ pub enum TagTable {
     Presentation,
     Detent,
     Swipe,
+    SwipeMode,
     SwipeDisabled,
     On,
     Frequency,
@@ -606,7 +612,10 @@ pub enum TagTable {
     RouterOp,
     EnvField,
     SceneAsset,
-    MoveSizeMode,
+    FlightSizeMode,
+    TimingCurve,
+    SharedElementTarget,
+    SharedElementKey,
     RouteSurface,
     EntrySurface,
 }

@@ -2945,7 +2945,7 @@ fn map_ease(ease: Ease) -> MapEase {
         Ease::Curve(Curve::Linear) => MapEase::Linear,
         Ease::Curve(Curve::Hold) => MapEase::Hold,
         Ease::Curve(Curve::Cubic { x1, y1, x2, y2 }) => MapEase::Cubic { x1, y1, x2, y2 },
-        Ease::Bounce(bounce) => MapEase::Bounce(bounce),
+        Ease::Curve(Curve::SpringBounce(bounce)) | Ease::Bounce(bounce) => MapEase::Bounce(bounce),
         Ease::Physics { stiffness, damping, mass } => MapEase::Physics { stiffness, damping, mass },
     }
 }

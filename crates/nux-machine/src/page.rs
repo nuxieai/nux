@@ -74,7 +74,7 @@ mod tests {
         let cover = b.stack_route("cover", "/cover", &[], page, Presentation::Cover);
         let fade = b.stack_route("fade", "/fade", &[], page, Presentation::Fade);
         let none = b.stack_route("none", "/none", &[], page, Presentation::None);
-        let moved = b.stack_route("move", "/move", &[], page, Presentation::Move);
+        let moved = b.stack_route("move", "/move", &[], page, Presentation::Custom);
         Fixture {
             t: b.finish(),
             push,

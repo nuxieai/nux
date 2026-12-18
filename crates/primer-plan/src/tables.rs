@@ -21,7 +21,7 @@ use crate::instr::{Code, Instr};
 use crate::limits::{MAX_ENTRY_ID, MAX_VALUE_SIZE};
 use crate::load::{Malformed, Meter, Table};
 use crate::load_router::router_types;
-use crate::scene::{ComponentTransition, Hearing, SceneAsset};
+use crate::scene::{ComponentTransition, Hearing, SceneAsset, SharedElementRow};
 use crate::value::{Plain, Value};
 
 /// What the plan is and what it needs. The bytes add a magic and a format
@@ -593,9 +593,13 @@ pub struct Tables {
     pub hearings: Vec<Hearing>,
     /// Scene assets referenced by this plan's views, in deterministic order.
     pub assets: Vec<SceneAsset>,
-    /// Per-component transition metadata (`fade` and `move` steps), sorted
+    /// Per-component transition metadata (`fade` and `custom` timing), sorted
     /// strictly ascending by component id.
     pub transitions: Vec<ComponentTransition>,
+    /// Dynamic `shared-element=` declarations across components (including
+    /// inside `for`/`if`/`match` and child components), sorted ascending by
+    /// component id.
+    pub shared_elements: Vec<SharedElementRow>,
     pub strings: Vec<String>,
     pub code: Vec<Instr>,
     pub data: Vec<Value>,
@@ -884,7 +888,7 @@ impl Tables {
                 })
             });
             let via_moveend = route
-                .moveend
+                .presentationend
                 .and_then(|action| action_targets_web.get(action.index()).copied())
                 .unwrap_or(false);
             if (via_prop || via_moveend) && let Some(name) = self.string(route.name) {
@@ -1418,11 +1422,18 @@ impl Tables {
         self.string(slots.get(at)?.asset)
     }
 
-    /// Per-component transition metadata (`fade` and `move` steps) for
-    /// `component`, if any.
+    /// Per-component transition timing for `component`, if any.
     pub fn transition(&self, component: ComponentId) -> Option<&ComponentTransition> {
         let at = self.transitions.binary_search_by_key(&component, |row| row.component).ok()?;
         self.transitions.get(at)
+    }
+
+    /// The `shared-element=` declarations of `component`, in ascending order of
+    /// component id.
+    pub fn shared_elements_of(&self, component: ComponentId) -> &[SharedElementRow] {
+        let first = self.shared_elements.partition_point(|row| row.component < component);
+        let end = self.shared_elements.partition_point(|row| row.component <= component);
+        self.shared_elements.get(first..end).unwrap_or(&[])
     }
 
     /// The command-route follow motions of `component`, in order: a binary

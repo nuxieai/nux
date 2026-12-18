@@ -54,9 +54,14 @@ pub(crate) const PUSH: &str = "push";
 /// A row of the stack drawn inside the page beneath it, fading in.
 pub(crate) const FADE: &str = "fade";
 
-/// A row of the stack drawn inside the page beneath it, the elements the
-/// two name with the same `id` flying from one to the other.
-pub(crate) const MOVE: &str = "move";
+/// A row of the stack drawn inside the page beneath it, with optional
+/// `shared-element=` hero flights and `-primer-presentation` choreography.
+pub(crate) const CUSTOM: &str = "custom";
+
+/// Interactive swipe gesture modes on in-scene presentations (`"custom"` / `"fade"`).
+pub(crate) const SWIPE_CONTENT_LEFT: &str = "content-left";
+pub(crate) const SWIPE_EDGE_LEFT: &str = "edge-left";
+pub(crate) const SWIPE_DOWN: &str = "down";
 
 /// `path("detail", id)`: a place to go.
 pub(crate) const PATH: &str = "path";

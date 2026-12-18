@@ -44,7 +44,6 @@ pub mod public {
     pub use super::motion::KEYFRAMES;
     pub use super::motion::LAYER;
     pub use super::motion::MIX;
-    pub use super::motion::MOVEEND;
     pub use super::motion::MOVE_DURATION;
     pub use super::motion::MOVE_ON;
     pub use super::motion::MOVE_TO;
@@ -52,6 +51,9 @@ pub mod public {
     pub use super::motion::PART_KEYED;
     pub use super::motion::PART_PAINT_KEYED;
     pub use super::motion::PATH_DATA;
+    pub use super::motion::PRESENTATIONEND;
+    pub use super::motion::PRESENTATION_TIMELINE;
+    pub use super::motion::PRESENTATION_TIMING;
     pub use super::motion::QUANTIZE;
     pub use super::motion::RANDOM;
     pub use super::motion::RESET;
@@ -60,6 +62,7 @@ pub mod public {
     pub use super::motion::SCALE;
     pub use super::motion::SCROLL_AXIS;
     pub use super::motion::SCROLL_TIMELINE;
+    pub use super::motion::SHARED_ELEMENT;
     pub use super::motion::SPEED;
     pub use super::motion::SPRING;
     pub use super::motion::STATE_ACTION;

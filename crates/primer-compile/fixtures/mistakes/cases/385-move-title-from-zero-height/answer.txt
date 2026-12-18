@@ -1,12 +1,12 @@
 == 385 move-title-from-zero-height (main.pr, done.pr)
 
-done.pr:7:59 move.zero_box
-  7 |       text "Welcome to Stillwater Pro." id="title" height=0
-    |                                                           ^
+done.pr:7:82 move.zero_box
+  7 |       text "Welcome to Stillwater Pro." id="title" shared-element="title" height=0
+    |                                                                                  ^
   `title` is a text that `move` flies, and its `height` is 0, so it has no box to scale
-  fix: Remove the zero size, or remove the `id` so it fades with its page instead of flying.
+  fix: Remove the zero size, or remove `shared-element=` so it fades with its page instead of flying.
 
-move.zero_box: A text or an icon with an `id` a `move` row flies scales its own box, so its box can't be zero: no `width`, `height`, `max-width`, `max-height` or `font-size` of 0.
+move.zero_box: A text or an icon with `shared-element=` flown by a `custom` presentation scales its own box, so its box can't be zero: no `width`, `height`, `max-width`, `max-height` or `font-size` of 0.
 
 1 refusal. Read and checked; refused as the plan was written.
 `nux explain move.zero_box` shows a program refused with that id and the same program corrected.

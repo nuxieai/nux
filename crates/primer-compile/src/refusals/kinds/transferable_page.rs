@@ -37,7 +37,7 @@ component Shop
       if e.name == \"plans\"
         Plans(choose=show_checkout)  presentation=\"cover\"
       if e.name == \"checkout\"
-        Checkout(close=step_back)  presentation=\"move\"
+        Checkout(close=step_back)  presentation=\"custom\"
 
 component Progress
   state taps = 0
@@ -94,7 +94,7 @@ component Shop
       if e.name == \"plans\"
         Plans(choose=show_checkout)  presentation=\"cover\"
       if e.name == \"checkout\"
-        Checkout(close=step_back)  presentation=\"move\"
+        Checkout(close=step_back)  presentation=\"custom\"
 
 component Progress transferable
   state taps = 0

@@ -2010,7 +2010,7 @@ impl<'a> StandaloneSession<'a> {
                     .route_shown(on.shown)
                     .unwrap_or_else(|| ("?".to_owned(), Presentation::Sheet, Swipe::Unsaid));
                 let still = match swipe {
-                    Swipe::Control(id) => SwipeStill::Disabled {
+                    Swipe::Control { id, .. } => SwipeStill::Disabled {
                         sheet: route,
                         control: t.string(id).unwrap_or("?").to_owned(),
                         page: self
@@ -2049,7 +2049,7 @@ impl<'a> StandaloneSession<'a> {
             None | Some(SwipeDoes::Stays) => {
                 let still = match (pushed.shown, swipe) {
                     (MachineShown::Route(_), _) => SwipeStill::NoPushedPage(Some((route, presentation))),
-                    (MachineShown::Entry(_), Swipe::Control(id)) => SwipeStill::BackDisabled {
+                    (MachineShown::Entry(_), Swipe::Control { id, .. }) => SwipeStill::BackDisabled {
                         route,
                         control: t.string(id).unwrap_or("?").to_owned(),
                         page: self

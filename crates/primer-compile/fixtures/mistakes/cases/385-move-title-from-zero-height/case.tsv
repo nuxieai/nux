@@ -1,1 +1,1 @@
-385	move-title-from-zero-height	main+done	CSS	The welcome page moves into place over the paywall with its title growing in from `height=0`, as a CSS transition starts from a collapsed height.	refused	move.zero_box	7:59	7:60
+385	move-title-from-zero-height	main+done	CSS	The welcome page moves into place over the paywall with its title growing in from `height=0`, as a CSS transition starts from a collapsed height.	refused	move.zero_box	7:82	7:83

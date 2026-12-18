@@ -1990,12 +1990,15 @@ component Shop
   action step_back
     nav = back(nav)
 
+  action landed
+    nav = nav
+
   view
     for e in stack(nav) key=e.id
       if e.name == \"plans\"
         Plans(choose=show_checkout)  presentation=\"cover\"
       if e.name == \"checkout\"
-        Checkout(close=step_back)  presentation=\"move\"
+        Checkout(close=step_back)  presentation=\"custom\" presentation-timing=\"380ms -primer-spring(0.2)\" presentationend=landed
 
 component Plans
   props
@@ -2004,7 +2007,7 @@ component Plans
   view
     column
       text \"Choose a plan\"
-      button id=\"plan\" press=choose
+      button id=\"plan\" shared-element=\"plan\" press=choose
         text \"Yearly\"
 
 component Checkout
@@ -2013,7 +2016,7 @@ component Checkout
 
   view
     column
-      column id=\"plan\"
+      column id=\"plan\" shared-element=\"plan\"
         text \"Yearly\"
       text \"Billed once a year.\"
       button id=\"back\" press=close
@@ -2069,7 +2072,7 @@ component Shop
       if e.name == \"plans\"
         Plans(choose=show_checkout)  presentation=\"cover\"
       if e.name == \"checkout\"
-        Checkout(close=step_back)  presentation=\"move\"
+        Checkout(close=step_back)  presentation=\"custom\"
 
 component Progress transferable
   state taps = 0
@@ -2087,7 +2090,7 @@ component Plans
 
   view
     column
-      Progress id=\"progress\"
+      Progress shared-element=\"progress\"
       button id=\"next\" press=choose
         text \"Next\"
 
@@ -2097,7 +2100,7 @@ component Checkout
 
   view
     column
-      Progress id=\"progress\"
+      Progress shared-element=\"progress\"
       button id=\"back\" press=close
         text \"Back\"
 ",

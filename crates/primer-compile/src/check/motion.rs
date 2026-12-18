@@ -1313,10 +1313,30 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The curve `written` names, as CSS names it; any other is refused
-    /// (`easing.value`).
+    /// The curve `written` names, as CSS names it or `-primer-spring(bounce)`
+    /// (`UNIV-7930`); any other (including 3-arg physics spring on fixed-length
+    /// keyframe spans) is refused (`easing.value`).
     pub(super) fn curve(&mut self, file: usize, written: &str, at: Span) -> Option<Curve> {
         self.meter.charge(written.len());
+        if written.to_ascii_lowercase().starts_with(words::SPRING) {
+            return match parse_spring(written) {
+                Ok(SpringSpec::Bounce(bounce)) => Some(Curve::SpringBounce(bounce)),
+                Ok(SpringSpec::Physics { .. }) => {
+                    let message = format!(
+                        "`{written}` has no fixed duration and cannot be used on a keyframe span: use `{}(bounce)` instead",
+                        words::SPRING
+                    );
+                    self.meter.charge(message.len());
+                    self.refuse(file, at, ids::EASING_VALUE, message, ids::EASING_VALUE.remedy());
+                    None
+                }
+                Err(message) => {
+                    self.meter.charge(message.len());
+                    self.refuse(file, at, ids::EASING_VALUE, message, ids::EASING_VALUE.remedy());
+                    None
+                }
+            };
+        }
         match read_curve(written) {
             Some(curve) => Some(curve),
             None => {
@@ -1622,12 +1642,13 @@ impl<'a> Checker<'a> {
         Some(DragTimeline { span: value.span, name: (*name).to_string(), axis })
     }
 
-    /// `animation-timeline="--plans"` beside `animation=`: a quoted dashed
-    /// name resolved against the component's `scroll` and swipeable elements
-    /// once its view is checked ([`Self::scroll_timelines`]).
+    /// `animation-timeline="--plans"` or `animation-timeline="-primer-presentation"`
+    /// beside `animation=`: a quoted dashed name resolved against the
+    /// component's `scroll` and swipeable elements, or the built-in route
+    /// presentation progress timeline.
     pub(super) fn animation_timeline(&mut self, file: usize, attribute: &'a syn::Attribute, has_animation: bool) -> Option<(Span, String)> {
         if !has_animation {
-            let message = format!("this element plays no animation: `{}=` drives the element's own `{}=` from a scroll or drag timeline", words::ANIMATION_TIMELINE, words::ANIMATION);
+            let message = format!("this element plays no animation: `{}=` drives the element's own `{}=` from a scroll, drag, or presentation timeline", words::ANIMATION_TIMELINE, words::ANIMATION);
             self.refuse(file, attribute.name.span, ids::ANIMATION_TIMELINE_NO_ANIMATION, message, ids::ANIMATION_TIMELINE_NO_ANIMATION.remedy());
             return None;
         }
@@ -1640,12 +1661,19 @@ impl<'a> Checker<'a> {
         self.meter.charge(written.len());
         let tokens: Vec<&str> = written.split_whitespace().collect(); // unmetered: charged above
         let [name] = tokens.as_slice() else {
-            let message = format!("`{}=` takes one timeline name starting with `--`, such as `\"--plans\"`", words::ANIMATION_TIMELINE);
+            let message = format!(
+                "`{}=` takes one timeline name starting with `--` (such as `\"--plans\"`) or `\"{}\"`",
+                words::ANIMATION_TIMELINE,
+                words::PRESENTATION_TIMELINE
+            );
             self.refuse(file, value.span, ids::ANIMATION_TIMELINE_VALUE, message, ids::ANIMATION_TIMELINE_VALUE.remedy());
             return None;
         };
-        if !is_dashed_name(name) {
-            let message = format!("`{name}` is not a timeline name: a timeline name starts with `--`, such as `--plans`");
+        if *name != words::PRESENTATION_TIMELINE && !is_dashed_name(name) {
+            let message = format!(
+                "`{name}` is not a timeline name: a timeline name starts with `--` (such as `--plans`) or is `{}`",
+                words::PRESENTATION_TIMELINE
+            );
             self.refuse(file, value.span, ids::ANIMATION_TIMELINE_VALUE, message, ids::ANIMATION_TIMELINE_VALUE.remedy());
             return None;
         }
@@ -1824,30 +1852,52 @@ impl<'a> Checker<'a> {
         if let Some(animation) = &mut element.animation
             && let Some(follow) = &mut animation.follow
         {
-            match declared.get(&follow.name) {
-                Some(&(source, _, axis, default_end)) => {
-                    follow.source = source;
-                    follow.axis = axis;
+            if follow.name == words::PRESENTATION_TIMELINE {
+                if follow.unit == FollowRangeUnit::Points {
+                    let message = format!(
+                        "`{}` progress runs from `0%` to `100%`, so `{}=` must use percents (such as `\"0% 50%\"`) or `\"normal\"`",
+                        words::PRESENTATION_TIMELINE,
+                        words::ANIMATION_RANGE
+                    );
+                    self.refuse(file, follow.span, ids::ANIMATION_RANGE_VALUE, message, ids::ANIMATION_RANGE_VALUE.remedy());
+                    element.animation = None;
+                } else {
+                    follow.axis = FollowAxis::Presentation;
                     if follow.default_range {
-                        follow.range_end = default_end;
+                        follow.range_end = 1.0;
                     }
                 }
-                None => {
-                    let message = format!("no `scroll` or swipeable element in this component declares `{}` or `{}` named `{}`", words::SCROLL_TIMELINE, words::DRAG_TIMELINE, follow.name);
-                    self.refuse(file, follow.span, ids::ANIMATION_TIMELINE_UNKNOWN, message, ids::ANIMATION_TIMELINE_UNKNOWN.remedy());
-                    element.animation = None;
+            } else {
+                match declared.get(&follow.name) {
+                    Some(&(source, _, axis, default_end)) => {
+                        follow.source = source;
+                        follow.axis = axis;
+                        if follow.default_range {
+                            follow.range_end = default_end;
+                        }
+                    }
+                    None => {
+                        let message = format!("no `scroll` or swipeable element in this component declares `{}` or `{}` named `{}`", words::SCROLL_TIMELINE, words::DRAG_TIMELINE, follow.name);
+                        self.refuse(file, follow.span, ids::ANIMATION_TIMELINE_UNKNOWN, message, ids::ANIMATION_TIMELINE_UNKNOWN.remedy());
+                        element.animation = None;
+                    }
                 }
             }
         }
         // Propagate resolved follow onto any part joins created during `svg_decl`.
         for joined in self.meter.each(element.joins.iter_mut()) {
-            if let Some(follow) = &mut joined.follow
-                && let Some(&(source, _, axis, default_end)) = declared.get(&follow.name)
-            {
-                follow.source = source;
-                follow.axis = axis;
-                if follow.default_range {
-                    follow.range_end = default_end;
+            if let Some(follow) = &mut joined.follow {
+                if follow.name == words::PRESENTATION_TIMELINE {
+                    follow.axis = FollowAxis::Presentation;
+                    if follow.default_range {
+                        follow.range_end = 1.0;
+                    }
+                } else if let Some(&(source, _, axis, default_end)) = declared.get(&follow.name) {
+                    follow.source = source;
+                    follow.axis = axis;
+                    if follow.default_range {
+                        follow.range_end = default_end;
+                    }
                 }
             }
         }
@@ -2475,7 +2525,7 @@ fn parts(written: &str, whole: Span, placed: bool) -> Vec<Part<'_>> {
 
 /// A time as `animation=` writes one, in milliseconds: a number, its sign
 /// when it has one, and `ms` or `s`.
-fn time(word: &str) -> Option<f64> {
+pub(super) fn time(word: &str) -> Option<f64> {
     let (number, scale) = match word.strip_suffix(words::MILLISECONDS) {
         Some(number) => (number, 1.0),
         None => (word.strip_suffix(words::SECONDS)?, 1000.0),
@@ -2501,14 +2551,14 @@ fn plain_number(digits: &str) -> Option<f64> {
     plain.then(|| digits.parse::<f64>().ok()).flatten().filter(|number| number.is_finite())
 }
 
-/// Parsed `-primer-spring(…)` parameters shared between `transition=` and `keyframes`.
-enum SpringSpec {
+/// Parsed `-primer-spring(…)` parameters shared between `transition=`, `keyframes`, and `presentation-timing=`.
+pub(super) enum SpringSpec {
     Bounce(f32),
     Physics { stiffness: f32, damping: f32, mass: f32 },
 }
 
 /// Parses `-primer-spring(bounce)` or `-primer-spring(stiffness, damping, mass)`.
-fn parse_spring(word: &str) -> Result<SpringSpec, String> {
+pub(super) fn parse_spring(word: &str) -> Result<SpringSpec, String> {
     let lower = word.to_ascii_lowercase();
     let numbers: Option<Vec<f64>> = lower
         .strip_prefix(words::SPRING)
@@ -2546,7 +2596,7 @@ fn curve_call_text(name: &syn::Name, arguments: &[syn::Argument]) -> String {
 
 /// The curve `written` names, as CSS names it, when it names one the
 /// engine eases along.
-fn read_curve(written: &str) -> Option<Curve> {
+pub(super) fn read_curve(written: &str) -> Option<Curve> {
     // unmetered: the caller charges the text by its length
     let lower = written.to_ascii_lowercase();
     let cubic = lower.starts_with(words::CUBIC_BEZIER);
@@ -2559,13 +2609,98 @@ fn read_curve(written: &str) -> Option<Curve> {
     }
 }
 
+/// Precomputed analytical oscillator rest time in milliseconds for a
+/// 3-argument physics spring `-primer-spring(stiffness, damping, mass)` from
+/// `(x0 = -1, v0 = 0)` to rest (`|x| < 1e-3`, `|v| < 1e-3`), capped at 10s.
+pub(super) fn spring_physics_rest_ms(stiffness: f32, damping: f32, mass: f32) -> u32 {
+    let k = f64::from(stiffness);
+    let c = f64::from(damping);
+    let m = f64::from(mass);
+    if !k.is_finite() || !c.is_finite() || !m.is_finite() || k <= 0.0 || c <= 0.0 || m <= 0.0 {
+        return primer_plan::DEFAULT_PRESENTATION_DURATION_MS;
+    }
+    let omega0 = (k / m).sqrt();
+    let zeta = c / (2.0 * (k * m).sqrt());
+    let eval = |t: f64| -> (f64, f64) {
+        let x0 = -1.0_f64;
+        if (zeta - 1.0).abs() <= 1e-4 {
+            let e = (-omega0 * t).exp();
+            let a = x0;
+            let b = omega0 * x0;
+            let x = e * (a + b * t);
+            let v = e * (b - omega0 * (a + b * t));
+            (x, v)
+        } else if zeta < 1.0 {
+            let wd = omega0 * (1.0 - zeta * zeta).sqrt();
+            let e = (-zeta * omega0 * t).exp();
+            let a = x0;
+            let b = (zeta * omega0 * x0) / wd;
+            let (s, c_) = (wd * t).sin_cos();
+            let x = e * (a * c_ + b * s);
+            let v = e * ((b * wd - zeta * omega0 * a) * c_ - (a * wd + zeta * omega0 * b) * s);
+            (x, v)
+        } else {
+            let gamma = omega0 * (zeta * zeta - 1.0).sqrt();
+            let r1 = zeta * omega0 - gamma;
+            let e1 = (-r1 * t).exp();
+            let factor = (r1 * x0) / (2.0 * gamma);
+            let em = (-2.0 * gamma * t).exp_m1();
+            let x = e1 * (x0 - factor * em);
+            let e2 = (-2.0 * gamma * t).exp();
+            let v = e1 * (-r1 * (x0 - factor * em) + (r1 * x0) * e2);
+            (x, v)
+        }
+    };
+    const REST_TOL: f64 = 1e-3;
+    const CRITICAL_REST: f64 = 9.233_413_476_451_586;
+    const MAX_S: f64 = 10.0;
+    let rest_s = if !(omega0 > 0.0 && zeta > 0.0) || !omega0.is_finite() || !zeta.is_finite() {
+        MAX_S
+    } else {
+        let below = 1.0 - zeta * zeta;
+        if zeta < 1.0 && below > 0.0 {
+            let reach = 1.0 / below.sqrt();
+            CRITICAL_REST.min((reach / REST_TOL).ln()) / (zeta * omega0)
+        } else if zeta > 1.0 && -below > 0.0 {
+            let s = (-below).sqrt();
+            let a = omega0 / (zeta + s);
+            let gap = 2.0 * omega0 * s;
+            let reach = (a + gap) / gap;
+            let mut t = CRITICAL_REST.min((reach / REST_TOL).ln()) / a;
+            for _ in 0..64 { // unmetered: fixed Newton iterations matching nux-engine::oscillator_rest
+                let slope = a * (a + gap) / gap * (-a * t).exp() * (-gap * t).exp_m1();
+                if !(slope < 0.0) {
+                    break;
+                }
+                let (x, _) = eval(t);
+                // `eval(t)` evolves from `x0 = -1.0` toward `0.0`, so positive
+                // remaining displacement is `-x` (matching `nux-engine::oscillator_rest`).
+                let step = (-x - REST_TOL) / slope;
+                t -= step;
+                if step.abs() <= t * 1e-15 {
+                    break;
+                }
+            }
+            t
+        } else {
+            CRITICAL_REST / omega0
+        }
+    };
+    let ms = (rest_s.min(MAX_S) * 1000.0).ceil();
+    (ms as u32).clamp(1, 10_000)
+}
+
 /// Whether `word` is written as a curve is, one the engine eases along or
 /// one CSS has that it does not: a word of a curve, whole, or a call. Any
 /// other word, `springboard` among them, is a block's name.
 fn curve_word(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
     // unmetered: one word of `animation=`'s text, charged by its length, against fixed lists
-    words::CURVES.contains(&lower.as_str()) || lower == "step-start" || NUX_CURVES.contains(&lower.as_str()) || lower.contains('(')
+    words::CURVES.contains(&lower.as_str())
+        || lower == "step-start"
+        || NUX_CURVES.contains(&lower.as_str())
+        || lower.starts_with(words::SPRING)
+        || lower.contains('(')
 }
 
 /// The curve words that are Nux's own, not CSS's: a block the author

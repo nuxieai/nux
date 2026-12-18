@@ -1691,17 +1691,20 @@ component Launch
     let bad_spring = base("keyframes launch\n  \"phone\"\n    0s rotate-y=-10 animation-timing-function=\"-primer-spring(100, 0, 1)\"\n    2s rotate-y=0", device_no_audio_view);
     refused(&bad_spring, "easing.value", "\"-primer-spring(100, 0, 1)\"");
 
-    // Springs in `keyframes` are accepted only under host-read tag headings:
-    // an ordinary element heading (both in a recording's mixed block and in a
-    // shipped component, and even when its `id` matches a host tag elsewhere)
-    // refuses `-primer-spring(...)` with `easing.value` and main's exact text.
+    // 1-arg bounce springs (`-primer-spring(0.3)`) are now accepted on ordinary
+    // element keyframe tracks as well as recording tag tracks, while 3-arg
+    // physics springs (`-primer-spring(180, 22, 1)`) remain refused on element
+    // keyframe tracks (use duration-bounded bounce springs there).
     let element_spring_bounce = base(
         "keyframes launch\n  \"phone\"\n    0s rotate-y=-10 animation-timing-function=\"-primer-spring(0.3)\"\n    2s rotate-y=0\n  \"caption\"\n    0s opacity=0 animation-timing-function=\"-primer-spring(0.3)\"\n    2s opacity=1",
         "    column width=360 height=640 animation=\"launch\"\n      recording-device id=\"phone\" take=departure\n      text \"Hi\" id=\"caption\"",
     );
-    refused_nth(&element_spring_bounce, "easing.value", "\"-primer-spring(0.3)\"", 1);
-    let r = refusals_of(&[("main.pr", &element_spring_bounce)]);
-    assert_eq!(r[0].message, "`-primer-spring(0.3)` is not a curve a key eases along");
+    let checked_bounce = primer_compile::check(&[("main.pr", &element_spring_bounce)], "main.pr");
+    assert!(
+        checked_bounce.is_ok(),
+        "1-arg bounce spring on element track in mixed keyframes should be accepted: {:?}",
+        checked_bounce.err()
+    );
 
     let shipped_element_spring = "\
 routes nav
@@ -1735,12 +1738,10 @@ component Home
         text \"Close\"
 ";
     refused(shipped_element_spring, "easing.value", "\"-primer-spring(180, 22, 1)\"");
-    let r = refusals_of(&[("main.pr", shipped_element_spring)]);
-    assert_eq!(r[0].message, "`-primer-spring(180, 22, 1)` is not a curve a key eases along");
 
-    // Deferred heading whose `id` matches a host tag in a recording, but
-    // resolved to an ordinary element in a shipped component, also refuses
-    // `-primer-spring(...)` with main's exact `easing.value` message.
+    // Deferred heading whose `id` matches a host tag in a recording, resolved
+    // to an ordinary element in a shipped component, also accepts 1-arg bounce
+    // springs and refuses 3-arg physics springs.
     let shadowed_element_spring = "\
 use recording-device from \"nux/recording\"
 
@@ -1751,7 +1752,7 @@ event client started()
 
 keyframes fade_box
   \"phone\"
-    0ms opacity=0 animation-timing-function=\"-primer-spring(0.3)\"
+    0ms opacity=0 animation-timing-function=\"-primer-spring(180, 22, 1)\"
     300ms opacity=1
 
 keyframes rec_anim
@@ -1789,9 +1790,7 @@ component Launch
     column width=360 height=640 animation=\"rec_anim\"
       recording-device id=\"phone\" take=departure
 ";
-    refused(shadowed_element_spring, "easing.value", "\"-primer-spring(0.3)\"");
-    let r = refusals_of(&[("main.pr", shadowed_element_spring)]);
-    assert_eq!(r[0].message, "`-primer-spring(0.3)` is not a curve a key eases along");
+    refused(shadowed_element_spring, "easing.value", "\"-primer-spring(180, 22, 1)\"");
 
     // Same attribute keyed twice at the same time across two frames -> keyframes.key_twice
     let key_twice = base("keyframes launch\n  \"phone\"\n    1s rotate-y=-10 animation-timing-function=\"linear\"\n    1s rotate-y=10 animation-timing-function=\"ease-out\"\n    2s rotate-y=0", device_no_audio_view);

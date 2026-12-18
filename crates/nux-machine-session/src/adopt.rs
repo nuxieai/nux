@@ -6290,7 +6290,7 @@ component App
       if e.name == "home"
         Home(go_hero=go_hero, go_faded=go_faded) presentation="cover"
       if e.name == "hero"
-        HeroPage(go_back=go_back) presentation="move"
+        HeroPage(go_back=go_back) presentation="custom"
       if e.name == "faded"
         FadedPage(go_back=go_back) presentation="fade"
 
@@ -6300,7 +6300,7 @@ component Home
     go_faded: action
   view
     column id="home_col" width=390 height=844
-      box id="hero" width=120 height=120 background-color="#00cc66"
+      box id="hero" shared-element="hero" width=120 height=120 background-color="#00cc66"
       button id="hero_btn" press=go_hero
         text "Hero"
       button id="faded_btn" press=go_faded
@@ -6311,7 +6311,7 @@ component HeroPage
     go_back: action
   view
     column width=390 height=844
-      box id="hero" width=320 height=320 background-color="#00cc66"
+      box id="hero" shared-element="hero" width=320 height=320 background-color="#00cc66"
       button id="back_btn" press=go_back
         text "Back"
 
@@ -6350,7 +6350,7 @@ component App
       if e.name == "home"
         Home(go_hero=go_hero, go_faded=go_faded) presentation="cover"
       if e.name == "hero"
-        HeroPage(go_back=go_back) presentation="move"
+        HeroPage(go_back=go_back) presentation="custom"
       if e.name == "faded"
         FadedPage(go_back=go_back) presentation="fade"
 
@@ -6361,7 +6361,7 @@ component Home
   view
     column id="home_col" width=390 height=844
       text "Banner" id="banner"
-      box id="hero" width=120 height=120 background-color="#00cc66"
+      box id="hero" shared-element="hero" width=120 height=120 background-color="#00cc66"
       button id="hero_btn" press=go_hero
         text "Hero"
       button id="faded_btn" press=go_faded
@@ -6372,7 +6372,7 @@ component HeroPage
     go_back: action
   view
     column width=390 height=844
-      box id="hero" width=320 height=320 background-color="#00cc66"
+      box id="hero" shared-element="hero" width=320 height=320 background-color="#00cc66"
       button id="back_btn" press=go_back
         text "Back"
 
@@ -6512,7 +6512,7 @@ component FadedPage
         let hero_steps = session
             .plan
             .transition(hero_comp_v2)
-            .map(|c| c.steps().to_vec());
+            .map(|c| c.timing);
         let env_rm = session.environment().reduce_motion;
         assert_eq!(session.write_phase(hero_pres, Phase::Entering), Ok(true));
         let step_info = format!("{:?}", session.row_step(hero_pres));

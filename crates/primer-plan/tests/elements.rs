@@ -242,6 +242,7 @@ fn every_value_kind_and_its_words_dump_and_round_trip() {
         ValueKind::ImageAsset,
         ValueKind::VideoAsset,
         ValueKind::PlaybackRate,
+        ValueKind::FlightKey,
     ];
     let (mut t, _) = created();
     let target = t.binding_targets[0];
@@ -250,7 +251,7 @@ fn every_value_kind_and_its_words_dump_and_round_trip() {
     assert_eq!(primer_plan::decode_plan(&bytes).unwrap(), t);
     let plan = Plan::load(t, &Provides::nothing()).unwrap();
     let dump = plan.tables().dump();
-    for name in ["kind=number\n", "kind=fraction", "kind=inset_kind", "kind=percent side:2,floor:true", "kind=keyword align_self", "kind=keyword text_align", "kind=keyword visibility", "kind=keyword border_style", "kind=keyword overflow", "kind=keyword text_decoration", "kind=keyword text_overflow", "kind=keyword white_space_wrap", "kind=keyword white_space", "kind=keyword text_transform", "kind=gradient_stop stop:2,after:false", "kind=shadow blur", "kind=image_asset", "kind=video_asset", "kind=playback_rate"] {
+    for name in ["kind=number\n", "kind=fraction", "kind=inset_kind", "kind=percent side:2,floor:true", "kind=keyword align_self", "kind=keyword text_align", "kind=keyword visibility", "kind=keyword border_style", "kind=keyword overflow", "kind=keyword text_decoration", "kind=keyword text_overflow", "kind=keyword white_space_wrap", "kind=keyword white_space", "kind=keyword text_transform", "kind=gradient_stop stop:2,after:false", "kind=shadow blur", "kind=image_asset", "kind=video_asset", "kind=playback_rate", "kind=flight_key"] {
         assert!(dump.contains(name), "{name}\n{dump}");
     }
 }
@@ -758,7 +759,7 @@ fn placed_plan() -> (Tables, ComponentId, ComponentId, ObjectId) {
 
 #[test]
 fn a_placed_use_and_component_arm_load_dump_and_round_trip_at_format_19() {
-    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 32);
+    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 33);
     let (t, badge, _, _) = placed_plan();
     let bytes = primer_plan::encode_plan(&t).unwrap();
     assert_eq!(primer_plan::decode_plan(&bytes).unwrap(), t);
@@ -767,7 +768,7 @@ fn a_placed_use_and_component_arm_load_dump_and_round_trip_at_format_19() {
     old[4..6].copy_from_slice(&21u16.to_le_bytes());
     assert_eq!(
         primer_plan::decode_plan(&old),
-        Err(primer_plan::BytesError::UnknownVersion { found: 21, known: 32 })
+        Err(primer_plan::BytesError::UnknownVersion { found: 21, known: 33 })
     );
     let plan = Plan::load(t.clone(), &Provides::nothing()).expect("placed use and if arm load");
     let dump = plan.tables().dump();
@@ -1040,7 +1041,7 @@ fn site_plan() -> (Tables, ArmId, ArmId, ArmId, ArmId, ComponentId) {
 
 #[test]
 fn site_constants_and_site_targets_round_trip_dump_and_expose_overrides() {
-    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 32);
+    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 33);
     let (t, arm0, arm1, arm_file, inline_arm, card) = site_plan();
     let bytes = primer_plan::encode_plan(&t).unwrap();
     assert_eq!(primer_plan::decode_plan(&bytes).unwrap(), t);
@@ -1049,7 +1050,7 @@ fn site_constants_and_site_targets_round_trip_dump_and_expose_overrides() {
     old[4..6].copy_from_slice(&21u16.to_le_bytes());
     assert_eq!(
         primer_plan::decode_plan(&old),
-        Err(primer_plan::BytesError::UnknownVersion { found: 21, known: 32 })
+        Err(primer_plan::BytesError::UnknownVersion { found: 21, known: 33 })
     );
     let plan = Plan::load(t.clone(), &Provides::nothing()).expect("site_constants and site_targets load");
     assert_eq!(plan.instance_roots(card).len(), 2);

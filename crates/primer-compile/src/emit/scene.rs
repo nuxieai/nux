@@ -112,7 +112,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use primer_plan::property::look::{DISPLAY_BLOCK, DISPLAY_FLEX, DISPLAY_FLOW_ROOT, DISPLAY_NONE, INSET_LENGTH, LIMIT_POINTS, SIZE_MAX_CONTENT, SIZE_PERCENT, SIZE_POINTS};
 use primer_plan::property::{Keywords, ValueKind, Written};
-use primer_plan::{CarriedPair, ComponentId, ComponentTransition, FadeHalves, HandlerId, MovePair, MoveSizeMode, MoveStep, ObjectId, RegionId, SceneAsset, StrId, Value};
+use primer_plan::{
+    BindingId, ComponentId, ComponentTransition, HandlerId, ObjectId, PresentationTiming, RegionId, SceneAsset, SharedElementKey, SharedElementRow, SharedElementTarget, StrId, Value,
+};
 use super::scene_addresses::{
     ARTBOARD_RECORD, Addresses, ArmAddress, ComponentAddresses, FaceSlot, FaceTable, FieldAddress, Fit, HandlerAddress, HostAddress, Lent, MachineInput, NestedInput, ObjectAddress, PAGE_ROWS,
     PageAddress, PropertyAddress, Target, found, keyed,
@@ -257,7 +259,7 @@ impl EaseKey {
         match ease {
             Ease::Curve(Curve::Linear | Curve::Hold) => Self::Linear,
             Ease::Curve(Curve::Cubic { x1, y1, x2, y2 }) => Self::Cubic([x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits()]),
-            Ease::Bounce(bounce) => Self::Bounce(bounce.to_bits()),
+            Ease::Curve(Curve::SpringBounce(bounce)) | Ease::Bounce(bounce) => Self::Bounce(bounce.to_bits()),
             Ease::Physics { stiffness, damping, mass } => Self::Physics([stiffness.to_bits(), damping.to_bits(), mass.to_bits()]),
         }
     }
@@ -528,6 +530,11 @@ struct Board<'m> {
     /// Use-site rows (`site_constants` and `site_targets`) collected for
     /// placed uses in this view.
     pending_sites: Vec<PendingSite<'m>>,
+    /// Dynamic and static `shared-element=` declarations collected while
+    /// drawing this component, flushed into `shared_elements` in [`Emit::made_rows`].
+    pending_shared_elements: Vec<PendingSharedElement>,
+    /// The checked component id being emitted for this board, if any.
+    checked: Option<crate::checked::ComponentId>,
     /// Whether any placed use of this component may hide it from a screen
     /// reader (`hiding_of != Some(false)`), so each root ensures a
     /// `SemanticDataBase` child under its box.
@@ -723,6 +730,29 @@ struct Made<'p> {
 pub(super) enum PendingFollowRef {
     File(ObjectId),
     Made { made: usize, position: u32 },
+    Presentation,
+}
+
+/// Target of a `shared-element=` row before `board.made` indices are mapped to
+/// plan [`primer_plan::ElementId`]s.
+enum PendingSharedTarget {
+    Made(usize),
+    Use(primer_plan::ArmId),
+}
+
+/// Key of a `shared-element=` row before dynamic bindings are resolved.
+enum PendingSharedKey {
+    Static(StrId),
+    Bound(ObjectId),
+}
+
+/// One `shared-element=` declaration gathered on a [`Board`] for
+/// [`Emit::made_rows`].
+struct PendingSharedElement {
+    component: ComponentId,
+    target: PendingSharedTarget,
+    key: PendingSharedKey,
+    meta: moves::SharedMeta,
 }
 
 /// One parentless engine object of a command-route follow definition.
@@ -817,8 +847,10 @@ struct Shows<'a, 'p> {
     /// Its elements that fly, in the order of its view, each keyed by its
     /// place, counted from 1 ([`moves::Moves::keyed`]).
     keyed: &'a [&'p str],
-    /// Its steps, when a `move` row presents it.
+    /// Its steps, when a `custom` row presents it.
     upper: Option<&'a moves::Upper<'p>>,
+    /// The route presentation timing when a `custom` or `fade` row presents it.
+    timing: Option<PresentationTiming>,
     /// Every component with a view, by the checker's id: its own id and
     /// its artboard's name.
     named: &'a BTreeMap<crate::checked::ComponentId, (ComponentId, &'p str)>,
@@ -839,11 +871,10 @@ struct PageStep {
     units: Vec<([u32; 4], bool)>,
 }
 
-/// What a component's steps write: the halves its machine plays, its
-/// steps' addresses and the page's records of them.
+/// What a component's steps write: the halves its machine plays and the
+/// page's records of them.
 struct Stepped {
     plays: Vec<Play>,
-    steps: Vec<MoveStep>,
     page: Vec<PageStep>,
 }
 
@@ -1725,7 +1756,7 @@ impl<'p> Emit<'p> {
             let presented = self
                 .m()
                 .each(&router.routes)
-                .any(|route| route.component == checked && matches!(route.presentation, crate::checked::Presentation::Fade | crate::checked::Presentation::Move));
+                .any(|route| route.component == checked && matches!(route.presentation, crate::checked::Presentation::Fade | crate::checked::Presentation::Custom));
             if presented {
                 return true;
             }
@@ -1780,11 +1811,11 @@ impl<'p> Emit<'p> {
         false
     }
 
-    /// Whether any route of the root router uses `Presentation::Move`.
+    /// Whether any route of the root router uses `Presentation::Custom`.
     fn has_move_route(&self) -> bool {
         self.root()
             .and_then(|root| root.router.as_ref())
-            .is_some_and(|router| self.m().each(&router.routes).any(|route| route.presentation == crate::checked::Presentation::Move))
+            .is_some_and(|router| self.m().each(&router.routes).any(|route| route.presentation == crate::checked::Presentation::Custom))
     }
 }
 
@@ -1920,7 +1951,12 @@ impl<'p> Emit<'p> {
             for (component, ids) in meter.each(&moves.keyed) {
                 if let Some(map) = self.flight_keys.get_mut(component.0) {
                     for (at, id) in meter.each(ids.iter().enumerate()) {
-                        map.insert(*id, u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1));
+                        let key = if self.components_in_file {
+                            u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1)
+                        } else {
+                            primer_plan::property::flight_key_hash(id)
+                        };
+                        map.insert(*id, key);
                     }
                 }
             }
@@ -2259,13 +2295,11 @@ impl<'p> Emit<'p> {
         // test-only file-route compiles (`self.components_in_file`) keep emitting
         // `.riv` bytes.
         if include_page && !self.components_in_file && !self.keep_page_file && all_made {
-            let mut step_only: Vec<ComponentAddresses> = Vec::new();
+            let mut timing_only: Vec<ComponentAddresses> = Vec::new();
             for component in self.m().each(addresses.components()) {
-                if component.steps().is_empty() && component.fade().is_none() {
+                let Some(timing) = component.timing() else {
                     continue;
-                }
-                let steps: Vec<_> = self.m().each(component.steps()).cloned().collect();
-                self.meter.charge(sorting(steps.len()));
+                };
                 if let Some(one) = ComponentAddresses::new(
                     component.component,
                     0,
@@ -2276,17 +2310,16 @@ impl<'p> Emit<'p> {
                     Vec::new(),
                     Vec::new(),
                 )
-                .map(|one| one.with_fade(component.fade()))
-                .and_then(|one| one.with_steps(steps))
+                .map(|one| one.with_timing(Some(timing)))
                 {
-                    step_only.push(one);
+                    timing_only.push(one);
                 }
             }
-            self.meter.charge(sorting(step_only.len()));
-            let empty_addresses = if step_only.is_empty() {
+            self.meter.charge(sorting(timing_only.len()));
+            let empty_addresses = if timing_only.is_empty() {
                 Addresses::default()
             } else {
-                Addresses::new(step_only).unwrap_or_default()
+                Addresses::new(timing_only).unwrap_or_default()
             };
             return Scene { file: Vec::new(), addresses: empty_addresses, assets };
         }
@@ -2558,7 +2591,8 @@ impl<'p> Emit<'p> {
         let mut placed_components: BTreeMap<ComponentId, PlacedComponentInfo<'p>> = BTreeMap::new();
         let mut all_pending_sites: Vec<PendingSite<'p>> = Vec::new();
         let faded = self.faded();
-        // The steps of each component a `move` row presents, and what each
+        let presented_timings = self.presented_timings();
+        // The steps of each component a `custom` row presents, and what each
         // artboard is to them.
         let program = self.program;
         let moves = moves::of_with(program, self.m(), |owner, used| self.use_placed(owner, used));
@@ -2583,6 +2617,7 @@ impl<'p> Emit<'p> {
                 unclipped: moves.any() && rows.contains(&one.component), // unmetered: charged above
                 keyed: checked.and_then(|checked| moves.keyed.get(&checked)).map_or(&[][..], Vec::as_slice),
                 upper: checked.and_then(|checked| moves.upper.iter().find(|upper| upper.component == checked)), // unmetered: charged above
+                timing: presented_timings.get(&one.component).copied(),
                 named: &named,
                 moves: &moves,
             };
@@ -3038,7 +3073,14 @@ impl<'p> Emit<'p> {
         let made = self
             .m()
             .each(boards.iter_mut())
-            .map(|(board, _)| (core::mem::take(&mut board.made), core::mem::take(&mut board.made_follows), core::mem::take(&mut board.made_motions)))
+            .map(|(board, _)| {
+                (
+                    core::mem::take(&mut board.made),
+                    core::mem::take(&mut board.made_follows),
+                    core::mem::take(&mut board.made_motions),
+                    core::mem::take(&mut board.pending_shared_elements),
+                )
+            })
             .collect();
         if self.made_rows(&keys, made).is_err() {
             return None;
@@ -3057,15 +3099,12 @@ impl<'p> Emit<'p> {
         if include_page {
             let mut transitions: Vec<ComponentTransition> = Vec::new();
             for (_, addresses) in self.m().each(&boards) {
-                if addresses.steps().is_empty() && addresses.fade().is_none() {
+                let Some(timing) = addresses.timing() else {
                     continue;
-                }
-                let steps: Vec<MoveStep> = self.m().each(addresses.steps()).cloned().collect();
-                self.meter.charge(sorting(steps.len()));
+                };
                 transitions.push(ComponentTransition {
                     component: addresses.component,
-                    fade: addresses.fade(),
-                    steps,
+                    timing,
                 });
             }
             self.meter.charge(sorting(transitions.len()));
@@ -3168,6 +3207,7 @@ impl<'p> Emit<'p> {
         let mut drawings: BTreeMap<ComponentId, Drawing<'p>> = BTreeMap::new();
         let mut placed_components: BTreeMap<ComponentId, PlacedComponentInfo<'p>> = BTreeMap::new();
         let faded = self.faded();
+        let presented_timings = self.presented_timings();
         let program = self.program;
         let moves = moves::of_with(program, self.m(), |owner, used| self.use_placed(owner, used));
         let mut named = BTreeMap::new();
@@ -3193,6 +3233,7 @@ impl<'p> Emit<'p> {
                 unclipped: moves.any() && rows.contains(&one.component), // unmetered: charged above
                 keyed: checked.and_then(|checked| moves.keyed.get(&checked)).map_or(&[][..], Vec::as_slice),
                 upper: checked.and_then(|checked| moves.upper.iter().find(|upper| upper.component == checked)), // unmetered: charged above
+                timing: presented_timings.get(&one.component).copied(),
                 named: &named,
                 moves: &moves,
             };
@@ -3530,7 +3571,14 @@ impl<'p> Emit<'p> {
             flying: self
                 .m()
                 .each(shows.keyed.iter().enumerate())
-                .map(|(at, id)| (*id, u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1)))
+                .map(|(at, id)| {
+                    let key = if self.components_in_file {
+                        u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1)
+                    } else {
+                        primer_plan::property::flight_key_hash(id)
+                    };
+                    (*id, key)
+                })
                 .collect(),
             ided: BTreeSet::new(),
             drawn: crate::map::Drawn::default(),
@@ -3544,6 +3592,8 @@ impl<'p> Emit<'p> {
             inputs: Vec::new(),
             nested: Vec::new(),
             pending_sites: Vec::new(),
+            pending_shared_elements: Vec::new(),
+            checked: shows.checked,
             needs_root_semantic: shows.checked.is_some_and(|checked| {
                 self.placed_site_hidden.get(checked.0).copied().unwrap_or(false)
                     || self.inherited_props.get(checked.0).is_some_and(|p| p.hidden.is_some())
@@ -3728,14 +3778,13 @@ impl<'p> Emit<'p> {
         // Last, once every object of the artboard is written: the
         // timelines' interpolators take the local ids after them
         // ([`Self::played`]).
-        let (plays, steps, page) = match stepped {
-            Some(stepped) => (stepped.plays, stepped.steps, stepped.page),
-            None => (vec![Play::fade()], Vec::new(), Vec::new()),
+        let (plays, page) = match stepped {
+            Some(stepped) => (stepped.plays, stepped.page),
+            None => (vec![Play::fade()], Vec::new()),
         };
-        let length = match (carrier, ended) {
-            (Some(carrier), Some(ended)) => Some(self.played(&mut board, keys, carrier, &plays, ended)?),
-            _ => None,
-        };
+        if let (Some(carrier), Some(ended)) = (carrier, ended) {
+            let _ = self.played(&mut board, keys, carrier, &plays, ended)?;
+        }
         // Its animations' timelines and layers, after its fade's and its
         // steps' ([`motion`]).
         let component_file = self
@@ -3761,8 +3810,6 @@ impl<'p> Emit<'p> {
             recording_root,
             &command_clocks,
         )?;
-        // Every half plays at the one length, the plain fade's among them.
-        let fade = length.map(|length| FadeHalves { entering_ms: length, exiting_ms: length });
         let rows = [board.objects.len(), board.properties.len(), board.handlers.len(), board.arms.len(), board.hosts.len().saturating_mul(2), board.inside.len(), board.field_of.len()];
         for rows in self.m().each(rows) {
             self.meter.charge(sorting(rows));
@@ -3783,7 +3830,7 @@ impl<'p> Emit<'p> {
             return Err(self.fault("two addresses of one artboard share a key"));
         };
         let fits = self.fits(keys, viewed, board.root_layout, board.fade)?;
-        let Some(addresses) = addresses.with_fits(fits).with_fade(fade).with_lent(core::mem::take(&mut board.lent)) else {
+        let Some(addresses) = addresses.with_fits(fits).with_timing(shows.timing).with_lent(core::mem::take(&mut board.lent)) else {
             return Err(self.fault("a root's key lent to one host twice"));
         };
         let Some(addresses) = addresses.with_inside(core::mem::take(&mut board.inside)) else {
@@ -3792,10 +3839,6 @@ impl<'p> Emit<'p> {
         // Already in the order of the object.
         let Some(addresses) = addresses.with_fields(core::mem::take(&mut board.field_of).into_values().collect()) else {
             return Err(self.fault("an input drawn as two fields"));
-        };
-        self.meter.charge(sorting(steps.len()));
-        let Some(addresses) = addresses.with_steps(steps) else {
-            return Err(self.fault("two steps over one component"));
         };
         // Each input of its `animator` the plan writes, and each host's
         // record of one of the machine of the artboard it holds.
@@ -3935,7 +3978,7 @@ impl<'p> Emit<'p> {
                             property(keys.get("CubicInterpolatorBase::y2PropertyKey"), V::Double(y2)),
                         ],
                     )),
-                    Ease::Bounce(bounce) => Some(board.push(keys.get("SpringInterpolatorBase"), vec![property(keys.get("SpringInterpolatorBase::bouncePropertyKey"), V::Double(bounce))])),
+                    Ease::Curve(Curve::SpringBounce(bounce)) | Ease::Bounce(bounce) => Some(board.push(keys.get("SpringInterpolatorBase"), vec![property(keys.get("SpringInterpolatorBase::bouncePropertyKey"), V::Double(bounce))])),
                     Ease::Physics { stiffness, damping, mass } => Some(board.push(
                         keys.get("SpringInterpolatorBase"),
                         vec![
@@ -4014,6 +4057,27 @@ impl<'p> Emit<'p> {
         }
         self.meter.charge(machine.len());
         board.machine = machine;
+    }
+
+    /// Summary presentation timing for each component presented by a `custom`
+    /// or `fade` route of the root router.
+    fn presented_timings(&mut self) -> BTreeMap<ComponentId, PresentationTiming> {
+        let Some(root) = self.root() else { return BTreeMap::new() };
+        let routes = root.router.iter().flat_map(|router| router.routes.iter()); // unmetered: walked through `each` below
+        let mut timings = BTreeMap::new();
+        for route in self.m().each(routes) {
+            if !matches!(route.presentation, crate::checked::Presentation::Fade | crate::checked::Presentation::Custom) {
+                continue;
+            }
+            self.meter.charge(super::code::find(timings.len(), 1));
+            if let Some(Some(component)) = self.components.get(route.component.0).copied() {
+                // Store the canonical default at component level; explicit per-route
+                // `presentation-timing=` overrides live on each `StackRouteRow.timing`
+                // so a route that omits timing never inherits another route's timing.
+                timings.entry(component).or_insert_with(PresentationTiming::default_timing);
+            }
+        }
+        timings
     }
 
     /// The components a `fade` row of the root's stack presents: each one
@@ -4138,8 +4202,7 @@ impl<'p> Emit<'p> {
     /// page both ways, with the uses it carries between
     /// ([`MoveStep::carried`]).
     fn stepped(&mut self, board: &mut Board<'p>, keys: &Keys, upper: &moves::Upper<'p>, shows: &Shows<'_, 'p>) -> Result<Stepped, super::Stop> {
-        use primer_plan::step_inputs::{FADE_STEP, move_step};
-        let length = rive_compiler_core::step_defaults::step_defaults().duration_ms;
+        use primer_plan::step_inputs::move_step;
         let parent = keys.get("ComponentBase::parentIdPropertyKey");
         let (key_key, size_key) = (keys.get("LiveFlightBase::keyPropertyKey"), keys.get("LiveFlightBase::sizeModePropertyKey"));
         // Each flight record: its key, counted from 1 on this artboard, and
@@ -4151,44 +4214,18 @@ impl<'p> Emit<'p> {
             (flights, local_id)
         };
         self.meter.charge(super::code::find(shows.named.len(), 1));
-        let Some((own_id, own)) = shows.named.get(&upper.component).copied() else {
-            return Err(self.fault("a component a `move` row presents with no artboard"));
+        let Some((_, own)) = shows.named.get(&upper.component).copied() else {
+            return Err(self.fault("a component a `custom` row presents with no artboard"));
         };
         let mut plays = vec![Play::fade()];
-        let (mut steps, mut page) = (Vec::new(), Vec::new());
+        let mut page = Vec::new();
         for over in self.m().each(&upper.steps) {
             self.meter.charge(super::code::find(shows.named.len(), 1));
             // A component with no view has no artboard to be beneath.
-            let Some((beneath, under)) = shows.named.get(&over.beneath).copied() else { continue };
+            let Some((_, under)) = shows.named.get(&over.beneath).copied() else { continue };
             let forward = format!("{under}>{own}");
             let back = format!("{forward}.reverse");
             self.meter.charge(forward.len().saturating_mul(2));
-            // The uses the step carries between, by their regions, and the
-            // non-carried shared-element pairs allowed to fly in place.
-            let mut carried = Vec::new();
-            let mut pairs = Vec::new();
-            let size_mode = |mode: rive_compiler_core::flight_rules::SizeMode| match mode {
-                rive_compiler_core::flight_rules::SizeMode::Scale => MoveSizeMode::Scale,
-                rive_compiler_core::flight_rules::SizeMode::LayOut => MoveSizeMode::Layout,
-            };
-            for pair in self.m().each(&over.pairs) {
-                if let Some([lower, higher]) = pair.carried {
-                    let region = |component: ComponentId, used: &crate::checked::UseDecl| self.view_uses.get(&(component, used.span)).map(|(region, ..)| *region);
-                    let (Some(beneath_region), Some(upper_region)) = (region(beneath, lower), region(own_id, higher)) else {
-                        return Err(self.fault("a carried use with no region"));
-                    };
-                    carried.push(CarriedPair { beneath: beneath_region, upper: upper_region });
-                } else {
-                    self.meter.charge(pair.id.len());
-                    pairs.push(MovePair {
-                        id: pair.id.to_owned(),
-                        lower: size_mode(pair.lower),
-                        upper: size_mode(pair.upper),
-                        holds: pair.holds,
-                        outline: pair.outline,
-                    });
-                }
-            }
             let (mut onward, mut backward) = (Vec::new(), Vec::new());
             let (mut entering, mut exiting) = (Vec::new(), Vec::new());
             for going in [true, false] { // unmetered: both ways, each pair charged below
@@ -4197,16 +4234,6 @@ impl<'p> Emit<'p> {
                     let (Some(low), Some(top)) = (shows.moves.key(over.beneath, pair.id), shows.moves.key(upper.component, pair.id)) else {
                         return Err(self.fault("an element that flies with no flight key"));
                     };
-                    // One living instance carried by a host `NestedArtboard`:
-                    // one record, named twice, sized as the box it arrives in,
-                    // with `transfers = true`. When both ends are placed by
-                    // command (`use_placed`), neither artboard has a
-                    // `NestedArtboard` endpoint, so emit a non-transferring
-                    // flight pair (`transfers = false`) where only the arriving
-                    // copy draws (full opacity, `fade = None`) while the leaving
-                    // copy is hidden (`fade = (0.0, 0.0)`); `MoveStep::carried`
-                    // drives `EventKind::Carried` and `nux-machine` eases its
-                    // changed numeric/color bindings over the flight.
                     if let Some([lower_use, upper_use]) = pair.carried {
                         if !self.use_placed(over.beneath, lower_use) && !self.use_placed(upper.component, upper_use) {
                             let (carrier, carrier_at) = flight(board, if going { pair.upper } else { pair.lower });
@@ -4252,8 +4279,8 @@ impl<'p> Emit<'p> {
                     }
                 }
             }
-            let (number, animation) = if over.pairs.is_empty() {
-                (FADE_STEP, None)
+            let animation = if over.pairs.is_empty() {
+                None
             } else {
                 let at = plays.len();
                 let number = move_step(u16::try_from(at.saturating_sub(1)).unwrap_or(u16::MAX));
@@ -4262,13 +4289,12 @@ impl<'p> Emit<'p> {
                     entering: Half { timeline: forward.clone(), layer: format!("entering {forward}"), flights: entering },
                     exiting: Half { timeline: back.clone(), layer: format!("exiting {forward}"), flights: exiting },
                 });
-                (number, u32::try_from(at.saturating_mul(2)).ok())
+                u32::try_from(at.saturating_mul(2)).ok()
             };
-            steps.push(MoveStep { beneath, number, forward: forward.clone(), back: back.clone(), length_ms: length, carried, pairs });
             page.push(PageStep { name: forward, from: under.to_owned(), to: own.to_owned(), animation, units: onward });
             page.push(PageStep { name: back, from: own.to_owned(), to: under.to_owned(), animation: animation.map(|at| at.saturating_add(1)), units: backward });
         }
-        Ok(Stepped { plays, steps, page })
+        Ok(Stepped { plays, page })
     }
 
     /// The fade and the steps of a component a `fade` or a `move` row
@@ -5342,6 +5368,9 @@ impl<'p> Emit<'p> {
         if let Some(id) = &used.id {
             board.ided.insert(id.text.as_str());
         }
+        if let Some(key) = used.shared_element.as_ref().and_then(moves::static_shared_key) {
+            board.ided.insert(key);
+        }
         if drawing.machine {
             let machine = board.push(
                 keys.get("NestedStateMachineBase"),
@@ -5444,7 +5473,7 @@ impl<'p> Emit<'p> {
             }
         }
         // Its flight key, when it flies, last in its item record.
-        if let Some(key) = used.id.as_ref().and_then(|id| board.flight_key(&id.text)) {
+        if let Some(key) = used.shared_element.as_ref().and_then(moves::static_shared_key).and_then(|s| board.flight_key(s)) {
             board.set(item, keys.get("LayoutCssStyleBase::flightKeyPropertyKey"), V::Uint(key));
         }
         self.shallower();
@@ -5530,12 +5559,15 @@ impl<'p> Emit<'p> {
             self.meter.charge(id.text.len());
             let name_key = keys.get("ComponentBase::namePropertyKey");
             const_map.insert((0, 0, name_key), primer_plan::EngineValue::Text(self.b.string(&id.text)));
-            if let Some(key) = board.flight_key(&id.text) {
-                let Some(root_info) = target_info.roots.first() else {
-                    return Err(self.fault("a placed use with `id=` whose component does not have one root element"));
-                };
-                let flight_key = keys.get("LayoutCssStyleBase::flightKeyPropertyKey");
-                if board.inherited_suppress_flight {
+        }
+        if let Some(shown) = &used.shared_element {
+            let Some(root_info) = target_info.roots.first().filter(|_| target_info.roots.len() == 1) else {
+                return Err(self.fault("a placed use with `shared-element=` whose component does not have one root element"));
+            };
+            let flight_key = keys.get("LayoutCssStyleBase::flightKeyPropertyKey");
+            if let Some(static_key) = moves::static_shared_key(shown) {
+                board.ided.insert(static_key);
+                if board.inherited_suppress_flight && board.flight_key(static_key).is_some() {
                     let Some(object) = object else {
                         return Err(self.fault("a placed use with suppressed flight key has no object"));
                     };
@@ -5545,8 +5577,42 @@ impl<'p> Emit<'p> {
                         super::INHERITED_FLIGHT_KEY,
                         primer_plan::SiteTarget { arm, root: 0, position: root_info.layout_pos, property: flight_key, kind: ValueKind::Unsigned },
                     ));
+                } else if let Some(hash) = if self.components_in_file {
+                    board.flight_key(static_key)
                 } else {
-                    const_map.insert((0, root_info.layout_pos, flight_key), primer_plan::EngineValue::Unsigned(key));
+                    Some(primer_plan::property::flight_key_hash(static_key))
+                } {
+                    const_map.insert((0, root_info.layout_pos, flight_key), primer_plan::EngineValue::Unsigned(hash));
+                }
+                if let Some(owner_checked) = board.checked {
+                    self.meter.charge(static_key.len());
+                    let key_str = self.b.string(static_key);
+                    let meta = moves::use_shared_meta(self.m(), self.program, owner_checked, used, true);
+                    board.pending_shared_elements.push(PendingSharedElement {
+                        component: viewed.component,
+                        target: PendingSharedTarget::Use(arm),
+                        key: PendingSharedKey::Static(key_str),
+                        meta,
+                    });
+                }
+            } else if moves::is_dynamic_shared_key(shown) {
+                let Some(object) = object else {
+                    return Err(self.fault("a placed use with dynamic `shared-element=` has no object"));
+                };
+                target_keys.insert((0, root_info.layout_pos, flight_key));
+                site_targets.push((
+                    object,
+                    words::SHARED_ELEMENT,
+                    primer_plan::SiteTarget { arm, root: 0, position: root_info.layout_pos, property: flight_key, kind: ValueKind::FlightKey },
+                ));
+                if let Some(owner_checked) = board.checked {
+                    let meta = moves::use_shared_meta(self.m(), self.program, owner_checked, used, true);
+                    board.pending_shared_elements.push(PendingSharedElement {
+                        component: viewed.component,
+                        target: PendingSharedTarget::Use(arm),
+                        key: PendingSharedKey::Bound(object),
+                        meta,
+                    });
                 }
             }
         }
@@ -6101,6 +6167,9 @@ impl<'p> Emit<'p> {
         }
         if let Some(id) = &element.id {
             board.ided.insert(id.text.as_str());
+        }
+        if let Some(key) = element.shared_element.as_ref().and_then(moves::static_shared_key) {
+            board.ided.insert(key);
         }
         if made_at.is_none() && parent == board.top && board.root_layout.is_none() {
             board.root_layout = Some(layout);
@@ -7289,10 +7358,22 @@ impl<'p> Emit<'p> {
             let pos_key = keys.get("LayoutCssStyleBase::positionPropertyKey");
             read_bound.push((super::INHERITED_STACK_KEY, vec![(Target { local_id: layout, property: pos_key, kind: ValueKind::Unsigned }, false)]));
         }
-        let element_flight_key = element.id.as_ref().and_then(|id| board.flight_key(&id.text));
-        if board.inherited_suppress_flight && element_flight_key.is_some() {
+        let element_static_shared = element.shared_element.as_ref().and_then(moves::static_shared_key);
+        let element_dynamic_shared = element.shared_element.as_ref().is_some_and(moves::is_dynamic_shared_key);
+        let element_suppressed_flight = board.inherited_suppress_flight && element_static_shared.and_then(|s| board.flight_key(s)).is_some();
+        let element_flight_key = element_static_shared.and_then(|s| {
+            if self.components_in_file {
+                board.flight_key(s)
+            } else {
+                Some(primer_plan::property::flight_key_hash(s))
+            }
+        });
+        if element_suppressed_flight {
             let flight_key = keys.get("LayoutCssStyleBase::flightKeyPropertyKey");
             read_bound.push((super::INHERITED_FLIGHT_KEY, vec![(Target { local_id: layout, property: flight_key, kind: ValueKind::Unsigned }, false)]));
+        } else if element_dynamic_shared {
+            let flight_key = keys.get("LayoutCssStyleBase::flightKeyPropertyKey");
+            read_bound.push((words::SHARED_ELEMENT, vec![(Target { local_id: layout, property: flight_key, kind: ValueKind::FlightKey }, false)]));
         }
         // The engine's copy of a field, hidden while the host places the
         // platform's own: its words, its placeholder and its focus. A focus
@@ -7417,8 +7498,8 @@ impl<'p> Emit<'p> {
             }
         }
         // Its flight key, when it flies, in its layout record (unless bound via
-        // `inherited.suppress_flight` so placed uses of this screen clear it).
-        let flight = (!board.inherited_suppress_flight).then_some(element_flight_key).flatten().map(|key| (layout, key));
+        // `inherited.suppress_flight` or dynamically bound via `shared-element=`).
+        let flight = (!element_suppressed_flight).then_some(element_flight_key).flatten().map(|key| (layout, key));
 
         let scroll_pos = scroll_constraint_local.and_then(|constraint| writing.position(constraint));
         let drag_pos = drag_source.and_then(|drag| writing.position(drag));
@@ -7438,6 +7519,28 @@ impl<'p> Emit<'p> {
                 None => None,
             };
             let made_idx = board.made.len();
+            if let Some(static_key) = element_static_shared {
+                self.meter.charge(static_key.len());
+                let key_str = self.b.string(static_key);
+                let meta = moves::element_shared_meta(self.m(), self.program, element);
+                board.pending_shared_elements.push(PendingSharedElement {
+                    component: viewed.component,
+                    target: PendingSharedTarget::Made(made_idx),
+                    key: PendingSharedKey::Static(key_str),
+                    meta,
+                });
+            } else if element_dynamic_shared {
+                let Some(oid) = object else {
+                    return Err(self.fault("a made element with dynamic `shared-element=` has no object"));
+                };
+                let meta = moves::element_shared_meta(self.m(), self.program, element);
+                board.pending_shared_elements.push(PendingSharedElement {
+                    component: viewed.component,
+                    target: PendingSharedTarget::Made(made_idx),
+                    key: PendingSharedKey::Bound(oid),
+                    meta,
+                });
+            }
             if let Some(position) = scroll_pos {
                 board.made_follow_sources.insert(element.span, (made_idx, u32::try_from(position).unwrap_or(u32::MAX)));
             }
@@ -7813,7 +7916,7 @@ impl<'p> Emit<'p> {
                     constant("CubicInterpolatorBase::y2PropertyKey", V::Double(y2)),
                 ],
             ),
-            Ease::Bounce(bounce) => (
+            Ease::Curve(Curve::SpringBounce(bounce)) | Ease::Bounce(bounce) => (
                 keys.get("SpringInterpolatorBase"),
                 vec![constant("SpringInterpolatorBase::bouncePropertyKey", V::Double(bounce))],
             ),
@@ -7905,21 +8008,22 @@ impl<'p> Emit<'p> {
     /// element's object; then each bound property, a target of its
     /// binding; then each command-route follow motion of that component.
     #[allow(clippy::type_complexity)]
-    fn made_rows(&mut self, keys: &Keys, made: Vec<(Vec<Made<'p>>, Vec<PendingFollow>, Vec<PendingMotion>)>) -> Gen {
-        let mut made: Vec<(Vec<Made<'p>>, Vec<PendingFollow>, Vec<PendingMotion>)> = self
+    fn made_rows(&mut self, keys: &Keys, made: Vec<(Vec<Made<'p>>, Vec<PendingFollow>, Vec<PendingMotion>, Vec<PendingSharedElement>)>) -> Gen {
+        let mut made: Vec<(Vec<Made<'p>>, Vec<PendingFollow>, Vec<PendingMotion>, Vec<PendingSharedElement>)> = self
             .m()
             .each(made)
-            .filter(|(elements, follows, motions)| !elements.is_empty() || !follows.is_empty() || !motions.is_empty())
+            .filter(|(elements, follows, motions, shared)| !elements.is_empty() || !follows.is_empty() || !motions.is_empty() || !shared.is_empty())
             .collect();
         self.meter.charge(sorting(made.len()));
-        made.sort_by_key(|(elements, follows, motions)| {
+        made.sort_by_key(|(elements, follows, motions, shared)| {
             elements
                 .first()
                 .map(|first| first.component)
                 .or_else(|| follows.first().map(|first| first.component))
                 .or_else(|| motions.first().map(|first| first.component))
+                .or_else(|| shared.first().map(|first| first.component))
         });
-        for (board, follows, motions) in self.m().each(made) {
+        for (board, follows, motions, shared_elements) in self.m().each(made) {
             let mut elements: Vec<primer_plan::ElementId> = Vec::new();
             let mut roots: Vec<usize> = Vec::new();
             for (index, one) in self.m().each(board.iter().enumerate()) {
@@ -8019,6 +8123,7 @@ impl<'p> Emit<'p> {
                             let element = elements.get(made).copied()?;
                             Some(primer_plan::FollowRef::Made { element, position })
                         }
+                        PendingFollowRef::Presentation => Some(primer_plan::FollowRef::Presentation),
                     }
                 };
                 let Some(source) = resolve(follow.source) else {
@@ -8074,6 +8179,53 @@ impl<'p> Emit<'p> {
                 } else {
                     let triggers: Vec<(ObjectId, &str, u32)> = self.m().each(&motion.triggers).map(|(name, pos)| (ObjectId(0), name.as_str(), *pos)).collect();
                     self.b.motion_with_triggers(motion.component, motion.arm, &parts, motion.definition, &targets, &inputs, &triggers, motion.has_events);
+                }
+            }
+            for shared in self.m().each(shared_elements) {
+                let target = match shared.target {
+                    PendingSharedTarget::Made(made_idx) => {
+                        let Some(element) = elements.get(made_idx).copied() else {
+                            return Err(self.fault("a `shared-element=` naming an element not made in its component"));
+                        };
+                        SharedElementTarget::Element(element)
+                    }
+                    PendingSharedTarget::Use(arm) => SharedElementTarget::Use(arm),
+                };
+                let transferable = shared
+                    .meta
+                    .transferable
+                    .and_then(|checked| self.components.get(checked.0).copied().flatten());
+                match shared.key {
+                    PendingSharedKey::Static(key_str) => {
+                        let row = SharedElementRow {
+                            component: shared.component,
+                            target,
+                            key: SharedElementKey::Static(key_str),
+                            size_mode: shared.meta.size_mode,
+                            solid: shared.meta.solid,
+                            plain_corners: shared.meta.plain_corners,
+                            rest_pose: shared.meta.rest_pose,
+                            transferable,
+                        };
+                        if !self.b.shared_element_static(row) {
+                            return Err(self.fault("a static `shared-element=` on an unknown component"));
+                        }
+                    }
+                    PendingSharedKey::Bound(object) => {
+                        let row = SharedElementRow {
+                            component: shared.component,
+                            target,
+                            key: SharedElementKey::Binding(BindingId(0)),
+                            size_mode: shared.meta.size_mode,
+                            solid: shared.meta.solid,
+                            plain_corners: shared.meta.plain_corners,
+                            rest_pose: shared.meta.rest_pose,
+                            transferable,
+                        };
+                        if !self.b.shared_element_bound(shared.component, object, words::SHARED_ELEMENT, row) {
+                            return Err(self.fault("a dynamic `shared-element=` with no binding"));
+                        }
+                    }
                 }
             }
         }

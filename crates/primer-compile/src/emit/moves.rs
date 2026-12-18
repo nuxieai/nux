@@ -68,7 +68,164 @@ use crate::check::meter::Meter;
 use crate::checked::{AttributeDecl, AttributeFrom, Checked, ComponentId, Content, ElementDecl, ExprKind, Part, Presentation, Shown, UseDecl, ViewNode};
 use crate::words;
 
-/// Every component a `move` row presents, once each, in the order the rows
+/// Compiled per-element/per-use metadata emitted into [`primer_plan::SharedElementRow`]
+/// so `nux-scene-driver` can pair dynamic `shared-element=` keys at runtime
+/// using the exact same `rive_compiler_core::flight_rules`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SharedMeta {
+    pub(crate) size_mode: primer_plan::FlightSizeMode,
+    pub(crate) solid: bool,
+    pub(crate) plain_corners: Option<[f32; 4]>,
+    pub(crate) rest_pose: Option<[[f32; 2]; 3]>,
+    pub(crate) transferable: Option<ComponentId>,
+}
+
+/// Returns the static non-empty key string if `shared_element` is a literal
+/// string expression, or `None` if empty or dynamic.
+pub(crate) fn static_shared_key(shown: &Shown) -> Option<&str> {
+    match shown {
+        Shown::Fixed(expr) => match &expr.kind {
+            ExprKind::Text(s) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `shown` is a dynamic (non-literal) expression that requires a
+/// runtime `BindingRow`.
+pub(crate) fn is_dynamic_shared_key(shown: &Shown) -> bool {
+    !matches!(shown, Shown::Fixed(expr) if matches!(expr.kind, ExprKind::Text(_)))
+}
+
+/// Computes `SharedMeta` for a layout element declaring `shared-element=`.
+pub(crate) fn element_shared_meta(meter: &Meter, program: &Checked, element: &ElementDecl) -> SharedMeta {
+    let named = element_named(meter, program, element, "", None);
+    let size_mode = match SizeMode::of(named.size) {
+        SizeMode::Scale => primer_plan::FlightSizeMode::Scale,
+        SizeMode::LayOut => primer_plan::FlightSizeMode::Layout,
+    };
+    let solid = flight_rules::solid(&named.copy);
+    let plain_corners = flight_rules::outline(&named.outline());
+    let rest_pose = pose(meter, program, Thing::Element(element)).map(|[(tx, ty), (rx, ry), (sx, sy)]| {
+        [[tx as f32, ty as f32], [rx as f32, ry as f32], [sx as f32, sy as f32]]
+    });
+    SharedMeta {
+        size_mode,
+        solid,
+        plain_corners,
+        rest_pose,
+        transferable: None,
+    }
+}
+
+/// Computes `SharedMeta` for a component `use` declaring `shared-element=`.
+pub(crate) fn use_shared_meta(
+    meter: &Meter,
+    program: &Checked,
+    owner: ComponentId,
+    used: &UseDecl,
+    placed: bool,
+) -> SharedMeta {
+    let named = use_named(meter, program, owner, used, "", None, &|_, _| placed);
+    let size_mode = match SizeMode::of(named.size) {
+        SizeMode::Scale => primer_plan::FlightSizeMode::Scale,
+        SizeMode::LayOut => primer_plan::FlightSizeMode::Layout,
+    };
+    let solid = flight_rules::solid(&named.copy);
+    let plain_corners = flight_rules::outline(&named.outline());
+    let rest_pose = Some([[0.0, 0.0], [0.0, 0.0], [1.0, 1.0]]);
+    let transferable = program
+        .components
+        .get(used.component.0)
+        .filter(|decl| decl.transferable.is_some())
+        .map(|_| used.component);
+    SharedMeta {
+        size_mode,
+        solid,
+        plain_corners,
+        rest_pose,
+        transferable,
+    }
+}
+
+/// Whether `component` (or any component it transitively uses) declares any
+/// `shared-element=` (static or dynamic) or `animation-timeline="-primer-presentation"`.
+pub(crate) fn has_custom_motion(program: &Checked, component: ComponentId, meter: &Meter) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![component];
+    while let Some(comp) = stack.pop() { // unmetered: each component visited at most once, charged below
+        if !visited.insert(comp) {
+            continue;
+        }
+        meter.charge(1);
+        let Some(decl) = program.components.get(comp.0) else { continue };
+        if view_has_custom_motion(meter, &decl.view, &mut stack) {
+            return true;
+        }
+    }
+    false
+}
+
+fn view_has_custom_motion(meter: &Meter, nodes: &[ViewNode], stack: &mut Vec<ComponentId>) -> bool {
+    for node in meter.each(nodes) {
+        match node {
+            ViewNode::Element(el) => {
+                if el.shared_element.is_some() {
+                    return true;
+                }
+                if el.animation.as_ref().and_then(|a| a.follow.as_ref()).is_some_and(|f| f.axis == crate::checked::FollowAxis::Presentation) {
+                    return true;
+                }
+                if view_has_custom_motion(meter, &el.children, stack) {
+                    return true;
+                }
+            }
+            ViewNode::Use(used) => {
+                if used.shared_element.is_some() {
+                    return true;
+                }
+                stack.push(used.component);
+                if view_has_custom_motion(meter, &used.children, stack) {
+                    return true;
+                }
+            }
+            ViewNode::If { then, otherwise, .. } => {
+                if view_has_custom_motion(meter, core::slice::from_ref(then.as_ref()), stack) {
+                    return true;
+                }
+                if let Some(other) = otherwise
+                    && view_has_custom_motion(meter, core::slice::from_ref(other.as_ref()), stack)
+                {
+                    return true;
+                }
+            }
+            ViewNode::Match { cases, .. } => {
+                for case in meter.each(cases) {
+                    if view_has_custom_motion(meter, core::slice::from_ref(&case.shows), stack) {
+                        return true;
+                    }
+                }
+            }
+            ViewNode::For(rows) => {
+                if rows.inline {
+                    if view_has_custom_motion(meter, &rows.body, stack) {
+                        return true;
+                    }
+                } else {
+                    if rows.row.shared_element.is_some() {
+                        return true;
+                    }
+                    stack.push(rows.row.component);
+                }
+            }
+            ViewNode::Children { .. } => {}
+        }
+    }
+    false
+}
+
+/// Every component a `custom` row presents, once each, in the order the rows
 /// first name them, with its steps.
 pub(crate) struct Moves<'p> {
     pub(crate) upper: Vec<Upper<'p>>,
@@ -243,7 +400,7 @@ pub(crate) fn of_with<'p>(
         if !shown.contains(&route.component) { // unmetered: charged above
             shown.push(route.component);
         }
-        if route.presentation == Presentation::Move && !moved.contains(&route.component) { // unmetered: charged above
+        if route.presentation == Presentation::Custom && !moved.contains(&route.component) { // unmetered: charged above
             moved.push(route.component);
         }
     }
@@ -426,15 +583,15 @@ fn walk<'p>(
                 if element.run {
                     continue;
                 }
-                let id = element.id.as_ref().map(|id| id.text.as_str());
+                let id = element.shared_element.as_ref().and_then(static_shared_key);
                 if let Some(id) = id {
                     found.push(element_named(meter, program, element, id, parent));
                 }
                 walk(meter, program, owner, &element.children, id.or(parent), use_placed, found);
             }
             ViewNode::Use(used) => {
-                if let Some(id) = &used.id {
-                    found.push(use_named(meter, program, owner, used, &id.text, parent, use_placed));
+                if let Some(id) = used.shared_element.as_ref().and_then(static_shared_key) {
+                    found.push(use_named(meter, program, owner, used, id, parent, use_placed));
                 }
             }
             ViewNode::If { .. } | ViewNode::Match { .. } | ViewNode::For(_) | ViewNode::Children { .. } => {}
@@ -793,16 +950,16 @@ mod tests {
     use crate::check::meter::Meter;
 
     fn outline_for(badge_radius: &str, target_radius: &str, wrapped: bool, placed: bool) -> Option<[[f32; 4]; 2]> {
-        let use_line = if wrapped { "      Outer id=\"hero\" width=80 height=60" } else { "      Badge id=\"hero\" width=80 height=60" };
+        let use_line = if wrapped { "      Outer shared-element=\"hero\" width=80 height=60" } else { "      Badge shared-element=\"hero\" width=80 height=60" };
         let wrapper = if wrapped { "component Outer\n  view\n    Badge\n\n" } else { "" };
         let src = format!(
             "event client opened()\n\n\
              routes nav\n  first \"/first\"\n  second \"/second\"\n\n\
-             component Start\n  on opened\n    begin\n  action begin\n    nav = push(nav, path(\"first\"))\n  action go\n    nav = push(nav, path(\"second\"))\n  view\n    for e in stack(nav) key=e.id\n      if e.name == \"first\"\n        First(next=go)  presentation=\"cover\"\n      if e.name == \"second\"\n        Second  presentation=\"move\"\n\n\
+             component Start\n  on opened\n    begin\n  action begin\n    nav = push(nav, path(\"first\"))\n  action go\n    nav = push(nav, path(\"second\"))\n  view\n    for e in stack(nav) key=e.id\n      if e.name == \"first\"\n        First(next=go)  presentation=\"cover\"\n      if e.name == \"second\"\n        Second  presentation=\"custom\"\n\n\
              component Badge\n  view\n    box {badge_radius} background-color=\"#ff6600\"\n      text \"Pro\"\n\n\
              {wrapper}\
              component First\n  props\n    next: action\n  view\n    column width=\"100%\" height=\"100%\"\n{use_line}\n      button id=\"go\" press=next\n        text \"Open\"\n\n\
-             component Second\n  view\n    column width=\"100%\" height=\"100%\"\n      box id=\"hero\" width=240 height=140 {target_radius} background-color=\"#00cc66\"\n"
+             component Second\n  view\n    column width=\"100%\" height=\"100%\"\n      box shared-element=\"hero\" width=240 height=140 {target_radius} background-color=\"#00cc66\"\n"
         );
         let checked = crate::check_in(&[("main.pr", &src)], &[], &[], "main")
             .unwrap_or_else(|e| panic!("program failed to check: {e:#?}"));
@@ -843,9 +1000,9 @@ mod tests {
             "theme\n  {theme_def}\n\n\
              event client opened()\n\n\
              routes nav\n  first \"/first\"\n  second \"/second\"\n\n\
-             component Start\n  on opened\n    begin\n  action begin\n    nav = push(nav, path(\"first\"))\n  action go\n    nav = push(nav, path(\"second\"))\n  view\n    for e in stack(nav) key=e.id\n      if e.name == \"first\"\n        First(next=go)  presentation=\"cover\"\n      if e.name == \"second\"\n        Second  presentation=\"move\"\n\n\
-             component First\n  props\n    next: action\n  view\n    column width=\"100%\" height=\"100%\"\n      box id=\"sheet\" width=300 height=200 background-color={bg_attr}{clip_attr}{child}\n      button id=\"go\" press=next\n        text \"Open\"\n\n\
-             component Second\n  view\n    column width=\"100%\" height=\"100%\"\n      box id=\"sheet\" width=300 height=360 background-color={bg_attr}{clip_attr}{child}\n"
+             component Start\n  on opened\n    begin\n  action begin\n    nav = push(nav, path(\"first\"))\n  action go\n    nav = push(nav, path(\"second\"))\n  view\n    for e in stack(nav) key=e.id\n      if e.name == \"first\"\n        First(next=go)  presentation=\"cover\"\n      if e.name == \"second\"\n        Second  presentation=\"custom\"\n\n\
+             component First\n  props\n    next: action\n  view\n    column width=\"100%\" height=\"100%\"\n      box shared-element=\"sheet\" width=300 height=200 background-color={bg_attr}{clip_attr}{child}\n      button id=\"go\" press=next\n        text \"Open\"\n\n\
+             component Second\n  view\n    column width=\"100%\" height=\"100%\"\n      box shared-element=\"sheet\" width=300 height=360 background-color={bg_attr}{clip_attr}{child}\n"
         );
         let checked = crate::check_in(&[("main.pr", &src)], &[], &[], "main")
             .unwrap_or_else(|e| panic!("program failed to check: {e:#?}"));

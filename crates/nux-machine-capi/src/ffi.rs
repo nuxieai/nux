@@ -704,7 +704,7 @@ fn presentation(presentation: Presentation) -> u32 {
         Presentation::Cover => NUX_MACHINE_PRESENTATION_COVER,
         Presentation::Fade => NUX_MACHINE_PRESENTATION_FADE,
         Presentation::None => NUX_MACHINE_PRESENTATION_NONE,
-        Presentation::Move => NUX_MACHINE_PRESENTATION_MOVE,
+        Presentation::Custom => NUX_MACHINE_PRESENTATION_MOVE,
     }
 }
 
@@ -3769,18 +3769,16 @@ pub unsafe extern "C" fn nux_machine_scene_row_step(
                     read.entering_ms = halves.entering_ms;
                     read.exiting_ms = halves.exiting_ms;
                 }
-                session::RowStep::Move { other, name, length_ms } => {
+                session::RowStep::Move { other, length_ms } => {
                     read.style = NUX_MACHINE_ROW_STEP_MOVE;
                     read.other = other;
-                    read.name = NuxMachineStr::of(name);
                     read.length_ms = length_ms;
                 }
-                session::RowStep::FadeCarrying { halves, other, name } => {
+                session::RowStep::FadeCarrying { halves, other } => {
                     read.style = NUX_MACHINE_ROW_STEP_FADE;
                     read.entering_ms = halves.entering_ms;
                     read.exiting_ms = halves.exiting_ms;
                     read.other = other;
-                    read.name = NuxMachineStr::of(name);
                 }
             }
             // SAFETY: checked non-NULL and at least this struct's size; the

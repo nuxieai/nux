@@ -1455,9 +1455,14 @@ impl<'p> Emit<'p> {
             {
                 self.inherited_stack_binding(id, object, one.element.span, one.element.tag.text.as_str(), stack_prop, one.flow_top, cx);
             }
+            if let Some(shared) = &one.element.shared_element
+                && super::moves::is_dynamic_shared_key(shared)
+            {
+                self.shared_element_binding(id, object, shared, cx);
+            }
             if let Some(suppress_prop) = inherited.suppress_flight
-                && let Some(id_tok) = &one.element.id
-                && let Some(flight_key) = self.component_flight_key(checked, &id_tok.text)
+                && let Some(key_str) = one.element.shared_element.as_ref().and_then(super::moves::static_shared_key)
+                && let Some(flight_key) = self.component_flight_key(checked, key_str)
             {
                 self.inherited_flight_key_binding(id, object, one.element.span, suppress_prop, flight_key, cx);
             }
@@ -1470,6 +1475,11 @@ impl<'p> Emit<'p> {
                     self.placement_binding(id, object, attribute, value, cx);
                 }
             }
+            if let Some(shared) = &one.decl.shared_element
+                && super::moves::is_dynamic_shared_key(shared)
+            {
+                self.shared_element_binding(id, object, shared, cx);
+            }
             let hidden_via_prop = one.placed && self.inherited_props.get(one.decl.component.0).is_some_and(|p| p.hidden.is_some());
             let empty_placed = one.placed && program.components.get(one.decl.component.0).is_some_and(|c| c.view.is_empty());
             if !empty_placed
@@ -1480,8 +1490,8 @@ impl<'p> Emit<'p> {
             }
             if one.placed
                 && let Some(suppress_prop) = inherited.suppress_flight
-                && let Some(id_tok) = &one.decl.id
-                && let Some(flight_key) = self.component_flight_key(checked, &id_tok.text)
+                && let Some(key_str) = one.decl.shared_element.as_ref().and_then(super::moves::static_shared_key)
+                && let Some(flight_key) = self.component_flight_key(checked, key_str)
             {
                 self.inherited_flight_key_binding(id, object, one.decl.span, suppress_prop, flight_key, cx);
             }
@@ -2272,13 +2282,19 @@ impl<'p> Emit<'p> {
             .m()
             .each(&used.attributes)
             .any(|attribute| matches!(look::placement(self.m(), &program.tokens, attribute), Writer::Machine(_)));
+        let has_dynamic_shared = used
+            .shared_element
+            .as_ref()
+            .is_some_and(super::moves::is_dynamic_shared_key);
         let has_suppressed_flight = placed
             && self.inherited_props.get(walk.checked.0).is_some_and(|p| p.suppress_flight.is_some())
             && used
-                .id
+                .shared_element
                 .as_ref()
-                .is_some_and(|id_tok| self.component_flight_key(walk.checked, &id_tok.text).is_some());
+                .and_then(super::moves::static_shared_key)
+                .is_some_and(|key| self.component_flight_key(walk.checked, key).is_some());
         let worked = has_worked_placement
+            || has_dynamic_shared
             || has_suppressed_flight
             || (!empty_placed && !hidden_via_prop && heard.hiding_of(self.m(), used).is_some_and(|hidden| hidden.fixed().is_none()));
         let object = worked.then(|| {
@@ -2417,6 +2433,8 @@ impl<'p> Emit<'p> {
             || element.scene3d.as_deref().is_some_and(crate::checked::Scene3d::has_handlers)
             || element.app.as_deref().is_some_and(crate::checked::AppElementDecl::has_handlers)
             || element.id.is_some()
+            || element.shared_element.as_ref().is_some_and(super::moves::is_dynamic_shared_key)
+            || (comp_inherited.suppress_flight.is_some() && element.shared_element.is_some())
         {
             let name = element.scene_name();
             // The builder copies the name once.
@@ -3010,6 +3028,24 @@ impl<'p> Emit<'p> {
     /// Binding on an element or placed use whose screen-level `move` flight
     /// key (`key`) is suppressed to `0` when the component is placed inside
     /// another component (`prop == true`).
+    /// Emits a `BindingRow` evaluating a dynamic `shared-element=` expression
+    /// into a `string` value on `(id, object, words::SHARED_ELEMENT)`.
+    fn shared_element_binding(&mut self, id: ComponentId, object: ObjectId, shared: &'p crate::checked::Shown, cx: &Cx<'p>) {
+        let Some(expr) = (match shared {
+            crate::checked::Shown::Bound(expr) | crate::checked::Shown::Fixed(expr) => Some(expr),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.at = (cx.file, expr.span);
+        let mut code = Code::new(self.program, self.meter);
+        let body = self.expr(&mut code, cx, expr);
+        let done = self.finished(code, body, Leaves::Value(&Ty::Text));
+        self.names(&[words::SHARED_ELEMENT]);
+        let (strings, meter) = (&self.strings, self.meter);
+        self.b.bind(id, object, words::SHARED_ELEMENT, |e| done.replay(e, strings, meter));
+    }
+
     fn inherited_flight_key_binding(&mut self, id: ComponentId, object: ObjectId, span: Span, prop: u16, key: u32, cx: &Cx<'p>) {
         self.at = (cx.file, span);
         let mut code = Code::new(self.program, self.meter);

@@ -545,7 +545,7 @@ fn validate_supported_dom_subset(tables: &Tables, app_profile: bool) -> Result<(
         }
     }
 
-    if tables.stack_routes.iter().any(|route| route.moveend.is_some()) {
+    if tables.stack_routes.iter().any(|route| route.presentationend.is_some()) {
         return Err(WebDomError::Unsupported(
             "route moveend callbacks are not supported in AOT web DOM".to_owned(),
         ));
@@ -1067,7 +1067,7 @@ fn emit_route_tables(tables: &Tables, out: &mut String) {
         let swipe = match sr.swipe {
             Swipe::Unsaid => "null".to_owned(),
             Swipe::None => "\"none\"".to_owned(),
-            Swipe::Control(id) => js_string(tables.string(id).unwrap_or("")),
+            Swipe::Control { id, .. } => js_string(tables.string(id).unwrap_or("")),
         };
         let mut detents: Vec<String> = Vec::new();
         for did in sr.detents.iter() {

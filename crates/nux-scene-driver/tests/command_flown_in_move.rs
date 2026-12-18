@@ -32,7 +32,7 @@ use nux_scene_driver::{
     surface_end_flights_operations, surface_flight_boxes, surface_operations, surface_press_heard,
     surface_row_root, surface_sleep_operations, surface_step_flights_operations,
 };
-use primer_plan::{MoveSizeMode, SceneAsset};
+use primer_plan::{FlightSizeMode, SceneAsset};
 use nux::engine::{
     BoxId, EngineDriver, EngineDriverRound, EngineFile, EnginePlayer, EnginePointerEvent,
     EnginePressKind, EngineStepInput, EngineWriter, NodeFlags, NodeIdx, NodeKind,
@@ -77,9 +77,9 @@ component Start
       if e.name == "plans"
         Plans(next=to_checkout, elsewhere=to_home)  presentation="cover"
       if e.name == "checkout"
-        Checkout(back=back_out)  presentation="move"
+        Checkout(back=back_out)  presentation="custom"
       if e.name == "home"
-        Home(back=back_out)  presentation="move"
+        Home(back=back_out)  presentation="custom"
 
 component Progress
   view
@@ -92,9 +92,9 @@ component Plans
 
   view
     column width="100%" height="100%" padding=24 gap=12 background-color="#f4efe6"
-      Progress id="progress"
-      box id="card" height=80 margin-top=400 border-radius=16 background-color="#ff0000"
-      text "Choose a plan" id="title" font-size=20
+      Progress id="progress" shared-element="progress"
+      box id="card" shared-element="card" height=80 margin-top=400 border-radius=16 background-color="#ff0000"
+      text "Choose a plan" id="title" shared-element="title" font-size=20
       button id="continue" press=next
         text "Continue"
       button id="elsewhere" press=elsewhere
@@ -106,10 +106,10 @@ component Checkout
 
   view
     column width="100%" height="100%" padding=24 gap=12 background-color="#0000ff"
-      Progress id="progress"
-      box id="card" height=200 background-color="#00ff00"
-      text "Checkout" id="title" font-size=24
-      button id="back" press=back
+      Progress id="progress" shared-element="progress"
+      box id="card" shared-element="card" height=200 background-color="#00ff00"
+      text "Checkout" id="title" shared-element="title" font-size=24
+      button id="back" shared-element="back" press=back
         text "Back"
 
 component Home
@@ -146,7 +146,7 @@ component Start
       if e.name == "first"
         First(next=go)  presentation="cover"
       if e.name == "second"
-        Second(back=back_out)  presentation="move"
+        Second(back=back_out)  presentation="custom"
 
 component Badge
   view
@@ -159,7 +159,7 @@ component First
 
   view
     column width="100%" height="100%" padding=24 gap=16 background-color="#f0f0f0"
-      Badge id="hero" width=80 height=60
+      Badge id="hero" shared-element="hero" width=80 height=60
       button id="go" press=next
         text "Open"
 
@@ -169,8 +169,8 @@ component Second
 
   view
     column width="100%" height="100%" padding=24 gap=16 background-color="#222244"
-      box id="hero" width=240 height=140 background-color="#00cc66"
-      button id="back" press=back
+      box id="hero" shared-element="hero" width=240 height=140 background-color="#00cc66"
+      button id="back" shared-element="back" press=back
         text "Back"
 "##;
 
@@ -202,14 +202,14 @@ component Start
       if e.name == "home"
         Home(next=to_detail, alone=to_card)  presentation="cover"
       if e.name == "detail"
-        Detail(back=back_out)  presentation="move"
+        Detail(back=back_out)  presentation="custom"
       if e.name == "card"
-        Card  presentation="move"
+        Card  presentation="custom"
 
 component Card
   view
     box width="100%" height="100%" background-color="#0000ff"
-      box id="badge" width=40 height=40 background-color="#ff00ff"
+      box id="badge" shared-element="badge" width=40 height=40 background-color="#ff00ff"
 
 component Home
   props
@@ -218,9 +218,9 @@ component Home
 
   view
     column id="page" width="100%" height="100%" padding=24 gap=12 background-color="#888888"
-      box id="hero" height=80 background-color="#ff0000"
+      box id="hero" shared-element="hero" height=80 background-color="#ff0000"
       Card id="placed" width=200 height=120
-      box id="badge" width=40 height=40 background-color="#ffff00"
+      box id="badge" shared-element="badge" width=40 height=40 background-color="#ffff00"
       button id="continue" press=next
         text "Continue"
       button id="alone" press=alone
@@ -232,8 +232,8 @@ component Detail
 
   view
     column width="100%" height="100%" padding=24 gap=12 background-color="#00ffff"
-      box id="hero" height=200 background-color="#00ff00"
-      button id="back" press=back
+      box id="hero" shared-element="hero" height=200 background-color="#00ff00"
+      button id="back" shared-element="back" press=back
         text "Back"
 "##;
 
@@ -650,8 +650,8 @@ fn command_made_move_screens_fly_card_and_placed_use_with_scene_file_parity() {
         cmd_scene
             .addresses
             .component(checkout)
-            .is_some_and(|c| c.hosts().is_empty() && c.step_over(plans).is_some()),
-        "Checkout keeps step-only MoveStep over Plans with zero hosts"
+            .is_some_and(|c| c.hosts().is_empty() && c.timing().is_some()),
+        "Checkout keeps presentation timing with zero hosts"
     );
     assert!(
         t.arms
@@ -666,11 +666,13 @@ fn command_made_move_screens_fly_card_and_placed_use_with_scene_file_parity() {
     surface.tap_named("continue");
     let cmd_checkout_keys = surface.awake_flight_keys();
 
-    // Every flying element on both command-made screens carries its exact flightKey
-    // (Plans: 1=progress, 2=card, 3=title; Checkout also pairs `back` with itself
-    // on `Checkout>Checkout`, so 1..=4).
-    assert_eq!(cmd_plans_keys, vec![1, 2, 3], "command-made Plans flight keys");
-    assert_eq!(cmd_checkout_keys, vec![1, 2, 3, 4], "command-made Checkout flight keys");
+    let hash = primer_plan::property::flight_key_hash;
+    let mut expected_plans = vec![hash("progress"), hash("card"), hash("title")];
+    expected_plans.sort_unstable();
+    let mut expected_checkout = vec![hash("progress"), hash("card"), hash("title"), hash("back")];
+    expected_checkout.sort_unstable();
+    assert_eq!(cmd_plans_keys, expected_plans, "command-made Plans flight keys");
+    assert_eq!(cmd_checkout_keys, expected_checkout, "command-made Checkout flight keys");
 }
 
 #[test]
@@ -688,8 +690,8 @@ fn command_made_placed_use_flies_into_box_with_scene_file_parity() {
         cmd_scene
             .addresses
             .component(second)
-            .is_some_and(|c| c.hosts().is_empty() && c.step_over(first).is_some()),
-        "Second keeps step-only MoveStep over First"
+            .is_some_and(|c| c.hosts().is_empty() && c.timing().is_some()),
+        "Second keeps presentation timing"
     );
     assert!(
         t.arms
@@ -700,10 +702,13 @@ fn command_made_placed_use_flies_into_box_with_scene_file_parity() {
         "Badge arm is placed"
     );
 
+    let hash = primer_plan::property::flight_key_hash;
     let mut surface = EmptyMoveSurface::open(cmd_plan, cmd_scene);
-    assert_eq!(surface.awake_flight_keys(), vec![1], "First carries flightKey=1 on placed Badge root via site_constants");
+    assert_eq!(surface.awake_flight_keys(), vec![hash("hero")], "First carries hashed flightKey on placed Badge root via site_constants");
     surface.tap_named("go");
-    assert_eq!(surface.awake_flight_keys(), vec![1, 2], "Second carries flightKey=1 on hero and 2 on self-paired back");
+    let mut expected_second = vec![hash("hero"), hash("back")];
+    expected_second.sort_unstable();
+    assert_eq!(surface.awake_flight_keys(), expected_second, "Second carries hashed flightKeys on hero and back");
 }
 
 #[test]
@@ -715,11 +720,6 @@ fn command_made_embedded_move_component_keeps_flight_keys_isolated() {
     let detail = component_named(&plan, "Detail");
     let card = component_named(&plan, "Card");
 
-    // Stage 5 Cut 7 + Stage 8b-1: Home, Detail, and Card are ALL wholly
-    // command-made with zero hosts and zero `.riv` bytes; Card clears its
-    // screen-level flightKey=1 when placed inside Home via its synthetic
-    // `inherited flight key` binding, and keeps flightKey=1 when presented as a
-    // standalone `move` route root.
     for (name, comp) in [("Home", home), ("Detail", detail), ("Card", card)] {
         assert!(
             plan.tables()
@@ -730,28 +730,33 @@ fn command_made_embedded_move_component_keeps_flight_keys_isolated() {
         );
     }
     assert!(scene.addresses.component(home).is_none(), "Home emits zero HostAddress rows");
-    assert!(scene.addresses.component(detail).is_some_and(|c| c.hosts().is_empty() && c.step_over(home).is_some()));
-    assert!(scene.addresses.component(card).is_some_and(|c| c.hosts().is_empty() && c.step_over(home).is_some()));
+    assert!(scene.addresses.component(detail).is_some_and(|c| c.hosts().is_empty() && c.timing().is_some()));
+    assert!(scene.addresses.component(card).is_some_and(|c| c.hosts().is_empty() && c.timing().is_some()));
 
+    let hash = primer_plan::property::flight_key_hash;
+    let mut expected_home = vec![hash("hero"), hash("badge")];
+    expected_home.sort_unstable();
+    let mut expected_detail = vec![hash("hero"), hash("back")];
+    expected_detail.sort_unstable();
     let mut surface = EmptyMoveSurface::open(plan.clone(), scene.clone());
     assert_eq!(
         surface.awake_flight_keys(),
-        vec![1, 2],
-        "Home carries only its own keys [1, 2]; placed Card's internal badge flightKey is suppressed to 0"
+        expected_home,
+        "Home carries only its own keys; placed Card's internal badge flightKey is suppressed to 0"
     );
     surface.tap_named("continue");
     assert_eq!(
         surface.awake_flight_keys(),
-        vec![1, 2],
-        "command-made Detail carries flightKey=1 on hero and 2 on self-paired back"
+        expected_detail,
+        "command-made Detail carries hashed flightKeys on hero and back"
     );
 
     let mut surface_card = EmptyMoveSurface::open(plan, scene);
     surface_card.tap_named("alone");
     assert_eq!(
         surface_card.awake_flight_keys(),
-        vec![1],
-        "presented Card route root keeps flightKey=1 on its magenta badge"
+        vec![hash("badge")],
+        "presented Card route root keeps hashed flightKey on its magenta badge"
     );
 }
 
@@ -767,8 +772,8 @@ fn placed_rounded_component_use_eases_corners_without_snapping_to_zero() {
             "    box border-radius=16 background-color=\"#ff6600\"",
         )
         .replace(
-            "      box id=\"hero\" width=240 height=140 background-color=\"#00cc66\"",
-            "      box id=\"hero\" width=240 height=140 border-radius=8 background-color=\"#00cc66\"",
+            "      box id=\"hero\" shared-element=\"hero\" width=240 height=140 background-color=\"#00cc66\"",
+            "      box id=\"hero\" shared-element=\"hero\" width=240 height=140 border-radius=8 background-color=\"#00cc66\"",
         );
     let files = [("main.pr", rounded_source.as_str())];
 
@@ -793,8 +798,9 @@ fn placed_rounded_component_use_eases_corners_without_snapping_to_zero() {
         "Badge arm is placed on empty surface"
     );
 
+    let hash = primer_plan::property::flight_key_hash;
     let mut surface = EmptyMoveSurface::open(empty_plan, empty_scene);
-    assert_eq!(surface.awake_flight_keys(), vec![1]);
+    assert_eq!(surface.awake_flight_keys(), vec![hash("hero")]);
     let [placed_orange] = &of_color(&surface.fills(), HERO_ORANGE)[..] else {
         panic!("expected single orange placed Badge fill on empty surface");
     };
@@ -805,7 +811,9 @@ fn placed_rounded_component_use_eases_corners_without_snapping_to_zero() {
     );
 
     surface.tap_named("go");
-    assert_eq!(surface.awake_flight_keys(), vec![1, 2]);
+    let mut expected_second = vec![hash("hero"), hash("back")];
+    expected_second.sort_unstable();
+    assert_eq!(surface.awake_flight_keys(), expected_second);
     let [target_green] = &of_color(&surface.fills(), HERO_TEAL)[..] else {
         panic!("expected single green target hero fill on empty surface");
     };
@@ -852,7 +860,7 @@ fn placed_rounded_component_use_eases_corners_without_snapping_to_zero() {
         SurfaceFlightCopy {
             record_id: 200_001,
             key: 1,
-            size_mode: MoveSizeMode::Layout,
+            size_mode: FlightSizeMode::Layout,
             element_id: first_hero_id,
             from_id: first_hero_id,
             to_id: second_hero_id,
@@ -867,7 +875,7 @@ fn placed_rounded_component_use_eases_corners_without_snapping_to_zero() {
         SurfaceFlightCopy {
             record_id: 200_002,
             key: 2,
-            size_mode: MoveSizeMode::Layout,
+            size_mode: FlightSizeMode::Layout,
             element_id: second_hero_id,
             from_id: first_hero_id,
             to_id: second_hero_id,
@@ -922,7 +930,7 @@ fn placed_rounded_component_use_eases_corners_without_snapping_to_zero() {
         SurfaceFlightCopy {
             record_id: 200_003,
             key: 3,
-            size_mode: MoveSizeMode::Layout,
+            size_mode: FlightSizeMode::Layout,
             element_id: first_hero_id,
             from_id: second_hero_id,
             to_id: first_hero_id,
@@ -937,7 +945,7 @@ fn placed_rounded_component_use_eases_corners_without_snapping_to_zero() {
         SurfaceFlightCopy {
             record_id: 200_004,
             key: 4,
-            size_mode: MoveSizeMode::Layout,
+            size_mode: FlightSizeMode::Layout,
             element_id: second_hero_id,
             from_id: second_hero_id,
             to_id: first_hero_id,

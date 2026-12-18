@@ -120,7 +120,7 @@ fn presented_as(presentation: Presentation) -> &'static str {
         Presentation::Cover => "cover",
         Presentation::Fade => "fade",
         Presentation::None => "none",
-        Presentation::Move => "move",
+        Presentation::Custom => "custom",
     }
 }
 

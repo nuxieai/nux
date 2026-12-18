@@ -1784,8 +1784,8 @@ component Detail
     let home_comp = common::component_by_name(&plan, "Home");
     let detail_comp = common::component_by_name(&plan, "Detail");
     assert!(
-        plan.transition(detail_comp).and_then(|c| c.fade()).is_some_and(|f| f.entering_ms > 0 && f.exiting_ms > 0),
-        "zero-.riv fade build must preserve FadeHalves in plan.transitions"
+        plan.transition(detail_comp).is_some_and(|c| c.timing.enter.duration_ms > 0 && c.timing.exit.duration_ms > 0),
+        "zero-.riv fade build must preserve PresentationTiming in plan.transitions"
     );
 
     let mut factory = PersistentFactory::new(RecordingFactory::new());
@@ -1872,14 +1872,14 @@ component App
       if e.name == "home"
         Home(go=open_detail) presentation="cover"
       if e.name == "detail"
-        Detail presentation="move"
+        Detail presentation="custom"
 
 component Home
   props
     go: action
   view
     column width=390 height=844 padding=20 gap=16 background-color="#ffffff"
-      box id="hero" width=64 height=64 background-color="#ff6600"
+      box id="hero" shared-element="hero" width=64 height=64 background-color="#ff6600"
       button id="go_btn" width=120 height=44 press=go background-color="#2563eb"
         text "Go" color="#ffffff"
 
@@ -1887,7 +1887,7 @@ component Detail
   state alpha = 0.5
   view
     column width=390 height=844 padding=20 gap=16 opacity=alpha background-color="#111827"
-      box id="hero" width=320 height=320 background-color="#00cc66"
+      box id="hero" shared-element="hero" width=320 height=320 background-color="#00cc66"
 "##;
     let files = [("main.pr", SRC)];
     let (plan, _names, scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER)
@@ -1978,7 +1978,7 @@ component Detail
         nux_scene_driver::SurfaceFlightCopy {
             record_id: 100_001,
             key: 1,
-            size_mode: primer_plan::MoveSizeMode::Layout,
+            size_mode: primer_plan::FlightSizeMode::Layout,
             element_id: home_hero_id,
             from_id: home_hero_id,
             to_id: detail_hero_id,
@@ -1993,7 +1993,7 @@ component Detail
         nux_scene_driver::SurfaceFlightCopy {
             record_id: 100_002,
             key: 2,
-            size_mode: primer_plan::MoveSizeMode::Layout,
+            size_mode: primer_plan::FlightSizeMode::Layout,
             element_id: detail_hero_id,
             from_id: home_hero_id,
             to_id: detail_hero_id,

@@ -59,8 +59,10 @@ pub struct StackRouteDecl {
     pub presentation_at: Option<Span>,
     pub detents: Vec<Detent>,
     pub swipe: SwipeDecl,
-    /// Optional 0-arg root action run when a `presentation="move"` route finishes landing (`moveend=`).
-    pub moveend: Option<usize>,
+    /// Optional 0-arg root action run when a `presentation="custom"` or `presentation="fade"` route finishes landing (`presentationend=`).
+    pub presentationend: Option<usize>,
+    /// Optional explicit enter/exit timing for `presentation="custom"` or `presentation="fade"` (`presentation-timing=`).
+    pub timing: Option<primer_plan::PresentationTiming>,
     /// What the row gives each prop of the component, in the props' order.
     pub fills: Vec<Fill>,
     /// Which surface renders this route (`default` or `web`).
@@ -86,12 +88,12 @@ pub enum Detent {
 }
 
 /// What a swipe on a row of the stack does: a swipe down on a sheet's
-/// row, an edge swipe on a push's.
+/// row, an edge swipe on a push's, or an interactive gesture on `custom`/`fade`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SwipeDecl {
     Unsaid,
     None,
-    Control(String),
+    Control { id: String, mode: primer_plan::SwipeMode },
 }
 
 /// How a route is presented.
@@ -102,7 +104,7 @@ pub enum Presentation {
     Cover,
     Fade,
     None,
-    Move,
+    Custom,
 }
 
 impl Presentation {
@@ -115,7 +117,7 @@ impl Presentation {
             Presentation::Cover => primer_plan::Presentation::Cover,
             Presentation::Fade => primer_plan::Presentation::Fade,
             Presentation::None => primer_plan::Presentation::None,
-            Presentation::Move => primer_plan::Presentation::Move,
+            Presentation::Custom => primer_plan::Presentation::Custom,
         }
     }
 }

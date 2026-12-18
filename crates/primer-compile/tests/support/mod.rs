@@ -917,6 +917,7 @@ impl Walk<'_> {
             name,
             component: presented,
             id,
+            shared_element,
             fills,
             attributes,
             scheme: _,
@@ -926,6 +927,9 @@ impl Walk<'_> {
             slot_target: _,
             placement_carrier: _,
         } = used;
+        if let Some(shared) = shared_element {
+            self.shown(at, shared);
+        }
         let at = match id {
             Some(id) => format!("{at} {} {:?}", name.text, id.text),
             None => format!("{at} {}", name.text),
@@ -947,7 +951,10 @@ impl Walk<'_> {
     }
 
     fn element(&mut self, at: &str, component: &ComponentDecl, element: &ElementDecl) {
-        let ElementDecl { span: _, tag, id, content, attributes, class: _, disabled, press, swiperight, swipeleft, swipeup: _, swipedown: _, scroll_axis: _, input, toggle: _, slider: _, select: _, option: _, progress: _, appearance: _, scheme: _, picture: _, picture_placeholder: _, picture_choices: _, runtime_picture, video: _, canvas, symbol: _, svg: _, face: _, face_from: _, animation: _, enter_animation: _, exit_animation: _, animationend, animationcue, transitionend: _, scroll_timeline: _, drag_timeline: _, part: _, roles: _, run: _, joins: _, exit_joins: _, children, tags: _, shader: _, shader_effects: _, shader_paint: _, model3d: _, scene3d, app: _ } = element;
+        let ElementDecl { span: _, tag, id, shared_element, content, attributes, class: _, disabled, press, swiperight, swipeleft, swipeup: _, swipedown: _, scroll_axis: _, input, toggle: _, slider: _, select: _, option: _, progress: _, appearance: _, scheme: _, picture: _, picture_placeholder: _, picture_choices: _, runtime_picture, video: _, canvas, symbol: _, svg: _, face: _, face_from: _, animation: _, enter_animation: _, exit_animation: _, animationend, animationcue, transitionend: _, scroll_timeline: _, drag_timeline: _, part: _, roles: _, run: _, joins: _, exit_joins: _, children, tags: _, shader: _, shader_effects: _, shader_paint: _, model3d: _, scene3d, app: _ } = element;
+        if let Some(shared) = shared_element {
+            self.shown(at, shared);
+        }
         let at = match id {
             Some(id) => format!("{at} {} {:?}", tag.text, id.text),
             None => format!("{at} {}", tag.text),
@@ -1063,7 +1070,7 @@ impl Walk<'_> {
                     self.found.push(format!("{at}: a gradient its reader does not read: {texts:?}"));
                 }
             }
-            Shown::Shadow(texts) => {
+            Shown::Shadow(texts) | Shown::InsetShadow(texts) => {
                 let sides = [texts.light.as_str(), texts.dark.as_deref().unwrap_or(&texts.light)];
                 if sides.iter().any(|text| primer_plan::property::shadow::part(text, primer_plan::property::ShadowPart::Color).is_none()) {
                     self.found.push(format!("{at}: a shadow its reader does not read: {texts:?}"));
@@ -1310,6 +1317,11 @@ impl Walk<'_> {
                 }
             }
             Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_) | Call::Env(_) => {}
+            Call::BuiltinLength(of) | Call::BuiltinAbs(of) => self.expr(at, of),
+            Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
+                self.expr(at, list);
+                self.expr(at, body);
+            }
             Call::Router(router) => match router {
                 RouterCall::New => {}
                 RouterCall::Top { router } | RouterCall::Depth { router } => self.expr(at, router),
@@ -1464,7 +1476,11 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
                     left.extend(arguments.iter().map(|argument| &argument.value));
                 }
                 Call::Shape { shape: _, fields } => left.extend(fields),
-                Call::Valid { shape: _, of } | Call::Problem { shape: _, field: _, of } => left.push(of),
+                Call::Valid { shape: _, of } | Call::Problem { shape: _, field: _, of } | Call::BuiltinLength(of) | Call::BuiltinAbs(of) => left.push(of),
+                Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
+                    left.push(list);
+                    left.push(body);
+                }
                 Call::Router(RouterCall::Path { values, .. }) => left.extend(values),
                 // A router is a value handed on: a call on one reads what
                 // its router and its location read.
@@ -1779,6 +1795,10 @@ impl Shower<'_> {
             ExprKind::Call(Call::ReadFailure(read)) => format!("failure(read:{})", self.component.reads[*read].name.text),
             ExprKind::Call(Call::Current(read)) => format!("current(read:{})", self.component.reads[*read].name.text),
             ExprKind::Call(Call::Env(field)) => format!("env({field:?})"),
+            ExprKind::Call(Call::BuiltinLength(of)) => format!("length({})", self.expr(of)),
+            ExprKind::Call(Call::BuiltinAbs(of)) => format!("abs({})", self.expr(of)),
+            ExprKind::Call(Call::BuiltinMap { list, body, .. }) => format!("map({}, {})", self.expr(list), self.expr(body)),
+            ExprKind::Call(Call::BuiltinFilter { list, body, .. }) => format!("filter({}, {})", self.expr(list), self.expr(body)),
             ExprKind::Call(Call::Since(of)) => format!("since({})", self.expr(of)),
             ExprKind::Call(Call::Valid { of, .. }) => format!("valid({})", self.expr(of)),
             ExprKind::Call(Call::Problem { of, .. }) => format!("problem({})", self.expr(of)),

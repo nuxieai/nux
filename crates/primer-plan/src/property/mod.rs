@@ -113,6 +113,24 @@ pub enum ValueKind {
     /// A `video`'s playback rate in `0.25..=4.0`: values outside are clamped
     /// into `[0.25, 4.0]`.
     PlaybackRate,
+    /// A `shared-element=` text key hashed to a deterministic non-zero `u32`
+    /// `LayoutCssStyle::flightKey` (`0` for empty string `""`).
+    FlightKey,
+}
+
+/// Deterministic FNV-1a 32-bit hash of a `shared-element=` key into a `u32`
+/// `LayoutCssStyle::flightKey` (`0` for empty string `""`, guaranteed nonzero
+/// otherwise).
+pub fn flight_key_hash(text: &str) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut hash: u32 = 2166136261;
+    for byte in text.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16777619);
+    }
+    if hash == 0 { 1 } else { hash }
 }
 
 /// Which part of a length a property reads, and whether it is at least 0.
@@ -260,6 +278,7 @@ impl ValueKind {
             }
             (ValueKind::Shadow(part), Value::Text(text)) => shadow::part(text, part),
             (ValueKind::Filter(part), Value::Text(text)) => filter::part(text, part),
+            (ValueKind::FlightKey, Value::Text(text)) => Some(Written::Unsigned(flight_key_hash(text))),
             _ => None,
         }
     }

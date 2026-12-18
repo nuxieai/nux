@@ -294,6 +294,7 @@ fn lower_for(
         },
         component: ComponentId(synth_index),
         id: None,
+        shared_element: None,
         fills: cap.fills,
         attributes: Vec::new(),
         scheme: None,
@@ -688,6 +689,7 @@ fn wrap_transferable_nodes(
                     name: Name { span, text: ctx_name },
                     component: ctx_id,
                     id: None,
+                    shared_element: None,
                     fills: Vec::new(),
                     attributes: Vec::new(),
                     scheme: None,
@@ -1023,6 +1025,11 @@ fn charge_element_clone(meter: &Meter, root: &ElementDecl) -> bool {
         }
         if let Some(disabled) = &el.disabled
             && !charge_shown_clone(meter, disabled)
+        {
+            return false;
+        }
+        if let Some(shared) = &el.shared_element
+            && !charge_shown_clone(meter, shared)
         {
             return false;
         }
@@ -1759,6 +1766,7 @@ fn replace_children_with_use(
                     },
                     component: fill_id,
                     id: None,
+                    shared_element: None,
                     fills: forward_fills.to_vec(),
                     attributes: Vec::new(),
                     scheme: None,
@@ -2066,6 +2074,9 @@ impl<'a> Capture<'a> {
         if let Some(disabled) = &mut el.disabled {
             self.rewrite_shown(disabled);
         }
+        if let Some(shared) = &mut el.shared_element {
+            self.rewrite_shown(shared);
+        }
         for press in [&mut el.press, &mut el.swiperight, &mut el.swipeleft, &mut el.swipeup, &mut el.swipedown, &mut el.animationend, &mut el.animationcue, &mut el.transitionend] {
             if let Some(press) = press {
                 self.rewrite_press(press);
@@ -2287,6 +2298,9 @@ impl<'a> Capture<'a> {
         }
         for attr in self.meter.each(used.attributes.iter_mut()) {
             self.rewrite_attribute(attr);
+        }
+        if let Some(shared) = &mut used.shared_element {
+            self.rewrite_shown(shared);
         }
         self.rewrite_nodes(&mut used.children, matched_exprs);
     }

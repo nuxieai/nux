@@ -1,1 +1,1 @@
-383	detent-on-a-move-row	main	iOS, Android	The welcome page moves into place at half the screen's height, written `detent="medium"` on its `move` row as a sheet rests at a height.	refused	detent.place	152:49	152:55
+383	detent-on-a-move-row	main	iOS, Android	The welcome page moves into place at half the screen's height, written `detent="medium"` on its `move` row as a sheet rests at a height.	refused	detent.place	152:51	152:57

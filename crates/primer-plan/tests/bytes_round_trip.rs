@@ -410,7 +410,15 @@ fn every_case() -> Tables {
     t.stack_routes = [
         (Swipe::Unsaid, None, vec![], RouteSurface::Default),
         (Swipe::None, Some(StackRouteId(0)), vec![0], RouteSurface::Default),
-        (Swipe::Control(StrId(2)), None, vec![], RouteSurface::Web),
+        (
+            Swipe::Control {
+                id: StrId(2),
+                mode: primer_plan::SwipeMode::EdgeLeft,
+            },
+            None,
+            vec![],
+            RouteSurface::Web,
+        ),
     ]
     .into_iter()
     .map(|(swipe, parent, fills, surface)| StackRouteRow {
@@ -424,7 +432,20 @@ fn every_case() -> Tables {
             props: Rows::new(0, 2),
             parent,
             fills,
-            moveend: parent.map(|_| ActionId(0)),
+            presentationend: parent.map(|_| ActionId(0)),
+            timing: parent.map(|_| primer_plan::PresentationTiming {
+                enter: primer_plan::TimingHalf {
+                    duration_ms: 380,
+                    curve: primer_plan::TimingCurve::SpringBounce {
+                        duration_ms: 380,
+                        bounce: 0.25,
+                    },
+                },
+                exit: primer_plan::TimingHalf {
+                    duration_ms: 260,
+                    curve: primer_plan::TimingCurve::CubicBezier([0.4, 0.0, 1.0, 1.0]),
+                },
+            }),
             surface,
         })
         .collect();
@@ -576,32 +597,43 @@ fn every_case() -> Tables {
     ];
     t.transitions = vec![primer_plan::ComponentTransition {
         component: ComponentId(1),
-        fade: Some(primer_plan::FadeHalves { entering_ms: 250, exiting_ms: 200 }),
-        steps: vec![primer_plan::MoveStep {
-            beneath: ComponentId(0),
-            number: 2.0,
-            forward: "move_0_to_1".to_owned(),
-            back: "move_1_to_0".to_owned(),
-            length_ms: 300,
-            carried: vec![primer_plan::CarriedPair { beneath: RegionId(0), upper: RegionId(1) }],
-            pairs: vec![
-                primer_plan::MovePair {
-                    id: "hero".to_owned(),
-                    lower: primer_plan::MoveSizeMode::Scale,
-                    upper: primer_plan::MoveSizeMode::Layout,
-                    holds: true,
-                    outline: Some([[4.0, 4.0, 4.0, 4.0], [16.0, 16.0, 16.0, 16.0]]),
+        timing: primer_plan::PresentationTiming {
+            enter: primer_plan::TimingHalf {
+                duration_ms: 320,
+                curve: primer_plan::TimingCurve::SpringPhysics {
+                    stiffness: 300.0,
+                    damping: 28.0,
+                    mass: 1.0,
                 },
-                primer_plan::MovePair {
-                    id: "badge".to_owned(),
-                    lower: primer_plan::MoveSizeMode::Layout,
-                    upper: primer_plan::MoveSizeMode::Scale,
-                    holds: false,
-                    outline: None,
-                },
-            ],
-        }],
+            },
+            exit: primer_plan::TimingHalf {
+                duration_ms: 200,
+                curve: primer_plan::TimingCurve::CubicBezier([0.4, 0.0, 0.2, 1.0]),
+            },
+        },
     }];
+    t.shared_elements = vec![
+        primer_plan::SharedElementRow {
+            component: ComponentId(0),
+            target: primer_plan::SharedElementTarget::Element(ElementId(0)),
+            key: primer_plan::SharedElementKey::Static(StrId(0)),
+            size_mode: primer_plan::FlightSizeMode::Layout,
+            solid: true,
+            plain_corners: Some([4.0, 4.0, 4.0, 4.0]),
+            rest_pose: Some([[0.0, 0.0], [0.0, 0.0], [1.0, 1.0]]),
+            transferable: None,
+        },
+        primer_plan::SharedElementRow {
+            component: ComponentId(1),
+            target: primer_plan::SharedElementTarget::Use(primer_plan::ArmId(1)),
+            key: primer_plan::SharedElementKey::Binding(primer_plan::BindingId(0)),
+            size_mode: primer_plan::FlightSizeMode::Scale,
+            solid: false,
+            plain_corners: None,
+            rest_pose: None,
+            transferable: Some(ComponentId(0)),
+        },
+    ];
     t.strings.extend(["", "héllo", "a line\nand a \"quote\"", "🙂"].map(str::to_owned));
     t.code = every_instruction();
     t.data = vec![
@@ -1008,7 +1040,7 @@ fn the_smallest_plan_is_written_as_the_form_says() {
     expected.extend_from_slice(&1u32.to_le_bytes()); // version
     expected.push(0); // needs_server
     expected.push(1); // kind: an Experience plan
-    // 69 empty tables, with the router's mark after the 46th and the goal's
+    // 70 empty tables, with the router's mark after the 46th and the goal's
     // mark after the 58th (`entry_wait_reads`).
     for _ in 0..46 {
         expected.extend_from_slice(&0u32.to_le_bytes());
@@ -1018,7 +1050,7 @@ fn the_smallest_plan_is_written_as_the_form_says() {
         expected.extend_from_slice(&0u32.to_le_bytes());
     }
     expected.push(0); // no goal
-    for _ in 0..11 {
+    for _ in 0..12 {
         expected.extend_from_slice(&0u32.to_le_bytes());
     }
     // The string pool: "app" and "smallest".
