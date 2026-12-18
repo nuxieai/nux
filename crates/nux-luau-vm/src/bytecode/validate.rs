@@ -51,9 +51,10 @@ pub struct BytecodeModuleSummary {
     /// True iff any prototype reads a Scene3D-exclusive global (`Quat` or
     /// `Mesh3D`) via `GETIMPORT` or `GETGLOBAL`.
     pub references_scene3d_globals: bool,
-    /// True iff any table template constant uses a `CONSTANT_IMPORT` key whose
-    /// validity (`nil` rejection) depends on the runtime environment.
-    pub has_import_table_keys: bool,
+    /// True iff any table template key or typed instruction operand reads a
+    /// `CONSTANT_IMPORT` whose type/non-nil validity depends on the runtime
+    /// environment (e.g. `math.pi` in `ADDK`).
+    pub has_env_dependent_constants: bool,
     /// Conservative upper bound in bytes on the VM heap memory required by
     /// `Vm::load` for this chunk.
     pub estimated_load_heap_bytes: usize,
@@ -218,7 +219,7 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
     let (mut proto_pure_closure, _proto_pure_bytes) =
         budget.reserve_vec::<bool>(proto_count, "proto summary table")?;
     let mut references_scene3d_globals = false;
-    let mut has_import_table_keys = false;
+    let mut has_env_dependent_constants = false;
     for proto_index in 0..proto_count {
         let info = validate_proto(
             &mut cursor,
@@ -233,7 +234,7 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
         proto_nups.push(info.nups);
         proto_pure_closure.push(info.returns_pure_closure);
         references_scene3d_globals |= info.references_scene3d_globals;
-        has_import_table_keys |= info.has_import_table_keys;
+        has_env_dependent_constants |= info.has_env_dependent_constants;
         estimated_load_heap_bytes =
             estimated_load_heap_bytes.saturating_add(info.estimated_load_heap_bytes);
     }
@@ -259,7 +260,7 @@ pub(crate) fn validate_bytecode_summary_with_scratch_limit(
     Ok(BytecodeModuleSummary {
         main_returns_pure_closure: proto_pure_closure.get(main_id).copied().unwrap_or(false),
         references_scene3d_globals,
-        has_import_table_keys,
+        has_env_dependent_constants,
         estimated_load_heap_bytes,
     })
 }
@@ -268,7 +269,7 @@ struct ValidatedProtoInfo {
     nups: u8,
     returns_pure_closure: bool,
     references_scene3d_globals: bool,
-    has_import_table_keys: bool,
+    has_env_dependent_constants: bool,
     estimated_load_heap_bytes: usize,
 }
 
@@ -342,7 +343,7 @@ fn validate_proto(
     let size_k = cursor.read_count("constant count", 1)?;
     let (mut constants, constants_bytes) =
         budget.reserve_vec::<ConstantKind>(size_k, "proto constants")?;
-    let mut has_import_table_keys = false;
+    let mut has_env_dependent_constants = false;
     // Upper-bound proto fixed cost (128) + code/ic (16/word incl. loader reserves) +
     // constants (32/entry incl. Value reserve) + child slots (24/child).
     let mut estimated_load_heap_bytes: usize = 128usize
@@ -357,7 +358,7 @@ fn validate_proto(
             proto_index,
             size_k,
             &constants,
-            &mut has_import_table_keys,
+            &mut has_env_dependent_constants,
         )?;
         estimated_load_heap_bytes = estimated_load_heap_bytes.saturating_add(extra_heap);
         constants.push(kind);
@@ -374,7 +375,7 @@ fn validate_proto(
         child_nups.push(proto_nups.get(fid).copied().unwrap_or(u8::MAX));
     }
 
-    let references_scene3d_globals = validate_instruction_stream(
+    let (references_scene3d_globals, stream_env_dependent) = validate_instruction_stream(
         proto_index,
         max_stack_size,
         num_params,
@@ -384,6 +385,7 @@ fn validate_proto(
         &child_nups,
         budget,
     )?;
+    has_env_dependent_constants |= stream_env_dependent;
 
     let returns_pure_closure =
         is_pure_closure_return(&code, max_stack_size, &constants, &child_nups);
@@ -468,7 +470,7 @@ fn validate_proto(
         nups,
         returns_pure_closure,
         references_scene3d_globals,
-        has_import_table_keys,
+        has_env_dependent_constants,
         estimated_load_heap_bytes,
     })
 }
@@ -688,6 +690,7 @@ struct StreamChecker<'a> {
     code: &'a [u32],
     constants: &'a [ConstantKind],
     pc: usize,
+    has_env_dependent_constants: bool,
 }
 
 impl StreamChecker<'_> {
@@ -721,16 +724,24 @@ impl StreamChecker<'_> {
             .ok_or_else(|| self.fail("constant out of range"))
     }
 
-    fn string_k(&self, index: i64) -> Result<StringTag, BytecodeValidationError> {
+    fn string_k(&mut self, index: i64) -> Result<StringTag, BytecodeValidationError> {
         match self.konst(index)? {
             ConstantKind::String(tag) => Ok(tag),
+            ConstantKind::Import => {
+                self.has_env_dependent_constants = true;
+                Ok(StringTag::Other)
+            }
             _ => Err(self.fail("constant is not a string")),
         }
     }
 
-    fn number_k(&self, index: i64) -> Result<(), BytecodeValidationError> {
+    fn number_k(&mut self, index: i64) -> Result<(), BytecodeValidationError> {
         match self.konst(index)? {
             ConstantKind::Number { .. } => Ok(()),
+            ConstantKind::Import => {
+                self.has_env_dependent_constants = true;
+                Ok(())
+            }
             _ => Err(self.fail("constant is not a number")),
         }
     }
@@ -761,7 +772,7 @@ fn validate_instruction_stream(
     constants: &[ConstantKind],
     child_nups: &[u8],
     budget: &mut ScratchBudget,
-) -> Result<bool, BytecodeValidationError> {
+) -> Result<(bool, bool), BytecodeValidationError> {
     // Pass 1: instruction starts, matching `verify::verify`, so every jump
     // target can be verified to land on an instruction boundary (not an AUX word).
     let (mut starts, starts_bytes) = budget.reserve_vec::<bool>(code.len(), "instruction starts")?;
@@ -782,6 +793,7 @@ fn validate_instruction_stream(
             code,
             constants,
             pc: 0,
+            has_env_dependent_constants: false,
         };
         let jump = |c: &StreamChecker<'_>,
                     from: usize,
@@ -1005,8 +1017,12 @@ fn validate_instruction_stream(
                 op::NEWTABLE => c.reg(a)?,
                 op::DUPTABLE => {
                     c.reg(a)?;
-                    if !matches!(c.konst(d)?, ConstantKind::Table) {
-                        return Err(c.fail("constant is not a table"));
+                    match c.konst(d)? {
+                        ConstantKind::Table => {}
+                        ConstantKind::Import => {
+                            c.has_env_dependent_constants = true;
+                        }
+                        _ => return Err(c.fail("constant is not a table")),
                     }
                 }
                 op::SETLIST => {
@@ -1086,7 +1102,7 @@ fn validate_instruction_stream(
         if captures_left > 0 {
             return Err(c.fail("closure is missing CAPTURE instructions"));
         }
-        Ok(references_scene3d_globals)
+        Ok((references_scene3d_globals, c.has_env_dependent_constants))
     })();
 
     drop(starts);

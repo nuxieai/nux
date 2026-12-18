@@ -1003,6 +1003,28 @@ impl ScriptTable {
     }
 
     pub fn register_bytecode(&mut self, asset_id: u32, name: impl Into<String>, bytecode: Vec<u8>) {
+        self.register_bytecode_inner(asset_id, name, bytecode, true);
+    }
+
+    /// Stage compiled Luau bytecode for `asset_id` without immediately
+    /// instantiating affected drawables so layout-aware callers can resolve
+    /// sizes before `instantiate_pending_canvas_scripts_with_layout()` runs.
+    pub(crate) fn stage_bytecode(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        bytecode: Vec<u8>,
+    ) {
+        self.register_bytecode_inner(asset_id, name, bytecode, false);
+    }
+
+    fn register_bytecode_inner(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        bytecode: Vec<u8>,
+        instantiate_now: bool,
+    ) {
         let name = name.into();
         let unchanged = if let Some(prev) = self.assets.get_mut(&asset_id)
             && prev.raw_bytecode == bytecode
@@ -1041,6 +1063,15 @@ impl ScriptTable {
             {
                 if changed {
                     s.init_attempted = false;
+                    if !instantiate_now {
+                        #[cfg(feature = "scripting-luau")]
+                        {
+                            s.methods = None;
+                        }
+                        s.external = None;
+                        s.initialized = false;
+                        s.last_error = None;
+                    }
                 }
                 targets.push(ScriptId(i as u32));
             }
@@ -1053,8 +1084,10 @@ impl ScriptTable {
                     .retain(|&(_, cap_id), _| cap_id != sid);
             }
         }
-        for sid in targets {
-            let _ = self.instantiate_script(sid);
+        if instantiate_now {
+            for sid in targets {
+                let _ = self.instantiate_script(sid);
+            }
         }
     }
 

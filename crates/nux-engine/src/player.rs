@@ -531,7 +531,7 @@ impl EngineAssetStore {
                     .scripts
                     .asset_matches(sc.asset_id, &sc.name, &sc.bytecode)
             {
-                scene.register_script_bytecode(sc.asset_id, sc.name.clone(), sc.bytecode.clone());
+                scene.stage_script_bytecode(sc.asset_id, sc.name.clone(), sc.bytecode.clone());
             }
         }
         for sh in &self.shaders {
