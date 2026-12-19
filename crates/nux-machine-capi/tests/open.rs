@@ -1929,3 +1929,176 @@ component Home
     assert!(requires_mut, "client mutation whose `then` continuation reads a server fact must require server answers");
     free(opened_mut.session);
 }
+
+#[test]
+fn cached_event_start_index_excludes_non_event_entries_and_matches_tables_starts() {
+    use primer_plan::{Builder, EntrySurface, On, Place, Value, encode_plan};
+
+    let mut b = Builder::new("app", "mixed-starts", 1);
+    let bool_ty = b.boolean();
+    let flag_fact = b.fact("vip", bool_ty, Value::Bool(false));
+    let seen_slot = b.slot("seen", bool_ty, |e| {
+        e.boolean(false);
+    });
+    let client_action = b.action("client_noop", &[], &[], |_| {});
+    let fact_action = b.action("read_vip", &[], &[seen_slot], |e| {
+        e.fact(flag_fact).store(seen_slot);
+    });
+
+    // Interleave non-event entries (Api, Becomes, BecomesNot, Rest) before,
+    // between, and after event starts so cached event indices diverge from
+    // raw EntryId ordinals.
+    let e_api = b.entry(client_action, &[]);
+    b.entry_on(e_api, Place::Client, On::Api);
+
+    let e_client_only = b.entry(client_action, &[]);
+    b.entry_on_event(e_client_only, Place::Client, "client_only");
+
+    let e_becomes = b.entry(client_action, &[]);
+    b.entry_on(e_becomes, Place::Server, On::Becomes(flag_fact));
+
+    let e_server_event = b.entry(client_action, &[]);
+    b.entry_on_event(e_server_event, Place::Server, "server_event");
+
+    let e_becomes_not = b.entry(client_action, &[]);
+    b.entry_on(e_becomes_not, Place::Server, On::BecomesNot(flag_fact));
+
+    let e_client_fact = b.entry(fact_action, &[]);
+    b.entry_on_event(e_client_fact, Place::Client, "client_uses_fact");
+
+    let e_rest = b.entry(client_action, &[]);
+    b.entry_on(e_rest, Place::Client, On::Rest(None));
+
+    let e_web = b.entry(client_action, &[]);
+    b.entry_on_event(e_web, Place::Client, "web_landing");
+    b.entry_surface(e_web, EntrySurface::Web);
+
+    let loaded = Plan::load(b.finish(), &Provides::nothing()).expect("mixed-start plan loads");
+    let expected_starts = loaded.tables().starts();
+    let plan_bytes = encode_plan(loaded.tables()).expect("mixed-start plan encodes");
+
+    let mut plan: *mut NuxMachinePlan = ptr::null_mut();
+    let mut plan_name = 0u64;
+    let mut refusals = vec![0u8; 1024];
+    let mut refusals_len = 0usize;
+    unsafe {
+        assert_eq!(
+            nux_machine_plan_open(
+                plan_bytes.as_ptr(),
+                plan_bytes.len(),
+                &mut plan,
+                &mut plan_name,
+                refusals.as_mut_ptr(),
+                refusals.len(),
+                &mut refusals_len,
+            ),
+            NUX_MACHINE_OK
+        );
+
+        let mut session: *mut NuxMachineSession = ptr::null_mut();
+        let mut session_name = 0u64;
+        assert_eq!(
+            nux_machine_session_open_plan(plan, &mut session, &mut session_name, ptr::null_mut(), 0, ptr::null_mut()),
+            NUX_MACHINE_OK
+        );
+        assert_eq!(session_name, plan_name);
+
+        let mut plan_count = 0usize;
+        let mut session_count = 0usize;
+        assert_eq!(nux_machine_plan_start_count(plan, &mut plan_count), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_start_count(session, &mut session_count), NUX_MACHINE_OK);
+        assert_eq!(plan_count, 4);
+        assert_eq!(session_count, expected_starts.len());
+
+        let expected = [
+            ("client_only", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT, false),
+            ("server_event", NUX_MACHINE_PLACE_SERVER, NUX_MACHINE_ENTRY_SURFACE_SERVER, true),
+            ("client_uses_fact", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT, true),
+            ("web_landing", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_WEB, false),
+        ];
+
+        for (idx, &(exp_name, exp_place, exp_surface, exp_requires_server)) in expected.iter().enumerate() {
+            let mut p_ev = NuxMachineStr { ptr: ptr::null(), len: 0 };
+            let mut p_place = 99u32;
+            let mut p_req = !exp_requires_server;
+            assert_eq!(nux_machine_plan_start_event(plan, idx, &mut p_ev, &mut p_place), NUX_MACHINE_OK);
+            assert_eq!(text(p_ev), exp_name);
+            assert_eq!(p_place, exp_place);
+            assert_eq!(expected_starts[idx].event, exp_name);
+            assert_eq!(nux_machine_plan_start_entry_requires_server_answers(plan, idx, &mut p_req), NUX_MACHINE_OK);
+            assert_eq!(p_req, exp_requires_server, "plan start {idx} ({exp_name})");
+
+            let mut s_ev = NuxMachineStr { ptr: ptr::null(), len: 0 };
+            let mut s_place = 99u32;
+            let mut s_req = !exp_requires_server;
+            let mut s_surface = 99u32;
+            let mut s_read_count = 99usize;
+            assert_eq!(nux_machine_start_event(session, idx, &mut s_ev, &mut s_place), NUX_MACHINE_OK);
+            assert_eq!(text(s_ev), exp_name);
+            assert_eq!(s_place, exp_place);
+            assert_eq!(nux_machine_start_entry_requires_server_answers(session, idx, &mut s_req), NUX_MACHINE_OK);
+            assert_eq!(s_req, exp_requires_server, "session start {idx} ({exp_name})");
+            assert_eq!(nux_machine_start_entry_surface(session, idx, &mut s_surface), NUX_MACHINE_OK);
+            assert_eq!(s_surface, exp_surface, "session surface {idx} ({exp_name})");
+            assert_eq!(
+                nux_machine_start_entry_client_reads(session, idx, ptr::null_mut(), 0, &mut s_read_count),
+                NUX_MACHINE_OK
+            );
+            assert_eq!(s_read_count, 0);
+        }
+
+        // Out-of-range indices return NUX_MACHINE_OUT_OF_RANGE on every indexed API.
+        for bad_idx in [expected.len(), usize::MAX] {
+            let mut ev = NuxMachineStr { ptr: ptr::null(), len: 0 };
+            let mut place = 0u32;
+            let mut req = false;
+            let mut surface = 0u32;
+            let mut read_count = 0usize;
+            assert_eq!(nux_machine_plan_start_event(plan, bad_idx, &mut ev, &mut place), NUX_MACHINE_OUT_OF_RANGE);
+            assert_eq!(nux_machine_plan_start_entry_requires_server_answers(plan, bad_idx, &mut req), NUX_MACHINE_OUT_OF_RANGE);
+            assert_eq!(nux_machine_start_event(session, bad_idx, &mut ev, &mut place), NUX_MACHINE_OUT_OF_RANGE);
+            assert_eq!(nux_machine_start_entry_requires_server_answers(session, bad_idx, &mut req), NUX_MACHINE_OUT_OF_RANGE);
+            assert_eq!(nux_machine_start_entry_surface(session, bad_idx, &mut surface), NUX_MACHINE_OUT_OF_RANGE);
+            assert_eq!(
+                nux_machine_start_entry_client_reads(session, bad_idx, ptr::null_mut(), 0, &mut read_count),
+                NUX_MACHINE_OUT_OF_RANGE
+            );
+        }
+
+        // NULL out pointers return NUX_MACHINE_NULL_ARGUMENT.
+        let mut ev = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        let mut place = 0u32;
+        assert_eq!(nux_machine_plan_start_count(plan, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(nux_machine_plan_start_event(plan, 0, ptr::null_mut(), &mut place), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(nux_machine_plan_start_event(plan, 0, &mut ev, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(nux_machine_plan_start_entry_requires_server_answers(plan, 0, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+
+        assert_eq!(nux_machine_plan_free(plan), NUX_MACHINE_OK);
+        free(session);
+    }
+
+    // Plan with zero event starts (only `On::Api`) yields count == 0 and OUT_OF_RANGE at 0.
+    let mut b0 = Builder::new("app", "no-event-starts", 1);
+    let act0 = b0.action("noop", &[], &[], |_| {});
+    let e0 = b0.entry(act0, &[]);
+    b0.entry_on(e0, Place::Client, On::Api);
+    let loaded0 = Plan::load(b0.finish(), &Provides::nothing()).expect("no-event-start plan loads");
+    let bytes0 = encode_plan(loaded0.tables()).expect("no-event-start plan encodes");
+    let mut plan0: *mut NuxMachinePlan = ptr::null_mut();
+    let mut name0 = 0u64;
+    unsafe {
+        assert_eq!(
+            nux_machine_plan_open(bytes0.as_ptr(), bytes0.len(), &mut plan0, &mut name0, ptr::null_mut(), 0, ptr::null_mut()),
+            NUX_MACHINE_OK
+        );
+        let mut count0 = 99usize;
+        let mut ev = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        let mut place = 0u32;
+        let mut req = false;
+        assert_eq!(nux_machine_plan_start_count(plan0, &mut count0), NUX_MACHINE_OK);
+        assert_eq!(count0, 0);
+        assert_eq!(nux_machine_plan_start_event(plan0, 0, &mut ev, &mut place), NUX_MACHINE_OUT_OF_RANGE);
+        assert_eq!(nux_machine_plan_start_entry_requires_server_answers(plan0, 0, &mut req), NUX_MACHINE_OUT_OF_RANGE);
+        assert_eq!(nux_machine_plan_free(plan0), NUX_MACHINE_OK);
+    }
+}

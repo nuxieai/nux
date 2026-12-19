@@ -7153,7 +7153,7 @@ pub(crate) fn adopt_session(
     // cleanly without touching any live tree.
     let Some(old_record) = session.device.alive.copy.as_ref() else {
         new_device.alive.view.shared_surface = true;
-        session.plan = std::sync::Arc::new(plan);
+        session.replace_plan(plan);
         session.device = new_device;
         session.world.held = new_world_held;
         session.static_pictures = static_pictures;
@@ -7172,7 +7172,7 @@ pub(crate) fn adopt_session(
             shared_surface: true,
             ..View::default()
         };
-        session.plan = std::sync::Arc::new(plan);
+        session.replace_plan(plan);
         session.device = new_device;
         session.world.held = new_world_held;
         session.static_pictures = static_pictures;
@@ -7557,7 +7557,7 @@ pub(crate) fn adopt_session(
     new_device.alive.copy = Some(final_record);
     new_device.alive.view = final_view;
 
-    let prev_plan = core::mem::replace(&mut session.plan, std::sync::Arc::new(plan));
+    let prev_plan = session.replace_plan(plan);
     session.device = new_device;
     session.world.held = new_world_held;
     session.static_pictures = static_pictures;
@@ -15326,5 +15326,164 @@ component Card
             live_scene.collect_subtree_text(0).is_empty(),
             "exiting slotted card must be removed after 350ms"
         );
+    }
+
+    #[test]
+    fn adopt_refreshes_cached_event_starts_and_preserves_them_on_refusal() {
+        use primer_plan::{Builder, EntrySurface, On, Place, Provides, Start};
+
+        // Plan v1: single server event at EntryId(0).
+        let mut b1 = Builder::new("app", "adopt-starts", 1);
+        let act1 = b1.action("noop", &[], &[], |_| {});
+        let e1 = b1.entry(act1, &[]);
+        b1.entry_on_event(e1, Place::Server, "server_only");
+        let plan1 = Plan::load(b1.finish(), &Provides::nothing()).expect("plan1 loads");
+        let bytes1 = encode_plan(plan1.tables()).expect("plan1 encodes");
+
+        let (mut session, _) = Session::open(&bytes1).expect("open v1");
+        assert_eq!(session.start_count(), 1);
+        assert_eq!(session.start_event(0), Some(Start { place: Place::Server, event: "server_only" }));
+        assert_eq!(session.start_entry_requires_server_answers(0), Some(true));
+        assert_eq!(session.start_entry_surface(0), Some(EntrySurface::Server));
+
+        // Plan v2: On::Api at EntryId(0) followed by a client event at EntryId(1)
+        // and a server event at EntryId(2), shifting event ordinals.
+        let mut b2 = Builder::new("app", "adopt-starts", 2);
+        let act2 = b2.action("noop", &[], &[], |_| {});
+        let e_api = b2.entry(act2, &[]);
+        b2.entry_on(e_api, Place::Client, On::Api);
+        let e_client = b2.entry(act2, &[]);
+        b2.entry_on_event(e_client, Place::Client, "client_open");
+        let e_server = b2.entry(act2, &[]);
+        b2.entry_on_event(e_server, Place::Server, "server_push");
+        let plan2 = Plan::load(b2.finish(), &Provides::nothing()).expect("plan2 loads");
+
+        // No active record path.
+        session.adopt(plan2.clone(), &[]).expect("adopt v2 without active record");
+        assert_eq!(session.start_count(), 2);
+        assert_eq!(session.start_event(0), Some(Start { place: Place::Client, event: "client_open" }));
+        assert_eq!(session.start_event(1), Some(Start { place: Place::Server, event: "server_push" }));
+        assert_eq!(session.start_event(2), None);
+        assert_eq!(session.start_entry_requires_server_answers(0), Some(false));
+        assert_eq!(session.start_entry_requires_server_answers(1), Some(true));
+        assert_eq!(session.start_entry_surface(0), Some(EntrySurface::Client));
+        assert_eq!(session.start_entry_surface(1), Some(EntrySurface::Server));
+
+        // Live record path: adopt a plan whose event entries change order/count while
+        // a record is open, and also verify a refused adopt leaves the cache intact.
+        let src_v1 = r#"
+routes nav
+  home "/"
+
+event client first()
+
+component Root
+  on first
+    go
+  action go
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text "v1" id="lbl"
+"#;
+        let src_v2 = r#"
+routes nav
+  home "/"
+
+event client zero()
+event client first()
+event client third()
+
+component Root
+  on zero
+    go
+  on first
+    go
+  on third
+    go
+  action go
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text "v2" id="lbl"
+"#;
+        let live_v1 = build_empty(src_v1, "first");
+        let live_v2 = build_empty(src_v2, "zero");
+        let (mut live_session, _) = Session::open(&live_v1.plan_bytes).expect("open live v1");
+        live_session.delivery().unwrap().start("first", 100).expect("start live v1");
+        assert_eq!(live_session.start_count(), 1);
+        assert_eq!(live_session.start_event(0), Some(Start { place: Place::Client, event: "first" }));
+
+        // Refused adopt (mismatched root slot type) must preserve v1's cached event starts.
+        let bad_src = r#"
+routes nav
+  home "/"
+
+event client first()
+event client other()
+
+component Root
+  state count = "wrong-type"
+  on first
+    go
+  on other
+    go
+  action go
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text "bad" id="lbl"
+"#;
+        // Start with a numeric slot so adopting a string slot of the same name refuses.
+        let typed_v1 = build_empty(
+            r#"
+routes nav
+  home "/"
+
+event client first()
+
+component Root
+  state count = 1
+  on first
+    go
+  action go
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text "v1" id="lbl"
+"#,
+            "first",
+        );
+        let typed_bad = build_empty(bad_src, "first");
+        let (mut refused_session, _) = Session::open(&typed_v1.plan_bytes).expect("open typed v1");
+        refused_session.delivery().unwrap().start("first", 100).expect("start typed v1");
+        assert!(refused_session.adopt(typed_bad.plan, &[]).is_err(), "incompatible root slot type must refuse");
+        assert_eq!(refused_session.start_count(), 1);
+        assert_eq!(refused_session.start_event(0), Some(Start { place: Place::Client, event: "first" }));
+
+        // Successful live adopt refreshes event starts to v2's shifted three events.
+        let pairs = pair_same_structure(&live_v1, &live_v2);
+        live_session.adopt(live_v2.plan, &pairs).expect("adopt live v2");
+        assert_eq!(live_session.start_count(), 3);
+        assert_eq!(live_session.start_event(0), Some(Start { place: Place::Client, event: "zero" }));
+        assert_eq!(live_session.start_event(1), Some(Start { place: Place::Client, event: "first" }));
+        assert_eq!(live_session.start_event(2), Some(Start { place: Place::Client, event: "third" }));
+        assert_eq!(live_session.start_event(3), None);
     }
 }

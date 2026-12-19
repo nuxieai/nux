@@ -23,7 +23,7 @@ use std::thread;
 use core::ffi::c_void;
 
 use nux_machine::{CallId, Ending, Environment, FailureCode, Gesture, Id, Moment, NoteKind, RecordId, SwipeDoes};
-use primer_plan::{Detent, EntryId, EntrySurface, Number, Place, Presentation};
+use primer_plan::{Detent, EntrySurface, Number, Place, Presentation};
 use primer_plan::SceneAsset;
 use nux_scene_driver::{Half, Phase, PressTarget, SceneTarget, SwipeDirection, SwipeTarget};
 
@@ -1137,7 +1137,7 @@ pub unsafe extern "C" fn nux_machine_plan_start_count(
                 return NUX_MACHINE_NULL_ARGUMENT;
             }
             // SAFETY: checked non-NULL above; caller promised valid write pointer.
-            unsafe { put(out_count, p.plan().tables().starts().len()) };
+            unsafe { put(out_count, p.start_count()) };
             NUX_MACHINE_OK
         })
     })
@@ -1158,8 +1158,7 @@ pub unsafe extern "C" fn nux_machine_plan_start_event(
             if any_null(&[out_event.is_null(), out_place.is_null()]) {
                 return NUX_MACHINE_NULL_ARGUMENT;
             }
-            let starts = p.plan().tables().starts();
-            let Some(start) = starts.get(index) else {
+            let Some(start) = p.start_event(index) else {
                 return NUX_MACHINE_OUT_OF_RANGE;
             };
             // SAFETY: checked non-NULL above; `start.event` borrows from immutable `OpenedPlan`.
@@ -1542,7 +1541,7 @@ pub unsafe extern "C" fn nux_machine_start_count(session: *const NuxMachineSessi
                 return NUX_MACHINE_NULL_ARGUMENT;
             }
             // SAFETY: checked non-NULL; the caller promises it is valid.
-            unsafe { put(out_count, s.plan().tables().starts().len()) };
+            unsafe { put(out_count, s.start_count()) };
             NUX_MACHINE_OK
         })
     })
@@ -1563,7 +1562,7 @@ pub unsafe extern "C" fn nux_machine_start_event(
             if any_null(&[out_event.is_null(), out_place.is_null()]) {
                 return NUX_MACHINE_NULL_ARGUMENT;
             }
-            let Some(start) = s.plan().tables().starts().get(index).cloned() else {
+            let Some(start) = s.start_event(index) else {
                 return NUX_MACHINE_OUT_OF_RANGE;
             };
             // SAFETY: each checked non-NULL; the caller promises they are
@@ -1593,18 +1592,7 @@ pub unsafe extern "C" fn nux_machine_start_entry_client_reads(
             if out_count.is_null() || (capacity > 0 && out_read_ids.is_null()) {
                 return NUX_MACHINE_NULL_ARGUMENT;
             }
-            let Some((entry_idx, _)) = s
-                .plan()
-                .tables()
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| matches!(entry.on, primer_plan::On::Event(_)))
-                .nth(start_index)
-            else {
-                return NUX_MACHINE_OUT_OF_RANGE;
-            };
-            let Ok(entry_id) = u32::try_from(entry_idx).map(EntryId) else {
+            let Some(entry_id) = s.start_entry_id(start_index) else {
                 return NUX_MACHINE_OUT_OF_RANGE;
             };
             let reads = s.entry_client_reads(entry_id);
