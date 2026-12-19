@@ -11,7 +11,7 @@ pub mod context {
     pub use crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_context_metal_hpp::*;
     pub use crate::mechanical_port::source::renderer::src::ore::metal::ore_context_metal_mm::{
         MetalRenderCanvasBridge, MetalRenderCanvasHost, MetalRiveTextureBridge,
-        MetalRiveTextureHost, MetalSubmissionCompletion, NativeTexture,
+        MetalRiveTextureHost, NativeTexture,
     };
 }
 pub mod pipeline {

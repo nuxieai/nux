@@ -526,6 +526,14 @@ impl AppleMetalFactory {
         self.native.borrow_mut().resize(width, height)
     }
 
+    fn wait_for_gpu(&self) -> Result<(), RendererError> {
+        self.native.borrow().wait_for_gpu()
+    }
+
+    fn has_async_gpu_error(&self) -> bool {
+        self.native.borrow().has_async_gpu_error()
+    }
+
     fn upload_rgba8_premul_srgb(
         &mut self,
         width: u32,
@@ -947,6 +955,7 @@ impl<'a> AppleMetalFrameSink<'a> {
                 "native Metal factory has no persistent context",
             )
         })?;
+        native.borrow().clear_frame_sub_completions();
         Ok(Self {
             native,
             persistent_context,
@@ -961,7 +970,13 @@ impl<'a> AppleMetalFrameSink<'a> {
         })
     }
 
-    fn finish(mut self) -> Result<NativeMetalExecutionInventory, ApiFailure> {
+    fn finish(
+        mut self,
+        completion: &mut PendingCompletion,
+        on_async_failure: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<NativeMetalExecutionInventory, ApiFailure> {
+        // Ensure any open ORE pass is closed and captured before presenting.
+        self.end_ore_frame();
         // An empty/inert artboard still clears and presents the acquired
         // drawable, even when the replayer had no screen commands to visit.
         if self.failure.is_none() && self.screen.borrow().is_none() {
@@ -977,8 +992,17 @@ impl<'a> AppleMetalFrameSink<'a> {
                 "replay did not open presentation frame",
             ));
         };
+        let (on_present_complete, on_async_failure) = if self.readback.is_none() {
+            (completion.take_deferred_callback(), on_async_failure)
+        } else {
+            (None, None)
+        };
         frame
-            .finish_with_readback(self.readback.as_ref())
+            .finish_with_readback_and_callbacks(
+                self.readback.as_ref(),
+                on_present_complete,
+                on_async_failure,
+            )
             .map_err(renderer_failure)
     }
 }
@@ -1041,7 +1065,9 @@ impl DeferredFrameSink for AppleMetalFrameSink<'_> {
     }
 
     fn end_ore_frame(&mut self) {
-        self.ore_frame.take();
+        if self.ore_frame.take().is_some() {
+            self.native.borrow().capture_last_ore_submission();
+        }
     }
 
     fn begin_canvas_content(
@@ -1106,6 +1132,14 @@ impl DeferredFrameSink for AppleMetalFrameSink<'_> {
 impl RendererState {
     /// Internal upload seam for UNIV-1824: canonical RGBA8 premultiplied-sRGB
     /// pixels enter through the renderer factory, never as a Swift MTLTexture.
+    fn health(&self) -> NuxRendererHealth {
+        if self.factory.borrow().has_async_gpu_error() {
+            NUX_RENDERER_HEALTH_FAILED
+        } else {
+            NUX_RENDERER_HEALTH_HEALTHY
+        }
+    }
+
     #[allow(dead_code, reason = "consumed by the follow-up image-provider C API")]
     pub(crate) fn upload_rgba8_premul_srgb(
         &mut self,
@@ -1442,6 +1476,20 @@ impl PendingCompletion {
             context_identity: operation.completion_context.expose_provenance(),
         })
     }
+
+    /// Transfers one-shot deferred completion ownership into an asynchronous
+    /// Metal presentation command-buffer callback. Dropping the returned
+    /// closure without calling it still defers the callback exactly once.
+    fn take_deferred_callback(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        let callback = self.callback.take()?;
+        let owned = Self {
+            callback: Some(callback),
+            context_identity: self.context_identity,
+        };
+        Some(Box::new(move || {
+            drop(owned);
+        }))
+    }
 }
 
 impl Drop for PendingCompletion {
@@ -1500,7 +1548,7 @@ fn outcome(
     NuxRendererOutcome {
         struct_size: u32::try_from(std::mem::size_of::<NuxRendererOutcome>()).unwrap_or(u32::MAX),
         disposition,
-        health: NUX_RENDERER_HEALTH_HEALTHY,
+        health: state.health(),
         pixel_width: state.pixel_width,
         pixel_height: state.pixel_height,
         draw_calls,
@@ -1639,7 +1687,7 @@ pub unsafe extern "C" fn nux_renderer_info(
             pixel_width: state.pixel_width,
             pixel_height: state.pixel_height,
             attached: state.attached,
-            health: NUX_RENDERER_HEALTH_HEALTHY,
+            health: state.health(),
             generation: renderer.domain.generation.load(Ordering::Relaxed),
         };
         unsafe { write_caller_struct(out_info, &value, NUX_RENDERER_INFO_V3_MIN_SIZE) }
@@ -1673,6 +1721,12 @@ pub unsafe extern "C" fn nux_renderer_resize(
                 .factory
                 .borrow_mut()
                 .resize(pixel_width, pixel_height)
+                .map_err(renderer_failure)?;
+        } else {
+            state
+                .factory
+                .borrow()
+                .wait_for_gpu()
                 .map_err(renderer_failure)?;
         }
         state.pixel_width = pixel_width;
@@ -1714,8 +1768,10 @@ pub unsafe extern "C" fn nux_renderer_detach(
             .state
             .try_borrow_mut()
             .map_err(|_| ApiFailure::new(NuxStatus::ReentrantCall, "renderer is active"))?;
+        let wait_result = state.factory.borrow().wait_for_gpu();
         state.attached = false;
         state.factory.borrow().declare_target(0, 0);
+        wait_result.map_err(renderer_failure)?;
         write_outcome(
             out_outcome,
             &outcome(&state, NUX_RENDERER_DISPOSITION_NONE, None),
@@ -1816,7 +1872,7 @@ pub unsafe extern "C" fn nux_renderer_render_player(
             Ok(operation) => operation,
             Err(failure) => return with_optional_failure_result(out_result, || Err(failure)),
         };
-        let _completion = match PendingCompletion::new(&operation) {
+        let mut completion = match PendingCompletion::new(&operation) {
             Ok(completion) => completion,
             Err(failure) => return with_optional_failure_result(out_result, || Err(failure)),
         };
@@ -1898,7 +1954,8 @@ pub unsafe extern "C" fn nux_renderer_render_player(
             }
             player
                 .artboard
-                .refresh_bound_view_model_invalidation()
+                .refresh_renderer_domain_invalidation()
+                .and_then(|()| player.artboard.refresh_bound_view_model_invalidation())
                 .map_err(|status| ApiFailure::new(status, "player render revision overflowed"))?;
             let rendered_revision = player.artboard.render_revision.get();
             let drawable = unsafe {
@@ -1945,6 +2002,9 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                 .borrow()
                 .validate_drawable_texture(&drawable.texture())
                 .map_err(renderer_failure)?;
+            if let Some(error) = native.borrow().take_pending_async_gpu_error() {
+                return Err(renderer_failure(error));
+            }
             session
                 .ore_context
                 .borrow_mut()
@@ -2008,7 +2068,14 @@ pub unsafe extern "C" fn nux_renderer_render_player(
             let mut sink =
                 AppleMetalFrameSink::new(native, drawable, operation.clear_color, readback)?;
             replayer.borrow_mut().replay_frame(&frame, &mut sink);
-            let inventory = sink.finish()?;
+            let failed_revision_slot = Arc::clone(&player.artboard.failed_async_present_revision);
+            let on_async_failure: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                super::ArtboardOccurrence::record_async_present_failure(
+                    &failed_revision_slot,
+                    rendered_revision,
+                );
+            });
+            let inventory = sink.finish(&mut completion, Some(on_async_failure))?;
             player
                 .artboard
                 .acknowledge_presented(rendered_revision)
@@ -2612,6 +2679,313 @@ mod tests {
         );
         assert_eq!(result_status, NuxStatus::RuntimeError);
         assert_eq!(unsafe { nux_capi_result_free(result) }, NuxStatus::Ok);
+    }
+
+    #[test]
+    fn resize_and_wait_for_gpu_reject_actively_borrowed_ore_without_panicking() {
+        let Ok(mut factory) = NativeMetalFactory::new(8, 8) else {
+            return;
+        };
+        let Some(ore) = factory.ore() else {
+            return;
+        };
+        {
+            let _borrow = ore.borrow_mut();
+            assert!(
+                factory.wait_for_gpu().is_err(),
+                "wait_for_gpu must return Err instead of panicking when ORE is borrowed"
+            );
+            assert!(
+                factory.resize(16, 16).is_err(),
+                "resize must return Err instead of panicking when ORE is borrowed"
+            );
+        }
+        assert!(factory.wait_for_gpu().is_ok());
+        assert!(factory.resize(16, 16).is_ok());
+    }
+
+    #[test]
+    fn finish_present_invokes_plain_callback_on_early_pre_commit_failure() {
+        use objc2::rc::autoreleasepool;
+        use objc2_core_foundation::CGSize;
+        use objc2_metal::MTLPixelFormat;
+        use objc2_quartz_core::CAMetalLayer;
+
+        let Ok(factory) = NativeMetalFactory::new(8, 8) else {
+            return;
+        };
+        autoreleasepool(|_| {
+            let layer = CAMetalLayer::new();
+            layer.setDevice(Some(&factory.retained_metal_device()));
+            layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            layer.setDrawableSize(CGSize::new(8.0, 8.0));
+            let Some(drawable) = layer.nextDrawable() else {
+                return;
+            };
+            let frame = factory
+                .begin_drawable_frame(&drawable, 0)
+                .expect("open drawable frame");
+            // Drop the queue so `finish_present` fails before committing.
+            factory.set_metal_command_queue(None);
+            let called = Arc::new(AtomicBool::new(false));
+            let called_for_cb = Arc::clone(&called);
+            let result = frame.finish_with_readback_and_completion(
+                None,
+                Some(Box::new(move || {
+                    called_for_cb.store(true, Ordering::Release);
+                })),
+            );
+            assert!(result.is_err(), "cleared queue must fail finish_present");
+            assert!(
+                called.load(Ordering::Acquire),
+                "plain completion callback must still fire on early pre-commit failure"
+            );
+        });
+    }
+
+    #[test]
+    fn mutable_render_buffer_wraps_across_pipelined_frames_without_hazard() {
+        use nux::render_api::{
+            BlendMode, Factory, ImageSampler, RenderBufferFlags, RenderBufferType, Renderer,
+        };
+        use objc2::rc::autoreleasepool;
+        use objc2_core_foundation::CGSize;
+        use objc2_metal::MTLPixelFormat;
+        use objc2_quartz_core::CAMetalLayer;
+
+        let Ok(mut factory) = NativeMetalFactory::new(16, 16) else {
+            return;
+        };
+        let image = factory
+            .upload_rgba8_premul_srgb(1, 1, 4, &[255, 64, 32, 255])
+            .expect("upload 1x1 mesh texture");
+        let mut vertices = factory.make_render_buffer(
+            RenderBufferType::Vertex,
+            RenderBufferFlags::None,
+            3 * 2 * std::mem::size_of::<f32>(),
+        );
+        let mut uvs = factory.make_render_buffer(
+            RenderBufferType::Vertex,
+            RenderBufferFlags::MappedOnceAtInitialization,
+            3 * 2 * std::mem::size_of::<f32>(),
+        );
+        let uv_data: [f32; 6] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+        for (dst, src) in uvs.map_mut().chunks_exact_mut(4).zip(uv_data) {
+            dst.copy_from_slice(&src.to_ne_bytes());
+        }
+        uvs.unmap();
+        let mut indices = factory.make_render_buffer(
+            RenderBufferType::Index,
+            RenderBufferFlags::MappedOnceAtInitialization,
+            3 * std::mem::size_of::<u16>(),
+        );
+        for (dst, src) in indices.map_mut().chunks_exact_mut(2).zip([0_u16, 1, 2]) {
+            dst.copy_from_slice(&src.to_ne_bytes());
+        }
+        indices.unmap();
+
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&factory.retained_metal_device()));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setDrawableSize(CGSize::new(16.0, 16.0));
+        layer.setMaximumDrawableCount(3);
+
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut submitted = 0_usize;
+        for frame_index in 0..6_usize {
+            let offset = frame_index as f32;
+            let verts: [f32; 6] = [
+                offset,
+                offset,
+                offset + 8.0,
+                offset,
+                offset,
+                offset + 8.0,
+            ];
+            // On frame 3 (first wrap back to slot 0), map inside
+            // `with_ore_context` while `MechanicalRenderContext` is mutably
+            // borrowed to verify slot synchronization is never bypassed.
+            let write_vertices = |vertices: &mut dyn nux::render_api::RenderBuffer| {
+                for (dst, src) in vertices.map_mut().chunks_exact_mut(4).zip(verts) {
+                    dst.copy_from_slice(&src.to_ne_bytes());
+                }
+                vertices.unmap();
+            };
+            if frame_index == 3 {
+                let mut mapped_in_ore = false;
+                let _ = factory.with_ore_context(|_| {
+                    write_vertices(vertices.as_mut());
+                    mapped_in_ore = true;
+                });
+                if !mapped_in_ore {
+                    write_vertices(vertices.as_mut());
+                }
+            } else {
+                write_vertices(vertices.as_mut());
+            }
+            let presented = autoreleasepool(|_| {
+                let Some(drawable) = layer.nextDrawable() else {
+                    return false;
+                };
+                let mut frame = factory
+                    .begin_drawable_frame(&drawable, 0xff000000)
+                    .expect("open drawable frame");
+                frame.draw_image_mesh(
+                    Some(image.as_ref()),
+                    ImageSampler::LINEAR_CLAMP,
+                    Some(vertices.as_ref()),
+                    Some(uvs.as_ref()),
+                    Some(indices.as_ref()),
+                    3,
+                    3,
+                    BlendMode::SrcOver,
+                    1.0,
+                );
+                let completed_for_cb = Arc::clone(&completed);
+                frame
+                    .finish_with_readback_and_completion(
+                        None,
+                        Some(Box::new(move || {
+                            completed_for_cb.fetch_add(1, Ordering::Release);
+                        })),
+                    )
+                    .expect("pipelined mesh present");
+                true
+            });
+            if !presented {
+                break;
+            }
+            submitted += 1;
+        }
+        factory
+            .wait_for_gpu()
+            .expect("drain all pipelined mesh frames");
+        if submitted > 0 {
+            assert_eq!(submitted, 6);
+        }
+        assert!(!factory.has_async_gpu_error());
+        assert_eq!(completed.load(Ordering::Acquire), submitted);
+    }
+
+    #[test]
+    fn queue_replacement_drains_and_panicking_callback_never_strands_wait_for_gpu() {
+        use objc2::rc::autoreleasepool;
+        use objc2_core_foundation::CGSize;
+        use objc2_metal::{MTLDevice, MTLPixelFormat};
+        use objc2_quartz_core::CAMetalLayer;
+
+        let Ok(factory) = NativeMetalFactory::new(8, 8) else {
+            return;
+        };
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&factory.retained_metal_device()));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setDrawableSize(CGSize::new(8.0, 8.0));
+
+        // 1. Submit an async present on queue A, then replace with queue B:
+        //    queue replacement must drain queue A's outstanding submission.
+        let completed_a = Arc::new(AtomicBool::new(false));
+        let completed_a_cb = Arc::clone(&completed_a);
+        let submitted = autoreleasepool(|_| {
+            let Some(drawable) = layer.nextDrawable() else {
+                return false;
+            };
+            let frame = factory
+                .begin_drawable_frame(&drawable, 0xff112233)
+                .expect("open drawable frame");
+            frame
+                .finish_with_readback_and_completion(
+                    None,
+                    Some(Box::new(move || {
+                        completed_a_cb.store(true, Ordering::Release);
+                    })),
+                )
+                .expect("pipelined present on queue A");
+            true
+        });
+        if !submitted {
+            return;
+        }
+        let replacement_queue = factory
+            .retained_metal_device()
+            .newCommandQueue()
+            .expect("replacement Metal queue");
+        factory.set_metal_command_queue(Some(replacement_queue));
+        assert!(
+            completed_a.load(Ordering::Acquire),
+            "set_metal_command_queue must drain prior-queue submissions before switching"
+        );
+
+        // 2. A panicking presentation callback on Metal's completion thread
+        //    must be contained, invoke `on_async_failure`, and surface via
+        //    `wait_for_gpu()` / `has_async_gpu_error()` without hanging.
+        let failure_notified = Arc::new(AtomicBool::new(false));
+        let failure_notified_cb = Arc::clone(&failure_notified);
+        autoreleasepool(|_| {
+            let drawable = layer.nextDrawable().expect("drawable for panic test");
+            let frame = factory
+                .begin_drawable_frame(&drawable, 0xff445566)
+                .expect("open drawable frame");
+            frame
+                .finish_with_readback_and_callbacks(
+                    None,
+                    Some(Box::new(|| {
+                        panic!("simulated presentation callback panic");
+                    })),
+                    Some(Arc::new(move || {
+                        failure_notified_cb.store(true, Ordering::Release);
+                    })),
+                )
+                .expect("async present committed");
+        });
+        assert!(
+            factory.wait_for_gpu().is_err(),
+            "panicking completion callback must surface as a wait_for_gpu error"
+        );
+        assert!(factory.has_async_gpu_error());
+        assert!(failure_notified.load(Ordering::Acquire));
+
+        // 3. Reconciling a recorded async presentation failure re-opens render
+        //    demand for that revision without clobbering a newer presented one.
+        let failed_slot = AtomicU64::new(0);
+        crate::ArtboardOccurrence::record_async_present_failure(&failed_slot, 3);
+        crate::ArtboardOccurrence::record_async_present_failure(&failed_slot, 2);
+        assert_eq!(failed_slot.load(Ordering::Acquire), 3);
+
+        // 4. Verify ORE async error propagation and queue-replacement parity
+        //    on `NativeMetalFactory` (replacing or clearing the queue updates
+        //    ORE `ContextMetal` as well as `RenderContextMetal`).
+        let Ok(ore_factory) = NativeMetalFactory::new(8, 8) else {
+            return;
+        };
+        let mut hook_checked = false;
+        let _ = ore_factory.with_ore_context(|ore| {
+            assert!(!ore.has_async_gpu_error());
+            ore.beginFrame(&nux::render_api::OreFrameDescriptor::new(0, 1));
+            assert!(ore.end_frame_with_completion().is_some());
+            hook_checked = true;
+        });
+        assert!(hook_checked);
+        let ore_replacement = ore_factory
+            .retained_metal_device()
+            .newCommandQueue()
+            .expect("ORE replacement queue");
+        ore_factory.set_metal_command_queue(Some(ore_replacement));
+        let _ = ore_factory.with_ore_context(|ore| {
+            assert_eq!(ore.in_flight_frames(), 0, "queue switch must drain ORE");
+            ore.beginFrame(&nux::render_api::OreFrameDescriptor::new(0, 2));
+            assert!(ore.end_frame_with_completion().is_some());
+        });
+        ore_factory.set_metal_command_queue(None);
+        let _ = ore_factory.with_ore_context(|ore| {
+            assert_eq!(ore.in_flight_frames(), 0, "clearing queue must drain ORE");
+            ore.beginFrame(&nux::render_api::OreFrameDescriptor::new(0, 3));
+            assert!(
+                ore.end_frame_with_completion().is_none(),
+                "clearing queue must also clear ORE command queue"
+            );
+        });
+        assert!(!ore_factory.has_async_gpu_error());
     }
 }
 

@@ -13,14 +13,17 @@ use core::ffi::c_void;
 use core::mem::ManuallyDrop;
 use core::pin::Pin;
 use core::ptr::NonNull;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 #[cfg(feature = "native-ore-metal-experimental")]
 use std::{cell::RefCell, rc::Rc};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLPixelFormat, MTLTexture};
+use objc2_metal::{
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice, MTLPixelFormat,
+    MTLTexture,
+};
 
 use crate::mechanical_metal_implementation as mechanical_metal;
 use crate::mechanical_port::source::include::rive::gpu_texture_format_hpp::GPUTextureFormat;
@@ -61,7 +64,9 @@ use crate::mechanical_port::source::renderer::include::rive::renderer::metal::re
 use crate::{RenderMode, RendererError};
 
 use super::MechanicalMetalHost;
-use super::command_submission::{NativeMetalSubmissionCompletion, make_command_buffer_on_queue};
+use super::command_submission::{
+    NativeMetalSubmissionCompletion, commit_async_with_callback, make_command_buffer_on_queue,
+};
 use super::context_options::{NativeMetalContextOptions, ShaderCompilationMode};
 use super::objc2_execution::{ActualMetalExecutionInventory, Objc2MetalExecution};
 use super::source_capabilities::MetalCapabilitySelection;
@@ -237,6 +242,7 @@ struct MechanicalRenderContextImpl {
     metal: ManuallyDrop<RenderContextMetal>,
     execution: Objc2MetalExecution,
     completion_slot: Arc<Mutex<Option<MechanicalCompletionToken>>>,
+    in_flight_tracker: Arc<InFlightTracker>,
     clock_origin: Instant,
 }
 
@@ -430,6 +436,10 @@ impl RenderContextImplContract for MechanicalRenderContextImpl {
         let handle = self.metal.make_ore_context(&mut self.execution)?;
         let owner = self.execution.take_ore_context_owner(handle)?;
         let context = owner.downcast::<OreContextMetal>().ok()?;
+        let errors = self.in_flight_tracker.error_state();
+        context.set_async_error_hook(Some(Arc::new(move |error| {
+            errors.record_error(Some(error));
+        })));
         Some(Box::new(OreContext::Metal(Rc::new(RefCell::new(*context)))))
     }
 
@@ -595,14 +605,19 @@ impl RenderContextImplContract for MechanicalRenderContextImpl {
             // source postFlush callback.  It runs only after that callback
             // releases the raw ring-lock pointer; a separately registered
             // command-buffer handler would have no FIFO ordering guarantee.
+            let errors = self.in_flight_tracker.error_state();
             let completion = self
                 .completion_slot
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .take()
                 .map(|completion| {
-                    Arc::new(move |result| completion.mark_complete(result))
-                        as Arc<dyn Fn(Result<(), String>) + Send + Sync + 'static>
+                    Arc::new(move |result: Result<(), String>| {
+                        if let Err(ref error) = result {
+                            errors.record_error(Some(error.clone()));
+                        }
+                        completion.mark_complete(result);
+                    }) as Arc<dyn Fn(Result<(), String>) + Send + Sync + 'static>
                 });
             unsafe {
                 self.metal
@@ -641,6 +656,7 @@ impl RenderContextImplContract for MechanicalRenderContextImpl {
 struct MechanicalCompletionState {
     complete: Mutex<bool>,
     error: Mutex<Option<String>>,
+    on_error: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     wake: Condvar,
 }
 
@@ -663,7 +679,43 @@ impl MechanicalCompletionToken {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    fn error(&self) -> Option<String> {
+        self.state
+            .error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    fn set_error_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let fire_now = {
+            let complete = self
+                .state
+                .complete
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if *complete {
+                self.state
+                    .error
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .is_some()
+            } else {
+                *self
+                    .state
+                    .on_error
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(hook.clone());
+                false
+            }
+        };
+        if fire_now {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || hook()));
+        }
+    }
+
     fn mark_complete(&self, result: Result<(), String>) {
+        let failed = result.is_err();
         if let Err(error) = result {
             *self
                 .state
@@ -671,13 +723,25 @@ impl MechanicalCompletionToken {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()) = Some(error);
         }
-        let mut complete = self
-            .state
-            .complete
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        *complete = true;
-        self.state.wake.notify_all();
+        let hook = {
+            let mut complete = self
+                .state
+                .complete
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *complete = true;
+            self.state.wake.notify_all();
+            self.state
+                .on_error
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+        };
+        if failed {
+            if let Some(hook) = hook {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || hook()));
+            }
+        }
     }
 
     pub(super) fn wait(&self) -> Result<(), RendererError> {
@@ -752,6 +816,210 @@ impl Drop for CommittedFrameWaitGuard {
         if let Some(completion) = self.completion.take() {
             let _ = completion.wait();
         }
+    }
+}
+
+/// Guarantees a presentation completion callback runs at most once,
+/// including on early pre-commit failure or unwind, and contains callback
+/// panics so they never escape across Metal's foreign completion thread.
+struct OneShotOnDrop(Option<Box<dyn FnOnce() + Send>>);
+
+impl OneShotOnDrop {
+    fn run(&mut self) -> Result<(), String> {
+        if let Some(callback) = self.0.take() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).is_err() {
+                return Err("Metal presentation completion callback panicked".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OneShotOnDrop {
+    fn drop(&mut self) {
+        let _ = self.run();
+    }
+}
+
+struct InFlightSubmission {
+    submission_epoch: u64,
+    is_render: bool,
+    command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    completion: MechanicalCompletionToken,
+}
+
+#[derive(Default)]
+struct AsyncErrorInner {
+    pending_async_error: Option<String>,
+    async_gpu_failed: bool,
+}
+
+#[derive(Default)]
+struct AsyncErrorState {
+    inner: Mutex<AsyncErrorInner>,
+}
+
+impl AsyncErrorState {
+    fn lock(&self) -> MutexGuard<'_, AsyncErrorInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn record_error(&self, error: Option<String>) {
+        let Some(error) = error else {
+            return;
+        };
+        let mut inner = self.lock();
+        inner.async_gpu_failed = true;
+        inner.pending_async_error.get_or_insert(error);
+    }
+
+    fn clear_pending_if_eq(&self, error: &str) {
+        let mut inner = self.lock();
+        if inner.pending_async_error.as_deref() == Some(error) {
+            inner.pending_async_error = None;
+        }
+    }
+
+    fn has_error(&self) -> bool {
+        let inner = self.lock();
+        inner.async_gpu_failed || inner.pending_async_error.is_some()
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.lock().pending_async_error.take()
+    }
+}
+
+#[derive(Default)]
+struct InFlightTrackerState {
+    submission_epoch: u64,
+    in_flight: Vec<InFlightSubmission>,
+}
+
+/// Shared, `RefCell`-independent tracker for committed Metal submissions and
+/// asynchronous GPU failures so `RiveRenderBufferHandle::map_mut`, health
+/// queries, and ORE error hooks never bypass synchronization when
+/// `MechanicalRenderContext` is mutably borrowed.
+#[derive(Default)]
+pub(crate) struct InFlightTracker {
+    state: Mutex<InFlightTrackerState>,
+    errors: Arc<AsyncErrorState>,
+}
+
+impl InFlightTracker {
+    fn lock(&self) -> MutexGuard<'_, InFlightTrackerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn error_state(&self) -> Arc<AsyncErrorState> {
+        Arc::clone(&self.errors)
+    }
+
+    pub(crate) fn current_submission_epoch(&self) -> u64 {
+        self.lock().submission_epoch
+    }
+
+    fn retire_completed_locked(state: &mut InFlightTrackerState) {
+        state
+            .in_flight
+            .retain(|entry| !entry.completion.is_complete());
+    }
+
+    fn retire_completed(&self) {
+        let mut state = self.lock();
+        Self::retire_completed_locked(&mut state);
+    }
+
+    fn push_submission(
+        &self,
+        is_render: bool,
+        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        completion: MechanicalCompletionToken,
+    ) {
+        let mut state = self.lock();
+        Self::retire_completed_locked(&mut state);
+        if is_render {
+            state.submission_epoch = state.submission_epoch.wrapping_add(1);
+        }
+        let submission_epoch = state.submission_epoch;
+        state.in_flight.push(InFlightSubmission {
+            submission_epoch,
+            is_render,
+            command_buffer,
+            completion,
+        });
+    }
+
+    /// Waits for every committed render command buffer up through
+    /// `target_epoch` without holding the tracker lock across GPU waits.
+    /// Each submission records any GPU error once directly into `self.errors`
+    /// before `mark_complete`, so waiting/retiring never re-inserts an already
+    /// reported error.
+    pub(crate) fn wait_until_submission_completed(&self, target_epoch: u64) {
+        if target_epoch == 0 {
+            return;
+        }
+        let mut to_wait = Vec::new();
+        {
+            let mut state = self.lock();
+            let mut index = 0;
+            while index < state.in_flight.len() {
+                if state.in_flight[index].is_render
+                    && state.in_flight[index].submission_epoch <= target_epoch
+                {
+                    to_wait.push(state.in_flight.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            Self::retire_completed_locked(&mut state);
+        }
+        for entry in to_wait {
+            if entry.command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
+                entry.command_buffer.waitUntilCompleted();
+            }
+            let _ = entry.completion.wait();
+        }
+    }
+
+    pub(crate) fn drain(&self) {
+        let drained = std::mem::take(&mut self.lock().in_flight);
+        for entry in drained {
+            if entry.command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
+                entry.command_buffer.waitUntilCompleted();
+            }
+            let _ = entry.completion.wait();
+        }
+    }
+
+    pub(crate) fn has_async_gpu_error(&self) -> bool {
+        self.errors.has_error()
+    }
+
+    pub(crate) fn clear_pending_error_if_eq(&self, error: &str) {
+        self.errors.clear_pending_if_eq(error);
+    }
+
+    pub(crate) fn take_async_error(&self) -> Option<String> {
+        self.retire_completed();
+        self.errors.take_error()
+    }
+
+    #[cfg(test)]
+    fn last_completion(&self) -> Option<MechanicalCompletionToken> {
+        self.lock()
+            .in_flight
+            .last()
+            .map(|entry| entry.completion.clone())
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.lock().in_flight.is_empty()
     }
 }
 
@@ -902,11 +1170,9 @@ mod committed_frame_guard_tests {
             let mechanical = weak.upgrade().unwrap();
             let mechanical = mechanical.borrow();
             mechanical
-                .in_flight
-                .last()
+                .in_flight_tracker
+                .last_completion()
                 .expect("committed canvas fence")
-                .1
-                .clone()
         };
         drop(canvas);
         drop(factory);
@@ -938,7 +1204,7 @@ mod committed_frame_guard_tests {
                 .mechanical_context()
                 .unwrap()
                 .borrow()
-                .in_flight
+                .in_flight_tracker
                 .is_empty()
         );
         for _ in 0..4 {
@@ -964,20 +1230,22 @@ pub(super) struct MechanicalRenderContext {
     deterministic_validation_thresholds: bool,
     #[cfg(test)]
     testing_frame_mode: Option<nux_render_api::RenderCanvasFrameMode>,
-    in_flight: Vec<(
-        Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        MechanicalCompletionToken,
-    )>,
+    in_flight_tracker: Arc<InFlightTracker>,
+    /// Per-frame offscreen `RenderCanvas` and ORE submission completions
+    /// collected during replay so both readback and async presentation associate
+    /// sub-pass errors strictly with the exact frame that submitted them.
+    frame_canvas_completions: Vec<MechanicalCompletionToken>,
+    #[cfg(feature = "native-ore-metal-experimental")]
+    frame_ore_completions: Vec<nux_ore_metal::metal::context::MetalSubmissionCompletion>,
 }
 
 impl Drop for MechanicalRenderContext {
     fn drop(&mut self) {
         // Source postFlush borrows a mutex in the pinned Metal context.
-        // A canvas submission is asynchronous, so the Rust host's final
-        // release must retire its callbacks before dropping that context.
-        for (command, _) in self.in_flight.drain(..) {
-            command.waitUntilCompleted();
-        }
+        // Canvas and pipelined presentation submissions are asynchronous, so
+        // the Rust host's final release must retire their callbacks before
+        // dropping that context.
+        self.drain_in_flight();
     }
 }
 
@@ -1014,6 +1282,7 @@ impl MechanicalRenderContext {
         let mut execution = Objc2MetalExecution::new(device, Box::new(MechanicalMetalHost));
         let device_handle = execution.device_handle();
         let completion_slot = Arc::new(Mutex::new(None));
+        let in_flight_tracker = Arc::new(InFlightTracker::default());
         #[cfg(test)]
         mechanical_metal::source_execution::set_next_context_compile_hold_for_test(
             options.compile_hold_for_test,
@@ -1027,6 +1296,7 @@ impl MechanicalRenderContext {
             metal: ManuallyDrop::new(metal),
             execution,
             completion_slot: Arc::clone(&completion_slot),
+            in_flight_tracker: Arc::clone(&in_flight_tracker),
             clock_origin: Instant::now(),
         });
         #[cfg_attr(not(feature = "rive-decoders"), allow(unused_mut))]
@@ -1050,7 +1320,10 @@ impl MechanicalRenderContext {
             deterministic_validation_thresholds: false,
             #[cfg(test)]
             testing_frame_mode: None,
-            in_flight: Vec::new(),
+            in_flight_tracker,
+            frame_canvas_completions: Vec::new(),
+            #[cfg(feature = "native-ore-metal-experimental")]
+            frame_ore_completions: Vec::new(),
         })
     }
 
@@ -1118,12 +1391,39 @@ impl MechanicalRenderContext {
         Ok(())
     }
 
-    /// Exact nullable `setCommandQueue` transition. The pinned setter assigns
-    /// immediately, including between beginFrame and the first flush.
+    /// Exact nullable `setCommandQueue` transition. When replacing the queue,
+    /// drain all committed work on the previous queue first so distinct Metal
+    /// queues cannot race on shared canvas or scratch resources.
     pub(super) fn set_command_queue(
         &mut self,
         queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
     ) {
+        let current_queue = {
+            let context = self.render_context.as_ref().get_ref();
+            unsafe { metal_impl_ref(context) }.retained_command_queue()
+        };
+        let queue_changed = match (current_queue.as_ref(), queue.as_ref()) {
+            (Some(a), Some(b)) => Retained::as_ptr(a) != Retained::as_ptr(b),
+            (None, None) => false,
+            _ => true,
+        };
+        if queue_changed {
+            self.drain_in_flight();
+            #[cfg(feature = "native-ore-metal-experimental")]
+            {
+                let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+                if let Some(OreContext::Metal(ore)) = context.m_ore_context.as_deref_mut() {
+                    // Drain ORE's previous queue and install the exact same
+                    // replacement queue so ORE and Rive never split across two
+                    // unordered Metal command queues.
+                    let updated = ore.borrow_mut().set_command_queue(queue.clone());
+                    debug_assert!(
+                        updated,
+                        "ORE ContextMetal must accept replacement queue on the same device"
+                    );
+                }
+            }
+        }
         let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
         unsafe { metal_impl_mut(context) }.replace_command_queue(queue.clone());
         if self.active_frame {
@@ -1372,6 +1672,7 @@ impl MechanicalRenderContext {
         unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) }.abortFrameExecutable();
         self.active_frame = false;
         self.frame_queue = None;
+        self.clear_frame_sub_completions();
     }
 
     pub(super) fn retained_target_texture(
@@ -1504,6 +1805,63 @@ impl MechanicalRenderContext {
         Ok(())
     }
 
+    pub(crate) fn in_flight_tracker(&self) -> Arc<InFlightTracker> {
+        Arc::clone(&self.in_flight_tracker)
+    }
+
+    pub(super) fn has_async_gpu_error(&self) -> bool {
+        self.in_flight_tracker.has_async_gpu_error()
+    }
+
+    fn drain_in_flight(&mut self) {
+        self.in_flight_tracker.drain();
+    }
+
+    pub(super) fn clear_frame_sub_completions(&mut self) {
+        self.frame_canvas_completions.clear();
+        #[cfg(feature = "native-ore-metal-experimental")]
+        self.frame_ore_completions.clear();
+    }
+
+    pub(super) fn capture_last_ore_submission(&mut self) {
+        #[cfg(feature = "native-ore-metal-experimental")]
+        {
+            let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+            if let Some(OreContext::Metal(ore)) = context.m_ore_context.as_deref_mut() {
+                if let Ok(mut ore) = ore.try_borrow_mut() {
+                    if let Some(submission) = ore.take_last_submission() {
+                        self.frame_ore_completions.push(submission);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn wait_for_gpu(&mut self) -> Result<(), RendererError> {
+        self.clear_frame_sub_completions();
+        self.drain_in_flight();
+        #[cfg(feature = "native-ore-metal-experimental")]
+        {
+            let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+            if let Some(OreContext::Metal(ore)) = context.m_ore_context.as_deref_mut() {
+                let mut ore = ore.try_borrow_mut().map_err(|_| {
+                    RendererError::NativeMetal(
+                        "cannot wait for GPU while ORE context is actively borrowed".into(),
+                    )
+                })?;
+                // `ore.waitForGPU()` returns strictly after every committed ORE
+                // completion handler (and its `set_async_error_hook` into
+                // `self.in_flight_tracker.errors`) has run, so consuming from
+                // `in_flight_tracker` alone avoids double-reporting ORE errors.
+                ore.waitForGPU();
+            }
+        }
+        if let Some(error) = self.in_flight_tracker.take_async_error() {
+            return Err(RendererError::NativeMetal(error));
+        }
+        Ok(())
+    }
+
     pub(super) fn finish(
         &mut self,
         current_frame_number: u64,
@@ -1518,34 +1876,150 @@ impl MechanicalRenderContext {
         safe_frame_number: u64,
         drawable: &ProtocolObject<dyn objc2_metal::MTLDrawable>,
         readback: Option<&super::NativeMetalReadback>,
+        on_present_complete: Option<Box<dyn FnOnce() + Send>>,
+        on_async_failure: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<MechanicalCompletionToken, RendererError> {
+        // Wrap immediately so any early pre-commit failure or unwind still
+        // delivers the caller's one-shot completion callback exactly once.
+        let mut on_present_complete = OneShotOnDrop(on_present_complete);
+        let canvas_completions = std::mem::take(&mut self.frame_canvas_completions);
+        #[cfg(feature = "native-ore-metal-experimental")]
+        let ore_completions = std::mem::take(&mut self.frame_ore_completions);
+        // Surface any already-failed prior asynchronous submission BEFORE
+        // committing or presenting this frame, rather than attributing an older
+        // failure to a newly presented drawable or completed readback.
+        if let Some(error) = self.in_flight_tracker.take_async_error() {
+            return Err(RendererError::NativeMetal(error));
+        }
         let queue = self.frame_queue.clone().ok_or_else(|| {
             RendererError::NativeMetal("mechanical frame lost its queue snapshot".into())
         })?;
         let completion = self.finish_impl(current_frame_number, safe_frame_number)?;
         let mut committed_guard = CommittedFrameWaitGuard::new(completion.clone());
-        let presentation_result = match make_command_buffer_on_queue(&queue) {
-            Ok(command_buffer) => {
-                let encoded = match readback {
-                    Some(readback) => readback.encode(&command_buffer),
-                    None => Ok(()),
-                };
-                encoded.and_then(|()| {
-                    command_buffer.presentDrawable(drawable);
-                    let presentation = NativeMetalSubmissionCompletion::commit(&command_buffer);
-                    presentation.wait()
-                })
+        let command_buffer = match make_command_buffer_on_queue(&queue) {
+            Ok(command_buffer) => command_buffer,
+            Err(error) => {
+                let source_result = completion.wait();
+                if let Err(RendererError::NativeMetal(ref msg)) = source_result {
+                    self.in_flight_tracker.error_state().clear_pending_if_eq(msg);
+                }
+                committed_guard.disarm();
+                return finish_present_result(source_result, Err(error)).map(|()| completion);
             }
-            Err(error) => Err(error),
         };
-        // Always observe the source completion before disarming the guard.
-        // If both submissions fail, the source error is authoritative because
-        // it covers the committed callback/ring lifetime that this method
-        // owns; presentation failure is only returned when source work was
-        // successful.
-        let source_result = completion.wait();
+        if let Some(readback) = readback {
+            // Explicit pixel readback requires synchronous GPU completion
+            // before returning so callers can immediately inspect readback bytes.
+            let presentation_result = readback.encode(&command_buffer).and_then(|()| {
+                command_buffer.presentDrawable(drawable);
+                let presentation = NativeMetalSubmissionCompletion::commit(&command_buffer);
+                presentation.wait()
+            });
+            // Always observe the source completion before disarming the guard.
+            // If both submissions fail, the source error is authoritative because
+            // it covers the committed callback/ring lifetime that this method
+            // owns; presentation failure is only returned when source work was
+            // successful.
+            let source_result = completion.wait();
+            committed_guard.disarm();
+            let errors = self.in_flight_tracker.error_state();
+            if let Err(RendererError::NativeMetal(ref msg)) = source_result {
+                errors.clear_pending_if_eq(msg);
+            }
+            // Wait strictly on offscreen canvas and ORE submissions belonging
+            // to THIS frame so neither a current sub-pass failure is missed nor
+            // an unrelated earlier frame's failure is misattributed here.
+            let mut sub_pass_result = Ok(());
+            for canvas in canvas_completions {
+                if let Err(error) = canvas.wait() {
+                    if let RendererError::NativeMetal(ref msg) = error {
+                        errors.clear_pending_if_eq(msg);
+                    }
+                    if sub_pass_result.is_ok() {
+                        sub_pass_result = Err(error);
+                    }
+                }
+            }
+            #[cfg(feature = "native-ore-metal-experimental")]
+            for ore in ore_completions {
+                if let Err(msg) = ore.wait() {
+                    errors.clear_pending_if_eq(&msg);
+                    if sub_pass_result.is_ok() {
+                        sub_pass_result = Err(RendererError::NativeMetal(msg));
+                    }
+                }
+            }
+            let callback_result = on_present_complete
+                .run()
+                .map_err(RendererError::NativeMetal);
+            self.in_flight_tracker.retire_completed();
+            let frame_result = finish_present_result(source_result, presentation_result);
+            let frame_result = finish_present_result(frame_result, sub_pass_result);
+            return finish_present_result(frame_result, callback_result).map(|()| completion);
+        }
+
+        // Normal presentation pipelines asynchronously up to `kBufferRingSize`
+        // (= 3) frames in flight: `RenderContextMetal::prepare_to_flush` gates
+        // CPU work only when all three buffer-ring slots are busy, while
+        // `self.in_flight_tracker` retains committed render and presentation
+        // command buffers for `wait_for_gpu()`, queue-switch, and `Drop` draining.
+        if let Some(failure_hook) = on_async_failure.as_ref() {
+            completion.set_error_hook(Arc::clone(failure_hook));
+            for canvas in canvas_completions {
+                canvas.set_error_hook(Arc::clone(failure_hook));
+            }
+            #[cfg(feature = "native-ore-metal-experimental")]
+            for ore in ore_completions {
+                ore.set_error_hook(Arc::clone(failure_hook));
+            }
+        }
+        command_buffer.presentDrawable(drawable);
+        let present_completion = MechanicalCompletionToken::default();
+        let present_completion_for_handler = present_completion.clone();
+        let errors_for_handler = self.in_flight_tracker.error_state();
+        commit_async_with_callback(&command_buffer, move |result| {
+            // On GPU presentation failure, publish renderer health and restore
+            // player render demand BEFORE dispatching `on_present_complete` so
+            // a host woken by the completion callback never observes stale
+            // `HEALTHY` or `render_required == false`.
+            let mut failure_notified = false;
+            if let Err(ref gpu_error) = result {
+                errors_for_handler.record_error(Some(gpu_error.clone()));
+                if let Some(ref failure_hook) = on_async_failure {
+                    let hook = Arc::clone(failure_hook);
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        hook();
+                    }));
+                    failure_notified = true;
+                }
+            }
+            // Deliver `on_present_complete` BEFORE marking `present_completion`
+            // complete so `retire_completed()` / `wait_for_gpu()` cannot observe
+            // completion ahead of callback delivery, while containing callback
+            // panics so `mark_complete` always runs.
+            let callback_result = on_present_complete.run();
+            let combined = match (result, callback_result) {
+                (Err(gpu_error), _) => Err(gpu_error),
+                (Ok(()), Err(callback_error)) => {
+                    errors_for_handler.record_error(Some(callback_error.clone()));
+                    if !failure_notified {
+                        if let Some(failure_hook) = on_async_failure {
+                            let _ =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                    failure_hook();
+                                }));
+                        }
+                    }
+                    Err(callback_error)
+                }
+                (Ok(()), Ok(())) => Ok(()),
+            };
+            present_completion_for_handler.mark_complete(combined);
+        });
+        self.in_flight_tracker
+            .push_submission(false, command_buffer, present_completion);
         committed_guard.disarm();
-        finish_present_result(source_result, presentation_result).map(|()| completion)
+        Ok(completion)
     }
 
     fn finish_impl(
@@ -1574,7 +2048,10 @@ impl MechanicalRenderContext {
     pub(super) fn finish_canvas(&mut self, canvas: &mut RenderCanvas) -> Result<(), RendererError> {
         // ScriptedCanvas::endFrame / finishRenderCanvasExecutable use the
         // canvas target and default (zero) frame serials, then commit once.
-        self.flush_and_commit(canvas.renderTarget(), 0, 0)?;
+        let token = self.flush_and_commit(canvas.renderTarget(), 0, 0)?;
+        self.frame_canvas_completions
+            .retain(|existing| !existing.is_complete() || existing.error().is_some());
+        self.frame_canvas_completions.push(token);
         Ok(())
     }
 
@@ -1586,11 +2063,14 @@ impl MechanicalRenderContext {
         resources: nux_render_api::RenderCanvasFlushResources,
     ) -> Result<(), RendererError> {
         if resources.external_command_buffer.is_null() {
-            self.flush_and_commit(
+            let token = self.flush_and_commit(
                 canvas.renderTarget(),
                 resources.current_frame_number,
                 resources.safe_frame_number,
             )?;
+            self.frame_canvas_completions
+                .retain(|existing| !existing.is_complete() || existing.error().is_some());
+            self.frame_canvas_completions.push(token);
         } else {
             let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
             unsafe {
@@ -1751,8 +2231,8 @@ impl MechanicalRenderContext {
         // Only committed commands enter the teardown fence. The existing
         // unwind guard commits/drains an armed callback before propagating a
         // flush panic, so an unsent command can never deadlock final release.
-        self.in_flight.retain(|(_, token)| !token.is_complete());
-        self.in_flight.push((command_wait, completion.clone()));
+        self.in_flight_tracker
+            .push_submission(true, command_wait, completion.clone());
         source_guard.disarm();
         Ok(completion)
     }

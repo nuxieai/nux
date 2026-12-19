@@ -320,8 +320,19 @@ impl RenderPassMetalState {
             }
         }
         // for (auto& t : bgMetal->m_mtlTextures)
-        for t in bgMetal.m_mtlTextures.iter() {
+        for (texture_index, t) in bgMetal.m_mtlTextures.iter().enumerate() {
             let slots = pipeline.slots(groupIndex, t.binding, SlotSpace::texture);
+            if slots.vs == BindingMap::kAbsent && slots.fs == BindingMap::kAbsent {
+                continue;
+            }
+            if let Some(view) = bgMetal
+                .base
+                .retained_view(texture_index)
+                .and_then(|handle| handle.downcast_ref::<TextureViewMetal>())
+                && let Some(base_texture) = view.baseTexture()
+            {
+                base_texture.markBound();
+            }
             let encoder = self.m_mtlEncoder.as_ref();
             // if (slots.vs != BindingMap::kAbsent)
             if slots.vs != BindingMap::kAbsent

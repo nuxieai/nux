@@ -252,6 +252,16 @@ pub struct RiveRenderBufferHandle {
     // before its backend execution owner. Identity and lifetime are bundled so
     // a handle can never carry only one half of its execution-domain edge.
     execution_domain: Option<AttachedExecutionDomain>,
+    #[cfg(all(
+        feature = "native-metal-experimental",
+        any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "tvos",
+            target_os = "visionos"
+        )
+    ))]
+    metal_slot_sync: crate::native_metal::MetalRenderBufferSlotSync,
 }
 
 impl RiveRenderBufferHandle {
@@ -262,6 +272,16 @@ impl RiveRenderBufferHandle {
         (!source.get().is_null()).then_some(Self {
             source,
             execution_domain: None,
+            #[cfg(all(
+                feature = "native-metal-experimental",
+                any(
+                    target_os = "ios",
+                    target_os = "macos",
+                    target_os = "tvos",
+                    target_os = "visionos"
+                )
+            ))]
+            metal_slot_sync: crate::native_metal::MetalRenderBufferSlotSync::default(),
         })
     }
 
@@ -281,6 +301,23 @@ impl RiveRenderBufferHandle {
             resource_domain,
             _domain_guard: domain_guard,
         });
+        self
+    }
+
+    #[cfg(all(
+        feature = "native-metal-experimental",
+        any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "tvos",
+            target_os = "visionos"
+        )
+    ))]
+    pub(crate) fn with_metal_slot_sync(
+        mut self,
+        sync: crate::native_metal::MetalRenderBufferSlotSync,
+    ) -> Self {
+        self.metal_slot_sync = sync;
         self
     }
 
@@ -340,6 +377,30 @@ impl nux_render_api::RenderBuffer for RiveRenderBufferHandle {
     }
 
     fn map_mut(&mut self) -> &mut [u8] {
+        #[cfg(all(
+            feature = "native-metal-experimental",
+            any(
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "tvos",
+                target_os = "visionos"
+            )
+        ))]
+        if self.source().flags() != RenderBufferFlags::mappedOnceAtInitialization
+            && self.metal_slot_sync.is_attached()
+        {
+            // SAFETY: `with_metal_slot_sync` is installed exclusively by
+            // `NativeMetalFactory::make_render_buffer`, whose allocation is
+            // `RenderBufferMetal` with `RiveRenderBuffer` at offset 0.
+            let back_idx =
+                unsafe { (&*self.source.get().cast::<RiveRenderBuffer>()).backBufferIdx() };
+            if let Ok(back_idx) = usize::try_from(back_idx) {
+                crate::native_metal::sync_mutable_render_buffer_slot(
+                    back_idx,
+                    &mut self.metal_slot_sync,
+                );
+            }
+        }
         let size = self.source().sizeInBytes();
         let mapped = self.source_mut().map().cast::<u8>();
         let mapped = if size == 0 && mapped.is_null() {

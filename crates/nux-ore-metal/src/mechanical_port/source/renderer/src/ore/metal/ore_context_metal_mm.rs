@@ -29,6 +29,7 @@
 use super::*;
 
 use core::ffi::c_void;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -138,31 +139,6 @@ pub struct MetalRiveTextureBridge {
     pub texture: NativeTexture,
 }
 
-/// Product-facing result token for the one source command-buffer completion
-/// callback installed by `endFrame`.
-#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-#[derive(Clone)]
-pub struct MetalSubmissionCompletion {
-    result: Arc<Mutex<Option<Result<(), String>>>>,
-}
-
-#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-impl MetalSubmissionCompletion {
-    pub fn result(&self) -> Option<Result<(), String>> {
-        self.result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn complete(&self, result: Result<(), String>) {
-        *self
-            .result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
-    }
-}
-
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 fn command_buffer_completion_result(
     status: MTLCommandBufferStatus,
@@ -177,26 +153,25 @@ fn command_buffer_completion_result(
 }
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-fn finish_source_completion(
-    deferredBindGroups: &mut Vec<AnyResourceHandle>,
-    completedSerial: &AtomicU64,
-    finishedSerial: u64,
+fn complete_in_flight_submission(
+    deferredBindGroups: &Mutex<Vec<AnyResourceHandle>>,
+    guard: &mut InFlightCompletionGuard,
     publishProductResult: impl FnOnce(),
 ) {
-    deferredBindGroups.clear();
-    let mut completed = completedSerial.load(Ordering::Relaxed);
-    while finishedSerial > completed {
-        match completedSerial.compare_exchange_weak(
-            completed,
-            finishedSerial,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => break,
-            Err(observed) => completed = observed,
-        }
+    {
+        let mut deferred = deferredBindGroups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        deferred.clear();
     }
+    // Phase 1: advance `completedSerial` across the contiguous completed prefix
+    // after deferred bind groups drop and strictly before publishing the product
+    // completion result.
+    guard.mark_serial_completed();
     publishProductResult();
+    // Phase 2: retire the in-flight slot and wake `waitForGPU` / `beginFrame` /
+    // `Drop` waiters strictly after the product result is visible.
+    guard.retire();
 }
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
@@ -721,6 +696,10 @@ impl ContextMetal {
         };
         // #endif
         *texture.m_mtlTexture = Some(native);
+        texture.attachSync(
+            Arc::clone(&*self.m_bufferState),
+            Arc::clone(&*self.m_pipelining),
+        );
         if let Some(label) = desc.label {
             texture
                 .m_mtlTexture
@@ -1369,6 +1348,7 @@ impl ContextMetal {
                 debug_assert!(false, "TextureViewMetal base must be TextureMetal");
                 continue;
             };
+            baseTex.markBound();
             let attachment = unsafe { color_attachments.objectAtIndexedSubscript(i) };
             attachment.setTexture(mtlTex.as_ref().map(Retained::as_ref));
             let hasView = !same_native_texture(mtlTex.as_ref(), baseTex.m_mtlTexture.as_ref());
@@ -1400,6 +1380,9 @@ impl ContextMetal {
                 let resolveTex = resolveView.mtlTexture();
                 attachment.setResolveTexture(resolveTex.as_ref().map(Retained::as_ref));
                 let resolveBaseTex = resolveView.baseTexture();
+                if let Some(resolveBaseTex) = resolveBaseTex {
+                    resolveBaseTex.markBound();
+                }
                 let resolveHasView = !same_native_texture(
                     resolveTex.as_ref(),
                     resolveBaseTex
@@ -1441,6 +1424,7 @@ impl ContextMetal {
                 debug_assert!(false, "depth view base must be TextureMetal");
                 return None;
             };
+            dsTex.markBound();
             let depthHasView = !same_native_texture(depthTex.as_ref(), dsTex.m_mtlTexture.as_ref());
             let depth = descriptor.depthAttachment();
             depth.setTexture(depthTex.as_ref().map(Retained::as_ref));
@@ -1529,6 +1513,10 @@ impl ContextMetal {
         };
         let mut texture = TextureMetal::new(&texDesc);
         *texture.m_mtlTexture = mtlTexture;
+        texture.attachSync(
+            Arc::clone(&*self.m_bufferState),
+            Arc::clone(&*self.m_pipelining),
+        );
         let texture = ResourceHandle::new_texture_in_domain(
             self.base.state.manager(),
             self.base.state.resourceDomain(),
@@ -1576,7 +1564,16 @@ impl ContextMetal {
         device: NativeDevice,
         queue: NativeQueue,
     ) -> Option<Box<ContextMetal>> {
-        let mut ctx = Box::new(ContextMetal::new());
+        unsafe { Self::MakeWithMaxInFlight(device, queue, MAX_IN_FLIGHT_FRAMES) }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) unsafe fn MakeWithMaxInFlight(
+        device: NativeDevice,
+        queue: NativeQueue,
+        max_in_flight_frames: usize,
+    ) -> Option<Box<ContextMetal>> {
+        let mut ctx = Box::new(ContextMetal::with_max_in_flight(max_in_flight_frames));
         *ctx.m_mtlDevice = device;
         *ctx.m_mtlQueue = queue;
         let device = ctx.m_mtlDevice.clone();
@@ -1589,6 +1586,17 @@ impl ContextMetal {
     /// without inspecting them; public Rust callers must prove that pairing.
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn MakeChecked(device: NativeDevice, queue: NativeQueue) -> Option<Box<ContextMetal>> {
+        Self::MakeCheckedWithMaxInFlight(device, queue, MAX_IN_FLIGHT_FRAMES)
+    }
+
+    /// Checked constructor allowing callers/tests to specify the bounded
+    /// in-flight frame ring depth (clamped to at least 1).
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub fn MakeCheckedWithMaxInFlight(
+        device: NativeDevice,
+        queue: NativeQueue,
+        max_in_flight_frames: usize,
+    ) -> Option<Box<ContextMetal>> {
         if let (Some(device), Some(queue)) = (device.as_ref(), queue.as_ref()) {
             let queue_device = queue.device();
             if Retained::as_ptr(&queue_device) != Retained::as_ptr(device) {
@@ -1597,12 +1605,41 @@ impl ContextMetal {
         }
         // SAFETY: the identity check above establishes the source constructor's
         // paired-device/queue backend precondition.
-        unsafe { Self::Make(device, queue) }
+        unsafe { Self::MakeWithMaxInFlight(device, queue, max_in_flight_frames) }
+    }
+
+    /// Replaces the command queue after draining all committed in-flight ORE
+    /// submissions on the previous queue so distinct Metal queues never race on
+    /// shared canvas, drawable, or buffer resources.
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub fn set_command_queue(&mut self, queue: NativeQueue) -> bool {
+        if let (Some(device), Some(queue_ref)) = (self.m_mtlDevice.as_ref(), queue.as_ref()) {
+            let queue_device = queue_ref.device();
+            if Retained::as_ptr(&queue_device) != Retained::as_ptr(device) {
+                return false;
+            }
+        }
+        let changed = match (self.m_mtlQueue.as_ref(), queue.as_ref()) {
+            (Some(a), Some(b)) => Retained::as_ptr(a) != Retained::as_ptr(b),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.drain_committed_in_flight();
+            *self.m_mtlQueue = queue;
+        }
+        true
     }
 
     // void ContextMetal::beginFrame(const FrameDescriptor&)
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn beginFrame(&mut self, _descriptor: &FrameDescriptor) {
+        // Gate CPU recording only when the in-flight frame ring is full so
+        // fewer than `max_in_flight_frames` overlap asynchronously with the GPU
+        // while keeping `BufferMetal` backing pools bounded.
+        self.m_pipelining.wait_for_slot();
+        self.prune_retired_commands();
+        *self.m_lastSubmission = None;
         *self.m_mtlCommandBuffer = self
             .m_mtlQueue
             .as_ref()
@@ -1618,7 +1655,12 @@ impl ContextMetal {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn waitForGPU(&mut self) {
         // #if defined(ORE_BACKEND_METAL)
-        if let Some(command_buffer) = self.m_mtlCommandBuffer.as_ref() {
+        // Drain every committed in-flight frame first (previously `waitForGPU`
+        // only checked `m_mtlCommandBuffer`, which is `None` after `endFrame`).
+        self.drain_committed_in_flight();
+        if let Some(command_buffer) = self.m_mtlCommandBuffer.as_ref()
+            && command_buffer.status() != MTLCommandBufferStatus::NotEnqueued
+        {
             command_buffer.waitUntilCompleted();
         }
         // #endif
@@ -1630,8 +1672,9 @@ impl ContextMetal {
         let _ = self.end_frame_with_completion();
     }
 
-    /// Commits through the single pinned completion callback while exposing
-    /// the command-buffer status to the authenticated product readback seam.
+    /// Commits asynchronously through the completion callback, releasing the
+    /// in-flight frame slot, advancing `completedSerial` monotonically, and
+    /// dropping deferred bind groups once the GPU finishes the command buffer.
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn end_frame_with_completion(&mut self) -> Option<MetalSubmissionCompletion> {
         // if (m_mtlCommandBuffer) {
@@ -1648,17 +1691,28 @@ impl ContextMetal {
                 pending.borrow_mut().reset();
             }
         }
+        self.prune_retired_commands();
         if let Some(command_buffer) = self.m_mtlCommandBuffer.take() {
             // Capture the exact authored deferred owner vector and clear it
             // before publishing the completed serial, as in the pinned block.
             let finishedSerial = self.currentSerial();
-            let completedSerial = self.m_completedSerial.clone();
             let deferredBindGroups =
                 Arc::new(Mutex::new(core::mem::take(&mut *self.m_deferredBindGroups)));
-            let submission = MetalSubmissionCompletion {
-                result: Arc::new(Mutex::new(None)),
-            };
+            let submission = MetalSubmissionCompletion::new();
             let submission_for_handler = submission.clone();
+            let submission_for_drop = submission.clone();
+            let pipelining_for_handler = Arc::clone(&*self.m_pipelining);
+            let pipelining_for_drop = Arc::clone(&*self.m_pipelining);
+            let in_flight_guard = Mutex::new(Some(self.m_pipelining.record_submitted(
+                finishedSerial,
+                Some(Box::new(move || {
+                    let message =
+                        "Metal command buffer completion handler dropped without invocation"
+                            .to_owned();
+                    pipelining_for_drop.record_error(message.clone());
+                    submission_for_drop.complete(Err(message));
+                })),
+            )));
 
             let completion = block2::RcBlock::new(
                 move |command_buffer: std::ptr::NonNull<
@@ -1673,21 +1727,24 @@ impl ContextMetal {
                             .error()
                             .map(|error| format!("Metal command buffer failed: {error:?}")),
                     );
-                    let mut deferredBindGroups = deferredBindGroups
+                    if let Err(ref error) = result {
+                        pipelining_for_handler.record_error(error.clone());
+                    }
+                    let taken_guard = in_flight_guard
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    finish_source_completion(
-                        &mut deferredBindGroups,
-                        &completedSerial,
-                        finishedSerial,
-                        || {
-                            // Product observation is terminal: source
-                            // deferred-owner and completed-serial lifetime
-                            // bookkeeping must already be visible when `result()`
-                            // becomes ready.
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(mut guard) = taken_guard {
+                        complete_in_flight_submission(&deferredBindGroups, &mut guard, || {
                             submission_for_handler.complete(result);
-                        },
-                    );
+                        });
+                    } else {
+                        let mut deferred = deferredBindGroups
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        deferred.clear();
+                        submission_for_handler.complete(result);
+                    }
                 },
             );
             // Metal copies the completion block and invokes it on an internal
@@ -1696,6 +1753,9 @@ impl ContextMetal {
                 command_buffer.addCompletedHandler(std::ptr::from_ref(&*completion).cast_mut());
             }
             command_buffer.commit();
+            self.m_inFlightCommands
+                .push_back((finishedSerial, command_buffer));
+            *self.m_lastSubmission = Some(submission.clone());
             Some(submission)
         } else {
             None
@@ -1862,6 +1922,10 @@ impl ContextMetal {
         };
         let mut texture = TextureMetal::new(&texture_desc);
         *texture.m_mtlTexture = Some(native.clone());
+        texture.attachSync(
+            Arc::clone(&*self.m_bufferState),
+            Arc::clone(&*self.m_pipelining),
+        );
         let texture = ResourceHandle::new_texture_in_domain(
             self.base.state.manager(),
             self.base.state.resourceDomain(),
@@ -1925,6 +1989,10 @@ impl ContextMetal {
         let mut texture = TextureMetal::new(&texDesc);
         // Borrow — caller owns the native texture via RenderImage.
         *texture.m_mtlTexture = mtlTex.clone();
+        texture.attachSync(
+            Arc::clone(&*self.m_bufferState),
+            Arc::clone(&*self.m_pipelining),
+        );
         let texture = ResourceHandle::new_texture_in_domain(
             self.base.state.manager(),
             self.base.state.resourceDomain(),
@@ -2144,16 +2212,21 @@ mod tests {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     #[test]
     fn product_completion_is_published_after_source_serial_becomes_reusable() {
-        let completed = AtomicU64::new(0);
+        let completed = Arc::new(AtomicU64::new(0));
+        let pipelining = FramePipeliningState::new(Arc::clone(&completed), MAX_IN_FLIGHT_FRAMES);
+        let mut guard = pipelining.record_submitted(1, None);
         let published = std::cell::Cell::new(false);
-        let mut deferred = Vec::new();
+        let deferred = Mutex::new(Vec::new());
 
-        finish_source_completion(&mut deferred, &completed, 1, || {
-            assert_eq!(completed.load(Ordering::Relaxed), 1);
+        complete_in_flight_submission(&deferred, &mut guard, || {
+            assert_eq!(completed.load(Ordering::Acquire), 1);
+            assert_eq!(pipelining.in_flight_count(), 1);
             published.set(true);
         });
 
         assert!(published.get());
+        assert_eq!(pipelining.in_flight_count(), 0);
+        assert_eq!(pipelining.retired_serial(), 1);
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
@@ -2167,23 +2240,27 @@ mod tests {
         }
 
         let stage = Arc::new(AtomicU64::new(0));
-        let completed = AtomicU64::new(0);
-        let mut deferred = vec![
+        let completed = Arc::new(AtomicU64::new(0));
+        let pipelining = FramePipeliningState::new(Arc::clone(&completed), MAX_IN_FLIGHT_FRAMES);
+        let mut guard = pipelining.record_submitted(7, None);
+        let deferred = Mutex::new(vec![
             ResourceHandle::new(
                 None,
                 crate::gpu_resource::TestGPUResource::new(CompletionDropProbe(stage.clone())),
             )
             .erase(),
-        ];
+        ]);
 
-        finish_source_completion(&mut deferred, &completed, 7, || {
+        complete_in_flight_submission(&deferred, &mut guard, || {
             assert_eq!(stage.load(Ordering::Relaxed), 1);
-            assert_eq!(completed.load(Ordering::Relaxed), 7);
+            assert_eq!(completed.load(Ordering::Acquire), 7);
+            assert_eq!(pipelining.retired_serial(), 0);
             stage.store(2, Ordering::Relaxed);
         });
 
-        assert!(deferred.is_empty());
+        assert!(deferred.lock().expect("deferred lock").is_empty());
         assert_eq!(stage.load(Ordering::Relaxed), 2);
+        assert_eq!(pipelining.retired_serial(), 7);
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
@@ -2720,5 +2797,680 @@ fragment float4 fs_main() { return float4(1.0); }
             context.lastError(),
             "beginRenderPass: beginFrame has not created a command buffer"
         );
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[test]
+    fn pipelining_state_bounds_in_flight_and_handles_out_of_order_completion() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let completed = Arc::new(AtomicU64::new(0));
+        let pipelining = FramePipeliningState::new(Arc::clone(&completed), MAX_IN_FLIGHT_FRAMES);
+        assert_eq!(pipelining.max_in_flight(), 3);
+
+        // First 3 frames acquire slots without blocking.
+        pipelining.wait_for_slot();
+        let mut g1 = pipelining.record_submitted(1, None);
+        pipelining.wait_for_slot();
+        let mut g2 = pipelining.record_submitted(2, None);
+        pipelining.wait_for_slot();
+        let abnormal_submission = MetalSubmissionCompletion::new();
+        let abnormal_for_drop = abnormal_submission.clone();
+        let g3 = pipelining.record_submitted(
+            3,
+            Some(Box::new(move || {
+                abnormal_for_drop.complete(Err("abnormal drop".to_owned()));
+            })),
+        );
+        assert_eq!(pipelining.in_flight_count(), 3);
+        assert_eq!(pipelining.peak_in_flight(), 3);
+
+        // 4th frame blocks until the oldest frame (serial 1) retires.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (unblocked_tx, unblocked_rx) = mpsc::channel();
+        let waiter = Arc::clone(&pipelining);
+        let thread = thread::spawn(move || {
+            started_tx.send(()).expect("signal waiter start");
+            waiter.wait_for_slot();
+            unblocked_tx.send(()).expect("signal waiter unblocked");
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter started");
+        assert!(
+            unblocked_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "4th frame must wait while 3 frames are in flight"
+        );
+
+        // Out-of-order retirement of frame 2 before frame 1 keeps BOTH
+        // `completedSerial` at 0 and the 4th frame blocked so `BufferMetal`
+        // pools cannot grow past `MAX_IN_FLIGHT_FRAMES`.
+        g2.retire();
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+        assert_eq!(pipelining.retired_serial(), 0);
+        assert!(
+            unblocked_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "out-of-order completion of frame 2 must not admit frame 4 before frame 1 retires"
+        );
+
+        // Phase 1 (`mark_serial_completed`) advances `completedSerial` to 2,
+        // while keeping waiters blocked until Phase 2 (`retire`) runs.
+        g1.mark_serial_completed();
+        assert_eq!(completed.load(Ordering::Acquire), 2);
+        assert_eq!(pipelining.retired_serial(), 0);
+        assert!(
+            unblocked_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "phase-1 serial publication must not unblock waiters before phase-2 retirement"
+        );
+
+        // Phase 2 retirement of frame 1 pops contiguous frames 1..=2 and unblocks frame 4.
+        g1.retire();
+        assert_eq!(pipelining.retired_serial(), 2);
+        assert_eq!(pipelining.in_flight_count(), 1);
+        unblocked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter unblocked after contiguous front retired");
+        thread.join().expect("waiter joined");
+
+        // `wait_until_in_flight_serial_retired` returns immediately for serials
+        // already retired, blocks on in-flight serial 3, and never blocks on
+        // an uncommitted future serial once serial 3 retires.
+        pipelining.wait_until_in_flight_serial_retired(2);
+
+        // Dropping guard 3 without explicit `retire()` runs the abnormal-drop
+        // callback so `MetalSubmissionCompletion::result()` never stays `None`
+        // and `wait_until_drained()` cannot deadlock.
+        drop(g3);
+        pipelining.wait_until_drained();
+        assert_eq!(completed.load(Ordering::Acquire), 3);
+        assert_eq!(pipelining.retired_serial(), 3);
+        assert_eq!(pipelining.in_flight_count(), 0);
+        assert_eq!(
+            abnormal_submission.result(),
+            Some(Err("abnormal drop".to_owned()))
+        );
+        pipelining.wait_until_in_flight_serial_retired(99);
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    fn make_rgba8_pipeline(
+        context: &mut ContextMetal,
+        source: &[u8],
+        binding_map: &[u8],
+        layout_entries: &[BindGroupLayoutEntry],
+    ) -> (AnyResourceHandle, AnyResourceHandle) {
+        let shader = context
+            .makeShaderModule(&ShaderModuleDesc {
+                code: Some(source),
+                codeSize: source.len() as u32,
+                bindingMapBytes: Some(binding_map),
+                bindingMapSize: binding_map.len() as u32,
+                ..ShaderModuleDesc::default()
+            })
+            .expect("compile test shader");
+        let layout = context
+            .makeBindGroupLayout(&BindGroupLayoutDesc {
+                groupIndex: 0,
+                entries: Some(layout_entries),
+                entryCount: layout_entries.len() as u32,
+                ..BindGroupLayoutDesc::default()
+            })
+            .expect("bind group layout");
+        let layouts = [Some(&layout)];
+        let pipeline = context
+            .makePipeline(
+                &PipelineDesc {
+                    vertexModule: Some(&shader),
+                    fragmentModule: Some(&shader),
+                    colorTargets: [
+                        crate::types::ColorTargetState {
+                            format: TextureFormat::rgba8unorm,
+                            ..crate::types::ColorTargetState::default()
+                        },
+                        crate::types::ColorTargetState::default(),
+                        crate::types::ColorTargetState::default(),
+                        crate::types::ColorTargetState::default(),
+                    ],
+                    bindGroupLayouts: Some(&layouts),
+                    bindGroupLayoutCount: 1,
+                    ..PipelineDesc::default()
+                },
+                None,
+            )
+            .expect("rgba8 pipeline");
+        (layout, pipeline)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    fn make_rgba8_targets(
+        context: &ContextMetal,
+        count: usize,
+        size: usize,
+    ) -> (
+        Vec<Retained<ProtocolObject<dyn objc2_metal::MTLTexture>>>,
+        Vec<AnyResourceHandle>,
+        bool,
+    ) {
+        let device = context.device().expect("live Metal device");
+        let storage_mode = uploadableTextureStorageMode(&Some(device.clone()));
+        let can_readback = storage_mode == objc2_metal::MTLStorageMode::Shared;
+        let mut targets = Vec::with_capacity(count);
+        let mut views = Vec::with_capacity(count);
+        for _ in 0..count {
+            let td = MTLTextureDescriptor::new();
+            td.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            td.setStorageMode(storage_mode);
+            td.setUsage(MTLTextureUsage::RenderTarget);
+            unsafe {
+                td.setWidth(size);
+                td.setHeight(size);
+                td.setMipmapLevelCount(1);
+            }
+            let texture = device
+                .newTextureWithDescriptor(&td)
+                .expect("render target texture");
+            let view = context
+                .wrap_native_texture(texture.clone(), size as u32, size as u32, true)
+                .expect("wrap render target");
+            targets.push(texture);
+            views.push(view);
+        }
+        (targets, views, can_readback)
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    fn draw_fullscreen_pass(
+        context: &mut ContextMetal,
+        view: &AnyResourceHandle,
+        pipeline: &AnyResourceHandle,
+        bind_group: &AnyResourceHandle,
+        size: usize,
+    ) {
+        let mut pass = context
+            .beginRenderPass(
+                &RenderPassDesc {
+                    colorAttachments: [
+                        ColorAttachment {
+                            view: Some(view),
+                            ..ColorAttachment::default()
+                        },
+                        ColorAttachment::default(),
+                        ColorAttachment::default(),
+                        ColorAttachment::default(),
+                    ],
+                    ..RenderPassDesc::default()
+                },
+                None,
+            )
+            .expect("begin frame pass");
+        pass.setPipeline(Some(pipeline));
+        pass.setBindGroup(0, Some(bind_group), None, 0);
+        pass.setViewport(0.0, 0.0, size as f32, size as f32, 0.0, 1.0);
+        pass.draw(3, 1, 0, 0);
+        pass.finish();
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    fn assert_shared_pixel(
+        texture: &ProtocolObject<dyn objc2_metal::MTLTexture>,
+        size: usize,
+        expected: [u8; 4],
+        frame_idx: usize,
+    ) {
+        use objc2_metal::{MTLOrigin, MTLRegion, MTLSize};
+
+        let mut pixels = vec![0_u8; size * size * 4];
+        let ptr = std::ptr::NonNull::new(pixels.as_mut_ptr().cast::<c_void>())
+            .expect("readback buffer");
+        unsafe {
+            texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                ptr,
+                size * 4,
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: size,
+                        height: size,
+                        depth: 1,
+                    },
+                },
+                0,
+            );
+        }
+        for channel in 0..4 {
+            assert!(
+                pixels[channel].abs_diff(expected[channel]) <= 1,
+                "frame {frame_idx} channel {channel}: got {}, expected {} (data hazard)",
+                pixels[channel],
+                expected[channel],
+            );
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[test]
+    fn multi_frame_pipelining_reuses_backings_without_hazards_and_wait_for_gpu_drains() {
+        let Some(mut context) = live_context() else {
+            return;
+        };
+        assert_eq!(context.max_in_flight_frames(), MAX_IN_FLIGHT_FRAMES);
+        let source = br#"
+#include <metal_stdlib>
+using namespace metal;
+struct UniformColor { float4 color; };
+struct VsOut { float4 pos [[position]]; };
+vertex VsOut vs_main(uint vid [[vertex_id]]) {
+    float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return VsOut { float4(pos[vid], 0.0, 1.0) };
+}
+fragment float4 fs_main(constant UniformColor& u [[buffer(0)]]) { return u.color; }
+"#;
+        // v3, allocator v2 header + 1 UBO entry at group 0, binding 0, FS slot 0.
+        let binding_map = [
+            3, 2, 14, 0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 2, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0,
+            0,
+        ];
+        let entry = BindGroupLayoutEntry {
+            binding: 0,
+            kind: BindingKind::uniformBuffer,
+            nativeSlotVS: BindGroupLayoutEntry::kNativeSlotAbsent,
+            nativeSlotFS: 0,
+            nativeSlotCS: BindGroupLayoutEntry::kNativeSlotAbsent,
+            ..BindGroupLayoutEntry::default()
+        };
+        let (layout, pipeline) = make_rgba8_pipeline(
+            &mut context,
+            source,
+            &binding_map,
+            std::slice::from_ref(&entry),
+        );
+        let ubo = context
+            .makeBuffer(&BufferDesc::uninitialized(
+                crate::types::BufferUsage::uniform,
+                16,
+            ))
+            .expect("per-frame uniform buffer");
+        let ubo_entries = [UBOEntry {
+            slot: 0,
+            buffer: Some(&ubo),
+            offset: 0,
+            size: 16,
+        }];
+        let bind_group = context
+            .makeBindGroup(&BindGroupDesc {
+                layout: Some(&layout),
+                ubos: &ubo_entries,
+                uboCount: 1,
+                ..BindGroupDesc::default()
+            })
+            .expect("uniform bind group");
+
+        const FRAME_COUNT: usize = 8;
+        const SIZE: usize = 4;
+        let (targets, views, can_readback_shared) = make_rgba8_targets(&context, FRAME_COUNT, SIZE);
+
+        // Submit 8 consecutive frames without calling `waitForGPU()` between
+        // frames, updating the same UBO each frame with a distinct RGBA color.
+        let mut submissions = Vec::with_capacity(FRAME_COUNT);
+        let mut prev_completed = 0_u64;
+        for frame_idx in 0..FRAME_COUNT {
+            context.beginFrame(&FrameDescriptor::new(0, (frame_idx + 1) as u64));
+            assert!(context.in_flight_frames() < MAX_IN_FLIGHT_FRAMES);
+            let completed_now = context.completedSerial();
+            assert!(completed_now >= prev_completed);
+            prev_completed = completed_now;
+
+            let expected = [
+                (30 + frame_idx * 25) as u8,
+                (220 - frame_idx * 20) as u8,
+                (50 + frame_idx * 15) as u8,
+                255_u8,
+            ];
+            let mut bytes = [0_u8; 16];
+            for (lane, value) in expected.iter().enumerate() {
+                bytes[lane * 4..(lane + 1) * 4]
+                    .copy_from_slice(&(f32::from(*value) / 255.0).to_ne_bytes());
+            }
+            ubo.downcast_ref::<BufferMetal>()
+                .expect("Metal UBO")
+                .update(&bytes, 16, 0)
+                .expect("update uniform buffer");
+
+            draw_fullscreen_pass(&mut context, &views[frame_idx], &pipeline, &bind_group, SIZE);
+            submissions.push(
+                context
+                    .end_frame_with_completion()
+                    .expect("commit frame command buffer"),
+            );
+            assert!(context.in_flight_frames() <= MAX_IN_FLIGHT_FRAMES);
+        }
+
+        // `waitForGPU()` after `endFrame()` must drain every committed frame.
+        context.waitForGPU();
+        assert_eq!(context.in_flight_frames(), 0);
+        assert_eq!(context.completedSerial(), FRAME_COUNT as u64);
+        assert!(context.peak_in_flight_frames() <= MAX_IN_FLIGHT_FRAMES);
+        let ubo_backings = ubo
+            .downcast_ref::<BufferMetal>()
+            .expect("Metal UBO")
+            .backing_count();
+        assert!(
+            ubo_backings <= MAX_IN_FLIGHT_FRAMES,
+            "UBO pool grew to {ubo_backings} backings across {FRAME_COUNT} frames (expected <= {MAX_IN_FLIGHT_FRAMES})"
+        );
+        for (frame_idx, submission) in submissions.iter().enumerate() {
+            assert_eq!(submission.result(), Some(Ok(())));
+            if can_readback_shared {
+                assert_shared_pixel(
+                    &targets[frame_idx],
+                    SIZE,
+                    [
+                        (30 + frame_idx * 25) as u8,
+                        (220 - frame_idx * 20) as u8,
+                        (50 + frame_idx * 15) as u8,
+                        255_u8,
+                    ],
+                    frame_idx,
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[test]
+    fn mutable_texture_upload_waits_for_in_flight_readers_without_hazard() {
+        use crate::types::TextureDataDesc;
+
+        let Some(mut context) = live_context() else {
+            return;
+        };
+        let source = br#"
+#include <metal_stdlib>
+using namespace metal;
+struct VsOut { float4 pos [[position]]; };
+vertex VsOut vs_main(uint vid [[vertex_id]]) {
+    float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return VsOut { float4(pos[vid], 0.0, 1.0) };
+}
+fragment float4 fs_main(texture2d<float> tex [[texture(0)]], sampler samp [[sampler(0)]]) {
+    return tex.sample(samp, float2(0.5, 0.5));
+}
+"#;
+        // v3, allocator v2 header + SampledTexture(3)@0 and Sampler(5)@1, FS slot 0.
+        let binding_map = [
+            3, 2, 14, 0, 2, 0, 0, 0, 9, 0, 0, 0, 0, 0, 3, 2, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0,
+            0, 0, 1, 5, 2, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0,
+        ];
+        let entries = [
+            BindGroupLayoutEntry {
+                binding: 0,
+                kind: BindingKind::sampledTexture,
+                nativeSlotVS: BindGroupLayoutEntry::kNativeSlotAbsent,
+                nativeSlotFS: 0,
+                nativeSlotCS: BindGroupLayoutEntry::kNativeSlotAbsent,
+                ..BindGroupLayoutEntry::default()
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                kind: BindingKind::sampler,
+                nativeSlotVS: BindGroupLayoutEntry::kNativeSlotAbsent,
+                nativeSlotFS: 0,
+                nativeSlotCS: BindGroupLayoutEntry::kNativeSlotAbsent,
+                ..BindGroupLayoutEntry::default()
+            },
+        ];
+        let (layout, pipeline) = make_rgba8_pipeline(&mut context, source, &binding_map, &entries);
+        let mutable_tex = context
+            .makeTexture(&TextureDesc {
+                width: 2,
+                height: 2,
+                format: TextureFormat::rgba8unorm,
+                ..TextureDesc::default()
+            })
+            .expect("mutable sampled texture");
+        // Sample through a distinct `wrap_native_texture` wrapper around the
+        // same underlying `MTLTexture` while uploading through `mutable_tex`,
+        // verifying upload fences are shared by native texture identity.
+        let native_mutable = mutable_tex
+            .downcast_ref::<TextureMetal>()
+            .and_then(TextureMetal::mtlTexture)
+            .expect("native mutable texture");
+        let wrapped_mutable_view = context
+            .wrap_native_texture(native_mutable, 2, 2, false)
+            .expect("wrap native mutable texture");
+        let sampler = context
+            .makeSampler(&SamplerDesc::default())
+            .expect("sampler");
+        let tex_entries = [TexEntry {
+            slot: 0,
+            view: Some(&wrapped_mutable_view),
+        }];
+        let samp_entries = [SampEntry {
+            slot: 1,
+            sampler: Some(&sampler),
+        }];
+        let bind_group = context
+            .makeBindGroup(&BindGroupDesc {
+                layout: Some(&layout),
+                textures: &tex_entries,
+                textureCount: 1,
+                samplers: &samp_entries,
+                samplerCount: 1,
+                ..BindGroupDesc::default()
+            })
+            .expect("texture bind group");
+
+        const FRAME_COUNT: usize = 6;
+        const SIZE: usize = 4;
+        let (targets, views, can_readback_shared) = make_rgba8_targets(&context, FRAME_COUNT, SIZE);
+
+        let mut submissions = Vec::with_capacity(FRAME_COUNT);
+        for frame_idx in 0..FRAME_COUNT {
+            context.beginFrame(&FrameDescriptor::new(0, (frame_idx + 1) as u64));
+            let color = [
+                (40 + frame_idx * 35) as u8,
+                (210 - frame_idx * 30) as u8,
+                (70 + frame_idx * 20) as u8,
+                255_u8,
+            ];
+            let texels: Vec<u8> = color.iter().copied().cycle().take(2 * 2 * 4).collect();
+            mutable_tex
+                .downcast_ref::<TextureMetal>()
+                .expect("Metal texture")
+                .upload(&TextureDataDesc {
+                    data: Some(&texels),
+                    dataSize: texels.len() as u32,
+                    bytesPerRow: 2 * 4,
+                    rowsPerImage: 2,
+                    mipLevel: 0,
+                    layer: 0,
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    width: 2,
+                    height: 2,
+                    depth: 1,
+                })
+                .expect("synchronized texture upload");
+            draw_fullscreen_pass(&mut context, &views[frame_idx], &pipeline, &bind_group, SIZE);
+            submissions.push(
+                context
+                    .end_frame_with_completion()
+                    .expect("commit frame command buffer"),
+            );
+        }
+
+        context.waitForGPU();
+        for (frame_idx, submission) in submissions.iter().enumerate() {
+            assert_eq!(submission.result(), Some(Ok(())));
+            if can_readback_shared {
+                assert_shared_pixel(
+                    &targets[frame_idx],
+                    SIZE,
+                    [
+                        (40 + frame_idx * 35) as u8,
+                        (210 - frame_idx * 30) as u8,
+                        (70 + frame_idx * 20) as u8,
+                        255_u8,
+                    ],
+                    frame_idx,
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[test]
+    fn drop_and_wait_for_gpu_with_uncommitted_and_in_flight_frames_never_deadlock() {
+        // Case 1: `beginFrame()` without `endFrame()`, then `waitForGPU()` and `drop()`.
+        {
+            let Some(mut context) = live_context() else {
+                return;
+            };
+            context.beginFrame(&FrameDescriptor::new(0, 1));
+            context.waitForGPU();
+            assert_eq!(context.completedSerial(), 0);
+            assert_eq!(context.in_flight_frames(), 0);
+            // Leaving `m_mtlCommandBuffer` uncommitted on drop must not deadlock.
+            drop(context);
+        }
+
+        // Case 2: Commit MAX_IN_FLIGHT_FRAMES frames, open an uncommitted 4th
+        // frame, and drop immediately without calling `waitForGPU()`.
+        {
+            let Some(mut context) = live_context() else {
+                return;
+            };
+            let buffer_state = Arc::clone(&context.m_bufferState);
+            let mut submissions = Vec::new();
+            for i in 1..=MAX_IN_FLIGHT_FRAMES {
+                context.beginFrame(&FrameDescriptor::new(0, i as u64));
+                submissions.push(
+                    context
+                        .end_frame_with_completion()
+                        .expect("committed frame"),
+                );
+            }
+            // Start an uncommitted frame and drop immediately.
+            context.beginFrame(&FrameDescriptor::new(0, (MAX_IN_FLIGHT_FRAMES + 1) as u64));
+            drop(context);
+            assert_eq!(buffer_state.completedSerial(), MAX_IN_FLIGHT_FRAMES as u64);
+            for submission in submissions {
+                assert_eq!(submission.result(), Some(Ok(())));
+            }
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[test]
+    fn texture_upload_fences_render_attachment_and_reports_async_errors() {
+        use crate::types::{ClearColor, LoadOp, StoreOp, TextureDataDesc};
+
+        let Some(mut context) = live_context() else {
+            return;
+        };
+        let device = context.device().expect("live Metal device");
+        let storage_mode = uploadableTextureStorageMode(&Some(device.clone()));
+        let can_readback = storage_mode == objc2_metal::MTLStorageMode::Shared;
+
+        // Allocate an uploadable shared texture that also supports RenderTarget,
+        // wrap it both as a render-target attachment and an uploadable wrapper,
+        // queue a red clear, then immediately upload blue without `waitForGPU`.
+        let td = MTLTextureDescriptor::new();
+        td.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        td.setStorageMode(storage_mode);
+        td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        unsafe {
+            td.setWidth(2);
+            td.setHeight(2);
+            td.setMipmapLevelCount(1);
+        }
+        let native = device
+            .newTextureWithDescriptor(&td)
+            .expect("uploadable render target");
+        let rt_view = context
+            .wrap_native_texture(native.clone(), 2, 2, true)
+            .expect("wrap render target");
+        let upload_view = context
+            .wrap_native_texture(native.clone(), 2, 2, false)
+            .expect("wrap upload view");
+        let upload_tex = upload_view
+            .downcast_ref::<TextureViewMetal>()
+            .and_then(TextureViewMetal::baseTexture)
+            .expect("upload base texture");
+
+        context.beginFrame(&FrameDescriptor::new(0, 1));
+        let mut pass = context
+            .beginRenderPass(
+                &RenderPassDesc {
+                    colorAttachments: [
+                        ColorAttachment {
+                            view: Some(&rt_view),
+                            loadOp: LoadOp::clear,
+                            storeOp: StoreOp::store,
+                            clearColor: ClearColor {
+                                r: 1.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: 1.0,
+                            },
+                            ..ColorAttachment::default()
+                        },
+                        ColorAttachment::default(),
+                        ColorAttachment::default(),
+                        ColorAttachment::default(),
+                    ],
+                    ..RenderPassDesc::default()
+                },
+                None,
+            )
+            .expect("clear pass");
+        pass.finish();
+        context.endFrame();
+
+        // CPU upload must wait for the pending red clear before writing blue.
+        let blue: Vec<u8> = [0_u8, 0, 255, 255].into_iter().cycle().take(16).collect();
+        upload_tex
+            .upload(&TextureDataDesc {
+                data: Some(&blue),
+                dataSize: 16,
+                bytesPerRow: 8,
+                rowsPerImage: 2,
+                mipLevel: 0,
+                layer: 0,
+                x: 0,
+                y: 0,
+                z: 0,
+                width: 2,
+                height: 2,
+                depth: 1,
+            })
+            .expect("fenced upload after clear");
+        context.waitForGPU();
+        if can_readback {
+            assert_shared_pixel(&native, 2, [0, 0, 255, 255], 0);
+        }
+
+        // Verify ORE async error hook and latch semantics.
+        let hooked = Arc::new(Mutex::new(None::<String>));
+        let hooked_for_cb = Arc::clone(&hooked);
+        context.set_async_error_hook(Some(Arc::new(move |err| {
+            *hooked_for_cb.lock().expect("hook lock") = Some(err);
+        })));
+        assert!(!context.has_async_gpu_error());
+        context.m_pipelining.record_error("injected ORE GPU error".into());
+        assert!(context.has_async_gpu_error());
+        assert_eq!(
+            hooked.lock().expect("hook lock").as_deref(),
+            Some("injected ORE GPU error")
+        );
+        assert_eq!(
+            context.take_async_gpu_error().as_deref(),
+            Some("injected ORE GPU error")
+        );
+        assert!(context.take_async_gpu_error().is_none());
+        assert!(context.has_async_gpu_error());
     }
 }
