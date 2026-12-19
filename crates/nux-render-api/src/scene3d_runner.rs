@@ -3204,7 +3204,7 @@ mod tests {
             GpuCanvasShaderProfile::TrustedVulkanSpirV,
         ] {
             let decoded =
-                decode_builtin_scene3d_pbr_artifact(nux_model3d::SCENE3D_PBR_SHADER_RSTB, profile);
+                decode_builtin_scene3d_pbr_artifact(nux_model3d::scene3d_pbr_shader_rstb(), profile);
             assert!(
                 decoded.is_ok(),
                 "embedded scene3d_pbr.rstb failed to decode on {profile:?}: {:?}",
@@ -3244,7 +3244,7 @@ mod tests {
             GpuCanvasShaderProfile::TrustedVulkanSpirV,
         ] {
             let decoded = decode_builtin_scene3d_shadow_artifact(
-                nux_model3d::SCENE3D_SHADOW_SHADER_RSTB,
+                nux_model3d::scene3d_shadow_shader_rstb(),
                 profile,
             );
             assert!(
@@ -3265,7 +3265,7 @@ mod tests {
 
     #[test]
     fn tampered_scene3d_builtins_are_rejected_on_native_profiles() {
-        let mut bad_pbr = nux_model3d::SCENE3D_PBR_SHADER_RSTB.to_vec();
+        let mut bad_pbr = nux_model3d::scene3d_pbr_shader_rstb().to_vec();
         bad_pbr.push(0);
         assert!(
             decode_builtin_scene3d_pbr_artifact(
@@ -3282,7 +3282,7 @@ mod tests {
             .is_err()
         );
 
-        let mut bad_shadow = nux_model3d::SCENE3D_SHADOW_SHADER_RSTB.to_vec();
+        let mut bad_shadow = nux_model3d::scene3d_shadow_shader_rstb().to_vec();
         bad_shadow.push(0);
         assert!(
             decode_builtin_scene3d_shadow_artifact(
@@ -3723,7 +3723,7 @@ mod tests {
         // + instanced) must compile ZERO pipelines eagerly (previously 24).
         let mut pbr = compile_scene3d_pbr_pipelines(
             &ore,
-            nux_model3d::SCENE3D_PBR_SHADER_RSTB,
+            nux_model3d::scene3d_pbr_shader_rstb(),
             GpuCanvasShaderProfile::WebGpu,
             TextureFormat::rgba8unorm,
             1,
@@ -3731,7 +3731,7 @@ mod tests {
         .expect("compile PBR shader metadata");
         let mut shadow = compile_scene3d_shadow_pipelines(
             &ore,
-            nux_model3d::SCENE3D_SHADOW_SHADER_RSTB,
+            nux_model3d::scene3d_shadow_shader_rstb(),
             GpuCanvasShaderProfile::WebGpu,
         )
         .expect("compile shadow shader metadata");
@@ -3920,7 +3920,7 @@ mod tests {
             compile_custom_material_pipelines(
                 &ore_fail_all,
                 1,
-                nux_model3d::SCENE3D_PBR_SHADER_RSTB,
+                nux_model3d::scene3d_pbr_shader_rstb(),
                 None,
                 GpuCanvasShaderProfile::WebGpu,
                 TextureFormat::rgba8unorm,
@@ -3939,7 +3939,7 @@ mod tests {
         let mut compiled_no_inst = compile_custom_material_pipelines(
             &ore_fail_inst,
             2,
-            nux_model3d::SCENE3D_PBR_SHADER_RSTB,
+            nux_model3d::scene3d_pbr_shader_rstb(),
             None,
             GpuCanvasShaderProfile::WebGpu,
             TextureFormat::rgba8unorm,
@@ -3990,7 +3990,7 @@ mod tests {
             compile_custom_material_pipelines(
                 &ore_blend_fail,
                 42,
-                nux_model3d::SCENE3D_PBR_SHADER_RSTB,
+                nux_model3d::scene3d_pbr_shader_rstb(),
                 None,
                 GpuCanvasShaderProfile::WebGpu,
                 TextureFormat::rgba8unorm,

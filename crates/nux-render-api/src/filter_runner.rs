@@ -59,8 +59,20 @@ const MAX_WORKING_SIGMA_PX: f32 = 4.2;
 /// even for `64pt` blur at `8x` DPI (`512px`).
 const MAX_DECIMATION_LEVELS: u32 = 7;
 
+const BUILTIN_CSS_FILTER_RSTB_DEFLATE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/css_filter.rstb.deflate"));
+
 /// Embedded, unsigned-enveloped 4-backend RSTB v4 shader artifact for CSS filters.
-pub const BUILTIN_CSS_FILTER_RSTB: &[u8] = include_bytes!("../shaders/css_filter.rstb");
+pub fn builtin_css_filter_rstb() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| {
+            miniz_oxide::inflate::decompress_to_vec(BUILTIN_CSS_FILTER_RSTB_DEFLATE)
+                .map(Vec::into_boxed_slice)
+                .unwrap_or_default()
+        })
+        .as_ref()
+}
 
 /// SHA-256 of the exact repository-embedded `shaders/css_filter.rstb` binary.
 /// Native Metal/Vulkan provenance is granted ONLY when bytes match this digest.
@@ -416,7 +428,7 @@ pub fn plan_gaussian_schedule(blur_px: f32, min_decimation_k: u32) -> GaussianTa
     }
 }
 
-/// Decodes `BUILTIN_CSS_FILTER_RSTB` (or a caller-provided slice). Native
+/// Decodes `builtin_css_filter_rstb()` (or a caller-provided slice). Native
 /// Metal/Vulkan provenance is granted ONLY when `rstb_bytes` matches the exact
 /// `BUILTIN_CSS_FILTER_SHA256` digest.
 pub fn decode_builtin_filter_artifact(
@@ -1397,7 +1409,7 @@ fn compile_filter_pipelines(
     profile: GpuCanvasShaderProfile,
     format: TextureFormat,
 ) -> Result<CompiledFilterPipelines, String> {
-    let artifact = decode_builtin_filter_artifact(BUILTIN_CSS_FILTER_RSTB, profile)?;
+    let artifact = decode_builtin_filter_artifact(builtin_css_filter_rstb(), profile)?;
     let shader = {
         let mut ctx = ore.borrow_mut();
         ExactGpuCanvasShaderOccurrence::compile(&mut *ctx, profile, &artifact, Rc::new(()))
@@ -1536,6 +1548,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn builtin_css_filter_rstb_inflates_losslessly() {
+        assert_eq!(
+            builtin_css_filter_rstb(),
+            include_bytes!("../shaders/css_filter.rstb")
+        );
+    }
+
+    #[test]
     fn builtin_css_filter_rstb_decodes_for_all_four_backends() {
         for profile in [
             GpuCanvasShaderProfile::WebGpu,
@@ -1543,7 +1563,7 @@ mod tests {
             GpuCanvasShaderProfile::TrustedAppleMetal,
             GpuCanvasShaderProfile::TrustedVulkanSpirV,
         ] {
-            let artifact = decode_builtin_filter_artifact(BUILTIN_CSS_FILTER_RSTB, profile)
+            let artifact = decode_builtin_filter_artifact(builtin_css_filter_rstb(), profile)
                 .unwrap_or_else(|e| panic!("profile {profile:?} decode failed: {e}"));
             let entries: Vec<&str> = artifact
                 .entries()

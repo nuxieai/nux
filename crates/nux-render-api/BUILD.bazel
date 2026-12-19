@@ -24,6 +24,22 @@ rust_lint_config(
     clippy = {"arithmetic_side_effects": "warn", "expect_used": "warn", "indexing_slicing": "warn", "panic": "warn", "unreachable": "warn", "unwrap_in_result": "warn", "unwrap_used": "warn"},
 )
 
+cargo_build_script(
+    name = "nux-render-api__build_script",
+    pkg_name = "nux-render-api",
+    crate_name = "nux_render_api_build_script",
+    crate_root = "build.rs",
+    srcs = _build_sources,
+    compile_data = _build_data,
+    data = _build_data,
+    edition = "2024",
+    version = "0.14.0",
+    crate_features = ["default", "tools"],
+    deps = crate_deps(["flate2"], package_name = "bazel/cargo/nux-render-api"),
+    proc_macro_deps = all_crate_deps(build_proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
+    use_default_shell_env = False,
+)
+
 rust_library(
     name = "nux-render-api",
     crate_name = "nux_render_api",
@@ -33,10 +49,26 @@ rust_library(
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default", "tools"],
-    deps = ["//crates/nux-binary:nux-binary", "//crates/nux-ore-metal:nux-ore-metal"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = ["//crates/nux-binary:nux-binary", "//crates/nux-ore-metal:nux-ore-metal"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
     lint_config = ":cargo_lints",
+)
+
+cargo_build_script(
+    name = "nux-render-api__test__build_script",
+    pkg_name = "nux-render-api",
+    crate_name = "nux_render_api_build_script",
+    crate_root = "build.rs",
+    srcs = _build_sources,
+    compile_data = _build_data,
+    data = _build_data,
+    edition = "2024",
+    version = "0.14.0",
+    crate_features = ["default", "tools"],
+    deps = crate_deps(["flate2"], package_name = "bazel/cargo/nux-render-api"),
+    proc_macro_deps = all_crate_deps(build_proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
+    use_default_shell_env = False,
 )
 
 rust_library(
@@ -48,7 +80,7 @@ rust_library(
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default", "tools"],
-    deps = ["//crates/nux-binary:nux-binary__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = ["//crates/nux-binary:nux-binary__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
     lint_config = ":cargo_lints",
@@ -59,7 +91,8 @@ rust_test(
     crate = ":nux-render-api__test",
     crate_features = ["default", "tools"],
     deps = ["//crates/nux-model3d:nux-model3d__test"],
-    data = _compile_data,
+    data = _compile_data + [":nux-render-api__test__build_script"],
+    env = {"OUT_DIR": "$(rootpath :nux-render-api__test__build_script)"},
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nux-render-api"),
     lint_config = ":cargo_lints",
 )
@@ -70,11 +103,12 @@ rust_test(
     crate_root = "tests/canonical_recording.rs",
     srcs = _test_sources,
     compile_data = _compile_data,
-    data = _compile_data + [],
+    data = _compile_data + [":nux-render-api__test__build_script"],
+    env = {"OUT_DIR": "$(rootpath :nux-render-api__test__build_script)"},
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default", "tools"],
-    deps = [":nux-render-api__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/nux-model3d:nux-model3d__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = [":nux-render-api__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/nux-model3d:nux-model3d__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
     lint_config = ":cargo_lints",
@@ -86,11 +120,12 @@ rust_test(
     crate_root = "tests/serialized_replay_test.rs",
     srcs = _test_sources,
     compile_data = _compile_data,
-    data = _compile_data + [],
+    data = _compile_data + [":nux-render-api__test__build_script"],
+    env = {"OUT_DIR": "$(rootpath :nux-render-api__test__build_script)"},
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default", "tools"],
-    deps = [":nux-render-api__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/nux-model3d:nux-model3d__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = [":nux-render-api__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/nux-model3d:nux-model3d__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
     lint_config = ":cargo_lints",
@@ -102,11 +137,12 @@ rust_test(
     crate_root = "tests/side_channel.rs",
     srcs = _test_sources,
     compile_data = _compile_data,
-    data = _compile_data + [],
+    data = _compile_data + [":nux-render-api__test__build_script"],
+    env = {"OUT_DIR": "$(rootpath :nux-render-api__test__build_script)"},
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default", "tools"],
-    deps = [":nux-render-api__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/nux-model3d:nux-model3d__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = [":nux-render-api__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/nux-model3d:nux-model3d__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
     lint_config = ":cargo_lints",
@@ -118,11 +154,12 @@ rust_test(
     crate_root = "tests/upstream_line_break_dictionary.rs",
     srcs = _test_sources,
     compile_data = _compile_data,
-    data = _compile_data + [],
+    data = _compile_data + [":nux-render-api__test__build_script"],
+    env = {"OUT_DIR": "$(rootpath :nux-render-api__test__build_script)"},
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default", "tools"],
-    deps = [":nux-render-api__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/nux-model3d:nux-model3d__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = [":nux-render-api__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/nux-model3d:nux-model3d__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
     lint_config = ":cargo_lints",
@@ -134,14 +171,31 @@ rust_test(
     crate_root = "tests/upstream_raw_path.rs",
     srcs = _test_sources,
     compile_data = _compile_data,
-    data = _compile_data + [],
+    data = _compile_data + [":nux-render-api__test__build_script"],
+    env = {"OUT_DIR": "$(rootpath :nux-render-api__test__build_script)"},
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default", "tools"],
-    deps = [":nux-render-api__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/nux-model3d:nux-model3d__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = [":nux-render-api__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/nux-model3d:nux-model3d__test", "//crates/nux-ore-metal:nux-ore-metal__test"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__test__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
     lint_config = ":cargo_lints",
+)
+
+cargo_build_script(
+    name = "nux-render-api__host__build_script",
+    pkg_name = "nux-render-api",
+    crate_name = "nux_render_api_build_script",
+    crate_root = "build.rs",
+    srcs = _build_sources,
+    compile_data = _build_data,
+    data = _build_data,
+    edition = "2024",
+    version = "0.14.0",
+    crate_features = [],
+    deps = crate_deps(["flate2"], package_name = "bazel/cargo/nux-render-api"),
+    proc_macro_deps = all_crate_deps(build_proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
+    use_default_shell_env = False,
 )
 
 rust_library(
@@ -153,10 +207,26 @@ rust_library(
     edition = "2024",
     version = "0.14.0",
     crate_features = [],
-    deps = ["//crates/nux-binary:nux-binary__host", "//crates/nux-ore-metal:nux-ore-metal__host"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = ["//crates/nux-binary:nux-binary__host", "//crates/nux-ore-metal:nux-ore-metal__host"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__host__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
     lint_config = ":cargo_lints",
+)
+
+cargo_build_script(
+    name = "nux-render-api__editor__build_script",
+    pkg_name = "nux-render-api",
+    crate_name = "nux_render_api_build_script",
+    crate_root = "build.rs",
+    srcs = _build_sources,
+    compile_data = _build_data,
+    data = _build_data,
+    edition = "2024",
+    version = "0.14.0",
+    crate_features = ["default"],
+    deps = crate_deps(["flate2"], package_name = "bazel/cargo/nux-render-api"),
+    proc_macro_deps = all_crate_deps(build_proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
+    use_default_shell_env = False,
 )
 
 rust_library(
@@ -168,10 +238,26 @@ rust_library(
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary__editor", "//crates/nux-ore-metal:nux-ore-metal__editor"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = ["//crates/nux-binary:nux-binary__editor", "//crates/nux-ore-metal:nux-ore-metal__editor"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__editor__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
     lint_config = ":cargo_lints",
+)
+
+cargo_build_script(
+    name = "nux-render-api__publisher__build_script",
+    pkg_name = "nux-render-api",
+    crate_name = "nux_render_api_build_script",
+    crate_root = "build.rs",
+    srcs = _build_sources,
+    compile_data = _build_data,
+    data = _build_data,
+    edition = "2024",
+    version = "0.14.0",
+    crate_features = ["default"],
+    deps = crate_deps(["flate2"], package_name = "bazel/cargo/nux-render-api"),
+    proc_macro_deps = all_crate_deps(build_proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
+    use_default_shell_env = False,
 )
 
 rust_library(
@@ -183,10 +269,26 @@ rust_library(
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary__publisher", "//crates/nux-ore-metal:nux-ore-metal__publisher"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = ["//crates/nux-binary:nux-binary__publisher", "//crates/nux-ore-metal:nux-ore-metal__publisher"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__publisher__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
     lint_config = ":cargo_lints",
+)
+
+cargo_build_script(
+    name = "nux-render-api__webgpu__build_script",
+    pkg_name = "nux-render-api",
+    crate_name = "nux_render_api_build_script",
+    crate_root = "build.rs",
+    srcs = _build_sources,
+    compile_data = _build_data,
+    data = _build_data,
+    edition = "2024",
+    version = "0.14.0",
+    crate_features = ["default"],
+    deps = crate_deps(["flate2"], package_name = "bazel/cargo/nux-render-api"),
+    proc_macro_deps = all_crate_deps(build_proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
+    use_default_shell_env = False,
 )
 
 rust_library(
@@ -198,10 +300,26 @@ rust_library(
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary__webgpu", "//crates/nux-ore-metal:nux-ore-metal__webgpu"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = ["//crates/nux-binary:nux-binary__webgpu", "//crates/nux-ore-metal:nux-ore-metal__webgpu"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__webgpu__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
     lint_config = ":cargo_lints",
+)
+
+cargo_build_script(
+    name = "nux-render-api__webgl2__build_script",
+    pkg_name = "nux-render-api",
+    crate_name = "nux_render_api_build_script",
+    crate_root = "build.rs",
+    srcs = _build_sources,
+    compile_data = _build_data,
+    data = _build_data,
+    edition = "2024",
+    version = "0.14.0",
+    crate_features = ["default"],
+    deps = crate_deps(["flate2"], package_name = "bazel/cargo/nux-render-api"),
+    proc_macro_deps = all_crate_deps(build_proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
+    use_default_shell_env = False,
 )
 
 rust_library(
@@ -213,10 +331,26 @@ rust_library(
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary__webgl2", "//crates/nux-ore-metal:nux-ore-metal__webgl2"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = ["//crates/nux-binary:nux-binary__webgl2", "//crates/nux-ore-metal:nux-ore-metal__webgl2"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__webgl2__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
     lint_config = ":cargo_lints",
+)
+
+cargo_build_script(
+    name = "nux-render-api__apple__build_script",
+    pkg_name = "nux-render-api",
+    crate_name = "nux_render_api_build_script",
+    crate_root = "build.rs",
+    srcs = _build_sources,
+    compile_data = _build_data,
+    data = _build_data,
+    edition = "2024",
+    version = "0.14.0",
+    crate_features = ["default"],
+    deps = crate_deps(["flate2"], package_name = "bazel/cargo/nux-render-api"),
+    proc_macro_deps = all_crate_deps(build_proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
+    use_default_shell_env = False,
 )
 
 rust_library(
@@ -228,10 +362,26 @@ rust_library(
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary__apple", "//crates/nux-ore-metal:nux-ore-metal__apple"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = ["//crates/nux-binary:nux-binary__apple", "//crates/nux-ore-metal:nux-ore-metal__apple"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__apple__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
     lint_config = ":cargo_lints",
+)
+
+cargo_build_script(
+    name = "nux-render-api__android__build_script",
+    pkg_name = "nux-render-api",
+    crate_name = "nux_render_api_build_script",
+    crate_root = "build.rs",
+    srcs = _build_sources,
+    compile_data = _build_data,
+    data = _build_data,
+    edition = "2024",
+    version = "0.14.0",
+    crate_features = ["default"],
+    deps = crate_deps(["flate2"], package_name = "bazel/cargo/nux-render-api"),
+    proc_macro_deps = all_crate_deps(build_proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
+    use_default_shell_env = False,
 )
 
 rust_library(
@@ -243,7 +393,7 @@ rust_library(
     edition = "2024",
     version = "0.14.0",
     crate_features = ["default"],
-    deps = ["//crates/nux-binary:nux-binary__android", "//crates/nux-ore-metal:nux-ore-metal__android"] + crate_deps(["bytemuck", "harfrust", "sha2"], package_name = "bazel/cargo/nux-render-api"),
+    deps = ["//crates/nux-binary:nux-binary__android", "//crates/nux-ore-metal:nux-ore-metal__android"] + crate_deps(["bytemuck", "harfrust", "miniz_oxide", "sha2"], package_name = "bazel/cargo/nux-render-api") + [":nux-render-api__android__build_script"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-render-api"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-render-api"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
     lint_config = ":cargo_lints",

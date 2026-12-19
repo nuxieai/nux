@@ -7,12 +7,16 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-build = false
+build = "build.rs"
 
 [lib]
 path = "lib.rs"
 
 [dependencies]
+"miniz_oxide" = { "version" = "0.8", "default-features" = false, "features" = ["with-alloc"] }
 "nux-image-codec" = { "path" = "../nux-image-codec" }
 "serde" = { "version" = "1", "features" = ["derive"] }
 "serde_json" = { "version" = "1", "features" = ["raw_value"] }
+
+[build-dependencies]
+"flate2" = { "version" = "1" }

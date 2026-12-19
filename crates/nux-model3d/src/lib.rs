@@ -50,17 +50,43 @@ pub use spatial::{
     world_to_screen,
 };
 
+const PBR_SHADER_RSTB_DEFLATE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/model3d_pbr.rstb.deflate"));
+const SCENE3D_PBR_SHADER_RSTB_DEFLATE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/scene3d_pbr.rstb.deflate"));
+const SCENE3D_SHADOW_SHADER_RSTB_DEFLATE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/scene3d_shadow.rstb.deflate"));
+
+fn inflate_builtin_rstb(cache: &'static std::sync::OnceLock<Box<[u8]>>, compressed: &[u8]) -> &'static [u8] {
+    cache
+        .get_or_init(|| {
+            miniz_oxide::inflate::decompress_to_vec(compressed)
+                .map(Vec::into_boxed_slice)
+                .unwrap_or_default()
+        })
+        .as_ref()
+}
+
 /// Built-in 4-backend glTF 2.0 metallic-roughness PBR shader precompiled into
 /// RSTB v4 (WebGPU WGSL, WebGL2 GLSL, Apple Metal MSL, Android Vulkan SPIR-V).
-pub const PBR_SHADER_RSTB: &[u8] = include_bytes!("../shaders/model3d_pbr.rstb");
+pub fn pbr_shader_rstb() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+    inflate_builtin_rstb(&BYTES, PBR_SHADER_RSTB_DEFLATE)
+}
 
 /// Built-in 4-backend `<scene3d>` PBR shader (supports `vs_main` + GPU-instanced
 /// `vs_main_instanced`, 4 dynamic lights, and 24-bit directional shadow map PCF).
-pub const SCENE3D_PBR_SHADER_RSTB: &[u8] = include_bytes!("../shaders/scene3d_pbr.rstb");
+pub fn scene3d_pbr_shader_rstb() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+    inflate_builtin_rstb(&BYTES, SCENE3D_PBR_SHADER_RSTB_DEFLATE)
+}
 
 /// Built-in 4-backend `<scene3d>` directional shadow depth-pack shader
 /// (supports `vs_main` + GPU-instanced `vs_main_instanced`).
-pub const SCENE3D_SHADOW_SHADER_RSTB: &[u8] = include_bytes!("../shaders/scene3d_shadow.rstb");
+pub fn scene3d_shadow_shader_rstb() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+    inflate_builtin_rstb(&BYTES, SCENE3D_SHADOW_SHADER_RSTB_DEFLATE)
+}
 
 /// Reads a binary glTF (`.glb`) or self-contained `.gltf` (with embedded `data:` URIs).
 pub fn read(bytes: &[u8]) -> Result<Model, ReadError> {
@@ -109,6 +135,19 @@ fn parse<T: serde::de::DeserializeOwned>(json: &[u8], budget: &Budget) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_rstb_bundles_inflate_losslessly() {
+        assert_eq!(pbr_shader_rstb(), include_bytes!("../shaders/model3d_pbr.rstb"));
+        assert_eq!(
+            scene3d_pbr_shader_rstb(),
+            include_bytes!("../shaders/scene3d_pbr.rstb")
+        );
+        assert_eq!(
+            scene3d_shadow_shader_rstb(),
+            include_bytes!("../shaders/scene3d_shadow.rstb")
+        );
+    }
 
     fn build_minimal_triangle_glb() -> Vec<u8> {
         // 3 vertices (f32x3 = 36 bytes)

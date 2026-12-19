@@ -1415,7 +1415,7 @@ mod tests {
             GpuCanvasShaderProfile::TrustedAppleMetal,
             GpuCanvasShaderProfile::TrustedVulkanSpirV,
         ] {
-            let decoded = decode_builtin_pbr_artifact(nux_model3d::PBR_SHADER_RSTB, profile);
+            let decoded = decode_builtin_pbr_artifact(nux_model3d::pbr_shader_rstb(), profile);
             assert!(
                 decoded.is_ok(),
                 "embedded model3d_pbr.rstb failed to decode on {profile:?}: {:?}",
@@ -1426,7 +1426,7 @@ mod tests {
 
     #[test]
     fn non_builtin_bytes_are_rejected_on_native_profiles() {
-        let mut tampered = nux_model3d::PBR_SHADER_RSTB.to_vec();
+        let mut tampered = nux_model3d::pbr_shader_rstb().to_vec();
         tampered.push(0);
         assert!(
             decode_builtin_pbr_artifact(&tampered, GpuCanvasShaderProfile::TrustedAppleMetal)

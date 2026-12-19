@@ -19,8 +19,8 @@ path = "lib.rs"
 "renderer-webgl2" = ["native-webgl2-experimental", "rive-decoders"]
 "webgl2-test-support" = ["renderer-webgl2", "with-rive-tools"]
 "renderer-metal" = ["native-ore-metal-experimental", "rive-decoders"]
-"native-metal-experimental" = []
-"native-vulkan-experimental" = ["dep:ash", "dep:flate2", "dep:vk-mem"]
+"native-metal-experimental" = ["dep:miniz_oxide"]
+"native-vulkan-experimental" = ["dep:ash", "dep:miniz_oxide", "dep:vk-mem"]
 "android-vulkan-atomics" = []
 "native-webgpu-experimental" = ["dep:libc", "dep:wasm-bindgen", "dep:web-time"]
 "native-webgl2-experimental" = ["ore-gl", "dep:js-sys", "dep:wasm-bindgen", "dep:web-time", "dep:web-sys"]
@@ -37,8 +37,8 @@ path = "lib.rs"
 
 [dependencies]
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
-"flate2" = { "version" = "1", "optional" = true }
 "libc" = { "version" = "0.2", "optional" = true }
+"miniz_oxide" = { "version" = "0.8", "default-features" = false, "features" = ["with-alloc"], "optional" = true }
 "nux-image-codec" = { "path" = "../nux-image-codec" }
 "nux-render-api" = { "path" = "../nux-render-api" }
 "nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false }

@@ -23,8 +23,8 @@ use nux_model3d::primitive::{
 use nux_model3d::quat::{self, Quat};
 use nux_model3d::spatial;
 use nux_model3d::{
-    Bounds, Filter as GlFilter, SCENE3D_PBR_SHADER_RSTB, SCENE3D_SHADOW_SHADER_RSTB,
-    Wrap as GlWrap, pose,
+    Bounds, Filter as GlFilter, Wrap as GlWrap, pose, scene3d_pbr_shader_rstb,
+    scene3d_shadow_shader_rstb,
 };
 #[cfg(feature = "scripting-luau")]
 use nux_render_api::ColorInt;
@@ -8804,8 +8804,8 @@ impl Scene3dTable {
         };
 
         let pass_params = Scene3dPassParams {
-            pbr_shader_rstb: SCENE3D_PBR_SHADER_RSTB,
-            shadow_shader_rstb: SCENE3D_SHADOW_SHADER_RSTB,
+            pbr_shader_rstb: scene3d_pbr_shader_rstb(),
+            shadow_shader_rstb: scene3d_shadow_shader_rstb(),
             assets: &asset_uploads,
             draws: &pass_draws,
             width: pixel_w,

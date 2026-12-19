@@ -219,11 +219,19 @@ fn main() {
         translated_source_c.is_file(),
         "translated C shader owner was not emitted"
     );
-    fs::copy(
-        translated_source_metallib,
-        output.join(source_metallib_name),
+    let raw_metallib = fs::read(&translated_source_metallib)
+        .unwrap_or_else(|error| panic!("read translated source metallib: {error}"));
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    io::Write::write_all(&mut encoder, &raw_metallib)
+        .unwrap_or_else(|error| panic!("compress translated source metallib: {error}"));
+    let compressed_metallib = encoder
+        .finish()
+        .unwrap_or_else(|error| panic!("finish translated source metallib compression: {error}"));
+    fs::write(
+        output.join(format!("{source_metallib_name}.deflate")),
+        compressed_metallib,
     )
-    .unwrap_or_else(|error| panic!("publish translated source metallib: {error}"));
+    .unwrap_or_else(|error| panic!("publish compressed translated source metallib: {error}"));
 }
 
 fn generate_vulkan_spirv_module() -> io::Result<()> {
