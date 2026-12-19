@@ -808,7 +808,7 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "luau-bench"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-luau-ast",
  "nux-luau-bytecode",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "luau-conformance"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-luau-ast",
  "nux-luau-bytecode",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "luau-vm-diff"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-luau-ast",
  "nux-luau-bytecode",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "nux"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "nux-apple-product-extension"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-capi",
  "nux-machine-capi",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "nux-binary"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "nux-schema",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "nux-bundle-verify"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64",
  "crc32fast",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "nux-capi"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cbindgen",
  "dispatch2",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "nux-cli"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux",
  "nux-bundle-verify",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "nux-client-host"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-conversation",
  "nux-machine",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "nux-codegen"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "nux-binary",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "nux-conversation"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-machine",
  "nux-wire",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "nux-engine"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-kernels",
  "nux-luau-ast",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "nux-image-codec"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "image-webp",
  "jpeg-decoder",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "nux-kernels"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bytemuck",
  "harfrust",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "nux-luau-ast"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-luau-common",
  "wasm-bindgen",
@@ -1114,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "nux-luau-bytecode"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-luau-common",
  "wasm-bindgen",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "nux-luau-common"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "libc",
  "smallvec",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "nux-luau-compiler"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-luau-ast",
  "nux-luau-bytecode",
@@ -1142,18 +1142,18 @@ dependencies = [
 
 [[package]]
 name = "nux-luau-vm"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "nux-machine"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "primer-plan",
 ]
 
 [[package]]
 name = "nux-machine-capi"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-bundle-verify",
  "nux-machine",
@@ -1166,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "nux-machine-session"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-client-host",
  "nux-conversation",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "nux-model3d"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-image-codec",
  "serde",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "nux-ore-metal"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "block2",
  "objc2",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "nux-project-data"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "nux-project-data-scripting"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux",
  "nux-project-data",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "nux-render-api"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bytemuck",
  "harfrust",
@@ -1228,14 +1228,14 @@ dependencies = [
 
 [[package]]
 name = "nux-render-stream"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-render-api",
 ]
 
 [[package]]
 name = "nux-renderer"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "ash",
  "block2",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "nux-renderer-ffi"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "nux-riv-convert"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-binary",
  "nux-engine",
@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "nux-runtime"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "nux-scene-driver"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux",
  "nux-machine",
@@ -1337,14 +1337,14 @@ dependencies = [
 
 [[package]]
 name = "nux-schema"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "nux-script-signature"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "libhydrogen",
  "serde_json",
@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "nux-scripting"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "image-webp",
  "libhydrogen",
@@ -1377,11 +1377,11 @@ dependencies = [
 
 [[package]]
 name = "nux-sriv"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "nux-standalone-harness"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-client-host",
  "nux-machine",
@@ -1392,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "nux-video-host"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cc",
  "jni",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "nux-wire"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-machine",
  "primer-plan",
@@ -1507,7 +1507,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "perf-compare"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1523,7 +1523,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pixel-compare"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-render-stream",
  "png",
@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "primer-compile"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-machine",
  "nux-machine-session",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "primer-folder"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-machine",
  "nux-model3d",
@@ -1599,11 +1599,11 @@ dependencies = [
 
 [[package]]
 name = "primer-plan"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "primer-web-dom"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "primer-compile",
  "primer-plan",
@@ -1713,7 +1713,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "renderer-replay"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-render-api",
  "nux-render-stream",
@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "runtime-test-support"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-luau-common",
  "nux-luau-compiler",
@@ -2295,7 +2295,7 @@ dependencies = [
 
 [[package]]
 name = "webgl2-renderer-replay"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-render-stream",
  "nux-renderer",
@@ -2306,7 +2306,7 @@ dependencies = [
 
 [[package]]
 name = "webgpu-renderer-replay"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "nux-render-stream",
  "nux-renderer",
