@@ -9076,7 +9076,10 @@ pub fn region_target_arm(
 ) -> Option<Option<u32>> {
     let t = plan.tables();
     let region = t.regions_of(component)?.get(region_k)?;
-    if !matches!(region.kind, RegionKind::If | RegionKind::Hidden | RegionKind::Match) {
+    if !matches!(
+        region.kind,
+        RegionKind::If | RegionKind::Hidden | RegionKind::Match | RegionKind::Children
+    ) {
         return None;
     }
     let subject_code = region.subject?;
@@ -9089,7 +9092,8 @@ pub fn region_target_arm(
     };
     let out_value = evaluate(t, subject_code, &reads, None, &mut budget).ok()?;
     match (region.kind, out_value.value) {
-        (RegionKind::If | RegionKind::Hidden, Value::Bool(true)) => Some(Some(0)),
+        (RegionKind::If | RegionKind::Hidden | RegionKind::Children, Value::Bool(true)) => Some(Some(0)),
+        (RegionKind::Children, Value::Bool(false)) => Some(None),
         (RegionKind::If | RegionKind::Hidden, Value::Bool(false)) => Some((region.arms.len > 1).then_some(1)),
         (RegionKind::Match, Value::Number(n)) => {
             let n = n.get();

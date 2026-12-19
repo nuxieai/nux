@@ -27922,4 +27922,77 @@ mod tests {
         assert_eq!(style_path_pts(&mut scene, 5), 0, "after font 101 loads, visible_chars=1 must NOT reveal 'c'");
         assert_eq!(scene.text_reveal_displayed_len(t), Some(4));
     }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
+    fn text_reveal_caret_bounds_fast_and_exact_on_long_wrapped_paragraph() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_HEIGHT, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_SIZING,
+            PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_WIDTH, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+
+        // Round-7 Finding P2 #5: Sweeping `text_reveal_caret_bounds` across a long wrapped
+        // paragraph (40+ lines) locates the single target line before calling `OrderedLine::new`,
+        // staying fast and monotonically exact across every scalar `0..=displayed_len`.
+        let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+
+        let mut long_text = String::new();
+        for i in 0..120 {
+            if i > 0 {
+                long_text.push(' ');
+            }
+            long_text.push_str("alpha");
+        }
+
+        let mut scene = Scene::with_size(140.0, 2000.0);
+        scene.set_default_font(font);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_TEXT, Some(ROOT), None)
+            .set_unsigned(ObjectRef::Id(1), PROP_TEXT_SIZING, 1) // AutoHeight
+            .set_number(ObjectRef::Id(1), PROP_TEXT_WIDTH, 140.0)
+            .set_number(ObjectRef::Id(1), PROP_TEXT_HEIGHT, 2000.0)
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 16.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+            .create(5, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(5), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(5), PROP_TEXT_RUN_TEXT, &long_text);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let t = ObjectRef::Id(1);
+        let len = scene.text_reveal_displayed_len(t).unwrap();
+        assert_eq!(len, long_text.chars().count());
+
+        let started = std::time::Instant::now();
+        let mut prev = scene.text_reveal_caret_bounds(t, 0).unwrap();
+        let mut line_transitions = 0usize;
+        for k in 1..=len {
+            let cur = scene.text_reveal_caret_bounds(t, k).unwrap();
+            if cur.min_y > prev.min_y + 1.0 {
+                line_transitions += 1;
+            } else {
+                assert!(
+                    (cur.min_y - prev.min_y).abs() < 0.5 && cur.min_x >= prev.min_x - 0.5,
+                    "caret regressed at k={k}: prev={prev:?} cur={cur:?}"
+                );
+            }
+            prev = cur;
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            line_transitions >= 30,
+            "expected at least 30 wrapped line transitions, got {line_transitions}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "full caret sweep over 719 chars took too long ({elapsed:?})"
+        );
+    }
 }
