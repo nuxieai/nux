@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::flow::{ArmRoute, EngineValue, Fill, On, Shows};
 use crate::ids::{
-    ActionId, ComponentId, ElementId, EntryId, ReadId, RowId, Rows, StrId, TaskId,
+    ActionId, ComponentId, ElementId, EntryId, ReadId, RowId, Rows, StackRouteId, StrId, TaskId,
 };
 use crate::instr::{Code, Instr, RouterOp};
 use crate::known::{FactRef, Schedule, TaskRow};
@@ -55,17 +55,26 @@ impl Plan {
     }
 
     /// Resolves a route name (in `routes` or `stack_routes`) to every matching
-    /// [`ComponentId`] (plans may declare multiple routes sharing the same name).
+    /// [`ComponentId`] in declaration order, deduplicated in O(R + C) time.
     pub fn route_components(&self, route: &str) -> Vec<ComponentId> {
         let t = self.tables();
+        let mut seen = vec![false; t.components.len()];
         let mut out = Vec::new();
         for row in &t.routes {
-            if t.string(row.name) == Some(route) && !out.contains(&row.component) {
+            if t.string(row.name) == Some(route)
+                && let Some(flag) = seen.get_mut(row.component.index())
+                && !*flag
+            {
+                *flag = true;
                 out.push(row.component);
             }
         }
         for row in &t.stack_routes {
-            if t.string(row.name) == Some(route) && !out.contains(&row.component) {
+            if t.string(row.name) == Some(route)
+                && let Some(flag) = seen.get_mut(row.component.index())
+                && !*flag
+            {
+                *flag = true;
                 out.push(row.component);
             }
         }
@@ -161,6 +170,7 @@ impl Plan {
         }
 
         let mut needed = vec![false; assets.len()];
+        let mut visited_strs = vec![false; t.strings.len()];
         let mut mark_by_name = |name: &str, needed: &mut [bool]| {
             if let Some(ordinals) = ordinals_by_name.remove(name) {
                 for ordinal in ordinals {
@@ -175,6 +185,12 @@ impl Plan {
                                     visited: &mut [bool],
                                     queue: &mut VecDeque<ComponentId>,
                                     needed: &mut [bool]| {
+            if let Some(seen) = visited_strs.get_mut(str_id.index()) {
+                if *seen {
+                    return;
+                }
+                *seen = true;
+            }
             let Some(name) = t.string(str_id) else {
                 return;
             };
@@ -182,7 +198,6 @@ impl Plan {
                 && let Ok(parsed) = raw_id.parse::<u32>()
             {
                 enqueue(ComponentId(parsed), visited, queue);
-                return;
             }
             mark_by_name(name, needed);
         };
@@ -301,6 +316,7 @@ impl Plan {
                 target.kind,
                 t,
                 &mut visited_faces,
+                &mut visited_strs,
                 &mut mark_all_pictures,
                 &mut mark_all_videos,
                 &mut |name| mark_by_name(name, &mut needed),
@@ -314,6 +330,7 @@ impl Plan {
                 target.kind,
                 t,
                 &mut visited_faces,
+                &mut visited_strs,
                 &mut mark_all_pictures,
                 &mut mark_all_videos,
                 &mut |name| mark_by_name(name, &mut needed),
@@ -381,7 +398,8 @@ impl Plan {
         let mut visited_reads = vec![false; t.reads.len()];
         let mut visited_actions = vec![false; t.actions.len()];
         let mut visited_routes = vec![false; t.routes.len()];
-        let mut visited_stack_props = false;
+        let mut visited_stack_routes = vec![false; t.stack_routes.len()];
+        let mut visited_all_stack_routes = false;
 
         let push_code = |code: Code, worklist: &mut Vec<Code>, visited_codes: &mut HashSet<(u32, u32)>| {
             if visited_codes.insert((code.start, code.len)) {
@@ -405,6 +423,39 @@ impl Plan {
                 return false;
             };
             push_code(action_row.body, worklist, visited_codes);
+            true
+        };
+
+        let enqueue_stack_route = |route_id: StackRouteId,
+                                   visited_stack_routes: &mut [bool],
+                                   worklist: &mut Vec<Code>,
+                                   visited_codes: &mut HashSet<(u32, u32)>,
+                                   visited_actions: &mut [bool]|
+         -> bool {
+            let mut cur = Some(route_id);
+            while let Some(sr_id) = cur {
+                let Some(slot) = visited_stack_routes.get_mut(sr_id.index()) else {
+                    return false;
+                };
+                if *slot {
+                    break;
+                }
+                *slot = true;
+                let Some(sr) = t.stack_routes.get(sr_id.index()) else {
+                    return false;
+                };
+                for prop in rows_slice(sr.props, &t.stack_props) {
+                    if let Fill::Value(prop_code) = prop.fill {
+                        push_code(prop_code, worklist, visited_codes);
+                    }
+                }
+                if let Some(end_action) = sr.presentationend
+                    && !enqueue_action(end_action, worklist, visited_codes, visited_actions)
+                {
+                    return false;
+                }
+                cur = sr.parent;
+            }
             true
         };
 
@@ -479,8 +530,12 @@ impl Plan {
             let Some(instrs) = t.body(code) else {
                 return true;
             };
+            let mut literal_paths: usize = 0;
+            let mut stack_grows: usize = 0;
+            let mut has_param = false;
             for &instr in instrs {
                 match instr {
+                    Instr::Param(_) => has_param = true,
                     Instr::Fact(_) | Instr::SinceFact(FactRef::Host(_)) => return true,
                     Instr::SinceFact(FactRef::Derive(derive)) | Instr::Derive(derive) => {
                         let Some(slot) = visited_derives.get_mut(derive.index()) else {
@@ -571,17 +626,44 @@ impl Plan {
                             }
                         }
                     }
-                    Instr::Router(
-                        RouterOp::Push | RouterOp::Replace | RouterOp::Go | RouterOp::Open,
-                    ) if !visited_stack_props => {
-                        visited_stack_props = true;
-                        for prop in &t.stack_props {
-                            if let Fill::Value(prop_code) = prop.fill {
-                                push_code(prop_code, &mut worklist, &mut visited_codes);
-                            }
+                    Instr::Router(RouterOp::Path { route, .. }) => {
+                        literal_paths = literal_paths.saturating_add(1);
+                        if !enqueue_stack_route(
+                            route,
+                            &mut visited_stack_routes,
+                            &mut worklist,
+                            &mut visited_codes,
+                            &mut visited_actions,
+                        ) {
+                            return true;
                         }
                     }
+                    Instr::Router(
+                        RouterOp::Push | RouterOp::Replace | RouterOp::Go | RouterOp::Open,
+                    ) => {
+                        stack_grows = stack_grows.saturating_add(1);
+                    }
                     _ => {}
+                }
+            }
+            if stack_grows > 0
+                && (has_param || stack_grows > literal_paths)
+                && !visited_all_stack_routes
+            {
+                visited_all_stack_routes = true;
+                for idx in 0..t.stack_routes.len() {
+                    let Ok(id_u32) = u32::try_from(idx) else {
+                        return true;
+                    };
+                    if !enqueue_stack_route(
+                        StackRouteId(id_u32),
+                        &mut visited_stack_routes,
+                        &mut worklist,
+                        &mut visited_codes,
+                        &mut visited_actions,
+                    ) {
+                        return true;
+                    }
                 }
             }
         }
@@ -594,6 +676,7 @@ fn apply_binding_kind(
     kind: ValueKind,
     t: &Tables,
     visited_faces: &mut [bool],
+    visited_strs: &mut [bool],
     mark_all_pictures: &mut bool,
     mark_all_videos: &mut bool,
     mark_name: &mut impl FnMut(&str),
@@ -607,6 +690,12 @@ fn apply_binding_kind(
                 *seen = true;
                 if let Some(face) = t.faces.get(idx) {
                     for slot in rows_slice(face.slots, &t.face_slots) {
+                        if let Some(str_seen) = visited_strs.get_mut(slot.asset.index()) {
+                            if *str_seen {
+                                continue;
+                            }
+                            *str_seen = true;
+                        }
                         if let Some(name) = t.string(slot.asset) {
                             mark_name(name);
                         }
