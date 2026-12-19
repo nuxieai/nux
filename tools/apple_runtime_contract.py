@@ -11,7 +11,7 @@ import tempfile
 import unicodedata
 
 try:
-    from .android_elf_api23 import find_compiler_symbols
+    from .android_elf_api23 import FORBIDDEN_COMPILER_PACKAGES, find_compiler_symbols
     from .luau_bytecode_contract import (
         LUAU_BYTECODE_VERSION_SOURCE,
         expected_luau_bytecode_bounds_for_build_inputs as _shared_expected_bounds_for_build_inputs,
@@ -19,7 +19,10 @@ try:
         validate_luau_bytecode_version_bounds as _shared_validate_luau_bytecode_version_bounds,
     )
 except ImportError:
-    from android_elf_api23 import find_compiler_symbols  # type: ignore[no-redef]
+    from android_elf_api23 import (  # type: ignore[no-redef]
+        FORBIDDEN_COMPILER_PACKAGES,
+        find_compiler_symbols,
+    )
     from luau_bytecode_contract import (  # type: ignore[no-redef]
         LUAU_BYTECODE_VERSION_SOURCE,
         expected_luau_bytecode_bounds_for_build_inputs as _shared_expected_bounds_for_build_inputs,
@@ -63,19 +66,9 @@ SHIPPING_FEATURES = ["apple-runtime"]
 RETIRED_PACKAGES = {
     "nux-apple-runtime",
     "nux-container",
-    "nux-luau-ast",
-    "nux-luau-bytecode",
-    "nux-luau-common",
-    "nux-luau-compiler",
-    "nux-machine-capi-compile",
-    "nux-machine-harness",
     "nuxie-apple-adapter",
     "nuxie-product",
     "nuxie-product-scripting",
-    "nuxie-scene-compiler",
-    "primer-compile",
-    "primer-folder",
-    "rive-compiler-core",
 }
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 IMMUTABLE_V04_BASELINE_PATH = (
@@ -754,6 +747,14 @@ def validate_build_inputs(document: object, encoded: bytes, expected_hash: str) 
         if package["name"] in RETIRED_PACKAGES:
             raise ContractError(
                 f"build-input manifest contains retired package {package['name']}"
+            )
+        if (
+            package["name"] in FORBIDDEN_COMPILER_PACKAGES
+            and isinstance(package.get("targets"), dict)
+            and any(target != "host" for target in package["targets"])
+        ):
+            raise ContractError(
+                f"build-input manifest links forbidden compiler package {package['name']} into a shipping target"
             )
         if package["name"] == SHIPPING_ROOT_PACKAGE:
             shipping_roots += 1

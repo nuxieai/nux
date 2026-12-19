@@ -57,17 +57,42 @@ NATIVE_ELF_TLS_RELOCATIONS: dict[int, dict[int, str]] = {
         36: "R_X86_64_TLSDESC",
     },
 }
-COMPILER_CRATES = (
-    "nux_luau_ast",
-    "nux_luau_bytecode",
-    "nux_luau_common",
-    "nux_luau_compiler",
-    "nux_machine_capi_compile",
-    "nux_machine_harness",
-    "nuxie_scene_compiler",
-    "primer_compile",
-    "primer_folder",
-    "rive_compiler_core",
+ALLOWED_ANDROID_API23_RELOCATIONS: dict[int, frozenset[int]] = {
+    183: frozenset({  # EM_AARCH64 (Android 6.0.1 API 23 shared-library linker)
+        0,     # R_AARCH64_NONE
+        257,   # R_AARCH64_ABS64
+        1025,  # R_AARCH64_GLOB_DAT
+        1026,  # R_AARCH64_JUMP_SLOT
+        1027,  # R_AARCH64_RELATIVE
+        1032,  # R_AARCH64_IRELATIVE
+    }),
+    62: frozenset({  # EM_X86_64 (Android 6.0.1 API 23 shared-library linker)
+        0,   # R_X86_64_NONE
+        1,   # R_X86_64_64
+        2,   # R_X86_64_PC32
+        6,   # R_X86_64_GLOB_DAT
+        7,   # R_X86_64_JUMP_SLOT
+        8,   # R_X86_64_RELATIVE
+        37,  # R_X86_64_IRELATIVE
+    }),
+}
+FORBIDDEN_COMPILER_PACKAGES: frozenset[str] = frozenset({
+    "nux-luau-ast",
+    "nux-luau-bytecode",
+    "nux-luau-common",
+    "nux-luau-compiler",
+    "nux-machine-capi-compile",
+    "nux-machine-harness",
+    "nuxie-scene-compiler",
+    "primer-compile",
+    "primer-folder",
+    "primer-web-dom",
+    "rive-compiler-core",
+    "rive-compiler-svg",
+    "scripted-resource-compiler",
+})
+COMPILER_CRATES: tuple[str, ...] = tuple(
+    sorted(pkg.replace("-", "_") for pkg in FORBIDDEN_COMPILER_PACKAGES)
 )
 
 
@@ -563,6 +588,7 @@ def _validate_no_native_elf_tls(
                 reloc_ranges.append((sec.sh_offset, sec.sh_size, expected_ent))
                 seen_ranges.add((sec.sh_offset, sec.sh_size))
 
+    allowed_relocs = ALLOWED_ANDROID_API23_RELOCATIONS.get(e_machine, frozenset())
     for off, size, step in reloc_ranges:
         for pos in range(off, off + size, step):
             r_info = struct.unpack_from("<Q", data, pos + 8)[0]
@@ -571,6 +597,10 @@ def _validate_no_native_elf_tls(
                 raise ValueError(
                     f"{label}: native ELF TLS relocation {disallowed_relocs[r_type]} ({r_type}) "
                     f"requires Android API 29+, exceeding baseline API {ANDROID_API_LEVEL}"
+                )
+            if r_type not in allowed_relocs:
+                raise ValueError(
+                    f"{label}: unsupported Android API {ANDROID_API_LEVEL} dynamic relocation type {r_type}"
                 )
 
 

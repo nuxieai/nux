@@ -108,7 +108,7 @@ if [[ "${plan_only}" -eq 1 ]]; then
         'abis: arm64-v8a x86_64' \
         'features: android-vulkan,scripting,android-authored-wgsl,machine' \
         "luau-bytecode-versions: ${luau_bounds_range}" \
-        'archive-tree: include/nux_capi.generated.h, include/nux_machine.h, plus libnux_capi.so for each ABI' \
+        'archive-tree: THIRD_PARTY_NOTICES.md, include/nux_capi.generated.h, include/nux_machine.h, plus libnux_capi.so for each ABI' \
         'qualification: ABI4 layout/header/exports, machine header/exports, ELF architecture/DT_NEEDED/API 23 loader checks, 16-KiB LOAD alignment, compiler-free, provenance, checksums, size budget'
     exit 0
 fi

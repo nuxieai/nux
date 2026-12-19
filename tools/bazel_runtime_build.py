@@ -849,13 +849,13 @@ def _stage_file_copy(source, directory, prefix, *, expected_sha256=None, mode=0o
 
 
 def _materialize_prebuilt_from_zip(archive_path, prebuilt_root):
-    """Extract the exact 4 verified Android prebuilt files as ordinary 0o644 files."""
+    """Extract the exact 5 verified Android prebuilt files as ordinary 0o644 files."""
     archive_path, prebuilt_root = Path(archive_path), Path(prebuilt_root)
     with zipfile.ZipFile(archive_path, "r") as archive:
         names = [info.filename for info in archive.infolist()]
         if sorted(names) != sorted(ANDROID_PREBUILT_FILES):
             raise ValueError(
-                f"verified Android archive entries differ from expected 4 prebuilt files: {names}"
+                f"verified Android archive entries differ from expected 5 prebuilt files: {names}"
             )
         for info in archive.infolist():
             if info.is_dir():
