@@ -6,6 +6,7 @@
 //! `nux build` writes those a phone reads to a folder, so both name a file
 //! the same way.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -179,7 +180,7 @@ pub fn compile_script_asset(source: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Declared compilation mode for a `.wgsl` shader path in a Primer program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShaderCompileSpec {
     /// Raw low-level `canvas` WGSL module compiled without hook prelude injection.
     RawCanvas,
@@ -204,6 +205,17 @@ pub fn compile_shader_asset_for_spec(
     )
 }
 
+thread_local! {
+    static SHADER_COMPILES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many underlying WGSL shader compilations have executed on this thread.
+/// Intended for tests verifying [`crate::CompiledShaderCache`] hit rates.
+#[doc(hidden)]
+pub fn shader_compiles_run() -> u64 {
+    SHADER_COMPILES.with(Cell::get)
+}
+
 /// Compiles a `.wgsl` shader into enveloped RSTB v4 bytes sliced for `target`,
 /// honoring an explicit [`ShaderCompileSpec`] when known.
 ///
@@ -218,6 +230,7 @@ pub fn compile_shader_asset_for_target(
     spec: Option<ShaderCompileSpec>,
     target: scripted_resource_compiler::RstbTargetProfile,
 ) -> Result<Vec<u8>, String> {
+    SHADER_COMPILES.with(|count| count.set(count.get().saturating_add(1)));
     let bare_rstb = compile_bare_shader_rstb_for_spec(source, spec)?;
     let sliced = scripted_resource_compiler::slice_rstb(&bare_rstb, target)
         .map_err(|error| error.to_string())?;

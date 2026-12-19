@@ -595,6 +595,50 @@ pub fn emit_for_host(program: &Checked, files: &[(&str, &str)], header: &Header<
     emit_all(program, files, header, true)
 }
 
+/// Output of [`emit_preview`]: the loaded plan, scene asset table, and editor map,
+/// without server bytecode, tests, recordings, warnings, or unplayed-frame probing.
+pub struct PreviewBuilt {
+    pub plan: Plan,
+    pub scene_assets: Vec<primer_plan::SceneAsset>,
+    pub map: crate::map::Map,
+}
+
+/// Emits only what speculative preview rendering needs: `slots::lower`,
+/// `Emit::program_rows`, `emit.scene()`, `emit.finish()`, `preview_values`,
+/// and `map::of`.
+///
+/// Produces byte-for-byte identical `plan` tables and `map.components` to
+/// [`emit_for_host`].
+pub fn emit_preview(
+    program: &Checked,
+    files: &[(&str, &str)],
+    header: &Header<'_>,
+) -> Result<PreviewBuilt, Refused> {
+    let meter = Meter::new(meter::budget(program.bytes));
+    let lowered = slots::lower(program, &meter);
+    let lowered_program = lowered.as_ref();
+    let mut emit = Emit::new(lowered_program, header, &meter);
+    emit.unlowered = program;
+    emit.program_rows();
+    let scene = emit.scene();
+    let plan = emit.finish()?;
+    let previews = preview_values(program, header)?;
+    let map = crate::map::of(
+        lowered_program,
+        program,
+        plan.tables(),
+        files,
+        &emit.mapped,
+        &previews,
+        &emit.types.shapes,
+    );
+    Ok(PreviewBuilt {
+        plan,
+        scene_assets: scene.assets,
+        map,
+    })
+}
+
 /// Emits only the editor [`crate::map::Map`] and [`crate::lowering::Lowering`]
 /// for a checked program when the caller already has authoritative `plan` and
 /// `views` bytes, skipping views serialization, tests, server bytecode,

@@ -5,6 +5,8 @@
 //! of jump offsets. What it builds is a draft, checked by [`crate::Plan::load`]
 //! like any other.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::flow::{
     Answers, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, Does,
     EngineEventRow,
@@ -165,12 +167,45 @@ pub enum ArmFill<'a> {
     Action(Does, &'a [&'a dyn Fn(&mut Emitter)]),
 }
 
+/// Lookup key for shared (non-`Enum`, non-`Shape`) rows in [`Tables::types`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SharedTypeKey {
+    Number,
+    Boolean,
+    Text,
+    Duration,
+    Moment,
+    List(TypeId),
+    Optional(TypeId),
+    Map { key: TypeId, value: TypeId },
+}
+
+impl SharedTypeKey {
+    fn of(kind: &TypeKind) -> Option<Self> {
+        match *kind {
+            TypeKind::Number => Some(Self::Number),
+            TypeKind::Boolean => Some(Self::Boolean),
+            TypeKind::Text => Some(Self::Text),
+            TypeKind::Duration => Some(Self::Duration),
+            TypeKind::Moment => Some(Self::Moment),
+            TypeKind::List(item) => Some(Self::List(item)),
+            TypeKind::Optional(item) => Some(Self::Optional(item)),
+            TypeKind::Map { key, value } => Some(Self::Map { key, value }),
+            TypeKind::Enum { .. } | TypeKind::Shape { .. } => None,
+        }
+    }
+}
+
 /// Assembles [`Tables`]. A copy goes on from the rows written so far.
 #[derive(Clone)]
 pub struct Builder {
     t: Tables,
+    /// Lookup index beside `t.strings` for O(1) string interning.
+    string_index: HashMap<String, StrId>,
+    /// Lookup index beside `t.types` for O(1) shared (non-Enum/Shape) type interning.
+    type_index: HashMap<SharedTypeKey, TypeId>,
     /// The actions whose home was marked by hand, which `finish` leaves.
-    homed: Vec<ActionId>,
+    homed: HashSet<ActionId>,
     /// Each component's rows, laid out next to each other by `finish`.
     parts: Vec<Part>,
     /// What each route gives each prop, by route and prop position.
@@ -344,7 +379,9 @@ impl Builder {
                 code: Vec::new(),
                 data: Vec::new(),
             },
-            homed: Vec::new(),
+            string_index: HashMap::new(),
+            type_index: HashMap::new(),
+            homed: HashSet::new(),
             parts: Vec::new(),
             fills: Vec::new(),
             stack_fills: Vec::new(),
@@ -393,11 +430,14 @@ impl Builder {
 
     /// The string's entry in the pool, added once.
     pub fn string(&mut self, s: &str) -> StrId {
-        if let Some(i) = self.t.strings.iter().position(|known| known == s) {
-            return StrId(number_of(i));
+        if let Some(&id) = self.string_index.get(s) {
+            return id;
         }
-        self.t.strings.push(s.to_owned());
-        StrId(number_of(self.t.strings.len().saturating_sub(1)))
+        let id = StrId(number_of(self.t.strings.len()));
+        let owned = s.to_owned();
+        self.t.strings.push(owned.clone());
+        self.string_index.insert(owned, id);
+        id
     }
 
     /// A constant in the data pool.
@@ -408,11 +448,14 @@ impl Builder {
 
     /// A type row. A kind with no rows of its own is added once.
     pub fn ty(&mut self, kind: TypeKind) -> TypeId {
-        let shared = !matches!(kind, TypeKind::Enum { .. } | TypeKind::Shape { .. });
-        if shared {
-            if let Some(i) = self.t.types.iter().position(|known| *known == kind) {
-                return TypeId(number_of(i));
+        if let Some(key) = SharedTypeKey::of(&kind) {
+            if let Some(&id) = self.type_index.get(&key) {
+                return id;
             }
+            let id = TypeId(number_of(self.t.types.len()));
+            self.t.types.push(kind);
+            self.type_index.insert(key, id);
+            return id;
         }
         self.t.types.push(kind);
         TypeId(number_of(self.t.types.len().saturating_sub(1)))
@@ -834,7 +877,7 @@ impl Builder {
     pub fn home(&mut self, action: ActionId, home: Home) -> &mut Builder {
         if let Some(row) = self.t.actions.get_mut(action.index()) {
             row.home = home;
-            self.homed.push(action);
+            self.homed.insert(action);
         }
         self
     }
@@ -2345,7 +2388,7 @@ impl Builder {
                 })
             };
             let next = (0..t.actions.len()).find(|&i| {
-                !self.homed.iter().any(|homed| homed.index() == i)
+                !self.homed.contains(&ActionId(number_of(i)))
                     && t.actions.get(i).is_some_and(|row| !row.needs_client() && then_client(row))
             });
             match next.and_then(|i| self.t.actions.get_mut(i)) {
@@ -2432,13 +2475,15 @@ impl Builder {
         // Pack use-site constants in arm order so `ArmRow::site` tiles `site_constants`.
         let site_constants = core::mem::take(&mut self.site_constants);
         if !site_constants.is_empty() {
+            let mut by_arm: HashMap<ArmId, Vec<SiteConstantRow>> = HashMap::new();
+            for (for_arm, row) in site_constants {
+                by_arm.entry(for_arm).or_default().push(row);
+            }
             for (i, arm) in self.t.arms.iter_mut().enumerate() {
                 let id = ArmId(number_of(i));
                 let start = number_of(self.t.site_constants.len());
-                for (for_arm, row) in &site_constants {
-                    if *for_arm == id {
-                        self.t.site_constants.push(row.clone());
-                    }
+                if let Some(rows) = by_arm.remove(&id) {
+                    self.t.site_constants.extend(rows);
                 }
                 let len = number_of(self.t.site_constants.len()).saturating_sub(start);
                 arm.site = if len == 0 { Rows::empty() } else { Rows::new(start, len) };
@@ -2474,6 +2519,11 @@ impl Builder {
             });
         }
         let fills = core::mem::take(&mut self.fills);
+        // Forward insertion preserves last-fill-wins semantics identically to `iter().rev().find(...)`.
+        let mut fill_index: HashMap<(RouteId, u16), Fill> = HashMap::with_capacity(fills.len());
+        for (route, prop, fill) in fills {
+            fill_index.insert((route, prop), fill);
+        }
         for r in 0..self.t.routes.len() {
             let route = RouteId(number_of(r));
             let Some(component) = self.t.routes.get(r).map(|row| row.component) else {
@@ -2484,10 +2534,10 @@ impl Builder {
             let start = number_of(self.t.route_props.len());
             for p in 0..count {
                 let position = u16::try_from(p).unwrap_or(u16::MAX);
-                let given = fills.iter().rev().find(|(at, prop, _)| *at == route && *prop == position);
+                let given = fill_index.get(&(route, position)).copied();
                 let made = part.and_then(|part| part.filled.iter().find(|(prop, _)| *prop == position));
                 let fill = match (given, made) {
-                    (Some((_, _, fill)), _) => *fill,
+                    (Some(fill), _) => fill,
                     (None, Some((_, action))) => Fill::Action {
                         action: *action,
                         leading: Rows::empty(),
@@ -2505,6 +2555,12 @@ impl Builder {
             }
         }
         let stack_fills = core::mem::take(&mut self.stack_fills);
+        // Forward insertion preserves last-fill-wins semantics identically to `iter().rev().find(...)`.
+        let mut stack_fill_index: HashMap<(StackRouteId, u16), Fill> =
+            HashMap::with_capacity(stack_fills.len());
+        for (route, prop, fill) in stack_fills {
+            stack_fill_index.insert((route, prop), fill);
+        }
         let stack_parts = core::mem::take(&mut self.stack_parts);
         for (r, (names, detents)) in stack_parts.iter().enumerate() {
             let route = StackRouteId(number_of(r));
@@ -2526,10 +2582,10 @@ impl Builder {
             let start = number_of(self.t.stack_props.len());
             for p in 0..count {
                 let position = u16::try_from(p).unwrap_or(u16::MAX);
-                let given = stack_fills.iter().rev().find(|(at, prop, _)| *at == route && *prop == position);
+                let given = stack_fill_index.get(&(route, position)).copied();
                 let made = part.and_then(|part| part.filled.iter().find(|(prop, _)| *prop == position));
                 let fill = match (given, made) {
-                    (Some((_, _, fill)), _) => *fill,
+                    (Some(fill), _) => fill,
                     (None, Some((_, action))) => Fill::Action {
                         action: *action,
                         leading: Rows::empty(),

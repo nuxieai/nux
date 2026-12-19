@@ -47,6 +47,7 @@ pub mod lowering;
 mod luau;
 pub mod map;
 pub mod media;
+pub mod partial;
 mod read;
 pub mod refusals;
 mod render;
@@ -128,8 +129,8 @@ pub use emit::scene::Scene;
 #[doc(hidden)]
 pub use emit::scene_addresses;
 pub use emit::{
-    ForHost, Header, compile, compile_with_names, compile_with_scene, compile_with_scene_components_in_file, compile_with_scene_in, compile_with_scene_in_page_file, compile_with_server,
-    compile_with_tests, compile_with_tests_in, compile_with_tests_in_packages, compile_with_tests_options, emit, emit_editor_map_and_lowering, emit_for_host, emit_tests_with_work, emit_with_names, emit_with_scene, emit_with_server, emit_with_tests, emit_with_warnings, emit_with_work,
+    ForHost, Header, PreviewBuilt, compile, compile_with_names, compile_with_scene, compile_with_scene_components_in_file, compile_with_scene_in, compile_with_scene_in_page_file, compile_with_server,
+    compile_with_tests, compile_with_tests_in, compile_with_tests_in_packages, compile_with_tests_options, emit, emit_editor_map_and_lowering, emit_for_host, emit_preview, emit_tests_with_work, emit_with_names, emit_with_scene, emit_with_server, emit_with_tests, emit_with_warnings, emit_with_work,
 };
 pub use library::{ExternalPackages, library, with_libraries};
 pub use read::read;

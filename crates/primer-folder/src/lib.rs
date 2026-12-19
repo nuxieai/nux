@@ -48,7 +48,7 @@ pub use publication::{
     MANIFEST_SCHEMA, Publication, Role, ShaderCompileSpec, Stored, Unread, WebDomFile,
     compile_hook_shader_asset, compile_script_asset, compile_shader_asset,
     compile_shader_asset_for_spec, compile_shader_asset_for_target, publication,
-    publication_for_target, validate_model3d_asset,
+    publication_for_target, shader_compiles_run, validate_model3d_asset,
 };
 pub use scripted_resource_compiler::{RstbTargetProfile, ShaderGeometryKind, ShaderHookKind};
 pub use nux_machine::{HOLDOUT_VARIANT_ID, PlanExperiment, PlanExperimentVariant};
@@ -57,6 +57,7 @@ pub use primer_plan::Goal;
 pub use primer_plan::SceneAsset;
 
 use core::fmt;
+use std::fmt::Write as _;
 
 use primer_compile::checked::Checked;
 use primer_compile::map::Map;
@@ -66,9 +67,10 @@ use primer_compile::warnings::Warnings;
 use primer_compile::{
     Asset, AssetKind, CheckOptions, CompiledRecording, CompiledTest, Drawing, ExternalPackages,
     Header, MediaStep, MediaSummaryRow, ResolvedMedia, TestKind, check_in_with_media,
-    check_with_options, emit_for_host,
+    check_with_options, emit_for_host, emit_preview,
 };
 use primer_plan::{BytesError, Place, Plan, SceneNames, encode_plan};
+use sha2::{Digest, Sha256};
 
 /// The root every Experience's program starts from, by its path in the
 /// folder without [`SOURCE`].
@@ -1163,9 +1165,58 @@ pub fn compile_with_media_and_packages(
     )
 }
 
+/// Reusable cache of validated, compiled multi-target RSTB v4 shader bytes keyed
+/// by `(source_sha256_hex, ShaderCompileSpec)`.
+///
+/// Shared across full committed compilation ([`compile_with_options_and_shader_cache`]),
+/// speculative preview compilation ([`compile_preview_with_media_and_packages`]), and
+/// host payload serialization so unchanged `.wgsl` files are not recompiled on
+/// unrelated `.pr` edits.
+pub type CompiledShaderCache = std::collections::HashMap<(String, ShaderCompileSpec), Vec<u8>>;
+
+/// Computes the lowercase hex SHA-256 digest used to key [`CompiledShaderCache`].
+pub fn shader_source_sha256(source: &str) -> String {
+    let mut sha256 = String::with_capacity(64);
+    for byte in Sha256::digest(source.as_bytes()) {
+        let _ = write!(sha256, "{byte:02x}");
+    }
+    sha256
+}
+
+/// Output of [`compile_preview`] and [`compile_preview_with_media_and_packages`]:
+/// encoded plan bytes, loaded plan, scene assets, shader compile specs, and
+/// editor map, skipping server bytecode, tests, recordings, warnings, and
+/// unplayed-frame probing.
+pub struct PreviewCompiled {
+    pub plan: Vec<u8>,
+    pub loaded: Plan,
+    pub scene_assets: Vec<SceneAsset>,
+    pub shader_specs: std::collections::BTreeMap<String, ShaderCompileSpec>,
+    pub map: Map,
+}
+
 /// Like [`compile`], with explicit [`CompileOptions`] (resolved media, external
 /// `.pr` declaration packages, standalone platform gate, and app profile).
 pub fn compile_with_options(folder: &Folder<'_>, options: CompileOptions<'_>) -> Compiled {
+    compile_with_options_inner(folder, options, None)
+}
+
+/// Like [`compile_with_options`], reusing `shader_cache` across shader validation
+/// passes so unchanged `.wgsl` files with matching [`ShaderCompileSpec`] skip
+/// redundant multi-target Naga compilation.
+pub fn compile_with_options_and_shader_cache(
+    folder: &Folder<'_>,
+    options: CompileOptions<'_>,
+    shader_cache: &mut CompiledShaderCache,
+) -> Compiled {
+    compile_with_options_inner(folder, options, Some(shader_cache))
+}
+
+fn compile_with_options_inner(
+    folder: &Folder<'_>,
+    options: CompileOptions<'_>,
+    shader_cache: Option<&mut CompiledShaderCache>,
+) -> Compiled {
     let program = match check_with_options(
         folder.files,
         CheckOptions {
@@ -1176,18 +1227,88 @@ pub fn compile_with_options(folder: &Folder<'_>, options: CompileOptions<'_>) ->
             standalone: options.standalone,
             app_profile: options.app_profile,
             host_modules: options.host_modules,
+            ..CheckOptions::default()
         },
         folder.root,
     ) {
         Ok(program) => program,
         Err(refused) => return Compiled::Refused(refused),
     };
-    finish_compile(folder, &program)
+    finish_compile(folder, &program, shader_cache)
 }
 
-fn finish_compile(folder: &Folder<'_>, program: &Checked) -> Compiled {
+/// Compiles `folder` for speculative preview rendering with resolved media,
+/// external `.pr` declaration packages, explicit [`CheckOptions`] (forcing
+/// `verify_edits: false`), and a reusable [`CompiledShaderCache`].
+///
+/// Uses [`primer_compile::emit_preview`] + [`primer_plan::encode_plan`] so
+/// server bytecode, tests, recordings, warnings, and unplayed-frame probing are
+/// skipped while producing byte-for-byte identical `plan` bytes and
+/// `map.components` to [`compile_with_media_and_packages`].
+pub fn compile_preview_with_media_and_packages(
+    folder: &Folder<'_>,
+    media: &[ResolvedMedia<'_>],
+    packages: ExternalPackages<'_>,
+    options: CheckOptions<'_>,
+    shader_cache: &mut CompiledShaderCache,
+) -> Result<PreviewCompiled, Refused> {
+    let program = check_with_options(
+        folder.files,
+        CheckOptions {
+            assets: folder.assets,
+            drawings: folder.drawings,
+            media,
+            external: packages,
+            verify_edits: false,
+            ..options
+        },
+        folder.root,
+    )?;
+    let shader_specs = collect_shader_specs(&program);
+    if let Some(refused) = validate_shaders(folder.files, &shader_specs, Some(shader_cache)) {
+        return Err(refused);
+    }
+    let built = emit_preview(&program, folder.files, &folder.header)?;
+    let plan = match encode_plan(built.plan.tables()) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(fault(format!(
+                "the preview plan cannot be written as bytes: {error}"
+            )));
+        }
+    };
+    Ok(PreviewCompiled {
+        plan,
+        loaded: built.plan,
+        scene_assets: built.scene_assets,
+        shader_specs,
+        map: built.map,
+    })
+}
+
+/// Standalone convenience wrapper around [`compile_preview_with_media_and_packages`],
+/// forwarding `options.media` and `options.external`.
+pub fn compile_preview(
+    folder: &Folder<'_>,
+    options: CheckOptions<'_>,
+    shader_cache: &mut CompiledShaderCache,
+) -> Result<PreviewCompiled, Refused> {
+    compile_preview_with_media_and_packages(
+        folder,
+        options.media,
+        options.external,
+        options,
+        shader_cache,
+    )
+}
+
+fn finish_compile(
+    folder: &Folder<'_>,
+    program: &Checked,
+    shader_cache: Option<&mut CompiledShaderCache>,
+) -> Compiled {
     let shader_specs = collect_shader_specs(program);
-    if let Some(refused) = validate_shaders(folder.files, &shader_specs) {
+    if let Some(refused) = validate_shaders(folder.files, &shader_specs, shader_cache) {
         return Compiled::Refused(refused);
     }
     let host = match emit_for_host(program, folder.files, &folder.header) {
@@ -1285,6 +1406,7 @@ fn parse_wgsl_error_span(source: &str, error: &str) -> primer_compile::syntax::S
 fn validate_shaders(
     files: &[(&str, &str)],
     shader_specs: &std::collections::BTreeMap<String, ShaderCompileSpec>,
+    mut shader_cache: Option<&mut CompiledShaderCache>,
 ) -> Option<Refused> {
     let mut refusals = Vec::new();
     for (path, spec) in shader_specs {
@@ -1294,21 +1416,36 @@ fn validate_shaders(
         let Some((_, source)) = files.iter().find(|(file_path, _)| *file_path == path.as_str()) else {
             continue;
         };
-        if let Err(error) = compile_hook_shader_asset(source, hook_kind, geometry) {
-            let at = parse_wgsl_error_span(source, &error);
-            refusals.push(primer_compile::refusals::Refusal {
-                id: "canvas.script_kind",
-                file: path.clone(),
-                at,
-                message: format!("WGSL shader `{path}` failed to compile: {error}"),
-                write: None,
-                fix: "Fix the WGSL syntax, types, bindings, or hook entry point so the shader compiles cleanly.".to_owned(),
-                also: Vec::new(),
-                repeats: 0,
-                written: None,
-                path: Vec::new(),
-                ways: 1,
-            });
+        let cache_key = shader_cache
+            .as_ref()
+            .map(|_| (shader_source_sha256(source), *spec));
+        if let (Some(cache), Some(key)) = (shader_cache.as_deref(), cache_key.as_ref())
+            && cache.contains_key(key)
+        {
+            continue;
+        }
+        match compile_hook_shader_asset(source, hook_kind, geometry) {
+            Ok(compiled_bytes) => {
+                if let (Some(cache), Some(key)) = (shader_cache.as_deref_mut(), cache_key) {
+                    cache.insert(key, compiled_bytes);
+                }
+            }
+            Err(error) => {
+                let at = parse_wgsl_error_span(source, &error);
+                refusals.push(primer_compile::refusals::Refusal {
+                    id: "canvas.script_kind",
+                    file: path.clone(),
+                    at,
+                    message: format!("WGSL shader `{path}` failed to compile: {error}"),
+                    write: None,
+                    fix: "Fix the WGSL syntax, types, bindings, or hook entry point so the shader compiles cleanly.".to_owned(),
+                    also: Vec::new(),
+                    repeats: 0,
+                    written: None,
+                    path: Vec::new(),
+                    ways: 1,
+                });
+            }
         }
     }
     (!refusals.is_empty()).then_some(Refused {
