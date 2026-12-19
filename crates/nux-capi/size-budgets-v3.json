@@ -3,31 +3,31 @@
   "mode": "release",
   "maximums": {
     "full-apple": {
-      "compressedBytes": 32505856,
-      "expandedBytes": 81788928,
+      "compressedBytes": 20971520,
+      "expandedBytes": 50331648,
       "representativeLinkedBytes": {
-        "c-macos-arm64": 12582912,
-        "swift-macos-arm64": 12582912
+        "c-macos-arm64": 6815744,
+        "swift-macos-arm64": 6815744
       },
       "sliceBytes": {
-        "aarch64-apple-darwin": 15728640,
-        "aarch64-apple-ios": 16777216,
-        "aarch64-apple-ios-sim": 16777216,
-        "x86_64-apple-darwin": 17825792,
-        "x86_64-apple-ios": 17825792
+        "aarch64-apple-darwin": 9437184,
+        "aarch64-apple-ios": 9437184,
+        "aarch64-apple-ios-sim": 9437184,
+        "x86_64-apple-darwin": 9961472,
+        "x86_64-apple-ios": 9961472
       }
     },
     "ios-only": {
-      "compressedBytes": 19922944,
-      "expandedBytes": 51380224,
+      "compressedBytes": 12582912,
+      "expandedBytes": 31457280,
       "representativeLinkedBytes": {
-        "c-ios-arm64": 13631488,
-        "swift-ios-arm64": 13631488
+        "c-ios-arm64": 6815744,
+        "swift-ios-arm64": 6815744
       },
       "sliceBytes": {
-        "aarch64-apple-ios": 16777216,
-        "aarch64-apple-ios-sim": 16777216,
-        "x86_64-apple-ios": 17825792
+        "aarch64-apple-ios": 9437184,
+        "aarch64-apple-ios-sim": 9437184,
+        "x86_64-apple-ios": 9961472
       }
     }
   }
