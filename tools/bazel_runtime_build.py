@@ -55,6 +55,7 @@ ANDROID_DISTRIBUTION_FILES = (
     "NuxAndroid-SIZE_REPORT.json",
 )
 ANDROID_PREBUILT_FILES = (
+    "THIRD_PARTY_NOTICES.md",
     "include/nux_capi.generated.h",
     "include/nux_machine.h",
     "jniLibs/arm64-v8a/libnux_capi.so",

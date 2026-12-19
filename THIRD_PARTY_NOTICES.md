@@ -155,6 +155,36 @@ ed25519 implementation (https://github.com/agl/ed25519/), Copyright (c) 2012
 The Go Authors. All rights reserved., under the BSD 3-Clause License below
 (substituting "Google Inc." for the copyright holder name in clause 3).
 
+## subtle
+
+Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
+Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.
+
+Source: https://github.com/dalek-cryptography/subtle
+
+Used unmodified from crates.io (`subtle` 2.6.1) via `ed25519-dalek` /
+`curve25519-dalek` under the BSD 3-Clause License reproduced below.
+
+## base64
+
+Copyright (c) 2015 Alice Maz
+
+Source: https://github.com/marshallpierce/rust-base64
+
+Used unmodified from crates.io (`base64` 0.22.1) by `nux-bundle-verify` under
+the MIT License reproduced below (or Apache License 2.0).
+
+## RustCrypto ed25519, signature, and zeroize
+
+Copyright (c) 2018-2023 RustCrypto Developers (`ed25519` 2.2.3, `signature` 2.2.0)
+Copyright (c) 2018-2026 The RustCrypto Project Developers (`zeroize` 1.9.0)
+
+Sources: https://github.com/RustCrypto/signatures and
+https://github.com/RustCrypto/utils
+
+Used unmodified from crates.io via `ed25519-dalek` / `curve25519-dalek` under
+the MIT License reproduced below (or Apache License 2.0).
+
 ## BSD 3-Clause License
 
 Redistribution and use in source and binary forms, with or without

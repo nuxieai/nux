@@ -356,13 +356,17 @@ class AbiAndElfContractTests(unittest.TestCase):
             validate_compiler_free("   \n\n")
         with self.assertRaisesRegex(ContractError, "forbidden compiler crate symbols"):
             validate_compiler_free("nux_player_create\n_ZN14primer_compile4emit17h0123456789abcdefE\n")
-        for luau_sym in (
+        for compiler_sym in (
             "_ZN17nux_luau_compiler7compile17h0123456789abcdefE",
             "_ZN12nux_luau_ast5parse17h0123456789abcdefE",
             "_ZN17nux_luau_bytecode6encode17h0123456789abcdefE",
+            "_ZN15nux_luau_common4hash17h0123456789abcdefE",
+            "_ZN20nuxie_scene_compiler5lower17h0123456789abcdefE",
         ):
             with self.assertRaisesRegex(ContractError, "forbidden compiler crate symbols"):
-                validate_compiler_free(f"nux_player_create\n{luau_sym}\n")
+                validate_compiler_free(f"nux_player_create\n{compiler_sym}\n")
+        self.assertIn("nux-luau-common", android_runtime_contract.FORBIDDEN_COMPILER_PACKAGES)
+        self.assertIn("nuxie-scene-compiler", android_runtime_contract.FORBIDDEN_COMPILER_PACKAGES)
 
         with tempfile.TemporaryDirectory() as directory:
             clean = pathlib.Path(directory) / "clean.txt"

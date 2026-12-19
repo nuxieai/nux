@@ -86,9 +86,11 @@ EMBEDDED_FEATURES = "android-vulkan,android-authored-wgsl,scripting,machine"
 FORBIDDEN_COMPILER_PACKAGES = frozenset({
     "nux-luau-ast",
     "nux-luau-bytecode",
+    "nux-luau-common",
     "nux-luau-compiler",
     "nux-machine-capi-compile",
     "nux-machine-harness",
+    "nuxie-scene-compiler",
     "primer-compile",
     "primer-folder",
     "rive-compiler-core",
