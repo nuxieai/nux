@@ -387,6 +387,8 @@ version = "0.14.0"
 name = "nux-model3d"
 version = "0.14.0"
 dependencies = [
+ "flate2",
+ "miniz_oxide",
  "nux-image-codec",
  "serde",
  "serde_json",
@@ -401,7 +403,9 @@ name = "nux-render-api"
 version = "0.14.0"
 dependencies = [
  "bytemuck",
+ "flate2",
  "harfrust",
+ "miniz_oxide",
  "nux-binary",
  "nux-ore-metal",
  "sha2",
