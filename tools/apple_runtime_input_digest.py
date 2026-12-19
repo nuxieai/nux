@@ -44,6 +44,8 @@ PACKAGING_INPUTS = (
     "crates/nux-apple-product-extension/include/nux_product_extension.h",
     "crates/nux-apple-product-extension/smoke/product_extension_consumer.c",
     "crates/nux-apple-product-extension/smoke/product_extension_consumer.swift",
+    "crates/nux-machine-capi/exports-v1-machine.txt",
+    "crates/nux-machine-capi/include/nux_machine.h",
     "crates/nux-luau-vm/src/bytecode/mod.rs",
     "tools/apple_runtime_contract.py",
     "tools/apple_runtime_input_digest.py",

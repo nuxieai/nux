@@ -208,7 +208,7 @@ class DeterministicArchiveTests(unittest.TestCase):
         contents = validate_zip(first)
         self.assertEqual(list(contents), list(EXPECTED_FILES))
         with zipfile.ZipFile(first) as archive:
-            self.assertEqual(len(archive.infolist()), 3)
+            self.assertEqual(len(archive.infolist()), 4)
             for record in archive.infolist():
                 self.assertEqual(record.date_time, ZIP_TIMESTAMP)
                 self.assertEqual(stat.S_IMODE(record.external_attr >> 16), 0o644)
@@ -222,7 +222,7 @@ class DeterministicArchiveTests(unittest.TestCase):
         malformed = self.root / "malformed.zip"
         with zipfile.ZipFile(malformed, "w") as archive:
             archive.writestr("../escape", b"x")
-        with self.assertRaisesRegex(ContractError, "exact three-file tree"):
+        with self.assertRaisesRegex(ContractError, "exact four-file tree"):
             validate_zip(malformed)
 
 
@@ -261,6 +261,8 @@ class AbiAndElfContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory) / "crates/nux-capi"
             root.mkdir(parents=True)
+            machine_root = pathlib.Path(directory) / "crates/nux-machine-capi"
+            machine_root.mkdir(parents=True)
             files = {
                 "exports-v4-portable.txt": "nux_a\n",
                 "exports-v4-apple-metal-extension.txt": "nux_shared\n",
@@ -269,8 +271,10 @@ class AbiAndElfContractTests(unittest.TestCase):
             }
             for name, contents in files.items():
                 (root / name).write_text(contents)
+            (machine_root / "exports-v1-machine.txt").write_text("nux_machine_a\n")
             partitions = export_partitions(root.parents[1])
             self.assertEqual(partitions["portable"], ["nux_a"])
+            self.assertEqual(partitions["machine"], ["nux_machine_a"])
             (root / "exports-v4-portable.txt").write_text("nux_z\nnux_a\n")
             with self.assertRaisesRegex(ContractError, "unique and sorted"):
                 export_partitions(root.parents[1])
@@ -701,7 +705,7 @@ class EvidenceContractTests(unittest.TestCase):
             "buildSourceRevision": "a" * 40,
             "target": "aarch64-linux-android",
             "profile": "release",
-            "features": "android-vulkan,android-authored-wgsl,scripting",
+            "features": "android-vulkan,android-authored-wgsl,scripting,machine",
             "rustc": self.inputs["configuration"]["rustc"],
             "buildInputsHash": self.metadata["buildInputsHash"],
             "contractFingerprint": self.metadata["contractFingerprint"],
@@ -799,7 +803,7 @@ class PipelineContractTests(unittest.TestCase):
             "29.0.14206865",
             "android-api: 23",
             "arm64-v8a x86_64",
-            "android-vulkan,scripting,android-authored-wgsl",
+            "android-vulkan,scripting,android-authored-wgsl,machine",
             f"luau-bytecode-versions: {luau_min}..={luau_max}",
             "ABI4",
             "DT_NEEDED",

@@ -11,6 +11,7 @@ crate-type = ["staticlib", "rlib"]
 [features]
 default = []
 apple-runtime = [
+    "dep:nux-machine-capi",
     "nux-capi/apple-authored-msl",
     "nux-capi/apple-metal",
     "nux-capi/scripting",
@@ -18,6 +19,7 @@ apple-runtime = [
 
 [dependencies]
 nux-capi = { path = "../nux-capi", default-features = false }
+nux-machine-capi = { path = "../nux-machine-capi", optional = true }
 nux-project-data-scripting = { path = "../nux-project-data-scripting" }
 
 [dev-dependencies]

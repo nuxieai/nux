@@ -56,6 +56,7 @@ ANDROID_DISTRIBUTION_FILES = (
 )
 ANDROID_PREBUILT_FILES = (
     "include/nux_capi.generated.h",
+    "include/nux_machine.h",
     "jniLibs/arm64-v8a/libnux_capi.so",
     "jniLibs/x86_64/libnux_capi.so",
 )
@@ -847,13 +848,13 @@ def _stage_file_copy(source, directory, prefix, *, expected_sha256=None, mode=0o
 
 
 def _materialize_prebuilt_from_zip(archive_path, prebuilt_root):
-    """Extract the exact 5 verified Android prebuilt files as ordinary 0o644 files."""
+    """Extract the exact 4 verified Android prebuilt files as ordinary 0o644 files."""
     archive_path, prebuilt_root = Path(archive_path), Path(prebuilt_root)
     with zipfile.ZipFile(archive_path, "r") as archive:
         names = [info.filename for info in archive.infolist()]
         if sorted(names) != sorted(ANDROID_PREBUILT_FILES):
             raise ValueError(
-                f"verified Android archive entries differ from expected 5 prebuilt files: {names}"
+                f"verified Android archive entries differ from expected 4 prebuilt files: {names}"
             )
         for info in archive.infolist():
             if info.is_dir():

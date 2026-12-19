@@ -57,6 +57,10 @@ fn emit_build_provenance(revision: &str) {
             "scripting",
             std::env::var_os("CARGO_FEATURE_SCRIPTING").is_some(),
         ),
+        (
+            "machine",
+            std::env::var_os("CARGO_FEATURE_MACHINE").is_some(),
+        ),
     ]
     .into_iter()
     .filter_map(|(name, enabled)| enabled.then_some(name))

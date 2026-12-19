@@ -950,6 +950,7 @@ name = "nux-apple-product-extension"
 version = "0.12.0"
 dependencies = [
  "nux-capi",
+ "nux-machine-capi",
  "nux-project-data",
  "nux-project-data-scripting",
  "nux-runtime",
@@ -993,6 +994,7 @@ dependencies = [
  "nux-image-codec",
  "nux-luau-common",
  "nux-luau-compiler",
+ "nux-machine-capi",
  "nux-ore-metal",
  "nux-project-data",
  "nux-project-data-scripting",

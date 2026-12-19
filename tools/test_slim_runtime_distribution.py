@@ -88,9 +88,11 @@ class SlimRuntimeSourceTests(unittest.TestCase):
     def test_distribution_exposes_one_module_and_platform_symbol_partitions(self) -> None:
         extension_root = REPO_ROOT / "crates/nux-apple-product-extension"
         module_map = (extension_root / "include/module.modulemap").read_text()
-        self.assertEqual(module_map.count("module "), 1)
+        self.assertEqual(module_map.count("module "), 2)
         self.assertIn("module NuxC", module_map)
         self.assertIn('header "nux_product_extension.h"', module_map)
+        self.assertIn("module NuxMachineC", module_map)
+        self.assertIn('header "nux_machine.h"', module_map)
         header = (extension_root / "include/nux_product_extension.h").read_text()
         self.assertIn('#include "nux_capi_apple.h"', header)
         self.assertIn("nux_product_file_import_configured", header)

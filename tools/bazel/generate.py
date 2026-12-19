@@ -53,7 +53,7 @@ def main():
         "webgpu": resolve_features(packages, {**browser, "nux-renderer": ["renderer-webgpu"]}, platform="wasm"),
         "webgl2": resolve_features(packages, {**browser, "nux-renderer": ["renderer-webgl2"]}, platform="wasm"),
         "apple": resolve_features(packages, {"nux-apple-product-extension": ["apple-runtime"]}, platform="apple"),
-        "android": resolve_features(packages, {"nux-capi": ["android-vulkan", "scripting", "android-authored-wgsl"]}, platform="android"),
+        "android": resolve_features(packages, {"nux-capi": ["android-vulkan", "scripting", "android-authored-wgsl", "machine"]}, platform="android"),
     }
 
     outputs = {}

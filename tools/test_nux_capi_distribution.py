@@ -160,6 +160,7 @@ class DistributionToolTests(unittest.TestCase):
             'exports-v4-portable.txt',
             'exports-v4-apple-metal-extension.txt',
             'exports-v1-product-extension.txt',
+            'exports-v1-machine.txt',
         ):
             self.assertIn(manifest, self.builder)
         self.assertNotIn('exports-v4-legacy-migration.txt', self.builder)
@@ -182,6 +183,7 @@ class DistributionToolTests(unittest.TestCase):
             'nux_capi.generated.h',
             'nux_capi_apple.h',
             'nux_product_extension.h',
+            'nux_machine.h',
         ):
             self.assertIn(f'include/{header}', self.builder)
         self.assertIn(
@@ -239,12 +241,12 @@ class DistributionToolTests(unittest.TestCase):
         self.assertEqual(self.verifier.count(product_partition), 2)
         self.assertIn(
             "module.modulemap nux_capi.generated.h nux_capi.h "
-            "nux_capi_apple.h nux_product_extension.h",
+            "nux_capi_apple.h nux_machine.h nux_product_extension.h",
             self.verifier,
         )
         self.assertIn('header_contract="${verification_root}/public-contract.h"', self.verifier)
         self.assertIn(
-            'nux_product_extension.h" > "${header_contract}"', self.verifier
+            'nux_machine.h" > "${header_contract}"', self.verifier
         )
         self.assertIn('"${header_contract}" \\', self.verifier)
         self.assertLess(
@@ -332,31 +334,31 @@ class DistributionToolTests(unittest.TestCase):
         half_mebibyte = 512 * 1024
         expected = {
             "full-apple": {
-                "compressedBytes": 20 * mebibyte,
-                "expandedBytes": 48 * mebibyte,
+                "compressedBytes": 25 * mebibyte,
+                "expandedBytes": 58 * mebibyte,
                 "representativeLinkedBytes": {
-                    "c-macos-arm64": 6 * mebibyte + half_mebibyte,
-                    "swift-macos-arm64": 6 * mebibyte + half_mebibyte,
+                    "c-macos-arm64": 8 * mebibyte,
+                    "swift-macos-arm64": 8 * mebibyte,
                 },
                 "sliceBytes": {
-                    "aarch64-apple-darwin": 9 * mebibyte,
-                    "aarch64-apple-ios": 9 * mebibyte,
-                    "aarch64-apple-ios-sim": 9 * mebibyte,
-                    "x86_64-apple-darwin": 9 * mebibyte + half_mebibyte,
-                    "x86_64-apple-ios": 9 * mebibyte + half_mebibyte,
+                    "aarch64-apple-darwin": 11 * mebibyte,
+                    "aarch64-apple-ios": 11 * mebibyte,
+                    "aarch64-apple-ios-sim": 11 * mebibyte,
+                    "x86_64-apple-darwin": 11 * mebibyte + half_mebibyte,
+                    "x86_64-apple-ios": 11 * mebibyte + half_mebibyte,
                 },
             },
             "ios-only": {
-                "compressedBytes": 12 * mebibyte,
-                "expandedBytes": 30 * mebibyte,
+                "compressedBytes": 15 * mebibyte,
+                "expandedBytes": 36 * mebibyte,
                 "representativeLinkedBytes": {
-                    "c-ios-arm64": 6 * mebibyte + half_mebibyte,
-                    "swift-ios-arm64": 6 * mebibyte + half_mebibyte,
+                    "c-ios-arm64": 8 * mebibyte,
+                    "swift-ios-arm64": 8 * mebibyte,
                 },
                 "sliceBytes": {
-                    "aarch64-apple-ios": 9 * mebibyte,
-                    "aarch64-apple-ios-sim": 9 * mebibyte,
-                    "x86_64-apple-ios": 9 * mebibyte + half_mebibyte,
+                    "aarch64-apple-ios": 11 * mebibyte,
+                    "aarch64-apple-ios-sim": 11 * mebibyte,
+                    "x86_64-apple-ios": 11 * mebibyte + half_mebibyte,
                 },
             },
         }

@@ -21,6 +21,10 @@ import zipfile
 import zlib
 
 try:
+    from .android_elf_api23 import (
+        find_compiler_symbols,
+        inspect_elf_dynamic_binary,
+    )
     from .bazel_runtime_build import (
         ANDROID_LABEL,
         BAZEL_VERSION,
@@ -29,6 +33,10 @@ try:
         overlaps_homelab_receipts,
     )
 except ImportError:
+    from android_elf_api23 import (  # type: ignore[no-redef]
+        find_compiler_symbols,
+        inspect_elf_dynamic_binary,
+    )
     from bazel_runtime_build import (
         ANDROID_LABEL,
         BAZEL_VERSION,
@@ -66,14 +74,22 @@ ANDROID_NDK_VERSION = "29.0.14206865"
 ANDROID_API_LEVEL = 23
 ANDROID_LOAD_ALIGNMENT = 0x4000
 ROOT_PACKAGE = "nux-capi"
-FEATURES = ["android-authored-wgsl", "android-vulkan", "scripting"]
+FEATURES = ["android-authored-wgsl", "android-vulkan", "machine", "scripting"]
 ROOT_RESOLVED_FEATURES = [
     "android-authored-wgsl",
     "android-vulkan",
+    "machine",
     "scripting",
     "scripting-luau",
 ]
-EMBEDDED_FEATURES = "android-vulkan,android-authored-wgsl,scripting"
+EMBEDDED_FEATURES = "android-vulkan,android-authored-wgsl,scripting,machine"
+FORBIDDEN_COMPILER_PACKAGES = frozenset({
+    "nux-machine-capi-compile",
+    "nux-machine-harness",
+    "primer-compile",
+    "primer-folder",
+    "rive-compiler-core",
+})
 TARGETS = ["aarch64-linux-android", "x86_64-linux-android"]
 ABIS = ["arm64-v8a", "x86_64"]
 ABI_TARGETS = {
@@ -82,6 +98,7 @@ ABI_TARGETS = {
 }
 EXPECTED_FILES = (
     "include/nux_capi.generated.h",
+    "include/nux_machine.h",
     "jniLibs/arm64-v8a/libnux_capi.so",
     "jniLibs/x86_64/libnux_capi.so",
 )
@@ -92,6 +109,8 @@ CONTRACT_INPUTS = (
     "crates/nux-capi/exports-v4-apple-metal-extension.txt",
     "crates/nux-capi/exports-v4-portable.txt",
     "crates/nux-capi/include/nux_capi.generated.h",
+    "crates/nux-machine-capi/exports-v1-machine.txt",
+    "crates/nux-machine-capi/include/nux_machine.h",
 )
 DISTRIBUTION_INPUTS = (
     "Cargo.lock",
@@ -101,6 +120,8 @@ DISTRIBUTION_INPUTS = (
     "MODULE.bazel",
     "MODULE.bazel.lock",
     "bazel/platforms/BUILD.bazel",
+    "tools/android_api23_symbols.json",
+    "tools/android_elf_api23.py",
     "tools/bazel_runtime_build.py",
     "tools/bazel_runtime_query.bzl",
     "crates/nux-capi/Cargo.toml",
@@ -585,7 +606,7 @@ def validate_zip(archive: pathlib.Path) -> dict[str, bytes]:
         records = packaged.infolist()
         names = [record.filename for record in records]
         if names != list(EXPECTED_FILES):
-            raise ContractError(f"Android ZIP entries differ from the exact three-file tree: {names}")
+            raise ContractError(f"Android ZIP entries differ from the exact four-file tree: {names}")
         contents: dict[str, bytes] = {}
         for record in records:
             path = pathlib.PurePosixPath(record.filename)
@@ -831,6 +852,7 @@ def export_partitions(repo_root: pathlib.Path) -> dict[str, list[str]]:
         "androidAuthoredWgsl": "crates/nux-capi/exports-v4-android-authored-wgsl-extension.txt",
         "androidVulkan": "crates/nux-capi/exports-v4-android-vulkan-extension.txt",
         "appleMetal": "crates/nux-capi/exports-v4-apple-metal-extension.txt",
+        "machine": "crates/nux-machine-capi/exports-v1-machine.txt",
         "portable": "crates/nux-capi/exports-v4-portable.txt",
     }
     partitions: dict[str, list[str]] = {}
@@ -956,7 +978,8 @@ def validate_headers(
 ) -> set[str]:
     if re.search(r"^#define\s+NUX_CAPI_ABI_VERSION\s+4(?:[uU])?\s*$", raw_header, re.MULTILINE) is None:
         raise ContractError("packaged header is not ABI version 4")
-    full_expected = set().union(*(set(lines) for lines in partitions.values()))
+    capi_partition_names = ("portable", "appleMetal", "androidVulkan", "androidAuthoredWgsl")
+    full_expected = set().union(*(set(partitions[name]) for name in capi_partition_names if name in partitions))
     full_actual = symbols_from_header(raw_header)
     if full_actual != full_expected:
         raise ContractError(
@@ -974,6 +997,17 @@ def validate_headers(
             f"extra={sorted(selected_actual - android_expected)}"
         )
     return android_expected
+
+
+def validate_machine_header(machine_header: str, expected_symbols: Sequence[str]) -> set[str]:
+    expected = set(expected_symbols)
+    actual = symbols_from_header(machine_header)
+    if actual != expected:
+        raise ContractError(
+            "packaged nux_machine.h differs from machine export manifest: "
+            f"missing={sorted(expected - actual)}, extra={sorted(actual - expected)}"
+        )
+    return expected
 
 
 def parse_nm_symbols(output: str) -> set[str]:
@@ -1506,6 +1540,17 @@ def verify_artifact(
     committed_header = (repo_root / "crates/nux-capi/include/nux_capi.generated.h").read_bytes()
     if contents["include/nux_capi.generated.h"] != committed_header:
         raise ContractError("packaged ABI-v4 header differs byte-for-byte from its source")
+    committed_machine_header = (repo_root / "crates/nux-machine-capi/include/nux_machine.h").read_bytes()
+    if contents["include/nux_machine.h"] != committed_machine_header:
+        raise ContractError("packaged nux_machine.h differs byte-for-byte from its source")
+    package_names = {
+        pkg["name"]
+        for pkg in build_inputs.get("packages", [])
+        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str)
+    }
+    forbidden_pkgs = sorted(package_names & FORBIDDEN_COMPILER_PACKAGES)
+    if forbidden_pkgs:
+        raise ContractError(f"Android build inputs include forbidden compiler crates: {forbidden_pkgs}")
     records = file_records(contents)
     fingerprint = contract_fingerprint(repo_root)
     metadata = validate_metadata(
@@ -1554,6 +1599,23 @@ def verify_artifact(
         )
         expected_exports = validate_headers(
             packaged_header.read_text(encoding="utf-8"), selected_header, partitions
+        ) | validate_machine_header(
+            (extracted / "include/nux_machine.h").read_text(encoding="utf-8"),
+            partitions["machine"],
+        )
+        run_checked(
+            [
+                str(bin_root / "aarch64-linux-android23-clang"),
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-x",
+                "c",
+                "-fsyntax-only",
+                str(extracted / "include/nux_machine.h"),
+            ],
+            "Android nux_machine.h C11 syntax verification",
         )
         layout_source = extracted / "layout.c"
         layout_source.write_text(
@@ -1604,6 +1666,38 @@ def verify_artifact(
                     raise ContractError(
                         f"{relative} DT_NEEDED differs: expected={sorted(EXPECTED_NEEDED[library_name])}, "
                         f"actual={sorted(needed)}"
+                    )
+                try:
+                    sonames, dyn_needed, dyn_exported, non_callable, all_elf_names = inspect_elf_dynamic_binary(
+                        contents[relative], relative
+                    )
+                except ValueError as error:
+                    raise ContractError(str(error)) from error
+                if sonames and sonames != [library_name]:
+                    raise ContractError(f"{relative} DT_SONAME differs: {sonames}")
+                if dyn_needed != EXPECTED_NEEDED[library_name]:
+                    raise ContractError(
+                        f"{relative} ELF dynamic DT_NEEDED differs: expected={sorted(EXPECTED_NEEDED[library_name])}, "
+                        f"actual={sorted(dyn_needed)}"
+                    )
+                non_callable_api = sorted(non_callable & expected_exports)
+                if non_callable_api:
+                    raise ContractError(
+                        f"{relative} exports non-callable API symbols: {non_callable_api[:5]}"
+                    )
+                leaked_compiler = find_compiler_symbols(all_elf_names)
+                if leaked_compiler:
+                    raise ContractError(
+                        f"{relative} contains forbidden compiler crate symbols: {leaked_compiler[:5]}"
+                    )
+                dyn_nux_exports = {
+                    name for name in dyn_exported if re.fullmatch(r"nux_[A-Za-z0-9_]+", name)
+                }
+                if dyn_nux_exports != expected_exports:
+                    raise ContractError(
+                        f"{relative} ELF dynamic exports differ from expected Android union: "
+                        f"missing={sorted(expected_exports - dyn_nux_exports)}, "
+                        f"extra={sorted(dyn_nux_exports - expected_exports)}"
                     )
             nux_library = extracted / f"jniLibs/{abi}/libnux_capi.so"
             exported = parse_nm_symbols(

@@ -11,6 +11,7 @@ import tempfile
 import unicodedata
 
 try:
+    from .android_elf_api23 import find_compiler_symbols
     from .luau_bytecode_contract import (
         LUAU_BYTECODE_VERSION_SOURCE,
         expected_luau_bytecode_bounds_for_build_inputs as _shared_expected_bounds_for_build_inputs,
@@ -18,6 +19,7 @@ try:
         validate_luau_bytecode_version_bounds as _shared_validate_luau_bytecode_version_bounds,
     )
 except ImportError:
+    from android_elf_api23 import find_compiler_symbols  # type: ignore[no-redef]
     from luau_bytecode_contract import (  # type: ignore[no-redef]
         LUAU_BYTECODE_VERSION_SOURCE,
         expected_luau_bytecode_bounds_for_build_inputs as _shared_expected_bounds_for_build_inputs,
@@ -61,9 +63,14 @@ SHIPPING_FEATURES = ["apple-runtime"]
 RETIRED_PACKAGES = {
     "nux-apple-runtime",
     "nux-container",
+    "nux-machine-capi-compile",
+    "nux-machine-harness",
     "nuxie-apple-adapter",
     "nuxie-product",
     "nuxie-product-scripting",
+    "primer-compile",
+    "primer-folder",
+    "rive-compiler-core",
 }
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 IMMUTABLE_V04_BASELINE_PATH = (
@@ -105,6 +112,16 @@ def _validate_luau_bytecode_version_bounds(
         expected_bounds=expected_bounds,
         error_cls=ContractError,
     )
+
+
+def validate_compiler_free(nm_output: str) -> None:
+    """Fail if any symbol belongs to a compiler crate (primer_compile, etc.)."""
+    names = [line.strip().split()[-1] for line in nm_output.splitlines() if line.strip()]
+    leaked = find_compiler_symbols(names)
+    if leaked:
+        raise ContractError(
+            f"shipping library contains forbidden compiler crate symbols ({len(leaked)}): {leaked[:5]}"
+        )
 
 
 def validate_symbol_partitions(
@@ -153,7 +170,8 @@ def validate_header_symbol_partitions(header: str, manifests: dict[str, str]) ->
     whose generated guards enable either mutually exclusive platform feature;
     all other partition overlap remains invalid.
     """
-    declared = set(HEADER_FUNCTION.findall(header))
+    stripped = re.sub(r"/\*.*?\*/|//[^\r\n]*", "", header, flags=re.DOTALL)
+    declared = set(HEADER_FUNCTION.findall(stripped))
     if not declared:
         raise ContractError("generated mature header declares no public nux_* functions")
     expected: set[str] = set()
@@ -874,6 +892,13 @@ def main(arguments: list[str]) -> int:
         except (OSError, UnicodeError) as error:
             raise ContractError(f"cannot read header symbol inputs: {error}") from error
         validate_header_symbol_partitions(header, manifests)
+        return 0
+    if len(arguments) == 2 and arguments[0] == "compiler-free":
+        try:
+            nm_output = pathlib.Path(arguments[1]).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise ContractError(f"cannot read compiler-free symbol list: {error}") from error
+        validate_compiler_free(nm_output)
         return 0
     if len(arguments) == 5 and arguments[0] == "slice-provenance":
         strings_path = pathlib.Path(arguments[1])
