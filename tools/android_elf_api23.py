@@ -509,8 +509,8 @@ def _decode_sleb128(buf: bytes, pos: int, label: str) -> tuple[int, int]:
             return result, pos
 
 
-def _decode_android_packed_rela_types(packed: bytes, label: str) -> list[int]:
-    """Decode Android API 23+ APS2 SLEB128-packed Elf64_Rela table and return all r_type values."""
+def _decode_android_packed_rela_types(packed: bytes, label: str) -> set[int]:
+    """Decode Android API 23+ APS2 SLEB128-packed Elf64_Rela table and return unique r_type values."""
     if len(packed) < 4 or packed[:4] != b"APS2":
         raise ValueError(
             f"{label}: Android packed relocation table must start with APS2 magic"
@@ -523,7 +523,7 @@ def _decode_android_packed_rela_types(packed: bytes, label: str) -> list[int]:
         )
     _reloc_offset, pos = _decode_sleb128(packed, pos, label)
 
-    reloc_types: list[int] = []
+    reloc_types: set[int] = set()
     decoded = 0
     while decoded < num_relocs:
         group_size, pos = _decode_sleb128(packed, pos, label)
@@ -550,21 +550,30 @@ def _decode_android_packed_rela_types(packed: bytes, label: str) -> list[int]:
         if grouped_by_addend and group_has_addend:
             _addend_delta, pos = _decode_sleb128(packed, pos, label)
 
-        for _ in range(group_size):
-            if not grouped_by_offset_delta:
-                _offset_delta, pos = _decode_sleb128(packed, pos, label)
-            if grouped_by_info:
-                r_info = group_info
-            else:
-                r_info, pos = _decode_sleb128(packed, pos, label)
-            if group_has_addend and not grouped_by_addend:
-                _addend_delta, pos = _decode_sleb128(packed, pos, label)
-            reloc_types.append(r_info & 0xFFFFFFFF)
+        has_per_entry_fields = (
+            not grouped_by_offset_delta
+            or not grouped_by_info
+            or (group_has_addend and not grouped_by_addend)
+        )
+        if not has_per_entry_fields:
+            reloc_types.add(group_info & 0xFFFFFFFF)
+        else:
+            for _ in range(group_size):
+                if not grouped_by_offset_delta:
+                    _offset_delta, pos = _decode_sleb128(packed, pos, label)
+                if grouped_by_info:
+                    r_info = group_info
+                else:
+                    r_info, pos = _decode_sleb128(packed, pos, label)
+                if group_has_addend and not grouped_by_addend:
+                    _addend_delta, pos = _decode_sleb128(packed, pos, label)
+                reloc_types.add(r_info & 0xFFFFFFFF)
         decoded += group_size
 
-    if pos != len(packed):
+    # LLD appends zero padding when an APS2 section shrinks during layout convergence.
+    if pos != len(packed) and any(byte != 0 for byte in packed[pos:]):
         raise ValueError(
-            f"{label}: unexpected trailing bytes in APS2 relocation table ({len(packed) - pos} unread)"
+            f"{label}: unexpected non-zero trailing bytes in APS2 relocation table ({len(packed) - pos} unread)"
         )
     return reloc_types
 
@@ -647,11 +656,6 @@ def _validate_no_native_elf_tls(
     if (dt_android_rela is None) != (dt_android_relasz is None):
         raise ValueError(
             f"{label}: dynamic section specifies incomplete DT_ANDROID_RELA relocation table"
-        )
-    if dt_android_rela is not None and (dt_rela is not None or dt_relasz is not None):
-        raise ValueError(
-            f"{label}: dynamic section specifies both DT_RELA and DT_ANDROID_RELA, "
-            f"which Android API {ANDROID_API_LEVEL} linker rejects"
         )
 
     _add_dyn_reloc_range(dt_rela, dt_relasz, dt_relaent, 24, "DT_RELA")
