@@ -1,7 +1,7 @@
 # Generated dependency metadata. Rust sources stay in their owning package.
 [package]
 name = "runtime-test-support"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 autobins = false
 autoexamples = false
