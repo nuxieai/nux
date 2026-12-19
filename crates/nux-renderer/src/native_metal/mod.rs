@@ -4069,8 +4069,8 @@ mod tests {
     };
     use crate::mechanical_port::source::renderer::src::metal::render_context_metal_impl_mm::source_execution::{
         DrawType, InterlockMode, PixelFormat, PlatformFeatures, ShaderFeatures, ShaderMiscFlags,
-        ShaderStateForTest, atomic_warm_job_for_test, shader_key_for_test,
-        upstream_plain_atomic_ubershaders_for_test,
+        ShaderStateForTest, atomic_warm_job_for_test, prewarmed_raster_ordering_formats,
+        shader_key_for_test, upstream_plain_atomic_ubershaders_for_test,
     };
     use nux_render_api::RenderPaintStyle;
     use std::collections::BTreeSet;
@@ -4702,5 +4702,43 @@ mod tests {
             probe, WARM_CLEAR_RGBA,
             "the shadow's blur outside its rect is drawn"
         );
+    }
+
+    #[test]
+    fn ios_prewarms_only_bgra8_raster_ordering_pipelines() {
+        assert_eq!(
+            prewarmed_raster_ordering_formats(true),
+            &[PixelFormat::BGRA8Unorm],
+            "iOS CAMetalLayer surfaces present BGRA8Unorm; RGBA8Unorm compiles lazily on demand"
+        );
+        assert_eq!(
+            prewarmed_raster_ordering_formats(false),
+            &[PixelFormat::RGBA8Unorm, PixelFormat::BGRA8Unorm],
+            "non-iOS Apple platforms retain upstream dual-format prewarm"
+        );
+
+        let factory = NativeMetalFactory::new(WARM_WIDTH, WARM_HEIGHT)
+            .expect("native metal factory should initialize");
+        let platform = warm_platform(&factory);
+        if !platform.supportsRasterOrderingMode {
+            return;
+        }
+        let expected_formats = prewarmed_raster_ordering_formats(cfg!(target_os = "ios"));
+        let pipelines = factory
+            .mechanical
+            .borrow_mut()
+            .with_source_metal_for_test(|metal, _| metal.draw_pipeline_formats_for_test());
+        assert_eq!(
+            pipelines.len(),
+            7 * expected_formats.len(),
+            "7 precompiled raster-ordering shaders x {} prewarmed format(s)",
+            expected_formats.len()
+        );
+        for &(_, format) in &pipelines {
+            assert!(
+                expected_formats.contains(&format),
+                "unexpected prewarmed format {format:?} (expected subset of {expected_formats:?})"
+            );
+        }
     }
 }
