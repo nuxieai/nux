@@ -218,18 +218,17 @@
  *
  * PANIC SAFETY
  *
- * Every exported entry point has a panic firewall. An unwind never crosses
- * this ABI. Status-returning calls report NUX_STATUS_RUNTIME_ERROR; scalar or
- * void calls return their documented safe fallback. A panic poisons an active
- * handle/occurrence; later operations fail with RUNTIME_ERROR, but its matching
- * free remains permitted on the creation thread unless that panic occurred
- * during destruction itself, in which case destruction already consumed it.
- * The narrow exception is a runtime panic while staging or publishing the
- * result of a transactional view-model/text-run batch: its runtime-owned RAII
- * transaction restores the exact graph silently, returns RUNTIME_ERROR (and
- * applied_count=0 when a result exists), and leaves the otherwise healthy
- * handle usable. Panics from observer callbacks are contained as described
- * above and therefore do not fail or poison the committed batch.
+ * Shipping mobile binaries compile with abort-on-panic (`-Cpanic=abort` /
+ * `-Cpanic=immediate-abort`) and enforce panic-freedom structurally across
+ * FFI entry points (null pointers, invalid handles, and malformed inputs return
+ * error status codes rather than panicking). In non-abort host/test builds
+ * compiled with `-Cpanic=unwind`, exported entry points retain a panic
+ * firewall so an unwind never crosses this ABI: status-returning calls report
+ * NUX_STATUS_RUNTIME_ERROR, scalar or void calls return their documented safe
+ * fallback, and a panic poisons an active handle/occurrence (later operations
+ * fail with RUNTIME_ERROR while its matching free remains permitted unless
+ * destruction itself panicked). Transactional view-model/text-run batches
+ * restore the graph silently on unwind without poisoning healthy handles.
  */
 
 #include "nux_capi.generated.h"

@@ -467,6 +467,7 @@ class BazelRuntime:
                  "--@rules_rust//rust/settings:codegen_units=1",
                  "--@rules_rust//rust/settings:extra_exec_rustc_flag=-Cstrip=none",
                  "--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=z",
+                 "--@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort",
                  "--@rules_rust//rust/settings:extra_rustc_flag=-Cdebuginfo=0"]
         jobs = os.environ.get("NUXIE_BAZEL_JOBS")
         if jobs and os.environ.get("NUXIE_CI_RUNNER_POLICY_VERSION") != "2":

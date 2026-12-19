@@ -231,6 +231,7 @@ class AndroidConfigurationTests(unittest.TestCase):
                 options = BazelRuntime.options(TARGET)
             self.assertIn(f"--repo_env=ANDROID_NDK_HOME={ndk}", options)
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=z", options)
+            self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort", options)
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cdebuginfo=0", options)
             self.assertIn(f"--action_env=BINDGEN_EXTRA_CLANG_ARGS=--target={TARGET}23 "
                           f"--sysroot={prebuilt}/sysroot -I{prebuilt}/sysroot/usr/include/{TARGET}", options)

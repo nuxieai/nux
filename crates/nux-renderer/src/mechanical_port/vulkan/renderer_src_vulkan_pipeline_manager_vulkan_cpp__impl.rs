@@ -574,16 +574,35 @@ fn queueBackgroundJob(
     props: PipelineProps,
     platformFeatures: &PlatformFeatures,
 ) {
+    let mut spawned = true;
     {
         let mut thread = manager.m_jobThread.lock().unwrap();
         if thread.is_none() {
             // PipelineManagerVulkan is permanently pinned before this thread
             // can start, and Drop joins the thread before freeing the owner.
             let address = manager as *const PipelineManagerVulkan as usize;
-            *thread = Some(std::thread::spawn(move || unsafe {
+            match std::thread::Builder::new().spawn(move || unsafe {
                 backgroundShaderCompilationThread(&*(address as *const PipelineManagerVulkan));
-            }));
+            }) {
+                Ok(handle) => *thread = Some(handle),
+                Err(_) => spawned = false,
+            }
         }
+    }
+    if !spawned {
+        // Fall back to synchronous pipeline creation when the OS refuses to
+        // spawn the background shader compilation thread.
+        if let Some(newPipeline) =
+            createPipeline(manager, PipelineCreateType::sync, key, &props, platformFeatures)
+        {
+            let mut state = manager.m_state.lock().unwrap();
+            state.m_completedJobs.push(CompletedJob {
+                key,
+                program: newPipeline,
+            });
+            manager.m_jobCompleteCV.notify_all();
+        }
+        return;
     }
     let mut state = manager.m_state.lock().unwrap();
     state.m_jobQueue.push_back(JobParams {
