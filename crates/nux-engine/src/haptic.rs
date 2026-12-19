@@ -188,25 +188,38 @@ impl HapticQueue {
     /// `owner_id` has either an unpublished play queued in this step or an
     /// unexpired previously published play.
     pub fn owner_expires_at(&self, owner_id: u64) -> Option<f64> {
-        let mut best = self
+        let active = self
             .active_owners
             .get(&owner_id)
             .copied()
             .filter(|&exp| exp > self.clock_sec);
-        if let Some(play) = self.pending_plays.get(&owner_id) {
-            let pending_dur_sec = match play {
+        let pending_dur_sec = self
+            .pending_plays
+            .get(&owner_id)
+            .map_or(0.0, |play| match play {
                 PendingOwnerPlay::Preset { preset, .. } => {
                     f64::from(preset_total_duration_ms(preset)) / 1000.0
                 }
                 PendingOwnerPlay::Pulses(entries) => coalesce_owner_pulses(entries.clone())
                     .map_or(0.0, |(_, total_ms, _)| (total_ms as f64) / 1000.0),
-            };
-            if pending_dur_sec > 0.0 {
-                let pending_exp = self.clock_sec + pending_dur_sec;
-                best = Some(best.map_or(pending_exp, |prev| prev.max(pending_exp)));
-            }
+            });
+        if pending_dur_sec > 0.0 {
+            Some(match active {
+                Some(prev) => prev + pending_dur_sec,
+                None => self.clock_sec + pending_dur_sec,
+            })
+        } else {
+            active
         }
-        best
+    }
+
+    /// Discard unpublished per-step commands without mutating already-published
+    /// `active_owners` (used when a host driver faults before step commit).
+    pub fn discard_pending(&mut self) {
+        self.pending_prepare = false;
+        self.pending_order.clear();
+        self.pending_plays.clear();
+        self.pending_stops.clear();
     }
 
     /// Enqueue a deduplicated pre-warm hint (at most one `Prepare` per step).
@@ -396,7 +409,14 @@ impl HapticQueue {
 
         for (_, _, owner_id, dur_sec, cmd) in coalesced.into_iter().take(play_budget) {
             if dur_sec > 0.0 {
-                self.active_owners.insert(owner_id, now + dur_sec);
+                // Never shrink an unexpired deadline when a follow-up batch
+                // arrives while prior non-overlapping pulses are still pending
+                // on the real-time host (spec §4.5 3-pulse unequal-frame rule).
+                let next_exp = match self.active_owners.get(&owner_id).copied() {
+                    Some(prev) if prev > now => prev + dur_sec,
+                    _ => now + dur_sec,
+                };
+                self.active_owners.insert(owner_id, next_exp);
             }
             out.push(cmd);
         }
@@ -422,7 +442,7 @@ fn coalesce_owner_pulses(
     // the exact same timestamp.
     entries.sort_by(|a, b| a.eval_offset_ms.total_cmp(&b.eval_offset_ms));
 
-    let base_ms = f64::from(entries[0].eval_offset_ms);
+    let mut base_ms = f64::from(entries[0].eval_offset_ms);
     let mut out: Vec<EngineHapticPulse> = Vec::with_capacity(entries.len());
     // Track each emitted pulse's integer start and end relative to `base_ms`.
     let mut starts: Vec<u64> = Vec::with_capacity(entries.len());
@@ -465,6 +485,7 @@ fn coalesce_owner_pulses(
                 }
             } else {
                 // Re-anchor base if earlier coinciding pulses were dropped.
+                base_ms = f64::from(entry.eval_offset_ms);
                 0u32
             };
 
@@ -648,5 +669,71 @@ mod tests {
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].kind, EngineHapticCommandKind::Prepare);
         assert_eq!(q.active_owner_count(), 0);
+    }
+
+    #[test]
+    fn follow_up_batch_extends_unexpired_owner_deadline_for_stop() {
+        let mut q = HapticQueue::new();
+        let owner = q.alloc_owner();
+
+        // Step 1 (16ms): 2ms @ 1ms and 2ms @ 14ms (total 15ms -> expires at 0.031).
+        q.advance_clock(0.016);
+        q.queue_pulse(owner, 1.0, 2, 0.7);
+        q.queue_pulse(owner, 14.0, 2, 0.7);
+        let _ = q.take_pending();
+
+        // Step 2 (8ms, clock=0.024): 2ms @ 4ms must extend deadline past 0.031 (to 0.033).
+        q.advance_clock(0.008);
+        q.queue_pulse(owner, 4.0, 2, 0.8);
+        let _ = q.take_pending();
+
+        // Step 3 (3ms, clock=0.027): stopping owner must still emit Stop!
+        q.advance_clock(0.003);
+        q.stop_owner(owner);
+        let cmds = q.take_pending();
+        assert_eq!(
+            cmds,
+            vec![EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: EngineHapticCommandKind::Stop { owner_id: owner },
+            }]
+        );
+    }
+
+    #[test]
+    fn reanchors_base_after_coinciding_pulse_zero_replacement() {
+        let mut q = HapticQueue::new();
+        let owner = q.alloc_owner();
+
+        // 0.4 replaces 0.0 -> 3.8 is 3.4ms after 0.4 (rounds to 3ms -> delay_ms = 0).
+        q.queue_pulse(owner, 0.0, 3, 0.4);
+        q.queue_pulse(owner, 0.4, 3, 0.7);
+        q.queue_pulse(owner, 3.8, 3, 0.9);
+        let cmds = q.take_pending();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0].kind {
+            EngineHapticCommandKind::Pulses { pulses, .. } => {
+                assert_eq!(pulses.len(), 2);
+                assert!((pulses[0].eval_offset_ms - 0.4).abs() < 1e-5);
+                assert_eq!(pulses[1].delay_ms, 0);
+                assert!((pulses[1].eval_offset_ms - 3.8).abs() < 1e-5);
+            }
+            other => panic!("expected Pulses, got {other:?}"),
+        }
+
+        // 0.45 replaces 0.0, then 0.85 (0.40ms after 0.45) replaces 0.45 cleanly.
+        let owner2 = q.alloc_owner();
+        q.queue_pulse(owner2, 0.0, 3, 0.4);
+        q.queue_pulse(owner2, 0.45, 3, 0.6);
+        q.queue_pulse(owner2, 0.85, 3, 0.9);
+        let cmds2 = q.take_pending();
+        match &cmds2[0].kind {
+            EngineHapticCommandKind::Pulses { pulses, .. } => {
+                assert_eq!(pulses.len(), 1);
+                assert!((pulses[0].eval_offset_ms - 0.85).abs() < 1e-5);
+                assert!((pulses[0].intensity - 0.9).abs() < 1e-5);
+            }
+            other => panic!("expected single Pulses, got {other:?}"),
+        }
     }
 }

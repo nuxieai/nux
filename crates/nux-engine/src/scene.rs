@@ -3789,15 +3789,6 @@ impl Scene {
         self.active_cursor = self
             .script_cursor_override
             .unwrap_or_else(|| self.layout.effective_cursor(&self.tree, outcome.hit));
-        if outcome.script_captured.is_none()
-            && let Some(pressed) = outcome.pressed_node
-            && self.tree.kind(pressed).is_layout_box()
-            && self
-                .layout
-                .haptic_prepare(BoxId(self.tree.payload(pressed)))
-        {
-            self.haptics.queue_prepare();
-        }
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
                 node,
@@ -4058,15 +4049,6 @@ impl Scene {
         self.active_cursor = self
             .script_cursor_override
             .unwrap_or_else(|| self.layout.effective_cursor(&self.tree, outcome.hit));
-        if outcome.script_captured.is_none()
-            && let Some(pressed) = outcome.pressed_node
-            && self.tree.kind(pressed).is_layout_box()
-            && self
-                .layout
-                .haptic_prepare(BoxId(self.tree.payload(pressed)))
-        {
-            self.haptics.queue_prepare();
-        }
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
                 node,
@@ -28313,7 +28295,15 @@ mod tests {
             rep1.haptic_commands[0].kind,
             EngineHapticCommandKind::Prepare
         );
-        let _ = scene.pointer_up(r1.x + 15.0, r1.y + 15.0);
+        // Holding pointer and moving over the pressable box must NOT emit Prepare again.
+        let _ = scene.pointer_move(r1.x + 18.0, r1.y + 18.0, 0.016);
+        let rep_move = scene.step(0.016);
+        assert!(
+            rep_move.haptic_commands.is_empty(),
+            "pointer_move while holding pressable must not emit Prepare: {:?}",
+            rep_move.haptic_commands
+        );
+        let _ = scene.pointer_up(r1.x + 18.0, r1.y + 18.0);
         let _ = scene.step(0.0);
 
         // Pointer down on box 3 (hapticPrepare=false) emits zero Prepare.
