@@ -1843,6 +1843,31 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             )
             self.assertEqual(res_mix.returncode, 2)
 
+    def test_android_prebuilt_extraction_matches_contract_zip_writer(self):
+        from tools import android_runtime_contract
+        from tools.bazel_runtime_build import _materialize_prebuilt_from_zip
+
+        self.assertEqual(
+            ANDROID_PREBUILT_FILES,
+            android_runtime_contract.EXPECTED_FILES,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_tree = root / "src"
+            for rel in android_runtime_contract.EXPECTED_FILES:
+                target = source_tree / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(f"payload:{rel}\n".encode("utf-8"))
+            archive = root / "NuxAndroid.zip"
+            android_runtime_contract.create_deterministic_zip(source_tree, archive)
+            extracted = root / "extracted"
+            _materialize_prebuilt_from_zip(archive, extracted)
+            for rel in android_runtime_contract.EXPECTED_FILES:
+                self.assertEqual(
+                    (extracted / rel).read_bytes(),
+                    f"payload:{rel}\n".encode("utf-8"),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

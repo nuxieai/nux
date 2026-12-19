@@ -60,9 +60,11 @@ NATIVE_ELF_TLS_RELOCATIONS: dict[int, dict[int, str]] = {
 COMPILER_CRATES = (
     "nux_luau_ast",
     "nux_luau_bytecode",
+    "nux_luau_common",
     "nux_luau_compiler",
     "nux_machine_capi_compile",
     "nux_machine_harness",
+    "nuxie_scene_compiler",
     "primer_compile",
     "primer_folder",
     "rive_compiler_core",
