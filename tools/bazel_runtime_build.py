@@ -56,9 +56,7 @@ ANDROID_DISTRIBUTION_FILES = (
 )
 ANDROID_PREBUILT_FILES = (
     "include/nux_capi.generated.h",
-    "jniLibs/arm64-v8a/libc++_shared.so",
     "jniLibs/arm64-v8a/libnux_capi.so",
-    "jniLibs/x86_64/libc++_shared.so",
     "jniLibs/x86_64/libnux_capi.so",
 )
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}\Z")
@@ -487,8 +485,7 @@ class BazelRuntime:
             if target not in ANDROID_TARGETS:
                 raise ValueError(f"unsupported Android target: {target}")
             flags.extend(["--extra_toolchains=@androidndk//:all",
-                          "--@rules_rust//rust/settings:extra_rustc_flag=-Clink-arg=-Wl,-z,max-page-size=16384",
-                          "--@rules_rust//rust/settings:extra_rustc_flag=-Clink-arg=-lc++_shared"])
+                          "--@rules_rust//rust/settings:extra_rustc_flag=-Clink-arg=-Wl,-z,max-page-size=16384"])
             ndk = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT")
             if not ndk and os.environ.get("ANDROID_HOME"):
                 ndk = str(Path(os.environ["ANDROID_HOME"]) / "ndk" / ANDROID_NDK_VERSION)

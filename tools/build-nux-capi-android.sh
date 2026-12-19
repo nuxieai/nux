@@ -108,7 +108,7 @@ if [[ "${plan_only}" -eq 1 ]]; then
         'abis: arm64-v8a x86_64' \
         'features: android-vulkan,scripting,android-authored-wgsl' \
         "luau-bytecode-versions: ${luau_bounds_range}" \
-        'archive-tree: include/nux_capi.generated.h plus libnux_capi.so and libc++_shared.so for each ABI' \
+        'archive-tree: include/nux_capi.generated.h plus libnux_capi.so for each ABI' \
         'qualification: ABI4 layout/header/exports, ELF architecture/DT_NEEDED/16-KiB LOAD alignment, provenance, checksums, size budget'
     exit 0
 fi
@@ -229,7 +229,6 @@ fi
 ndk_prebuilt="$(cd -P "${ndk_prebuilts[0]}" && pwd -P)"
 ndk_host_tag="$(basename "${ndk_prebuilt}")"
 ndk_bin="${ndk_prebuilt}/bin"
-ndk_sysroot_lib="${ndk_prebuilt}/sysroot/usr/lib"
 
 export ANDROID_NDK_HOME="${resolved_ndk_root}"
 export ANDROID_NDK_ROOT="${resolved_ndk_root}"
@@ -241,9 +240,7 @@ for path in \
     "${ndk_bin}/llvm-nm" \
     "${ndk_bin}/llvm-readelf" \
     "${ndk_bin}/llvm-strings" \
-    "${ndk_bin}/llvm-strip" \
-    "${ndk_sysroot_lib}/aarch64-linux-android/libc++_shared.so" \
-    "${ndk_sysroot_lib}/x86_64-linux-android/libc++_shared.so"
+    "${ndk_bin}/llvm-strip"
 do
     if [[ ! -f "${path}" ]]; then
         echo "pinned Android toolchain input is missing: ${path}" >&2
@@ -328,10 +325,6 @@ done
 
 cp "${repo_root}/crates/nux-capi/include/nux_capi.generated.h" \
     "${prebuilt_root}/include/nux_capi.generated.h"
-cp "${ndk_sysroot_lib}/aarch64-linux-android/libc++_shared.so" \
-    "${prebuilt_root}/jniLibs/arm64-v8a/libc++_shared.so"
-cp "${ndk_sysroot_lib}/x86_64-linux-android/libc++_shared.so" \
-    "${prebuilt_root}/jniLibs/x86_64/libc++_shared.so"
 if [[ "${NUX_SIZE_PROFILE:-0}" == "1" ]]; then
     mkdir -p "${size_profiles_dir}"
     for abi in "${abis[@]}"; do

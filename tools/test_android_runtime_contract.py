@@ -85,7 +85,6 @@ def valid_inputs() -> dict[str, object]:
             {"path": path, "sha256": "1" * 64}
             for path in sorted(set(DISTRIBUTION_INPUTS))
         ],
-        "ndkRuntimeLibraries": {abi: "2" * 64 for abi in ABIS},
         "packages": [{
             "name": "nux-capi", "version": "0.12.0", "source": None,
             "checksum": None, "lockEntryHash": None, "resolvedSourceHash": None,
@@ -95,7 +94,7 @@ def valid_inputs() -> dict[str, object]:
         "rootPackage": "nux-capi",
         "runtimeVersion": "0.12.0",
         "rustLibraries": {target: "3" * 64 for target in TARGETS},
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "sourceRevision": "a" * 40,
         "targets": TARGETS,
         "tools": [
@@ -200,7 +199,7 @@ class DeterministicArchiveTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
-    def test_same_tree_produces_identical_exact_five_file_zip(self) -> None:
+    def test_same_tree_produces_identical_exact_three_file_zip(self) -> None:
         first = self.root / "first.zip"
         second = self.root / "second.zip"
         create_deterministic_zip(self.prebuilt, first)
@@ -209,7 +208,7 @@ class DeterministicArchiveTests(unittest.TestCase):
         contents = validate_zip(first)
         self.assertEqual(list(contents), list(EXPECTED_FILES))
         with zipfile.ZipFile(first) as archive:
-            self.assertEqual(len(archive.infolist()), 5)
+            self.assertEqual(len(archive.infolist()), 3)
             for record in archive.infolist():
                 self.assertEqual(record.date_time, ZIP_TIMESTAMP)
                 self.assertEqual(stat.S_IMODE(record.external_attr >> 16), 0o644)
@@ -223,7 +222,7 @@ class DeterministicArchiveTests(unittest.TestCase):
         malformed = self.root / "malformed.zip"
         with zipfile.ZipFile(malformed, "w") as archive:
             archive.writestr("../escape", b"x")
-        with self.assertRaisesRegex(ContractError, "exact five-file tree"):
+        with self.assertRaisesRegex(ContractError, "exact three-file tree"):
             validate_zip(malformed)
 
 
@@ -356,19 +355,19 @@ class AbiAndElfContractTests(unittest.TestCase):
         }
         android_runtime_contract.validate_packaged_load_segment_alignments(outputs)
 
-        bad_libcxx = dict(outputs)
-        bad_path = "jniLibs/x86_64/libc++_shared.so"
-        bad_libcxx[bad_path] = aligned.replace("0x4000", "0x1000")
+        bad_so = dict(outputs)
+        bad_path = "jniLibs/x86_64/libnux_capi.so"
+        bad_so[bad_path] = aligned.replace("0x4000", "0x1000")
         with self.assertRaisesRegex(
-            ContractError, r"x86_64/libc\+\+_shared\.so.*0x1000.*0x4000"
+            ContractError, r"x86_64/libnux_capi\.so.*0x1000.*0x4000"
         ):
             android_runtime_contract.validate_packaged_load_segment_alignments(
-                bad_libcxx
+                bad_so
             )
 
         missing = dict(outputs)
         del missing[bad_path]
-        with self.assertRaisesRegex(ContractError, "missing=.*libc\\+\\+_shared"):
+        with self.assertRaisesRegex(ContractError, "missing=.*libnux_capi"):
             android_runtime_contract.validate_packaged_load_segment_alignments(missing)
 
     def test_dynamic_dependencies_and_exports_parse_exactly(self) -> None:
@@ -938,12 +937,7 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
 
         ndk = root / "ndk/29.0.14206865"
         local_prebuilt = ndk / "toolchains/llvm/prebuilt/darwin-x86_64"
-        arm_libcxx = local_prebuilt / "sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
-        x64_libcxx = local_prebuilt / "sysroot/usr/lib/x86_64-linux-android/libc++_shared.so"
-        arm_libcxx.parent.mkdir(parents=True)
-        x64_libcxx.parent.mkdir(parents=True)
-        arm_libcxx.write_bytes(b"arm64-libcxx-bytes")
-        x64_libcxx.write_bytes(b"x86_64-libcxx-bytes")
+        local_prebuilt.mkdir(parents=True)
         (ndk / "source.properties").write_text(f"Pkg.Revision = {ANDROID_NDK_VERSION}\n", encoding="utf-8")
 
         document = valid_inputs()
@@ -954,10 +948,6 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
             f"rustc {RUST_TOOLCHAIN} (e408947bf) host: x86_64-unknown-linux-gnu release: {RUST_TOOLCHAIN}"
         )
         document["files"] = [{"path": "src.rs", "sha256": sha256_bytes((repo / "src.rs").read_bytes())}]
-        document["ndkRuntimeLibraries"] = {
-            "arm64-v8a": sha256_bytes(arm_libcxx.read_bytes()),
-            "x86_64": sha256_bytes(x64_libcxx.read_bytes()),
-        }
 
         artifact_root = root / "artifacts"
         artifact_root.mkdir()
@@ -1198,12 +1188,6 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
             bad_tag["configuration"]["androidNdkHostTag"] = "darwin-x86_64"
             with self.assertRaisesRegex(ContractError, "androidNdkHostTag"):
                 verify_cross_host_inputs(repo, bad_tag, ndk, local_prebuilt, report)
-
-            # Mismatched libc++_shared.so.
-            bad_libcxx = copy.deepcopy(document)
-            bad_libcxx["ndkRuntimeLibraries"]["arm64-v8a"] = "f" * 64
-            with self.assertRaisesRegex(ContractError, "runtime library differs for arm64-v8a"):
-                verify_cross_host_inputs(repo, bad_libcxx, ndk, local_prebuilt, report)
 
             # Modified source file fails closed.
             (repo / "src.rs").write_text("pub fn tampered() {}\n", encoding="utf-8")
