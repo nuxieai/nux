@@ -3931,6 +3931,14 @@ pub mod source_execution {
         NEXT_CONTEXT_COMPILE_HOLD.with(|next| next.set(hold));
     }
 
+    pub(crate) fn prewarmed_raster_ordering_formats(is_ios: bool) -> &'static [PixelFormat] {
+        if is_ios {
+            &[PixelFormat::BGRA8Unorm]
+        } else {
+            &[PixelFormat::RGBA8Unorm, PixelFormat::BGRA8Unorm]
+        }
+    }
+
     /// The job the warm list names for `draw`: its plain atomic ubershader,
     /// keyed as the flush keys it.
     #[cfg(test)]
@@ -4500,7 +4508,11 @@ pub mod source_execution {
                             SynthesizedFailureType::none,
                         );
                         this.m_drawShaders.insert(key, Some(shader));
-                        for format in [PixelFormat::RGBA8Unorm, PixelFormat::BGRA8Unorm] {
+                        // Nuxie addition: iOS CAMetalLayer surfaces present BGRA8Unorm, and
+                        // `find_or_create_pipeline` lazily builds RGBA8Unorm on demand for
+                        // offscreen targets. Prewarming only BGRA8Unorm on iOS halves startup
+                        // raster-ordering pipeline compilation (14 -> 7).
+                        for &format in prewarmed_raster_ordering_formats(cfg!(target_os = "ios")) {
                             this.find_or_create_pipeline(metal, key, format, true);
                         }
                     }
@@ -4735,6 +4747,29 @@ pub mod source_execution {
             let mut keys: Vec<u32> = self.m_drawShaders.keys().copied().collect();
             keys.sort_unstable();
             keys
+        }
+        /// Every cached draw pipeline `(shader_key, pixel_format)`, sorted.
+        #[cfg(test)]
+        pub(crate) fn draw_pipeline_formats_for_test(&self) -> Vec<(u32, PixelFormat)> {
+            let mut entries: Vec<(u32, PixelFormat)> = self
+                .m_drawPipelines
+                .pipelines
+                .keys()
+                .map(|&key| {
+                    let shader_key = (key >> 17) as u32;
+                    let format_bits = (key >> 1) & 0xffff;
+                    let format = match format_bits {
+                        70 => PixelFormat::RGBA8Unorm,
+                        71 => PixelFormat::RGBA8UnormSrgb,
+                        80 => PixelFormat::BGRA8Unorm,
+                        81 => PixelFormat::BGRA8UnormSrgb,
+                        _ => PixelFormat::Invalid,
+                    };
+                    (shader_key, format)
+                })
+                .collect();
+            entries.sort_unstable_by_key(|&(shader_key, format)| (shader_key, format as u64));
+            entries
         }
         #[cfg(test)]
         pub(crate) fn background_compiler_for_test(
