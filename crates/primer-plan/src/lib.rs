@@ -46,6 +46,7 @@ pub mod property;
 pub mod recording;
 pub mod rules;
 mod scene;
+mod screen_assets;
 pub mod step_inputs;
 mod tables;
 pub mod take;

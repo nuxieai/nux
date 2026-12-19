@@ -375,8 +375,63 @@ pub enum SlotValue<'a> {
 /// One session, as the C interface holds it and as a Rust host or a test
 /// drives it: [`Session::delivery`] begins each call that delivers
 /// something, and [`Session::rows`] reads what it gave.
+/// An immutable decoded & validated plan that can be shared across multiple
+/// [`Session`] instances (`Session::open_plan` / `Session::open_plan_standalone`)
+/// without re-decoding `plan.bin`.
+#[derive(Clone, Debug)]
+pub struct OpenedPlan {
+    plan: std::sync::Arc<Plan>,
+}
+
+impl OpenedPlan {
+    /// Decode and validate a client Experience plan once.
+    pub fn open(plan: &[u8]) -> Result<Self, Refused> {
+        Self::open_with_limits(plan, PlanLimits::experience())
+    }
+
+    /// Decode and validate an app-profile plan once using [`PlanLimits::app`].
+    pub fn open_app(plan: &[u8]) -> Result<Self, Refused> {
+        Self::open_with_limits(plan, PlanLimits::app())
+    }
+
+    fn open_with_limits(plan: &[u8], limits: PlanLimits) -> Result<Self, Refused> {
+        let tables = decode_plan(plan).map_err(Refused::Plan)?;
+        let provides = Provides::nothing()
+            .performing(tables.externs.iter().map(|row| (tables.string(row.name).unwrap_or_default().to_owned(), row.place)));
+        let plan = load_plan_with_limits(tables, &provides, limits).map_err(Refused::Load)?;
+        Ok(Self {
+            plan: std::sync::Arc::new(plan),
+        })
+    }
+
+    /// The plan's numeric name (`PlanName.0`).
+    pub fn name(&self) -> u64 {
+        self.plan.name().0
+    }
+
+    /// The immutable validated [`Plan`].
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// Returns whether the `start_index`-th event start entry may depend on
+    /// server answers (`None` when `start_index` is out of range).
+    pub fn start_entry_requires_server_answers(&self, start_index: usize) -> Option<bool> {
+        let (entry_idx, _) = self
+            .plan
+            .tables()
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| matches!(entry.on, primer_plan::On::Event(_)))
+            .nth(start_index)?;
+        let entry_id = u32::try_from(entry_idx).ok().map(primer_plan::EntryId)?;
+        Some(self.plan.entry_requires_server_answers(entry_id))
+    }
+}
+
 pub struct Session {
-    pub(crate) plan: Plan,
+    pub(crate) plan: std::sync::Arc<Plan>,
     /// The device the session runs on (`nux_client_host::Device`), the one
     /// place each of these is held: the copy of the record the Journey
     /// runs, once one has started; its view, and in it the client's
@@ -1676,6 +1731,39 @@ impl Session {
         Self::open_with_mode(plan, true, PlanLimits::app())
     }
 
+    /// Open a cloud-synced session reusing an already-decoded [`OpenedPlan`].
+    pub fn open_plan(plan: &OpenedPlan) -> Result<(Session, u64), Refused> {
+        Self::from_arc_plan(std::sync::Arc::clone(&plan.plan), false)
+    }
+
+    /// Open a standalone session reusing an already-decoded [`OpenedPlan`].
+    pub fn open_plan_standalone(plan: &OpenedPlan) -> Result<(Session, u64), Refused> {
+        Self::from_arc_plan(std::sync::Arc::clone(&plan.plan), true)
+    }
+
+    /// Returns the original global asset ordinals (`0..self.assets().len()`)
+    /// required by `route` (including routes reachable via `Presentation::in_scene()`
+    /// transitions), or `None` when `route` is not declared by this plan.
+    pub fn scene_screen_assets(&self, route: &str) -> Option<Vec<usize>> {
+        let component = self.plan.route_component(route)?;
+        Some(self.plan.scene_screen_assets(component, true))
+    }
+
+    /// Returns whether the `start_index`-th event start entry may depend on
+    /// server answers (`None` when `start_index` is out of range).
+    pub fn start_entry_requires_server_answers(&self, start_index: usize) -> Option<bool> {
+        let (entry_idx, _) = self
+            .plan
+            .tables()
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| matches!(entry.on, primer_plan::On::Event(_)))
+            .nth(start_index)?;
+        let entry_id = u32::try_from(entry_idx).ok().map(primer_plan::EntryId)?;
+        Some(self.plan.entry_requires_server_answers(entry_id))
+    }
+
     /// Whether this session was opened in standalone mode
     /// ([`Session::open_standalone`]).
     pub fn is_standalone(&self) -> bool {
@@ -1902,9 +1990,11 @@ impl Session {
     }
 
     fn open_with_mode(plan: &[u8], standalone: bool, limits: PlanLimits) -> Result<(Session, u64), Refused> {
-        let tables = decode_plan(plan).map_err(Refused::Plan)?;
-        let provides = Provides::nothing().performing(tables.externs.iter().map(|row| (tables.string(row.name).unwrap_or_default().to_owned(), row.place)));
-        let plan = load_plan_with_limits(tables, &provides, limits).map_err(Refused::Load)?;
+        let opened = OpenedPlan::open_with_limits(plan, limits)?;
+        Self::from_arc_plan(opened.plan, standalone)
+    }
+
+    fn from_arc_plan(plan: std::sync::Arc<Plan>, standalone: bool) -> Result<(Session, u64), Refused> {
         let name = plan.name().0;
         let known = Known::start(plan.tables()).ok_or(Refused::NoStartingWorld)?;
         let mut device = Device::new(known, Counts::new(&plan), Marks::new(&plan));

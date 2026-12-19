@@ -356,6 +356,7 @@ extern "C" {
 #endif
 
 typedef struct NuxMachineSession NuxMachineSession;
+typedef struct NuxMachinePlan NuxMachinePlan;
 
 // A run of UTF-8 bytes, not terminated by NUL.
 typedef struct NuxMachineStr {
@@ -740,6 +741,8 @@ enum {
   // host-settable client resource, or the supplied value or JSON does not fit
   // its declared type or size limits. Nothing changed.
   NUX_MACHINE_RESOURCE_DOES_NOT_FIT = 44,
+  // The pointer is not a live `NuxMachinePlan` opened by `nux_machine_plan_open`.
+  NUX_MACHINE_NOT_A_PLAN = 45,
 };
 
 // Row kinds.
@@ -2512,6 +2515,66 @@ uint32_t nux_machine_verify_manifest_signature(const uint8_t *manifest_bytes, si
                                                   const NuxMachinePinnedKey *pinned_keys,
                                                   size_t pinned_key_count,
                                                   size_t *out_matched_key_index);
+
+// Decode and validate a compiled `plan.bin` once into an immutable,
+// thread-safe `NuxMachinePlan` handle that can be shared across multiple
+// `nux_machine_session_open_plan` / `nux_machine_session_open_plan_standalone`
+// calls without reparsing. Free with `nux_machine_plan_free`.
+uint32_t nux_machine_plan_open(const uint8_t *plan, size_t plan_len,
+                               NuxMachinePlan **out_plan, uint64_t *out_plan_name,
+                               uint8_t *refusals, size_t refusals_capacity,
+                               size_t *out_refusals_len);
+
+// Free a `NuxMachinePlan` opened by `nux_machine_plan_open`. NULL returns
+// NUX_MACHINE_OK. Returns NUX_MACHINE_BUSY while another call reads `plan`.
+uint32_t nux_machine_plan_free(NuxMachinePlan *plan);
+
+// How many event start entries `plan` declares (same count as
+// `nux_machine_start_count`, without opening a session).
+uint32_t nux_machine_plan_start_count(const NuxMachinePlan *plan, size_t *out_count);
+
+// The `index`-th event start entry of `plan` (`out_event` borrows from `plan`
+// until `nux_machine_plan_free`). NUX_MACHINE_OUT_OF_RANGE at or past count.
+uint32_t nux_machine_plan_start_event(const NuxMachinePlan *plan, size_t index,
+                                      NuxMachineStr *out_event, uint32_t *out_place);
+
+// Whether the `start_index`-th event start entry of `plan` may depend on
+// server answers (entry conditions, entry actions, `else_` actions, transitive
+// derives, route/stack props, or startup-eligible tasks). Fail-closed (`true`)
+// whenever any server fact, resource, read, extern, or assignment is reachable.
+uint32_t nux_machine_plan_start_entry_requires_server_answers(const NuxMachinePlan *plan,
+                                                              size_t start_index,
+                                                              bool *out_requires);
+
+// Open a cloud-synced session reusing an immutable `NuxMachinePlan` handle.
+uint32_t nux_machine_session_open_plan(const NuxMachinePlan *plan,
+                                       NuxMachineSession **out_session, uint64_t *out_plan_name,
+                                       uint8_t *refusals, size_t refusals_capacity,
+                                       size_t *out_refusals_len);
+
+// Open a standalone session reusing an immutable `NuxMachinePlan` handle.
+uint32_t nux_machine_session_open_plan_standalone(const NuxMachinePlan *plan,
+                                                  NuxMachineSession **out_session,
+                                                  uint64_t *out_plan_name,
+                                                  uint8_t *refusals, size_t refusals_capacity,
+                                                  size_t *out_refusals_len);
+
+// Whether the `start_index`-th event start entry of `session` may depend on
+// server answers. Same semantics as
+// `nux_machine_plan_start_entry_requires_server_answers`.
+uint32_t nux_machine_start_entry_requires_server_answers(const NuxMachineSession *session,
+                                                         size_t start_index,
+                                                         bool *out_requires);
+
+// Original global asset ordinals (`0..nux_machine_scene_asset_count`) required
+// by `route` (including routes reachable via `Presentation::in_scene()`
+// transitions: `fade`, `none`, and `custom`). Writes up to `capacity` sorted,
+// deduplicated global ordinals into `out_ordinals` and the total count into
+// `*out_count`. Pass `NULL, 0` to query `*out_count` first. Returns
+// NUX_MACHINE_OUT_OF_RANGE when `route` is not declared by the plan.
+uint32_t nux_machine_scene_screen_assets(const NuxMachineSession *session, NuxMachineStr route,
+                                         size_t *out_ordinals, size_t capacity,
+                                         size_t *out_count);
 
 #ifdef __cplusplus
 }
