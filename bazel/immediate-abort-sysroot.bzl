@@ -306,8 +306,9 @@ filtered_rustc_lib(
     name = "filtered_rustc_lib_{target}",
     rustc_lib = "@{host_repo}//:rustc_lib",
     target_triple = "{target}",
+    exec_compatible_with = {exec_constraints},
 )
-""".format(target = target_triple_str, host_repo = host_tools_repo))
+""".format(target = target_triple_str, host_repo = host_tools_repo, exec_constraints = repr(exec_constraints)))
 
         blocks.append("""
 immediate_abort_rust_stdlib(
@@ -320,6 +321,7 @@ immediate_abort_rust_stdlib(
     rustc_lib = "@{host_repo}//:rustc_lib",
     host_std = "@{host_repo}//:rust_std-{exec_triple}",
     rust_lld = "@{host_repo}//:rust-lld",
+    exec_compatible_with = {exec_constraints},
 )
 
 rust_stdlib_filegroup(
