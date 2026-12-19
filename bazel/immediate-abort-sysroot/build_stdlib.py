@@ -20,8 +20,7 @@ import subprocess
 import sys
 import tempfile
 
-_RUSTC_WRAPPER_SOURCE = r'''#!/usr/bin/env python3
-import json
+_RUSTC_WRAPPER_BODY = r'''import json
 import os
 from pathlib import Path
 import subprocess
@@ -101,11 +100,65 @@ raise SystemExit(proc.returncode)
 '''
 
 
-def _isolated_temp_parent() -> str:
-    """Choose a temp parent outside $HOME so ancestor .cargo/config.toml files cannot leak in."""
-    if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK | os.X_OK):
-        return "/tmp"
-    return tempfile.gettempdir()
+def _ancestor_cargo_configs(directory: Path) -> list[Path]:
+    """Return any .cargo/config(.toml) files in directory or its ancestors."""
+    found: list[Path] = []
+    resolved = directory.resolve()
+    for ancestor in (resolved, *resolved.parents):
+        for name in ("config.toml", "config"):
+            candidate = ancestor / ".cargo" / name
+            if candidate.exists():
+                found.append(candidate)
+    return found
+
+
+def _dir_supports_execution(directory: Path) -> bool:
+    """Verify a scratch directory is writable and not mounted noexec."""
+    if not directory.is_dir() or not os.access(directory, os.W_OK | os.X_OK):
+        return False
+    probe_dir = None
+    try:
+        probe_dir = Path(tempfile.mkdtemp(prefix=".nux-exec-check-", dir=str(directory)))
+        probe = probe_dir / "check.sh"
+        probe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        probe.chmod(0o700)
+        return subprocess.run([str(probe)], check=False).returncode == 0
+    except OSError:
+        return False
+    finally:
+        if probe_dir is not None:
+            shutil.rmtree(probe_dir, ignore_errors=True)
+
+
+def _select_isolated_temp_parent(candidates: list[str | None] | None = None) -> Path:
+    """Pick an executable temp parent with no ancestor .cargo/config(.toml)."""
+    if candidates is None:
+        candidates = [os.environ.get("TMPDIR"), "/tmp", tempfile.gettempdir()]
+    seen: set[Path] = set()
+    rejected: list[str] = []
+    for raw in candidates:
+        if not raw:
+            continue
+        candidate = Path(raw)
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        configs = _ancestor_cargo_configs(resolved)
+        if configs:
+            rejected.append(f"{resolved} (ancestor Cargo config: {configs[0]})")
+            continue
+        if not _dir_supports_execution(resolved):
+            rejected.append(f"{resolved} (not writable/executable)")
+            continue
+        return resolved
+    detail = "; ".join(rejected) if rejected else "no candidates configured"
+    raise RuntimeError(
+        f"cannot find an executable scratch directory isolated from ancestor Cargo configs: {detail}"
+    )
 
 
 def build_stdlib(
@@ -121,14 +174,15 @@ def build_stdlib(
     ios_deployment_target: str | None = None,
     macos_deployment_target: str | None = None,
 ) -> None:
-    work_dir = Path(tempfile.mkdtemp(prefix="nux-build-std-", dir=_isolated_temp_parent()))
+    temp_parent = _select_isolated_temp_parent()
+    work_dir = Path(tempfile.mkdtemp(prefix="nux-build-std-", dir=str(temp_parent)))
     try:
         probe_dir = work_dir / "probe"
         shutil.copytree(src_root / "probe", probe_dir)
         os.symlink(src_root / "vendor", work_dir / "vendor")
 
         wrapper_path = work_dir / "rustc-wrapper.py"
-        wrapper_path.write_text(_RUSTC_WRAPPER_SOURCE, encoding="utf-8")
+        wrapper_path.write_text(f"#!{sys.executable}\n{_RUSTC_WRAPPER_BODY}", encoding="utf-8")
         wrapper_path.chmod(0o755)
 
         cargo_home = work_dir / "cargo-home"

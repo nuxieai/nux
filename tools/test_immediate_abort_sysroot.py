@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import platform
@@ -55,7 +56,14 @@ def _find_cached_bazel_inputs() -> tuple[Path, Path] | None:
     if native is None:
         return None
     repo_suffix, host_triple = native
-    bazel = shutil.which("bazelisk") or shutil.which("bazel")
+    bazel_candidates = [
+        os.environ.get("NUXIE_BAZEL_BIN"),
+        str(REPO_ROOT / "target/bazel-tools/node_modules/.bin/bazelisk"),
+        str(REPO_ROOT / "node_modules/.bin/bazelisk"),
+        shutil.which("bazelisk"),
+        shutil.which("bazel"),
+    ]
+    bazel = next((c for c in bazel_candidates if c and Path(c).is_file()), None)
     if not bazel:
         return None
     proc = subprocess.run(
@@ -82,6 +90,29 @@ def _find_cached_bazel_inputs() -> tuple[Path, Path] | None:
 
 
 class ImmediateAbortSysrootTests(unittest.TestCase):
+    def test_select_isolated_temp_parent_skips_ancestor_cargo_config_and_honors_clean_tmpdir(self):
+        spec = importlib.util.spec_from_file_location("nux_build_stdlib_test", BUILDER_PATH)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+
+        with tempfile.TemporaryDirectory(prefix="nux-tmp-select-") as parent:
+            root = Path(parent)
+            poisoned_parent = root / "poisoned"
+            poisoned_child = poisoned_parent / "sub"
+            poisoned_child.mkdir(parents=True)
+            (poisoned_parent / ".cargo").mkdir()
+            (poisoned_parent / ".cargo/config.toml").write_text("[build]\n", encoding="utf-8")
+
+            clean_dir = root / "clean"
+            clean_dir.mkdir()
+
+            selected = module._select_isolated_temp_parent([str(poisoned_child), str(clean_dir)])
+            self.assertEqual(selected, clean_dir.resolve())
+
+            with self.assertRaisesRegex(RuntimeError, "ancestor Cargo config"):
+                module._select_isolated_temp_parent([str(poisoned_child)])
+
     def test_build_stdlib_cli_reproducible_across_sandbox_and_local_layouts_and_isolated(self):
         inputs = _find_cached_bazel_inputs()
         if inputs is None:
