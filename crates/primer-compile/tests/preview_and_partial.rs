@@ -573,3 +573,112 @@ fn complete_edits_handles_same_line_replace_all_newline_boundary_trailing_escape
     );
 }
 
+#[test]
+fn complete_edits_round2_regressions_same_line_decimal_inline_suffix_comment_newline_brackets_kmp_and_max_bytes() {
+    // 1. Preserve valid inline suffix (`id="hi"`) when trimming an incomplete attribute
+    //    on the replacement prefix.
+    let attr_before = "component Home\n  view\n    text \"Hello\" id=\"hi\"\n";
+    assert_eq!(
+        complete_edit(attr_before, "text \"Hello\"", "text \"New\" width=", false, false),
+        EditCompletion::Completed("component Home\n  view\n    text \"New\" id=\"hi\"\n".into())
+    );
+
+    // 2. Same-line replaceAll with partial decimal (`12.`): keep `column`, `opacity=1`,
+    //    and child `text "suffix"` with zero read refusals.
+    let same_line = "component Home\n  view\n    column width=12 height=12 gap=12 opacity=1\n      text \"suffix\"\n";
+    let EditCompletion::Completed(decimal_repaired) =
+        complete_edit(same_line, "12", "12.", true, false)
+    else {
+        panic!("expected Completed for same-line decimal replaceAll");
+    };
+    assert!(
+        decimal_repaired.contains("column opacity=1"),
+        "expected column and untouched opacity=1 preserved:\n{decimal_repaired}"
+    );
+    assert!(
+        decimal_repaired.contains("      text \"suffix\""),
+        "expected child text preserved:\n{decimal_repaired}"
+    );
+    assert!(
+        read(&decimal_repaired).refusals.is_empty(),
+        "repaired same-line decimal must read clean:\n{decimal_repaired}"
+    );
+
+    // 3. Restoring consumed newline prevents `// note` from commenting out sibling and
+    //    prevents trailing spaces from re-indenting sibling.
+    let sib = "component Home\n  view\n    column\n      text \"Hello\"\n      text \"Sibling\"\n";
+    assert_eq!(
+        complete_edit(sib, "      text \"Hello\"\n", "      // note", false, false),
+        EditCompletion::Completed(
+            "component Home\n  view\n    column\n      // note\n      text \"Sibling\"\n".into()
+        )
+    );
+    assert_eq!(
+        complete_edit(sib, "      text \"Hello\"\n", "      text \"One\"\n  ", false, false),
+        EditCompletion::Completed(
+            "component Home\n  view\n    column\n      text \"One\"\n  \n      text \"Sibling\"\n"
+                .into()
+        )
+    );
+
+    // 4. Replacing closing bracket of a multi-line list keeps enclosing construct valid.
+    let list_before = "component Home\n  state items = [\n    1,\n    2\n  ]\n  view\n    text \"Hi\"\n";
+    let EditCompletion::Completed(list_after) =
+        complete_edit(list_before, "2\n  ]", "3", false, false)
+    else {
+        panic!("expected Completed for multiline list edit");
+    };
+    assert!(
+        read(&list_after).refusals.is_empty(),
+        "multiline list streaming edit must not leave broken enclosing bracket:\n{list_after}"
+    );
+
+    // 5. Removing a single dangling line before a blank line preserves the blank line.
+    let blank_before = "component Home\n  view\n    column\n      text \"Hello\"\n\n      text \"Sibling\"\n";
+    assert_eq!(
+        complete_edit(blank_before, "text \"Hello\"", "if true", false, false),
+        EditCompletion::Completed(
+            "component Home\n  view\n    column\n\n      text \"Sibling\"\n".into()
+        )
+    );
+
+    // 6. Enforce MAX_SOURCE_BYTES even after lexical repair appends a closing quote.
+    let mut padded = String::from("component Home\n  view\n    text \"A\"\n");
+    let pad_needed = primer_compile::limits::MAX_SOURCE_BYTES - padded.len();
+    padded.push_str(&" ".repeat(pad_needed));
+    assert_eq!(padded.len(), primer_compile::limits::MAX_SOURCE_BYTES);
+    assert_eq!(
+        complete_edit(&padded, "text \"A\"", "text \"AA", false, false),
+        EditCompletion::Unmatched
+    );
+
+    // 7. Linear-time KMP overlapping copy search and O(1) indexed same-line replaceAll.
+    let kmp_before = "a".repeat(40_000);
+    let kmp_new = "a".repeat(20_000);
+    let t0 = std::time::Instant::now();
+    assert_eq!(
+        complete_edit(&kmp_before, "a", &kmp_new, true, false),
+        EditCompletion::AlreadyApplied
+    );
+    assert!(
+        t0.elapsed().as_secs() < 1,
+        "KMP overlapping already-applied check must run in linear time (took {:?})",
+        t0.elapsed()
+    );
+
+    let long_line = format!("component Home\n  view\n    text \"{}\"\n", "a".repeat(40_000));
+    let t1 = std::time::Instant::now();
+    let EditCompletion::Completed(long_after) =
+        complete_edit(&long_line, "a", "b", true, false)
+    else {
+        panic!("expected Completed for long single-line replaceAll");
+    };
+    assert!(long_after.contains(&"b".repeat(40_000)));
+    assert!(
+        t1.elapsed().as_secs() < 1,
+        "single-line replaceAll over 40k matches must run in linear time (took {:?})",
+        t1.elapsed()
+    );
+}
+
+
