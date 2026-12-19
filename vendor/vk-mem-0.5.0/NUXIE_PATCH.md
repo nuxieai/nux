@@ -14,5 +14,9 @@ exact dependency authority used by upstream ref
 - `VMA_STATIC_VULKAN_FUNCTIONS=0` and `VMA_DYNAMIC_VULKAN_FUNCTIONS=1`, matching
   `renderer/premake5_pls_renderer.lua` exactly.
 
-`wrapper.cpp` remains the source crate's two-line implementation owner and is
-semantically identical to Rive's `vulkan_memory_allocator.cpp`.
+`wrapper.cpp` remains the source crate's implementation owner and is
+semantically identical to Rive's `vulkan_memory_allocator.cpp`, with an
+`#ifdef __ANDROID__` zero-STL configuration (`VMA_MUTEX` / `VMA_RW_MUTEX`
+backed by Bionic `pthread_mutex_t` / `pthread_rwlock_t`, `-fno-exceptions
+-fno-rtti -Oz`, and `cpp_link_stdlib(None)`) so Android shipping builds do not
+require `libc++_shared.so`.

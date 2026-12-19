@@ -67,12 +67,17 @@ fn main() {
     } else if target.contains("android") {
         build
             .flag("-std=c++17")
+            .flag("-fno-exceptions")
+            .flag("-fno-rtti")
+            .flag("-Oz")
+            .flag("-fvisibility=hidden")
             .flag("-Wno-missing-field-initializers")
             .flag("-Wno-unused-variable")
             .flag("-Wno-unused-parameter")
             .flag("-Wno-unused-private-field")
             .flag("-Wno-reorder")
-            .cpp_link_stdlib("c++")
+            .flag("-Wno-nullability-completeness")
+            .cpp_link_stdlib(None)
             .cpp(true);
     } else if target.contains("linux") {
         build

@@ -82,9 +82,7 @@ ABI_TARGETS = {
 }
 EXPECTED_FILES = (
     "include/nux_capi.generated.h",
-    "jniLibs/arm64-v8a/libc++_shared.so",
     "jniLibs/arm64-v8a/libnux_capi.so",
-    "jniLibs/x86_64/libc++_shared.so",
     "jniLibs/x86_64/libnux_capi.so",
 )
 CONTRACT_INPUTS = (
@@ -141,8 +139,7 @@ PROVENANCE = re.compile(
     r'\{"schemaVersion":6,"rootPackage":"nux-capi"[^{}\r\n]*\}'
 )
 EXPECTED_NEEDED = {
-    "libnux_capi.so": {"libc++_shared.so", "libc.so", "libdl.so", "liblog.so", "libm.so"},
-    "libc++_shared.so": {"libc.so", "libdl.so", "libm.so"},
+    "libnux_capi.so": {"libc.so", "libdl.so", "liblog.so", "libm.so"},
 }
 CROSS_HOST_NDK_TAGS = {
     "linux": "linux-x86_64",
@@ -289,7 +286,6 @@ def build_input_document(
 
     prebuilt = ndk_root / "toolchains/llvm/prebuilt" / ndk_host_tag
     bin_root = prebuilt / "bin"
-    sysroot_lib = prebuilt / "sysroot/usr/lib"
     source_properties = ndk_root / "source.properties"
     if not source_properties.is_file():
         raise ContractError("Android NDK source.properties is missing")
@@ -341,10 +337,6 @@ def build_input_document(
     files = [{"path": record["path"], "sha256": record["sha256"]} for record in evidence["files"]]
     rust_libraries = evidence["rustLibraries"]
 
-    ndk_runtime_libraries = {
-        abi: sha256_file(sysroot_lib / target / "libc++_shared.so")
-        for abi, (target, _) in ABI_TARGETS.items()
-    }
     return {
         "configuration": {
             "androidApiLevel": ANDROID_API_LEVEL,
@@ -365,12 +357,11 @@ def build_input_document(
         },
         "features": FEATURES,
         "files": files,
-        "ndkRuntimeLibraries": ndk_runtime_libraries,
         "packages": evidence["packages"],
         "rootPackage": ROOT_PACKAGE,
         "runtimeVersion": runtime_version,
         "rustLibraries": rust_libraries,
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "sourceRevision": source_revision,
         "targets": TARGETS,
         "tools": tools,
@@ -384,7 +375,6 @@ def validate_build_inputs(document: object, encoded: bytes | None = None) -> dic
             "configuration",
             "features",
             "files",
-            "ndkRuntimeLibraries",
             "packages",
             "rootPackage",
             "runtimeVersion",
@@ -398,7 +388,7 @@ def validate_build_inputs(document: object, encoded: bytes | None = None) -> dic
     )
     if encoded is not None and encoded != canonical_json(value):
         raise ContractError("Android build inputs are not canonical JSON")
-    if value["schemaVersion"] != 2 or value["rootPackage"] != ROOT_PACKAGE:
+    if value["schemaVersion"] != 3 or value["rootPackage"] != ROOT_PACKAGE:
         raise ContractError("Android build inputs have the wrong schema or root package")
     require_source_revision(value["sourceRevision"], "build-input sourceRevision")
     require_semver(value["runtimeVersion"], "build-input runtimeVersion")
@@ -536,7 +526,6 @@ def validate_build_inputs(document: object, encoded: bytes | None = None) -> dic
 
     for key, exact_keys in (
         ("rustLibraries", set(TARGETS)),
-        ("ndkRuntimeLibraries", set(ABIS)),
     ):
         mapping = value[key]
         if not isinstance(mapping, dict) or set(mapping) != exact_keys:
@@ -596,7 +585,7 @@ def validate_zip(archive: pathlib.Path) -> dict[str, bytes]:
         records = packaged.infolist()
         names = [record.filename for record in records]
         if names != list(EXPECTED_FILES):
-            raise ContractError(f"Android ZIP entries differ from the exact five-file tree: {names}")
+            raise ContractError(f"Android ZIP entries differ from the exact three-file tree: {names}")
         contents: dict[str, bytes] = {}
         for record in records:
             path = pathlib.PurePosixPath(record.filename)
@@ -1405,14 +1394,6 @@ def verify_cross_host_inputs(
             f"differs from expected {expected_ndk_tag!r} for platform {report_platform!r}"
         )
 
-    sysroot_lib = local_prebuilt / "sysroot/usr/lib"
-    for abi, (target, _) in ABI_TARGETS.items():
-        if (
-            sha256_file(sysroot_lib / target / "libc++_shared.so")
-            != document["ndkRuntimeLibraries"][abi]
-        ):
-            raise ContractError(f"current Android NDK runtime library differs for {abi}")
-
 
 def verify_current_inputs(
     repo_root: pathlib.Path,
@@ -1468,13 +1449,6 @@ def verify_current_inputs(
         raise ContractError("current Android NDK source.properties differs from build input")
     if evidence["rustLibraries"] != document["rustLibraries"]:
         raise ContractError("current Rust target libraries differ from build inputs")
-    sysroot_lib = prebuilt / "sysroot/usr/lib"
-    for abi, (target, _) in ABI_TARGETS.items():
-        if (
-            sha256_file(sysroot_lib / target / "libc++_shared.so")
-            != document["ndkRuntimeLibraries"][abi]
-        ):
-            raise ContractError(f"current Android NDK runtime library differs for {abi}")
 
 
 def run_checked(command: Sequence[str], label: str) -> str:
@@ -1612,7 +1586,7 @@ def verify_artifact(
 
         load_segment_outputs: dict[str, str] = {}
         for abi, (target, machine) in ABI_TARGETS.items():
-            for library_name in ("libc++_shared.so", "libnux_capi.so"):
+            for library_name in ("libnux_capi.so",):
                 relative = f"jniLibs/{abi}/{library_name}"
                 library = extracted / relative
                 validate_elf_header(contents[relative], machine, relative)
@@ -1657,10 +1631,6 @@ def verify_artifact(
             validate_provenance(
                 strings, metadata=metadata, build_inputs=build_inputs, target=target
             )
-            libcxx = extracted / f"jniLibs/{abi}/libc++_shared.so"
-            expected_libcxx_hash = build_inputs["ndkRuntimeLibraries"][abi]
-            if sha256_file(libcxx) != expected_libcxx_hash:
-                raise ContractError(f"{abi} libc++_shared.so is not the pinned NDK input")
         validate_packaged_load_segment_alignments(load_segment_outputs)
 
 
