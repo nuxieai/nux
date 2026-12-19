@@ -9220,7 +9220,7 @@ pub fn follow_component_view(
         stored: None,
         carried_placed: None,
         environment,
-        admitting: true,
+        admitting: false,
         reevaluate_own,
     };
     let view = InstanceView {

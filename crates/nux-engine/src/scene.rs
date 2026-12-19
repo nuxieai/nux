@@ -6167,6 +6167,7 @@ impl Scene {
         target: ObjectRef,
         visible_chars: usize,
     ) -> Option<Aabb> {
+        self.resolve_layout_and_transforms();
         let (text_node, tid) = self.resolve_text_reveal_target(target)?;
         let local = self.texts.reveal_caret_rect(tid, visible_chars)?;
         let world = self.transforms.world(text_node);
@@ -27513,6 +27514,158 @@ mod tests {
                     "{label}: preview caret at k={k} escaped [0, 70]: {caret:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn text_reveal_caret_bounds_tracks_hard_breaks_and_empty_lines() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_ALIGN, PROP_TEXT_HEIGHT, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT,
+            PROP_TEXT_SIZING, PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_WIDTH, TYPE_TEXT, TYPE_TEXT_RUN,
+            TYPE_TEXT_STYLE,
+        };
+
+        // Round-4 Finding P2 #4: Caret placement must track hard line breaks (`\n`, `\r\n`)
+        // and empty lines (`\nabc`, `a\n\nb`, `a\n`) accurately across all `0..=displayed_len`.
+        let hb_font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+
+        let make_scene = |text: &str, align: u32| {
+            let mut scene = Scene::with_size(200.0, 200.0);
+            scene.set_default_font(hb_font.clone());
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_TEXT, Some(ROOT), None)
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_SIZING, 2) // Fixed
+                .set_number(ObjectRef::Id(1), PROP_TEXT_WIDTH, 200.0)
+                .set_number(ObjectRef::Id(1), PROP_TEXT_HEIGHT, 200.0)
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_ALIGN, align)
+                .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+                .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+                .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+                .create(5, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+                .set_id(ObjectRef::Id(5), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+                .set_text(ObjectRef::Id(5), PROP_TEXT_RUN_TEXT, text);
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+            let text_id = TextId(scene.tree.payload(scene.resolve_ref(ObjectRef::Id(1)).unwrap()));
+            scene.texts.set_solved_size(text_id, 200.0, 200.0);
+            scene
+        };
+
+        // 1. `"a\nb"` (len 3): 0 -> before a (line 0), 1 -> after a (line 0),
+        //    2 -> before b (line 1), 3 -> after b (line 1).
+        {
+            let mut s = make_scene("a\nb", 0);
+            let t = ObjectRef::Id(1);
+            assert_eq!(s.text_reveal_displayed_len(t), Some(3));
+            let c: Vec<Aabb> = (0..=3)
+                .map(|k| s.text_reveal_caret_bounds(t, k).unwrap())
+                .collect();
+            assert!((c[0].min_x - 0.0).abs() < 0.5, "c0: {:?}", c[0]);
+            assert!(c[1].min_x > c[0].min_x + 4.0, "c1 must advance past 'a': {c:?}");
+            assert!((c[1].min_y - c[0].min_y).abs() < 0.5, "c1 must stay on line 0: {c:?}");
+            assert!(
+                c[2].min_y > c[1].min_y + 10.0,
+                "c2 (after '\\n') must move down to line 1: {c:?}"
+            );
+            assert!(
+                (c[2].min_x - 0.0).abs() < 0.5,
+                "c2 must be at leading edge of line 1: {c:?}"
+            );
+            assert!((c[3].min_y - c[2].min_y).abs() < 0.5, "c3 must stay on line 1: {c:?}");
+            assert!(c[3].min_x > c[2].min_x + 4.0, "c3 must advance past 'b': {c:?}");
+        }
+
+        // 2. `"\nabc"` (len 4): 0 -> empty line 0, 1 -> leading edge of line 1 (before 'a'),
+        //    2..4 -> after a, b, c on line 1. Also verify center alignment on empty line 0!
+        for (align, expected_empty_x) in [(0u32, 0.0f32), (2u32, 100.0f32), (1u32, 200.0f32)] {
+            let mut s = make_scene("\nabc", align);
+            let t = ObjectRef::Id(1);
+            assert_eq!(s.text_reveal_displayed_len(t), Some(4));
+            let c: Vec<Aabb> = (0..=4)
+                .map(|k| s.text_reveal_caret_bounds(t, k).unwrap())
+                .collect();
+            assert!(
+                (c[0].min_x - expected_empty_x).abs() < 0.5,
+                "align={align}: c0 on empty line 0 should be at x={expected_empty_x}: {:?}",
+                c[0]
+            );
+            assert!(
+                c[1].min_y > c[0].min_y + 10.0,
+                "align={align}: c0 must sit on empty line 0 ABOVE line 1 (c1): {c:?}"
+            );
+            assert!((c[2].min_y - c[1].min_y).abs() < 0.5);
+            assert!(c[2].min_x > c[1].min_x + 4.0);
+            assert!(c[3].min_x > c[2].min_x + 4.0);
+            assert!(c[4].min_x > c[3].min_x + 4.0);
+        }
+
+        // 3. `"a\n\nb"` (len 4): 0 -> before a (line 0), 1 -> after a (line 0),
+        //    2 -> empty middle line 1, 3 -> before b (line 2), 4 -> after b (line 2).
+        {
+            let mut s = make_scene("a\n\nb", 0);
+            let t = ObjectRef::Id(1);
+            assert_eq!(s.text_reveal_displayed_len(t), Some(4));
+            let c: Vec<Aabb> = (0..=4)
+                .map(|k| s.text_reveal_caret_bounds(t, k).unwrap())
+                .collect();
+            assert!((c[1].min_y - c[0].min_y).abs() < 0.5);
+            assert!(c[1].min_x > c[0].min_x + 4.0);
+            assert!(
+                c[2].min_y > c[1].min_y + 10.0,
+                "c2 must sit on empty middle line 1: {c:?}"
+            );
+            assert!((c[2].min_x - 0.0).abs() < 0.5);
+            assert!(
+                c[3].min_y > c[2].min_y + 10.0,
+                "c3 must move down from empty line 1 to line 2: {c:?}"
+            );
+            assert!((c[3].min_x - 0.0).abs() < 0.5);
+            assert!((c[4].min_y - c[3].min_y).abs() < 0.5);
+            assert!(c[4].min_x > c[3].min_x + 4.0);
+        }
+
+        // 4. `"a\n"` (len 2): 0 -> before a (line 0), 1 -> after a (line 0),
+        //    2 -> remains valid (monotonic, no panic or jump backward to 0,0).
+        {
+            let mut s = make_scene("a\n", 0);
+            let t = ObjectRef::Id(1);
+            assert_eq!(s.text_reveal_displayed_len(t), Some(2));
+            let c: Vec<Aabb> = (0..=2)
+                .map(|k| s.text_reveal_caret_bounds(t, k).unwrap())
+                .collect();
+            assert!((c[0].min_x - 0.0).abs() < 0.5);
+            assert!(c[1].min_x > c[0].min_x + 4.0);
+            assert!((c[1].min_y - c[0].min_y).abs() < 0.5);
+            // Trailing newline with no second line keeps caret inside text bounds
+            // without jumping backward to x=0 on line 0.
+            assert!(
+                c[2].min_y > c[1].min_y + 10.0
+                    || ((c[2].min_y - c[1].min_y).abs() < 0.5 && c[2].min_x >= c[1].min_x - 0.5),
+                "c2 for trailing newline must not regress: {c:?}"
+            );
+        }
+
+        // 5. `"a\r\nb"` (len 4): 0 -> before a, 1 -> after a, 2 -> after \r (still line 0),
+        //    3 -> after \r\n (before b on line 1), 4 -> after b on line 1.
+        {
+            let mut s = make_scene("a\r\nb", 0);
+            let t = ObjectRef::Id(1);
+            assert_eq!(s.text_reveal_displayed_len(t), Some(4));
+            let c: Vec<Aabb> = (0..=4)
+                .map(|k| s.text_reveal_caret_bounds(t, k).unwrap())
+                .collect();
+            assert!((c[1].min_y - c[0].min_y).abs() < 0.5);
+            assert!((c[2].min_y - c[1].min_y).abs() < 0.5);
+            assert!(c[3].min_y > c[2].min_y + 10.0, "CRLF c3 must advance to line 1: {c:?}");
+            assert!((c[3].min_x - 0.0).abs() < 0.5);
+            assert!((c[4].min_y - c[3].min_y).abs() < 0.5);
+            assert!(c[4].min_x > c[3].min_x + 4.0);
         }
     }
 }

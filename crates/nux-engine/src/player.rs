@@ -1925,18 +1925,21 @@ impl EnginePlayer {
     }
 
     /// Displayed Unicode scalar length of `target` (post CSS `text-transform` /
-    /// `white-space`).
+    /// `white-space`), syncing any late fonts registered on the owning `EngineFile`.
     pub fn text_reveal_displayed_len(&mut self, target: ObjectRef) -> Option<usize> {
+        self.sync_assets();
         self.scene.text_reveal_displayed_len(target)
     }
 
     /// Board-local caret rectangle immediately after the last revealed cluster for
-    /// `visible_chars` displayed Unicode scalars on `target`.
+    /// `visible_chars` displayed Unicode scalars on `target`, syncing any late fonts
+    /// registered on the owning `EngineFile`.
     pub fn text_reveal_caret_bounds(
         &mut self,
         target: ObjectRef,
         visible_chars: usize,
     ) -> Option<Aabb> {
+        self.sync_assets();
         self.scene.text_reveal_caret_bounds(target, visible_chars)
     }
 
@@ -3773,6 +3776,63 @@ end
             !s_up.script_events.iter().any(|ev| ev.name == "change"),
             "mismatched payload kind for declared slot must be rejected: {:?}",
             s_up.script_events
+        );
+    }
+
+    #[test]
+    fn page_player_text_reveal_syncs_late_default_font_before_step_or_draw() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT,
+            TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+
+        // Round-4 Finding P2 #5: Registering a default font on `EngineFile` AFTER
+        // `PagePlayer` instantiation must be synced by `text_reveal_displayed_len`
+        // and `text_reveal_caret_bounds` even before any `step` or `draw`.
+        let mut file = EngineFile::new_empty(200.0, 100.0).expect("empty file");
+        let mut player = file.instantiate(0).expect("instantiate player");
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_TEXT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+            .create(5, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(5), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(5), PROP_TEXT_RUN_TEXT, "Hello");
+        player.apply_command_buffer(&b.finish()).expect("apply text");
+        // Also run a step BEFORE the font arrives so layout settles at 0x0 with no font.
+        player.step(&EngineStepInput::default()).expect("pre-font step");
+
+        // Now register the default font on `EngineFile` late — WITHOUT calling `step` or `draw`!
+        let hb_font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+        file.set_default_font(hb_font);
+
+        let text_ref = ObjectRef::Id(1);
+        assert_eq!(
+            player.text_reveal_displayed_len(text_ref),
+            Some(5),
+            "late default font must sync on text_reveal_displayed_len"
+        );
+        let c0 = player
+            .text_reveal_caret_bounds(text_ref, 0)
+            .expect("caret at 0");
+        let c5 = player
+            .text_reveal_caret_bounds(text_ref, 5)
+            .expect("caret at 5");
+        assert!(
+            c5.min_x > c0.min_x + 20.0,
+            "late default font must sync & shape for text_reveal_caret_bounds before draw/step: c0={c0:?} c5={c5:?}"
+        );
+        assert!(
+            (c5.min_y - c0.min_y).abs() < 0.5,
+            "late font sync must re-solve layout so 'Hello' stays single-line: c0={c0:?} c5={c5:?}"
         );
     }
 }

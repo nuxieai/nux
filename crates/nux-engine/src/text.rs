@@ -1051,25 +1051,28 @@ impl TextTable {
 
         let entry = self.text(id)?;
         let use_before = entry.reveal_before_text.is_some();
-        let (active_paragraphs, active_lines, active_glyph_lookup, active_bounds) = if use_before {
-            if let Some(before) = entry.reveal_before_shaped.as_ref() {
-                (
-                    before.paragraphs.as_slice(),
-                    before.lines.as_slice(),
-                    &before.glyph_lookup,
-                    before.bounds,
-                )
+        let (active_codepoints, active_paragraphs, active_lines, active_glyph_lookup, active_bounds) =
+            if use_before {
+                if let Some(before) = entry.reveal_before_shaped.as_ref() {
+                    (
+                        before.codepoints.as_slice(),
+                        before.paragraphs.as_slice(),
+                        before.lines.as_slice(),
+                        &before.glyph_lookup,
+                        before.bounds,
+                    )
+                } else {
+                    (&[][..], &[][..], &[][..], &entry.glyph_lookup, Aabb::default())
+                }
             } else {
-                (&[][..], &[][..], &entry.glyph_lookup, Aabb::default())
-            }
-        } else {
-            (
-                entry.paragraphs.as_slice(),
-                entry.lines.as_slice(),
-                &entry.glyph_lookup,
-                entry.bounds,
-            )
-        };
+                (
+                    entry.codepoints.as_slice(),
+                    entry.paragraphs.as_slice(),
+                    entry.lines.as_slice(),
+                    &entry.glyph_lookup,
+                    entry.bounds,
+                )
+            };
         let align_width = if wrap_width >= 0.0 {
             wrap_width
         } else {
@@ -1096,13 +1099,12 @@ impl TextTable {
             TextOverflow::Hidden | TextOverflow::Clipped | TextOverflow::Ellipsis
         ) && box_height > 0.0;
 
+        let clamped_visible = visible_chars.min(active_codepoints.len());
         let cutoff = scalar_limit_to_shaped_glyph_cutoff(entry, visible_chars);
         let mut y = y_offset;
         let mut ellipsis_run = GlyphRun::new(0);
         let want_ellipsis = entry.overflow == TextOverflow::Ellipsis && wrap_width >= 0.0;
-        let mut first_line_start: Option<Aabb> = None;
-        let mut first_logical_leading: Option<(usize, Aabb)> = None;
-        let mut best: Option<(usize, Aabb)> = None;
+        let mut caret: Option<Aabb> = None;
         let mut total_line_idx: usize = 0;
 
         'para_loop: for (pidx, paragraph) in active_paragraphs.iter().enumerate() {
@@ -1135,9 +1137,10 @@ impl TextTable {
                 let mut x = ordered.start_x();
                 let line_top = y + line.top;
                 let line_bottom = y + line.bottom;
-                if first_line_start.is_none() {
-                    first_line_start = Some(Aabb::new(x, line_top, x + 1.5, line_bottom));
-                }
+                let line_empty_rect = Aabb::new(x, line_top, x + 1.5, line_bottom);
+                let mut line_min_cp: Option<usize> = None;
+                let mut line_first_leading: Option<(usize, Aabb)> = None;
+                let mut line_best_revealed: Option<(usize, Aabb)> = None;
                 let mut itr = ordered.begin();
                 let end = ordered.end();
                 while itr != end {
@@ -1150,6 +1153,10 @@ impl TextTable {
                     } else {
                         run.text_indices.get(gi).copied()
                     };
+                    if let Some(cp) = cp_opt {
+                        let cp_usize = cp as usize;
+                        line_min_cp = Some(line_min_cp.map_or(cp_usize, |prev| prev.min(cp_usize)));
+                    }
                     if let Some(cluster_end) = glyph_cluster_end_index(active_glyph_lookup, cp_opt) {
                         let leading_x = if run.dir() == TextDirection::Ltr {
                             x
@@ -1157,10 +1164,10 @@ impl TextTable {
                             x + adv
                         };
                         let leading_rect = Aabb::new(leading_x, line_top, leading_x + 1.5, line_bottom);
-                        match first_logical_leading {
-                            None => first_logical_leading = Some((cluster_end, leading_rect)),
+                        match line_first_leading {
+                            None => line_first_leading = Some((cluster_end, leading_rect)),
                             Some((prev_cluster, _)) if cluster_end < prev_cluster => {
-                                first_logical_leading = Some((cluster_end, leading_rect));
+                                line_first_leading = Some((cluster_end, leading_rect));
                             }
                             Some((prev_cluster, prev_rect)) if cluster_end == prev_cluster => {
                                 let chosen_x = if run.dir() == TextDirection::Ltr {
@@ -1168,7 +1175,7 @@ impl TextTable {
                                 } else {
                                     leading_x.max(prev_rect.min_x)
                                 };
-                                first_logical_leading = Some((
+                                line_first_leading = Some((
                                     cluster_end,
                                     Aabb::new(chosen_x, line_top, chosen_x + 1.5, line_bottom),
                                 ));
@@ -1182,10 +1189,10 @@ impl TextTable {
                                 x
                             };
                             let rect = Aabb::new(edge_x, line_top, edge_x + 1.5, line_bottom);
-                            match best {
-                                None => best = Some((cluster_end, rect)),
+                            match line_best_revealed {
+                                None => line_best_revealed = Some((cluster_end, rect)),
                                 Some((prev_cluster, _)) if cluster_end > prev_cluster => {
-                                    best = Some((cluster_end, rect));
+                                    line_best_revealed = Some((cluster_end, rect));
                                 }
                                 Some((prev_cluster, prev_rect)) if cluster_end == prev_cluster => {
                                     let chosen_x = if run.dir() == TextDirection::Ltr {
@@ -1193,7 +1200,7 @@ impl TextTable {
                                     } else {
                                         edge_x.min(prev_rect.min_x)
                                     };
-                                    best = Some((
+                                    line_best_revealed = Some((
                                         cluster_end,
                                         Aabb::new(chosen_x, line_top, chosen_x + 1.5, line_bottom),
                                     ));
@@ -1205,6 +1212,41 @@ impl TextTable {
                     x += adv;
                     itr.advance();
                 }
+
+                let line_start_cp = line_min_cp
+                    .or_else(|| ordered.empty_line_code_point_index().map(|c| c as usize))
+                    .or_else(|| {
+                        paragraph
+                            .runs
+                            .get(line.start_run_index as usize)
+                            .and_then(|r| {
+                                r.text_indices
+                                    .get(line.start_glyph_index as usize)
+                                    .or_else(|| r.text_indices.first())
+                            })
+                            .map(|&c| c as usize)
+                    });
+                let line_leading_rect = line_first_leading
+                    .map(|(_, rect)| rect)
+                    .unwrap_or(line_empty_rect);
+                let is_hard_line_start = total_line_idx == 0
+                    || lidx == 0
+                    || line_start_cp
+                        .and_then(|s| s.checked_sub(1))
+                        .and_then(|prev| active_codepoints.get(prev))
+                        .is_some_and(|&cp| {
+                            matches!(cp, 0x0A | 0x0B | 0x0C | 0x0D | 0x85 | 0x2028 | 0x2029)
+                        });
+                if total_line_idx == 0
+                    || (is_hard_line_start
+                        && line_start_cp.is_some_and(|start_cp| clamped_visible >= start_cp))
+                {
+                    caret = Some(line_leading_rect);
+                }
+                if let Some((_, rect)) = line_best_revealed {
+                    caret = Some(rect);
+                }
+
                 total_line_idx = total_line_idx.saturating_add(1);
                 if next_clips {
                     break 'para_loop;
@@ -1218,10 +1260,7 @@ impl TextTable {
             }
         }
 
-        best.map(|(_, rect)| rect)
-            .or_else(|| first_logical_leading.map(|(_, rect)| rect))
-            .or(first_line_start)
-            .or_else(|| {
+        caret.or_else(|| {
             let fallback_h = entry
                 .bounds
                 .height()
