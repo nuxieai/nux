@@ -226,7 +226,9 @@ def _rust_std_src_repo_impl(ctx):
 
     ctx.file(
         "probe/Cargo.toml",
-        """[package]
+        """[workspace]
+
+[package]
 name = "nux-std-probe"
 version = "0.0.0"
 edition = "2024"
