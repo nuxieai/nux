@@ -362,11 +362,20 @@ class AbiAndElfContractTests(unittest.TestCase):
             "_ZN17nux_luau_bytecode6encode17h0123456789abcdefE",
             "_ZN15nux_luau_common4hash17h0123456789abcdefE",
             "_ZN20nuxie_scene_compiler5lower17h0123456789abcdefE",
+            "_ZN14primer_web_dom12compile_plan17h0123456789abcdefE",
+            "_ZN17rive_compiler_svg7compile17h0123456789abcdefE",
+            "_ZN26scripted_resource_compiler5build17h0123456789abcdefE",
         ):
             with self.assertRaisesRegex(ContractError, "forbidden compiler crate symbols"):
                 validate_compiler_free(f"nux_player_create\n{compiler_sym}\n")
-        self.assertIn("nux-luau-common", android_runtime_contract.FORBIDDEN_COMPILER_PACKAGES)
-        self.assertIn("nuxie-scene-compiler", android_runtime_contract.FORBIDDEN_COMPILER_PACKAGES)
+        for pkg in (
+            "nux-luau-common",
+            "nuxie-scene-compiler",
+            "primer-web-dom",
+            "rive-compiler-svg",
+            "scripted-resource-compiler",
+        ):
+            self.assertIn(pkg, android_runtime_contract.FORBIDDEN_COMPILER_PACKAGES)
 
         with tempfile.TemporaryDirectory() as directory:
             clean = pathlib.Path(directory) / "clean.txt"
@@ -488,6 +497,33 @@ class AbiAndElfContractTests(unittest.TestCase):
             bytes(buf), verneed_off, 1, dynstr, [], "test.so"
         )
         self.assertEqual(parsed, {2: ("libc.so", "LIBC")})
+
+        # Unsupported x86_64 dynamic relocation types (R_X86_64_COPY=5, R_X86_64_TPOFF32=23) fail closed.
+        for bad_rtype in (5, 23):
+            rel_buf = bytearray(0x200)
+            rel_buf[:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<HH", rel_buf, 16, 3, 62)
+            struct.pack_into("<Q", rel_buf, 32, 64)
+            struct.pack_into("<HH", rel_buf, 54, 56, 1)
+            struct.pack_into("<IIQQQQQQ", rel_buf, 64, 1, 5, 0, 0, 0, 0x200, 0x200, 0x4000)
+            # Single Elf64_Rela at 0x100 with r_info = bad_rtype
+            struct.pack_into("<QQq", rel_buf, 0x100, 0, bad_rtype, 0)
+            with self.assertRaisesRegex(ValueError, "unsupported Android API 23 dynamic relocation type"):
+                android_elf_api23._validate_no_native_elf_tls(
+                    data=bytes(rel_buf),
+                    e_machine=62,
+                    sections=[],
+                    dt_rela=0x100,
+                    dt_relasz=24,
+                    dt_relaent=24,
+                    dt_rel=None,
+                    dt_relsz=None,
+                    dt_relent=None,
+                    dt_jmprel=None,
+                    dt_pltrelsz=None,
+                    dt_pltrel=None,
+                    label="test.so",
+                )
 
     def test_every_packaged_shared_library_is_alignment_qualified(self) -> None:
         aligned = (
@@ -944,6 +980,7 @@ class PipelineContractTests(unittest.TestCase):
             "android-api: 23",
             "arm64-v8a x86_64",
             "android-vulkan,scripting,android-authored-wgsl,machine",
+            "THIRD_PARTY_NOTICES.md",
             f"luau-bytecode-versions: {luau_min}..={luau_max}",
             "ABI4",
             "DT_NEEDED",

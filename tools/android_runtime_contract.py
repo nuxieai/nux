@@ -22,6 +22,7 @@ import zlib
 
 try:
     from .android_elf_api23 import (
+        FORBIDDEN_COMPILER_PACKAGES,
         find_compiler_symbols,
         inspect_elf_dynamic_binary,
     )
@@ -34,6 +35,7 @@ try:
     )
 except ImportError:
     from android_elf_api23 import (  # type: ignore[no-redef]
+        FORBIDDEN_COMPILER_PACKAGES,
         find_compiler_symbols,
         inspect_elf_dynamic_binary,
     )
@@ -83,18 +85,6 @@ ROOT_RESOLVED_FEATURES = [
     "scripting-luau",
 ]
 EMBEDDED_FEATURES = "android-vulkan,android-authored-wgsl,scripting,machine"
-FORBIDDEN_COMPILER_PACKAGES = frozenset({
-    "nux-luau-ast",
-    "nux-luau-bytecode",
-    "nux-luau-common",
-    "nux-luau-compiler",
-    "nux-machine-capi-compile",
-    "nux-machine-harness",
-    "nuxie-scene-compiler",
-    "primer-compile",
-    "primer-folder",
-    "rive-compiler-core",
-})
 TARGETS = ["aarch64-linux-android", "x86_64-linux-android"]
 ABIS = ["arm64-v8a", "x86_64"]
 ABI_TARGETS = {
@@ -1565,12 +1555,15 @@ def verify_artifact(
     committed_notices = (repo_root / "THIRD_PARTY_NOTICES.md").read_bytes()
     if contents["THIRD_PARTY_NOTICES.md"] != committed_notices:
         raise ContractError("packaged THIRD_PARTY_NOTICES.md differs byte-for-byte from its source")
-    package_names = {
+    target_package_names = {
         pkg["name"]
         for pkg in build_inputs.get("packages", [])
-        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str)
+        if isinstance(pkg, dict)
+        and isinstance(pkg.get("name"), str)
+        and isinstance(pkg.get("targets"), dict)
+        and any(target != "host" for target in pkg["targets"])
     }
-    forbidden_pkgs = sorted(package_names & FORBIDDEN_COMPILER_PACKAGES)
+    forbidden_pkgs = sorted(target_package_names & FORBIDDEN_COMPILER_PACKAGES)
     if forbidden_pkgs:
         raise ContractError(f"Android build inputs include forbidden compiler crates: {forbidden_pkgs}")
     records = file_records(contents)
