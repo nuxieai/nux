@@ -189,6 +189,24 @@
           }
         ]
       }
+    },
+    {
+      "label": ":mac: Nightly Apple C ABI size and distribution",
+      "if": "build.source == \"schedule\"",
+      "command": "set -euo pipefail\nsource tools/bazel/ci-cache.sh\ntools/bazel/install.sh\nunset CARGO_INCREMENTAL\nmake nux-capi-distribution-contract-test nux-capi-xcframeworks\n",
+      "agents": {
+        "queue": "nuxie-pr",
+        "nuxie-platform": "macos"
+      },
+      "timeout_in_minutes": 90,
+      "retry": {
+        "automatic": [
+          {
+            "exit_status": -1,
+            "limit": 1
+          }
+        ]
+      }
     }
   ]
 }

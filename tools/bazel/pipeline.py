@@ -58,6 +58,11 @@ def pipeline(environment=None):
             ]
             if step['label'] == ':linux: Android C ABI confidence':
                 step['artifact_paths'].append('target/nux-capi-android/NuxAndroid*')
+            if step['label'] == ':mac: Nightly Apple C ABI size and distribution':
+                step['artifact_paths'].extend([
+                    'target/nux-capi-apple/SIZE_REPORT.json',
+                    'target/nux-capi-apple/artifact-set.json',
+                ])
     return document
 
 
