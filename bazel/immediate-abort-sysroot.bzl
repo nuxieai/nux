@@ -113,84 +113,31 @@ def _immediate_abort_rust_stdlib_impl(ctx):
     src_marker = ctx.file.src_marker
     src_root = src_marker.dirname
 
-    extra_target_rustflags = []
+    args = ctx.actions.args()
+    args.add(ctx.file._builder.path)
+    args.add("--target-triple", target_triple)
+    args.add("--src-root", src_root)
+    args.add("--cargo", ctx.file.cargo.path)
+    args.add("--rustc", ctx.file.rustc.path)
+    args.add("--out-dir", out_dir)
+    for crate in ctx.attr.rlib_crates:
+        args.add("--expected-crate", crate)
+
     if target_triple == "aarch64-linux-android":
         # NDK clang compiles C/C++ deps (e.g. vk-mem) with -moutline-atomics on aarch64;
         # enable compiler_builtins' pure-Rust aarch64_outline_atomics so __aarch64_*
         # helpers are provided without llvm-project compiler-rt C sources.
-        extra_target_rustflags.append("-Ctarget-feature=+outline-atomics")
-
-    env = {
-        "RUSTC_BOOTSTRAP": "1",
-        "TARGET_TRIPLE": target_triple,
-        "OUT_DIR": out_dir,
-        "SRC_ROOT": src_root,
-        "CARGO_BIN": ctx.file.cargo.path,
-        "RUSTC_BIN": ctx.file.rustc.path,
-        "EXPECTED_CRATES": " ".join(ctx.attr.rlib_crates),
-        "EXTRA_TARGET_RUSTFLAGS": " ".join(extra_target_rustflags),
-    }
+        args.add("--extra-target-rustflag", "-Ctarget-feature=+outline-atomics")
 
     if target_triple.endswith("apple-ios") or target_triple.endswith("apple-ios-sim"):
         if ctx.fragments.apple.ios_minimum_os_flag:
-            env["IPHONEOS_DEPLOYMENT_TARGET"] = str(ctx.fragments.apple.ios_minimum_os_flag)
+            args.add("--ios-deployment-target", str(ctx.fragments.apple.ios_minimum_os_flag))
     elif target_triple.endswith("apple-darwin"):
         if ctx.fragments.apple.macos_minimum_os_flag:
-            env["MACOSX_DEPLOYMENT_TARGET"] = str(ctx.fragments.apple.macos_minimum_os_flag)
-
-    command = """set -euo pipefail
-unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
-ROOT="$PWD"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/nux-build-std.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
-
-export CARGO_HOME="$WORK/cargo-home"
-export HOME="$WORK/home"
-export CARGO_TARGET_DIR="$WORK/target"
-export RUSTC="$ROOT/$RUSTC_BIN"
-export __CARGO_TESTS_ONLY_SRC_ROOT="$ROOT/$SRC_ROOT/rust-src/library"
-mkdir -p "$CARGO_HOME" "$HOME" "$CARGO_TARGET_DIR"
-
-TARGET_ENV_KEY="$(printf '%s' "$TARGET_TRIPLE" | tr 'a-z-' 'A-Z_')"
-export "CARGO_TARGET_${TARGET_ENV_KEY}_RUSTFLAGS=-Copt-level=z -Cdebuginfo=0 -Cembed-bitcode=yes -Zunstable-options -Cpanic=immediate-abort ${EXTRA_TARGET_RUSTFLAGS} --remap-path-prefix=$ROOT=/nux-sysroot --remap-path-prefix=$WORK=/nux-sysroot-work"
-
-(
-    cd "$ROOT/$SRC_ROOT/probe"
-    "$ROOT/$CARGO_BIN" build \
-        --offline \
-        --release \
-        --target "$TARGET_TRIPLE" \
-        -Zbuild-std=std,panic_abort \
-        -Zbuild-std-features=optimize_for_size
-)
-
-DEPS_DIR="$CARGO_TARGET_DIR/$TARGET_TRIPLE/release/deps"
-mkdir -p "$ROOT/$OUT_DIR"
-
-ACTUAL=""
-for rlib in "$DEPS_DIR"/lib*.rlib; do
-    base="$(basename "$rlib")"
-    crate="${base#lib}"
-    crate="${crate%-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].rlib}"
-    if [ "$crate" = "nux_std_probe" ]; then
-        continue
-    fi
-    ACTUAL="$ACTUAL $crate"
-    cp "$rlib" "$ROOT/$OUT_DIR/lib${crate}.rlib"
-done
-
-ACTUAL_SORTED="$(printf '%s\n' $ACTUAL | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
-EXPECTED_SORTED="$(printf '%s\n' $EXPECTED_CRATES | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
-if [ "$ACTUAL_SORTED" != "$EXPECTED_SORTED" ]; then
-    echo "immediate-abort sysroot crate set mismatch for $TARGET_TRIPLE" >&2
-    echo "  expected: $EXPECTED_SORTED" >&2
-    echo "  actual:   $ACTUAL_SORTED" >&2
-    exit 1
-fi
-"""
+            args.add("--macos-deployment-target", str(ctx.fragments.apple.macos_minimum_os_flag))
 
     inputs = depset(
-        direct = [ctx.file.cargo, ctx.file.rustc, src_marker],
+        direct = [ctx.file._builder, ctx.file.cargo, ctx.file.rustc, src_marker],
         transitive = [
             ctx.attr.rust_std_src.files,
             ctx.attr.rustc_lib.files,
@@ -200,11 +147,11 @@ fi
         ],
     )
 
-    ctx.actions.run_shell(
+    ctx.actions.run(
+        executable = "python3",
+        arguments = [args],
         outputs = outputs,
         inputs = inputs,
-        command = command,
-        env = env,
         use_default_shell_env = True,
         mnemonic = "RustBuildStdImmediateAbort",
         progress_message = "Building immediate-abort Rust stdlib for {}".format(target_triple),
@@ -225,6 +172,10 @@ immediate_abort_rust_stdlib = rule(
         "rustc_lib": attr.label(cfg = "exec", mandatory = True),
         "host_std": attr.label(cfg = "exec", mandatory = True),
         "rust_lld": attr.label(cfg = "exec", mandatory = True),
+        "_builder": attr.label(
+            default = Label("//bazel/immediate-abort-sysroot:build_stdlib.py"),
+            allow_single_file = True,
+        ),
     },
 )
 
@@ -282,6 +233,17 @@ edition = "2024"
 
 [lib]
 path = "src/lib.rs"
+""",
+    )
+    ctx.file(
+        "probe/Cargo.lock",
+        """# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "nux-std-probe"
+version = "0.0.0"
 """,
     )
     ctx.file(
