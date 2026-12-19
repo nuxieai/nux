@@ -17,8 +17,8 @@ use nux_model3d::bake::{
     try_bake_model, view_space_depth,
 };
 use nux_model3d::{
-    AnimationPath, Filter as GlFilter, Model, PBR_SHADER_RSTB, Wrap as GlWrap, math as model_math,
-    pose,
+    AnimationPath, Filter as GlFilter, Model, Wrap as GlWrap, math as model_math,
+    pbr_shader_rstb, pose,
 };
 use nux_render_api::{
     BlendMode, Factory, ImageSampler, Mat2D as RenderMat2D, Model3dAddressMode, Model3dFilterMode,
@@ -1612,7 +1612,7 @@ impl Model3dTable {
 
         let pass_params = Model3dPassParams {
             asset_id: aid,
-            pbr_shader_rstb: PBR_SHADER_RSTB,
+            pbr_shader_rstb: pbr_shader_rstb(),
             primitives: &prim_views,
             images: &image_views,
             textures: &texture_views,

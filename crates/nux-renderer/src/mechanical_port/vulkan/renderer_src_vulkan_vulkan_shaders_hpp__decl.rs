@@ -20,11 +20,7 @@ enum ShaderData {
 }
 
 fn inflate_spirv_words(compressed: &[u8]) -> Result<Box<[u32]>, ShaderUnavailable> {
-    use std::io::Read as _;
-    let mut decoder = flate2::read::DeflateDecoder::new(compressed);
-    let mut bytes = Vec::new();
-    decoder
-        .read_to_end(&mut bytes)
+    let bytes = miniz_oxide::inflate::decompress_to_vec(compressed)
         .map_err(|_| ShaderUnavailable::UndefinedSourceSymbol)?;
     if bytes.len() % 4 != 0 {
         return Err(ShaderUnavailable::UndefinedSourceSymbol);

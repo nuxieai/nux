@@ -7,7 +7,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-build = false
+build = "build.rs"
 
 [lib]
 path = "lib.rs"
@@ -24,9 +24,13 @@ path = "lib.rs"
 [dependencies]
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
 "harfrust" = { "version" = "0.12" }
+"miniz_oxide" = { "version" = "0.8", "default-features" = false, "features" = ["with-alloc"] }
 "nux-binary" = { "path" = "../nux-binary" }
 "nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false }
 "sha2" = { "version" = "0.10" }
 
 [dev-dependencies]
 "nux-model3d" = { "path" = "../nux-model3d" }
+
+[build-dependencies]
+"flate2" = { "version" = "1" }

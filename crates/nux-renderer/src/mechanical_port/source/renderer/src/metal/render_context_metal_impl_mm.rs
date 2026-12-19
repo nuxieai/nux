@@ -31,10 +31,10 @@ pub struct MetallibBytes {
     pub count: usize,
 }
 
-macro_rules! metallib_owner {
+macro_rules! metallib_deflate_owner {
     ($name:ident, $file:literal) => {
         pub static $name: MetallibBytes = {
-            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $file));
+            const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $file, ".deflate"));
             MetallibBytes {
                 bytes: BYTES,
                 count: BYTES.len(),
@@ -44,63 +44,53 @@ macro_rules! metallib_owner {
 }
 
 #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
-metallib_owner!(RIVE_PLS_IOS_METALLIB, "rive_pls_ios.metallib");
+metallib_deflate_owner!(RIVE_PLS_IOS_METALLIB_DEFLATE, "rive_pls_ios.metallib");
 #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
-pub static rive_pls_ios_metallib: &[u8] = RIVE_PLS_IOS_METALLIB.bytes;
-#[cfg(all(target_os = "ios", not(target_abi = "sim")))]
-pub static rive_pls_ios_metallib_len: usize = RIVE_PLS_IOS_METALLIB.count;
+pub static rive_pls_ios_metallib_deflate: &[u8] = RIVE_PLS_IOS_METALLIB_DEFLATE.bytes;
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
-metallib_owner!(
-    RIVE_PLS_IOS_SIMULATOR_METALLIB,
+metallib_deflate_owner!(
+    RIVE_PLS_IOS_SIMULATOR_METALLIB_DEFLATE,
     "rive_pls_ios_simulator.metallib"
 );
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
-pub static rive_pls_ios_simulator_metallib: &[u8] = RIVE_PLS_IOS_SIMULATOR_METALLIB.bytes;
-#[cfg(all(target_os = "ios", target_abi = "sim"))]
-pub static rive_pls_ios_simulator_metallib_len: usize = RIVE_PLS_IOS_SIMULATOR_METALLIB.count;
+pub static rive_pls_ios_simulator_metallib_deflate: &[u8] =
+    RIVE_PLS_IOS_SIMULATOR_METALLIB_DEFLATE.bytes;
 #[cfg(all(target_os = "visionos", not(target_abi = "sim")))]
-metallib_owner!(RIVE_RENDERER_XROS_METALLIB, "rive_renderer_xros.metallib");
+metallib_deflate_owner!(
+    RIVE_RENDERER_XROS_METALLIB_DEFLATE,
+    "rive_renderer_xros.metallib"
+);
 #[cfg(all(target_os = "visionos", not(target_abi = "sim")))]
-pub static rive_renderer_xros_metallib: &[u8] = RIVE_RENDERER_XROS_METALLIB.bytes;
-#[cfg(all(target_os = "visionos", not(target_abi = "sim")))]
-pub static rive_renderer_xros_metallib_len: usize = RIVE_RENDERER_XROS_METALLIB.count;
+pub static rive_renderer_xros_metallib_deflate: &[u8] =
+    RIVE_RENDERER_XROS_METALLIB_DEFLATE.bytes;
 #[cfg(all(target_os = "visionos", target_abi = "sim"))]
-metallib_owner!(
-    RIVE_RENDERER_XROS_SIMULATOR_METALLIB,
+metallib_deflate_owner!(
+    RIVE_RENDERER_XROS_SIMULATOR_METALLIB_DEFLATE,
     "rive_renderer_xros_simulator.metallib"
 );
 #[cfg(all(target_os = "visionos", target_abi = "sim"))]
-pub static rive_renderer_xros_simulator_metallib: &[u8] =
-    RIVE_RENDERER_XROS_SIMULATOR_METALLIB.bytes;
-#[cfg(all(target_os = "visionos", target_abi = "sim"))]
-pub static rive_renderer_xros_simulator_metallib_len: usize =
-    RIVE_RENDERER_XROS_SIMULATOR_METALLIB.count;
+pub static rive_renderer_xros_simulator_metallib_deflate: &[u8] =
+    RIVE_RENDERER_XROS_SIMULATOR_METALLIB_DEFLATE.bytes;
 #[cfg(all(target_os = "tvos", not(target_abi = "sim")))]
-metallib_owner!(
-    RIVE_RENDERER_APPLETVOS_METALLIB,
+metallib_deflate_owner!(
+    RIVE_RENDERER_APPLETVOS_METALLIB_DEFLATE,
     "rive_renderer_appletvos.metallib"
 );
 #[cfg(all(target_os = "tvos", not(target_abi = "sim")))]
-pub static rive_renderer_appletvos_metallib: &[u8] = RIVE_RENDERER_APPLETVOS_METALLIB.bytes;
-#[cfg(all(target_os = "tvos", not(target_abi = "sim")))]
-pub static rive_renderer_appletvos_metallib_len: usize = RIVE_RENDERER_APPLETVOS_METALLIB.count;
+pub static rive_renderer_appletvos_metallib_deflate: &[u8] =
+    RIVE_RENDERER_APPLETVOS_METALLIB_DEFLATE.bytes;
 #[cfg(all(target_os = "tvos", target_abi = "sim"))]
-metallib_owner!(
-    RIVE_RENDERER_APPLETVSIMULATOR_METALLIB,
+metallib_deflate_owner!(
+    RIVE_RENDERER_APPLETVSIMULATOR_METALLIB_DEFLATE,
     "rive_renderer_appletvsimulator.metallib"
 );
 #[cfg(all(target_os = "tvos", target_abi = "sim"))]
-pub static rive_renderer_appletvsimulator_metallib: &[u8] =
-    RIVE_RENDERER_APPLETVSIMULATOR_METALLIB.bytes;
-#[cfg(all(target_os = "tvos", target_abi = "sim"))]
-pub static rive_renderer_appletvsimulator_metallib_len: usize =
-    RIVE_RENDERER_APPLETVSIMULATOR_METALLIB.count;
+pub static rive_renderer_appletvsimulator_metallib_deflate: &[u8] =
+    RIVE_RENDERER_APPLETVSIMULATOR_METALLIB_DEFLATE.bytes;
 #[cfg(target_os = "macos")]
-metallib_owner!(RIVE_PLS_MACOSX_METALLIB, "rive_pls_macosx.metallib");
+metallib_deflate_owner!(RIVE_PLS_MACOSX_METALLIB_DEFLATE, "rive_pls_macosx.metallib");
 #[cfg(target_os = "macos")]
-pub static rive_pls_macosx_metallib: &[u8] = RIVE_PLS_MACOSX_METALLIB.bytes;
-#[cfg(target_os = "macos")]
-pub static rive_pls_macosx_metallib_len: usize = RIVE_PLS_MACOSX_METALLIB.count;
+pub static rive_pls_macosx_metallib_deflate: &[u8] = RIVE_PLS_MACOSX_METALLIB_DEFLATE.bytes;
 
 pub use crate::mechanical_port::source::include::rive::shapes::paint::image_sampler_hpp::{
     ImageFilter, ImageWrap,
@@ -3848,21 +3838,27 @@ pub mod source_execution {
 
     #[cfg(target_vendor = "apple")]
     pub(super) fn canonical_metallib() -> Arc<[u8]> {
-        #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
-        let bytes = super::rive_pls_ios_metallib;
-        #[cfg(all(target_os = "ios", target_abi = "sim"))]
-        let bytes = super::rive_pls_ios_simulator_metallib;
-        #[cfg(all(target_os = "visionos", not(target_abi = "sim")))]
-        let bytes = super::rive_renderer_xros_metallib;
-        #[cfg(all(target_os = "visionos", target_abi = "sim"))]
-        let bytes = super::rive_renderer_xros_simulator_metallib;
-        #[cfg(all(target_os = "tvos", not(target_abi = "sim")))]
-        let bytes = super::rive_renderer_appletvos_metallib;
-        #[cfg(all(target_os = "tvos", target_abi = "sim"))]
-        let bytes = super::rive_renderer_appletvsimulator_metallib;
-        #[cfg(target_os = "macos")]
-        let bytes = super::rive_pls_macosx_metallib;
-        Arc::from(bytes)
+        static INFLATED: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
+        Arc::clone(INFLATED.get_or_init(|| {
+            #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+            let compressed = super::rive_pls_ios_metallib_deflate;
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            let compressed = super::rive_pls_ios_simulator_metallib_deflate;
+            #[cfg(all(target_os = "visionos", not(target_abi = "sim")))]
+            let compressed = super::rive_renderer_xros_metallib_deflate;
+            #[cfg(all(target_os = "visionos", target_abi = "sim"))]
+            let compressed = super::rive_renderer_xros_simulator_metallib_deflate;
+            #[cfg(all(target_os = "tvos", not(target_abi = "sim")))]
+            let compressed = super::rive_renderer_appletvos_metallib_deflate;
+            #[cfg(all(target_os = "tvos", target_abi = "sim"))]
+            let compressed = super::rive_renderer_appletvsimulator_metallib_deflate;
+            #[cfg(target_os = "macos")]
+            let compressed = super::rive_pls_macosx_metallib_deflate;
+            match miniz_oxide::inflate::decompress_to_vec(compressed) {
+                Ok(bytes) => Arc::from(bytes),
+                Err(_) => Arc::from(&[][..]),
+            }
+        }))
     }
 
     #[cfg(not(target_vendor = "apple"))]

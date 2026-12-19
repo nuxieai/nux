@@ -1,5 +1,5 @@
 {
-  "checksum": "95102ec2ac67008a7ebee307f8ad9d9509749e6a0170d458f3f9f90cff3b59d6",
+  "checksum": "9b468be3a1e799616c6eb64c26e97d95cb5426c62863fa13a8f9e76d107e3916",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5442,8 +5442,20 @@
       "version": "0.14.0"
     },
     "nux-model3d 0.14.0": {
+      "build_script_attrs": {
+        "deps": [
+          {
+            "id": "flate2 1.1.9",
+            "target": "flate2"
+          }
+        ]
+      },
       "common_attrs": {
         "deps": [
+          {
+            "id": "miniz_oxide 0.8.9",
+            "target": "miniz_oxide"
+          },
           {
             "id": "serde 1.0.228",
             "target": "serde"
@@ -5453,7 +5465,10 @@
             "target": "serde_json"
           }
         ],
-        "edition": "2024"
+        "edition": "2024",
+        "extra_deps": [
+          ":build_script_build"
+        ]
       },
       "library_target_name": "nux_model3d",
       "name": "nux-model3d",
@@ -5463,6 +5478,12 @@
           "Library": {
             "crate_name": "nux_model3d",
             "crate_root": "lib.rs"
+          }
+        },
+        {
+          "BuildScript": {
+            "crate_name": "build_script_build",
+            "crate_root": "build.rs"
           }
         }
       ],
@@ -5636,6 +5657,14 @@
       "version": "0.14.0"
     },
     "nux-render-api 0.14.0": {
+      "build_script_attrs": {
+        "deps": [
+          {
+            "id": "flate2 1.1.9",
+            "target": "flate2"
+          }
+        ]
+      },
       "common_attrs": {
         "crate_features": [
           "default",
@@ -5651,11 +5680,18 @@
             "target": "harfrust"
           },
           {
+            "id": "miniz_oxide 0.8.9",
+            "target": "miniz_oxide"
+          },
+          {
             "id": "sha2 0.10.9",
             "target": "sha2"
           }
         ],
-        "edition": "2024"
+        "edition": "2024",
+        "extra_deps": [
+          ":build_script_build"
+        ]
       },
       "library_target_name": "nux_render_api",
       "name": "nux-render-api",
@@ -5665,6 +5701,12 @@
           "Library": {
             "crate_name": "nux_render_api",
             "crate_root": "lib.rs"
+          }
+        },
+        {
+          "BuildScript": {
+            "crate_name": "build_script_build",
+            "crate_root": "build.rs"
           }
         }
       ],
@@ -5721,12 +5763,12 @@
               "target": "bytemuck"
             },
             {
-              "id": "flate2 1.1.9",
-              "target": "flate2"
-            },
-            {
               "id": "libc 0.2.186",
               "target": "libc"
+            },
+            {
+              "id": "miniz_oxide 0.8.9",
+              "target": "miniz_oxide"
             },
             {
               "id": "png 0.18.1",
@@ -11559,6 +11601,7 @@
     "js-sys 0.3.103",
     "libc 0.2.186",
     "libm 0.2.16",
+    "miniz_oxide 0.8.9",
     "moxcms 0.8.1",
     "naga 29.0.3",
     "objc2 0.6.4",
