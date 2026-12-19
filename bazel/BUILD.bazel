@@ -2,7 +2,7 @@ load("@bazel_skylib//lib:selects.bzl", "selects")
 load(":provenance-env.bzl", "provenance_env")
 
 package(default_visibility = ["//visibility:public"])
-exports_files(["rules-rust-cache-inputs.patch", "rules-rust-remote-copy.patch", "source-path.bzl", "script-signature-build.bzl", "wasm-c-tools.bzl", "wasm-c-tools.BUILD.bazel", "shader-sources.bzl", "shader-source-manifest.json", "shader-tools.bzl"])
+exports_files(["immediate-abort-sysroot.bzl", "rules-rust-cache-inputs.patch", "rules-rust-remote-copy.patch", "source-path.bzl", "script-signature-build.bzl", "wasm-c-tools.bzl", "wasm-c-tools.BUILD.bazel", "shader-sources.bzl", "shader-source-manifest.json", "shader-tools.bzl"])
 provenance_env(name = "provenance_env")
 
 genrule(

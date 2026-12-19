@@ -200,6 +200,38 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "input is missing"):
             self.evidence()
 
+    def test_selected_immediate_abort_toolchain_resolves_host_compiler_and_hashes_custom_stdlib(self):
+        compiler = self.write("downloaded/rules_rust++rust+rust_macos_aarch64__aarch64-apple-darwin__stable_tools/bin/rustc", "selected compiler")
+        self.write("downloaded/rules_rust++rust+rust_macos_aarch64__aarch64-apple-darwin__stable_tools/lib/librustc_driver.dylib", "driver")
+        rlib_rel = f"bazel-out/darwin_arm64-opt/bin/external/+immediate_abort_sysroot+nux_immediate_abort_macos_aarch64/lib/rustlib/{TARGET}/lib/libstd.rlib"
+        rlib_path = self.write(rlib_rel, "immediate-abort-std")
+        def fake_run(command, *args, **kwargs):
+            if command == "aquery":
+                return (
+                    '{"actions":[{"arguments":["wrapper","--",'
+                    f'"bazel-out/darwin_arm64-opt/bin/external/+immediate_abort_sysroot+nux_immediate_abort_macos_aarch64/rust_toolchain_{TARGET}/bin/rustc"'
+                    ']}]}'
+                )
+            if command == "cquery" and args and args[0].endswith("//:rustc"):
+                return "external/rules_rust++rust+rust_macos_aarch64__aarch64-apple-darwin__stable_tools/bin/rustc\n"
+            if command == "build":
+                return ""
+            if command == "cquery" and args and args[0] == f"@nux_immediate_abort_macos_aarch64//:rust_std-{TARGET}":
+                return f"{rlib_rel}\n"
+            raise AssertionError(f"unexpected Bazel call: {command} {args}")
+
+        self.runtime.run = fake_run
+        with patch.object(BazelRuntime, "options", return_value=[]), patch(
+            "tools.bazel_runtime_build.subprocess.check_output", return_value="rustc 1.94.1 selected\n"
+        ):
+            repository, selected, _ = BazelRuntime.toolchain(self.runtime, LABEL, TARGET)
+            first_digest = BazelRuntime.rust_stdlib_digest(self.runtime, repository, TARGET)
+            rlib_path.write_text("immediate-abort-std-changed")
+            second_digest = BazelRuntime.rust_stdlib_digest(self.runtime, repository, TARGET)
+        self.assertEqual(repository, compiler.parent.parent)
+        self.assertEqual(selected, compiler)
+        self.assertNotEqual(first_digest, second_digest)
+
     def test_selected_toolchain_is_available_before_execroot_links_are_created(self):
         compiler = self.write("downloaded/selected_toolchain/bin/rustc", "selected compiler")
         self.runtime.run = lambda *args: '{"actions":[{"arguments":["wrapper","--","external/selected_toolchain/rust_toolchain/bin/rustc"]}]}'
@@ -230,8 +262,10 @@ class AndroidConfigurationTests(unittest.TestCase):
             with patch.dict("os.environ", {"ANDROID_HOME": str(sdk)}, clear=True):
                 options = BazelRuntime.options(TARGET)
             self.assertIn(f"--repo_env=ANDROID_NDK_HOME={ndk}", options)
+            self.assertIn("--//bazel/immediate-abort-sysroot:enabled=true", options)
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=z", options)
-            self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort", options)
+            self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Zunstable-options", options)
+            self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=immediate-abort", options)
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cdebuginfo=0", options)
             self.assertIn(f"--action_env=BINDGEN_EXTRA_CLANG_ARGS=--target={TARGET}23 "
                           f"--sysroot={prebuilt}/sysroot -I{prebuilt}/sysroot/usr/include/{TARGET}", options)

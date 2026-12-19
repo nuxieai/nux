@@ -43,7 +43,30 @@ rust.toolchain(
         "wasm32-unknown-unknown",
     ],
 )
-use_repo(rust, "rust_toolchains")
+use_repo(
+    rust,
+    "rust_toolchains",
+    "rust_macos_aarch64__aarch64-apple-darwin__stable_tools",
+    "rust_macos_x86_64__x86_64-apple-darwin__stable_tools",
+    "rust_linux_x86_64__x86_64-unknown-linux-gnu__stable_tools",
+    "rust_linux_aarch64__aarch64-unknown-linux-gnu__stable_tools",
+)
+
+immediate_abort = use_extension("//bazel:immediate-abort-sysroot.bzl", "immediate_abort_sysroot")
+use_repo(
+    immediate_abort,
+    "nux_rust_std_src",
+    "nux_immediate_abort_macos_aarch64",
+    "nux_immediate_abort_macos_x86_64",
+    "nux_immediate_abort_linux_x86_64",
+    "nux_immediate_abort_linux_aarch64",
+)
+register_toolchains(
+    "@nux_immediate_abort_macos_aarch64//:all",
+    "@nux_immediate_abort_macos_x86_64//:all",
+    "@nux_immediate_abort_linux_x86_64//:all",
+    "@nux_immediate_abort_linux_aarch64//:all",
+)
 register_toolchains("@rust_toolchains//:all")
 
 ndk = use_extension("@rules_android_ndk//:extension.bzl", "android_ndk_repository_extension")

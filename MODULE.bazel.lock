@@ -216,6 +216,49 @@
         }
       }
     },
+    "//bazel:immediate-abort-sysroot.bzl%immediate_abort_sysroot": {
+      "general": {
+        "bzlTransitiveDigest": "ver+XLnFvM7tc3nghPr8DDTVxPCpXPp9V5Tk8dTPRPY=",
+        "usagesDigest": "tkwhAt+ezjJ+gJ+6KdSralZDZvNYRklNWbrg1DMfCWw=",
+        "recordedInputs": [
+          "REPO_MAPPING:,rules_rust rules_rust+"
+        ],
+        "generatedRepoSpecs": {
+          "nux_rust_std_src": {
+            "repoRuleId": "@@//bazel:immediate-abort-sysroot.bzl%_rust_std_src_repo",
+            "attributes": {}
+          },
+          "nux_immediate_abort_macos_aarch64": {
+            "repoRuleId": "@@//bazel:immediate-abort-sysroot.bzl%_immediate_abort_toolchains_repo",
+            "attributes": {
+              "exec_triple": "aarch64-apple-darwin",
+              "host_tools_repo": "rust_macos_aarch64__aarch64-apple-darwin__stable_tools"
+            }
+          },
+          "nux_immediate_abort_macos_x86_64": {
+            "repoRuleId": "@@//bazel:immediate-abort-sysroot.bzl%_immediate_abort_toolchains_repo",
+            "attributes": {
+              "exec_triple": "x86_64-apple-darwin",
+              "host_tools_repo": "rust_macos_x86_64__x86_64-apple-darwin__stable_tools"
+            }
+          },
+          "nux_immediate_abort_linux_x86_64": {
+            "repoRuleId": "@@//bazel:immediate-abort-sysroot.bzl%_immediate_abort_toolchains_repo",
+            "attributes": {
+              "exec_triple": "x86_64-unknown-linux-gnu",
+              "host_tools_repo": "rust_linux_x86_64__x86_64-unknown-linux-gnu__stable_tools"
+            }
+          },
+          "nux_immediate_abort_linux_aarch64": {
+            "repoRuleId": "@@//bazel:immediate-abort-sysroot.bzl%_immediate_abort_toolchains_repo",
+            "attributes": {
+              "exec_triple": "aarch64-unknown-linux-gnu",
+              "host_tools_repo": "rust_linux_aarch64__aarch64-unknown-linux-gnu__stable_tools"
+            }
+          }
+        }
+      }
+    },
     "//bazel:shader-sources.bzl%shader_sources": {
       "general": {
         "bzlTransitiveDigest": "awgPw/DTB/MZLE7g5XbtQ/Yk9gasO3auOqAkkZZbims=",
