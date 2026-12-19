@@ -2,14 +2,14 @@
   "schemaVersion": 1,
   "releaseTag": "nux-android-v0.12.0",
   "maximums": {
-    "archiveBytes": 10485760,
-    "expandedBytes": 22020096,
+    "archiveBytes": 9437184,
+    "expandedBytes": 18350080,
     "fileBytes": {
       "THIRD_PARTY_NOTICES.md": 65536,
       "include/nux_capi.generated.h": 524288,
       "include/nux_machine.h": 262144,
-      "jniLibs/arm64-v8a/libnux_capi.so": 9961472,
-      "jniLibs/x86_64/libnux_capi.so": 12058624
+      "jniLibs/arm64-v8a/libnux_capi.so": 7864320,
+      "jniLibs/x86_64/libnux_capi.so": 9961472
     }
   }
 }
