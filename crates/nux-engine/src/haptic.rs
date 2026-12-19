@@ -121,6 +121,12 @@ enum PendingOwnerPlay {
     Pulses(Vec<PendingPulseEntry>),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ActiveOwnerWindow {
+    expires_at_sec: f64,
+    last_onset_sec: f64,
+}
+
 /// Per-scene haptic command queue with bounded playback budget, same-step
 /// per-owner pulse coalescing, bounded auto-expiring owner tracking, and
 /// uncapped lifecycle stops.
@@ -132,8 +138,8 @@ pub struct HapticQueue {
     /// Pending play entries per `owner_id` (ordered by first enqueue within step).
     pending_order: Vec<u64>,
     pending_plays: BTreeMap<u64, PendingOwnerPlay>,
-    /// Published `owner_id` -> `expires_at_sec` on `self.clock_sec`.
-    active_owners: BTreeMap<u64, f64>,
+    /// Published `owner_id` -> `(expires_at_sec, last_onset_sec)` on `self.clock_sec`.
+    active_owners: BTreeMap<u64, ActiveOwnerWindow>,
     /// Uncapped deduplicated stops for previously published active owners.
     pending_stops: BTreeSet<u64>,
 }
@@ -176,7 +182,8 @@ impl HapticQueue {
             self.clock_sec += f64::from(dt_sec);
         }
         let now = self.clock_sec;
-        self.active_owners.retain(|_, expires_at| *expires_at > now);
+        self.active_owners
+            .retain(|_, window| window.expires_at_sec > now);
     }
 
     /// Returns the number of currently tracked unexpired published owners.
@@ -192,7 +199,7 @@ impl HapticQueue {
             .active_owners
             .get(&owner_id)
             .copied()
-            .filter(|&exp| exp > self.clock_sec);
+            .filter(|w| w.expires_at_sec > self.clock_sec);
         let pending_dur_sec = self
             .pending_plays
             .get(&owner_id)
@@ -201,25 +208,27 @@ impl HapticQueue {
                     f64::from(preset_total_duration_ms(preset)) / 1000.0
                 }
                 PendingOwnerPlay::Pulses(entries) => coalesce_owner_pulses(entries.clone())
-                    .map_or(0.0, |(_, total_ms, _)| (total_ms as f64) / 1000.0),
+                    .map_or(0.0, |(_, total_ms, _, _)| (total_ms as f64) / 1000.0),
             });
         if pending_dur_sec > 0.0 {
             Some(match active {
-                Some(prev) => prev + pending_dur_sec,
-                None => self.clock_sec + pending_dur_sec,
+                Some(prev) if prev.last_onset_sec > self.clock_sec => {
+                    prev.expires_at_sec + pending_dur_sec
+                }
+                _ => self.clock_sec + pending_dur_sec,
             })
         } else {
-            active
+            active.map(|w| w.expires_at_sec)
         }
     }
 
-    /// Discard unpublished per-step commands without mutating already-published
-    /// `active_owners` (used when a host driver faults before step commit).
+    /// Discard unpublished per-step play/prepare commands without mutating
+    /// already-published `active_owners` or dropping teardown `pending_stops`
+    /// (used when a host driver faults before step commit).
     pub fn discard_pending(&mut self) {
         self.pending_prepare = false;
         self.pending_order.clear();
         self.pending_plays.clear();
-        self.pending_stops.clear();
     }
 
     /// Enqueue a deduplicated pre-warm hint (at most one `Prepare` per step).
@@ -311,8 +320,8 @@ impl HapticQueue {
         if self.pending_plays.remove(&owner_id).is_some() {
             self.pending_order.retain(|&id| id != owner_id);
         }
-        if let Some(expires_at) = self.active_owners.remove(&owner_id)
-            && expires_at > self.clock_sec
+        if let Some(window) = self.active_owners.remove(&owner_id)
+            && window.expires_at_sec > self.clock_sec
         {
             self.pending_stops.insert(owner_id);
         }
@@ -325,7 +334,8 @@ impl HapticQueue {
     ///    [`MAX_ENGINE_HAPTIC_PLAYS_PER_STEP`].
     pub fn take_pending(&mut self) -> Vec<EngineHapticCommand> {
         let now = self.clock_sec;
-        self.active_owners.retain(|_, expires_at| *expires_at > now);
+        self.active_owners
+            .retain(|_, window| window.expires_at_sec > now);
 
         let mut out = Vec::with_capacity(
             self.pending_stops.len()
@@ -359,7 +369,7 @@ impl HapticQueue {
         let pending_order = std::mem::take(&mut self.pending_order);
         let mut pending_plays = std::mem::take(&mut self.pending_plays);
 
-        let mut coalesced: Vec<(f32, usize, u64, f64, EngineHapticCommand)> =
+        let mut coalesced: Vec<(f32, usize, u64, f64, f64, EngineHapticCommand)> =
             Vec::with_capacity(pending_order.len());
         for (seq, owner_id) in pending_order.into_iter().enumerate() {
             let Some(play) = pending_plays.remove(&owner_id) else {
@@ -377,6 +387,7 @@ impl HapticQueue {
                         seq,
                         owner_id,
                         dur_sec,
+                        0.0,
                         EngineHapticCommand {
                             offset_ms,
                             kind: EngineHapticCommandKind::Preset {
@@ -388,13 +399,17 @@ impl HapticQueue {
                     ));
                 }
                 PendingOwnerPlay::Pulses(entries) => {
-                    if let Some((offset_ms, total_ms, pulses)) = coalesce_owner_pulses(entries) {
+                    if let Some((offset_ms, total_ms, last_onset_ms, pulses)) =
+                        coalesce_owner_pulses(entries)
+                    {
                         let dur_sec = (total_ms as f64) / 1000.0;
+                        let last_onset_offset_sec = (last_onset_ms as f64) / 1000.0;
                         coalesced.push((
                             offset_ms,
                             seq,
                             owner_id,
                             dur_sec,
+                            last_onset_offset_sec,
                             EngineHapticCommand {
                                 offset_ms,
                                 kind: EngineHapticCommandKind::Pulses { owner_id, pulses },
@@ -407,16 +422,26 @@ impl HapticQueue {
 
         coalesced.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        for (_, _, owner_id, dur_sec, cmd) in coalesced.into_iter().take(play_budget) {
+        for (_, _, owner_id, dur_sec, last_onset_offset_sec, cmd) in
+            coalesced.into_iter().take(play_budget)
+        {
             if dur_sec > 0.0 {
-                // Never shrink an unexpired deadline when a follow-up batch
-                // arrives while prior non-overlapping pulses are still pending
-                // on the real-time host (spec §4.5 3-pulse unequal-frame rule).
-                let next_exp = match self.active_owners.get(&owner_id).copied() {
-                    Some(prev) if prev > now => prev + dur_sec,
-                    _ => now + dur_sec,
+                // Only chain onto a prior batch's end when that prior batch still
+                // has an unstarted future pulse pending on the host (spec §4.5
+                // 3-pulse unequal-frame rule). Otherwise incoming pulses preempt
+                // already-started playback, avoiding unbounded deadline drift on
+                // overlapping repeating loops.
+                let base_start = match self.active_owners.get(&owner_id).copied() {
+                    Some(prev) if prev.last_onset_sec > now => prev.expires_at_sec,
+                    _ => now,
                 };
-                self.active_owners.insert(owner_id, next_exp);
+                self.active_owners.insert(
+                    owner_id,
+                    ActiveOwnerWindow {
+                        expires_at_sec: base_start + dur_sec,
+                        last_onset_sec: base_start + last_onset_offset_sec,
+                    },
+                );
             }
             out.push(cmd);
         }
@@ -434,7 +459,7 @@ impl HapticQueue {
 /// pulse (newest-pulse-wins preemption even within one step).
 fn coalesce_owner_pulses(
     mut entries: Vec<PendingPulseEntry>,
-) -> Option<(f32, u64, Vec<EngineHapticPulse>)> {
+) -> Option<(f32, u64, u64, Vec<EngineHapticPulse>)> {
     if entries.is_empty() {
         return None;
     }
@@ -505,7 +530,8 @@ fn coalesce_owner_pulses(
     }
 
     let first_offset = out.first()?.eval_offset_ms;
-    Some((first_offset, hw_cursor_ms, out))
+    let last_onset_ms = starts.last().copied().unwrap_or(0);
+    Some((first_offset, hw_cursor_ms, last_onset_ms, out))
 }
 
 #[cfg(test)]
@@ -735,5 +761,24 @@ mod tests {
             }
             other => panic!("expected single Pulses, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn overlapping_repeating_loop_pulses_do_not_drift_owner_expiry() {
+        let mut q = HapticQueue::new();
+        let owner = q.alloc_owner();
+
+        // 100ms loop emitting a 200ms pulse every cycle for 200 cycles (20s):
+        // each pulse preempts prior playback so expiry stays at now + 0.200s.
+        for _ in 0..200 {
+            q.advance_clock(0.100);
+            q.queue_pulse(owner, 0.0, 200, 0.8);
+            let _ = q.take_pending();
+        }
+        // Advancing 250ms past the last pulse must auto-retire immediately (no accumulated drift!).
+        q.advance_clock(0.250);
+        assert_eq!(q.active_owner_count(), 0);
+        q.stop_owner(owner);
+        assert!(q.take_pending().is_empty());
     }
 }
