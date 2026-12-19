@@ -793,5 +793,76 @@ fn complete_edits_round3_regressions_empty_newline_midline_nl_brackets_parenthes
     assert!(read(&completed).refusals.is_empty(), "bounded write must read clean");
 }
 
+#[test]
+fn complete_edits_round4_regressions_zero_width_line_delete_enclosing_indent_unbalanced_attrs_space_sep_and_oversized_fallback() {
+    // 1. Zero-width deletion of `"    column\n"` above an indented child must NEVER
+    //    consume the child or emit an unreadable file.
+    let col_child = "component Home\n  view\n    column\n      text \"Child\"\n";
+    let EditCompletion::Completed(col_after) =
+        complete_edit(col_child, "    column\n", "", false, false)
+    else {
+        panic!("expected Completed");
+    };
+    assert!(col_after.contains("text \"Child\""), "child must survive:\n{col_after}");
+    assert!(read(&col_after).refusals.is_empty(), "{col_after}");
+
+    // 2. Pruning a broken value under an indentation-based header (`state number =\n    12`)
+    //    must not return a file with a new `syntax.nothing_beneath` refusal.
+    let indented_state = "component Home\n  state number =\n    12\n  view\n    text \"Hi\"\n";
+    let EditCompletion::Completed(state_after) =
+        complete_edit(indented_state, "12", "3.", false, false)
+    else {
+        panic!("expected Completed");
+    };
+    assert!(read(&state_after).refusals.is_empty(), "{state_after}");
+
+    // 3. Unbalanced same-line replaceAll (`12` -> `(`) preserves untouched `opacity=1`.
+    let unbalanced = "component Home\n  view\n    column width=12 height=12 opacity=1\n      text \"child\"\n";
+    let EditCompletion::Completed(unbal_after) =
+        complete_edit(unbalanced, "12", "(", true, false)
+    else {
+        panic!("expected Completed");
+    };
+    assert!(
+        unbal_after.contains("column opacity=1"),
+        "untouched opacity=1 must survive unbalanced replaceAll:\n{unbal_after}"
+    );
+    assert!(read(&unbal_after).refusals.is_empty(), "{unbal_after}");
+
+    // 4. Restoring consumed horizontal separator (`"width=12 "` -> `"width=16"`) keeps
+    //    both untouched trailing attributes (`height=20 opacity=1`).
+    let space_sep = "component Home\n  view\n    column width=12 height=20 opacity=1\n";
+    assert_eq!(
+        complete_edit(space_sep, "width=12 ", "width=16", false, false),
+        EditCompletion::Completed(
+            "component Home\n  view\n    column width=16 height=20 opacity=1\n".into()
+        )
+    );
+
+    // 5. Oversized base input (`MAX_SOURCE_BYTES + 1`) is rejected up front even if
+    //    shrinking partial replacement falls back to `contents`.
+    let mut oversized = String::from("component Home\n  state items = [\n    1,\n    2\n  ]\n  view\n    text \"Hi\"\n");
+    let pad = primer_compile::limits::MAX_SOURCE_BYTES + 1 - oversized.len();
+    oversized.push_str(&" ".repeat(pad));
+    assert_eq!(oversized.len(), primer_compile::limits::MAX_SOURCE_BYTES + 1);
+    assert_eq!(
+        complete_edit(&oversized, "2\n  ]", "3.", false, false),
+        EditCompletion::Unmatched
+    );
+
+    // 6. Monotonic sweep over many multiline lists + many matches stays strictly linear.
+    let mut many_lists = String::from("component Home\n");
+    for i in 0..2_000 {
+        many_lists.push_str(&format!("  state l{i} = [\n    1,\n    2\n  ]\n"));
+    }
+    many_lists.push_str(&format!("  view\n    text \"{}\"\n", "a".repeat(20_000)));
+    let t0 = std::time::Instant::now();
+    let EditCompletion::Completed(_) = complete_edit(&many_lists, "a", "b", true, false) else {
+        panic!("expected Completed");
+    };
+    assert!(t0.elapsed().as_secs() < 1, "monotonic sweep took {:?}", t0.elapsed());
+}
+
+
 
 
