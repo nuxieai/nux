@@ -37,8 +37,8 @@ class LaneTests(unittest.TestCase):
     def test_activated_graph_retains_every_existing_recipe_and_adds_android(self):
         legacy = pipeline({})
         graph = pipeline({'NUXIE_CI_RUNNER_POLICY_VERSION': '2', 'NUXIE_SDK_SPLIT_LANES': '1'})
-        self.assertEqual(len(legacy['steps']), 7)
-        self.assertEqual(len(graph['steps']), 8)
+        self.assertEqual(len(legacy['steps']), 8)
+        self.assertEqual(len(graph['steps']), 9)
         for old, new in zip(legacy['steps'], graph['steps']):
             self.assertEqual(new['command'], old['command'])
             self.assertEqual(self.execute(new), self.execute(old))
@@ -72,6 +72,24 @@ class LaneTests(unittest.TestCase):
         self.assertIn('microbench-gate', apple_make)
         self.assertIn('crate-seams-browser-check', apple_make)
         self.assertIn('webgpu-content-probe', apple_make)
+        self.assertIn('nux-capi-xcframeworks', apple_make)
+        self.assertNotIn('nux-capi-xcframeworks', linux_make)
+
+    def test_apple_c_abi_size_distribution_gate_is_nightly_on_macos(self):
+        for environment in ({}, {'NUXIE_CI_RUNNER_POLICY_VERSION': '2'}):
+            with self.subTest(environment=environment):
+                step = next(step for step in pipeline(environment)['steps']
+                            if step['label'] == ':mac: Nightly Apple C ABI size and distribution')
+                self.assertEqual(step['if'], 'build.source == "schedule"')
+                self.assertEqual(step['agents']['queue'], 'nuxie-pr')
+                self.assertEqual(step['agents']['nuxie-platform'], 'macos')
+                self.assertEqual(self.execute(step), [
+                    ['tools/bazel/install.sh'],
+                    ['make', 'nux-capi-distribution-contract-test', 'nux-capi-xcframeworks'],
+                ])
+                if environment:
+                    self.assertIn('target/nux-capi-apple/SIZE_REPORT.json', step['artifact_paths'])
+                    self.assertIn('target/nux-capi-apple/artifact-set.json', step['artifact_paths'])
 
     def test_webgpu_content_probe_is_nightly_on_macos_with_uploaded_evidence(self):
         for environment in ({}, {'NUXIE_CI_RUNNER_POLICY_VERSION': '2'}):
