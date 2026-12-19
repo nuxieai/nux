@@ -4745,11 +4745,16 @@ impl Bindings<'_> {
             max_view_depth: self.plan.limits().max_view_depth,
             max_instances: self.plan.limits().max_instances,
         };
+        let root_mode = match (view.state.is_some(), matches!(filled, Filled::Given)) {
+            (true, true) => Mode::Whole,
+            (true, false) => Mode::Follow,
+            (false, _) => Mode::New,
+        };
         let mut stack = vec![StepTask::node(Task::work(
             view.state.as_ref().map(|_| None),
             None,
             None,
-            if view.state.is_some() { Mode::Follow } else { Mode::New },
+            root_mode,
             filled,
             component,
             None,

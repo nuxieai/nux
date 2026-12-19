@@ -1279,3 +1279,87 @@ fn nothing_beneath_an_arm_that_is_not_showing_is_worked_out() {
     );
     assert_eq!(run.instances(), vec![sheet]);
 }
+
+#[test]
+fn follow_component_view_applies_changed_props_on_already_worked_view() {
+    use nux_machine::{Environment, component_view, follow_component_view};
+
+    let mut b = Builder::new("app", "follow-worked", 1);
+    let text_ty = b.text();
+    let card = b.component("Card");
+    let _p_label = b.value_prop(card, "label", text_ty);
+    b.own_slot(card, "derived", text_ty, |e| {
+        e.prop(0);
+    });
+    let obj_label = b.object(card, "label_txt");
+    let obj_derived = b.object(card, "derived_txt");
+    b.bind(card, obj_label, "text", |e| {
+        e.prop(0);
+    });
+    b.bind(card, obj_derived, "text", |e| {
+        e.own(0);
+    });
+    let plan = load_plan(b.finish(), &Provides::nothing()).expect("plan loads");
+    let env = Environment::default();
+    let place = nux_machine::Place::default();
+
+    // Work out an initial view directly with `component_view` (`fresh == false`).
+    let (view1, nested1, _) =
+        component_view(&plan, card, &[(0, Value::text("Old"))], &[], env.clone(), place).expect("initial view");
+    assert!(!view1.fresh, "component_view returns an already-worked view");
+    assert_eq!(view1.props[0], Value::text("Old"));
+    assert_eq!(view1.slots[0], Value::text("Old"));
+
+    // 1. Follow directly with a changed prop (`reevaluate_own = false`):
+    //    prop updates to `"New"`, label binding emits `Set("New")`, own slot stays `"Old"`.
+    let (view2, nested2, writes2, _) = follow_component_view(
+        &plan,
+        card,
+        view1.clone(),
+        nested1.clone(),
+        10,
+        &[(0, Value::text("New"))],
+        &[],
+        false,
+        env.clone(),
+        place,
+    )
+    .expect("follow with changed prop");
+    assert_eq!(view2.props[0], Value::text("New"));
+    assert_eq!(view2.slots[0], Value::text("Old"));
+    assert!(
+        writes2.iter().any(|w| matches!(w, Write::Set { object, value, .. } if *object == obj_label && *value == Value::text("New"))),
+        "expected Set(label_txt = \"New\"), got {writes2:?}"
+    );
+    assert!(
+        !writes2.iter().any(|w| matches!(w, Write::Set { object, .. } if *object == obj_derived)),
+        "live own slot should not re-emit when reevaluate_own=false"
+    );
+    assert!(nested2.is_empty());
+
+    // 2. Follow directly with a changed prop AND `reevaluate_own = true`:
+    //    prop updates to `"Reeval"` AND `derived` initializer sees `"Reeval"` and emits `Set("Reeval")`.
+    let (view3, _, writes3, _) = follow_component_view(
+        &plan,
+        card,
+        view1,
+        nested1,
+        10,
+        &[(0, Value::text("Reeval"))],
+        &[],
+        true,
+        env,
+        place,
+    )
+    .expect("follow with changed prop and reevaluate_own");
+    assert_eq!(view3.props[0], Value::text("Reeval"));
+    assert_eq!(view3.slots[0], Value::text("Reeval"));
+    assert!(
+        writes3.iter().any(|w| matches!(w, Write::Set { object, value, .. } if *object == obj_label && *value == Value::text("Reeval"))),
+        "expected Set(label_txt = \"Reeval\"), got {writes3:?}"
+    );
+    assert!(
+        writes3.iter().any(|w| matches!(w, Write::Set { object, value, .. } if *object == obj_derived && *value == Value::text("Reeval"))),
+        "expected Set(derived_txt = \"Reeval\"), got {writes3:?}"
+    );
+}
