@@ -34,8 +34,6 @@ DISALLOWED_POST_API23_DYNAMIC_TAGS: dict[int, str] = {
     37: "DT_RELRENT",
     0x6000000F: "DT_ANDROID_REL",
     0x60000010: "DT_ANDROID_RELSZ",
-    0x60000011: "DT_ANDROID_RELA",
-    0x60000012: "DT_ANDROID_RELASZ",
     0x6FFFE000: "DT_ANDROID_RELR",
     0x6FFFE001: "DT_ANDROID_RELRSZ",
     0x6FFFE003: "DT_ANDROID_RELRENT",
@@ -491,6 +489,86 @@ def _validate_sysv_hash_lookup(
             raise ValueError(f"{label}: exported symbol {name!r} is not resolvable via DT_HASH")
 
 
+def _decode_sleb128(buf: bytes, pos: int, label: str) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while True:
+        if pos >= len(buf):
+            raise ValueError(f"{label}: truncated SLEB128 in Android packed relocation table")
+        if shift >= 70:
+            raise ValueError(f"{label}: oversized SLEB128 in Android packed relocation table")
+        byte = buf[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if (byte & 0x80) == 0:
+            if shift < 64 and (byte & 0x40) != 0:
+                result |= -(1 << shift)
+            elif shift >= 64 and (byte & 0x40) != 0:
+                result -= 1 << shift
+            return result, pos
+
+
+def _decode_android_packed_rela_types(packed: bytes, label: str) -> list[int]:
+    """Decode Android API 23+ APS2 SLEB128-packed Elf64_Rela table and return all r_type values."""
+    if len(packed) < 4 or packed[:4] != b"APS2":
+        raise ValueError(
+            f"{label}: Android packed relocation table must start with APS2 magic"
+        )
+    pos = 4
+    num_relocs, pos = _decode_sleb128(packed, pos, label)
+    if num_relocs < 0:
+        raise ValueError(
+            f"{label}: invalid negative relocation count {num_relocs} in APS2 table"
+        )
+    _reloc_offset, pos = _decode_sleb128(packed, pos, label)
+
+    reloc_types: list[int] = []
+    decoded = 0
+    while decoded < num_relocs:
+        group_size, pos = _decode_sleb128(packed, pos, label)
+        if group_size <= 0 or decoded + group_size > num_relocs:
+            raise ValueError(
+                f"{label}: invalid APS2 relocation group size {group_size} "
+                f"(decoded={decoded}, total={num_relocs})"
+            )
+        group_flags, pos = _decode_sleb128(packed, pos, label)
+        if group_flags < 0 or (group_flags & ~0x0F) != 0:
+            raise ValueError(
+                f"{label}: unsupported APS2 relocation group flags {group_flags:#x}"
+            )
+        grouped_by_info = (group_flags & 1) != 0
+        grouped_by_offset_delta = (group_flags & 2) != 0
+        grouped_by_addend = (group_flags & 4) != 0
+        group_has_addend = (group_flags & 8) != 0
+
+        if grouped_by_offset_delta:
+            _offset_delta, pos = _decode_sleb128(packed, pos, label)
+        group_info = 0
+        if grouped_by_info:
+            group_info, pos = _decode_sleb128(packed, pos, label)
+        if grouped_by_addend and group_has_addend:
+            _addend_delta, pos = _decode_sleb128(packed, pos, label)
+
+        for _ in range(group_size):
+            if not grouped_by_offset_delta:
+                _offset_delta, pos = _decode_sleb128(packed, pos, label)
+            if grouped_by_info:
+                r_info = group_info
+            else:
+                r_info, pos = _decode_sleb128(packed, pos, label)
+            if group_has_addend and not grouped_by_addend:
+                _addend_delta, pos = _decode_sleb128(packed, pos, label)
+            reloc_types.append(r_info & 0xFFFFFFFF)
+        decoded += group_size
+
+    if pos != len(packed):
+        raise ValueError(
+            f"{label}: unexpected trailing bytes in APS2 relocation table ({len(packed) - pos} unread)"
+        )
+    return reloc_types
+
+
 def _validate_no_native_elf_tls(
     data: bytes,
     e_machine: int,
@@ -499,6 +577,8 @@ def _validate_no_native_elf_tls(
     dt_rela: int | None,
     dt_relasz: int | None,
     dt_relaent: int | None,
+    dt_android_rela: int | None = None,
+    dt_android_relasz: int | None = None,
     dt_rel: int | None,
     dt_relsz: int | None,
     dt_relent: int | None,
@@ -564,6 +644,16 @@ def _validate_no_native_elf_tls(
             reloc_ranges.append((off, size, expected_ent))
             seen_ranges.add((off, size))
 
+    if (dt_android_rela is None) != (dt_android_relasz is None):
+        raise ValueError(
+            f"{label}: dynamic section specifies incomplete DT_ANDROID_RELA relocation table"
+        )
+    if dt_android_rela is not None and (dt_rela is not None or dt_relasz is not None):
+        raise ValueError(
+            f"{label}: dynamic section specifies both DT_RELA and DT_ANDROID_RELA, "
+            f"which Android API {ANDROID_API_LEVEL} linker rejects"
+        )
+
     _add_dyn_reloc_range(dt_rela, dt_relasz, dt_relaent, 24, "DT_RELA")
     _add_dyn_reloc_range(dt_rel, dt_relsz, dt_relent, 16, "DT_REL")
     if dt_jmprel is not None or dt_pltrelsz is not None:
@@ -572,11 +662,28 @@ def _validate_no_native_elf_tls(
         else:
             _add_dyn_reloc_range(dt_jmprel, dt_pltrelsz, 24, 24, "DT_JMPREL")
 
+    packed_rela_ranges: list[tuple[int, int]] = []
+    seen_packed_ranges: set[tuple[int, int]] = set()
+    if dt_android_rela is not None and dt_android_relasz is not None:
+        if dt_android_relasz == 0:
+            raise ValueError(f"{label}: empty DT_ANDROID_RELA relocation table")
+        off = _elf_load_vaddr_to_offset(data, dt_android_rela, dt_android_relasz, label)
+        packed_rela_ranges.append((off, dt_android_relasz))
+        seen_packed_ranges.add((off, dt_android_relasz))
+
     for sec in sections:
         if sec.sh_type == 9 and (sec.sh_flags & 0x2) != 0 and sec.sh_size > 0:
             raise ValueError(
                 f"{label}: allocated SHT_REL section is unsupported by Android API {ANDROID_API_LEVEL} 64-bit linker"
             )
+        if sec.sh_type in (0x60000001, 19, 0x6FFFFF00) and (sec.sh_flags & 0x2) != 0 and sec.sh_size > 0:
+            raise ValueError(
+                f"{label}: allocated section type {sec.sh_type:#x} is unsupported by Android API {ANDROID_API_LEVEL} 64-bit linker"
+            )
+        if sec.sh_type == 0x60000002 and (sec.sh_flags & 0x2) != 0 and sec.sh_size > 0:
+            if (sec.sh_offset, sec.sh_size) not in seen_packed_ranges:
+                packed_rela_ranges.append((sec.sh_offset, sec.sh_size))
+                seen_packed_ranges.add((sec.sh_offset, sec.sh_size))
         if sec.sh_type == 4 and (sec.sh_flags & 0x2) != 0 and sec.sh_size > 0:
             expected_ent = 24
             if sec.sh_entsize != expected_ent or sec.sh_size % expected_ent != 0:
@@ -589,19 +696,26 @@ def _validate_no_native_elf_tls(
                 seen_ranges.add((sec.sh_offset, sec.sh_size))
 
     allowed_relocs = ALLOWED_ANDROID_API23_RELOCATIONS.get(e_machine, frozenset())
+
+    def _check_reloc_type(r_type: int) -> None:
+        if r_type in disallowed_relocs:
+            raise ValueError(
+                f"{label}: native ELF TLS relocation {disallowed_relocs[r_type]} ({r_type}) "
+                f"requires Android API 29+, exceeding baseline API {ANDROID_API_LEVEL}"
+            )
+        if r_type not in allowed_relocs:
+            raise ValueError(
+                f"{label}: unsupported Android API {ANDROID_API_LEVEL} dynamic relocation type {r_type}"
+            )
+
     for off, size, step in reloc_ranges:
         for pos in range(off, off + size, step):
             r_info = struct.unpack_from("<Q", data, pos + 8)[0]
-            r_type = r_info & 0xFFFFFFFF
-            if r_type in disallowed_relocs:
-                raise ValueError(
-                    f"{label}: native ELF TLS relocation {disallowed_relocs[r_type]} ({r_type}) "
-                    f"requires Android API 29+, exceeding baseline API {ANDROID_API_LEVEL}"
-                )
-            if r_type not in allowed_relocs:
-                raise ValueError(
-                    f"{label}: unsupported Android API {ANDROID_API_LEVEL} dynamic relocation type {r_type}"
-                )
+            _check_reloc_type(r_info & 0xFFFFFFFF)
+
+    for off, size in packed_rela_ranges:
+        for r_type in _decode_android_packed_rela_types(data[off : off + size], label):
+            _check_reloc_type(r_type)
 
 
 def inspect_elf_dynamic_binary(
@@ -654,6 +768,7 @@ def inspect_elf_dynamic_binary(
     dt_hash_addr = dt_gnu_hash_addr = None
     dt_verneed = dt_verneednum = dt_versym = None
     dt_rela = dt_relasz = dt_relaent = None
+    dt_android_rela = dt_android_relasz = None
     dt_rel = dt_relsz = dt_relent = None
     dt_jmprel = dt_pltrelsz = dt_pltrel = None
 
@@ -701,6 +816,10 @@ def inspect_elf_dynamic_binary(
             dt_relasz = d_val
         elif d_tag == 9:
             dt_relaent = d_val
+        elif d_tag == 0x60000011:
+            dt_android_rela = d_val
+        elif d_tag == 0x60000012:
+            dt_android_relasz = d_val
         elif d_tag == 17:
             dt_rel = d_val
         elif d_tag == 18:
@@ -728,6 +847,8 @@ def inspect_elf_dynamic_binary(
         dt_rela=dt_rela,
         dt_relasz=dt_relasz,
         dt_relaent=dt_relaent,
+        dt_android_rela=dt_android_rela,
+        dt_android_relasz=dt_android_relasz,
         dt_rel=dt_rel,
         dt_relsz=dt_relsz,
         dt_relent=dt_relent,
