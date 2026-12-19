@@ -4056,6 +4056,11 @@ pub(crate) struct Bindings<'a> {
     /// route's whole work is counted. A step that shows the rows still
     /// ends the Experience on a repeated key.
     pub admitting: bool,
+    /// When `true` (used by [`follow_component_view`] for at-rest adoption),
+    /// each followed node re-evaluates its own state slots from their declared
+    /// `start` expressions after its props are updated, preserving only root
+    /// overrides supplied in `given.own`.
+    pub reevaluate_own: bool,
 }
 
 /// How an instance is worked out.
@@ -4593,6 +4598,7 @@ impl Bindings<'_> {
                 carried_placed: None,
                 environment: self.environment.clone(),
                 admitting: self.admitting,
+                reevaluate_own: self.reevaluate_own,
             };
             let Some(one) = view.left.get(k) else { continue };
             let owner_bottom = one.page_bottom.filter(|&b| shared_surface && b != one.view.instance);
@@ -5427,6 +5433,16 @@ impl Bindings<'_> {
                             }
                         }
                     }
+                    if self.reevaluate_own {
+                        let own_overrides = match filled {
+                            Filled::Given => given.own,
+                            Filled::Route(_) | Filled::Arm(_) | Filled::Slot { .. } => &[],
+                        };
+                        let current_props = core::mem::take(&mut state.props);
+                        let fresh = start_from(t, component, current_props, own_overrides, Some((&self.environment, &view.place)), budget)?;
+                        state.props = fresh.props;
+                        state.slots = fresh.slots;
+                    }
                     (state, marks)
                 }
             }
@@ -5442,6 +5458,7 @@ impl Bindings<'_> {
         };
         let own_marks = match (mode, stored_here) {
             (Mode::New, _) => vec![true; slots.len()],
+            _ if self.reevaluate_own => vec![true; slots.len()],
             (_, Some(stored)) => {
                 let mut marks = vec![false; slots.len()];
                 for position in &stored.slots {
@@ -8470,6 +8487,7 @@ pub(crate) fn presenting_work(plan: &Plan, record: &Record, shown: Shown, admitt
         carried_placed: None,
         environment: Environment::default(),
         admitting,
+        reevaluate_own: false,
     };
     let view = InstanceView {
         instance: Instance(0),
@@ -8510,6 +8528,7 @@ pub fn initial_view(
         carried_placed: None,
         environment,
         admitting: true,
+        reevaluate_own: false,
     };
     let view = InstanceView {
         instance: Instance(0),
@@ -8844,6 +8863,7 @@ pub fn component_view(
         carried_placed: None,
         environment,
         admitting: true,
+        reevaluate_own: false,
     };
     let view = InstanceView {
         instance: Instance(0),
@@ -8860,6 +8880,97 @@ pub fn component_view(
     let (state, nested, writes, _) = bindings.instance_filled(&view, component, Filled::Given, given, 1, false, None, None, &mut budget)?;
     measured([(&state, nested.as_slice())], &mut budget)?;
     Ok((state, nested, writes))
+}
+
+/// Evaluate only `component`'s initial own-slot values and resolved props from
+/// `plan` in `environment` at `place` without instantiating its view subtree.
+///
+/// Any prop omitted from `props` gets its type's empty value (`none` for an
+/// action prop); any own slot omitted from `own` evaluates its declared `start`
+/// expression over the resolved props and `(environment, place)`.
+pub fn component_initial_slots_and_props(
+    plan: &Plan,
+    component: ComponentId,
+    props: &[(u32, Value)],
+    own: &[(u32, Value)],
+    environment: Environment,
+    place: Place,
+) -> Result<(Vec<Value>, Vec<Value>), Fault> {
+    let t = plan.tables();
+    let prop_rows = t.props_of(component).ok_or_else(Fault::mismatch)?;
+    let slot_rows = t.component_slots_of(component).ok_or_else(Fault::mismatch)?;
+    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget)?;
+    let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget)?;
+    let cv = start_from(t, component, resolved_props, &resolved_own, Some((&environment, &place)), &mut budget)?;
+    Ok((cv.slots, cv.props))
+}
+
+/// Settle and reactively follow a migrated [`ComponentView`] tree for any
+/// `component` over an unstarted record ([`Record::new`]) in `environment` at
+/// `place`, applying `props` via [`Filled::Given`] and allocating fresh command
+/// IDs starting at `next_id`.
+///
+/// When `reevaluate_own` is `true`, each followed node re-evaluates its own
+/// state slots from their declared `start` expressions after its props are
+/// updated, preserving only root own-slot overrides explicitly present in
+/// `own`.
+///
+/// Validates `(state, nested)` via `settle_tree` before following; returns
+/// [`Fault::mismatch`] if the migrated tree does not fit `plan`.
+#[allow(clippy::too_many_arguments)]
+pub fn follow_component_view(
+    plan: &Plan,
+    component: ComponentId,
+    state: ComponentView,
+    nested: Vec<Nested>,
+    next_id: u64,
+    props: &[(u32, Value)],
+    own: &[(u32, Value)],
+    reevaluate_own: bool,
+    environment: Environment,
+    place: Place,
+) -> Result<(ComponentView, Vec<Nested>, Vec<Write>, u64), Fault> {
+    let t = plan.tables();
+    let prop_rows = t.props_of(component).ok_or_else(Fault::mismatch)?;
+    let slot_rows = t.component_slots_of(component).ok_or_else(Fault::mismatch)?;
+    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget)?;
+    let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget)?;
+    let next_id = next_id.max(1);
+    let mut work = Work { done: 0 };
+    let (_, settled_nested) = settle_tree(plan, component, &state, nested, None, MAX_VIEW_SIZE, next_id, &mut work)
+        .ok_or_else(Fault::mismatch)?;
+    let record = Record::new(plan, RecordId(0))?;
+    let bindings = Bindings {
+        plan,
+        root: Root {
+            record: &record,
+            now: Record::clock_of(record.now),
+        },
+        changed: Changed::default(),
+        stored: None,
+        carried_placed: None,
+        environment,
+        admitting: true,
+        reevaluate_own,
+    };
+    let view = InstanceView {
+        instance: Instance(0),
+        place,
+        state: Some(state),
+        nested: settled_nested,
+        next_id,
+        asleep: false,
+    };
+    let given = Given {
+        props: &resolved_props,
+        own: &resolved_own,
+    };
+    let (new_state, new_nested, writes, final_next_id) =
+        bindings.instance_filled(&view, component, Filled::Given, given, next_id, false, None, None, &mut budget)?;
+    measured([(&new_state, new_nested.as_slice())], &mut budget)?;
+    Ok((new_state, new_nested, writes, final_next_id))
 }
 
 #[cfg(test)]

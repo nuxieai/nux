@@ -26,16 +26,17 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nux_machine::{
-    CommandValue, ComponentView, Counts, Effect, Event, EventKind, Held as MachineHeld, HeldAnswer, HeldExposure, InstanceView,
-    Key, Known, LiveMotion, Marks, MutationRecord, Nested, ObjectRef, OnStack, Presented, ReadRecord, Record, RecordId, RowItem, Saved,
-    Sent, Shown as MachineShown, Side, Step, TaskRecord, View, Write, component_view, settle, step,
+    CommandValue, ComponentView, Counts, Effect, Environment, Event, EventKind, Held as MachineHeld, HeldAnswer, HeldExposure,
+    InstanceView, Key, Known, LiveMotion, Marks, MutationRecord, Nested, ObjectRef, OnStack, Place, Presented, ReadRecord, Record,
+    RecordId, RowItem, Saved, Sent, Shown as MachineShown, Side, Step, TaskRecord, View, Write, component_initial_slots_and_props,
+    component_view, follow_component_view, settle, step,
 };
 use primer_plan::{
     ArmId, BindingId, ComponentId, ConstantRow, ElementAt, ElementId, ElementObjectId, EngineValue, EntryId, ExternId, FactId,
     MutationId, Number, ObjectId, On, Plan, PropType, ReadId, RegionId, RegionKind, ResourceId, RouteId, RowId, SceneAsset,
     SiteConstantRow, SlotId, StackRouteId, Tables, TaskId, TypeId, TypeKind, Value, When,
 };
-use nux_scene_driver::{Operation, SceneTarget, surface_row_operations_with_roots};
+use nux_scene_driver::{Operation, SceneTarget, surface_operations, surface_row_operations_with_roots};
 
 use crate::session::{Session, native_page, on_stack, overlay_root_ids_in_engine_space, overlay_row_z};
 
@@ -102,18 +103,45 @@ impl fmt::Display for AdoptRefused {
 
 impl std::error::Error for AdoptRefused {}
 
+/// Result of adopting a standalone component view onto a new plan via
+/// [`adopt_component_view`].
+#[derive(Clone, Debug)]
+pub struct AdoptedComponentView {
+    pub view: ComponentView,
+    pub nested: Vec<Nested>,
+    pub remap: IdRemap,
+    pub next_engine_id: u64,
+    pub operations: Vec<Operation>,
+}
+
+/// How [`adopt_component_view`] migrates component state slots and props.
+#[derive(Clone, Copy, Debug)]
+pub enum SlotAdoptionPolicy<'a> {
+    /// Interactive session (`Session::adopt`): preserve existing slot & prop values by name.
+    PreserveLive,
+    /// At-rest canvas board (`NuxScene`): reevaluate all non-overridden state initializers
+    /// and prop defaults from `new_plan` so editing `state title = "Old"` -> `"New"`
+    /// matches a fresh install, preserving only slots explicitly set in `overridden_own`.
+    ReevaluateAtRest { overridden_own: &'a [(u32, Value)] },
+}
+
 /// Bijection between `nux_machine`'s contiguous view IDs (`machine_id`) and the
-/// engine's actual live object IDs (`engine_id`) for one native page.
+/// engine's actual live object IDs (`engine_id`) for one native page or board.
 ///
 /// IDs absent from the map pass through unchanged (`id -> id`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IdRemap {
+pub struct IdRemap {
     machine_to_engine: BTreeMap<u64, u64>,
     engine_to_machine: BTreeMap<u64, u64>,
 }
 
 impl IdRemap {
-    pub(crate) fn is_empty(&self) -> bool {
+    /// The identity bijection (`id -> id` for every object ID).
+    pub fn identity() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
         self.machine_to_engine.is_empty()
     }
 
@@ -140,7 +168,7 @@ impl IdRemap {
         Ok(())
     }
 
-    pub(crate) fn is_bijective(&self) -> bool {
+    pub fn is_bijective(&self) -> bool {
         self.machine_to_engine.len() == self.engine_to_machine.len()
             && self
                 .machine_to_engine
@@ -148,20 +176,26 @@ impl IdRemap {
                 .all(|(&m, &e)| self.engine_to_machine.get(&e) == Some(&m))
     }
 
-    pub(crate) fn to_engine(&self, machine: u64) -> u64 {
+    pub fn to_engine(&self, machine: u64) -> u64 {
         self.machine_to_engine.get(&machine).copied().unwrap_or(machine)
     }
 
-    pub(crate) fn to_machine(&self, engine: u64) -> u64 {
+    pub fn to_machine(&self, engine: u64) -> u64 {
         self.engine_to_machine.get(&engine).copied().unwrap_or(engine)
     }
 
-    pub(crate) fn max_engine_id(&self) -> u64 {
+    pub fn max_engine_id(&self) -> u64 {
         self.engine_to_machine.keys().next_back().copied().unwrap_or(0)
     }
 
-    pub(crate) fn max_machine_id(&self) -> u64 {
+    pub fn max_machine_id(&self) -> u64 {
         self.machine_to_engine.keys().next_back().copied().unwrap_or(0)
+    }
+
+    /// Iterate over all non-identity `(machine_id, engine_id)` pairs in
+    /// ascending `machine_id` order.
+    pub fn entries(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.machine_to_engine.iter().map(|(&m, &e)| (m, e))
     }
 
     pub(crate) fn translate_target_to_engine(&self, target: SceneTarget) -> SceneTarget {
@@ -3186,6 +3220,1295 @@ fn seed_live_fields(
     }
 }
 
+fn filter_valid_props(t: &Tables, component: ComponentId, props: &[(u32, Value)]) -> Result<Vec<(u32, Value)>, AdoptRefused> {
+    let prop_rows = t
+        .props_of(component)
+        .ok_or_else(|| AdoptRefused::MissingComponent("component props missing".to_owned()))?;
+    let mut valid = Vec::with_capacity(props.len());
+    for (pos, val) in props {
+        let Some(idx) = usize::try_from(*pos).ok() else {
+            continue;
+        };
+        let Some(row) = prop_rows.get(idx) else {
+            continue;
+        };
+        let fits = match row.ty {
+            PropType::Value(ty) => t.fits(val, ty),
+            PropType::Action(_) => *val == Value::None,
+        };
+        if fits {
+            valid.push((*pos, val.clone()));
+        }
+    }
+    Ok(valid)
+}
+
+fn filter_valid_own(t: &Tables, component: ComponentId, own: &[(u32, Value)]) -> Result<Vec<(u32, Value)>, AdoptRefused> {
+    let slot_rows = t
+        .component_slots_of(component)
+        .ok_or_else(|| AdoptRefused::MissingComponent("component slots missing".to_owned()))?;
+    let mut valid = Vec::with_capacity(own.len());
+    for (pos, val) in own {
+        let Some(idx) = usize::try_from(*pos).ok() else {
+            continue;
+        };
+        let Some(row) = slot_rows.get(idx) else {
+            continue;
+        };
+        if t.fits(val, row.ty) {
+            valid.push((*pos, val.clone()));
+        }
+    }
+    Ok(valid)
+}
+
+/// Highest live engine object ID referenced anywhere in `(old_view, old_nested)`.
+fn max_live_engine_id(
+    plan: &Plan,
+    root_comp: ComponentId,
+    root_state: &ComponentView,
+    nested: &[Nested],
+    remap: &IdRemap,
+) -> u64 {
+    let t = plan.tables();
+    let mut max_id: u64 = 0;
+    let mut scan_state = |comp: ComponentId, state: &ComponentView| {
+        if let Some(base) = state.made_with {
+            let size = plan.instance_size(comp);
+            for offset in 0..size {
+                if let Some(m_id) = base.checked_add(offset) {
+                    max_id = max_id.max(remap.to_engine(m_id));
+                }
+            }
+        }
+        if let Some(regions) = t.regions_of(comp) {
+            for (k, region) in regions.iter().enumerate() {
+                let Some(arm_pos) = state.showing.get(k).copied().flatten() else {
+                    continue;
+                };
+                if matches!(region.kind, RegionKind::For | RegionKind::Children) {
+                    continue;
+                }
+                let Some(arm_id) = region.arms.nth(arm_pos) else { continue };
+                let Some(base) = state.made.get(k).copied().flatten() else {
+                    continue;
+                };
+                let size = plan.content_size(arm_id);
+                for offset in 0..size {
+                    if let Some(m_id) = base.checked_add(offset) {
+                        max_id = max_id.max(remap.to_engine(m_id));
+                    }
+                }
+            }
+        }
+        for &(_, m_id) in &state.shared_defs {
+            max_id = max_id.max(remap.to_engine(m_id));
+        }
+        for &(_, m_id) in &state.exit_defs {
+            max_id = max_id.max(remap.to_engine(m_id));
+        }
+        for &(_, m_id) in &state.follow_defs {
+            max_id = max_id.max(remap.to_engine(m_id));
+        }
+        for &(_, m_id) in &state.motion_defs {
+            max_id = max_id.max(remap.to_engine(m_id));
+        }
+        for lm in state.live_motions.iter().flatten() {
+            if lm.motion != 0 {
+                max_id = max_id.max(remap.to_engine(lm.motion));
+            }
+        }
+        for fm in state.follow_motions.iter().flatten() {
+            if fm.0 != 0 {
+                max_id = max_id.max(remap.to_engine(fm.0));
+            }
+        }
+        if let Some(ce) = &state.carry_easing
+            && ce.motion != 0
+        {
+            max_id = max_id.max(remap.to_engine(ce.motion));
+        }
+    };
+
+    scan_state(root_comp, root_state);
+    for (idx, node) in nested.iter().enumerate() {
+        if let Some(comp) = nested_component_in(plan, nested, idx) {
+            scan_state(comp, &node.state);
+        }
+    }
+    max_id
+}
+
+struct ReconciledComponentTree {
+    root_state: ComponentView,
+    nested: Vec<Nested>,
+    step3_writes: Vec<Write>,
+    groups: Vec<AssignedContentGroup>,
+}
+
+/// Reconcile one root component tree (`old_root_state`, `old_nested`) from
+/// `old_plan` onto `new_plan`, keeping live engine object IDs for paired
+/// elements, emitting causal-ordered Step 3 writes (`End` -> `Create` ->
+/// `MoveId` -> `Drop` -> `SetId`), and collecting `AssignedContentGroup`s for
+/// Step 5 machine-ID / `IdRemap` assignment.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_component_tree(
+    old_plan: &Plan,
+    old_root_comp: ComponentId,
+    old_root_state: &ComponentView,
+    old_nested: &[Nested],
+    old_remap: &IdRemap,
+    page_old_shared: &[(ElementObjectId, u64)],
+    new_plan: &Plan,
+    new_root_comp: ComponentId,
+    new_idx: &NewIndex<'_>,
+    pair_index: &PairIndex,
+    new_root_props: &[(u32, Value)],
+    slot_policy: SlotAdoptionPolicy<'_>,
+    env: &Environment,
+    place: Place,
+    is_empty_surface: bool,
+    instance_id: u64,
+    bottom_page_id: u64,
+    keyframes_hold: Option<&crate::scrub::KeyframesHold>,
+    engine_next: &mut u64,
+    pooled_shared_defs: &mut BTreeMap<AbOwnerKey, BTreeMap<ElementObjectId, u64>>,
+) -> Result<ReconciledComponentTree, AdoptRefused> {
+    let old_t = old_plan.tables();
+    let new_t = new_plan.tables();
+    let mut inst_writes = AdoptWrites::default();
+    let mut groups_for_inst: Vec<AssignedContentGroup> = Vec::new();
+
+    // Collect live element IDs for every node in `old_nested` first so parent
+    // holder resolution works across placed child components.
+    let mut old_node_comps: Vec<Option<ComponentId>> = Vec::with_capacity(old_nested.len());
+    let mut old_node_elem_ids: Vec<BTreeMap<ElementId, Vec<u64>>> = Vec::with_capacity(old_nested.len());
+    let root_old_shared = if is_empty_surface {
+        page_old_shared
+    } else {
+        old_root_state.shared_defs.as_slice()
+    };
+    let old_root_elem_ids = collect_old_element_ids(old_plan, old_root_comp, old_root_state, root_old_shared, old_remap);
+    for (idx, nested) in old_nested.iter().enumerate() {
+        let comp = nested_component_in(old_plan, old_nested, idx);
+        let ids = if let Some(c) = comp {
+            let ab_shared = if is_empty_surface {
+                page_old_shared
+            } else {
+                let ab_node = u32::try_from(idx)
+                    .ok()
+                    .and_then(|i| ab_owner_node_in(old_plan, old_nested, Some(i)));
+                match ab_node {
+                    None => old_root_state.shared_defs.as_slice(),
+                    Some(owner_i) => old_nested
+                        .get(owner_i as usize)
+                        .map_or(old_root_state.shared_defs.as_slice(), |n| n.state.shared_defs.as_slice()),
+                }
+            };
+            collect_old_element_ids(old_plan, c, &nested.state, ab_shared, old_remap)
+        } else {
+            BTreeMap::new()
+        };
+        old_node_comps.push(comp);
+        old_node_elem_ids.push(ids);
+    }
+
+    // Helper to resolve `ObjectId` holder in old tree for a given node.
+    let resolve_old_holder = |node: Option<u32>, holder: ObjectId| -> Option<ObjectRef> {
+        let mut cur = node;
+        let mut obj = holder;
+        for _ in 0..=32 {
+            let (comp, elem_ids) = match cur {
+                None => (old_root_comp, &old_root_elem_ids),
+                Some(i) => (old_node_comps.get(i as usize).copied().flatten()?, old_node_elem_ids.get(i as usize)?),
+            };
+            if let Some((el, pos)) = old_plan.made_object(comp, obj) {
+                return elem_ids.get(&el).and_then(|ids| ids.get(pos as usize)).copied().map(ObjectRef::Id);
+            }
+            if !is_placed_node(old_plan, old_nested, cur) {
+                return Some(ObjectRef::File(obj));
+            }
+            if obj != ObjectId(0) {
+                return None;
+            }
+            let n = cur.and_then(|i| old_nested.get(i as usize))?;
+            obj = old_t.regions.get(n.step.region.index())?.object;
+            cur = n.parent;
+        }
+        None
+    };
+
+    // Track migrated new tree nodes, their element IDs, and the exact set
+    // of old elements kept per old node (for accurate `holder_dropped`).
+    let mut new_nested: Vec<Nested> = Vec::new();
+    let mut new_node_comps: Vec<ComponentId> = Vec::new();
+    let mut new_node_elem_ids: Vec<BTreeMap<ElementId, Vec<u64>>> = Vec::new();
+    let mut new_root_elem_ids: BTreeMap<ElementId, Vec<u64>> = BTreeMap::new();
+    let mut old_to_new_nested: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut old_to_new_region_by_node: BTreeMap<Option<u32>, BTreeMap<usize, usize>> = BTreeMap::new();
+    let mut kept_old_by_node: BTreeMap<Option<u32>, BTreeSet<ElementId>> = BTreeMap::new();
+
+    // Migrate root node (`node = None`).
+    let (root_slots, root_props) = match slot_policy {
+        SlotAdoptionPolicy::PreserveLive => {
+            let (slots, mut props) = migrate_component_slots_and_props(
+                old_plan,
+                old_root_comp,
+                old_root_state,
+                new_plan,
+                new_root_comp,
+                env.clone(),
+                place,
+            )?;
+            if !new_root_props.is_empty() {
+                let prop_rows = new_t
+                    .props_of(new_root_comp)
+                    .ok_or_else(|| AdoptRefused::IncompatibleState("missing new root props".to_owned()))?;
+                for &(pos, ref val) in new_root_props {
+                    let idx = usize::try_from(pos)
+                        .map_err(|_| AdoptRefused::IncompatibleState("root prop index out of range".to_owned()))?;
+                    let prop_row = prop_rows
+                        .get(idx)
+                        .ok_or_else(|| AdoptRefused::IncompatibleState(format!("root prop index {pos} out of range")))?;
+                    let fits = match prop_row.ty {
+                        PropType::Value(ty) => new_t.fits(val, ty),
+                        PropType::Action(_) => *val == Value::None,
+                    };
+                    if !fits {
+                        return Err(AdoptRefused::IncompatibleState(format!(
+                            "root prop index {pos} value does not fit new prop type"
+                        )));
+                    }
+                    if let Some(slot) = props.get_mut(idx) {
+                        *slot = val.clone();
+                    }
+                }
+            }
+            (slots, props)
+        }
+        SlotAdoptionPolicy::ReevaluateAtRest { overridden_own } => {
+            let valid_props = filter_valid_props(new_t, new_root_comp, new_root_props)?;
+            let valid_own = filter_valid_own(new_t, new_root_comp, overridden_own)?;
+            component_initial_slots_and_props(new_plan, new_root_comp, &valid_props, &valid_own, env.clone(), place)
+                .map_err(|_| AdoptRefused::MachineRejected("failed to initialize root component slots and props".to_owned()))?
+        }
+    };
+
+    stop_old_motions(old_root_state, old_remap, &[], &mut inst_writes.ends);
+    if let Some(hold) = keyframes_hold {
+        let already_paused = hold.paused_motion_ids();
+        inst_writes
+            .ends
+            .retain(|w| !matches!(w, Write::End { motion, .. } if already_paused.contains(motion)));
+        inst_writes.ends.extend(hold.end_resume_writes());
+    }
+    let root_region_map = match_regions(old_plan, old_root_comp, new_plan, new_root_comp, pair_index);
+    old_to_new_region_by_node.insert(None, root_region_map.clone());
+
+    let root_ab_key = if is_empty_surface {
+        AbOwnerKey::Page(bottom_page_id)
+    } else {
+        AbOwnerKey::Node(instance_id, None)
+    };
+    let mut root_created_objs: BTreeSet<u64> = BTreeSet::new();
+    let mut root_shared_defs: Vec<(ElementObjectId, u64)> = Vec::new();
+    let mut root_kept_old: BTreeSet<ElementId> = BTreeSet::new();
+    let mut root_pooled_skip: BTreeSet<(ElementId, u32)> = BTreeSet::new();
+    let old_root_holder_fn = |holder: ObjectId, _: &BTreeMap<ElementId, Vec<u64>>| resolve_old_holder(None, holder);
+    let new_root_holder_fn = |holder: ObjectId, cur_elem_ids: &BTreeMap<ElementId, Vec<u64>>| -> Option<ObjectRef> {
+        if let Some((el, pos)) = new_plan.made_object(new_root_comp, holder) {
+            return cur_elem_ids
+                .get(&el)
+                .and_then(|ids| ids.get(pos as usize))
+                .copied()
+                .map(ObjectRef::Id);
+        }
+        Some(ObjectRef::File(holder))
+    };
+
+    // Reconcile root `instance_content`.
+    let old_root_ic = if old_root_state.made_with.is_some() {
+        old_plan.instance_content(old_root_comp)
+    } else {
+        &[]
+    };
+    let new_root_ic = new_plan.instance_content(new_root_comp);
+    if !old_root_ic.is_empty() || !new_root_ic.is_empty() {
+        let ab_pool = pooled_shared_defs.entry(root_ab_key).or_default();
+        reconcile_content_elements(
+            old_plan,
+            old_root_comp,
+            old_root_ic,
+            &old_root_elem_ids,
+            &[],
+            &old_root_holder_fn,
+            new_plan,
+            new_root_comp,
+            new_root_ic,
+            &[],
+            &new_root_holder_fn,
+            pair_index,
+            &[],
+            engine_next,
+            ab_pool,
+            &mut root_kept_old,
+            &mut new_root_elem_ids,
+            &mut root_pooled_skip,
+            &mut root_created_objs,
+            &mut root_shared_defs,
+            &mut inst_writes,
+        )?;
+    }
+    if !new_root_ic.is_empty() {
+        groups_for_inst.push(AssignedContentGroup {
+            node: None,
+            region_k: None,
+            ab_owner_node: None,
+            live_ids: build_group_live_ids(new_root_ic, &new_root_elem_ids, &root_pooled_skip),
+            shared_defs: core::mem::take(&mut root_shared_defs),
+        });
+    }
+
+    // Record root kept elements before checking inline arms (so `holder_dropped`
+    // sees the exact kept set of `instance_content`).
+    kept_old_by_node.insert(None, root_kept_old.clone());
+
+    // Reconcile root showing inline created arms.
+    let new_root_regions = new_t.regions_of(new_root_comp).unwrap_or(&[]);
+    let old_root_regions = old_t.regions_of(old_root_comp).unwrap_or(&[]);
+    let mut root_showing: Vec<Option<u32>> = new_root_regions
+        .iter()
+        .map(|r| (r.kind == RegionKind::For).then_some(0))
+        .collect();
+    let root_made: Vec<Option<u64>> = vec![None; new_root_regions.len()];
+
+    for (old_k, old_reg) in old_root_regions.iter().enumerate() {
+        let Some(old_arm_pos) = old_root_state.showing.get(old_k).copied().flatten() else {
+            continue;
+        };
+        if matches!(old_reg.kind, RegionKind::For | RegionKind::Children) {
+            continue;
+        }
+        let Some(old_arm_id) = old_reg.arms.nth(old_arm_pos) else { continue };
+        if !old_t.arms.get(old_arm_id.index()).is_some_and(|r| r.is_created_object()) {
+            continue;
+        }
+        let old_arm_els = old_plan.arm_content(old_arm_id);
+        let matched_new = root_region_map.get(&old_k).copied().and_then(|new_k| {
+            let new_reg = new_root_regions.get(new_k)?;
+            let new_arm_pos = (old_arm_pos < new_reg.arms.len).then_some(old_arm_pos)?;
+            let new_arm_id = new_reg.arms.nth(new_arm_pos)?;
+            new_t
+                .arms
+                .get(new_arm_id.index())
+                .is_some_and(|r| r.is_created_object())
+                .then_some((new_k, new_arm_pos, new_arm_id))
+        });
+        if let Some((new_k, new_arm_pos, new_arm_id)) = matched_new {
+            if let Some(slot) = root_showing.get_mut(new_k) {
+                *slot = Some(new_arm_pos);
+            }
+            let new_arm_els = new_plan.arm_content(new_arm_id);
+            let mut arm_shared_defs = Vec::new();
+            let mut arm_pooled_skip = BTreeSet::new();
+            let ab_pool = pooled_shared_defs.entry(root_ab_key).or_default();
+            reconcile_content_elements(
+                old_plan,
+                old_root_comp,
+                old_arm_els,
+                &old_root_elem_ids,
+                &[],
+                &old_root_holder_fn,
+                new_plan,
+                new_root_comp,
+                new_arm_els,
+                &[],
+                &new_root_holder_fn,
+                pair_index,
+                &[],
+                engine_next,
+                ab_pool,
+                &mut root_kept_old,
+                &mut new_root_elem_ids,
+                &mut arm_pooled_skip,
+                &mut root_created_objs,
+                &mut arm_shared_defs,
+                &mut inst_writes,
+            )?;
+            kept_old_by_node.insert(None, root_kept_old.clone());
+            groups_for_inst.push(AssignedContentGroup {
+                node: None,
+                region_k: Some(new_k),
+                ab_owner_node: None,
+                live_ids: build_group_live_ids(new_arm_els, &new_root_elem_ids, &arm_pooled_skip),
+                shared_defs: arm_shared_defs,
+            });
+        } else {
+            // Unpaired showing arm: drop EVERY top-level `ElementAt::Arm(_)`
+            // root element if its holder element was actually kept.
+            let holder_dropped = is_old_holder_dropped(
+                old_plan,
+                old_root_comp,
+                old_nested,
+                &old_node_comps,
+                None,
+                old_reg.object,
+                &kept_old_by_node,
+            );
+            if !holder_dropped {
+                for &arm_el in old_arm_els {
+                    if matches!(old_t.elements.get(arm_el.index()).map(|r| r.at), Some(ElementAt::Arm(_)))
+                        && let Some(root_id) = old_root_elem_ids.get(&arm_el).and_then(|ids| ids.first()).copied()
+                    {
+                        inst_writes.drops.push(Write::Drop {
+                            at: Vec::new(),
+                            id: root_id,
+                            exit: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Preserve `showing` for matched non-component `.riv` object arms;
+    // component-showing regions (`Use`, `Children`, `For`, component `If`/`Match`)
+    // record their `showing` entries when their child nodes migrate below so
+    // `showing` and `nested` always stay consistent for `settle_tree`.
+    for (&old_k, &new_k) in &root_region_map {
+        let Some(old_reg) = old_root_regions.get(old_k) else { continue };
+        let Some(new_reg) = new_root_regions.get(new_k) else { continue };
+        if root_showing.get(new_k).copied().flatten().is_some() {
+            continue;
+        }
+        if !matches!(old_reg.kind, RegionKind::Use | RegionKind::Children | RegionKind::For)
+            && let Some(arm_pos) = old_root_state.showing.get(old_k).copied().flatten()
+            && arm_pos < new_reg.arms.len
+            && new_reg
+                .arms
+                .nth(arm_pos)
+                .and_then(|a| new_t.arms.get(a.index()))
+                .is_some_and(|r| !r.is_created_object() && matches!(r.shows, primer_plan::Shows::Object(_)))
+            && let Some(slot) = root_showing.get_mut(new_k)
+        {
+            *slot = Some(arm_pos);
+        }
+    }
+
+    let root_written = preserve_written_bindings(
+        old_plan,
+        old_root_comp,
+        old_root_state,
+        &old_root_elem_ids,
+        new_plan,
+        new_root_comp,
+        &new_root_elem_ids,
+        &root_created_objs,
+    );
+
+    let mut new_root_state = ComponentView {
+        slots: root_slots,
+        props: root_props,
+        item: None,
+        written: root_written,
+        inputs: vec![None; new_t.inputs_of(new_root_comp).map_or(0, |s| s.len())],
+        showing: root_showing,
+        made: root_made,
+        made_with: None,
+        exit_defs: Vec::new(),
+        follow_defs: Vec::new(),
+        shared_defs: Vec::new(),
+        follow_motions: vec![None; new_t.follows_of(new_root_comp).len()],
+        motion_defs: Vec::new(),
+        live_motions: vec![None; new_t.motions_of(new_root_comp).len()],
+        carry_easing: None,
+        carry_defs: None,
+        fresh: true,
+    };
+
+    // Migrate nested nodes top-down.
+    for (old_idx, old_node) in old_nested.iter().enumerate() {
+        let Ok(old_idx_u32) = u32::try_from(old_idx) else { continue };
+        let Some(old_comp) = old_node_comps.get(old_idx).copied().flatten() else {
+            continue;
+        };
+        let old_comp_name = old_t
+            .components
+            .get(old_comp.index())
+            .and_then(|c| old_t.string(c.name))
+            .ok_or_else(|| AdoptRefused::MissingComponent("unnamed live nested component".to_owned()))?;
+        // Under `PreserveLive`, every live component must still exist in the new plan.
+        if matches!(slot_policy, SlotAdoptionPolicy::PreserveLive) && !new_idx.components.contains_key(old_comp_name) {
+            return Err(AdoptRefused::MissingComponent(format!(
+                "live nested component `{old_comp_name}` was removed from the new plan"
+            )));
+        }
+
+        let old_ep = engine_path_in(old_plan, old_nested, Some(old_idx_u32));
+        stop_old_motions(&old_node.state, old_remap, &old_ep, &mut inst_writes.ends);
+        if let Some(hold) = keyframes_hold {
+            let already_paused = hold.paused_motion_ids();
+            inst_writes
+                .ends
+                .retain(|w| !matches!(w, Write::End { motion, .. } if already_paused.contains(motion)));
+        }
+
+        // Check if parent migrated.
+        let new_parent: Option<u32> = match old_node.parent {
+            None => None,
+            Some(p) => match old_to_new_nested.get(&p).copied() {
+                Some(np) => Some(np),
+                None => continue, // Parent subtree already dropped.
+            },
+        };
+
+        let old_parent_comp = match old_node.parent {
+            None => old_root_comp,
+            Some(p) => match old_node_comps.get(p as usize).copied().flatten() {
+                Some(c) => c,
+                None => continue,
+            },
+        };
+        let new_parent_comp = match new_parent {
+            None => new_root_comp,
+            Some(np) => match new_node_comps.get(np as usize).copied() {
+                Some(c) => c,
+                None => continue,
+            },
+        };
+        let old_parent_row = old_t
+            .components
+            .get(old_parent_comp.index())
+            .ok_or_else(|| AdoptRefused::MachineRejected("missing old parent component".to_owned()))?;
+        let old_reg_k = old_node
+            .step
+            .region
+            .0
+            .checked_sub(old_parent_row.regions.start)
+            .and_then(|o| usize::try_from(o).ok());
+
+        let mapped_new_reg = old_reg_k.and_then(|ok| {
+            old_to_new_region_by_node
+                .get(&old_node.parent)
+                .and_then(|m| m.get(&ok).copied())
+        });
+
+        let new_parent_row = new_t
+            .components
+            .get(new_parent_comp.index())
+            .ok_or_else(|| AdoptRefused::MachineRejected("missing new parent component".to_owned()))?;
+
+        let mapped_step = mapped_new_reg.and_then(|nk| {
+            let new_reg_id = RegionId(new_parent_row.regions.start.saturating_add(u32::try_from(nk).ok()?));
+            Some((nk, Step { region: new_reg_id, key: old_node.step.key.clone() }))
+        });
+
+        // Check if this nested node's region still exists and still shows the
+        // same component name.
+        let new_child_comp = mapped_step.as_ref().and_then(|(_, step)| {
+            let reg = new_t.regions.get(step.region.index())?;
+            if reg.kind == RegionKind::Children {
+                // Resolve slot fill via temporary probe.
+                let probe = Nested {
+                    parent: new_parent,
+                    step: step.clone(),
+                    state: old_node.state.clone(),
+                };
+                let mut tmp = new_nested.clone();
+                tmp.push(probe);
+                nested_component_in(new_plan, &tmp, tmp.len().saturating_sub(1))
+            } else {
+                let arm_pos = match step.key {
+                    Key::Arm(a) => a,
+                    Key::Row(_) => 0,
+                };
+                let arm = reg.arms.nth(arm_pos)?;
+                match new_t.arms.get(arm.index())?.shows {
+                    primer_plan::Shows::Component { component, .. } => Some(component),
+                    primer_plan::Shows::Object(_) => None,
+                }
+            }
+        });
+
+        let same_comp = new_child_comp.is_some_and(|nc| {
+            new_t
+                .components
+                .get(nc.index())
+                .and_then(|c| new_t.string(c.name))
+                == Some(old_comp_name)
+        });
+
+        // Check whether this nested node was actively showing in its old parent
+        // (as opposed to a carried hidden non-reset arm).
+        let old_parent_showing_arm = old_reg_k.and_then(|ok| match old_node.parent {
+            None => old_root_state.showing.get(ok).copied().flatten(),
+            Some(p) => old_nested.get(p as usize).and_then(|n| n.state.showing.get(ok).copied().flatten()),
+        });
+        let was_showing_arm = match old_node.step.key {
+            Key::Row(_) => true,
+            Key::Arm(arm_pos) => old_parent_showing_arm == Some(arm_pos),
+        };
+        let carried_hidden_forbidden = !was_showing_arm
+            && mapped_step.as_ref().is_some_and(|(_, step)| {
+                new_t
+                    .regions
+                    .get(step.region.index())
+                    .is_some_and(|r| r.reset || matches!(r.kind, RegionKind::Use | RegionKind::Children))
+            });
+
+        let drop_old_child = |inst_writes: &mut AdoptWrites| {
+            let placed_holder_dropped = is_placed_node(old_plan, old_nested, Some(old_idx_u32))
+                && old_t
+                    .regions
+                    .get(old_node.step.region.index())
+                    .is_some_and(|reg| {
+                        is_old_holder_dropped(
+                            old_plan,
+                            old_root_comp,
+                            old_nested,
+                            &old_node_comps,
+                            old_node.parent,
+                            reg.object,
+                            &kept_old_by_node,
+                        )
+                    });
+            if !placed_holder_dropped
+                && let Some(old_ids) = old_node_elem_ids.get(old_idx)
+            {
+                drop_old_subtree_elements(old_plan, old_comp, &old_node.state, old_ids, &old_ep, &mut inst_writes.drops);
+            }
+        };
+
+        let (Some((new_parent_reg_k, new_step)), Some(new_comp)) = (
+            mapped_step.filter(|_| !carried_hidden_forbidden),
+            new_child_comp.filter(|_| same_comp),
+        ) else {
+            drop_old_child(&mut inst_writes);
+            continue;
+        };
+
+        // Check `for` row item type compatibility.
+        let new_item = if let Some(old_row_item) = &old_node.state.item {
+            let new_reg = new_t
+                .regions
+                .get(new_step.region.index())
+                .ok_or_else(|| AdoptRefused::IncompatibleState("for region missing".to_owned()))?;
+            let old_reg = old_t
+                .regions
+                .get(old_node.step.region.index())
+                .ok_or_else(|| AdoptRefused::IncompatibleState("old for region missing".to_owned()))?;
+            let item_compatible = match (old_reg.item, new_reg.item) {
+                (Some(old_item_ty), Some(new_item_ty)) => {
+                    types_compatible(old_t, old_item_ty, new_t, new_item_ty, 0) && new_t.fits(&old_row_item.item, new_item_ty)
+                }
+                _ => true,
+            };
+            if !item_compatible {
+                match slot_policy {
+                    SlotAdoptionPolicy::PreserveLive => {
+                        return Err(AdoptRefused::IncompatibleState(format!(
+                            "for row item type changed incompatibly on `{old_comp_name}`"
+                        )));
+                    }
+                    SlotAdoptionPolicy::ReevaluateAtRest { .. } => {
+                        drop_old_child(&mut inst_writes);
+                        continue;
+                    }
+                }
+            }
+            Some(RowItem {
+                item: old_row_item.item.clone(),
+                index: old_row_item.index,
+            })
+        } else {
+            None
+        };
+
+        // Migrate nested component's own slots and props.
+        let (child_slots, child_props) = match slot_policy {
+            SlotAdoptionPolicy::PreserveLive => migrate_component_slots_and_props(
+                old_plan,
+                old_comp,
+                &old_node.state,
+                new_plan,
+                new_comp,
+                env.clone(),
+                place,
+            )?,
+            SlotAdoptionPolicy::ReevaluateAtRest { .. } => {
+                component_initial_slots_and_props(new_plan, new_comp, &[], &[], env.clone(), place)
+                    .map_err(|_| AdoptRefused::MachineRejected(format!("failed to initialize nested `{old_comp_name}`")))?
+            }
+        };
+
+        let new_nested_idx = u32::try_from(new_nested.len())
+            .map_err(|_| AdoptRefused::MachineRejected("nested index overflow".to_owned()))?;
+        let child_region_map = match_regions(old_plan, old_comp, new_plan, new_comp, pair_index);
+        old_to_new_region_by_node.insert(Some(old_idx_u32), child_region_map.clone());
+
+        // Push placeholder node first so `placed_arm_chain_in` / `engine_path_in`
+        // can inspect it.
+        let new_child_regions = new_t.regions_of(new_comp).unwrap_or(&[]);
+        let old_child_regions = old_t.regions_of(old_comp).unwrap_or(&[]);
+        let placeholder_state = ComponentView {
+            slots: child_slots,
+            props: child_props,
+            item: new_item,
+            written: vec![None; new_t.bindings_of(new_comp).map_or(0, |s| s.len())],
+            inputs: vec![None; new_t.inputs_of(new_comp).map_or(0, |s| s.len())],
+            showing: vec![None; new_child_regions.len()],
+            made: vec![None; new_child_regions.len()],
+            made_with: None,
+            exit_defs: Vec::new(),
+            follow_defs: Vec::new(),
+            shared_defs: Vec::new(),
+            follow_motions: vec![None; new_t.follows_of(new_comp).len()],
+            motion_defs: Vec::new(),
+            live_motions: vec![None; new_t.motions_of(new_comp).len()],
+            carry_easing: None,
+            carry_defs: None,
+            fresh: true,
+        };
+        new_nested.push(Nested {
+            parent: new_parent,
+            step: new_step.clone(),
+            state: placeholder_state,
+        });
+        new_node_comps.push(new_comp);
+        new_node_elem_ids.push(BTreeMap::new());
+        old_to_new_nested.insert(old_idx_u32, new_nested_idx);
+
+        // Update parent's `showing` entry for this migrated child so `showing`
+        // and `nested` always agree for `settle_tree`.
+        let parent_showing = match new_parent {
+            None => new_root_state.showing.get_mut(new_parent_reg_k),
+            Some(np) => new_nested.get_mut(np as usize).and_then(|n| n.state.showing.get_mut(new_parent_reg_k)),
+        };
+        if let Some(slot) = parent_showing {
+            match new_step.key {
+                Key::Row(_) => {
+                    let cur = slot.unwrap_or(0);
+                    *slot = Some(cur.saturating_add(1));
+                }
+                Key::Arm(arm_pos) if was_showing_arm => {
+                    *slot = Some(arm_pos);
+                }
+                Key::Arm(_) => {}
+            }
+        }
+
+        let old_placing = placed_arm_chain_in(old_plan, old_nested, Some(old_idx_u32));
+        let new_placing = placed_arm_chain_in(new_plan, &new_nested, Some(new_nested_idx));
+        let new_ep = engine_path_in(new_plan, &new_nested, Some(new_nested_idx));
+        let child_ab_owner_node = ab_owner_node_in(new_plan, &new_nested, Some(new_nested_idx));
+        let child_ab_key = if is_empty_surface {
+            AbOwnerKey::Page(bottom_page_id)
+        } else {
+            AbOwnerKey::Node(instance_id, child_ab_owner_node)
+        };
+
+        let empty_map = BTreeMap::new();
+        let old_ids_for_node = old_node_elem_ids.get(old_idx).unwrap_or(&empty_map);
+        let mut child_elem_ids: BTreeMap<ElementId, Vec<u64>> = BTreeMap::new();
+        let mut child_created_objs: BTreeSet<u64> = BTreeSet::new();
+        let mut child_shared_defs: Vec<(ElementObjectId, u64)> = Vec::new();
+        let mut child_kept_old: BTreeSet<ElementId> = BTreeSet::new();
+        let mut child_pooled_skip: BTreeSet<(ElementId, u32)> = BTreeSet::new();
+
+        let resolve_new_holder_for_child = |holder: ObjectId, cur_child_ids: &BTreeMap<ElementId, Vec<u64>>| -> Option<ObjectRef> {
+            if let Some((el, pos)) = new_plan.made_object(new_comp, holder) {
+                return cur_child_ids
+                    .get(&el)
+                    .and_then(|ids| ids.get(pos as usize))
+                    .copied()
+                    .map(ObjectRef::Id);
+            }
+            let mut cur = Some(new_nested_idx);
+            let mut obj = holder;
+            for _ in 0..=32 {
+                if cur != Some(new_nested_idx) {
+                    let (comp, elem_ids) = match cur {
+                        None => (new_root_comp, &new_root_elem_ids),
+                        Some(i) => (*new_node_comps.get(i as usize)?, new_node_elem_ids.get(i as usize)?),
+                    };
+                    if let Some((el, pos)) = new_plan.made_object(comp, obj) {
+                        return elem_ids.get(&el).and_then(|ids| ids.get(pos as usize)).copied().map(ObjectRef::Id);
+                    }
+                }
+                if !is_placed_node(new_plan, &new_nested, cur) {
+                    return Some(ObjectRef::File(obj));
+                }
+                if obj != ObjectId(0) {
+                    return None;
+                }
+                let n = cur.and_then(|i| new_nested.get(i as usize))?;
+                obj = new_t.regions.get(n.step.region.index())?.object;
+                cur = n.parent;
+            }
+            None
+        };
+        let old_holder_for_child = |holder: ObjectId, _: &BTreeMap<ElementId, Vec<u64>>| resolve_old_holder(Some(old_idx_u32), holder);
+
+        // Reconcile nested node's `instance_content`.
+        let old_ic = if old_node.state.made_with.is_some() {
+            old_plan.instance_content(old_comp)
+        } else {
+            &[]
+        };
+        let new_ic = new_plan.instance_content(new_comp);
+        if !old_ic.is_empty() || !new_ic.is_empty() {
+            let ab_pool = pooled_shared_defs.entry(child_ab_key).or_default();
+            reconcile_content_elements(
+                old_plan,
+                old_comp,
+                old_ic,
+                old_ids_for_node,
+                &old_placing,
+                &old_holder_for_child,
+                new_plan,
+                new_comp,
+                new_ic,
+                &new_placing,
+                &resolve_new_holder_for_child,
+                pair_index,
+                &new_ep,
+                engine_next,
+                ab_pool,
+                &mut child_kept_old,
+                &mut child_elem_ids,
+                &mut child_pooled_skip,
+                &mut child_created_objs,
+                &mut child_shared_defs,
+                &mut inst_writes,
+            )?;
+        }
+        if !new_ic.is_empty() {
+            groups_for_inst.push(AssignedContentGroup {
+                node: Some(new_nested_idx),
+                region_k: None,
+                ab_owner_node: child_ab_owner_node,
+                live_ids: build_group_live_ids(new_ic, &child_elem_ids, &child_pooled_skip),
+                shared_defs: core::mem::take(&mut child_shared_defs),
+            });
+        }
+        kept_old_by_node.insert(Some(old_idx_u32), child_kept_old.clone());
+
+        // Reconcile nested node's showing inline created arms.
+        let mut child_showing: Vec<Option<u32>> = new_child_regions
+            .iter()
+            .map(|r| (r.kind == RegionKind::For).then_some(0))
+            .collect();
+        for (old_k, old_reg) in old_child_regions.iter().enumerate() {
+            let Some(old_arm_pos) = old_node.state.showing.get(old_k).copied().flatten() else {
+                continue;
+            };
+            if matches!(old_reg.kind, RegionKind::For | RegionKind::Children) {
+                continue;
+            }
+            let Some(old_arm_id) = old_reg.arms.nth(old_arm_pos) else { continue };
+            if !old_t.arms.get(old_arm_id.index()).is_some_and(|r| r.is_created_object()) {
+                continue;
+            }
+            let old_arm_els = old_plan.arm_content(old_arm_id);
+            let matched_new = child_region_map.get(&old_k).copied().and_then(|new_k| {
+                let new_reg = new_child_regions.get(new_k)?;
+                let new_arm_pos = (old_arm_pos < new_reg.arms.len).then_some(old_arm_pos)?;
+                let new_arm_id = new_reg.arms.nth(new_arm_pos)?;
+                new_t
+                    .arms
+                    .get(new_arm_id.index())
+                    .is_some_and(|r| r.is_created_object())
+                    .then_some((new_k, new_arm_pos, new_arm_id))
+            });
+            if let Some((new_k, new_arm_pos, new_arm_id)) = matched_new {
+                if let Some(slot) = child_showing.get_mut(new_k) {
+                    *slot = Some(new_arm_pos);
+                }
+                let new_arm_els = new_plan.arm_content(new_arm_id);
+                let mut arm_shared_defs = Vec::new();
+                let mut arm_pooled_skip = BTreeSet::new();
+                let ab_pool = pooled_shared_defs.entry(child_ab_key).or_default();
+                reconcile_content_elements(
+                    old_plan,
+                    old_comp,
+                    old_arm_els,
+                    old_ids_for_node,
+                    &old_placing,
+                    &old_holder_for_child,
+                    new_plan,
+                    new_comp,
+                    new_arm_els,
+                    &new_placing,
+                    &resolve_new_holder_for_child,
+                    pair_index,
+                    &new_ep,
+                    engine_next,
+                    ab_pool,
+                    &mut child_kept_old,
+                    &mut child_elem_ids,
+                    &mut arm_pooled_skip,
+                    &mut child_created_objs,
+                    &mut arm_shared_defs,
+                    &mut inst_writes,
+                )?;
+                kept_old_by_node.insert(Some(old_idx_u32), child_kept_old.clone());
+                groups_for_inst.push(AssignedContentGroup {
+                    node: Some(new_nested_idx),
+                    region_k: Some(new_k),
+                    ab_owner_node: child_ab_owner_node,
+                    live_ids: build_group_live_ids(new_arm_els, &child_elem_ids, &arm_pooled_skip),
+                    shared_defs: arm_shared_defs,
+                });
+            } else {
+                let holder_dropped = is_old_holder_dropped(
+                    old_plan,
+                    old_root_comp,
+                    old_nested,
+                    &old_node_comps,
+                    Some(old_idx_u32),
+                    old_reg.object,
+                    &kept_old_by_node,
+                );
+                if !holder_dropped {
+                    for &arm_el in old_arm_els {
+                        if matches!(old_t.elements.get(arm_el.index()).map(|r| r.at), Some(ElementAt::Arm(_)))
+                            && let Some(root_id) = old_ids_for_node.get(&arm_el).and_then(|ids| ids.first()).copied()
+                        {
+                            inst_writes.drops.push(Write::Drop {
+                                at: new_ep.clone(),
+                                id: root_id,
+                                exit: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Preserve `showing` for matched non-component `.riv` object arms.
+        for (&old_k, &new_k) in &child_region_map {
+            let Some(old_reg) = old_child_regions.get(old_k) else { continue };
+            let Some(new_reg) = new_child_regions.get(new_k) else { continue };
+            if child_showing.get(new_k).copied().flatten().is_some() {
+                continue;
+            }
+            if !matches!(old_reg.kind, RegionKind::Use | RegionKind::Children | RegionKind::For)
+                && let Some(arm_pos) = old_node.state.showing.get(old_k).copied().flatten()
+                && arm_pos < new_reg.arms.len
+                && new_reg
+                    .arms
+                    .nth(arm_pos)
+                    .and_then(|a| new_t.arms.get(a.index()))
+                    .is_some_and(|r| !r.is_created_object() && matches!(r.shows, primer_plan::Shows::Object(_)))
+                && let Some(slot) = child_showing.get_mut(new_k)
+            {
+                *slot = Some(arm_pos);
+            }
+        }
+
+        let child_written = preserve_written_bindings(
+            old_plan,
+            old_comp,
+            &old_node.state,
+            old_ids_for_node,
+            new_plan,
+            new_comp,
+            &child_elem_ids,
+            &child_created_objs,
+        );
+
+        if let Some(node_mut) = new_nested.get_mut(new_nested_idx as usize) {
+            node_mut.state.showing = child_showing;
+            node_mut.state.written = child_written;
+        }
+        if let Some(slot) = new_node_elem_ids.get_mut(new_nested_idx as usize) {
+            *slot = child_elem_ids;
+        }
+    }
+
+    Ok(ReconciledComponentTree {
+        root_state: new_root_state,
+        nested: new_nested,
+        step3_writes: inst_writes.finish(),
+        groups: groups_for_inst,
+    })
+}
+
+/// Assign contiguous machine IDs (`made_with`, `made[k]`, `shared_defs`) across
+/// all reconciled content groups on one page/board and build its flat bijective
+/// [`IdRemap`]. Returns `(remap, machine_next)`.
+fn assign_page_groups(
+    groups: &[(usize, AssignedContentGroup)],
+    after_creates: u64,
+    is_empty_surface: bool,
+    bottom_iv_idx: Option<usize>,
+    instances: &mut [InstanceView],
+) -> Result<(IdRemap, u64), AdoptRefused> {
+    let mut machine_next = after_creates;
+    let mut used_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut remap = IdRemap::default();
+
+    for (iv_idx, group) in groups {
+        let len = u64::try_from(group.live_ids.len())
+            .map_err(|_| AdoptRefused::MachineRejected("content group size overflow".to_owned()))?;
+        if len == 0 {
+            continue;
+        }
+        let first_some = group
+            .live_ids
+            .iter()
+            .enumerate()
+            .find_map(|(i, opt)| opt.map(|id| (i, id)));
+        let candidate_first = first_some
+            .and_then(|(i, id)| u64::try_from(i).ok().and_then(|o| id.checked_sub(o)));
+        let contiguous = candidate_first.is_some_and(|first| {
+            first > 0
+                && group.live_ids.iter().enumerate().all(|(i, opt)| match opt {
+                    None => true,
+                    Some(id) => u64::try_from(i).ok().and_then(|o| first.checked_add(o)) == Some(*id),
+                })
+        });
+        let candidate_end = candidate_first.and_then(|f| f.checked_add(len));
+        let overlaps = match (candidate_first, candidate_end) {
+            (Some(first), Some(end)) => {
+                end > machine_next || used_ranges.iter().any(|&(s, e)| first < e && s < end)
+            }
+            _ => true,
+        };
+
+        let base = if contiguous && !overlaps {
+            let first = candidate_first.unwrap_or(0);
+            if let Some(end) = candidate_end {
+                used_ranges.push((first, end));
+            }
+            first
+        } else {
+            let b = machine_next;
+            let end = b
+                .checked_add(len)
+                .ok_or_else(|| AdoptRefused::MachineRejected("machine ID space exhausted".to_owned()))?;
+            machine_next = end;
+            used_ranges.push((b, end));
+            for (offset, opt_e_id) in group.live_ids.iter().enumerate() {
+                if let Some(e_id) = *opt_e_id
+                    && let Ok(off_u64) = u64::try_from(offset)
+                    && let Some(m_id) = b.checked_add(off_u64)
+                {
+                    remap.insert(m_id, e_id)?;
+                }
+            }
+            b
+        };
+
+        if let Some(iv) = instances.get_mut(*iv_idx) {
+            let state_opt = match group.node {
+                None => iv.state.as_mut(),
+                Some(n) => iv.nested.get_mut(n as usize).map(|node| &mut node.state),
+            };
+            if let Some(st) = state_opt {
+                match group.region_k {
+                    None => st.made_with = Some(base),
+                    Some(k) => {
+                        if let Some(slot) = st.made.get_mut(k) {
+                            *slot = Some(base);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !group.shared_defs.is_empty() {
+            let owner_state = if is_empty_surface {
+                let target_iv = bottom_iv_idx.unwrap_or(*iv_idx);
+                instances.get_mut(target_iv).and_then(|iv| iv.state.as_mut())
+            } else {
+                instances.get_mut(*iv_idx).and_then(|iv| match group.ab_owner_node {
+                    None => iv.state.as_mut(),
+                    Some(n) => iv.nested.get_mut(n as usize).map(|node| &mut node.state),
+                })
+            };
+            if let Some(owner_st) = owner_state {
+                for &(def_key, e_id) in &group.shared_defs {
+                    let m_id = remap.to_machine(e_id);
+                    if m_id > 0 && m_id < machine_next {
+                        match owner_st.shared_defs.binary_search_by_key(&def_key, |(k, _)| *k) {
+                            Ok(_) => {}
+                            Err(pos) => owner_st.shared_defs.insert(pos, (def_key, m_id)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !remap.is_bijective() {
+        return Err(AdoptRefused::MachineRejected(
+            "constructed page ID remap is not bijective".to_owned(),
+        ));
+    }
+    Ok((remap, machine_next))
+}
+
+/// Adopt a standalone component view (`old_view`, `old_nested`) from `old_plan`
+/// onto `new_plan` atomically, preserving live engine object IDs for paired
+/// elements, emitting minimal scene [`Operation`]s (`Create`/`MoveId` before
+/// `Drop`), and returning the updated `(view, nested, remap, next_engine_id,
+/// operations)`.
+///
+/// Pure and atomic: inputs are borrowed immutably, so returning
+/// `Err(AdoptRefused)` leaves the caller's state completely untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn adopt_component_view(
+    old_plan: &Plan,
+    new_plan: &Plan,
+    old_component: ComponentId,
+    new_component: ComponentId,
+    old_view: &ComponentView,
+    old_nested: &[Nested],
+    old_remap: &IdRemap,
+    next_engine_id: u64,
+    new_props: &[(u32, Value)],
+    slot_policy: SlotAdoptionPolicy<'_>,
+    env: Environment,
+    place: Place,
+    pairs: &[(ElementKey, ElementKey)],
+) -> Result<AdoptedComponentView, AdoptRefused> {
+    let old_t = old_plan.tables();
+    let new_t = new_plan.tables();
+
+    if old_t.header.kind != new_t.header.kind {
+        return Err(AdoptRefused::IncompatibleSurface(
+            "plan kind changed between old and new plan".to_owned(),
+        ));
+    }
+    if !old_remap.is_bijective() {
+        return Err(AdoptRefused::MachineRejected(
+            "existing ID remap is not bijective".to_owned(),
+        ));
+    }
+
+    let old_root_name = old_t
+        .components
+        .get(old_component.index())
+        .and_then(|c| old_t.string(c.name))
+        .ok_or_else(|| AdoptRefused::MissingComponent("old root component missing".to_owned()))?;
+    let new_root_name = new_t
+        .components
+        .get(new_component.index())
+        .and_then(|c| new_t.string(c.name))
+        .ok_or_else(|| AdoptRefused::MissingComponent("new root component missing".to_owned()))?;
+    if old_root_name != new_root_name {
+        return Err(AdoptRefused::MissingComponent(format!(
+            "root component changed from `{old_root_name}` to `{new_root_name}`"
+        )));
+    }
+
+    // 1. Validate element pairs and build name index into `new_plan`.
+    let pair_index = validate_pairs(old_t, new_t, pairs)?;
+    let new_idx = NewIndex::build(new_t);
+
+    // 2. Establish a collision-free starting engine ID strictly above every
+    // live object ID in `(old_view, old_nested)`, `old_remap`, and `next_engine_id`.
+    let mut engine_next = next_engine_id
+        .max(1)
+        .max(old_remap.max_engine_id().saturating_add(1))
+        .max(
+            max_live_engine_id(old_plan, old_component, old_view, old_nested, old_remap)
+                .saturating_add(1),
+        );
+
+    // 3. Reconcile root & nested component trees, staging causal-ordered writes
+    // (`End` -> `Create` -> `MoveId` -> `Drop` -> `SetId`).
+    let mut pooled_shared_defs: BTreeMap<AbOwnerKey, BTreeMap<ElementObjectId, u64>> = BTreeMap::new();
+    let reconciled = reconcile_component_tree(
+        old_plan,
+        old_component,
+        old_view,
+        old_nested,
+        old_remap,
+        old_view.shared_defs.as_slice(),
+        new_plan,
+        new_component,
+        &new_idx,
+        &pair_index,
+        new_props,
+        slot_policy,
+        &env,
+        place,
+        true,
+        0,
+        0,
+        None,
+        &mut engine_next,
+        &mut pooled_shared_defs,
+    )?;
+
+    // 4. Assign contiguous machine IDs and build the flat bijective `IdRemap`.
+    let indexed_groups: Vec<(usize, AssignedContentGroup)> =
+        reconciled.groups.into_iter().map(|g| (0usize, g)).collect();
+    let mut single_instance = [InstanceView {
+        instance: nux_machine::Instance(0),
+        place,
+        state: Some(reconciled.root_state),
+        nested: reconciled.nested,
+        next_id: engine_next,
+        asleep: false,
+    }];
+    let (remap, machine_next) = assign_page_groups(&indexed_groups, engine_next, true, Some(0), &mut single_instance)?;
+    let [iv] = single_instance;
+    let migrated_root = iv
+        .state
+        .ok_or_else(|| AdoptRefused::MachineRejected("missing migrated root state".to_owned()))?;
+    let migrated_nested = iv.nested;
+
+    // 5. Settle and reactively re-evaluate against `new_plan`.
+    let (effective_props, effective_own, reevaluate_own) = match slot_policy {
+        SlotAdoptionPolicy::PreserveLive => {
+            let mut props_list = Vec::with_capacity(migrated_root.props.len());
+            for (idx, val) in migrated_root.props.iter().enumerate() {
+                if let Ok(pos) = u32::try_from(idx) {
+                    props_list.push((pos, val.clone()));
+                }
+            }
+            (props_list, Vec::new(), false)
+        }
+        SlotAdoptionPolicy::ReevaluateAtRest { overridden_own } => {
+            let valid_props = filter_valid_props(new_t, new_component, new_props)?;
+            let valid_own = filter_valid_own(new_t, new_component, overridden_own)?;
+            (valid_props, valid_own, true)
+        }
+    };
+
+    let (final_view, final_nested, step4_writes, final_next_id) = follow_component_view(
+        new_plan,
+        new_component,
+        migrated_root,
+        migrated_nested,
+        machine_next,
+        &effective_props,
+        &effective_own,
+        reevaluate_own,
+        env,
+        place,
+    )
+    .map_err(|_| AdoptRefused::MachineRejected("migrated component view failed to settle or evaluate on new plan".to_owned()))?;
+
+    // 6. Combine Step 3 writes (already in engine ID space) with Step 4 writes
+    // translated via `remap`, and lower to `nux_scene_driver::Operation`s.
+    let mut all_writes = reconciled.step3_writes;
+    all_writes.extend(remap.translate_writes_to_engine(&step4_writes));
+    let operations = surface_operations(&all_writes)
+        .map_err(|_| AdoptRefused::MachineRejected("failed to lower surface operations".to_owned()))?;
+
+    Ok(AdoptedComponentView {
+        view: final_view,
+        nested: final_nested,
+        remap,
+        next_engine_id: final_next_id,
+        operations,
+    })
+}
+
 /// Execute [`Session::adopt`] atomically.
 pub(crate) fn adopt_session(
     session: &mut Session,
@@ -3359,800 +4682,43 @@ pub(crate) fn adopt_session(
         };
 
         let engine_next = page_engine_next.entry(bottom).or_insert(1);
-        let mut inst_writes = AdoptWrites::default();
-        let mut groups_for_inst: Vec<AssignedContentGroup> = Vec::new();
-
-        // Collect live element IDs for every node in `old_iv` first so parent
-        // holder resolution works across placed child components.
         let empty_shared: &[(ElementObjectId, u64)] = &[];
         let page_old_shared: &[(ElementObjectId, u64)] = old_page_shared_defs
             .get(&bottom)
             .map_or(empty_shared, Vec::as_slice);
-        let mut old_node_comps: Vec<Option<ComponentId>> = Vec::with_capacity(old_iv.nested.len());
-        let mut old_node_elem_ids: Vec<BTreeMap<ElementId, Vec<u64>>> = Vec::with_capacity(old_iv.nested.len());
-        let root_old_shared = if is_empty_surface {
-            page_old_shared
-        } else {
-            old_root_state.shared_defs.as_slice()
-        };
-        let old_root_elem_ids = collect_old_element_ids(old_plan, old_root_comp, old_root_state, root_old_shared, &old_remap);
-        for (idx, nested) in old_iv.nested.iter().enumerate() {
-            let comp = nested_component_in(old_plan, &old_iv.nested, idx);
-            let ids = if let Some(c) = comp {
-                let ab_shared = if is_empty_surface {
-                    page_old_shared
-                } else {
-                    let ab_node = u32::try_from(idx)
-                        .ok()
-                        .and_then(|i| ab_owner_node_in(old_plan, &old_iv.nested, Some(i)));
-                    match ab_node {
-                        None => old_root_state.shared_defs.as_slice(),
-                        Some(owner_i) => old_iv
-                            .nested
-                            .get(owner_i as usize)
-                            .map_or(old_root_state.shared_defs.as_slice(), |n| n.state.shared_defs.as_slice()),
-                    }
-                };
-                collect_old_element_ids(old_plan, c, &nested.state, ab_shared, &old_remap)
-            } else {
-                BTreeMap::new()
-            };
-            old_node_comps.push(comp);
-            old_node_elem_ids.push(ids);
-        }
-
-        // Helper to resolve `ObjectId` holder in old tree for a given node.
-        let resolve_old_holder = |node: Option<u32>, holder: ObjectId| -> Option<ObjectRef> {
-            let mut cur = node;
-            let mut obj = holder;
-            for _ in 0..=32 {
-                let (comp, elem_ids) = match cur {
-                    None => (old_root_comp, &old_root_elem_ids),
-                    Some(i) => (old_node_comps.get(i as usize).copied().flatten()?, old_node_elem_ids.get(i as usize)?),
-                };
-                if let Some((el, pos)) = old_plan.made_object(comp, obj) {
-                    return elem_ids.get(&el).and_then(|ids| ids.get(pos as usize)).copied().map(ObjectRef::Id);
-                }
-                if !is_placed_node(old_plan, &old_iv.nested, cur) {
-                    return Some(ObjectRef::File(obj));
-                }
-                if obj != ObjectId(0) {
-                    return None;
-                }
-                let n = cur.and_then(|i| old_iv.nested.get(i as usize))?;
-                obj = old_t.regions.get(n.step.region.index())?.object;
-                cur = n.parent;
-            }
-            None
-        };
-
-        // Track migrated new tree nodes, their element IDs, and the exact set
-        // of old elements kept per old node (for accurate `holder_dropped`).
-        let mut new_nested: Vec<Nested> = Vec::new();
-        let mut new_node_comps: Vec<ComponentId> = Vec::new();
-        let mut new_node_elem_ids: Vec<BTreeMap<ElementId, Vec<u64>>> = Vec::new();
-        let mut new_root_elem_ids: BTreeMap<ElementId, Vec<u64>> = BTreeMap::new();
-        let mut old_to_new_nested: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut old_to_new_region_by_node: BTreeMap<Option<u32>, BTreeMap<usize, usize>> = BTreeMap::new();
-        let mut kept_old_by_node: BTreeMap<Option<u32>, BTreeSet<ElementId>> = BTreeMap::new();
-
-        // Migrate root node (`node = None`).
-        let (root_slots, root_props) = migrate_component_slots_and_props(
+        let reconciled = reconcile_component_tree(
             old_plan,
             old_root_comp,
             old_root_state,
+            &old_iv.nested,
+            &old_remap,
+            page_old_shared,
             &plan,
             new_root_comp,
-            env.clone(),
+            &new_idx,
+            &pair_index,
+            &[],
+            SlotAdoptionPolicy::PreserveLive,
+            &env,
             old_iv.place,
+            is_empty_surface,
+            instance.0,
+            bottom,
+            session.keyframes_holds.get(&instance.0),
+            engine_next,
+            &mut pooled_shared_defs,
         )?;
-        stop_old_motions(old_root_state, &old_remap, &[], &mut inst_writes.ends);
-        if let Some(hold) = session.keyframes_holds.get(&instance.0) {
-            let already_paused = hold.paused_motion_ids();
-            inst_writes
-                .ends
-                .retain(|w| !matches!(w, Write::End { motion, .. } if already_paused.contains(motion)));
-            inst_writes.ends.extend(hold.end_resume_writes());
-        }
-        let root_region_map = match_regions(old_plan, old_root_comp, &plan, new_root_comp, &pair_index);
-        old_to_new_region_by_node.insert(None, root_region_map.clone());
 
-        let root_ab_key = if is_empty_surface {
-            AbOwnerKey::Page(bottom)
-        } else {
-            AbOwnerKey::Node(instance.0, None)
-        };
-        let mut root_created_objs: BTreeSet<u64> = BTreeSet::new();
-        let mut root_shared_defs: Vec<(ElementObjectId, u64)> = Vec::new();
-        let mut root_kept_old: BTreeSet<ElementId> = BTreeSet::new();
-        let mut root_pooled_skip: BTreeSet<(ElementId, u32)> = BTreeSet::new();
-        let old_root_holder_fn = |holder: ObjectId, _: &BTreeMap<ElementId, Vec<u64>>| resolve_old_holder(None, holder);
-        let new_root_holder_fn = |holder: ObjectId, cur_elem_ids: &BTreeMap<ElementId, Vec<u64>>| -> Option<ObjectRef> {
-            if let Some((el, pos)) = plan.made_object(new_root_comp, holder) {
-                return cur_elem_ids
-                    .get(&el)
-                    .and_then(|ids| ids.get(pos as usize))
-                    .copied()
-                    .map(ObjectRef::Id);
-            }
-            Some(ObjectRef::File(holder))
-        };
-
-        // Reconcile root `instance_content`.
-        let old_root_ic = if old_root_state.made_with.is_some() {
-            old_plan.instance_content(old_root_comp)
-        } else {
-            &[]
-        };
-        let new_root_ic = plan.instance_content(new_root_comp);
-        if !old_root_ic.is_empty() || !new_root_ic.is_empty() {
-            let ab_pool = pooled_shared_defs.entry(root_ab_key).or_default();
-            reconcile_content_elements(
-                old_plan,
-                old_root_comp,
-                old_root_ic,
-                &old_root_elem_ids,
-                &[],
-                &old_root_holder_fn,
-                &plan,
-                new_root_comp,
-                new_root_ic,
-                &[],
-                &new_root_holder_fn,
-                &pair_index,
-                &[],
-                engine_next,
-                ab_pool,
-                &mut root_kept_old,
-                &mut new_root_elem_ids,
-                &mut root_pooled_skip,
-                &mut root_created_objs,
-                &mut root_shared_defs,
-                &mut inst_writes,
-            )?;
-        }
-        if !new_root_ic.is_empty() {
-            groups_for_inst.push(AssignedContentGroup {
-                node: None,
-                region_k: None,
-                ab_owner_node: None,
-                live_ids: build_group_live_ids(new_root_ic, &new_root_elem_ids, &root_pooled_skip),
-                shared_defs: core::mem::take(&mut root_shared_defs),
-            });
-        }
-
-        // Record root kept elements before checking inline arms (so `holder_dropped`
-        // sees the exact kept set of `instance_content`).
-        kept_old_by_node.insert(None, root_kept_old.clone());
-
-        // Reconcile root showing inline created arms.
-        let new_root_regions = new_t.regions_of(new_root_comp).unwrap_or(&[]);
-        let old_root_regions = old_t.regions_of(old_root_comp).unwrap_or(&[]);
-        let mut root_showing: Vec<Option<u32>> = vec![None; new_root_regions.len()];
-        let root_made: Vec<Option<u64>> = vec![None; new_root_regions.len()];
-
-        for (old_k, old_reg) in old_root_regions.iter().enumerate() {
-            let Some(old_arm_pos) = old_root_state.showing.get(old_k).copied().flatten() else {
-                continue;
-            };
-            if matches!(old_reg.kind, RegionKind::For | RegionKind::Children) {
-                continue;
-            }
-            let Some(old_arm_id) = old_reg.arms.nth(old_arm_pos) else { continue };
-            if !old_t.arms.get(old_arm_id.index()).is_some_and(|r| r.is_created_object()) {
-                continue;
-            }
-            let old_arm_els = old_plan.arm_content(old_arm_id);
-            let matched_new = root_region_map.get(&old_k).copied().and_then(|new_k| {
-                let new_reg = new_root_regions.get(new_k)?;
-                let new_arm_pos = if old_arm_pos < new_reg.arms.len {
-                    Some(old_arm_pos)
-                } else {
-                    None
-                }?;
-                let new_arm_id = new_reg.arms.nth(new_arm_pos)?;
-                new_t
-                    .arms
-                    .get(new_arm_id.index())
-                    .is_some_and(|r| r.is_created_object())
-                    .then_some((new_k, new_arm_pos, new_arm_id))
-            });
-            if let Some((new_k, new_arm_pos, new_arm_id)) = matched_new {
-                if let Some(slot) = root_showing.get_mut(new_k) {
-                    *slot = Some(new_arm_pos);
-                }
-                let new_arm_els = plan.arm_content(new_arm_id);
-                let mut arm_shared_defs = Vec::new();
-                let mut arm_pooled_skip = BTreeSet::new();
-                let ab_pool = pooled_shared_defs.entry(root_ab_key).or_default();
-                reconcile_content_elements(
-                    old_plan,
-                    old_root_comp,
-                    old_arm_els,
-                    &old_root_elem_ids,
-                    &[],
-                    &old_root_holder_fn,
-                    &plan,
-                    new_root_comp,
-                    new_arm_els,
-                    &[],
-                    &new_root_holder_fn,
-                    &pair_index,
-                    &[],
-                    engine_next,
-                    ab_pool,
-                    &mut root_kept_old,
-                    &mut new_root_elem_ids,
-                    &mut arm_pooled_skip,
-                    &mut root_created_objs,
-                    &mut arm_shared_defs,
-                    &mut inst_writes,
-                )?;
-                kept_old_by_node.insert(None, root_kept_old.clone());
-                groups_for_inst.push(AssignedContentGroup {
-                    node: None,
-                    region_k: Some(new_k),
-                    ab_owner_node: None,
-                    live_ids: build_group_live_ids(new_arm_els, &new_root_elem_ids, &arm_pooled_skip),
-                    shared_defs: arm_shared_defs,
-                });
-            } else {
-                // Unpaired showing arm: drop EVERY top-level `ElementAt::Arm(_)`
-                // root element if its holder element was actually kept.
-                let holder_dropped = is_old_holder_dropped(
-                    old_plan,
-                    old_root_comp,
-                    &old_iv.nested,
-                    &old_node_comps,
-                    None,
-                    old_reg.object,
-                    &kept_old_by_node,
-                );
-                if !holder_dropped {
-                    for &arm_el in old_arm_els {
-                        if matches!(old_t.elements.get(arm_el.index()).map(|r| r.at), Some(ElementAt::Arm(_)))
-                            && let Some(root_id) = old_root_elem_ids.get(&arm_el).and_then(|ids| ids.first()).copied()
-                        {
-                            inst_writes.drops.push(Write::Drop {
-                                at: Vec::new(),
-                                id: root_id,
-                                exit: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // Preserve `showing` for matched Use/For/Children/non-created-object regions.
-        for (&old_k, &new_k) in &root_region_map {
-            let Some(old_reg) = old_root_regions.get(old_k) else { continue };
-            let Some(new_reg) = new_root_regions.get(new_k) else { continue };
-            if root_showing.get(new_k).copied().flatten().is_some() {
-                continue;
-            }
-            if matches!(old_reg.kind, RegionKind::Use | RegionKind::Children) {
-                if let Some(slot) = root_showing.get_mut(new_k) {
-                    *slot = old_root_state.showing.get(old_k).copied().flatten();
-                }
-            } else if old_reg.kind == RegionKind::For {
-                if let Some(slot) = root_showing.get_mut(new_k) {
-                    *slot = Some(0);
-                }
-            } else if let Some(arm_pos) = old_root_state.showing.get(old_k).copied().flatten()
-                && arm_pos < new_reg.arms.len
-                && new_reg
-                    .arms
-                    .nth(arm_pos)
-                    .and_then(|a| new_t.arms.get(a.index()))
-                    .is_some_and(|r| !r.is_created_object())
-            {
-                if let Some(slot) = root_showing.get_mut(new_k) {
-                    *slot = Some(arm_pos);
-                }
-            }
-        }
-
-        let root_written = preserve_written_bindings(
-            old_plan,
-            old_root_comp,
-            old_root_state,
-            &old_root_elem_ids,
-            &plan,
-            new_root_comp,
-            &new_root_elem_ids,
-            &root_created_objs,
-        );
-
-        let mut new_root_state = ComponentView {
-            slots: root_slots,
-            props: root_props,
-            item: None,
-            written: root_written,
-            inputs: vec![None; new_t.inputs_of(new_root_comp).map_or(0, |s| s.len())],
-            showing: root_showing,
-            made: root_made,
-            made_with: None,
-            exit_defs: Vec::new(),
-            follow_defs: Vec::new(),
-            shared_defs: Vec::new(),
-            follow_motions: vec![None; new_t.follows_of(new_root_comp).len()],
-            motion_defs: Vec::new(),
-            live_motions: vec![None; new_t.motions_of(new_root_comp).len()],
-            carry_easing: None,
-            carry_defs: None,
-            fresh: true,
-        };
-
-        // Migrate nested nodes top-down.
-        for (old_idx, old_node) in old_iv.nested.iter().enumerate() {
-            let Ok(old_idx_u32) = u32::try_from(old_idx) else { continue };
-            let Some(old_comp) = old_node_comps.get(old_idx).copied().flatten() else {
-                continue;
-            };
-            let old_comp_name = old_t
-                .components
-                .get(old_comp.index())
-                .and_then(|c| old_t.string(c.name))
-                .ok_or_else(|| AdoptRefused::MissingComponent("unnamed live nested component".to_owned()))?;
-            // Every live component must still exist in the new plan!
-            if !new_idx.components.contains_key(old_comp_name) {
-                return Err(AdoptRefused::MissingComponent(format!(
-                    "live nested component `{old_comp_name}` was removed from the new plan"
-                )));
-            }
-
-            let old_ep = engine_path_in(old_plan, &old_iv.nested, Some(old_idx_u32));
-            stop_old_motions(&old_node.state, &old_remap, &old_ep, &mut inst_writes.ends);
-            if let Some(hold) = session.keyframes_holds.get(&instance.0) {
-                let already_paused = hold.paused_motion_ids();
-                inst_writes
-                    .ends
-                    .retain(|w| !matches!(w, Write::End { motion, .. } if already_paused.contains(motion)));
-            }
-
-            // Check if parent migrated.
-            let new_parent: Option<u32> = match old_node.parent {
-                None => None,
-                Some(p) => match old_to_new_nested.get(&p).copied() {
-                    Some(np) => Some(np),
-                    None => continue, // Parent subtree already dropped.
-                },
-            };
-
-            let old_parent_comp = match old_node.parent {
-                None => old_root_comp,
-                Some(p) => match old_node_comps.get(p as usize).copied().flatten() {
-                    Some(c) => c,
-                    None => continue,
-                },
-            };
-            let new_parent_comp = match new_parent {
-                None => new_root_comp,
-                Some(np) => match new_node_comps.get(np as usize).copied() {
-                    Some(c) => c,
-                    None => continue,
-                },
-            };
-            let old_parent_row = old_t
-                .components
-                .get(old_parent_comp.index())
-                .ok_or_else(|| AdoptRefused::MachineRejected("missing old parent component".to_owned()))?;
-            let old_reg_k = old_node
-                .step
-                .region
-                .0
-                .checked_sub(old_parent_row.regions.start)
-                .and_then(|o| usize::try_from(o).ok());
-
-            let mapped_new_reg = old_reg_k.and_then(|ok| {
-                old_to_new_region_by_node
-                    .get(&old_node.parent)
-                    .and_then(|m| m.get(&ok).copied())
-            });
-
-            let new_parent_row = new_t
-                .components
-                .get(new_parent_comp.index())
-                .ok_or_else(|| AdoptRefused::MachineRejected("missing new parent component".to_owned()))?;
-
-            let mapped_step = mapped_new_reg.and_then(|nk| {
-                let new_reg_id = RegionId(new_parent_row.regions.start.saturating_add(u32::try_from(nk).ok()?));
-                Some((nk, Step { region: new_reg_id, key: old_node.step.key.clone() }))
-            });
-
-            // Check if this nested node's region still exists and still shows the
-            // same component name.
-            let new_child_comp = mapped_step.as_ref().and_then(|(_, step)| {
-                let reg = new_t.regions.get(step.region.index())?;
-                if reg.kind == RegionKind::Children {
-                    // Resolve slot fill via temporary probe.
-                    let probe = Nested {
-                        parent: new_parent,
-                        step: step.clone(),
-                        state: old_node.state.clone(),
-                    };
-                    let mut tmp = new_nested.clone();
-                    tmp.push(probe);
-                    nested_component_in(&plan, &tmp, tmp.len().saturating_sub(1))
-                } else {
-                    let arm_pos = match step.key {
-                        Key::Arm(a) => a,
-                        Key::Row(_) => 0,
-                    };
-                    let arm = reg.arms.nth(arm_pos)?;
-                    match new_t.arms.get(arm.index())?.shows {
-                        primer_plan::Shows::Component { component, .. } => Some(component),
-                        primer_plan::Shows::Object(_) => None,
-                    }
-                }
-            });
-
-            let same_comp = new_child_comp.is_some_and(|nc| {
-                new_t
-                    .components
-                    .get(nc.index())
-                    .and_then(|c| new_t.string(c.name))
-                    == Some(old_comp_name)
-            });
-
-            let (Some((new_parent_reg_k, new_step)), Some(new_comp)) = (mapped_step, new_child_comp.filter(|_| same_comp)) else {
-                // Region or child component use was removed from parent: drop live subtree
-                // unless its placed holder element was already dropped.
-                let placed_holder_dropped = is_placed_node(old_plan, &old_iv.nested, Some(old_idx_u32))
-                    && old_t
-                        .regions
-                        .get(old_node.step.region.index())
-                        .is_some_and(|reg| {
-                            is_old_holder_dropped(
-                                old_plan,
-                                old_root_comp,
-                                &old_iv.nested,
-                                &old_node_comps,
-                                old_node.parent,
-                                reg.object,
-                                &kept_old_by_node,
-                            )
-                        });
-                if !placed_holder_dropped
-                    && let Some(old_ids) = old_node_elem_ids.get(old_idx)
-                {
-                    drop_old_subtree_elements(old_plan, old_comp, &old_node.state, old_ids, &old_ep, &mut inst_writes.drops);
-                }
-                continue;
-            };
-
-            // Check `for` row item type compatibility.
-            let new_item = if let Some(old_row_item) = &old_node.state.item {
-                let new_reg = new_t
-                    .regions
-                    .get(new_step.region.index())
-                    .ok_or_else(|| AdoptRefused::IncompatibleState("for region missing".to_owned()))?;
-                let old_reg = old_t
-                    .regions
-                    .get(old_node.step.region.index())
-                    .ok_or_else(|| AdoptRefused::IncompatibleState("old for region missing".to_owned()))?;
-                if let (Some(old_item_ty), Some(new_item_ty)) = (old_reg.item, new_reg.item) {
-                    if !types_compatible(old_t, old_item_ty, new_t, new_item_ty, 0)
-                        || !new_t.fits(&old_row_item.item, new_item_ty)
-                    {
-                        return Err(AdoptRefused::IncompatibleState(format!(
-                            "for row item type changed incompatibly on `{old_comp_name}`"
-                        )));
-                    }
-                }
-                Some(RowItem {
-                    item: old_row_item.item.clone(),
-                    index: old_row_item.index,
-                })
-            } else {
-                None
-            };
-
-            // Migrate nested component's own slots and props.
-            let (child_slots, child_props) = migrate_component_slots_and_props(
-                old_plan,
-                old_comp,
-                &old_node.state,
-                &plan,
-                new_comp,
-                env.clone(),
-                old_iv.place,
-            )?;
-
-            let new_nested_idx = u32::try_from(new_nested.len())
-                .map_err(|_| AdoptRefused::MachineRejected("nested index overflow".to_owned()))?;
-            let child_region_map = match_regions(old_plan, old_comp, &plan, new_comp, &pair_index);
-            old_to_new_region_by_node.insert(Some(old_idx_u32), child_region_map.clone());
-
-            // Push placeholder node first so `placed_arm_chain_in` / `engine_path_in`
-            // can inspect it.
-            let new_child_regions = new_t.regions_of(new_comp).unwrap_or(&[]);
-            let old_child_regions = old_t.regions_of(old_comp).unwrap_or(&[]);
-            let placeholder_state = ComponentView {
-                slots: child_slots,
-                props: child_props,
-                item: new_item,
-                written: vec![None; new_t.bindings_of(new_comp).map_or(0, |s| s.len())],
-                inputs: vec![None; new_t.inputs_of(new_comp).map_or(0, |s| s.len())],
-                showing: vec![None; new_child_regions.len()],
-                made: vec![None; new_child_regions.len()],
-                made_with: None,
-                exit_defs: Vec::new(),
-                follow_defs: Vec::new(),
-                shared_defs: Vec::new(),
-                follow_motions: vec![None; new_t.follows_of(new_comp).len()],
-                motion_defs: Vec::new(),
-                live_motions: vec![None; new_t.motions_of(new_comp).len()],
-                carry_easing: None,
-                carry_defs: None,
-                fresh: true,
-            };
-            new_nested.push(Nested {
-                parent: new_parent,
-                step: new_step.clone(),
-                state: placeholder_state,
-            });
-            new_node_comps.push(new_comp);
-            new_node_elem_ids.push(BTreeMap::new());
-            old_to_new_nested.insert(old_idx_u32, new_nested_idx);
-
-            // Increment parent's `for` row count if this is a `for` row.
-            if matches!(new_step.key, Key::Row(_)) {
-                let parent_showing = match new_parent {
-                    None => new_root_state.showing.get_mut(new_parent_reg_k),
-                    Some(np) => new_nested.get_mut(np as usize).and_then(|n| n.state.showing.get_mut(new_parent_reg_k)),
-                };
-                if let Some(slot) = parent_showing {
-                    let cur = slot.unwrap_or(0);
-                    *slot = Some(cur.saturating_add(1));
-                }
-            }
-
-            let old_placing = placed_arm_chain_in(old_plan, &old_iv.nested, Some(old_idx_u32));
-            let new_placing = placed_arm_chain_in(&plan, &new_nested, Some(new_nested_idx));
-            let new_ep = engine_path_in(&plan, &new_nested, Some(new_nested_idx));
-            let child_ab_owner_node = ab_owner_node_in(&plan, &new_nested, Some(new_nested_idx));
-            let child_ab_key = if is_empty_surface {
-                AbOwnerKey::Page(bottom)
-            } else {
-                AbOwnerKey::Node(instance.0, child_ab_owner_node)
-            };
-
-            let empty_map = BTreeMap::new();
-            let old_ids_for_node = old_node_elem_ids.get(old_idx).unwrap_or(&empty_map);
-            let mut child_elem_ids: BTreeMap<ElementId, Vec<u64>> = BTreeMap::new();
-            let mut child_created_objs: BTreeSet<u64> = BTreeSet::new();
-            let mut child_shared_defs: Vec<(ElementObjectId, u64)> = Vec::new();
-            let mut child_kept_old: BTreeSet<ElementId> = BTreeSet::new();
-            let mut child_pooled_skip: BTreeSet<(ElementId, u32)> = BTreeSet::new();
-
-            let resolve_new_holder_for_child = |holder: ObjectId, cur_child_ids: &BTreeMap<ElementId, Vec<u64>>| -> Option<ObjectRef> {
-                if let Some((el, pos)) = plan.made_object(new_comp, holder) {
-                    return cur_child_ids
-                        .get(&el)
-                        .and_then(|ids| ids.get(pos as usize))
-                        .copied()
-                        .map(ObjectRef::Id);
-                }
-                let mut cur = Some(new_nested_idx);
-                let mut obj = holder;
-                for _ in 0..=32 {
-                    if cur != Some(new_nested_idx) {
-                        let (comp, elem_ids) = match cur {
-                            None => (new_root_comp, &new_root_elem_ids),
-                            Some(i) => (*new_node_comps.get(i as usize)?, new_node_elem_ids.get(i as usize)?),
-                        };
-                        if let Some((el, pos)) = plan.made_object(comp, obj) {
-                            return elem_ids.get(&el).and_then(|ids| ids.get(pos as usize)).copied().map(ObjectRef::Id);
-                        }
-                    }
-                    if !is_placed_node(&plan, &new_nested, cur) {
-                        return Some(ObjectRef::File(obj));
-                    }
-                    if obj != ObjectId(0) {
-                        return None;
-                    }
-                    let n = cur.and_then(|i| new_nested.get(i as usize))?;
-                    obj = new_t.regions.get(n.step.region.index())?.object;
-                    cur = n.parent;
-                }
-                None
-            };
-            let old_holder_for_child = |holder: ObjectId, _: &BTreeMap<ElementId, Vec<u64>>| resolve_old_holder(Some(old_idx_u32), holder);
-
-            // Reconcile nested node's `instance_content`.
-            let old_ic = if old_node.state.made_with.is_some() {
-                old_plan.instance_content(old_comp)
-            } else {
-                &[]
-            };
-            let new_ic = plan.instance_content(new_comp);
-            if !old_ic.is_empty() || !new_ic.is_empty() {
-                let ab_pool = pooled_shared_defs.entry(child_ab_key).or_default();
-                reconcile_content_elements(
-                    old_plan,
-                    old_comp,
-                    old_ic,
-                    old_ids_for_node,
-                    &old_placing,
-                    &old_holder_for_child,
-                    &plan,
-                    new_comp,
-                    new_ic,
-                    &new_placing,
-                    &resolve_new_holder_for_child,
-                    &pair_index,
-                    &new_ep,
-                    engine_next,
-                    ab_pool,
-                    &mut child_kept_old,
-                    &mut child_elem_ids,
-                    &mut child_pooled_skip,
-                    &mut child_created_objs,
-                    &mut child_shared_defs,
-                    &mut inst_writes,
-                )?;
-            }
-            if !new_ic.is_empty() {
-                groups_for_inst.push(AssignedContentGroup {
-                    node: Some(new_nested_idx),
-                    region_k: None,
-                    ab_owner_node: child_ab_owner_node,
-                    live_ids: build_group_live_ids(new_ic, &child_elem_ids, &child_pooled_skip),
-                    shared_defs: core::mem::take(&mut child_shared_defs),
-                });
-            }
-            kept_old_by_node.insert(Some(old_idx_u32), child_kept_old.clone());
-
-            // Reconcile nested node's showing inline created arms.
-            let mut child_showing = vec![None; new_child_regions.len()];
-            for (old_k, old_reg) in old_child_regions.iter().enumerate() {
-                let Some(old_arm_pos) = old_node.state.showing.get(old_k).copied().flatten() else {
-                    continue;
-                };
-                if matches!(old_reg.kind, RegionKind::For | RegionKind::Children) {
-                    continue;
-                }
-                let Some(old_arm_id) = old_reg.arms.nth(old_arm_pos) else { continue };
-                if !old_t.arms.get(old_arm_id.index()).is_some_and(|r| r.is_created_object()) {
-                    continue;
-                }
-                let old_arm_els = old_plan.arm_content(old_arm_id);
-                let matched_new = child_region_map.get(&old_k).copied().and_then(|new_k| {
-                    let new_reg = new_child_regions.get(new_k)?;
-                    let new_arm_pos = (old_arm_pos < new_reg.arms.len).then_some(old_arm_pos)?;
-                    let new_arm_id = new_reg.arms.nth(new_arm_pos)?;
-                    new_t
-                        .arms
-                        .get(new_arm_id.index())
-                        .is_some_and(|r| r.is_created_object())
-                        .then_some((new_k, new_arm_pos, new_arm_id))
-                });
-                if let Some((new_k, new_arm_pos, new_arm_id)) = matched_new {
-                    if let Some(slot) = child_showing.get_mut(new_k) {
-                        *slot = Some(new_arm_pos);
-                    }
-                    let new_arm_els = plan.arm_content(new_arm_id);
-                    let mut arm_shared_defs = Vec::new();
-                    let mut arm_pooled_skip = BTreeSet::new();
-                    let ab_pool = pooled_shared_defs.entry(child_ab_key).or_default();
-                    reconcile_content_elements(
-                        old_plan,
-                        old_comp,
-                        old_arm_els,
-                        old_ids_for_node,
-                        &old_placing,
-                        &old_holder_for_child,
-                        &plan,
-                        new_comp,
-                        new_arm_els,
-                        &new_placing,
-                        &resolve_new_holder_for_child,
-                        &pair_index,
-                        &new_ep,
-                        engine_next,
-                        ab_pool,
-                        &mut child_kept_old,
-                        &mut child_elem_ids,
-                        &mut arm_pooled_skip,
-                        &mut child_created_objs,
-                        &mut arm_shared_defs,
-                        &mut inst_writes,
-                    )?;
-                    kept_old_by_node.insert(Some(old_idx_u32), child_kept_old.clone());
-                    groups_for_inst.push(AssignedContentGroup {
-                        node: Some(new_nested_idx),
-                        region_k: Some(new_k),
-                        ab_owner_node: child_ab_owner_node,
-                        live_ids: build_group_live_ids(new_arm_els, &child_elem_ids, &arm_pooled_skip),
-                        shared_defs: arm_shared_defs,
-                    });
-                } else {
-                    let holder_dropped = is_old_holder_dropped(
-                        old_plan,
-                        old_root_comp,
-                        &old_iv.nested,
-                        &old_node_comps,
-                        Some(old_idx_u32),
-                        old_reg.object,
-                        &kept_old_by_node,
-                    );
-                    if !holder_dropped {
-                        for &arm_el in old_arm_els {
-                            if matches!(old_t.elements.get(arm_el.index()).map(|r| r.at), Some(ElementAt::Arm(_)))
-                                && let Some(root_id) = old_ids_for_node.get(&arm_el).and_then(|ids| ids.first()).copied()
-                            {
-                                inst_writes.drops.push(Write::Drop {
-                                    at: new_ep.clone(),
-                                    id: root_id,
-                                    exit: None,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Preserve showing for Use/For/Children/non-created-object regions.
-            for (&old_k, &new_k) in &child_region_map {
-                let Some(old_reg) = old_child_regions.get(old_k) else { continue };
-                let Some(new_reg) = new_child_regions.get(new_k) else { continue };
-                if child_showing.get(new_k).copied().flatten().is_some() {
-                    continue;
-                }
-                if matches!(old_reg.kind, RegionKind::Use | RegionKind::Children) {
-                    if let Some(slot) = child_showing.get_mut(new_k) {
-                        *slot = old_node.state.showing.get(old_k).copied().flatten();
-                    }
-                } else if old_reg.kind == RegionKind::For {
-                    if let Some(slot) = child_showing.get_mut(new_k) {
-                        *slot = Some(0);
-                    }
-                } else if let Some(arm_pos) = old_node.state.showing.get(old_k).copied().flatten()
-                    && arm_pos < new_reg.arms.len
-                    && new_reg
-                        .arms
-                        .nth(arm_pos)
-                        .and_then(|a| new_t.arms.get(a.index()))
-                        .is_some_and(|r| !r.is_created_object())
-                {
-                    if let Some(slot) = child_showing.get_mut(new_k) {
-                        *slot = Some(arm_pos);
-                    }
-                }
-            }
-
-            let child_written = preserve_written_bindings(
-                old_plan,
-                old_comp,
-                &old_node.state,
-                old_ids_for_node,
-                &plan,
-                new_comp,
-                &child_elem_ids,
-                &child_created_objs,
-            );
-
-            if let Some(node_mut) = new_nested.get_mut(new_nested_idx as usize) {
-                node_mut.state.showing = child_showing;
-                node_mut.state.written = child_written;
-            }
-            if let Some(slot) = new_node_elem_ids.get_mut(new_nested_idx as usize) {
-                *slot = child_elem_ids;
-            }
-        }
-
-        per_instance_step3_writes.insert(instance.0, inst_writes.finish());
+        per_instance_step3_writes.insert(instance.0, reconciled.step3_writes);
         new_instances.push(InstanceView {
             instance,
             place: old_iv.place,
-            state: Some(new_root_state),
-            nested: new_nested,
+            state: Some(reconciled.root_state),
+            nested: reconciled.nested,
             next_id: *engine_next,
             asleep: old_iv.asleep,
         });
-        for group in groups_for_inst {
+        for group in reconciled.groups {
             page_groups.entry(bottom).or_default().push((stack_idx, group));
         }
     }
@@ -4163,113 +4729,12 @@ pub(crate) fn adopt_session(
     let mut page_final_next: BTreeMap<u64, u64> = BTreeMap::new();
 
     for (&bottom, &after_creates) in &page_engine_next {
-        let mut machine_next = after_creates;
-        let mut used_ranges: Vec<(u64, u64)> = Vec::new();
-        let mut remap = IdRemap::default();
         let bottom_iv_idx = new_instances
             .iter()
             .position(|iv| iv.instance.0 == bottom && iv.state.is_some());
-
-        if let Some(groups) = page_groups.get(&bottom) {
-            for (iv_idx, group) in groups {
-                let len = u64::try_from(group.live_ids.len())
-                    .map_err(|_| AdoptRefused::MachineRejected("content group size overflow".to_owned()))?;
-                if len == 0 {
-                    continue;
-                }
-                let first_some = group
-                    .live_ids
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, opt)| opt.map(|id| (i, id)));
-                let candidate_first = first_some
-                    .and_then(|(i, id)| u64::try_from(i).ok().and_then(|o| id.checked_sub(o)));
-                let contiguous = candidate_first.is_some_and(|first| {
-                    first > 0
-                        && group.live_ids.iter().enumerate().all(|(i, opt)| match opt {
-                            None => true,
-                            Some(id) => u64::try_from(i).ok().and_then(|o| first.checked_add(o)) == Some(*id),
-                        })
-                });
-                let candidate_end = candidate_first.and_then(|f| f.checked_add(len));
-                let overlaps = match (candidate_first, candidate_end) {
-                    (Some(first), Some(end)) => {
-                        end > machine_next || used_ranges.iter().any(|&(s, e)| first < e && s < end)
-                    }
-                    _ => true,
-                };
-
-                let base = if contiguous && !overlaps {
-                    let first = candidate_first.unwrap_or(0);
-                    if let Some(end) = candidate_end {
-                        used_ranges.push((first, end));
-                    }
-                    first
-                } else {
-                    let b = machine_next;
-                    let end = b
-                        .checked_add(len)
-                        .ok_or_else(|| AdoptRefused::MachineRejected("machine ID space exhausted".to_owned()))?;
-                    machine_next = end;
-                    used_ranges.push((b, end));
-                    for (offset, opt_e_id) in group.live_ids.iter().enumerate() {
-                        if let Some(e_id) = *opt_e_id
-                            && let Ok(off_u64) = u64::try_from(offset)
-                            && let Some(m_id) = b.checked_add(off_u64)
-                        {
-                            remap.insert(m_id, e_id)?;
-                        }
-                    }
-                    b
-                };
-
-                if let Some(iv) = new_instances.get_mut(*iv_idx) {
-                    let state_opt = match group.node {
-                        None => iv.state.as_mut(),
-                        Some(n) => iv.nested.get_mut(n as usize).map(|node| &mut node.state),
-                    };
-                    if let Some(st) = state_opt {
-                        match group.region_k {
-                            None => st.made_with = Some(base),
-                            Some(k) => {
-                                if let Some(slot) = st.made.get_mut(k) {
-                                    *slot = Some(base);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !group.shared_defs.is_empty() {
-                    let owner_state = if is_empty_surface {
-                        let target_iv = bottom_iv_idx.unwrap_or(*iv_idx);
-                        new_instances.get_mut(target_iv).and_then(|iv| iv.state.as_mut())
-                    } else {
-                        new_instances.get_mut(*iv_idx).and_then(|iv| match group.ab_owner_node {
-                            None => iv.state.as_mut(),
-                            Some(n) => iv.nested.get_mut(n as usize).map(|node| &mut node.state),
-                        })
-                    };
-                    if let Some(owner_st) = owner_state {
-                        for &(def_key, e_id) in &group.shared_defs {
-                            let m_id = remap.to_machine(e_id);
-                            if m_id > 0 && m_id < machine_next {
-                                match owner_st.shared_defs.binary_search_by_key(&def_key, |(k, _)| *k) {
-                                    Ok(_) => {}
-                                    Err(pos) => owner_st.shared_defs.insert(pos, (def_key, m_id)),
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !remap.is_bijective() {
-            return Err(AdoptRefused::MachineRejected(
-                "constructed page ID remap is not bijective".to_owned(),
-            ));
-        }
+        let empty_groups: &[(usize, AssignedContentGroup)] = &[];
+        let groups = page_groups.get(&bottom).map_or(empty_groups, Vec::as_slice);
+        let (remap, machine_next) = assign_page_groups(groups, after_creates, is_empty_surface, bottom_iv_idx, &mut new_instances)?;
         page_final_next.insert(bottom, machine_next);
         if !remap.is_empty() {
             new_remaps.insert(bottom, remap);
@@ -6532,5 +6997,895 @@ component FadedPage
             !flights.iter().any(|refs| refs[1..5].contains(&hero_machine_id)),
             "BeginFlights must NOT leak raw machine id {hero_machine_id}, got: {flights:?}"
         );
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum DecodedOp {
+        Create { id: u64, kind: u16, parent: Option<u64> },
+        Move { id: u64, parent: Option<u64> },
+        Drop { id: u64 },
+        SetText { id: u64, property: u16, text: String },
+        SetOther { id: u64, property: u16 },
+    }
+
+    /// Decode `Operation::Commands` (NXCB v1) and `Operation::SetCreated` into a
+    /// flat chronological sequence for verifying causal ordering (`Create`/`Move`
+    /// before `Drop`) and exact engine-space IDs produced by `adopt_component_view`.
+    fn decode_operations(ops: &[Operation]) -> Vec<DecodedOp> {
+        const HEADER_LEN: usize = 24;
+        const REF_ID: u32 = 2;
+        let read_ref = |buf: &[u8], pos: usize| -> Option<u64> {
+            let kind = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+            (kind == REF_ID).then(|| u64::from_le_bytes(buf[pos + 4..pos + 12].try_into().unwrap()))
+        };
+        let mut out = Vec::new();
+        for op in ops {
+            match op {
+                Operation::Commands { buffer, .. } => {
+                    assert_eq!(&buffer[0..4], b"NXCB");
+                    let total = u64::from_le_bytes(buffer[8..16].try_into().unwrap()) as usize;
+                    let mut off = HEADER_LEN;
+                    while off < total {
+                        let tag = u16::from_le_bytes(buffer[off..off + 2].try_into().unwrap());
+                        let len = u32::from_le_bytes(buffer[off + 4..off + 8].try_into().unwrap()) as usize;
+                        match tag {
+                            1 => {
+                                // TAG_CREATE: id(8)@+8, kind(2)@+16, parent(12)@+20
+                                let id = u64::from_le_bytes(buffer[off + 8..off + 16].try_into().unwrap());
+                                let kind = u16::from_le_bytes(buffer[off + 16..off + 18].try_into().unwrap());
+                                let parent = read_ref(buffer, off + 20);
+                                out.push(DecodedOp::Create { id, kind, parent });
+                            }
+                            2 => {
+                                // TAG_SET: object(12)@+8, prop(2)@+20, kind(1)@+22, val@+24
+                                if let Some(id) = read_ref(buffer, off + 8) {
+                                    let property = u16::from_le_bytes(buffer[off + 20..off + 22].try_into().unwrap());
+                                    let val_kind = buffer[off + 22];
+                                    if val_kind == 5 {
+                                        // VALUE_KIND_TEXT: len(4)@+24, bytes@+28
+                                        let slen = u32::from_le_bytes(buffer[off + 24..off + 28].try_into().unwrap()) as usize;
+                                        let text = String::from_utf8_lossy(&buffer[off + 28..off + 28 + slen]).into_owned();
+                                        out.push(DecodedOp::SetText { id, property, text });
+                                    } else {
+                                        out.push(DecodedOp::SetOther { id, property });
+                                    }
+                                }
+                            }
+                            3 => {
+                                // TAG_DROP: element(12)@+8
+                                if let Some(id) = read_ref(buffer, off + 8) {
+                                    out.push(DecodedOp::Drop { id });
+                                }
+                            }
+                            4 => {
+                                // TAG_MOVE: id(12)@+8, parent(12)@+20
+                                if let Some(id) = read_ref(buffer, off + 8) {
+                                    let parent = read_ref(buffer, off + 20);
+                                    out.push(DecodedOp::Move { id, parent });
+                                }
+                            }
+                            _ => {}
+                        }
+                        off += len;
+                    }
+                }
+                Operation::SetCreated { id, property, value, .. } => match value {
+                    primer_plan::property::Written::Text(text) => out.push(DecodedOp::SetText {
+                        id: *id,
+                        property: *property,
+                        text: text.clone(),
+                    }),
+                    _ => out.push(DecodedOp::SetOther {
+                        id: *id,
+                        property: *property,
+                    }),
+                },
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Engine object IDs for every sub-object `0..object_count` of an authored element
+    /// in a standalone `(ComponentView, IdRemap)`.
+    fn component_view_element_engine_ids(
+        built: &Built,
+        comp_name: &str,
+        elem_id: &str,
+        view: &nux_machine::ComponentView,
+        remap: &crate::IdRemap,
+    ) -> Vec<u64> {
+        let comp = component_by_name(&built.plan, comp_name);
+        let obj = built
+            .names
+            .object(comp, elem_id)
+            .unwrap_or_else(|| panic!("object `{elem_id}` missing in `{comp_name}`"));
+        let (el, _pos) = built.plan.made_object(comp, obj).expect("made object");
+        let before = built.plan.instance_place(el).expect("instance place");
+        let base = view.made_with.expect("made_with");
+        let count = built.plan.tables().element_objects_of(el).unwrap().len();
+        (0..count)
+            .map(|off| remap.to_engine(base + before + off as u64))
+            .collect()
+    }
+
+    #[test]
+    fn adopt_component_view_add_delete_reorder_wrap_unwrap_and_non_contiguous_remap() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        let wrap_root = |body: &str| {
+            format!(
+                r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+{body}
+"##
+            )
+        };
+
+        let src_v1 = wrap_root(
+            r##"
+component Card
+  view
+    column id="root_col"
+      text "Alpha" id="a"
+      text "Beta" id="b"
+      text "Gamma" id="c"
+"##,
+        );
+        // v2: delete B, add D, reorder C before A -> [C, D, A]
+        let src_v2 = wrap_root(
+            r##"
+component Card
+  view
+    column id="root_col"
+      text "Gamma" id="c"
+      text "Delta" id="d"
+      text "Alpha" id="a"
+"##,
+        );
+        // v3: wrap A inside a new column wrapper `wrap`
+        let src_v3 = wrap_root(
+            r##"
+component Card
+  view
+    column id="root_col"
+      text "Gamma" id="c"
+      text "Delta" id="d"
+      column id="wrap"
+        text "Alpha" id="a"
+"##,
+        );
+        // v4: unwrap A back out of `wrap` (drop `wrap` after rescuing A!)
+        let src_v4 = wrap_root(
+            r##"
+component Card
+  view
+    column id="root_col"
+      text "Gamma" id="c"
+      text "Delta" id="d"
+      text "Alpha" id="a"
+"##,
+        );
+
+        let v1 = build_empty(&src_v1, "opened");
+        let v2 = build_empty(&src_v2, "opened");
+        let v3 = build_empty(&src_v3, "opened");
+        let v4 = build_empty(&src_v4, "opened");
+
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card_v1 = component_by_name(&v1.plan, "Card");
+        let (view1, nested1, init_writes) =
+            nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place).expect("v1 view");
+        let init_next_id = init_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let remap1 = IdRemap::identity();
+
+        let root_ids_1 = component_view_element_engine_ids(&v1, "Card", "root_col", &view1, &remap1);
+        let a_ids_1 = component_view_element_engine_ids(&v1, "Card", "a", &view1, &remap1);
+        let b_ids_1 = component_view_element_engine_ids(&v1, "Card", "b", &view1, &remap1);
+        let c_ids_1 = component_view_element_engine_ids(&v1, "Card", "c", &view1, &remap1);
+
+        // Round 1: v1 -> v2 (delete B, add D, reorder C before A).
+        let pairs_12 = vec![
+            (key_by_id(&v1, "Card", "root_col"), key_by_id(&v2, "Card", "root_col")),
+            (key_by_id(&v1, "Card", "a"), key_by_id(&v2, "Card", "a")),
+            (key_by_id(&v1, "Card", "c"), key_by_id(&v2, "Card", "c")),
+        ];
+        let card_v2 = component_by_name(&v2.plan, "Card");
+        let adopted2 = adopt_component_view(
+            &v1.plan,
+            &v2.plan,
+            card_v1,
+            card_v2,
+            &view1,
+            &nested1,
+            &remap1,
+            init_next_id,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env.clone(),
+            place,
+            &pairs_12,
+        )
+        .expect("adopt v1->v2");
+
+        assert!(adopted2.remap.is_bijective(), "v2 remap must be bijective");
+        assert!(!adopted2.remap.is_empty(), "reorder+add+delete must produce non-empty remap");
+        assert_eq!(component_view_element_engine_ids(&v2, "Card", "root_col", &adopted2.view, &adopted2.remap), root_ids_1);
+        assert_eq!(component_view_element_engine_ids(&v2, "Card", "a", &adopted2.view, &adopted2.remap), a_ids_1);
+        assert_eq!(component_view_element_engine_ids(&v2, "Card", "c", &adopted2.view, &adopted2.remap), c_ids_1);
+        let d_ids_2 = component_view_element_engine_ids(&v2, "Card", "d", &adopted2.view, &adopted2.remap);
+        assert!(d_ids_2.iter().all(|&id| id >= init_next_id && id < adopted2.next_engine_id));
+
+        let ops2 = decode_operations(&adopted2.operations);
+        assert!(ops2.iter().any(|op| matches!(op, DecodedOp::Create { id, .. } if *id == d_ids_2[0])));
+        assert!(ops2.iter().any(|op| matches!(op, DecodedOp::Drop { id } if *id == b_ids_1[0])));
+        assert!(ops2.iter().any(|op| matches!(op, DecodedOp::Move { id, .. } if *id == a_ids_1[0] || *id == c_ids_1[0])));
+
+        // Round 2: v2 -> v3 (wrap A inside new column `wrap`).
+        let pairs_23 = vec![
+            (key_by_id(&v2, "Card", "root_col"), key_by_id(&v3, "Card", "root_col")),
+            (key_by_id(&v2, "Card", "c"), key_by_id(&v3, "Card", "c")),
+            (key_by_id(&v2, "Card", "d"), key_by_id(&v3, "Card", "d")),
+            (key_by_id(&v2, "Card", "a"), key_by_id(&v3, "Card", "a")),
+        ];
+        let card_v3 = component_by_name(&v3.plan, "Card");
+        let adopted3 = adopt_component_view(
+            &v2.plan,
+            &v3.plan,
+            card_v2,
+            card_v3,
+            &adopted2.view,
+            &adopted2.nested,
+            &adopted2.remap,
+            adopted2.next_engine_id,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env.clone(),
+            place,
+            &pairs_23,
+        )
+        .expect("adopt v2->v3 wrap");
+
+        assert!(adopted3.remap.is_bijective());
+        assert_eq!(component_view_element_engine_ids(&v3, "Card", "a", &adopted3.view, &adopted3.remap), a_ids_1);
+        let wrap_ids_3 = component_view_element_engine_ids(&v3, "Card", "wrap", &adopted3.view, &adopted3.remap);
+        let ops3 = decode_operations(&adopted3.operations);
+        let create_wrap_pos = ops3
+            .iter()
+            .position(|op| matches!(op, DecodedOp::Create { id, .. } if *id == wrap_ids_3[0]))
+            .expect("wrap Create");
+        let move_a_into_wrap_pos = ops3
+            .iter()
+            .position(|op| matches!(op, DecodedOp::Move { id, parent: Some(p) } if *id == a_ids_1[0] && *p == wrap_ids_3[0]))
+            .expect("Move A into wrap");
+        assert!(create_wrap_pos < move_a_into_wrap_pos, "wrap must be Created before A is Moved into it");
+
+        // Round 3: v3 -> v4 (unwrap A out of `wrap` and drop `wrap`).
+        let pairs_34 = vec![
+            (key_by_id(&v3, "Card", "root_col"), key_by_id(&v4, "Card", "root_col")),
+            (key_by_id(&v3, "Card", "c"), key_by_id(&v4, "Card", "c")),
+            (key_by_id(&v3, "Card", "d"), key_by_id(&v4, "Card", "d")),
+            (key_by_id(&v3, "Card", "a"), key_by_id(&v4, "Card", "a")),
+        ];
+        let card_v4 = component_by_name(&v4.plan, "Card");
+        let adopted4 = adopt_component_view(
+            &v3.plan,
+            &v4.plan,
+            card_v3,
+            card_v4,
+            &adopted3.view,
+            &adopted3.nested,
+            &adopted3.remap,
+            adopted3.next_engine_id,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env,
+            place,
+            &pairs_34,
+        )
+        .expect("adopt v3->v4 unwrap");
+
+        assert!(adopted4.remap.is_bijective());
+        assert_eq!(component_view_element_engine_ids(&v4, "Card", "a", &adopted4.view, &adopted4.remap), a_ids_1);
+        assert_eq!(component_view_element_engine_ids(&v4, "Card", "c", &adopted4.view, &adopted4.remap), c_ids_1);
+        assert_eq!(component_view_element_engine_ids(&v4, "Card", "d", &adopted4.view, &adopted4.remap), d_ids_2);
+        let ops4 = decode_operations(&adopted4.operations);
+        let rescue_a_pos = ops4
+            .iter()
+            .position(|op| matches!(op, DecodedOp::Move { id, parent: Some(p) } if *id == a_ids_1[0] && *p == root_ids_1[0]))
+            .expect("Move rescuing A back to root");
+        let drop_wrap_pos = ops4
+            .iter()
+            .position(|op| matches!(op, DecodedOp::Drop { id } if *id == wrap_ids_3[0]))
+            .expect("Drop wrap");
+        assert!(rescue_a_pos < drop_wrap_pos, "A must be rescued by Move BEFORE wrap is Dropped");
+    }
+
+    #[test]
+    fn adopt_component_view_property_removal_emits_create_and_move_before_drop_with_non_contiguous_sub_objects() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        let src_v1 = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Card
+  view
+    column id="root_col"
+      column id="card" padding=24 opacity=0.5
+        text "Child" id="child"
+      column id="style_only" padding=12
+        text "Keep" id="keep"
+"##;
+        // `card` removes root `opacity=0.5` AND style `padding=24` -> whole `card` recreated, `child` rescued via MoveId before Drop!
+        // `style_only` removes ONLY `padding=12` (on LayoutCssStyle sub-object) -> root box keeps its ID while its LayoutCssStyle sub-object gets a fresh non-contiguous ID!
+        let src_v2 = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Card
+  view
+    column id="root_col"
+      column id="card"
+        text "Child" id="child"
+      column id="style_only"
+        text "Keep" id="keep"
+"##;
+
+        let v1 = build_empty(src_v1, "opened");
+        let v2 = build_empty(src_v2, "opened");
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card_v1 = component_by_name(&v1.plan, "Card");
+        let card_v2 = component_by_name(&v2.plan, "Card");
+
+        let (view1, nested1, init_writes) =
+            nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place).expect("v1 view");
+        let next_id = init_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let remap1 = IdRemap::identity();
+
+        let old_card_ids = component_view_element_engine_ids(&v1, "Card", "card", &view1, &remap1);
+        let old_child_ids = component_view_element_engine_ids(&v1, "Card", "child", &view1, &remap1);
+        let old_style_only_ids = component_view_element_engine_ids(&v1, "Card", "style_only", &view1, &remap1);
+        let old_keep_ids = component_view_element_engine_ids(&v1, "Card", "keep", &view1, &remap1);
+
+        let pairs = pair_same_structure(&v1, &v2);
+        let adopted = adopt_component_view(
+            &v1.plan,
+            &v2.plan,
+            card_v1,
+            card_v2,
+            &view1,
+            &nested1,
+            &remap1,
+            next_id,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env,
+            place,
+            &pairs,
+        )
+        .expect("adopt property removal");
+
+        assert!(adopted.remap.is_bijective());
+        let new_card_ids = component_view_element_engine_ids(&v2, "Card", "card", &adopted.view, &adopted.remap);
+        let new_child_ids = component_view_element_engine_ids(&v2, "Card", "child", &adopted.view, &adopted.remap);
+        let new_style_only_ids = component_view_element_engine_ids(&v2, "Card", "style_only", &adopted.view, &adopted.remap);
+        let new_keep_ids = component_view_element_engine_ids(&v2, "Card", "keep", &adopted.view, &adopted.remap);
+
+        // `card` was recreated, while `child` kept its exact live IDs.
+        assert_ne!(new_card_ids[0], old_card_ids[0], "card root with removed opacity must be recreated");
+        assert_eq!(new_child_ids, old_child_ids, "paired child inside card must preserve all IDs");
+        assert_eq!(new_keep_ids, old_keep_ids);
+
+        // `style_only` kept its root box ID while replacing its LayoutCssStyle sub-object ->
+        // its sub-object IDs are now non-contiguous (`ids[1] != ids[0] + 1`), translated cleanly by `remap.to_engine`!
+        assert_eq!(new_style_only_ids[0], old_style_only_ids[0], "style_only root box keeps live ID");
+        assert!(new_style_only_ids.len() >= 2);
+        assert_ne!(
+            new_style_only_ids[1],
+            new_style_only_ids[0] + 1,
+            "replaced sub-object must have non-contiguous engine ID: {new_style_only_ids:?}"
+        );
+        assert_ne!(new_style_only_ids[1], old_style_only_ids[1]);
+
+        let ops = decode_operations(&adopted.operations);
+        let create_new_card = ops
+            .iter()
+            .position(|op| matches!(op, DecodedOp::Create { id, .. } if *id == new_card_ids[0]))
+            .expect("Create new card");
+        let move_child = ops
+            .iter()
+            .position(|op| matches!(op, DecodedOp::Move { id, parent: Some(p) } if *id == old_child_ids[0] && *p == new_card_ids[0]))
+            .expect("Move child into new card");
+        let drop_old_card = ops
+            .iter()
+            .position(|op| matches!(op, DecodedOp::Drop { id } if *id == old_card_ids[0]))
+            .expect("Drop old card");
+        assert!(create_new_card < move_child, "Create new card must precede Move child");
+        assert!(move_child < drop_old_card, "Move child must precede Drop old card");
+
+        let create_new_style = ops
+            .iter()
+            .position(|op| matches!(op, DecodedOp::Create { id, parent: Some(p), .. } if *id == new_style_only_ids[1] && *p == old_style_only_ids[0]))
+            .expect("Create replacement sub-object style");
+        let drop_old_style = ops
+            .iter()
+            .position(|op| matches!(op, DecodedOp::Drop { id } if *id == old_style_only_ids[1]))
+            .expect("Drop old sub-object style");
+        assert!(create_new_style < drop_old_style, "Create replacement sub-object must precede Drop old sub-object");
+    }
+
+    #[test]
+    fn adopt_component_view_reevaluate_at_rest_vs_preserve_live_and_invalid_overrides() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        let header = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card(subtitle="Sub0") presentation="cover"
+"##;
+
+        let src_v1 = format!(
+            r##"{header}
+component Badge
+  props
+    prefix: string
+  state tag = "ChildOld"
+  state derived = `${{prefix}}!`
+  view
+    column id="badge_col"
+      text `${{tag}}` id="badge_tag"
+      text `${{derived}}` id="badge_derived"
+
+component Card
+  props
+    subtitle: string
+  state title = "Old"
+  state badge = "Initial"
+  state count = 1
+  view
+    column id="root_col"
+      text `${{title}}` id="title_txt"
+      text `${{badge}}` id="badge_txt"
+      text `${{subtitle}}` id="sub_txt"
+      Badge(prefix=title)
+"##
+        );
+
+        // v2: edit `title` initializer `"Old"` -> `"New"`, edit `badge` initializer
+        // `"Initial"` -> `"EditedDefault"`, change `count` type `number` -> `text`,
+        // and edit nested `Badge`'s `tag` initializer `"ChildOld"` -> `"ChildNew"`.
+        let src_v2 = format!(
+            r##"{header}
+component Badge
+  props
+    prefix: string
+  state tag = "ChildNew"
+  state derived = `${{prefix}}!`
+  view
+    column id="badge_col"
+      text `${{tag}}` id="badge_tag"
+      text `${{derived}}` id="badge_derived"
+
+component Card
+  props
+    subtitle: string
+  state title = "New"
+  state badge = "EditedDefault"
+  state count = "now-text"
+  view
+    column id="root_col"
+      text `${{title}}` id="title_txt"
+      text `${{badge}}` id="badge_txt"
+      text `${{subtitle}}` id="sub_txt"
+      Badge(prefix=title)
+"##
+        );
+
+        // v2_compat: same slot types as v1 (only `title` and `Badge.tag` initializers edited)
+        // to contrast `PreserveLive` vs `ReevaluateAtRest`.
+        let src_v2_compat = format!(
+            r##"{header}
+component Badge
+  props
+    prefix: string
+  state tag = "ChildNew"
+  state derived = `${{prefix}}!`
+  view
+    column id="badge_col"
+      text `${{tag}}` id="badge_tag"
+      text `${{derived}}` id="badge_derived"
+
+component Card
+  props
+    subtitle: string
+  state title = "New"
+  state badge = "EditedDefault"
+  state count = 1
+  view
+    column id="root_col"
+      text `${{title}}` id="title_txt"
+      text `${{badge}}` id="badge_txt"
+      text `${{subtitle}}` id="sub_txt"
+      Badge(prefix=title)
+"##
+        );
+
+        let v1 = build_empty(&src_v1, "opened");
+        let v2 = build_empty(&src_v2, "opened");
+        let v2_compat = build_empty(&src_v2_compat, "opened");
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card_v1 = component_by_name(&v1.plan, "Card");
+        let card_v2 = component_by_name(&v2.plan, "Card");
+        let card_v2c = component_by_name(&v2_compat.plan, "Card");
+
+        let (view1, nested1, init_writes) = nux_machine::component_view(
+            &v1.plan,
+            card_v1,
+            &[(0, Value::Text("Sub1".to_owned()))],
+            &[(1, Value::Text("PinnedBadge".to_owned()))],
+            env.clone(),
+            place,
+        )
+        .expect("v1 view");
+        let next_id = init_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let remap1 = IdRemap::identity();
+        let title_ids_1 = component_view_element_engine_ids(&v1, "Card", "title_txt", &view1, &remap1);
+        let badge_ids_1 = component_view_element_engine_ids(&v1, "Card", "badge_txt", &view1, &remap1);
+        let sub_ids_1 = component_view_element_engine_ids(&v1, "Card", "sub_txt", &view1, &remap1);
+
+        // 1. ReevaluateAtRest:
+        //    - `title` (slot 0, not overridden) reevaluates `"Old"` -> `"New"`
+        //    - `badge` (slot 1, explicitly in `overridden_own`) stays `"PinnedBadge"`
+        //    - `count` (slot 2, stale `Number(99)` override no longer fits `text`) drops invalid override and evaluates `"now-text"`!
+        //    - `subtitle` (prop 0) updates `"Sub1"` -> `"Sub2"`
+        //    - nested `Badge` reevaluates `tag` -> `"ChildNew"` AND `derived` -> `"New!"`!
+        let pairs_12 = pair_same_structure(&v1, &v2);
+        let overridden_own = [
+            (1u32, Value::Text("PinnedBadge".to_owned())),
+            (2u32, Value::Number(Number::saturate(99.0))),
+            (99u32, Value::Bool(true)), // out-of-range override must also be dropped cleanly
+        ];
+        let adopted_rest = adopt_component_view(
+            &v1.plan,
+            &v2.plan,
+            card_v1,
+            card_v2,
+            &view1,
+            &nested1,
+            &remap1,
+            next_id,
+            &[(0, Value::Text("Sub2".to_owned()))],
+            SlotAdoptionPolicy::ReevaluateAtRest {
+                overridden_own: &overridden_own,
+            },
+            env.clone(),
+            place,
+            &pairs_12,
+        )
+        .expect("ReevaluateAtRest adopt");
+
+        assert_eq!(adopted_rest.view.slots[0], Value::Text("New".to_owned()));
+        assert_eq!(adopted_rest.view.slots[1], Value::Text("PinnedBadge".to_owned()));
+        assert_eq!(adopted_rest.view.slots[2], Value::Text("now-text".to_owned()));
+        assert_eq!(adopted_rest.view.props[0], Value::Text("Sub2".to_owned()));
+        assert_eq!(adopted_rest.nested.len(), 1);
+        assert_eq!(adopted_rest.nested[0].state.props[0], Value::Text("New".to_owned()));
+        assert_eq!(adopted_rest.nested[0].state.slots[0], Value::Text("ChildNew".to_owned()));
+        assert_eq!(adopted_rest.nested[0].state.slots[1], Value::Text("New!".to_owned()));
+
+        // Paired elements preserved exact live engine IDs and emitted text updates in-place!
+        assert_eq!(
+            component_view_element_engine_ids(&v2, "Card", "title_txt", &adopted_rest.view, &adopted_rest.remap),
+            title_ids_1
+        );
+        assert_eq!(
+            component_view_element_engine_ids(&v2, "Card", "badge_txt", &adopted_rest.view, &adopted_rest.remap),
+            badge_ids_1
+        );
+        assert_eq!(
+            component_view_element_engine_ids(&v2, "Card", "sub_txt", &adopted_rest.view, &adopted_rest.remap),
+            sub_ids_1
+        );
+        let ops_rest = decode_operations(&adopted_rest.operations);
+        assert!(!ops_rest.iter().any(|op| matches!(op, DecodedOp::Create { .. } | DecodedOp::Drop { .. })));
+        let set_texts: Vec<&str> = ops_rest
+            .iter()
+            .filter_map(|op| match op {
+                DecodedOp::SetText { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(set_texts.contains(&"New"), "expected SetText `New`, got {set_texts:?}");
+        assert!(set_texts.contains(&"Sub2"), "expected SetText `Sub2`, got {set_texts:?}");
+        assert!(set_texts.contains(&"ChildNew"), "expected nested SetText `ChildNew`, got {set_texts:?}");
+        assert!(set_texts.contains(&"New!"), "expected nested derived SetText `New!`, got {set_texts:?}");
+        assert!(!set_texts.contains(&"PinnedBadge"), "unchanged overridden badge must not emit redundant write");
+
+        // 2. PreserveLive on compatible v2_compat keeps live values (`"Old"`, `"PinnedBadge"`, `"ChildOld"`, `"Sub1"`)!
+        let pairs_12c = pair_same_structure(&v1, &v2_compat);
+        let adopted_live = adopt_component_view(
+            &v1.plan,
+            &v2_compat.plan,
+            card_v1,
+            card_v2c,
+            &view1,
+            &nested1,
+            &remap1,
+            next_id,
+            &[],
+            SlotAdoptionPolicy::PreserveLive,
+            env,
+            place,
+            &pairs_12c,
+        )
+        .expect("PreserveLive adopt");
+
+        assert_eq!(adopted_live.view.slots[0], Value::Text("Old".to_owned()));
+        assert_eq!(adopted_live.view.slots[1], Value::Text("PinnedBadge".to_owned()));
+        assert_eq!(adopted_live.view.props[0], Value::Text("Sub1".to_owned()));
+        assert_eq!(adopted_live.nested[0].state.slots[0], Value::Text("ChildOld".to_owned()));
+        assert_eq!(adopted_live.nested[0].state.slots[1], Value::Text("Old!".to_owned()));
+    }
+
+    #[test]
+    fn adopt_component_view_refuses_atomically_on_malformed_or_incompatible_inputs() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        let src_v1 = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Card
+  state title = "Old"
+  view
+    column id="root_col"
+      text `${title}` id="label"
+"##;
+        let src_other = r##"
+routes nav
+  other "/"
+
+event client opened()
+
+component App
+  on opened
+    open_other
+  action open_other
+    nav = push(nav, path("other"))
+  view
+    for e in stack(nav) key=e.id
+      Other presentation="cover"
+
+component Other
+  state title = "Old"
+  view
+    column id="root_col"
+      text `${title}` id="label"
+"##;
+        let src_type_changed = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Card
+  state title = 42
+  view
+    column id="root_col"
+      text `${title}` id="label"
+"##;
+
+        let v1 = build_empty(src_v1, "opened");
+        let other = build_empty(src_other, "opened");
+        let changed = build_empty(src_type_changed, "opened");
+
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card_v1 = component_by_name(&v1.plan, "Card");
+        let other_comp = component_by_name(&other.plan, "Other");
+        let card_changed = component_by_name(&changed.plan, "Card");
+
+        let (view1, nested1, _) =
+            nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place).expect("v1 view");
+        let view1_snapshot = view1.clone();
+        let nested1_snapshot = nested1.clone();
+        let remap1 = IdRemap::identity();
+
+        // 1. Duplicate old pair key -> MalformedPairs.
+        let k0 = key_by_id(&v1, "Card", "root_col");
+        let k1 = key_by_id(&v1, "Card", "label");
+        let err = adopt_component_view(
+            &v1.plan,
+            &v1.plan,
+            card_v1,
+            card_v1,
+            &view1,
+            &nested1,
+            &remap1,
+            100,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env.clone(),
+            place,
+            &[(k0, k0), (k0, k1)],
+        )
+        .expect_err("must refuse duplicate old pair");
+        assert!(matches!(err, AdoptRefused::MalformedPairs(_)), "got {err:?}");
+
+        // 2. Out-of-range element key -> MalformedPairs.
+        let bad_key = ElementKey {
+            component: card_v1,
+            element: 999,
+        };
+        let err = adopt_component_view(
+            &v1.plan,
+            &v1.plan,
+            card_v1,
+            card_v1,
+            &view1,
+            &nested1,
+            &remap1,
+            100,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env.clone(),
+            place,
+            &[(k0, bad_key)],
+        )
+        .expect_err("must refuse out-of-range element key");
+        assert!(matches!(err, AdoptRefused::MalformedPairs(_)), "got {err:?}");
+
+        // 3. Mismatched root component name -> MissingComponent.
+        let err = adopt_component_view(
+            &v1.plan,
+            &other.plan,
+            card_v1,
+            other_comp,
+            &view1,
+            &nested1,
+            &remap1,
+            100,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env.clone(),
+            place,
+            &[],
+        )
+        .expect_err("must refuse mismatched root component name");
+        assert!(matches!(err, AdoptRefused::MissingComponent(_)), "got {err:?}");
+
+        // 4. Incompatible state type change under PreserveLive -> IncompatibleState.
+        let pairs_changed = pair_same_structure(&v1, &changed);
+        let err = adopt_component_view(
+            &v1.plan,
+            &changed.plan,
+            card_v1,
+            card_changed,
+            &view1,
+            &nested1,
+            &remap1,
+            100,
+            &[],
+            SlotAdoptionPolicy::PreserveLive,
+            env.clone(),
+            place,
+            &pairs_changed,
+        )
+        .expect_err("PreserveLive must refuse slot type change");
+        assert!(matches!(err, AdoptRefused::IncompatibleState(_)), "got {err:?}");
+
+        // Caller state is untouched and a subsequent valid adoption succeeds cleanly!
+        assert_eq!(view1, view1_snapshot);
+        assert_eq!(nested1, nested1_snapshot);
+        let ok = adopt_component_view(
+            &v1.plan,
+            &changed.plan,
+            card_v1,
+            card_changed,
+            &view1,
+            &nested1,
+            &remap1,
+            100,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env,
+            place,
+            &pairs_changed,
+        )
+        .expect("ReevaluateAtRest accepts slot type change cleanly");
+        assert_eq!(ok.view.slots[0], Value::Number(Number::saturate(42.0)));
     }
 }

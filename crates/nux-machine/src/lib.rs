@@ -81,7 +81,7 @@ pub use step::{DeadlineIs, Reach, Situation, Source, StepResult, Verdict, accept
 pub use made::presentation_source_id;
 pub use view::{
     CarryCurveKey, CarryDefKey, CarryDefs, CarryEasing, CarryTrack, CarryTrackKey, CarryValue, ComponentView, Environment, InstanceView, Left, LiveMotion, Nested, Place,
-    RowItem, SilencedTransition, View, component_view, initial_view, initial_writes, settle, settle_work,
+    RowItem, SilencedTransition, View, component_initial_slots_and_props, component_view, follow_component_view, initial_view, initial_writes, settle, settle_work,
 };
 pub use tally::{COUNT, Folded, FoldedAt, Item, PERSON, TRACK, Tally, Told, Track, count_of, plan_counts, raw_tracked_name, tracked_name};
 pub use transaction::{Outcome, run_action};

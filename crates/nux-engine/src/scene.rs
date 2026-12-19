@@ -6096,6 +6096,89 @@ impl Scene {
         prev
     }
 
+    fn resolve_text_reveal_target(&self, target: ObjectRef) -> Option<(NodeIdx, TextId)> {
+        let idx = self.resolve_ref(target)?;
+        match self.tree.kind(idx) {
+            NodeKind::Text => Some((idx, TextId(self.tree.payload(idx)))),
+            NodeKind::TextRun | NodeKind::TextStyle => {
+                let tid = TextTable::find_enclosing_text(&self.tree, idx)?;
+                let text_node = self.texts.text(tid)?.node;
+                Some((text_node, tid))
+            }
+            _ => None,
+        }
+    }
+
+    /// Ephemerally limit painted glyphs and decorations on `target` (`Text` or child
+    /// `TextValueRun` / `TextStyle`) to the first `visible_chars` displayed Unicode
+    /// scalars (post CSS `text-transform` / `white-space`), without mutating
+    /// `TextValueRun::text`, `shape_dirty`, or Taffy layout.
+    ///
+    /// Pass `None` to restore full text painting. Returns `false` if `target` does not
+    /// resolve to a live text node.
+    pub fn set_text_reveal_chars(
+        &mut self,
+        target: ObjectRef,
+        visible_chars: Option<usize>,
+    ) -> bool {
+        let Some((_, tid)) = self.resolve_text_reveal_target(target) else {
+            return false;
+        };
+        let Some(changed) = self.texts.set_reveal_chars(tid, visible_chars) else {
+            return false;
+        };
+        if changed {
+            self.revision = self.revision.saturating_add(1);
+        }
+        true
+    }
+
+    /// Ephemerally paint `before` inside `target`'s already-laid-out `after` box while a
+    /// changed text label is held before reveal, without mutating `TextValueRun::text`,
+    /// `shape_dirty`, or Taffy layout.
+    ///
+    /// Pass `None` to restore the authored `after` text cleanly. Returns `false` if
+    /// `target` does not resolve to a live text node.
+    pub fn set_text_reveal_before_text(&mut self, target: ObjectRef, before: Option<&str>) -> bool {
+        let Some((_, tid)) = self.resolve_text_reveal_target(target) else {
+            return false;
+        };
+        let Some(changed) = self.texts.set_reveal_before_text(tid, before) else {
+            return false;
+        };
+        if changed {
+            self.revision = self.revision.saturating_add(1);
+        }
+        true
+    }
+
+    /// Displayed Unicode scalar length of `target` after CSS `text-transform` and
+    /// `white-space` processing (matching the coordinate space of `set_text_reveal_chars`
+    /// and `text_reveal_caret_bounds`).
+    pub fn text_reveal_displayed_len(&mut self, target: ObjectRef) -> Option<usize> {
+        let (_, tid) = self.resolve_text_reveal_target(target)?;
+        self.texts.displayed_len(tid)
+    }
+
+    /// Board-local (scene world) caret rectangle immediately after the last revealed
+    /// cluster for `visible_chars` displayed Unicode scalars on `target`.
+    pub fn text_reveal_caret_bounds(
+        &mut self,
+        target: ObjectRef,
+        visible_chars: usize,
+    ) -> Option<Aabb> {
+        let (text_node, tid) = self.resolve_text_reveal_target(target)?;
+        let local = self.texts.reveal_caret_rect(tid, visible_chars)?;
+        let world = self.transforms.world(text_node);
+        Some(world_rect_from_local(
+            world,
+            local.min_x,
+            local.min_y,
+            local.max_x,
+            local.max_y,
+        ))
+    }
+
     /// Validate and apply an `NXCB` command buffer atomically.
     ///
     /// Phase 1 validates wire format and all batch invariants in-place over
@@ -25864,5 +25947,867 @@ mod tests {
                 .contains(NodeFlags::IS_STACKING_CTX),
             "attaching BoxFilter onto existing box must sync stacking context"
         );
+    }
+
+    /// Deterministic test font for zero-reflow text reveal tests:
+    /// - `"fi"` forms a single ligature glyph (1 glyph covering 2 scalars, advance 14px)
+    /// - `'e' + '\u{0301}'` forms a 2-glyph combining cluster sharing `text_index`
+    ///   (base advance 10px + zero-width combining accent with its own outline)
+    /// - `' '` emits a 6px space with empty outline
+    /// - every other scalar emits a 1-to-1 glyph (advance 10px, distinct outline per glyph)
+    fn make_reveal_cluster_test_font() -> nux_kernels::text::text_engine::FontRef {
+        use nux_kernels::math::raw_path::RawPath;
+        use nux_kernels::math::vec2d::Vec2D;
+        use nux_kernels::text::text_engine::{
+            Axis, Coord, Feature, Font, FontBase, FontRef, GlyphId, GlyphRun, LineMetrics,
+            Paragraph, TextRun, Unichar,
+        };
+        use std::sync::Arc;
+
+        struct RevealClusterFont {
+            base: FontBase,
+        }
+        impl Font for RevealClusterFont {
+            fn base(&self) -> &FontBase {
+                &self.base
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn get_weight(&self) -> u16 {
+                400
+            }
+            fn is_italic(&self) -> bool {
+                false
+            }
+            fn features(&self) -> Vec<u32> {
+                Vec::new()
+            }
+            fn has_glyph(&self, _value: Unichar) -> bool {
+                true
+            }
+            fn codepoints(&self) -> Vec<Unichar> {
+                Vec::new()
+            }
+            fn get_axis(&self, _index: u16) -> Axis {
+                Axis {
+                    tag: 0,
+                    min: 0.0,
+                    def: 0.0,
+                    max: 0.0,
+                }
+            }
+            fn get_axis_count(&self) -> u16 {
+                0
+            }
+            fn get_axis_value(&self, _axis_tag: u32) -> f32 {
+                0.0
+            }
+            fn get_feature_value(&self, _feature_tag: u32) -> u32 {
+                0
+            }
+            fn with_options(&self, _coords: &[Coord], _features: &[Feature]) -> FontRef {
+                Arc::new(Self {
+                    base: FontBase::new(*self.base.line_metrics()),
+                })
+            }
+            fn get_path(&self, glyph: GlyphId) -> RawPath {
+                if glyph == b' ' as u16 {
+                    return RawPath::default();
+                }
+                let mut p = RawPath::default();
+                if glyph == 0x0301 {
+                    // Distinct combining accent floating above base glyph.
+                    p.move_to(-0.4, -1.15);
+                    p.line_to(-0.1, -1.15);
+                    p.line_to(-0.1, -0.95);
+                    p.line_to(-0.4, -0.95);
+                    p.close();
+                } else {
+                    let w = if glyph == 0xFB01 { 0.85 } else { 0.6 };
+                    let top = -0.8 - ((glyph % 5) as f32) * 0.02;
+                    p.move_to(0.05, top);
+                    p.line_to(w, top);
+                    p.line_to(w, 0.0);
+                    p.line_to(0.05, 0.0);
+                    p.close();
+                }
+                p
+            }
+            fn on_shape_text(
+                &self,
+                text: &[Unichar],
+                runs: &[TextRun],
+                _text_direction_flag: i32,
+            ) -> Vec<Paragraph> {
+                let Some(first) = runs.first() else {
+                    return Vec::new();
+                };
+                let mut glyphs: Vec<(GlyphId, u32, f32)> = Vec::new();
+                let mut i = 0usize;
+                while i < text.len() {
+                    let cp = text[i];
+                    if !first.disable_ligatures
+                        && cp == u32::from('f')
+                        && text.get(i + 1) == Some(&u32::from('i'))
+                    {
+                        glyphs.push((0xFB01, i as u32, first.size * 0.7));
+                        i += 2;
+                        continue;
+                    }
+                    if cp == u32::from('e') && text.get(i + 1) == Some(&0x0301) {
+                        glyphs.push((b'e' as u16, i as u32, first.size * 0.5));
+                        glyphs.push((0x0301, i as u32, 0.0));
+                        i += 2;
+                        continue;
+                    }
+                    let adv = if cp == u32::from(' ') {
+                        first.size * 0.3
+                    } else {
+                        first.size * 0.5
+                    };
+                    glyphs.push(((cp as u16).max(1), i as u32, adv));
+                    i += 1;
+                }
+                let mut gr = GlyphRun::new(glyphs.len());
+                gr.font = first.font.clone();
+                gr.size = first.size;
+                gr.line_height = first.line_height;
+                gr.letter_spacing = first.letter_spacing;
+                gr.style_id = first.style_id;
+                let mut x = 0.0f32;
+                gr.xpos[0] = 0.0;
+                for (gi, (gid, ti, adv)) in glyphs.into_iter().enumerate() {
+                    gr.glyphs[gi] = gid;
+                    gr.text_indices[gi] = ti;
+                    gr.advances[gi] = adv;
+                    gr.offsets[gi] = Vec2D::default();
+                    x += adv;
+                    gr.xpos[gi + 1] = x;
+                }
+                vec![Paragraph {
+                    runs: vec![gr],
+                    level: 0,
+                }]
+            }
+        }
+
+        Arc::new(RevealClusterFont {
+            base: FontBase::new(LineMetrics {
+                ascent: -0.8,
+                descent: 0.2,
+                cap_height: 0.75,
+                x_height: 0.5,
+            }),
+        })
+    }
+
+    fn aabb_bits(b: Aabb) -> [u32; 4] {
+        [
+            b.min_x.to_bits(),
+            b.min_y.to_bits(),
+            b.max_x.to_bits(),
+            b.max_y.to_bits(),
+        ]
+    }
+
+    #[test]
+    fn text_reveal_chars_updates_all_three_paths_with_zero_sibling_reflow() {
+        use crate::shader::{PROP_SHADER_PAINT_ASSET_ID, TYPE_SHADER_PAINT};
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_DECORATION_LINE, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT,
+            PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_TRANSFORM, TYPE_TEXT, TYPE_TEXT_CSS_TEXT,
+            TYPE_TEXT_RUN, TYPE_TEXT_STYLE, TYPE_TEXT_STYLE_DECORATION,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        // Exercise:
+        //  (A) Ligature `"office"` (standard + ShaderPaint + underline/strikethrough)
+        //  (B) Combining sequence `"cafe\u{0301}"` (2-glyph cluster sharing text_index=3)
+        //  (C) CSS `text-transform: uppercase` expanding `"ß"` -> `"SS"` (real HbFont)
+        // Each runs inside BOTH a hug-sized `row` (with a right sibling) AND a wrapping
+        // `column` (with a below sibling) to prove zero sibling layout reflow on every step!
+        struct Case<'a> {
+            name: &'a str,
+            text: &'a str,
+            uppercase: bool,
+            use_real_font: bool,
+            attach_shader_paint: bool,
+            expected_displayed_len: usize,
+            /// Expected `(glyph_paint_item_count, cluster_transition_from_prev)` for each
+            /// `visible_chars` in `0..=expected_displayed_len`.
+            expected_steps: &'a [(usize, bool)],
+        }
+
+        let cases = [
+            Case {
+                name: "standard_ligature_office",
+                text: "office",
+                uppercase: false,
+                use_real_font: false,
+                attach_shader_paint: false,
+                expected_displayed_len: 6,
+                // o(0), f(1), fi(2..4), c(4), e(5): scalar 4 stays inside `fi` cluster!
+                expected_steps: &[
+                    (0, false),
+                    (1, true),
+                    (2, true),
+                    (3, true),
+                    (3, false),
+                    (4, true),
+                    (5, true),
+                ],
+            },
+            Case {
+                name: "shader_paint_decorated_ligature_office",
+                text: "office",
+                uppercase: false,
+                use_real_font: false,
+                attach_shader_paint: true,
+                expected_displayed_len: 6,
+                expected_steps: &[
+                    (0, false),
+                    (1, true),
+                    (2, true),
+                    (3, true),
+                    (3, false),
+                    (4, true),
+                    (5, true),
+                ],
+            },
+            Case {
+                name: "shader_paint_decorated_combining_cafe",
+                text: "cafe\u{0301}",
+                uppercase: false,
+                use_real_font: false,
+                attach_shader_paint: true,
+                expected_displayed_len: 5,
+                // c(0), a(1), f(2), e+\u{0301}(3..5 -> 2 glyphs revealed together at 4, stable at 5!)
+                expected_steps: &[
+                    (0, false),
+                    (1, true),
+                    (2, true),
+                    (3, true),
+                    (5, true),
+                    (5, false),
+                ],
+            },
+            Case {
+                name: "shader_paint_decorated_uppercase_eszett",
+                text: "\u{00df}",
+                uppercase: true,
+                use_real_font: true,
+                attach_shader_paint: true,
+                // `"ß"` uppercased -> `"SS"` has displayed length 2!
+                expected_displayed_len: 2,
+                expected_steps: &[(0, false), (1, true), (2, true)],
+            },
+        ];
+
+        for case in &cases {
+            let mut scene = Scene::with_size(400.0, 240.0);
+            if case.use_real_font {
+                let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+                    "../../../fixtures/fonts/roboto-input.ttf"
+                ))
+                .expect("decode roboto font");
+                scene.set_default_font(font);
+            } else {
+                scene.set_default_font(make_reveal_cluster_test_font());
+            }
+            if case.attach_shader_paint {
+                let rstb = build_minimal_rstb_with_nxif(2, false, false, false);
+                scene
+                    .register_shader_asset(601, "shaders/reveal.wgsl", rstb)
+                    .expect("register paint shader");
+            }
+
+            let mut b = NxcbBuilder::new();
+            // Outer root column holding:
+            //  1) hug-sized row (id=10): [row_text_box(12) -> text(14), right_sibling(25)]
+            //  2) wrapping column (id=30, width=55): [col_text_box(32) -> text(34), below_sibling(45)]
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2) // Column
+                // Hug-sized Row
+                .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::FLEX_DIRECTION, 0) // Row
+                .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+                .create(13, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(12)), None)
+                .create(14, TYPE_TEXT, Some(ObjectRef::Id(12)), None)
+                .create(15, TYPE_TEXT_STYLE, Some(ObjectRef::Id(14)), None)
+                .set_number(ObjectRef::Id(15), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(16, TYPE_FILL, Some(ObjectRef::Id(15)), None)
+                .create(17, TYPE_SOLID_COLOR, Some(ObjectRef::Id(16)), None)
+                .set_color(ObjectRef::Id(17), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+                .create(18, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(15)), None)
+                .set_unsigned(ObjectRef::Id(18), PROP_TEXT_DECORATION_LINE, 3); // underline + line-through
+            if case.uppercase {
+                b.create(19, TYPE_TEXT_CSS_TEXT, Some(ObjectRef::Id(15)), None)
+                    .set_unsigned(ObjectRef::Id(19), PROP_TEXT_TRANSFORM, 1); // uppercase
+            }
+            b.create(20, TYPE_TEXT_RUN, Some(ObjectRef::Id(14)), None)
+                .set_id(ObjectRef::Id(20), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(15))
+                .set_text(ObjectRef::Id(20), PROP_TEXT_RUN_TEXT, case.text);
+            if case.attach_shader_paint {
+                b.create(21, TYPE_SHADER_PAINT, Some(ObjectRef::Id(14)), None)
+                    .set_unsigned(ObjectRef::Id(21), PROP_SHADER_PAINT_ASSET_ID, 601);
+            }
+            // Right sibling in hug-sized Row
+            b.create(25, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+                .create(26, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(25)), None)
+                .set_unsigned(ObjectRef::Id(26), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(26), css_keys::WIDTH_KIND + 1, 24.0)
+                .set_unsigned(ObjectRef::Id(26), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(26), css_keys::HEIGHT_KIND + 1, 24.0)
+                // Wrapping Column (narrow width = 55px)
+                .create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(31, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(30)), None)
+                .set_unsigned(ObjectRef::Id(31), css_keys::FLEX_DIRECTION, 2) // Column
+                .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 55.0)
+                .create(32, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
+                .create(33, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(32)), None)
+                .create(34, TYPE_TEXT, Some(ObjectRef::Id(32)), None)
+                .create(35, TYPE_TEXT_STYLE, Some(ObjectRef::Id(34)), None)
+                .set_number(ObjectRef::Id(35), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(36, TYPE_FILL, Some(ObjectRef::Id(35)), None)
+                .create(37, TYPE_SOLID_COLOR, Some(ObjectRef::Id(36)), None)
+                .set_color(ObjectRef::Id(37), PROP_SOLID_COLOR_VALUE, 0xFF33_4455)
+                .create(38, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(35)), None)
+                .set_unsigned(ObjectRef::Id(38), PROP_TEXT_DECORATION_LINE, 3)
+                .create(40, TYPE_TEXT_RUN, Some(ObjectRef::Id(34)), None)
+                .set_id(ObjectRef::Id(40), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(35))
+                .set_text(ObjectRef::Id(40), PROP_TEXT_RUN_TEXT, "alpha beta gamma")
+                // Below sibling in wrapping Column
+                .create(45, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
+                .create(46, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(45)), None)
+                .set_unsigned(ObjectRef::Id(46), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(46), css_keys::WIDTH_KIND + 1, 24.0)
+                .set_unsigned(ObjectRef::Id(46), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(46), css_keys::HEIGHT_KIND + 1, 24.0);
+
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+
+            let row_text_ref = ObjectRef::Id(14);
+            let col_text_ref = ObjectRef::Id(34);
+            let row_text_id = TextId(scene.tree.payload(scene.resolve_ref(row_text_ref).unwrap()));
+            let right_sib_slot = scene.resolve_ref(ObjectRef::Id(25)).unwrap().0;
+            let below_sib_slot = scene.resolve_ref(ObjectRef::Id(45)).unwrap().0;
+
+            assert_eq!(
+                scene.text_reveal_displayed_len(row_text_ref),
+                Some(case.expected_displayed_len),
+                "{}: displayed_len mismatch",
+                case.name
+            );
+
+            // Paint FIRST before setting any reveal mask (proving `dirty_texts` enqueue works
+            // post-initial-paint with zero `advance()` calls!).
+            let draw_snapshot = |scene: &mut Scene| {
+                let mut factory = nux_render_api::RecordingFactory::new();
+                let mut renderer = factory.make_renderer();
+                let stats = scene.draw(&mut renderer, &mut factory);
+                let rec = factory.canonical_recording().stream().to_owned();
+                scene.texts.prepare_glyph_paint_data(row_text_id);
+                let glyph_count = scene.texts.glyph_paint_items(row_text_id).len();
+                let deco_width = scene
+                    .texts
+                    .decoration_paths(row_text_id)
+                    .first()
+                    .map_or(0.0f32, |d| d.raw_path.bounds().width());
+                (stats, rec, glyph_count, deco_width)
+            };
+
+            let (_, full_rec, full_glyph_count, full_deco_w) = draw_snapshot(&mut scene);
+            assert!(full_deco_w > 0.0, "{}: expected non-empty decorations", case.name);
+            let initial_right_sib = aabb_bits(scene.node_world_bounds(right_sib_slot).unwrap());
+            let initial_below_sib = aabb_bits(scene.node_world_bounds(below_sib_slot).unwrap());
+
+            let mut prev_rec = String::new();
+            let mut prev_deco_w = 0.0f32;
+            for (step_chars, &(exp_glyphs, expect_transition)) in
+                case.expected_steps.iter().enumerate()
+            {
+                assert!(scene.set_text_reveal_chars(row_text_ref, Some(step_chars)));
+
+                let (stats, rec, glyph_count, deco_w) = draw_snapshot(&mut scene);
+                assert_eq!(
+                    stats.texts.texts_shaped, 0,
+                    "{} step {step_chars}: reveal must never re-shape text",
+                    case.name
+                );
+                assert_eq!(
+                    scene.scene_text(row_text_ref).as_deref(),
+                    Ok(case.text),
+                    "{} step {step_chars}: authored TextValueRun must stay untouched",
+                    case.name
+                );
+                assert_eq!(
+                    aabb_bits(scene.node_world_bounds(right_sib_slot).unwrap()),
+                    initial_right_sib,
+                    "{} step {step_chars}: hug-sized row sibling reflowed!",
+                    case.name
+                );
+                assert_eq!(
+                    aabb_bits(scene.node_world_bounds(below_sib_slot).unwrap()),
+                    initial_below_sib,
+                    "{} step {step_chars}: wrapping column sibling reflowed!",
+                    case.name
+                );
+                assert_eq!(
+                    glyph_count, exp_glyphs,
+                    "{} step {step_chars}: ShaderPaint glyph count mismatch",
+                    case.name
+                );
+                if step_chars == 0 {
+                    assert_eq!(
+                        deco_w, 0.0,
+                        "{} step 0: decorations must be empty at 0 visible chars",
+                        case.name
+                    );
+                } else if expect_transition {
+                    assert_ne!(
+                        rec, prev_rec,
+                        "{} step {step_chars}: rendered output must change at cluster transition",
+                        case.name
+                    );
+                    assert!(
+                        deco_w >= prev_deco_w,
+                        "{} step {step_chars}: decoration width must grow monotonically ({deco_w} vs {prev_deco_w})",
+                        case.name
+                    );
+                } else {
+                    assert_eq!(
+                        rec, prev_rec,
+                        "{} step {step_chars}: output must stay stable inside already-revealed cluster",
+                        case.name
+                    );
+                    assert_eq!(
+                        deco_w.to_bits(),
+                        prev_deco_w.to_bits(),
+                        "{} step {step_chars}: decoration width must stay stable inside cluster",
+                        case.name
+                    );
+                }
+                prev_rec = rec;
+                prev_deco_w = deco_w;
+            }
+
+            // Clearing a fully revealed label (`Some(len) -> None`) keeps output identical!
+            assert!(scene.set_text_reveal_chars(row_text_ref, None));
+            let (stats_clear_full, rec_clear_full, glyphs_clear_full, deco_clear_full) =
+                draw_snapshot(&mut scene);
+            assert_eq!(stats_clear_full.texts.texts_shaped, 0);
+            assert_eq!(rec_clear_full, full_rec);
+            assert_eq!(glyphs_clear_full, full_glyph_count);
+            assert_eq!(deco_clear_full.to_bits(), full_deco_w.to_bits());
+
+            // Partially masking (`Some(1)`) then clearing (`None`) restores full output cleanly!
+            assert!(scene.set_text_reveal_chars(row_text_ref, Some(1)));
+            let (_, rec_partial, glyphs_partial, deco_partial) = draw_snapshot(&mut scene);
+            assert_ne!(rec_partial, full_rec);
+            assert!(glyphs_partial < full_glyph_count);
+            assert!(deco_partial < full_deco_w);
+
+            assert!(scene.set_text_reveal_chars(row_text_ref, None));
+            let (_, rec_restored, glyphs_restored, deco_restored) = draw_snapshot(&mut scene);
+            assert_eq!(rec_restored, full_rec);
+            assert_eq!(glyphs_restored, full_glyph_count);
+            assert_eq!(deco_restored.to_bits(), full_deco_w.to_bits());
+
+            // Independently step the wrapped column label (`"alpha beta gamma"`) to prove
+            // multi-line reveal never reflows the below sibling in a wrapping column.
+            let col_len = scene.text_reveal_displayed_len(col_text_ref).unwrap();
+            assert_eq!(col_len, "alpha beta gamma".chars().count());
+            for step in [0, 3, 8, col_len] {
+                assert!(scene.set_text_reveal_chars(col_text_ref, Some(step)));
+                let (stats_col, rec_col, _, _) = draw_snapshot(&mut scene);
+                assert_eq!(stats_col.texts.texts_shaped, 0);
+                if step < col_len {
+                    assert_ne!(rec_col, full_rec);
+                } else {
+                    assert_eq!(rec_col, full_rec);
+                }
+                assert_eq!(
+                    aabb_bits(scene.node_world_bounds(right_sib_slot).unwrap()),
+                    initial_right_sib
+                );
+                assert_eq!(
+                    aabb_bits(scene.node_world_bounds(below_sib_slot).unwrap()),
+                    initial_below_sib
+                );
+            }
+            assert!(scene.set_text_reveal_chars(col_text_ref, None));
+            let (_, rec_col_restored, _, _) = draw_snapshot(&mut scene);
+            assert_eq!(rec_col_restored, full_rec);
+            assert_eq!(
+                aabb_bits(scene.node_world_bounds(right_sib_slot).unwrap()),
+                initial_right_sib
+            );
+            assert_eq!(
+                aabb_bits(scene.node_world_bounds(below_sib_slot).unwrap()),
+                initial_below_sib
+            );
+        }
+    }
+
+    #[test]
+    fn text_reveal_before_text_swaps_all_three_paths_with_zero_sibling_reflow() {
+        use crate::shader::{PROP_SHADER_PAINT_ASSET_ID, TYPE_SHADER_PAINT};
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_DECORATION_LINE, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT,
+            PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+            TYPE_TEXT_STYLE_DECORATION,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        for attach_shader_paint in [false, true] {
+            let mut scene = Scene::with_size(400.0, 240.0);
+            scene.set_default_font(make_reveal_cluster_test_font());
+            if attach_shader_paint {
+                let rstb = build_minimal_rstb_with_nxif(2, false, false, false);
+                scene
+                    .register_shader_asset(602, "shaders/before_swap.wgsl", rstb)
+                    .expect("register paint shader");
+            }
+
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2) // Column
+                // Hug-sized Row: [label("After Long Replacement"), right_sibling]
+                .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::FLEX_DIRECTION, 0) // Row
+                .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+                .create(13, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(12)), None)
+                .create(14, TYPE_TEXT, Some(ObjectRef::Id(12)), None)
+                .create(15, TYPE_TEXT_STYLE, Some(ObjectRef::Id(14)), None)
+                .set_number(ObjectRef::Id(15), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(16, TYPE_FILL, Some(ObjectRef::Id(15)), None)
+                .create(17, TYPE_SOLID_COLOR, Some(ObjectRef::Id(16)), None)
+                .set_color(ObjectRef::Id(17), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+                .create(18, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(15)), None)
+                .set_unsigned(ObjectRef::Id(18), PROP_TEXT_DECORATION_LINE, 3)
+                .create(20, TYPE_TEXT_RUN, Some(ObjectRef::Id(14)), None)
+                .set_id(ObjectRef::Id(20), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(15))
+                .set_text(ObjectRef::Id(20), PROP_TEXT_RUN_TEXT, "After Long Replacement");
+            if attach_shader_paint {
+                b.create(21, TYPE_SHADER_PAINT, Some(ObjectRef::Id(14)), None)
+                    .set_unsigned(ObjectRef::Id(21), PROP_SHADER_PAINT_ASSET_ID, 602);
+            }
+            b.create(25, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+                .create(26, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(25)), None)
+                .set_unsigned(ObjectRef::Id(26), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(26), css_keys::WIDTH_KIND + 1, 20.0)
+                .set_unsigned(ObjectRef::Id(26), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(26), css_keys::HEIGHT_KIND + 1, 20.0)
+                // Wrapping Column: [label("After Long Multi Line Label"), below_sibling]
+                .create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(31, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(30)), None)
+                .set_unsigned(ObjectRef::Id(31), css_keys::FLEX_DIRECTION, 2)
+                .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 80.0)
+                .create(32, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
+                .create(33, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(32)), None)
+                .create(34, TYPE_TEXT, Some(ObjectRef::Id(32)), None)
+                .create(35, TYPE_TEXT_STYLE, Some(ObjectRef::Id(34)), None)
+                .set_number(ObjectRef::Id(35), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(36, TYPE_FILL, Some(ObjectRef::Id(35)), None)
+                .create(37, TYPE_SOLID_COLOR, Some(ObjectRef::Id(36)), None)
+                .set_color(ObjectRef::Id(37), PROP_SOLID_COLOR_VALUE, 0xFF22_3344)
+                .create(38, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(35)), None)
+                .set_unsigned(ObjectRef::Id(38), PROP_TEXT_DECORATION_LINE, 3)
+                .create(40, TYPE_TEXT_RUN, Some(ObjectRef::Id(34)), None)
+                .set_id(ObjectRef::Id(40), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(35))
+                .set_text(
+                    ObjectRef::Id(40),
+                    PROP_TEXT_RUN_TEXT,
+                    "After Long Multi Line Label",
+                )
+                .create(45, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
+                .create(46, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(45)), None)
+                .set_unsigned(ObjectRef::Id(46), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(46), css_keys::WIDTH_KIND + 1, 20.0)
+                .set_unsigned(ObjectRef::Id(46), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(46), css_keys::HEIGHT_KIND + 1, 20.0);
+
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+
+            let row_text_ref = ObjectRef::Id(14);
+            let col_text_ref = ObjectRef::Id(34);
+            let row_text_id = TextId(scene.tree.payload(scene.resolve_ref(row_text_ref).unwrap()));
+            let right_sib_slot = scene.resolve_ref(ObjectRef::Id(25)).unwrap().0;
+            let below_sib_slot = scene.resolve_ref(ObjectRef::Id(45)).unwrap().0;
+
+            let draw_snapshot = |scene: &mut Scene| {
+                let mut factory = nux_render_api::RecordingFactory::new();
+                let mut renderer = factory.make_renderer();
+                let stats = scene.draw(&mut renderer, &mut factory);
+                let rec = factory.canonical_recording().stream().to_owned();
+                scene.texts.prepare_glyph_paint_data(row_text_id);
+                let glyph_count = scene.texts.glyph_paint_items(row_text_id).len();
+                let deco_width = scene
+                    .texts
+                    .decoration_paths(row_text_id)
+                    .first()
+                    .map_or(0.0f32, |d| d.raw_path.bounds().width());
+                (stats, rec, glyph_count, deco_width)
+            };
+
+            let (_, after_rec, after_glyphs, after_deco_w) = draw_snapshot(&mut scene);
+            let initial_right_sib = aabb_bits(scene.node_world_bounds(right_sib_slot).unwrap());
+            let initial_below_sib = aabb_bits(scene.node_world_bounds(below_sib_slot).unwrap());
+            assert_eq!(after_glyphs, 20); // "AfterLongReplacement" (20 non-space glyphs)
+
+            // Swap to ephemeral `before` text ("Old") post-initial-paint!
+            assert!(scene.set_text_reveal_before_text(row_text_ref, Some("Old")));
+            assert!(scene.set_text_reveal_before_text(col_text_ref, Some("Old")));
+
+            let (stats_before, before_rec, before_glyphs, before_deco_w) =
+                draw_snapshot(&mut scene);
+            assert_eq!(stats_before.texts.texts_shaped, 0);
+            assert_eq!(
+                scene.scene_text(row_text_ref).as_deref(),
+                Ok("After Long Replacement")
+            );
+            assert_ne!(before_rec, after_rec, "standard outline stream must swap to before text");
+            assert_eq!(before_glyphs, 3, "ShaderPaint glyph count must match `Old` (3 glyphs)");
+            assert!(
+                before_deco_w > 0.0 && before_deco_w < after_deco_w * 0.5,
+                "decoration path must shrink to `Old` ({before_deco_w} vs {after_deco_w})"
+            );
+            assert_eq!(
+                aabb_bits(scene.node_world_bounds(right_sib_slot).unwrap()),
+                initial_right_sib,
+                "row sibling must not reflow when showing shorter before text"
+            );
+            assert_eq!(
+                aabb_bits(scene.node_world_bounds(below_sib_slot).unwrap()),
+                initial_below_sib,
+                "column sibling must not reflow when showing shorter before text"
+            );
+
+            // Even an explicit `refresh_layout` while before-text is active preserves reserved `after` bounds!
+            scene.refresh_layout();
+            assert_eq!(
+                aabb_bits(scene.node_world_bounds(right_sib_slot).unwrap()),
+                initial_right_sib
+            );
+            assert_eq!(
+                aabb_bits(scene.node_world_bounds(below_sib_slot).unwrap()),
+                initial_below_sib
+            );
+
+            // Clearing `reveal_before_text` restores the full `after` text cleanly across all 3 paths!
+            assert!(scene.set_text_reveal_before_text(row_text_ref, None));
+            assert!(scene.set_text_reveal_before_text(col_text_ref, None));
+            let (stats_restored, restored_rec, restored_glyphs, restored_deco_w) =
+                draw_snapshot(&mut scene);
+            assert_eq!(stats_restored.texts.texts_shaped, 0);
+            assert_eq!(restored_rec, after_rec);
+            assert_eq!(restored_glyphs, after_glyphs);
+            assert_eq!(restored_deco_w.to_bits(), after_deco_w.to_bits());
+            assert_eq!(
+                aabb_bits(scene.node_world_bounds(right_sib_slot).unwrap()),
+                initial_right_sib
+            );
+            assert_eq!(
+                aabb_bits(scene.node_world_bounds(below_sib_slot).unwrap()),
+                initial_below_sib
+            );
+        }
+    }
+
+    #[test]
+    fn text_reveal_caret_bounds_tracks_alignments_wrapping_ligatures_combining_and_uppercase_eszett()
+    {
+        use crate::text::{
+            PROP_TEXT_ALIGN, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_SIZING,
+            PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_TRANSFORM, PROP_TEXT_WIDTH, TYPE_TEXT,
+            TYPE_TEXT_CSS_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        scene.set_default_font(make_reveal_cluster_test_font());
+
+        let mut b = NxcbBuilder::new();
+        // Position container at (20, 10) to verify board-local world transform is applied!
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_number(ObjectRef::Id(2), css_keys::PADDING_TOP + 6, 20.0)
+            .set_number(ObjectRef::Id(2), css_keys::PADDING_TOP, 10.0);
+
+        // Helper closure to add a fixed-width text label under container 1.
+        let mut add_label = |base: u64, text: &str, align: u32, width: f32| {
+            b.create(base, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(
+                    base + 1,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(base)),
+                    None,
+                )
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND + 1, width)
+                .create(base + 2, TYPE_TEXT, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 2), PROP_TEXT_ALIGN, align)
+                .set_unsigned(ObjectRef::Id(base + 2), PROP_TEXT_SIZING, 1) // AutoHeight
+                .set_number(ObjectRef::Id(base + 2), PROP_TEXT_WIDTH, width)
+                .create(base + 3, TYPE_TEXT_STYLE, Some(ObjectRef::Id(base + 2)), None)
+                .set_number(ObjectRef::Id(base + 3), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(base + 4, TYPE_TEXT_RUN, Some(ObjectRef::Id(base + 2)), None)
+                .set_id(
+                    ObjectRef::Id(base + 4),
+                    PROP_TEXT_RUN_STYLE_ID,
+                    ObjectRef::Id(base + 3),
+                )
+                .set_text(ObjectRef::Id(base + 4), PROP_TEXT_RUN_TEXT, text);
+        };
+
+        add_label(10, "Hello", 0, 200.0); // Left-aligned (id 12)
+        add_label(20, "Hello", 2, 200.0); // Center-aligned (id 22)
+        add_label(30, "Hello", 1, 200.0); // Right-aligned (id 32)
+        add_label(40, "Hello world", 0, 70.0); // Multi-line wrapped (id 42)
+        add_label(50, "office", 0, 200.0); // Ligature `"fi"` (id 52)
+        add_label(60, "cafe\u{0301}", 0, 200.0); // Combining `"e\u{0301}"` (id 62)
+
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        // 1. Left-aligned "Hello" (5 glyphs * 10px = 50px, starts at x=20).
+        let left_ref = ObjectRef::Id(12);
+        let left_carets: Vec<Aabb> = (0..=7)
+            .map(|k| scene.text_reveal_caret_bounds(left_ref, k).unwrap())
+            .collect();
+        assert!((left_carets[0].min_x - 20.0).abs() < 0.01);
+        for k in 1..=5 {
+            assert!(
+                left_carets[k].min_x > left_carets[k - 1].min_x,
+                "left caret must advance strictly at step {k}: {:?}",
+                left_carets
+            );
+        }
+        assert!((left_carets[5].min_x - 70.0).abs() < 0.01);
+        assert_eq!(left_carets[6].min_x, left_carets[5].min_x, "must clamp without overshoot");
+        assert_eq!(left_carets[7].min_x, left_carets[5].min_x, "must clamp without overshoot");
+
+        // 2. Center-aligned "Hello" in 200px box (starts at 20 + (200 - 50)/2 = 95, ends at 145).
+        let center_ref = ObjectRef::Id(22);
+        let center_carets: Vec<Aabb> = (0..=6)
+            .map(|k| scene.text_reveal_caret_bounds(center_ref, k).unwrap())
+            .collect();
+        assert!((center_carets[0].min_x - 95.0).abs() < 0.5, "got {:?}", center_carets[0]);
+        for k in 1..=5 {
+            assert!(center_carets[k].min_x > center_carets[k - 1].min_x);
+        }
+        assert!((center_carets[5].min_x - 145.0).abs() < 0.5, "got {:?}", center_carets[5]);
+        assert_eq!(center_carets[6].min_x, center_carets[5].min_x);
+
+        // 3. Right-aligned "Hello" in 200px box (starts at 20 + 200 - 50 = 170, ends at 220).
+        let right_ref = ObjectRef::Id(32);
+        let right_carets: Vec<Aabb> = (0..=6)
+            .map(|k| scene.text_reveal_caret_bounds(right_ref, k).unwrap())
+            .collect();
+        assert!(right_carets[0].min_x > center_carets[0].min_x);
+        assert!((right_carets[0].min_x - 170.0).abs() < 0.5, "got {:?}", right_carets[0]);
+        for k in 1..=5 {
+            assert!(right_carets[k].min_x > right_carets[k - 1].min_x);
+        }
+        assert!((right_carets[5].min_x - 220.0).abs() < 0.5, "got {:?}", right_carets[5]);
+        assert_eq!(right_carets[6].min_x, right_carets[5].min_x);
+
+        // 4. Multi-line wrapped "Hello world" (line 0: "Hello", line 1: "world").
+        let wrap_ref = ObjectRef::Id(42);
+        let wrap_carets: Vec<Aabb> = (0..=12)
+            .map(|k| scene.text_reveal_caret_bounds(wrap_ref, k).unwrap())
+            .collect();
+        let line0_y = wrap_carets[0].min_y;
+        for k in 1..=5 {
+            assert!((wrap_carets[k].min_y - line0_y).abs() < 0.01);
+            assert!(wrap_carets[k].min_x > wrap_carets[k - 1].min_x);
+        }
+        // Step 6 (space at line wrap): stays cleanly on line 0 without jumping to 'w' early!
+        assert!((wrap_carets[6].min_y - line0_y).abs() < 0.01);
+        // Step 7 ('w' on line 1): moves strictly down to line 1!
+        let line1_y = wrap_carets[7].min_y;
+        assert!(
+            line1_y > line0_y + 10.0,
+            "step 7 must move to line 1 ({line1_y} vs {line0_y})"
+        );
+        for k in 8..=11 {
+            assert!((wrap_carets[k].min_y - line1_y).abs() < 0.01);
+            assert!(wrap_carets[k].min_x > wrap_carets[k - 1].min_x);
+        }
+        assert_eq!(wrap_carets[12], wrap_carets[11], "must clamp at end of line 1");
+
+        // 5. Ligature `"office"` (`"fi"` at scalars 2..4):
+        //    entering `'f'` at step 3 jumps past the full `"fi"` ligature, and step 4 clamps identically!
+        let lig_ref = ObjectRef::Id(52);
+        let lig_carets: Vec<Aabb> = (0..=8)
+            .map(|k| scene.text_reveal_caret_bounds(lig_ref, k).unwrap())
+            .collect();
+        assert!(lig_carets[1].min_x > lig_carets[0].min_x);
+        assert!(lig_carets[2].min_x > lig_carets[1].min_x);
+        assert!(lig_carets[3].min_x > lig_carets[2].min_x);
+        assert_eq!(
+            lig_carets[4].min_x, lig_carets[3].min_x,
+            "second scalar of `fi` ligature must clamp cleanly with zero overshoot"
+        );
+        assert!(lig_carets[5].min_x > lig_carets[4].min_x);
+        assert!(lig_carets[6].min_x > lig_carets[5].min_x);
+        assert_eq!(lig_carets[7].min_x, lig_carets[6].min_x);
+        assert_eq!(lig_carets[8].min_x, lig_carets[6].min_x);
+
+        // 6. Combining mark `"cafe\u{0301}"` (`"e\u{0301}"` at scalars 3..5):
+        let comb_ref = ObjectRef::Id(62);
+        let comb_carets: Vec<Aabb> = (0..=7)
+            .map(|k| scene.text_reveal_caret_bounds(comb_ref, k).unwrap())
+            .collect();
+        assert!(comb_carets[1].min_x > comb_carets[0].min_x);
+        assert!(comb_carets[2].min_x > comb_carets[1].min_x);
+        assert!(comb_carets[3].min_x > comb_carets[2].min_x);
+        assert!(comb_carets[4].min_x > comb_carets[3].min_x);
+        assert_eq!(
+            comb_carets[5].min_x, comb_carets[4].min_x,
+            "combining mark scalar must clamp cleanly to cluster trailing edge"
+        );
+        assert_eq!(comb_carets[6].min_x, comb_carets[4].min_x);
+
+        // 7. Real HbFont CSS `text-transform: uppercase` expanding `"ß"` -> `"SS"`!
+        let mut scene_hb = Scene::with_size(200.0, 100.0);
+        let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+        scene_hb.set_default_font(font);
+        let mut bhb = NxcbBuilder::new();
+        bhb.create(1, TYPE_TEXT, Some(ROOT), None)
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(3, TYPE_TEXT_CSS_TEXT, Some(ObjectRef::Id(2)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_TEXT_TRANSFORM, 1) // uppercase
+            .create(4, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(4), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(4), PROP_TEXT_RUN_TEXT, "\u{00df}");
+        scene_hb.apply_command_buffer(&bhb.finish()).expect("apply");
+        scene_hb.advance(0.0);
+
+        let eszett_ref = ObjectRef::Id(1);
+        assert_eq!(scene_hb.text_reveal_displayed_len(eszett_ref), Some(2));
+        let c0 = scene_hb.text_reveal_caret_bounds(eszett_ref, 0).unwrap();
+        let c1 = scene_hb.text_reveal_caret_bounds(eszett_ref, 1).unwrap();
+        let c2 = scene_hb.text_reveal_caret_bounds(eszett_ref, 2).unwrap();
+        let c3 = scene_hb.text_reveal_caret_bounds(eszett_ref, 3).unwrap();
+        assert!(c1.min_x > c0.min_x, "first `S` must advance caret");
+        assert!(c2.min_x > c1.min_x, "second `S` must advance caret");
+        assert_eq!(c3.min_x, c2.min_x, "must clamp at end of `SS` without overshoot");
     }
 }

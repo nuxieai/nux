@@ -54,7 +54,7 @@ pub mod scrub;
 mod session;
 pub mod world;
 
-pub use adopt::{AdoptRefused, ElementKey};
+pub use adopt::{AdoptRefused, AdoptedComponentView, ElementKey, IdRemap, SlotAdoptionPolicy, adopt_component_view};
 pub use input::HoveredTarget;
 pub use nux_conversation::CopyHeld;
 pub use nux_machine::{WebReturnMode, Write};
