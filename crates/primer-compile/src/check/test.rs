@@ -697,6 +697,8 @@ impl<'a> Checker<'a> {
                 Some(TestDoes::ExpectCalled { ext, fields })
             }
             syn::Does::ExpectNotCalled(ext) => self.expected_called(root, file, site, ext, &[], &[]).map(|(ext, _)| TestDoes::ExpectNotCalled(ext)),
+            syn::Does::ExpectHaptic { preset, intensity } => self.expected_haptic(file, preset, intensity.as_ref()),
+            syn::Does::ExpectNotHaptic(preset) => self.expected_not_haptic(file, preset.as_ref()),
             syn::Does::Call { .. } => {
                 let message = format!(
                     "`{}` starts a send's steps as a test's first step, and this test plays a person: it answers the send whole, `book_call {} id=\"c_1\"`",
@@ -709,6 +711,54 @@ impl<'a> Checker<'a> {
             // Read by `on_device`, which knows the test's devices.
             syn::Does::On(_) => None,
         }
+    }
+
+    /// `expect haptic "<preset>" [intensity=<n>]`: validate built-in preset name
+    /// and optional numeric literal intensity in `0..=1`.
+    fn expected_haptic(&mut self, file: usize, preset: &syn::Text, intensity: Option<&syn::Expr>) -> Option<TestDoes> {
+        let mut ok = true;
+        if !words::HAPTIC_PRESETS.contains(&preset.text.as_str()) {
+            let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
+            let message = format!("`\"{}\"` is not a built-in haptic preset: choose one of {presets}", preset.text);
+            self.refuse(file, preset.span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy());
+            ok = false;
+        }
+        let intensity_val = if let Some(expr) = intensity {
+            let number = match &expr.kind {
+                syn::ExprKind::Number(n) => Some(*n),
+                syn::ExprKind::Negative(inner) => match inner.kind {
+                    syn::ExprKind::Number(n) => Some(-n),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match number {
+                Some(n) if n.is_finite() && (0.0..=1.0).contains(&n) => Some(n as f32),
+                _ => {
+                    let message = "`intensity=` must be a finite number literal from `0` to `1`".to_string();
+                    self.refuse(file, expr.span, ids::HAPTIC_INTENSITY, message, ids::HAPTIC_INTENSITY.remedy());
+                    ok = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        ok.then(|| TestDoes::ExpectHaptic { preset: preset.text.clone(), intensity: intensity_val })
+    }
+
+    /// `expect not haptic` or `expect not haptic "<preset>"`.
+    fn expected_not_haptic(&mut self, file: usize, preset: Option<&syn::Text>) -> Option<TestDoes> {
+        if let Some(preset) = preset {
+            if !words::HAPTIC_PRESETS.contains(&preset.text.as_str()) {
+                let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
+                let message = format!("`\"{}\"` is not a built-in haptic preset: choose one of {presets}", preset.text);
+                self.refuse(file, preset.span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy());
+                return None;
+            }
+            return Some(TestDoes::ExpectNotHaptic(Some(preset.text.clone())));
+        }
+        Some(TestDoes::ExpectNotHaptic(None))
     }
 
     /// Peels trailing pacing clauses (`hold=`, `duration=`, `at=`) that
@@ -1342,7 +1392,9 @@ impl<'a> Checker<'a> {
             base = of;
         }
         if matches!(&base.kind, ExprKind::Read(Read::Resource(resource)) if self.is_connection(resource.0)) {
-            if field_name == Some(crate::library::DEVICE_PLATFORM) {
+            if field_name == Some(crate::library::DEVICE_PLATFORM)
+                || field_name == Some(crate::library::DEVICE_SUPPORTS_HAPTICS)
+            {
                 None
             } else if field_name == Some(crate::library::DEVICE_REDUCED_MOTION) {
                 Some(DeviceRead::ReducedMotion)
@@ -4779,7 +4831,9 @@ fn step_kind_name(does: &syn::Does) -> &'static str {
         | syn::Does::ExpectSent { .. }
         | syn::Does::ExpectNotSent(_)
         | syn::Does::ExpectCalled { .. }
-        | syn::Does::ExpectNotCalled(_) => words::EXPECT,
+        | syn::Does::ExpectNotCalled(_)
+        | syn::Does::ExpectHaptic { .. }
+        | syn::Does::ExpectNotHaptic(_) => words::EXPECT,
     }
 }
 

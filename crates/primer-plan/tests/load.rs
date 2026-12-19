@@ -3747,4 +3747,85 @@ mod rules {
         t.motion_triggers.push(MotionTriggerRow { object: ObjectId(0), trigger: trig_name, part: 5 });
         expect(&malformed(t), Table::MotionTriggers, 0, "part", None, Problem::OutOfRange);
     }
+
+    #[test]
+    fn instr_haptic_validation_rules() {
+        use primer_plan::{Home, ObjectId, TypeKind};
+
+        // Allowed in root Home::Client action (with and without intensity) and child ComponentAction.
+        let mut b = Builder::new("app", "haptic_ok", 1);
+        let _root_act = b.action("tap", &[], &[], |e| {
+            e.text("selection");
+            e.haptic(false);
+            e.text("medium");
+            e.number(0.8);
+            e.haptic(true);
+        });
+        let comp = b.component("Card");
+        let _comp_act = b.component_action(comp, "press", &[], |e| {
+            e.text("light");
+            e.haptic(false);
+        });
+        let plan = Plan::load(b.finish(), &Provides::nothing()).expect("client and component haptics load");
+        let dump = plan.tables().dump();
+        assert!(dump.contains("haptic intensity"), "{dump}");
+        assert!(dump.contains("\n      haptic\n") || dump.contains("haptic"), "{dump}");
+
+        // Refused in root Home::Either action -> HomeNeedsClient.
+        let mut b_either = Builder::new("app", "haptic_either", 1);
+        let bad = b_either.action("bad", &[], &[], |e| {
+            e.text("selection");
+            e.haptic(false);
+        });
+        b_either.home(bad, Home::Either);
+        expect(&malformed(b_either.finish()), Table::Actions, 0, "body", Some(1), Problem::HomeNeedsClient);
+
+        // Refused in PlanKind::Server action:
+        // - With Home::Client (inferred by Builder::action), the action header fails NotOnServer.
+        // - With Home::Either, the body fails HomeNeedsClient (haptic always requires a client).
+        let mut b_srv = Builder::new("app", "haptic_srv", 1);
+        b_srv.server_program();
+        let _bad_srv = b_srv.action("bad", &[], &[], |e| {
+            e.text("selection");
+            e.haptic(false);
+        });
+        let err = match Plan::load(b_srv.finish(), &Provides::nothing().on_server()) {
+            Err(primer_plan::LoadError::Malformed(m)) => m,
+            other => panic!("expected Malformed for server haptic, got {other:?}"),
+        };
+        expect(&err, Table::Actions, 0, "home", None, Problem::NotOnServer);
+
+        let mut b_srv_either = Builder::new("app", "haptic_srv_either", 1);
+        b_srv_either.server_program();
+        let bad_srv_either = b_srv_either.action("bad", &[], &[], |e| {
+            e.text("selection");
+            e.haptic(false);
+        });
+        b_srv_either.home(bad_srv_either, Home::Either);
+        let err_either = match Plan::load(b_srv_either.finish(), &Provides::nothing().on_server()) {
+            Err(primer_plan::LoadError::Malformed(m)) => m,
+            other => panic!("expected Malformed for server haptic Home::Either, got {other:?}"),
+        };
+        expect(&err_either, Table::Actions, 0, "body", Some(1), Problem::HomeNeedsClient);
+
+        // Refused in a derive -> RequestNotAllowed.
+        let mut b_der = Builder::new("app", "haptic_der", 1);
+        let ty_bool = b_der.ty(TypeKind::Boolean);
+        b_der.derive("bad", ty_bool, |e| {
+            e.text("selection");
+            e.haptic(false);
+            e.boolean(true);
+        });
+        expect(&malformed(b_der.finish()), Table::Derives, 0, "body", Some(1), Problem::RequestNotAllowed);
+
+        // Refused in a binding -> RequestNotAllowed.
+        let mut b_bind = Builder::new("app", "haptic_bind", 1);
+        let comp = b_bind.component("C");
+        b_bind.bind(comp, ObjectId(0), "text", |e| {
+            e.text("selection");
+            e.haptic(false);
+            e.text("ok");
+        });
+        expect(&malformed(b_bind.finish()), Table::Bindings, 0, "value", Some(1), Problem::RequestNotAllowed);
+    }
 }

@@ -518,6 +518,38 @@ pub struct MapKeyframes {
     /// Its frames, earliest first; frames written at one time keep the
     /// order written.
     pub frames: Vec<MapFrame>,
+    /// Its bare `haptic` sensory track, when written.
+    pub haptic: Option<MapHapticTrack>,
+}
+
+/// Bare `haptic` track inside a `keyframes` block in the source map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapHapticTrack {
+    /// The `haptic` heading line and all pulse lines beneath it.
+    pub at: Extent,
+    /// The keyword `haptic`.
+    pub word: Extent,
+    /// Pulses in strictly increasing `time` order.
+    pub pulses: Vec<MapHapticPulse>,
+}
+
+/// One pulse of a `keyframes` `haptic` track in the source map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapHapticPulse {
+    /// The pulse line.
+    pub at: Extent,
+    /// Its timestamp head (`450ms`, `100%`, `from`, `to`).
+    pub head: Extent,
+    /// When it fires: milliseconds in a timed block, else percent (`0..=100`).
+    pub time: f64,
+    /// Pulse duration in milliseconds (`1..=10_000`).
+    pub duration_ms: u32,
+    /// Source extent of the `duration=` value.
+    pub duration_at: Extent,
+    /// Pulse intensity (`0.0..=1.0`, default `0.5`).
+    pub intensity: f32,
+    /// Source extent of the `intensity=` value when written explicitly.
+    pub intensity_at: Option<Extent>,
 }
 
 /// `fps=` on a `keyframes` line.
@@ -2572,7 +2604,24 @@ impl<'p, 's, 't> Maker<'p, 's, 't> {
             heading.frames.iter().filter_map(move |frame| self.frame_row(file, frame, Some(id)))
         });
         let frames = plain.chain(headed).collect();
-        MapKeyframes { name: block.name.text.clone(), at: at(file, block.span), timed: block.timed, fps, quantize, work_start, work_end, cue, frames }
+        let haptic = block.haptic.as_ref().map(|track| MapHapticTrack {
+            at: at(file, track.span),
+            word: at(file, track.word),
+            pulses: track
+                .pulses
+                .iter()
+                .map(|pulse| MapHapticPulse {
+                    at: at(file, pulse.span),
+                    head: at(file, pulse.head),
+                    time: pulse.at,
+                    duration_ms: pulse.duration_ms,
+                    duration_at: at(file, pulse.duration_span),
+                    intensity: pulse.intensity,
+                    intensity_at: pulse.intensity_span.map(|span| at(file, span)),
+                })
+                .collect(),
+        });
+        MapKeyframes { name: block.name.text.clone(), at: at(file, block.span), timed: block.timed, fps, quantize, work_start, work_end, cue, frames, haptic }
     }
 
     fn use_row(&self, file: usize, used: &UseDecl, authored: Option<&UseDecl>, rows: Option<Span>, sits: Sits, local_id: u32, props: &[MapProp]) -> Option<MapUse> {
@@ -3051,7 +3100,9 @@ fn take_step_kind(does: &syn::Does) -> &'static str {
         | syn::Does::ExpectSent { .. }
         | syn::Does::ExpectNotSent(_)
         | syn::Does::ExpectCalled { .. }
-        | syn::Does::ExpectNotCalled(_) => "expect",
+        | syn::Does::ExpectNotCalled(_)
+        | syn::Does::ExpectHaptic { .. }
+        | syn::Does::ExpectNotHaptic(_) => "expect",
         syn::Does::Offline => "offline",
         syn::Does::Online => "online",
         syn::Does::Answers { .. } => "answers",
@@ -3887,7 +3938,32 @@ impl MapKeyframes {
             }
             out.push_str("]}");
         }
-        out.push_str("]}");
+        out.push(']');
+        if let Some(haptic) = &self.haptic {
+            out.push_str(",\"haptic\":{\"at\":");
+            extent(out, &haptic.at);
+            out.push_str(",\"word\":");
+            extent(out, &haptic.word);
+            out.push_str(",\"pulses\":[");
+            for (idx, pulse) in haptic.pulses.iter().enumerate() {
+                comma(out, idx);
+                out.push_str("{\"at\":");
+                extent(out, &pulse.at);
+                out.push_str(",\"head\":");
+                extent(out, &pulse.head);
+                out.push_str(",\"time\":");
+                number(out, pulse.time);
+                let _ = write!(out, ",\"durationMs\":{},\"durationAt\":", pulse.duration_ms);
+                extent(out, &pulse.duration_at);
+                out.push_str(",\"intensity\":");
+                number(out, f64::from(pulse.intensity));
+                out.push_str(",\"intensityAt\":");
+                optional_extent(out, pulse.intensity_at.as_ref());
+                out.push('}');
+            }
+            out.push_str("]}");
+        }
+        out.push('}');
     }
 }
 
@@ -6179,7 +6255,7 @@ mod flow {
                         | Step::SendInto { .. }
                         | Step::Clear { .. }
                         | Step::Send { .. }
-                        | Step::Refresh { .. } | Step::Fire { .. } => {}
+                        | Step::Refresh { .. } | Step::Fire { .. } | Step::Haptic { .. } => {}
                     }
                 }
             }
@@ -7109,7 +7185,7 @@ mod flow {
                     | Step::SendInto { .. }
                     | Step::Clear { .. }
                     | Step::Send { .. }
-                    | Step::Refresh { .. } | Step::Fire { .. } => {}
+                    | Step::Refresh { .. } | Step::Fire { .. } | Step::Haptic { .. } => {}
                 }
             }
         }
@@ -8530,7 +8606,7 @@ mod flow {
                         }
                         branches = combined;
                     }
-                    Step::Clear { .. } | Step::Send { .. } | Step::Prop { .. } | Step::Refresh { .. } | Step::Fire { .. } => {}
+                    Step::Clear { .. } | Step::Send { .. } | Step::Prop { .. } | Step::Refresh { .. } | Step::Fire { .. } | Step::Haptic { .. } => {}
                 }
             }
             branches

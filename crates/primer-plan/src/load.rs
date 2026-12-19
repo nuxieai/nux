@@ -2717,6 +2717,8 @@ struct Summary {
     first_prop_call: Option<usize>,
     /// The first trigger fired.
     first_fire: Option<usize>,
+    /// The first haptic instruction.
+    first_haptic: Option<usize>,
     /// Each trigger's object, at the instruction firing it.
     fires: Vec<(ObjectId, usize)>,
     /// Every read that can change between steps, at the instruction making
@@ -2771,6 +2773,7 @@ fn check_owner(t: &Tables, reference: &Reference, s: &Summary, made: &Made, plac
             (s.first_param, Problem::ReadNotAllowed),
             (s.first_store, Problem::StoreNotAllowed),
             (s.first_request, Problem::RequestNotAllowed),
+            (s.first_haptic, Problem::RequestNotAllowed),
         ]),
         // The derive and the read read last are the last worked out of
         // what it reads: the derives' rows and the reads' positions never
@@ -2779,6 +2782,7 @@ fn check_owner(t: &Tables, reference: &Reference, s: &Summary, made: &Made, plac
             (s.first_param, Problem::ReadNotAllowed),
             (s.first_store, Problem::StoreNotAllowed),
             (s.first_request, Problem::RequestNotAllowed),
+            (s.first_haptic, Problem::RequestNotAllowed),
             (
                 s.latest_derive.filter(|(derive, _)| !Among::Derive(*derive).before(this, t)).map(|(_, at)| at),
                 Problem::ReadsLaterDerive,
@@ -2803,6 +2807,7 @@ fn check_owner(t: &Tables, reference: &Reference, s: &Summary, made: &Made, plac
                 (s.first_request, Problem::RequestNotAllowed),
                 (s.first_prop_call, Problem::RequestNotAllowed),
                 (s.first_fire, Problem::RequestNotAllowed),
+                (s.first_haptic, Problem::RequestNotAllowed),
             ])
         }
         Owner::EventArgument(event) => {
@@ -2820,6 +2825,7 @@ fn check_owner(t: &Tables, reference: &Reference, s: &Summary, made: &Made, plac
                 (s.first_request, Problem::RequestNotAllowed),
                 (s.first_prop_call, Problem::RequestNotAllowed),
                 (s.first_fire, Problem::RequestNotAllowed),
+                (s.first_haptic, Problem::RequestNotAllowed),
             ])
         }
         Owner::Key => with_root(&[
@@ -2828,6 +2834,7 @@ fn check_owner(t: &Tables, reference: &Reference, s: &Summary, made: &Made, plac
             (s.first_known_read, Problem::ReadNotAllowed),
             (s.first_store, Problem::StoreNotAllowed),
             (s.first_request, Problem::RequestNotAllowed),
+            (s.first_haptic, Problem::RequestNotAllowed),
         ]),
         Owner::ArmProp(component, params) => {
             let view = view_problem(t, component, s, made, placed, site_objects, meter);
@@ -2842,6 +2849,7 @@ fn check_owner(t: &Tables, reference: &Reference, s: &Summary, made: &Made, plac
                 (s.first_request, Problem::RequestNotAllowed),
                 (s.first_prop_call, Problem::RequestNotAllowed),
                 (s.first_fire, Problem::RequestNotAllowed),
+                (s.first_haptic, Problem::RequestNotAllowed),
             ])
         }
         Owner::OwnStart(component)
@@ -2865,6 +2873,7 @@ fn check_owner(t: &Tables, reference: &Reference, s: &Summary, made: &Made, plac
                 (s.first_request, Problem::RequestNotAllowed),
                 (s.first_prop_call, Problem::RequestNotAllowed),
                 (s.first_fire, Problem::RequestNotAllowed),
+                (s.first_haptic, Problem::RequestNotAllowed),
             ])
         }
         Owner::ComponentAction(component, action) => {
@@ -2888,16 +2897,19 @@ fn check_owner(t: &Tables, reference: &Reference, s: &Summary, made: &Made, plac
             (s.widest_param.filter(|(index, _)| *index > 0).map(|(_, at)| at), Problem::ReadNotAllowed),
             (s.first_store, Problem::StoreNotAllowed),
             (s.first_request, Problem::RequestNotAllowed),
+            (s.first_haptic, Problem::RequestNotAllowed),
         ]),
         Owner::RouteProp => with_root(&[
             (s.first_param, Problem::ReadNotAllowed),
             (s.first_store, Problem::StoreNotAllowed),
             (s.first_request, Problem::RequestNotAllowed),
+            (s.first_haptic, Problem::RequestNotAllowed),
         ]),
         Owner::Condition => with_root(&[
             (s.first_param, Problem::ReadNotAllowed),
             (s.first_store, Problem::StoreNotAllowed),
             (s.first_request, Problem::RequestNotAllowed),
+            (s.first_haptic, Problem::RequestNotAllowed),
         ]),
         Owner::Outside => {
             let client = client_read_by_server(t, reference, s, meter)?;
@@ -2906,6 +2918,7 @@ fn check_owner(t: &Tables, reference: &Reference, s: &Summary, made: &Made, plac
                 (s.first_param, Problem::ReadNotAllowed),
                 (s.first_store, Problem::StoreNotAllowed),
                 (s.first_request, Problem::RequestNotAllowed),
+                (s.first_haptic, Problem::RequestNotAllowed),
                 (client, Problem::ServerReadsClient),
             ])
         }
@@ -2963,6 +2976,7 @@ fn check_owner(t: &Tables, reference: &Reference, s: &Summary, made: &Made, plac
                 (on_server(grows), Problem::NotOnServer),
                 (on_server(s.first_leave), Problem::NotOnServer),
                 (on_server(s.first_exit), Problem::NotOnServer),
+                (on_server(s.first_haptic), Problem::NotOnServer),
                 (s.first_answer.filter(|_| !server), Problem::ServerOnly),
             ])
         }
@@ -3266,6 +3280,11 @@ impl BodyChecker<'_> {
                 }
                 s.first_fire.get_or_insert(pc);
                 s.fires.push((object, pc));
+                Ok(())
+            }
+            Instr::Haptic { .. } => {
+                s.first_haptic.get_or_insert(pc);
+                s.first_client.get_or_insert(pc);
                 Ok(())
             }
             Instr::SendInto { ext, mutation } => {

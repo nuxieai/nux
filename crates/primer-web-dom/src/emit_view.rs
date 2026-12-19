@@ -19,7 +19,7 @@ use primer_plan::{
 };
 
 use crate::emit_css::{
-    CssEmitter, find_asset, find_bool, find_color, find_number, find_text, find_uint,
+    CssEmitter, f32_to_clean_f64, find_asset, find_bool, find_color, find_number, find_text, find_uint,
 };
 use crate::emit_expr::{BodyScope, EmitCtx, emit_action_body, emit_expr, emit_value};
 use crate::json::{css_color, js_number, js_string, sanitize_js_comment};
@@ -1012,7 +1012,15 @@ fn is_complex_state_machine_motion(tables: &Tables, motion: &primer_plan::Motion
     };
     let mut has_state_machine = false;
     let mut layer_count: usize = 0;
-    let mut has_blending_or_sync = false;
+    let mut layer_name: Option<&str> = None;
+    let mut has_sm_inputs = motion.inputs.len > 0 || motion.triggers.len > 0;
+    let mut has_blending = false;
+    let mut has_transition_duration = false;
+    let mut has_transition_conditions = false;
+    let mut has_exit_time = false;
+    let mut all_exit_times_100 = true;
+    let mut anim_state_count: usize = 0;
+    let mut anim_names: Vec<&str> = Vec::new();
 
     for part in parts {
         let c_start = part.constants.start as usize;
@@ -1023,8 +1031,24 @@ fn is_complex_state_machine_motion(tables: &Tables, motion: &primer_plan::Motion
             keys::TYPE_STATE_MACHINE => {
                 has_state_machine = true;
             }
+            keys::TYPE_LINEAR_ANIMATION => {
+                if let Some(name) = find_text(tables, consts, keys::PROP_ANIMATION_NAME) {
+                    anim_names.push(name);
+                }
+            }
+            keys::TYPE_STATE_MACHINE_NUMBER
+            | keys::TYPE_STATE_MACHINE_TRIGGER
+            | keys::TYPE_STATE_MACHINE_BOOL => {
+                has_sm_inputs = true;
+            }
+            keys::TYPE_ANIMATION_STATE => {
+                anim_state_count = anim_state_count.saturating_add(1);
+            }
             keys::TYPE_STATE_MACHINE_LAYER => {
                 layer_count = layer_count.saturating_add(1);
+                if layer_count == 1 {
+                    layer_name = find_text(tables, consts, keys::PROP_SM_COMPONENT_NAME);
+                }
                 if consts.iter().any(|c| {
                     matches!(
                         c.property,
@@ -1033,7 +1057,7 @@ fn is_complex_state_machine_motion(tables: &Tables, motion: &primer_plan::Motion
                             | keys::PROP_SM_LAYER_MIX_INPUT_ID
                     )
                 }) {
-                    has_blending_or_sync = true;
+                    has_blending = true;
                 }
             }
             keys::TYPE_BLEND_STATE_DIRECT
@@ -1042,26 +1066,79 @@ fn is_complex_state_machine_motion(tables: &Tables, motion: &primer_plan::Motion
             | keys::TYPE_BLEND_ANIMATION_DIRECT
             | keys::TYPE_BLEND_STATE_TRANSITION
             | keys::TYPE_BLEND_STATE_1D_VIEW_MODEL => {
-                has_blending_or_sync = true;
+                has_blending = true;
+            }
+            keys::TYPE_TRANSITION_TRIGGER_CONDITION
+            | keys::TYPE_TRANSITION_NUMBER_CONDITION
+            | keys::TYPE_TRANSITION_BOOL_CONDITION => {
+                has_transition_conditions = true;
             }
             keys::TYPE_STATE_TRANSITION => {
-                let has_duration = find_uint(consts, keys::PROP_STATE_TRANSITION_DURATION)
-                    .is_some_and(|d| d > 0)
+                if find_uint(consts, keys::PROP_STATE_TRANSITION_DURATION).is_some_and(|d| d > 0)
                     || find_number(consts, keys::PROP_STATE_TRANSITION_DURATION)
-                        .is_some_and(|d| d > 0.0);
-                let has_exit_time = find_uint(consts, keys::PROP_STATE_TRANSITION_EXIT_TIME)
-                    .is_some_and(|d| d > 0)
-                    || find_number(consts, keys::PROP_STATE_TRANSITION_EXIT_TIME)
-                        .is_some_and(|d| d > 0.0);
-                if has_duration || has_exit_time {
-                    has_blending_or_sync = true;
+                        .is_some_and(|d| d > 0.0)
+                {
+                    has_transition_duration = true;
+                }
+                if let Some(u) = find_uint(consts, keys::PROP_STATE_TRANSITION_EXIT_TIME)
+                    && u > 0
+                {
+                    has_exit_time = true;
+                    if u != 100 {
+                        all_exit_times_100 = false;
+                    }
+                }
+                if let Some(d) = find_number(consts, keys::PROP_STATE_TRANSITION_EXIT_TIME)
+                    && d > 0.0
+                {
+                    has_exit_time = true;
+                    if (d - 1.0).abs() > 1e-4 && (d - 100.0).abs() > 1e-4 {
+                        all_exit_times_100 = false;
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    has_state_machine && (layer_count > 1 || has_blending_or_sync)
+    if !has_state_machine {
+        return false;
+    }
+
+    // Compiler-generated `build_command_time_motion` one-shots lower `animation=` /
+    // `-primer-enter-animation=` into a 1-layer `waiting -> playing -> restoring -> done`
+    // state machine with `exit_time = 100%` and zero inputs/blends/conditions. Keep them
+    // pure DOM rather than routing the component to a WASM animator island.
+    let is_compiler_time_motion = layer_count == 1
+        && !has_sm_inputs
+        && !has_blending
+        && !has_transition_duration
+        && !has_transition_conditions
+        && all_exit_times_100
+        && layer_name.is_some_and(|ln| {
+            let valid_layer = ln
+                .strip_prefix("motion")
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+            if !valid_layer || anim_names.is_empty() {
+                return false;
+            }
+            let wait_name = format!("{ln}.wait");
+            let rest_name = format!("{ln}.rest");
+            anim_names
+                .iter()
+                .all(|&n| n == ln || n == wait_name || n == rest_name || n == "motion.still" || n == "still")
+        });
+    if is_compiler_time_motion {
+        return false;
+    }
+
+    layer_count > 1
+        || has_sm_inputs
+        || has_blending
+        || has_transition_duration
+        || has_transition_conditions
+        || has_exit_time
+        || anim_state_count > 1
 }
 
 fn emit_complex_animator_island(
@@ -2454,6 +2531,224 @@ fn push_presentation_motion_props(
     }
 }
 
+/// Extracts DOM-admitted `KeyFrameHaptic` tracks owned by `el_id` from
+/// `Tables::motions`, decoupled from CSS `@keyframes` emission and reduced-motion
+/// collapse so haptic-only blocks and delayed pulses run on `nux-web-rt`'s
+/// independent JS haptic clock after mount or hydration adoption succeeds.
+fn push_haptic_track_props(tables: &Tables, el_id: ElementId, props: &mut Vec<String>) {
+    struct AnimMeta<'a> {
+        part_pos: u32,
+        name: &'a str,
+        fps: u32,
+        duration: u32,
+        speed: f32,
+        loop_mode: u32,
+        enable_work_area: bool,
+        work_start: u32,
+        work_end: u32,
+        pulses: Vec<(f64, u32, f64)>,
+    }
+
+    let mut tracks_js: Vec<String> = Vec::new();
+    for (motion_idx, motion) in tables.motions.iter().enumerate() {
+        if is_complex_state_machine_motion(tables, motion) {
+            continue;
+        }
+        let t_start = motion.targets.start as usize;
+        let t_end = motion.targets.end().unwrap_or(motion.targets.start) as usize;
+        let Some(targets) = tables.motion_targets.get(t_start..t_end) else {
+            continue;
+        };
+        let has_el_target = targets.iter().any(|t| {
+            matches!(t.target, primer_plan::MotionTarget::Made { element, .. } if element == el_id)
+        });
+        if !has_el_target {
+            continue;
+        }
+        let p_start = motion.parts.start as usize;
+        let p_end = motion.parts.end().unwrap_or(motion.parts.start) as usize;
+        let Some(parts) = tables.motion_parts.get(p_start..p_end) else {
+            continue;
+        };
+
+        let mut wait_delays: BTreeMap<&str, f64> = BTreeMap::new();
+        let mut state_speeds: BTreeMap<u32, f32> = BTreeMap::new();
+        let mut anims: Vec<AnimMeta<'_>> = Vec::new();
+        let mut current_anim_idx: Option<usize> = None;
+        let mut current_target_matches = false;
+
+        for (part_idx, part) in parts.iter().enumerate() {
+            let part_pos = u32::try_from(part_idx).unwrap_or(u32::MAX);
+            let c_start = part.constants.start as usize;
+            let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
+            let consts = tables.motion_constants.get(c_start..c_end).unwrap_or(&[]);
+            match part.kind {
+                keys::TYPE_LINEAR_ANIMATION => {
+                    let name = find_text(tables, consts, keys::PROP_ANIMATION_NAME).unwrap_or("");
+                    let fps = find_uint(consts, keys::PROP_ANIMATION_FPS).unwrap_or(60).max(1);
+                    let duration = find_uint(consts, keys::PROP_ANIMATION_DURATION).unwrap_or(0);
+                    let speed = find_number(consts, keys::PROP_ANIMATION_SPEED).unwrap_or(1.0);
+                    let loop_mode = find_uint(consts, keys::PROP_ANIMATION_LOOP).unwrap_or(0);
+                    let enable_work_area =
+                        find_bool(consts, keys::PROP_ANIMATION_ENABLE_WORK_AREA).unwrap_or(false);
+                    let work_start = find_uint(consts, keys::PROP_ANIMATION_WORK_START).unwrap_or(0);
+                    let work_end =
+                        find_uint(consts, keys::PROP_ANIMATION_WORK_END).unwrap_or(duration);
+                    if let Some(base) = name.strip_suffix(".wait") {
+                        let delay_ms = (f64::from(duration) / f64::from(fps)) * 1000.0;
+                        if delay_ms > 0.0 {
+                            wait_delays.insert(base, delay_ms);
+                        }
+                    }
+                    let idx = anims.len();
+                    anims.push(AnimMeta {
+                        part_pos,
+                        name,
+                        fps,
+                        duration,
+                        speed,
+                        loop_mode,
+                        enable_work_area,
+                        work_start,
+                        work_end,
+                        pulses: Vec::new(),
+                    });
+                    current_anim_idx = Some(idx);
+                    current_target_matches = false;
+                }
+                keys::TYPE_ANIMATION_STATE => {
+                    let anim_pos = consts
+                        .iter()
+                        .find_map(|c| {
+                            (c.property == keys::PROP_ANIMATION_STATE_ANIMATION_ID)
+                                .then_some(match c.value {
+                                    EngineValue::Object(pos) => Some(pos),
+                                    _ => None,
+                                })
+                                .flatten()
+                        })
+                        .or_else(|| find_uint(consts, keys::PROP_ANIMATION_STATE_ANIMATION_ID));
+                    if let Some(anim_pos) = anim_pos
+                        && let Some(speed) = find_number(consts, keys::PROP_ADVANCEABLE_STATE_SPEED)
+                    {
+                        state_speeds.insert(anim_pos, speed);
+                    }
+                }
+                keys::TYPE_KEYED_OBJECT => {
+                    let slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
+                    current_target_matches = slot
+                        .and_then(|s| targets.get(s as usize))
+                        .is_some_and(|t| {
+                            matches!(t.target, primer_plan::MotionTarget::Made { element, .. } if element == el_id)
+                        });
+                }
+                keys::TYPE_KEYFRAME_HAPTIC if current_target_matches => {
+                    if let Some(anim_idx) = current_anim_idx
+                        && let Some(anim) = anims.get_mut(anim_idx)
+                    {
+                        let frame = find_uint(consts, keys::PROP_KEYFRAME_FRAME)
+                            .map(f64::from)
+                            .or_else(|| {
+                                find_number(consts, keys::PROP_KEYFRAME_FRAME).map(f64::from)
+                            })
+                            .unwrap_or(0.0);
+                        let duration_ms =
+                            find_uint(consts, keys::PROP_KEYFRAME_HAPTIC_DURATION_MS).unwrap_or(30);
+                        let intensity = f32_to_clean_f64(
+                            find_number(consts, keys::PROP_KEYFRAME_HAPTIC_INTENSITY)
+                                .unwrap_or(0.5)
+                                .clamp(0.0, 1.0),
+                        );
+                        anim.pulses.push((frame, duration_ms, intensity));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (anim_sub_idx, anim) in anims.into_iter().enumerate() {
+            if anim.pulses.is_empty() {
+                continue;
+            }
+            let start_frame = if anim.enable_work_area { anim.work_start } else { 0 };
+            let end_frame = if anim.enable_work_area { anim.work_end } else { anim.duration };
+            let start_f = f64::from(start_frame);
+            let end_f = f64::from(end_frame);
+            let fps_f = f64::from(anim.fps.max(1));
+            let state_speed = state_speeds.get(&anim.part_pos).copied().unwrap_or(1.0);
+            let effective_speed = anim.speed * state_speed;
+            let delay_ms = wait_delays.get(anim.name).copied().unwrap_or(0.0);
+            let (duration_ms, loop_str, mut resolved): (f64, &str, Vec<(f64, u32, f64)>) =
+                if !effective_speed.is_finite() || effective_speed.abs() <= 1e-6 {
+                    // Frozen playback (`speed=0`): never scale by 1e6; only pulses sitting at
+                    // `start_frame` fire on fresh entry, matching `nux-engine`'s zero-speed rule.
+                    let at_start = anim
+                        .pulses
+                        .into_iter()
+                        .filter(|(frame, _, _)| (*frame - start_f).abs() <= 1e-4)
+                        .map(|(_, dur, intensity)| (0.0, dur, intensity))
+                        .collect();
+                    (0.0, "once", at_start)
+                } else {
+                    let abs_speed = f64::from(effective_speed.abs());
+                    let reverse = effective_speed < 0.0;
+                    let dur_ms = ((end_f - start_f).max(0.0) / fps_f) * 1000.0 / abs_speed;
+                    let mode_str = match anim.loop_mode {
+                        1 => "loop",
+                        2 => "alternate",
+                        _ => "once",
+                    };
+                    let pulses = anim
+                        .pulses
+                        .into_iter()
+                        .filter(|(frame, _, _)| *frame >= start_f - 1e-4 && *frame <= end_f + 1e-4)
+                        .map(|(frame, dur, intensity)| {
+                            let delta_frames = if reverse {
+                                (end_f - frame).max(0.0)
+                            } else {
+                                (frame - start_f).max(0.0)
+                            };
+                            let at_ms = (delta_frames / fps_f) * 1000.0 / abs_speed;
+                            (at_ms, dur, intensity)
+                        })
+                        .collect();
+                    (dur_ms, mode_str, pulses)
+                };
+            if resolved.is_empty() {
+                continue;
+            }
+            resolved.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let pulses_js: Vec<String> = resolved
+                .into_iter()
+                .map(|(at_ms, dur, intensity)| {
+                    format!(
+                        "{{ atMs: {}, durationMs: {dur}, intensity: {} }}",
+                        js_number(at_ms),
+                        js_number(intensity),
+                    )
+                })
+                .collect();
+            let track_id = if anim_sub_idx == 0 {
+                format!("m{motion_idx}")
+            } else {
+                format!("m{motion_idx}_{anim_sub_idx}")
+            };
+            tracks_js.push(format!(
+                "{{ id: {}, delayMs: {}, durationMs: {}, loop: {}, pulses: [{}] }}",
+                js_string(&track_id),
+                js_number(delay_ms),
+                js_number(duration_ms),
+                js_string(loop_str),
+                pulses_js.join(", "),
+            ));
+        }
+    }
+
+    if !tracks_js.is_empty() {
+        props.push(format!("hapticTracks: [{}]", tracks_js.join(", ")));
+    }
+}
+
 fn emit_id_expr(idx: &ComponentIndex<'_>, raw_id: &str) -> String {
     if idx.scoped_overlay_ids.contains(raw_id) {
         format!("({} + _ovSfx)", js_string(raw_id))
@@ -2755,9 +3050,6 @@ fn push_app_element_props(
     props: &mut Vec<String>,
     ctx: &mut EmitCtx,
 ) {
-    if !idx.app_profile {
-        return;
-    }
     push_app_element_props_inner(tables, idx, el_id, objects, handlers, false, props, ctx);
 }
 
@@ -2772,6 +3064,7 @@ fn push_app_element_props_inner(
     props: &mut Vec<String>,
     ctx: &mut EmitCtx,
 ) {
+    push_haptic_track_props(tables, el_id, props);
     if !idx.app_profile {
         return;
     }

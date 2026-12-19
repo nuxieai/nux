@@ -81,6 +81,8 @@ pub(crate) const WORDS: &[Word] = &[
     word(SEND, Place::Action, "`send bought = purchase(product)` makes the call, and its answer lands in the mutation `bought`; the action goes on.", PURCHASE),
     word(LET, Place::Action, "Names a value for the lines after it in its block: `let status = bought.status`.", PURCHASE),
     word(REFRESH, Place::Action, "`refresh taken` asks that resource of the root again, with the arguments it has.", HOST),
+    word(HAPTIC, Place::Action, "Triggers a device haptic preset on the client: `haptic \"success\"` or `haptic \"medium\" intensity=0.8`.", HAPTICS),
+    word(INTENSITY, Place::Action, "Optional `0..=1` strength on an action `haptic` line: `haptic \"success\" intensity=0.8`.", HAPTICS),
     word(MATCH, Place::Value, "Gives a value from an `option<T>`: `match x { case some(v) => …, case none => … }`, both cases written.", STREAK),
     word(CASE, Place::Value, "Starts one case of a `match`: `case some(v) => …` or `case none => …`.", STREAK),
     word(SOME, Place::Value, "Puts a value in an `option<T>`: `picked = some(plan)`; in a `match`, `case some(v)` is the case where there is one, and `v` reads it.", STREAK),

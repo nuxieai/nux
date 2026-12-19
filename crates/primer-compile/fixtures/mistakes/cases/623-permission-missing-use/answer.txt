@@ -5,7 +5,7 @@ main.pr:151:32 use.missing
       |                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   `requestNotificationPermission` is a send with an answer type from `"nux/app"`, and this file does not bring it in
   write: use requestNotificationPermission from "nux/app"
-  nux/app.pr:16:13 `requestNotificationPermission` is declared here
+  nux/app.pr:17:13 `requestNotificationPermission` is declared here
 
 use.missing: A file reads what it declares and what its `use` lines bring in; a name another file declares at its top is brought in with `use Name from "path"`, the path without `.pr`.
 

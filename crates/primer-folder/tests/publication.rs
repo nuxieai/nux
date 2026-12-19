@@ -1129,3 +1129,140 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
     // Invalid WGSL is still refused regardless of target profile.
     assert!(publication_for_target(&built, RstbTargetProfile::AppleMetal, |_| Ok(b"broken wgsl".to_vec())).is_err());
 }
+
+#[test]
+fn built_has_haptics_and_fail_closed_v33_cover_device_supports_haptics_only_plans() {
+    let supports_only = r#"
+use device from "nux/app"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(ready=device.supportsHaptics, close=close)
+
+component Home
+  props
+    ready: boolean
+    close: action
+  view
+    column
+      text (ready ? "Haptics ready" : "No haptics")
+      button press=close
+        text "Close"
+"#;
+
+    let legacy_online_only = r#"
+use device from "nux/app"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(online=device.onLine, close=close)
+
+component Home
+  props
+    online: boolean
+    close: action
+  view
+    column
+      text (online ? "Online" : "Offline")
+      button press=close
+        text "Close"
+"#;
+
+    let header = primer_compile::Header {
+        app: "com.acme.haptics",
+        experience: "capability-check",
+        version: 1,
+    };
+    let opts = primer_folder::BundleManifestOptions {
+        bundle_id: Some("com.acme.haptics"),
+        version: Some(1),
+        mode: "standalone",
+        created_at: "2026-12-18T00:00:00Z",
+        expires_at: None,
+        compiler_version: "0.14.0",
+        compiler_commit: None,
+        web_dom: &[],
+    };
+    let key = |role: Role, file: &Stored| match role {
+        Role::Plan => "plan.bin".to_owned(),
+        Role::Drawn => format!("sha256/{}", file.sha256),
+    };
+
+    // 1. Experience reading only `device.supportsHaptics` sets `has_haptics = true`,
+    //    emits `"hasHaptics":true` in manifest capabilities, and refuses v33 encoding.
+    let built_haptics = match primer_folder::compile(&primer_folder::Folder {
+        root: "main",
+        header,
+        files: &[("main.pr", supports_only)],
+        assets: &[],
+        drawings: &[],
+    }) {
+        primer_folder::Compiled::Built(b) => b,
+        primer_folder::Compiled::Refused(r) => panic!("supportsHaptics failed: {}", r.text(&[("main.pr", supports_only)])),
+    };
+    assert!(
+        built_haptics.has_haptics,
+        "device.supportsHaptics-only Experience must set Built.has_haptics = true"
+    );
+    assert_eq!(
+        primer_plan::encode_for_version(built_haptics.loaded_plan().tables(), 33),
+        Err(primer_plan::BytesError::RequiresNewerVersion { required: 34, target: 33 }),
+        "device.supportsHaptics-only plan must fail closed on v33 encoding"
+    );
+    let pub_haptics = primer_folder::publication(&built_haptics, |_| Ok(Vec::new())).expect("pub haptics");
+    let manifest_haptics = pub_haptics.bundle_manifest_v2(&built_haptics, key, &opts);
+    assert!(manifest_haptics.contains("\"hasHaptics\":true"), "{manifest_haptics}");
+    assert_all_json_object_keys_sorted(&manifest_haptics);
+
+    // 2. Legacy 3-field `device.onLine` Experience sets `has_haptics = false`,
+    //    omits `"hasHaptics"`, and encodes cleanly to v33 during Stage A.
+    let built_legacy = match primer_folder::compile(&primer_folder::Folder {
+        root: "main",
+        header,
+        files: &[("main.pr", legacy_online_only)],
+        assets: &[],
+        drawings: &[],
+    }) {
+        primer_folder::Compiled::Built(b) => b,
+        primer_folder::Compiled::Refused(r) => panic!("legacy onLine failed: {}", r.text(&[("main.pr", legacy_online_only)])),
+    };
+    assert!(
+        !built_legacy.has_haptics,
+        "legacy 3-field device.onLine Experience must keep Built.has_haptics = false"
+    );
+    let v33_bytes = primer_plan::encode_for_version(built_legacy.loaded_plan().tables(), 33)
+        .expect("legacy 3-field device plan must encode cleanly as v33");
+    let decoded_v33 = primer_plan::decode_plan(&v33_bytes).expect("v33 plan must dual-read decode");
+    assert_eq!(
+        decoded_v33.resources.len(),
+        built_legacy.loaded_plan().tables().resources.len()
+    );
+    let pub_legacy = primer_folder::publication(&built_legacy, |_| Ok(Vec::new())).expect("pub legacy");
+    let manifest_legacy = pub_legacy.bundle_manifest_v2(&built_legacy, key, &opts);
+    assert!(!manifest_legacy.contains("\"hasHaptics\""), "{manifest_legacy}");
+    assert_all_json_object_keys_sorted(&manifest_legacy);
+}

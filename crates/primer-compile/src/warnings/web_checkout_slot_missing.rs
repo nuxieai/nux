@@ -500,7 +500,8 @@ fn action_pushed_web_routes(
                 | Step::Send { .. }
                 | Step::Prop { .. }
                 | Step::Refresh { .. }
-                | Step::Fire { .. } => {}
+                | Step::Fire { .. }
+                | Step::Haptic { .. } => {}
             }
         }
         for write_expr in meter.each(&router_writes) {
@@ -656,7 +657,8 @@ fn action_reaches_purchase(program: &Checked, root: &ComponentDecl, start: usize
                 | Step::Let { .. }
                 | Step::Prop { .. }
                 | Step::Refresh { .. }
-                | Step::Fire { .. } => {}
+                | Step::Fire { .. }
+                | Step::Haptic { .. } => {}
             }
         }
     }

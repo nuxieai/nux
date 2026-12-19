@@ -306,7 +306,8 @@ fn collect_purchased_reads(
                 | Step::Send { .. }
                 | Step::Prop { .. }
                 | Step::Refresh { .. }
-                | Step::Fire { .. } => {}
+                | Step::Fire { .. }
+                | Step::Haptic { .. } => {}
             }
         }
     }

@@ -206,6 +206,7 @@ pub const NUX_MACHINE_ROW_NOTE: u32 = 8;
 pub const NUX_MACHINE_ROW_HAND_OVER: u32 = 9;
 pub const NUX_MACHINE_ROW_SAVE: u32 = 10;
 pub const NUX_MACHINE_ROW_OPEN_WEB_SURFACE: u32 = 11;
+pub const NUX_MACHINE_ROW_HAPTIC: u32 = 12;
 
 // Entry surfaces (`nux_machine_start_entry_surface`).
 pub const NUX_MACHINE_ENTRY_SURFACE_CLIENT: u32 = 0;
@@ -531,6 +532,23 @@ struct NuxMachineEnvironmentBase {
     reduce_motion: bool,
 }
 
+/// Pre-v34 layout of `NuxMachineEnvironment` (through `locale` and `platform`,
+/// without `supports_haptics`), accepted for backward-compatible `struct_size`
+/// versioning (232 bytes on 64-bit).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct NuxMachineEnvironmentV29 {
+    struct_size: u32,
+    dark: bool,
+    platform_controls: bool,
+    text_size: f64,
+    style_sizes: [f64; TEXT_STYLES],
+    style_weights: [f64; TEXT_STYLES],
+    reduce_motion: bool,
+    locale: NuxMachineStr,
+    platform: NuxMachineStr,
+}
+
 /// The session's environment: the machine's fields, behind the size the
 /// caller says it has. Each text style's size and weight are at its place
 /// (`NUX_MACHINE_TEXT_STYLE_*`).
@@ -546,6 +564,7 @@ pub struct NuxMachineEnvironment {
     pub reduce_motion: bool,
     pub locale: NuxMachineStr,
     pub platform: NuxMachineStr,
+    pub supports_haptics: bool,
 }
 
 /// Where one presented instance is shown: the machine's fields, behind the
@@ -596,20 +615,30 @@ impl NuxMachineEnvironment {
         // SAFETY: such a struct starts with its size, readable.
         let size = usize::try_from(unsafe { given.cast::<u32>().read() }).unwrap_or(0);
         let base_size = size_of::<NuxMachineEnvironmentBase>();
+        let v29_size = size_of::<NuxMachineEnvironmentV29>();
         let full_size = size_of::<NuxMachineEnvironment>();
-        if size < base_size || (size > base_size && size < full_size) {
+        if size < base_size
+            || (size > base_size && size < v29_size)
+            || (size > v29_size && size < full_size)
+        {
             return Err(NUX_MACHINE_ENVIRONMENT_DOES_NOT_FIT);
         }
         // SAFETY: `size >= base_size`, readable.
         let base = unsafe { given.cast::<NuxMachineEnvironmentBase>().read() };
-        let (locale, platform) = if size >= full_size {
+        let (locale, platform, supports_haptics) = if size >= full_size {
             // SAFETY: `size >= size_of::<NuxMachineEnvironment>()`, readable.
             let full = unsafe { given.read() };
             let locale = unsafe { full.locale.read() }?.to_owned();
             let platform = unsafe { full.platform.read() }?.to_owned();
-            (locale, platform)
+            (locale, platform, full.supports_haptics)
+        } else if size >= v29_size {
+            // SAFETY: `size >= size_of::<NuxMachineEnvironmentV29>()`, readable.
+            let v29 = unsafe { given.cast::<NuxMachineEnvironmentV29>().read() };
+            let locale = unsafe { v29.locale.read() }?.to_owned();
+            let platform = unsafe { v29.platform.read() }?.to_owned();
+            (locale, platform, false)
         } else {
-            (String::new(), String::new())
+            (String::new(), String::new(), false)
         };
         let number = |value: f64| Number::new(value).ok_or(NUX_MACHINE_ENVIRONMENT_DOES_NOT_FIT);
         let numbers = |values: [f64; TEXT_STYLES]| -> Result<[Number; TEXT_STYLES], u32> {
@@ -628,6 +657,7 @@ impl NuxMachineEnvironment {
             reduce_motion: base.reduce_motion,
             locale,
             platform,
+            supports_haptics,
         })
     }
 }
@@ -739,6 +769,7 @@ fn row_kind(row: &Row) -> u32 {
         Row::HandOver => NUX_MACHINE_ROW_HAND_OVER,
         Row::Save { .. } => NUX_MACHINE_ROW_SAVE,
         Row::OpenWebSurface { .. } => NUX_MACHINE_ROW_OPEN_WEB_SURFACE,
+        Row::Haptic { .. } => NUX_MACHINE_ROW_HAPTIC,
     }
 }
 
@@ -2370,6 +2401,64 @@ pub unsafe extern "C" fn nux_machine_effect_save_value(
             // SAFETY: checked non-NULL; the caller promises it is valid.
             unsafe { put(out_value, NuxMachineArgument::of(value)) };
             NUX_MACHINE_OK
+        })
+    })
+}
+
+/// Preset name and intensity of an `NUX_MACHINE_ROW_HAPTIC` row, or the status to return.
+fn haptic_row(session: &Session, index: usize) -> Result<(&str, f32), u32> {
+    match row(session, index)? {
+        Row::Haptic { preset, intensity } => Ok((preset.as_str(), *intensity)),
+        _ => Err(NUX_MACHINE_WRONG_KIND),
+    }
+}
+
+/// # Safety
+/// `session` must be NULL or a live session; `out_preset` valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_effect_haptic_preset(
+    session: *const NuxMachineSession,
+    index: usize,
+    out_preset: *mut NuxMachineStr,
+) -> u32 {
+    ffi_guard(|| {
+        reading(session, |s| {
+            if out_preset.is_null() {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            match haptic_row(s, index) {
+                Ok((preset, _)) => {
+                    // SAFETY: checked non-NULL; the caller promises it is valid.
+                    unsafe { put(out_preset, NuxMachineStr::of(preset)) };
+                    NUX_MACHINE_OK
+                }
+                Err(status) => status,
+            }
+        })
+    })
+}
+
+/// # Safety
+/// `session` must be NULL or a live session; `out_intensity` valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_effect_haptic_intensity(
+    session: *const NuxMachineSession,
+    index: usize,
+    out_intensity: *mut f32,
+) -> u32 {
+    ffi_guard(|| {
+        reading(session, |s| {
+            if out_intensity.is_null() {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            match haptic_row(s, index) {
+                Ok((_, intensity)) => {
+                    // SAFETY: checked non-NULL; the caller promises it is valid.
+                    unsafe { put(out_intensity, intensity) };
+                    NUX_MACHINE_OK
+                }
+                Err(status) => status,
+            }
         })
     })
 }

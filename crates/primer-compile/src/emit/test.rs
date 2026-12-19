@@ -332,6 +332,13 @@ pub enum Act {
     /// Since the last step that named this send, or the test's start, the
     /// Experience sent it into no mutation.
     ExpectNotCalled { ext: ExternId, shapes: Vec<ShapeName> },
+    /// Since the last `expect haptic` / `expect not haptic` step (or test start),
+    /// the Experience emitted exactly one haptic matching `preset` (and matching
+    /// `intensity` within `1e-4` when written).
+    ExpectHaptic { preset: String, intensity: Option<f32> },
+    /// Since the last `expect haptic` / `expect not haptic` step (or test start),
+    /// the Experience emitted no haptic (or none matching `preset` when written).
+    ExpectNotHaptic { preset: Option<String> },
     /// From now on each page presented is given this width and height, in
     /// points, with no insets: on the device the steps act on, or, before
     /// any [`Act::On`], on every device, those made later too.
@@ -937,6 +944,8 @@ impl<'p> Emit<'p> {
                 let (row, shapes) = self.called_row(ext.0)?;
                 Act::ExpectNotCalled { ext: row, shapes }
             }
+            TestDoes::ExpectHaptic { preset, intensity } => Act::ExpectHaptic { preset: preset.clone(), intensity: *intensity },
+            TestDoes::ExpectNotHaptic(preset) => Act::ExpectNotHaptic { preset: preset.clone() },
         })
     }
 
@@ -1757,16 +1766,27 @@ impl<'p> Emit<'p> {
                     };
                     place = held;
                 }
+                let mut target: Option<&mut Value> = Some(place);
                 for &field in self.m().each(&key.fields) {
-                    let Value::Record(fields) = place else {
+                    let Some(cur) = target.take() else {
+                        break;
+                    };
+                    let Value::Record(fields) = cur else {
                         return Err(self.fault("a shape whose value is not a record"));
                     };
-                    let Some(next) = fields.get_mut(field) else {
+                    if let Some(next) = fields.get_mut(field) {
+                        target = Some(next);
+                    } else if matches!(read.ty, Ty::Shape(shape) if self.device_shape == Some(shape) && !self.uses_device_supports_haptics) {
+                        // A test wrote `given device.supportsHaptics = ...` on a program that
+                        // never reads `device.supportsHaptics` (3-field `Device` shape).
+                        break;
+                    } else {
                         return Err(self.fault("a field past the record's"));
-                    };
-                    place = next;
+                    }
                 }
-                *place = entry;
+                if let Some(slot) = target {
+                    *slot = entry;
+                }
                 whole
             }
         };
@@ -1891,7 +1911,9 @@ impl<'p> Emit<'p> {
             | Act::ExpectSent { .. }
             | Act::ExpectNotSent { .. }
             | Act::ExpectCalled { .. }
-            | Act::ExpectNotCalled { .. } => &[],
+            | Act::ExpectNotCalled { .. }
+            | Act::ExpectHaptic { .. }
+            | Act::ExpectNotHaptic { .. } => &[],
         };
         let mut total: u32 = 0;
         for value in self.m().each(carried) {

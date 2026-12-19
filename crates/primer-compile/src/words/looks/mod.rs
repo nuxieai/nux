@@ -39,7 +39,10 @@ pub mod public {
     pub use super::motion::EXIT_TIME;
     pub use super::motion::FIRE;
     pub use super::motion::FPS;
+    pub use super::motion::HAPTIC;
+    pub use super::motion::HAPTIC_PRESETS;
     pub use super::motion::INFINITE;
+    pub use super::motion::INTENSITY;
     pub use super::motion::KEYED;
     pub use super::motion::KEYFRAMES;
     pub use super::motion::LAYER;

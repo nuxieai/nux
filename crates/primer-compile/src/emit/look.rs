@@ -2058,6 +2058,7 @@ const NAMES: &[&str] = &[
     "LayoutCssStyleBase::overflowXPropertyKey",
     "LayoutCssStyleBase::overflowYPropertyKey",
     "LayoutCssStyleBase::pressablePropertyKey",
+    "LayoutCssStyleBase::hapticPreparePropertyKey",
     "DraggableConstraintBase::directionValuePropertyKey",
     "ScrollConstraintBase::thresholdPropertyKey",
     "ScrollConstraintBase::physicsIdPropertyKey",

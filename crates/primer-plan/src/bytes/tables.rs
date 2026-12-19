@@ -14,7 +14,7 @@ use crate::tables::{
 };
 
 /// Every table and pool, in order.
-pub(super) fn write_plan(w: &mut W, tables: &Tables) -> Result<(), BytesError> {
+pub(super) fn write_plan(w: &mut W, tables: &Tables, format_version: u16) -> Result<(), BytesError> {
     // A new table? Write it here and in the reader below, then see README.md in this folder.
     let Tables {
         header,
@@ -96,7 +96,7 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables) -> Result<(), BytesError> {
         code,
         data,
     } = tables;
-    header::write_header(w, header);
+    header::write_header(w, header, format_version);
     w.list("types", types, MOST_ROWS, write_type)?;
     w.list("fields", fields, MOST_ROWS, write_field)?;
     w.list("rules", rules, MOST_ROWS, write_rule)?;
@@ -182,7 +182,7 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables) -> Result<(), BytesError> {
 }
 
 pub(super) fn read_plan(r: &mut R<'_>) -> Result<Tables, BytesError> {
-    let header = header::read_header(r)?;
+    let (header, format_version) = header::read_header(r)?;
     let types = r.list("types", MOST_ROWS, TYPE_BYTES, read_type)?;
     let fields = r.list("fields", MOST_ROWS, ROW_BYTES, read_field)?;
     let rules = r.list("rules", MOST_ROWS, ROW_BYTES, read_rule)?;
@@ -256,7 +256,7 @@ pub(super) fn read_plan(r: &mut R<'_>) -> Result<Tables, BytesError> {
     let transitions = r.list("transitions", MOST_ROWS, scene::TRANSITION_BYTES, scene::read_transition)?;
     let shared_elements = r.list("shared_elements", MOST_ROWS, scene::SHARED_ELEMENT_BYTES, scene::read_shared_element)?;
     let strings = r.list("strings", MOST_ROWS, TEXT_BYTES, |r| r.text("string", MAX_VALUE_SIZE))?;
-    let code = r.list("code", MOST_ROWS, instr::INSTR_BYTES, instr::read_instr)?;
+    let code = r.list("code", MOST_ROWS, instr::INSTR_BYTES, |r| instr::read_instr(r, format_version))?;
     let data = r.list("data", MOST_ROWS, value::VALUE_BYTES, value::read)?;
     Ok(Tables {
         header,

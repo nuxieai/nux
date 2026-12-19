@@ -607,8 +607,11 @@ enum {
 // when the person has asked the device to reduce motion: a `move` row then
 // plays the plain fade, with nothing flying (ROWS INSIDE A PAGE). `locale`
 // is a BCP-47 locale tag (e.g. "en-US") and `platform` is the host platform
-// ("ios", "android", or "web"); older callers passing the pre-v29 struct size
-// without `locale`/`platform` are still accepted and default both to empty.
+// ("ios", "android", or "web"); `supports_haptics` reports whether the client
+// hardware supports haptic playback (`device.supportsHaptics`). Older callers
+// passing the pre-v29 struct size (without `locale`/`platform`) or pre-v34
+// struct size (without `supports_haptics`) are still accepted and default the
+// omitted trailing fields to empty/false.
 // Each number must be finite. Set `struct_size` to
 // sizeof(NuxMachineEnvironment): a size smaller than the base struct
 // (through `reduce_motion`) is refused, and a larger one is read for the
@@ -623,6 +626,7 @@ typedef struct NuxMachineEnvironment {
   bool reduce_motion;
   NuxMachineStr locale;
   NuxMachineStr platform;
+  bool supports_haptics;
 } NuxMachineEnvironment;
 
 // Where one presentation is shown: its four safe area insets, and `width`
@@ -772,6 +776,9 @@ enum {
   // stack in waiting mode and asks the host to open the hosted web surface
   // (`nux_machine_effect_open_web_surface_*`).
   NUX_MACHINE_ROW_OPEN_WEB_SURFACE = 11,
+  // Ephemeral client haptic actuation (`Effect::Haptic`,
+  // `nux_machine_effect_haptic_preset` / `nux_machine_effect_haptic_intensity`).
+  NUX_MACHINE_ROW_HAPTIC = 12,
 };
 
 // Entry surfaces (`nux_machine_start_entry_surface`).
@@ -1559,6 +1566,16 @@ uint32_t nux_machine_web_surface_resume(NuxMachineSession *session, NuxMachineSt
 // Cancels a pending hosted `surface="web"` handoff, rolling back slots changed
 // by the transition step and leaving the held native route mounted.
 uint32_t nux_machine_web_surface_cancel(NuxMachineSession *session, int64_t now);
+
+// Preset name of an NUX_MACHINE_ROW_HAPTIC row `index`, borrowed as UTF-8.
+// NUX_MACHINE_WRONG_KIND for a row of another kind.
+uint32_t nux_machine_effect_haptic_preset(const NuxMachineSession *session, size_t index,
+                                          NuxMachineStr *out_preset);
+
+// Clamped actuation intensity (0.0..=1.0) of an NUX_MACHINE_ROW_HAPTIC row
+// `index`. NUX_MACHINE_WRONG_KIND for a row of another kind.
+uint32_t nux_machine_effect_haptic_intensity(const NuxMachineSession *session, size_t index,
+                                             float *out_intensity);
 
 // A NUX_MACHINE_ROW_WAKE_AT row: deliver a wake at this moment, or at none.
 uint32_t nux_machine_effect_wake_at(const NuxMachineSession *session, size_t index,

@@ -3,7 +3,7 @@
 main.pr:40:30 shape.unknown_field
   40 |   derive can_notify = device.notifications == "granted"
      |                              ^^^^^^^^^^^^^
-  `Device` has no field `notifications`; the fields of `Device` are `onLine`, `prefersReducedMotion` and `platform`
+  `Device` has no field `notifications`; the fields of `Device` are `onLine`, `prefersReducedMotion`, `platform` and `supportsHaptics`
   fix: Use a field the shape declares, or add the field to the shape.
   nux/app.pr:1:7 `Device` is declared here
 

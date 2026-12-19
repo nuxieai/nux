@@ -101,6 +101,9 @@ pub mod device_resource {
     /// `"android"`, or `"web"`).
     pub const PLATFORM: &str = "platform";
 
+    /// The field that says whether the device hardware supports haptic playback.
+    pub const SUPPORTS_HAPTICS: &str = "supportsHaptics";
+
     /// What the host has said of the device.
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub struct DeviceSays {
@@ -110,12 +113,14 @@ pub mod device_resource {
         pub reduce_motion: bool,
         /// The client platform (`"ios"`, `"android"`, or `"web"`).
         pub platform: String,
+        /// Whether the device hardware supports haptic playback.
+        pub supports_haptics: bool,
     }
 
     /// `device` as a value of the shape `ty`: each field by its name
-    /// ([`ON_LINE`], [`REDUCED_MOTION`], [`PLATFORM`]), in the shape's order.
-    /// None for a type that is not a shape, or a shape with any other field
-    /// or mismatched field type.
+    /// ([`ON_LINE`], [`REDUCED_MOTION`], [`PLATFORM`], [`SUPPORTS_HAPTICS`]),
+    /// in the shape's order. None for a type that is not a shape, or a shape
+    /// with any other field or mismatched field type.
     pub fn value(t: &Tables, ty: TypeId, says: DeviceSays) -> Option<Value> {
         let fields = t.fields_of(ty)?;
         let mut values = Vec::with_capacity(fields.len());
@@ -126,6 +131,7 @@ pub mod device_resource {
                 (ON_LINE, TypeKind::Boolean) => Value::Bool(says.online),
                 (REDUCED_MOTION, TypeKind::Boolean) => Value::Bool(says.reduce_motion),
                 (PLATFORM, TypeKind::Text) => Value::Text(says.platform.clone()),
+                (SUPPORTS_HAPTICS, TypeKind::Boolean) => Value::Bool(says.supports_haptics),
                 _ => return None,
             });
         }
@@ -144,14 +150,38 @@ pub mod device_resource {
             let mut b = primer_plan::Builder::new("app", "device", 1);
             let boolean = b.ty(TypeKind::Boolean);
             let text = b.ty(TypeKind::Text);
-            let all = b.shape(&[(REDUCED_MOTION, boolean), (ON_LINE, boolean), (PLATFORM, text)]);
+            let all = b.shape(&[
+                (REDUCED_MOTION, boolean),
+                (ON_LINE, boolean),
+                (PLATFORM, text),
+                (SUPPORTS_HAPTICS, boolean),
+            ]);
+            let legacy = b.shape(&[(REDUCED_MOTION, boolean), (ON_LINE, boolean), (PLATFORM, text)]);
             let one = b.shape(&[(ON_LINE, boolean)]);
             let other = b.shape(&[(ON_LINE, boolean), ("battery", boolean)]);
             let t = b.finish();
-            let says = DeviceSays { online: false, reduce_motion: true, platform: "ios".to_owned() };
+            let says = DeviceSays {
+                online: false,
+                reduce_motion: true,
+                platform: "ios".to_owned(),
+                supports_haptics: true,
+            };
             assert_eq!(
                 value(&t, all, says.clone()),
-                Some(Value::Record(vec![Value::Bool(true), Value::Bool(false), Value::Text("ios".to_owned())]))
+                Some(Value::Record(vec![
+                    Value::Bool(true),
+                    Value::Bool(false),
+                    Value::Text("ios".to_owned()),
+                    Value::Bool(true),
+                ]))
+            );
+            assert_eq!(
+                value(&t, legacy, says.clone()),
+                Some(Value::Record(vec![
+                    Value::Bool(true),
+                    Value::Bool(false),
+                    Value::Text("ios".to_owned()),
+                ]))
             );
             assert_eq!(value(&t, one, says.clone()), Some(Value::Record(vec![Value::Bool(false)])));
             assert_eq!(value(&t, other, says.clone()), None);

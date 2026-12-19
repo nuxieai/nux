@@ -187,6 +187,10 @@ pub const DEVICE_REDUCED_MOTION: &str = "prefersReducedMotion";
 /// runs on (`"ios"`, `"android"`, or `"web"`).
 pub const DEVICE_PLATFORM: &str = "platform";
 
+/// The field of `nux/app`'s `Device` that says whether the device supports
+/// haptic playback (`true` on hardware with haptics, `false` otherwise).
+pub const DEVICE_SUPPORTS_HAPTICS: &str = "supportsHaptics";
+
 /// `nux/app`'s send that opens an external link on the client.
 pub const OPEN_LINK: (&str, &str) = ("nux/app", "open_link");
 

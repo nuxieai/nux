@@ -673,7 +673,9 @@ fn lower_act(act: &Act) -> TakeAction {
         | Act::ExpectSent { .. }
         | Act::ExpectNotSent { .. }
         | Act::ExpectCalled { .. }
-        | Act::ExpectNotCalled { .. } => TakeAction::ExpectMachineOnly,
+        | Act::ExpectNotCalled { .. }
+        | Act::ExpectHaptic { .. }
+        | Act::ExpectNotHaptic { .. } => TakeAction::ExpectMachineOnly,
     }
 }
 

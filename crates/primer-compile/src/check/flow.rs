@@ -36,6 +36,18 @@ use crate::syntax::{self as syn, Pos, Side, Span};
 use crate::words;
 use crate::limits::MAX_CALLS;
 
+/// Extract a compile-time numeric literal (including unary minus) from a syntax expression.
+fn haptic_number_literal(value: &syn::Expr) -> Option<f64> {
+    match &value.kind {
+        syn::ExprKind::Number(n) => Some(*n),
+        syn::ExprKind::Negative(inner) => match inner.kind {
+            syn::ExprKind::Number(n) => Some(-n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A name given to `track` or `count`, written out, as one number for the
 /// walk of a component's actions for `count.after_track`. The name is a
 /// text literal, as long as its author wrote it, so it is hashed once
@@ -363,6 +375,12 @@ impl<'a> Checker<'a> {
             match step {
                 Step::Assign { value, .. } | Step::Let { value, .. } => self.count_read(walk, value, made),
                 Step::Request { .. } | Step::Clear { .. } | Step::Refresh { .. } | Step::Fire { .. } => {}
+                Step::Haptic { preset, intensity, .. } => {
+                    self.count_read(walk, preset, made);
+                    if let Some(intensity) = intensity {
+                        self.count_read(walk, intensity, made);
+                    }
+                }
                 Step::SendInto { arguments, .. } => {
                     for argument in self.meter.each(arguments) {
                         self.count_read(walk, &argument.value, made);
@@ -575,6 +593,9 @@ impl<'a> Checker<'a> {
                     reads(subject, walk)
                 }
                 Step::Request { .. } | Step::Clear { .. } | Step::Refresh { .. } | Step::Fire { .. } => None,
+                Step::Haptic { preset, intensity, .. } => {
+                    reads(preset, walk).or_else(|| intensity.as_ref().and_then(|expr| reads(expr, walk)))
+                }
                 Step::SendInto { arguments, .. } | Step::Send { arguments, .. } => {
                     self.meter.each(arguments.iter()).find_map(|argument| reads(&argument.value, walk))
                 }
@@ -642,6 +663,9 @@ impl<'a> Checker<'a> {
                     grows(subject)
                 }
                 Step::Request { .. } | Step::Clear { .. } | Step::Refresh { .. } | Step::Fire { .. } => false,
+                Step::Haptic { preset, intensity, .. } => {
+                    grows(preset) || intensity.as_ref().is_some_and(|expr| grows(expr))
+                }
                 Step::SendInto { arguments, .. } | Step::Send { arguments, .. } => self.meter.each(arguments.iter()).any(|argument| grows(&argument.value)),
                 Step::Action { arguments, .. } | Step::Prop { arguments, .. } => self.meter.each(arguments.iter()).any(|argument| grows(argument)),
             };
@@ -717,7 +741,8 @@ impl<'a> Checker<'a> {
                 | Step::Let { .. }
                 | Step::Prop { .. }
                 | Step::Refresh { .. }
-                | Step::Fire { .. } => {}
+                | Step::Fire { .. }
+                | Step::Haptic { .. } => {}
             }
         }
         mine
@@ -848,9 +873,68 @@ impl<'a> Checker<'a> {
                         self.refuse(cx.file(), trigger.span, ids::ANIMATOR_SETTING, message, ids::ANIMATOR_SETTING.remedy());
                     }
                 }
+                syn::Step::Haptic { span, preset, intensity, comments: _ } => {
+                    if let Some(step) = self.haptic_step(cx, *span, preset, intensity.as_ref(), work) {
+                        out.push(step);
+                    }
+                }
             }
         }
         (out, lets)
+    }
+
+    /// `haptic <preset-expr> [intensity=<number-expr>]` inside an action.
+    fn haptic_step(
+        &mut self,
+        cx: &mut Cx<'a>,
+        span: Span,
+        preset: &'a syn::Expr,
+        intensity: Option<&'a syn::Expr>,
+        work: &mut ActionWork,
+    ) -> Option<Step> {
+        let checked_preset = self.used(cx, preset, None, Use::Value);
+        match checked_preset.ty {
+            Ty::Refused => {}
+            Ty::Text => {
+                if let out::ExprKind::Text(ref lit) = checked_preset.kind
+                    && !words::HAPTIC_PRESETS.contains(&lit.as_str())
+                {
+                    // unmetered: fixed list of 11 built-in preset names
+                    let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
+                    let message = format!("`\"{lit}\"` is not a built-in haptic preset: choose one of {presets}");
+                    self.refuse(cx.file(), preset.span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy());
+                }
+            }
+            Ty::Enum(enum_id) => {
+                let bad = self
+                    .enums
+                    .get(enum_id.written)
+                    .and_then(|info| self.meter.each(&info.members).find(|member| !words::HAPTIC_PRESETS.contains(&member.as_str())))
+                    .cloned();
+                if let Some(member) = bad {
+                    let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
+                    let message = format!(
+                        "this enum includes `\"{member}\"`, which is not a built-in haptic preset: every variant must be one of {presets}"
+                    );
+                    self.refuse(cx.file(), preset.span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy());
+                }
+            }
+            _ => {
+                self.fit(cx, &Ty::Text, &checked_preset, Some(preset), &Expected::by(Plain::HapticPreset));
+            }
+        }
+        let checked_intensity = intensity.map(|expr| {
+            let checked = self.value(cx, expr, &Ty::Number, Expected::by(Plain::HapticIntensity));
+            if let Some(number) = haptic_number_literal(expr)
+                && (!number.is_finite() || !(0.0..=1.0).contains(&number))
+            {
+                let message = format!("`intensity={number}` is outside `0` to `1`: haptic intensity must be between `0` and `1`");
+                self.refuse(cx.file(), expr.span, ids::HAPTIC_INTENSITY, message, ids::HAPTIC_INTENSITY.remedy());
+            }
+            checked
+        });
+        work.client = true;
+        Some(Step::Haptic { span, preset: checked_preset, intensity: checked_intensity })
     }
 
     /// `match` as a line, and its cases: the value matched and each case's
@@ -4077,7 +4161,8 @@ impl<'a> Checker<'a> {
                         | Step::Request { .. }
                         | Step::Clear { .. }
                         | Step::Refresh { .. }
-                        | Step::Fire { .. } => {}
+                        | Step::Fire { .. }
+                        | Step::Haptic { .. } => {}
                     }
                 }
 

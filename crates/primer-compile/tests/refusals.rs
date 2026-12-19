@@ -376,7 +376,7 @@ fn a_clock_step_without_a_time_or_a_length() {
 
 #[test]
 fn an_expectation_that_is_not_one() {
-    one("test \"t\"\n  expect joined headline\n", (2, 10, 2, 16), "expected `route`, `held`, `ended`, `state`, `saved`, `text`, `has`, `missing`, `sent`, `not sent`, `called` or `not called`");
+    one("test \"t\"\n  expect joined headline\n", (2, 10, 2, 16), "expected `route`, `held`, `ended`, `state`, `saved`, `text`, `has`, `missing`, `sent`, `not sent`, `called`, `not called`, `haptic` or `not haptic`");
     one("test \"t\"\n  expect held phone\n", (2, 15, 2, 20), "expected `client` or `server`");
 }
 

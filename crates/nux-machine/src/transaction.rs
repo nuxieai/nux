@@ -47,6 +47,7 @@ use primer_plan::{
 };
 
 use crate::effect::Id;
+use crate::effect::HapticPreset;
 use crate::eval::{Budget, Env, Held, HeldStores, Request, Room, Trip, TripKind, evaluate, trip};
 use crate::event::{Moment, Side};
 use crate::record::RecordId;
@@ -62,6 +63,8 @@ pub struct Outcome {
     pub writes: Vec<(SlotId, Value)>,
     /// The requests, in the order written.
     pub requests: Vec<Request>,
+    /// Ephemeral client haptics committed by the action.
+    pub haptics: Vec<(HapticPreset, f32)>,
 }
 
 /// A request checked and resolved inside the transaction, holding everything
@@ -142,6 +145,7 @@ pub(crate) struct Committed {
     pub saved_before: Vec<(SlotId, Value)>,
     pub before_writes: Vec<(SlotId, Value, Measure)>,
     pub ready: Vec<Ready>,
+    pub haptics: Vec<(HapticPreset, f32)>,
     pub exits: bool,
 }
 
@@ -209,6 +213,7 @@ pub(crate) fn run(
     Ok(Outcome {
         writes: committed.writes,
         requests: committed.ready.into_iter().map(Ready::into_request).collect(),
+        haptics: committed.haptics,
     })
 }
 
@@ -713,7 +718,11 @@ pub(crate) fn transact(
     // limits checked, before anything lands.
     let end = end_of(row.body.len);
     let requests = core::mem::take(&mut held.requests);
+    let haptics = core::mem::take(&mut held.haptics);
     let carried = core::mem::take(&mut held.carried);
+    if side == Side::Server && !haptics.is_empty() {
+        return Err(check(trip(end, TripKind::NeedsClient)));
+    }
     let answer = entry
         .and_then(|entry| t.entries.get(entry.index()))
         .and_then(|row| row.answers)
@@ -808,6 +817,7 @@ pub(crate) fn transact(
                 saved_before,
                 before_writes,
                 ready,
+                haptics,
                 exits: asked_exit || holds,
             })
         }

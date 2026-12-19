@@ -511,6 +511,15 @@ impl Found {
                 }
                 syn::Step::Refresh { .. } => self.at(REFRESH, Place::Action),
                 syn::Step::Fire { .. } => self.at(FIRE, Place::Action),
+                syn::Step::Haptic { preset, intensity, .. } => {
+                    self.at(HAPTIC, Place::Action);
+                    self.value(preset);
+                    if let Some(intensity) = intensity {
+                        self.at(INTENSITY, Place::Action);
+                        self.at(EQUALS, Place::Mark);
+                        self.value(intensity);
+                    }
+                }
                 syn::Step::If { condition, then, otherwise, .. } => {
                     self.at(IF, Place::Action);
                     self.value(condition);
@@ -749,6 +758,15 @@ impl Found {
                 self.attributes(fields);
             }
             syn::Does::ExpectNotCalled(_) => step_words(self, &[EXPECT, NOT, CALLED]),
+            syn::Does::ExpectHaptic { intensity, .. } => {
+                step_words(self, &[EXPECT, HAPTIC]);
+                if let Some(intensity) = intensity {
+                    self.at(INTENSITY, Place::Step);
+                    self.at(EQUALS, Place::Mark);
+                    self.value(intensity);
+                }
+            }
+            syn::Does::ExpectNotHaptic(_) => step_words(self, &[EXPECT, NOT, HAPTIC]),
             // What `prefer` names and its value, and the numbers, hold
             // no word of the table.
             syn::Does::Size { .. } => step_words(self, &[SIZE]),
@@ -878,6 +896,13 @@ impl Found {
                 }
                 for frame in keyframes.frames.iter().chain(keyframes.headings.iter().flat_map(|heading| &heading.frames)) {
                     self.attributes(&frame.attributes);
+                }
+                for track in &keyframes.haptics {
+                    self.at(HAPTIC, Place::Animator);
+                    self.attributes(&track.attributes);
+                    for pulse in &track.pulses {
+                        self.attributes(&pulse.attributes);
+                    }
                 }
             }
             syn::Declaration::Event(event) => {

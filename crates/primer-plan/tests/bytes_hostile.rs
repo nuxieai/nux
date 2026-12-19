@@ -14,7 +14,7 @@ use std::cell::Cell;
 use primer_plan::bytes::{PLAN_MAGIC, PREFIX_LEN, TagTable};
 use primer_plan::limits::{MAX_PLAN_SIZE, MAX_VALUE_DEPTH};
 use primer_plan::{
-    Builder, BytesError, Detent, FieldId, Format, Instr, LoadError, Number, PLAN_FORMAT_VERSION, Place, Plan, Presentation, Problem,
+    Builder, BytesError, Detent, FieldId, Format, Instr, LoadError, MIN_READ_PLAN_FORMAT_VERSION, Number, PLAN_FORMAT_VERSION, Place, Plan, Presentation, Problem,
     Provides, RouterOp, RuleKind, RuleRow, Table, Tables, TaskSchedule, Value, decode_plan, encode_plan,
 };
 
@@ -166,23 +166,45 @@ fn other_magic_or_another_version_is_refused_by_name() {
     }
     let record = b"NUX\x01\x01\x00\x04";
     assert_eq!(decode_plan(record), Err(BytesError::NotPlan));
-    // The version before this one, which had no created content, is
-    // another.
-    for version in [0, PLAN_FORMAT_VERSION - 1, PLAN_FORMAT_VERSION + 1, u16::MAX] {
+    // Versions outside Stage A's [MIN_READ_PLAN_FORMAT_VERSION..=PLAN_FORMAT_VERSION]
+    // window are refused immediately.
+    for version in [0, MIN_READ_PLAN_FORMAT_VERSION - 1, PLAN_FORMAT_VERSION + 1, u16::MAX] {
         let mut bytes = good.clone();
         bytes[4..PREFIX_LEN].copy_from_slice(&version.to_le_bytes());
         assert_eq!(decode_plan(&bytes), Err(BytesError::UnknownVersion { found: version, known: PLAN_FORMAT_VERSION }));
     }
 }
 
-/// A plan as the last format wrote it, kept in `tests/previous/` under a
-/// name with no number: whatever version that was, it is not this one.
+/// A plan from before the Stage A dual-read window (`tests/previous/experience-view-arms.bin`)
+/// is still refused by its version, while a genuine v33 fixture decodes cleanly during Stage A.
 #[test]
 fn a_plan_of_the_last_format_is_refused_by_its_version() {
     let kept = include_bytes!("previous/experience-view-arms.bin");
     let found = u16::from_le_bytes([kept[4], kept[5]]);
-    assert_ne!(found, PLAN_FORMAT_VERSION, "tests/previous holds a plan of the last format, not this one");
+    assert!(found < MIN_READ_PLAN_FORMAT_VERSION, "tests/previous holds a pre-window plan");
     assert_eq!(decode_plan(kept), Err(BytesError::UnknownVersion { found, known: PLAN_FORMAT_VERSION }));
+
+    // Stage A dual-read: genuine v33 plan decodes cleanly.
+    let v33 = include_bytes!("previous/experience-view-arms-v33.bin");
+    assert_eq!(u16::from_le_bytes([v33[4], v33[5]]), MIN_READ_PLAN_FORMAT_VERSION);
+    let tables = decode_plan(v33).expect("Stage A dual-read decodes v33 fixture");
+    assert!(!tables.uses_haptics());
+
+    // A hostile v33 byte stream carrying v34-only `Instr::Haptic` (tag 78) is refused.
+    let mut b = Builder::new("app", "haptic_v33_hostile", 1);
+    let _act = b.action("tap", &[], &[], |e| {
+        e.text("selection");
+        e.haptic(false);
+    });
+    let mut forged = encode_plan(&b.finish()).unwrap();
+    forged[4..PREFIX_LEN].copy_from_slice(&MIN_READ_PLAN_FORMAT_VERSION.to_le_bytes());
+    assert_eq!(
+        decode_plan(&forged),
+        Err(BytesError::UnknownTag {
+            table: primer_plan::bytes::TagTable::Instr,
+            found: 78,
+        })
+    );
 }
 
 #[test]
@@ -295,8 +317,8 @@ fn an_unknown_tag_is_refused_with_its_table() {
     let mut bytes = with_pools(vec![Instr::Valid(primer_plan::TypeId(0)), Instr::Problem(FieldId(0))], Vec::new());
     assert_eq!(decode_plan(&bytes).map(|t| t.code), Ok(vec![Instr::Valid(primer_plan::TypeId(0)), Instr::Problem(FieldId(0))]));
     let at = bytes.len() - 9;
-    bytes[at] = 78;
-    assert_eq!(decode_plan(&bytes), Err(BytesError::UnknownTag { table: TagTable::Instr, found: 78 }));
+    bytes[at] = 79;
+    assert_eq!(decode_plan(&bytes), Err(BytesError::UnknownTag { table: TagTable::Instr, found: 79 }));
 
     // A value's tag is the data pool's last byte. Tag 8 is retired.
     for found in [0, 8, 11, 255] {

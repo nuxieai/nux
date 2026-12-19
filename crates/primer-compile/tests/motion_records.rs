@@ -4654,3 +4654,395 @@ component Page
         "`opacity` of `\"title\"` is keyed twice because `entrance` is already played on this component"
     );
 }
+
+#[test]
+fn haptic_unsupported_mode_refuses_scroll_drag_presentation_and_exit_timelines() {
+    let scroll_page = r#"keyframes rumble
+  0% opacity=0.5
+  100% opacity=1
+  haptic
+    50% duration=20ms intensity=0.8
+
+component Page
+  props
+    close: action
+  view
+    column height="100%"
+      box animation="rumble" animation-timeline="--list"
+        text "Header"
+      scroll flex=1 scroll-timeline="--list y"
+        column
+          text "Item"
+          button press=close
+            text "Close"
+"#;
+    let got_scroll = refusals(scroll_page);
+    assert!(
+        got_scroll.iter().any(|(id, _)| *id == "haptic.unsupported_mode"),
+        "expected haptic.unsupported_mode for scroll-timeline: {got_scroll:?}"
+    );
+
+    let drag_page = r#"keyframes rumble
+  0% opacity=0.5
+  100% opacity=1
+  haptic
+    50% duration=20ms intensity=0.8
+
+component Page
+  props
+    close: action
+  view
+    column
+      box -primer-drag-timeline="--pull y 200" animation="rumble" animation-timeline="--pull"
+        text "Drag"
+      button press=close
+        text "Close"
+"#;
+    let got_drag = refusals(drag_page);
+    assert!(
+        got_drag.iter().any(|(id, _)| *id == "haptic.unsupported_mode"),
+        "expected haptic.unsupported_mode for -primer-drag-timeline: {got_drag:?}"
+    );
+
+    let pres_page = r#"keyframes rumble
+  0% opacity=0.5
+  100% opacity=1
+  haptic
+    50% duration=20ms intensity=0.8
+
+component Page
+  props
+    close: action
+  view
+    column
+      box animation="rumble" animation-timeline="-primer-presentation"
+        text "Card"
+      button press=close
+        text "Close"
+"#;
+    let got_pres = refusals(pres_page);
+    assert!(
+        got_pres.iter().any(|(id, _)| *id == "haptic.unsupported_mode"),
+        "expected haptic.unsupported_mode for animation-timeline=-primer-presentation: {got_pres:?}"
+    );
+
+    let exit_page = r#"keyframes fade_out
+  0ms opacity=1
+  200ms opacity=0
+  haptic
+    0ms duration=20ms intensity=0.6
+
+component Page
+  props
+    close: action
+  state open = true
+  view
+    column
+      if open
+        box -primer-exit-animation="fade_out"
+          text "Bye"
+      button press=close
+        text "Close"
+"#;
+    let got_exit = refusals(exit_page);
+    assert!(
+        got_exit.iter().any(|(id, _)| *id == "haptic.unsupported_mode"),
+        "expected haptic.unsupported_mode for -primer-exit-animation: {got_exit:?}"
+    );
+}
+
+#[test]
+fn haptic_only_animator_state_passes_and_emits_keyframe_haptic_with_both_properties() {
+    let page_src = r#"keyframes heartbeat
+  haptic
+    0ms duration=35ms intensity=0.9
+    250ms duration=20ms
+
+component Page
+  props
+    close: action
+  animator
+    layer pulses
+      entry
+        to idle
+      state idle animation="heartbeat infinite"
+  view
+    column
+      text "Alive"
+      button press=close
+        text "Close"
+"#;
+    let files = [("main.pr", MAIN), ("page.pr", page_src)];
+    let (plan, _, _) = primer_compile::compile_with_scene(&files, "main", &HEADER)
+        .unwrap_or_else(|refused| panic!("expected haptic-only animator to compile:\n{}", refused.text(&files)));
+    let t = plan.tables();
+    let haptic_parts: Vec<_> = t
+        .motion_parts
+        .iter()
+        .filter(|part| part.kind == primer_plan::KEYFRAME_HAPTIC_TYPE_KEY)
+        .collect();
+    assert_eq!(haptic_parts.len(), 2, "expected 2 KeyFrameHaptic parts in compiled PRMP");
+    let mut found_pulses: Vec<(u32, f32)> = Vec::new();
+    for part in haptic_parts {
+        let start = part.constants.start as usize;
+        let end = part.constants.end().unwrap_or(part.constants.start) as usize;
+        let consts = &t.motion_constants[start..end];
+        let dur = consts.iter().find_map(|c| {
+            (c.property == primer_plan::KEYFRAME_HAPTIC_DURATION_MS_KEY)
+                .then_some(&c.value)
+                .and_then(|v| match *v {
+                    primer_plan::EngineValue::Unsigned(d) => Some(d),
+                    _ => None,
+                })
+        });
+        let intensity = consts.iter().find_map(|c| {
+            (c.property == primer_plan::KEYFRAME_HAPTIC_INTENSITY_KEY)
+                .then_some(&c.value)
+                .and_then(|v| match *v {
+                    primer_plan::EngineValue::Number(i) => Some(i),
+                    _ => None,
+                })
+        });
+        found_pulses.push((
+            dur.expect("KeyFrameHaptic must emit durationMs (60055)"),
+            intensity.expect("KeyFrameHaptic must emit intensity (60056)"),
+        ));
+    }
+    assert_eq!(found_pulses[0].0, 35);
+    assert!((found_pulses[0].1 - 0.9).abs() < 1e-4);
+    assert_eq!(found_pulses[1].0, 20);
+    assert!((found_pulses[1].1 - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn walk_and_map_distinguish_visual_haptic_heading_from_bare_haptic_track() {
+    let source = r#"keyframes combo
+  "haptic"
+    0ms opacity=0
+    300ms opacity=1
+  haptic
+    100ms duration=30ms intensity=0.85
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Home
+  props
+    close: action
+  view
+    column animation="combo"
+      box id="haptic"
+        text "Visual box named haptic"
+      button press=close
+        text "Close"
+"#;
+    let files = [("main.pr", source)];
+    let checked = primer_compile::check(&files, "main")
+        .unwrap_or_else(|refused| panic!("check failed:\n{}", refused.text(&files)));
+    let (map, _) = primer_compile::emit_editor_map_and_lowering(&checked, &files, &HEADER)
+        .unwrap_or_else(|refused| panic!("emit_editor_map_and_lowering failed:\n{}", refused.text(&files)));
+    let kf = map
+        .keyframes
+        .iter()
+        .find(|k| k.name == "combo")
+        .expect("combo keyframes in Map::keyframes");
+    assert_eq!(kf.frames.len(), 2, "expected 2 visual frames under quoted \"haptic\"");
+    let haptic_track = kf.haptic.as_ref().expect("expected bare haptic track in MapKeyframes");
+    assert_eq!(haptic_track.pulses.len(), 1);
+    assert!((haptic_track.pulses[0].time - 100.0).abs() < 1e-4);
+    assert_eq!(haptic_track.pulses[0].duration_ms, 30);
+    assert!((haptic_track.pulses[0].intensity - 0.85).abs() < 1e-4);
+
+    // Distinct structural identities: visual heading `"haptic"` and bare `haptic` track must never collide.
+    let parsed = primer_compile::read(source);
+    let walked = primer_compile::walk_file(&parsed.file);
+    let visual_frames: Vec<_> = walked
+        .iter()
+        .filter(|p| p.kind == primer_compile::WalkKind::Frame && p.name == "haptic")
+        .collect();
+    let haptic_frames: Vec<_> = walked
+        .iter()
+        .filter(|p| p.kind == primer_compile::WalkKind::Frame && p.name == "#haptic")
+        .collect();
+    assert_eq!(visual_frames.len(), 2, "expected 2 visual frames under quoted \"haptic\"");
+    assert_eq!(haptic_frames.len(), 1, "expected 1 haptic pulse under bare #haptic");
+    assert_ne!(visual_frames[0].head_hash, haptic_frames[0].head_hash);
+
+    let json = map.json();
+    assert!(
+        json.contains("\"haptic\":{") && json.contains("\"durationMs\":30"),
+        "MapKeyframes JSON must serialize haptic track: {json}"
+    );
+}
+
+#[test]
+fn device_supports_haptics_detected_in_animationend_and_disabled_style() {
+    let animationend_source = r#"
+use device from "nux/app"
+use Device from "nux/app"
+
+keyframes fade
+  0ms opacity=0
+  100ms opacity=1
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state supported = false
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  action mark(ok: boolean)
+    supported = ok
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(dev=device, mark=mark, close=close)
+
+component Home
+  props
+    dev: Device
+    mark: action(boolean)
+    close: action
+  view
+    column
+      box animation="fade 100ms" animationend=mark(dev.supportsHaptics)
+        text "Ready"
+      button press=close
+        text "Close"
+"#;
+    let files = [("main.pr", animationend_source)];
+    let plan = primer_compile::compile(&files, "main", &HEADER)
+        .unwrap_or_else(|refused| panic!("expected compile ok:\n{}", refused.text(&files)));
+    assert!(plan.tables().uses_haptics(), "dev.supportsHaptics in animationend must set Tables::uses_haptics");
+    let encoded = primer_plan::bytes::encode_plan(plan.tables()).expect("encode v34 plan");
+    let decoded = primer_plan::bytes::decode_plan(&encoded).expect("decode v34 plan");
+    let loaded = primer_plan::Plan::load(decoded, &primer_plan::Provides::nothing())
+        .expect("compiled plan with 4-field Device shape must load cleanly");
+    assert!(loaded.tables().uses_haptics());
+
+    let disabled_style_source = r#"
+use device from "nux/app"
+use Device from "nux/app"
+
+style BtnA
+  background-color=#222222
+  :disabled
+    opacity=0.5
+
+style BtnB
+  background-color=#222222
+  :disabled
+    opacity=0.25
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(dev=device, close=close)
+
+component Home
+  props
+    dev: Device
+    close: action
+  view
+    column
+      button class=(dev.supportsHaptics ? BtnA : BtnB) disabled=true press=close
+        text "Close"
+"#;
+    let files = [("main.pr", disabled_style_source)];
+    let plan = primer_compile::compile(&files, "main", &HEADER)
+        .unwrap_or_else(|refused| panic!("expected compile ok:\n{}", refused.text(&files)));
+    assert!(plan.tables().uses_haptics(), "dev.supportsHaptics in :disabled style choice must set Tables::uses_haptics");
+
+    // Negative control: passing `Device` to a child that only reads `dev.onLine` stays v33 (`uses_haptics == false`).
+    let online_only_source = disabled_style_source.replace("dev.supportsHaptics", "dev.onLine");
+    let files = [("main.pr", online_only_source.as_str())];
+    let plan = primer_compile::compile(&files, "main", &HEADER)
+        .unwrap_or_else(|refused| panic!("expected compile ok:\n{}", refused.text(&files)));
+    assert!(!plan.tables().uses_haptics(), "reading only dev.onLine must keep 3-field Device shape");
+}
+
+#[test]
+fn placed_child_component_with_conditional_root_and_haptic_animator_loads_cleanly() {
+    let source = r#"
+keyframes pulse
+  haptic
+    0ms duration=30ms intensity=0.8
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Badge
+  props
+    show: boolean
+  animator
+    layer main
+      entry
+        to buzz
+      state buzz animation="pulse"
+  view
+    if show
+      box
+        text "Active"
+
+component Home
+  props
+    close: action
+  view
+    column
+      Badge(show=true)
+      button press=close
+        text "Done"
+"#;
+    let files = [("main.pr", source)];
+    let plan = primer_compile::compile(&files, "main", &HEADER)
+        .unwrap_or_else(|refused| panic!("expected compile ok:\n{}", refused.text(&files)));
+    assert!(plan.tables().uses_haptics());
+    let encoded = primer_plan::bytes::encode_plan(plan.tables()).expect("encode v34 plan");
+    let decoded = primer_plan::bytes::decode_plan(&encoded).expect("decode v34 plan");
+    let loaded = primer_plan::Plan::load(decoded, &primer_plan::Provides::nothing())
+        .expect("placed child component with conditional root + haptic animator must pass Plan::load without MotionTarget::File error");
+    assert!(loaded.tables().uses_haptics());
+}

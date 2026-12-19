@@ -61,6 +61,9 @@ const KEYFRAME_BOOL_VALUE_PROPERTY_KEY: u16 = 181;
 const KEYFRAME_STRING_TYPE_KEY: u16 = 142;
 const KEYFRAME_STRING_VALUE_PROPERTY_KEY: u16 = 280;
 const KEYFRAME_CALLBACK_TYPE_KEY: u16 = 171;
+const KEYFRAME_HAPTIC_TYPE_KEY: u16 = primer_plan::KEYFRAME_HAPTIC_TYPE_KEY;
+const KEYFRAME_HAPTIC_DURATION_MS_PROPERTY_KEY: u16 = primer_plan::KEYFRAME_HAPTIC_DURATION_MS_KEY;
+const KEYFRAME_HAPTIC_INTENSITY_PROPERTY_KEY: u16 = primer_plan::KEYFRAME_HAPTIC_INTENSITY_KEY;
 
 const STATE_MACHINE_TYPE_KEY: u16 = 53;
 const STATE_MACHINE_LAYER_TYPE_KEY: u16 = 57;
@@ -429,6 +432,7 @@ enum KeyValue {
     Unsigned(u32),
     Bool(bool),
     Text(String),
+    Haptic { duration_ms: u32, intensity: f32 },
 }
 
 impl KeyValue {
@@ -439,6 +443,7 @@ impl KeyValue {
             Self::Unsigned(u) => CommandValue::Unsigned(*u),
             Self::Bool(b) => CommandValue::Bool(*b),
             Self::Text(s) => CommandValue::Text(s.clone()),
+            Self::Haptic { .. } => CommandValue::Number(0.0),
         }
     }
 }
@@ -462,6 +467,12 @@ struct ParsedKeyFrame {
 struct ParsedKeyedProperty {
     property_key: u16,
     frames: Vec<ParsedKeyFrame>,
+}
+
+impl ParsedKeyedProperty {
+    fn is_haptic(&self) -> bool {
+        self.frames.iter().any(|f| f.kind == KEYFRAME_HAPTIC_TYPE_KEY)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -616,6 +627,7 @@ impl ParsedTimeline {
 struct ParsedPartStream {
     interpolators: BTreeMap<u32, CubicCurve>,
     timelines: Vec<ParsedTimeline>,
+    state_machine_name: Option<String>,
 }
 
 fn parse_part_stream<'a, I>(t: &Tables, parts: I) -> ParsedPartStream
@@ -624,6 +636,7 @@ where
 {
     let mut interpolators: BTreeMap<u32, CubicCurve> = BTreeMap::new();
     let mut timelines: Vec<ParsedTimeline> = Vec::new();
+    let mut state_machine_name: Option<String> = None;
     let mut cur_anim: Option<usize> = None;
     let mut cur_obj: Option<usize> = None;
     let mut cur_prop: Option<usize> = None;
@@ -800,6 +813,46 @@ where
             KEYFRAME_CALLBACK_TYPE_KEY => {
                 // Callbacks (cues) are never fired during scrub evaluation.
             }
+            KEYFRAME_HAPTIC_TYPE_KEY => {
+                let (Some(a_idx), Some(o_idx), Some(p_idx)) = (cur_anim, cur_obj, cur_prop) else {
+                    continue;
+                };
+                let Some(prop) = timelines
+                    .get_mut(a_idx)
+                    .and_then(|a| a.keyed_objects.get_mut(o_idx))
+                    .and_then(|o| o.properties.get_mut(p_idx))
+                else {
+                    continue;
+                };
+                let mut frame = 0_u32;
+                let mut duration_ms = 30_u32;
+                let mut intensity = 0.5_f32;
+                for c in constants {
+                    match (c.property, &c.value) {
+                        (KEYFRAME_FRAME_PROPERTY_KEY, EngineValue::Unsigned(u)) => frame = *u,
+                        (KEYFRAME_HAPTIC_DURATION_MS_PROPERTY_KEY, EngineValue::Unsigned(u)) => duration_ms = *u,
+                        (KEYFRAME_HAPTIC_INTENSITY_PROPERTY_KEY, EngineValue::Number(n)) => intensity = *n,
+                        _ => {}
+                    }
+                }
+                prop.frames.push(ParsedKeyFrame {
+                    kind: KEYFRAME_HAPTIC_TYPE_KEY,
+                    frame,
+                    interp: KeyInterp::Hold,
+                    value: KeyValue::Haptic { duration_ms, intensity },
+                });
+            }
+            STATE_MACHINE_TYPE_KEY => {
+                for c in constants {
+                    if c.property == ANIMATION_NAME_PROPERTY_KEY
+                        && let EngineValue::Text(s) = c.value
+                        && let Some(txt) = t.string(s)
+                        && !txt.is_empty()
+                    {
+                        state_machine_name = Some(txt.to_owned());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -812,7 +865,11 @@ where
         }
     }
 
-    ParsedPartStream { interpolators, timelines }
+    ParsedPartStream {
+        interpolators,
+        timelines,
+        state_machine_name,
+    }
 }
 
 fn parse_motion_row(t: &Tables, motion_id: MotionId) -> Option<ParsedPartStream> {
@@ -932,6 +989,9 @@ fn evaluate_property(
     eval_secs: f32,
     interpolators: &BTreeMap<u32, CubicCurve>,
 ) -> Option<CommandValue> {
+    if prop.is_haptic() {
+        return None;
+    }
     let first = prop.frames.first()?;
     let last = prop.frames.last()?;
     if fps == 0 || prop.frames.len() == 1 {
@@ -1068,6 +1128,16 @@ fn block_name_from_timeline(name: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn resolved_block_name(timeline_name: &str, is_aux: bool, sm_name: Option<&str>) -> Option<String> {
+    block_name_from_timeline(timeline_name).or_else(|| {
+        (!is_aux && timeline_name.starts_with("motion"))
+            .then_some(sm_name)
+            .flatten()
+            .filter(|n| !n.is_empty() && *n != "machine" && !n.starts_with("animator.") && !n.ends_with("::animator"))
+            .map(str::to_owned)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1207,7 +1277,7 @@ fn collect_matched_timelines(
                 if is_aux && !query.include_auxiliary && query.source != Some(source) {
                     continue;
                 }
-                let block_name = block_name_from_timeline(&parsed.name);
+                let block_name = resolved_block_name(&parsed.name, is_aux, stream.state_machine_name.as_deref());
                 if !matches_name_and_heading(&parsed.name, block_name.as_deref(), query.name, query.heading) {
                     continue;
                 }
@@ -1352,7 +1422,7 @@ fn collect_matched_timelines(
                 if is_aux && !query.include_auxiliary && query.source != Some(source) {
                     continue;
                 }
-                let block_name = block_name_from_timeline(&parsed.name);
+                let block_name = resolved_block_name(&parsed.name, is_aux, stream.state_machine_name.as_deref());
                 if !matches_name_and_heading(&parsed.name, block_name.as_deref(), query.name, query.heading) {
                     continue;
                 }
@@ -1464,7 +1534,7 @@ fn collect_matched_timelines(
                 if is_aux && !query.include_auxiliary && query.source != Some(source) {
                     continue;
                 }
-                let block_name = block_name_from_timeline(&parsed.name);
+                let block_name = resolved_block_name(&parsed.name, is_aux, stream.state_machine_name.as_deref());
                 if !matches_name_and_heading(&parsed.name, block_name.as_deref(), query.name, query.heading) {
                     continue;
                 }
@@ -1623,10 +1693,11 @@ pub(crate) fn evaluate_and_resume_peer_scrub(
                 {
                     continue;
                 }
-                if parsed.is_auxiliary() && !query.include_auxiliary && query.source != Some(source) {
+                let is_aux = parsed.is_auxiliary();
+                if is_aux && !query.include_auxiliary && query.source != Some(source) {
                     continue;
                 }
-                let block_name = block_name_from_timeline(&parsed.name);
+                let block_name = resolved_block_name(&parsed.name, is_aux, stream.state_machine_name.as_deref());
                 if !matches_name_and_heading(&parsed.name, block_name.as_deref(), query.name, query.heading) {
                     continue;
                 }
@@ -1872,6 +1943,23 @@ fn emit_linear_animation_parts(
                     property: KEYFRAME_FRAME_PROPERTY_KEY,
                     value: CommandValue::Unsigned(kf.frame),
                 });
+                if kf.kind == KEYFRAME_HAPTIC_TYPE_KEY {
+                    if let KeyValue::Haptic { duration_ms, intensity } = &kf.value {
+                        sets.push(Write::SetId {
+                            at: at.to_vec(),
+                            id: kf_id,
+                            property: KEYFRAME_HAPTIC_DURATION_MS_PROPERTY_KEY,
+                            value: CommandValue::Unsigned(*duration_ms),
+                        });
+                        sets.push(Write::SetId {
+                            at: at.to_vec(),
+                            id: kf_id,
+                            property: KEYFRAME_HAPTIC_INTENSITY_PROPERTY_KEY,
+                            value: CommandValue::Number(*intensity),
+                        });
+                    }
+                    continue;
+                }
                 let (interp_code, interp_ref) = match kf.interp {
                     KeyInterp::Hold => (0_u32, None),
                     KeyInterp::Linear => (1_u32, None),
@@ -2370,8 +2458,10 @@ pub(crate) fn seek_keyframes(
         return Err(ScrubError::NoMatchingTimeline);
     }
 
-    // Verify at least one matched timeline has live command-built targets.
+    // Verify at least one matched timeline has live command-built targets
+    // (including haptic-only timelines whose bound player owner target is live).
     let mut set_writes: Vec<Write> = Vec::new();
+    let mut has_live_target = false;
     let mut eval_times: Vec<(f32, bool)> = Vec::with_capacity(matched.len());
     for item in &matched {
         let (local_t, reverse_half) = item.parsed.local_time_and_direction_at(time_secs);
@@ -2383,7 +2473,14 @@ pub(crate) fn seek_keyframes(
             }
             let Some(engine_id) = slot_info.engine_id else { continue };
             for kp in &ko.properties {
+                if kp.is_haptic() {
+                    if !kp.frames.is_empty() {
+                        has_live_target = true;
+                    }
+                    continue;
+                }
                 if let Some(val) = evaluate_property(kp, item.parsed.fps, local_t, &item.interpolators) {
+                    has_live_target = true;
                     set_writes.push(Write::SetId {
                         at: item.engine_path.clone(),
                         id: engine_id,
@@ -2394,7 +2491,7 @@ pub(crate) fn seek_keyframes(
             }
         }
     }
-    if set_writes.is_empty() {
+    if !has_live_target {
         return Err(ScrubError::NoLiveTargets);
     }
 
@@ -3765,5 +3862,102 @@ component Home
             creates2, 0,
             "second seek at same frame should hit scrub_defs cache for both nested copies with zero new Creates"
         );
+    }
+
+    #[test]
+    fn scrub_resolves_authored_block_name_opens_haptic_only_and_resumes_mixed_from_nonzero_seek() {
+        let src = r##"
+routes nav
+  home "/"
+
+event client opened()
+
+keyframes coin_drop
+  haptic
+    0ms duration=20ms intensity=0.7
+    300ms duration=30ms intensity=0.9
+
+keyframes shimmer
+  0ms opacity=0
+  600ms opacity=1
+  haptic
+    100ms duration=25ms intensity=0.6
+    400ms duration=40ms intensity=0.85
+
+component App
+  on opened
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column id="home_col" width="100%" height="100%"
+      box id="coin" width=60 height=60 animation="coin_drop"
+      box id="card" width=80 height=80 opacity=1 animation="shimmer"
+"##;
+        let built = build_empty(src, "opened");
+        let (mut session, home) = start_session(&built, "opened");
+        drain_round(&mut session, home);
+
+        // 1. Authored block name `"coin_drop"` resolves onto compiled `motion0`,
+        //    opens a haptic-only timeline without `ScrubError::NoLiveTargets`,
+        //    and holds silently while paused (no `Write::Play`).
+        let q_coin = TimelineQuery::new().name("coin_drop");
+        let paused_writes = session
+            .seek_keyframes(home, &q_coin, 0.15, true)
+            .expect("haptic-only coin_drop seek must succeed by authored block name");
+        assert!(
+            !paused_writes.iter().any(|w| matches!(w, Write::Play { .. })),
+            "paused seek on haptic-only timeline must hold silently without Write::Play: {paused_writes:?}"
+        );
+
+        // 2. Resuming mixed visual+haptic `"shimmer"` from nonzero `t = 0.2s`
+        //    reconstructs `KeyFrameHaptic` (60010) with durationMs (60055) and intensity (60056)
+        //    for the remaining pulse at 400ms and plays it.
+        let q_shimmer = TimelineQuery::new().name("shimmer");
+        let resume_writes = session
+            .seek_keyframes(home, &q_shimmer, 0.2, false)
+            .expect("nonzero seek resume on mixed shimmer timeline must succeed");
+        let has_play = resume_writes.iter().any(|w| matches!(w, Write::Play { .. }));
+        assert!(has_play, "expected Write::Play on nonzero seek resume: {resume_writes:?}");
+        let haptic_kf_ids: Vec<u64> = resume_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, kind, .. } if *kind == primer_plan::KEYFRAME_HAPTIC_TYPE_KEY => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            haptic_kf_ids.len(),
+            2,
+            "nonzero seek resume must emit both KeyFrameHaptic (60010) records: {resume_writes:?}"
+        );
+        let second_kf_id = haptic_kf_ids[1];
+        let has_dur = resume_writes.iter().any(|w| {
+            matches!(
+                w,
+                Write::SetId { id, property, value: CommandValue::Unsigned(40), .. }
+                    if *id == second_kf_id && *property == primer_plan::KEYFRAME_HAPTIC_DURATION_MS_KEY
+            )
+        });
+        let has_int = resume_writes.iter().any(|w| {
+            matches!(
+                w,
+                Write::SetId { id, property, value: CommandValue::Number(v), .. }
+                    if *id == second_kf_id
+                        && *property == primer_plan::KEYFRAME_HAPTIC_INTENSITY_KEY
+                        && (*v - 0.85).abs() < 1e-4
+            )
+        });
+        assert!(has_dur, "resumed KeyFrameHaptic missing durationMs=40: {resume_writes:?}");
+        assert!(has_int, "resumed KeyFrameHaptic missing intensity=0.85: {resume_writes:?}");
     }
 }

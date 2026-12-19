@@ -3,7 +3,7 @@
 main.test.pr:14:9 syntax.expected
   14 |   expect(route).toBe(offer)
      |         ^
-  expected `route`, `held`, `ended`, `state`, `saved`, `text`, `has`, `missing`, `sent`, `not sent`, `called` or `not called`, found `(`
+  expected `route`, `held`, `ended`, `state`, `saved`, `text`, `has`, `missing`, `sent`, `not sent`, `called`, `not called`, `haptic` or `not haptic`, found `(`
   fix: Write what the form takes at this place.
 
 syntax.expected: Each form takes its words, names, values and marks in one order, and where it takes one, that comes next: `state count = 1`, `use Plan from "plans"`, `nav = back(nav)`.

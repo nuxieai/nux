@@ -706,6 +706,14 @@ fn expected_text(plan: &Plan, act: Option<&Act>) -> String {
             }
         }
         Some(Act::ExpectNotCalled { ext, .. }) => format!("no call of `{}`", extern_name(plan, *ext)),
+        Some(Act::ExpectHaptic { preset, intensity }) => match intensity {
+            Some(level) => format!("one `{preset}` haptic with intensity={level}"),
+            None => format!("one `{preset}` haptic"),
+        },
+        Some(Act::ExpectNotHaptic { preset: Some(preset) }) => {
+            format!("no `{preset}` haptic")
+        }
+        Some(Act::ExpectNotHaptic { preset: None }) => "no haptic".to_owned(),
         Some(Act::Reply { ext, .. } | Act::Fail { ext, .. }) => {
             format!("a send of `{}` out, to answer", extern_name(plan, *ext))
         }
@@ -775,6 +783,14 @@ enum Since {
 enum MadeKey {
     Send((Option<String>, Place, String)),
     Call((Option<String>, Place, String)),
+    HapticAny,
+    HapticPreset(String),
+}
+
+#[derive(Clone, Debug)]
+struct HapticMade {
+    preset: String,
+    intensity: f32,
 }
 
 #[derive(Default)]
@@ -794,6 +810,20 @@ impl Looked {
             None => self.from.push((made, next, at)),
         }
         looked
+    }
+
+    fn peek(&self, made: &MadeKey) -> (usize, Since) {
+        self.from
+            .iter()
+            .find(|(named, ..)| named == made)
+            .map_or((0, Since::Start), |(_, from, since)| (*from, since.clone()))
+    }
+
+    fn advance(&mut self, made: MadeKey, next: usize, at: Since) {
+        match self.from.iter_mut().find(|(named, ..)| *named == made) {
+            Some(kept) => *kept = (made, next, at),
+            None => self.from.push((made, next, at)),
+        }
     }
 }
 
@@ -883,6 +913,7 @@ struct StandaloneSession<'a> {
     not_begun: Vec<(Trigger, Side, Declined)>,
     sends_made: Vec<Sent>,
     calls_made: Vec<(usize, ExternId, Vec<Value>)>,
+    haptics_made: Vec<HapticMade>,
     asks: Vec<(nux_machine::CallId, ExternId)>,
     step_seq: usize,
     last_step_declined: Option<Vec<String>>,
@@ -922,6 +953,7 @@ impl<'a> StandaloneSession<'a> {
             not_begun: Vec::new(),
             sends_made: Vec::new(),
             calls_made: Vec::new(),
+            haptics_made: Vec::new(),
             asks: Vec::new(),
             step_seq: 0,
             last_step_declined: None,
@@ -1057,6 +1089,12 @@ impl<'a> StandaloneSession<'a> {
                     self.asks.push((*id, *ext));
                 }
             }
+            if let Effect::Haptic { preset, intensity } = effect {
+                self.haptics_made.push(HapticMade {
+                    preset: preset.as_str().to_owned(),
+                    intensity: *intensity,
+                });
+            }
         }
         if let Some(copy) = self.device.alive.copy.as_ref() {
             for sent in copy.sends() {
@@ -1118,6 +1156,39 @@ impl<'a> StandaloneSession<'a> {
         Ok(result.effects)
     }
 
+    fn apply_device_answer(&mut self, row: HostRow, value: &Value) -> bool {
+        let HostRow::Resource(res_id) = row else {
+            return false;
+        };
+        if Some(res_id) != self.connection {
+            return false;
+        }
+        let t = self.plan.tables();
+        if let Some(resource) = t.resources.get(res_id.index())
+            && let Some(TypeKind::Shape { fields, .. }) = t.type_kind(resource.ty)
+            && let Value::Record(vals) = value
+        {
+            for (field_id, val) in fields.iter().zip(vals.iter()) {
+                let Some(field) = t.fields.get(field_id.index()) else {
+                    continue;
+                };
+                match (t.string(field.name), val) {
+                    (Some(device_resource::PLATFORM), Value::Text(s)) if !s.is_empty() => {
+                        self.environment.platform = s.to_string();
+                    }
+                    (Some(device_resource::SUPPORTS_HAPTICS), Value::Bool(b)) => {
+                        self.environment.supports_haptics = *b;
+                    }
+                    _ => {}
+                }
+            }
+            if !self.device.running() {
+                self.device.alive.view.environment = self.environment.clone();
+            }
+        }
+        true
+    }
+
     fn update_device_resource(&mut self) -> Result<(), Vec<String>> {
         let Some(row) = self.connection else {
             return Ok(());
@@ -1130,6 +1201,7 @@ impl<'a> StandaloneSession<'a> {
             online: self.online,
             reduce_motion: self.environment.reduce_motion,
             platform: self.environment.platform.clone(),
+            supports_haptics: self.environment.supports_haptics,
         };
         let Some(value) = device_resource::value(t, resource.ty, says) else {
             return Ok(());
@@ -2651,6 +2723,105 @@ fn check_sent(
     Some(lines)
 }
 
+const HAPTIC_INTENSITY_EPSILON: f64 = 1e-4;
+
+fn check_haptic(
+    session: &StandaloneSession<'_>,
+    looked: &mut Looked,
+    preset: Option<&str>,
+    want_intensity: Option<f64>,
+    expect_present: bool,
+    at: Since,
+) -> Option<Vec<String>> {
+    let all = &session.haptics_made;
+    let next = all.len();
+    let (any_from, any_since) = looked.peek(&MadeKey::HapticAny);
+
+    let (made, since): (Vec<&HapticMade>, Since) = if let Some(want_preset) = preset {
+        let key = MadeKey::HapticPreset(want_preset.to_owned());
+        let (preset_from, preset_since) = looked.peek(&key);
+        let (from, since) = if preset_from > any_from || (preset_from == any_from && matches!(any_since, Since::Start)) {
+            (preset_from, preset_since)
+        } else {
+            (any_from, any_since)
+        };
+        looked.advance(key, next, at);
+        let matched = all
+            .iter()
+            .skip(from)
+            .filter(|h| h.preset == want_preset)
+            .collect();
+        (matched, since)
+    } else {
+        let mut matched: Vec<&HapticMade> = Vec::new();
+        let mut earliest_match_idx: Option<usize> = None;
+        for (idx, h) in all.iter().enumerate() {
+            let (p_from, _) = looked.peek(&MadeKey::HapticPreset(h.preset.clone()));
+            if idx >= any_from.max(p_from) {
+                if earliest_match_idx.is_none() {
+                    earliest_match_idx = Some(idx);
+                }
+                matched.push(h);
+            }
+        }
+        let since = match earliest_match_idx {
+            Some(first_idx) => looked
+                .from
+                .iter()
+                .filter(|(k, idx, _)| matches!(k, MadeKey::HapticAny | MadeKey::HapticPreset(_)) && *idx <= first_idx)
+                .fold((any_from, any_since), |(best_idx, best_since), (_, idx, since)| {
+                    if *idx >= best_idx { (*idx, since.clone()) } else { (best_idx, best_since) }
+                })
+                .1,
+            None => looked
+                .from
+                .iter()
+                .filter(|(k, _, _)| matches!(k, MadeKey::HapticAny | MadeKey::HapticPreset(_)))
+                .fold((any_from, any_since), |(best_idx, best_since), (_, idx, since)| {
+                    if *idx >= best_idx { (*idx, since.clone()) } else { (best_idx, best_since) }
+                })
+                .1,
+        };
+        looked.advance(MadeKey::HapticAny, next, at);
+        (matched, since)
+    };
+
+    let holds = if expect_present {
+        match made.as_slice() {
+            [one] => match want_intensity {
+                Some(want) => (f64::from(one.intensity) - want).abs() <= HAPTIC_INTENSITY_EPSILON,
+                None => true,
+            },
+            _ => false,
+        }
+    } else {
+        made.is_empty()
+    };
+    if holds {
+        return None;
+    }
+    if made.is_empty() && !session.started() {
+        return Some(session.no_experience_lines());
+    }
+    let since_text = match since {
+        Since::Start => "in this test".to_owned(),
+        Since::Line { file, line } => format!("since {file}:{line}"),
+    };
+    let head = match (preset, made.len()) {
+        (Some(name), 0) => format!("no `{name}` haptic {since_text}"),
+        (Some(name), 1) => format!("1 `{name}` haptic {since_text}:"),
+        (Some(name), count) => format!("{count} `{name}` haptics {since_text}:"),
+        (None, 0) => format!("no haptic {since_text}"),
+        (None, 1) => format!("1 haptic {since_text}:"),
+        (None, count) => format!("{count} haptics {since_text}:"),
+    };
+    let mut lines = vec![head];
+    for h in made {
+        lines.push(format!("haptic \"{}\" intensity={}", h.preset, h.intensity));
+    }
+    Some(lines)
+}
+
 fn check_called(
     session: &StandaloneSession<'_>,
     looked: &mut Looked,
@@ -2862,6 +3033,9 @@ fn run_one(
     ];
     initial_items.extend(times.initial_items());
     for answered in &test.answers {
+        if session.apply_device_answer(answered.row, &answered.value) {
+            continue;
+        }
         if let Some(item) = known_item_for(answered.row, &answered.value, Moment(0)) {
             initial_items.push(item);
         }
@@ -3012,13 +3186,15 @@ fn run_one(
             }
         }
 
-        // Send/call expectations.
+        // Send/call/haptic expectations.
         if matches!(
             act,
             Act::ExpectSent { .. }
                 | Act::ExpectNotSent { .. }
                 | Act::ExpectCalled { .. }
                 | Act::ExpectNotCalled { .. }
+                | Act::ExpectHaptic { .. }
+                | Act::ExpectNotHaptic { .. }
         ) {
             let at = Since::Line {
                 file: test.file.clone(),
@@ -3036,6 +3212,19 @@ fn run_one(
                 }
                 Act::ExpectNotCalled { ext, shapes } => {
                     check_called(&session, &mut looked, *ext, None, shapes, at)
+                }
+                Act::ExpectHaptic { preset, intensity } => {
+                    check_haptic(
+                        &session,
+                        &mut looked,
+                        Some(preset.as_str()),
+                        intensity.map(f64::from),
+                        true,
+                        at,
+                    )
+                }
+                Act::ExpectNotHaptic { preset } => {
+                    check_haptic(&session, &mut looked, preset.as_deref(), None, false, at)
                 }
                 _ => None,
             };
@@ -3114,7 +3303,9 @@ fn run_one(
         session.last_step_declined = None;
         let step_result: Result<(), Vec<String>> = match act {
             Act::Given { row, value } => {
-                if let Some(item) = known_item_for(*row, value, session.clock) {
+                if session.apply_device_answer(*row, value) {
+                    session.update_device_resource()
+                } else if let Some(item) = known_item_for(*row, value, session.clock) {
                     session.learn_items(vec![item], true)
                 } else {
                     Ok(())
@@ -3408,6 +3599,8 @@ fn run_one(
             | Act::ExpectNotSent { .. }
             | Act::ExpectCalled { .. }
             | Act::ExpectNotCalled { .. }
+            | Act::ExpectHaptic { .. }
+            | Act::ExpectNotHaptic { .. }
             | Act::ExpectConstant { .. }
             | Act::ExpectConstantRead { .. }
             | Act::ExpectHeld(Place::Server)
@@ -3457,6 +3650,142 @@ fn run_one(
         failure: None,
         needs_screen,
         properties,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+    use primer_compile::Header;
+    use primer_folder::{Compiled, Folder, compile};
+
+    use crate::test_folder;
+
+    fn run_tests(files: &[(&str, &str)]) -> Vec<primer_folder::Tested> {
+        let header = Header {
+            app: "app",
+            experience: "haptics-test",
+            version: 1,
+        };
+        let built = match compile(&Folder {
+            root: "main",
+            header,
+            files,
+            assets: &[],
+            drawings: &[],
+        }) {
+            Compiled::Built(b) => b,
+            Compiled::Refused(r) => panic!("compile refused:\n{}", r.text(files)),
+        };
+        test_folder(&built, files, "haptics-test")
+    }
+
+    #[test]
+    fn expect_haptic_and_device_supports_haptics_and_offline_online_parity() {
+        let main_pr = r#"
+use device from "nux/app"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state supported = false
+  on opened
+    start
+  action start
+    supported = device.supportsHaptics
+    if device.supportsHaptics
+      haptic "selection"
+    nav = push(nav, path("home"))
+  action confirm
+    haptic "light"
+    haptic "success" intensity=0.75
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(confirm=confirm, close=close)
+
+component Home
+  props
+    confirm: action
+    close: action
+  action local_bump
+    haptic "rigid" intensity=0.4
+  view
+    column
+      button id="confirm_btn" press=confirm
+        text "Confirm"
+      button id="local_btn" press=local_bump
+        text "Bump"
+      button id="close_btn" press=close
+        text "Close"
+"#;
+        let test_pr = r#"
+test "device supports haptics true and root + child + offline/online parity"
+  given device.supportsHaptics = true
+  event opened
+  expect haptic "selection"
+  expect state supported == true
+  expect not haptic
+  tap "confirm_btn"
+  expect haptic "light"
+  expect haptic "success" intensity=0.75005
+  expect not haptic
+  offline
+  tap "local_btn"
+  expect haptic "rigid" intensity=0.4
+  expect not haptic "error"
+  online
+  tap "close_btn"
+  expect ended
+
+test "device supports haptics false skips startup haptic"
+  given device.supportsHaptics = false
+  event opened
+  expect state supported == false
+  expect not haptic
+
+test "intensity mismatch fails cleanly"
+  given device.supportsHaptics = true
+  event opened
+  expect haptic "selection"
+  tap "confirm_btn"
+  expect haptic "success" intensity=0.5
+"#;
+        let results = run_tests(&[("main.pr", main_pr), ("main.test.pr", test_pr)]);
+        assert_eq!(results.len(), 3);
+        assert!(results[0].failure.is_none(), "test 0 failed: {:?}", results[0].failure);
+        assert!(results[1].failure.is_none(), "test 1 failed: {:?}", results[1].failure);
+        assert!(
+            results[2].failure.is_some(),
+            "test 2 expected intensity mismatch failure"
+        );
+    }
+
+    #[test]
+    fn haptic_only_starting_action_starts_emits_and_finishes() {
+        let main_pr = r#"
+event client ping()
+
+component App
+  on ping
+    buzz_once
+  action buzz_once
+    haptic "selection"
+"#;
+        let test_pr = r#"
+test "haptic-only starting action finishes cleanly"
+  event ping
+  expect haptic "selection"
+  expect ended
+"#;
+        let results = run_tests(&[("main.pr", main_pr), ("main.test.pr", test_pr)]);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].failure.is_none(), "haptic-only test failed: {:?}", results[0].failure);
     }
 }
 

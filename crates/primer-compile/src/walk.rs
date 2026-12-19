@@ -378,6 +378,26 @@ fn walk_keyframes<'a>(keyframes: &'a Keyframes, items: &mut Vec<WalkItem<'a>>) {
             push_frame(Some(heading), frame, idx, items);
         }
     }
+    for track in &keyframes.haptics {
+        for pulse in &track.pulses {
+            push_haptic_pulse(pulse, idx, items);
+        }
+    }
+}
+
+fn push_haptic_pulse<'a>(pulse: &'a Frame, parent: usize, items: &mut Vec<WalkItem<'a>>) {
+    let head_hash = hash_haptic_pulse_head(pulse);
+    let subtree_hash = hash_leaf_subtree(0x25, head_hash);
+    items.push(WalkItem {
+        kind: WalkKind::Frame,
+        name: "#haptic",
+        id: None,
+        span: pulse.span,
+        tag: pulse.head,
+        parent: Some(parent),
+        head_hash,
+        subtree_hash,
+    });
 }
 
 fn push_frame<'a>(heading: Option<&'a Heading>, frame: &'a Frame, parent: usize, items: &mut Vec<WalkItem<'a>>) {
@@ -640,6 +660,15 @@ fn hash_keyframes_subtree(head_hash: u64, keyframes: &Keyframes) -> u64 {
             hash_frame_body(&mut h, frame);
         }
     }
+    h.usize(keyframes.haptics.len());
+    for track in &keyframes.haptics {
+        h.tag(0x25);
+        hash_attributes(&mut h, &track.attributes);
+        h.usize(track.pulses.len());
+        for pulse in &track.pulses {
+            hash_frame_body(&mut h, pulse);
+        }
+    }
     h.finish()
 }
 
@@ -690,6 +719,16 @@ fn hash_frame_head(heading: Option<&Heading>, frame: &Frame) -> u64 {
         None => h.bool(false),
     }
     hash_frame_body(&mut h, frame);
+    h.finish()
+}
+
+fn hash_haptic_pulse_head(pulse: &Frame) -> u64 {
+    let mut h = Fnv64::new();
+    h.tag(kind_tag(WalkKind::Frame));
+    // Tag 2 distinguishes bare `haptic` track pulses from both plain frames (0)
+    // and visual headings (1), including a visual heading named `"haptic"`.
+    h.tag(2);
+    hash_frame_body(&mut h, pulse);
     h.finish()
 }
 

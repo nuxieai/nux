@@ -251,6 +251,9 @@ pub struct World {
     /// The platform the device runs on (`"ios"`, `"android"`, `"web"`, or `""`):
     /// the environment's `platform`, as the host last handed it in.
     pub(crate) platform: String,
+    /// Whether the client hardware supports haptic playback: the environment's
+    /// `supports_haptics`, as the host last handed it in.
+    pub(crate) supports_haptics: bool,
     /// The person's clock, once the host has handed one in.
     pub(crate) clock: Option<Box<dyn Clock>>,
     /// What the host holds for the plan's reads in place of a server, for
@@ -272,6 +275,7 @@ impl Default for World {
             online: None,
             reduce_motion: false,
             platform: String::new(),
+            supports_haptics: false,
             clock: None,
             held: Held::default(),
             overrides: Vec::new(),
@@ -304,6 +308,12 @@ impl World {
     /// The same, with the platform name (`"ios"`, `"android"`, `"web"`).
     pub fn with_platform(mut self, platform: impl Into<String>) -> World {
         self.platform = platform.into();
+        self
+    }
+
+    /// The same, with hardware haptic support reported (`device.supportsHaptics`).
+    pub fn with_supports_haptics(mut self, supports_haptics: bool) -> World {
+        self.supports_haptics = supports_haptics;
         self
     }
 
@@ -467,7 +477,7 @@ impl World {
     /// `now`: none when the plan has no such resource or the host has not
     /// said the connection.
     pub fn device(&self, plan: &Plan, now: Moment) -> Option<KnownItem> {
-        self.device_with(plan, now, self.reduce_motion, self.platform.clone())
+        self.device_with(plan, now, self.reduce_motion, self.platform.clone(), self.supports_haptics)
     }
 
     pub(crate) fn device_with(
@@ -476,12 +486,22 @@ impl World {
         now: Moment,
         reduce_motion: bool,
         platform: String,
+        supports_haptics: bool,
     ) -> Option<KnownItem> {
         let t = plan.tables();
         let at = t.resources.iter().position(|row| t.string(row.name) == Some(DEVICE))?;
         let row = t.resources.get(at)?;
         let online = self.online?;
-        let value = device_resource::value(t, row.ty, DeviceSays { online, reduce_motion, platform })?;
+        let value = device_resource::value(
+            t,
+            row.ty,
+            DeviceSays {
+                online,
+                reduce_motion,
+                platform,
+                supports_haptics,
+            },
+        )?;
         Some(KnownItem::Resource {
             resource: ResourceId(u32::try_from(at).ok()?),
             state: ResourceState::Ready(value),
@@ -493,7 +513,16 @@ impl World {
     /// none until it has said the connection.
     fn said(&self, t: &Tables, ty: TypeId) -> Option<Value> {
         let online = self.online?;
-        device_resource::value(t, ty, DeviceSays { online, reduce_motion: self.reduce_motion, platform: self.platform.clone() })
+        device_resource::value(
+            t,
+            ty,
+            DeviceSays {
+                online,
+                reduce_motion: self.reduce_motion,
+                platform: self.platform.clone(),
+                supports_haptics: self.supports_haptics,
+            },
+        )
     }
 
     /// Host-supplied `resource client` items currently held in this world for

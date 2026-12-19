@@ -396,6 +396,17 @@ pub(super) fn apply(program: &Checked, instr: &Instr, hint: Option<&Ty>, stack: 
         // the router form.
         Instr::Go { .. } | Instr::Back | Instr::Dismiss => return Err(fault("an instruction of the old routes, never written since the router form")),
         Instr::Exit | Instr::ClearMutation(_) | Instr::Refresh(_) | Instr::Fire { .. } => None,
+        Instr::Haptic { has_intensity } => {
+            if *has_intensity {
+                let intensity = pop(stack, "Haptic intensity")?;
+                each_is(&[intensity], &[&Ty::Number], "Haptic intensity")?;
+            }
+            let preset = pop(stack, "Haptic preset")?;
+            if !matches!(preset, Ty::Text | Ty::Enum(_)) {
+                return Err(fault(format!("a haptic preset of type {preset:?}")));
+            }
+            None
+        }
         // A call's answer: a value of the send's answer type, a shape.
         Instr::Answer => {
             let ty = named(hint, "Answer")?;

@@ -249,6 +249,9 @@ pub struct Environment {
     /// The client platform (`"ios"`, `"android"`, or `"web"`), empty until
     /// the client says otherwise.
     pub platform: String,
+    /// Whether the client hardware supports haptic playback (`device.supportsHaptics`),
+    /// false until the client says otherwise.
+    pub supports_haptics: bool,
 }
 
 /// The body text size before a client says otherwise: the default body
@@ -271,6 +274,7 @@ impl Default for Environment {
             reduce_motion: false,
             locale: String::new(),
             platform: String::new(),
+            supports_haptics: false,
         }
     }
 }
@@ -3312,6 +3316,7 @@ pub(crate) struct Ran {
     pub node: Option<u32>,
     pub stores: Vec<(u16, Value)>,
     pub fires: Vec<(ObjectId, StrId)>,
+    pub haptics: Vec<(crate::effect::HapticPreset, f32)>,
 }
 
 /// A presented instance as a `scene` reads it: the route that presented
@@ -3597,6 +3602,7 @@ pub(crate) fn reach(
                     node: at,
                     stores,
                     fires: own.fires,
+                    haptics: own.haptics,
                 });
                 let Some((prop, arguments, _)) = own.call else {
                     return Ok(Reached { ran, root: None });

@@ -107,6 +107,29 @@ pub const TRIGGER: &str = "trigger";
 /// In an action: fires an `animator` trigger (`fire celebrate`).
 pub const FIRE: &str = "fire";
 
+/// In an action (`haptic "selection" [intensity=0.8]`), inside `keyframes`
+/// (`haptic` sensory track heading), and in tests (`expect haptic "..."`).
+pub const HAPTIC: &str = "haptic";
+
+/// Optional amplitude (`0..=1`) on `haptic` action statements, `keyframes`
+/// `haptic` pulse lines, and `expect haptic` test steps.
+pub const INTENSITY: &str = "intensity";
+
+/// The 11 built-in semantic haptic preset names supported in Phase 1.
+pub const HAPTIC_PRESETS: [&str; 11] = [
+    "selection",
+    "light",
+    "medium",
+    "heavy",
+    "soft",
+    "rigid",
+    "success",
+    "warning",
+    "error",
+    "nudge",
+    "buzz",
+];
+
 /// On a `to` line: fires the move when a named trigger fires (`on=celebrate`).
 pub const MOVE_ON: &str = "on";
 

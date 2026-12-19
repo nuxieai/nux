@@ -196,8 +196,9 @@ impl Emit<'_> {
             }
             // Every shape its fields reach is made: so is each field's type,
             // with no shape left to follow.
+            let declared_fields = self.shape_fields_for(at, &declared.fields);
             let mut fields: Vec<(&str, TypeId, Option<&str>)> = Vec::new();
-            for field in self.m().each(&declared.fields) {
+            for field in self.m().each(declared_fields) {
                 let ty = self.ty(&field.ty)?;
                 fields.push((field.name.text.as_str(), ty, field.label.as_deref()));
             }
@@ -326,8 +327,9 @@ impl Emit<'_> {
                 let Some(declared) = program.shapes.get(shape.0) else {
                     return Err(self.fault("a shape the program does not declare"));
                 };
+                let declared_fields = self.shape_fields_for(*shape, &declared.fields);
                 let mut fields = Vec::new();
-                for field in self.m().each(&declared.fields) {
+                for field in self.m().each(declared_fields) {
                     fields.push(self.empty_within(&field.ty, depth, size)?);
                 }
                 Value::Record(fields)

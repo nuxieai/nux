@@ -112,6 +112,8 @@ fn every_instruction() -> Vec<Instr> {
         Instr::Refresh(ReadId(41)),
         Instr::CallProp(42),
         Instr::Fire { object: ObjectId(43), trigger: StrId(44) },
+        Instr::Haptic { has_intensity: false },
+        Instr::Haptic { has_intensity: true },
         Instr::Now,
         Instr::Here,
         Instr::Clear,
@@ -1075,4 +1077,123 @@ fn a_header_is_written_field_by_field() {
     assert_eq!(bytes[PREFIX_LEN..PREFIX_LEN + 18], [2, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 1, 2]);
     assert_eq!(decode_plan(&bytes).map(|t| t.header), Ok(tables.header));
     let _: Result<Tables, BytesError> = decode_plan(&bytes);
+}
+
+#[test]
+fn stage_a_dual_read_and_fail_closed_v33_encoding() {
+    use primer_plan::{
+        EngineValue, KEYFRAME_HAPTIC_DURATION_MS_KEY, KEYFRAME_HAPTIC_INTENSITY_KEY,
+        KEYFRAME_HAPTIC_TYPE_KEY, LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY, MIN_READ_PLAN_FORMAT_VERSION,
+        MadeMotionPart, MadeObject, encode_for_version,
+    };
+
+    // 1. Non-haptic plan (including legacy 3-field Device) encodes to v33 and decodes back identically.
+    let mut legacy_dev = Builder::new("app", "legacy_dev", 1);
+    let ty_bool = legacy_dev.ty(TypeKind::Boolean);
+    let ty_text = legacy_dev.ty(TypeKind::Text);
+    let dev_ty_3 = legacy_dev.shape(&[
+        ("onLine", ty_bool),
+        ("prefersReducedMotion", ty_bool),
+        ("platform", ty_text),
+    ]);
+    let _dev = legacy_dev.resource("device", dev_ty_3, Place::Client, false);
+    let legacy_tables = legacy_dev.finish();
+    assert!(!legacy_tables.uses_haptics());
+    let v33_bytes = encode_for_version(&legacy_tables, MIN_READ_PLAN_FORMAT_VERSION).expect("v33 encode");
+    assert_eq!(u16::from_le_bytes([v33_bytes[4], v33_bytes[5]]), 33);
+    assert_eq!(decode_plan(&v33_bytes), Ok(legacy_tables));
+
+    // 2. Instr::Haptic fails closed on v33, round-trips on v34.
+    let mut b_act = Builder::new("app", "haptic_act", 1);
+    b_act.action("tap", &[], &[], |e| {
+        e.text("medium");
+        e.number(0.8);
+        e.haptic(true);
+    });
+    let t_act = b_act.finish();
+    assert!(t_act.uses_haptics());
+    assert_eq!(
+        encode_for_version(&t_act, 33),
+        Err(BytesError::RequiresNewerVersion { required: 34, target: 33 })
+    );
+    let b34 = encode_plan(&t_act).expect("v34 encode");
+    assert_eq!(decode_plan(&b34), Ok(t_act));
+
+    // 3. KeyFrameHaptic (60010) motion part fails closed on v33, round-trips on v34.
+    let mut b_kf = Builder::new("app", "haptic_kf", 1);
+    let comp = b_kf.component("C");
+    b_kf.motion(
+        comp,
+        None,
+        &[MadeMotionPart {
+            kind: KEYFRAME_HAPTIC_TYPE_KEY,
+            constants: &[
+                (KEYFRAME_HAPTIC_DURATION_MS_KEY, EngineValue::Unsigned(30)),
+                (KEYFRAME_HAPTIC_INTENSITY_KEY, EngineValue::Number(0.75)),
+            ],
+        }],
+        0,
+        &[],
+        &[],
+        false,
+    );
+    let t_kf = b_kf.finish();
+    assert!(t_kf.uses_haptics());
+    assert_eq!(
+        encode_for_version(&t_kf, 33),
+        Err(BytesError::RequiresNewerVersion { required: 34, target: 33 })
+    );
+    assert_eq!(decode_plan(&encode_plan(&t_kf).unwrap()), Ok(t_kf));
+
+    // 4. LayoutCssStyle.hapticPrepare (61114) constant fails closed on v33.
+    let mut b_prep = Builder::new("app", "haptic_prep", 1);
+    let c2 = b_prep.component("C");
+    let _el = b_prep.element(
+        c2,
+        ElementAt::Instance {
+            holder: ObjectId(0),
+            seat: primer_plan::Seat { after: None, order: 0 },
+        },
+        &[MadeObject {
+            kind: 61001,
+            parent: None,
+            constants: &[(LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY, EngineValue::Bool(true))],
+            object: None,
+        }],
+    );
+    let t_prep = b_prep.finish();
+    assert!(t_prep.uses_haptics());
+    assert_eq!(
+        encode_for_version(&t_prep, 33),
+        Err(BytesError::RequiresNewerVersion { required: 34, target: 33 })
+    );
+
+    // 5. 4-field Device resource exposing supportsHaptics fails closed on v33.
+    let mut b_dev4 = Builder::new("app", "haptic_dev4", 1);
+    let b_bool = b_dev4.ty(TypeKind::Boolean);
+    let b_text = b_dev4.ty(TypeKind::Text);
+    let dev_ty_4 = b_dev4.shape(&[
+        ("onLine", b_bool),
+        ("prefersReducedMotion", b_bool),
+        ("platform", b_text),
+        ("supportsHaptics", b_bool),
+    ]);
+    let _dev4 = b_dev4.resource("device", dev_ty_4, Place::Client, false);
+    let t_dev4 = b_dev4.finish();
+    assert!(t_dev4.uses_haptics());
+    assert_eq!(
+        encode_for_version(&t_dev4, 33),
+        Err(BytesError::RequiresNewerVersion { required: 34, target: 33 })
+    );
+    assert_eq!(decode_plan(&encode_plan(&t_dev4).unwrap()), Ok(t_dev4));
+
+    // 6. Out-of-window versions fail with UnknownVersion.
+    assert_eq!(
+        encode_for_version(&smallest(), 32),
+        Err(BytesError::UnknownVersion { found: 32, known: 34 })
+    );
+    assert_eq!(
+        encode_for_version(&smallest(), 35),
+        Err(BytesError::UnknownVersion { found: 35, known: 34 })
+    );
 }

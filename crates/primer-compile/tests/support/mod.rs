@@ -778,7 +778,10 @@ impl Walk<'_> {
                     }
                 }
             }
-            TestDoes::ExpectNotSent(_) | TestDoes::ExpectNotCalled(_) => {}
+            TestDoes::ExpectNotSent(_)
+            | TestDoes::ExpectNotCalled(_)
+            | TestDoes::ExpectHaptic { .. }
+            | TestDoes::ExpectNotHaptic(_) => {}
             TestDoes::ExpectCalled { ext, fields } => {
                 let declared = self.program.externs.get(ext.0).map_or(0, |declared| declared.parameters.len());
                 for field in fields {
@@ -1200,6 +1203,12 @@ impl Walk<'_> {
                 Step::Request { span: _, request } => self.request(at, request),
                 Step::SendInto { span: _, mutation: _, ext: _, arguments } => self.arguments(at, arguments),
                 Step::Clear { span: _, mutation: _ } | Step::Refresh { span: _, read: _ } | Step::Fire { span: _, trigger: _ } => {}
+                Step::Haptic { span: _, preset, intensity } => {
+                    self.expr(at, preset);
+                    if let Some(intensity) = intensity {
+                        self.expr(at, intensity);
+                    }
+                }
                 Step::Let { span: _, local: _, value, ty } => {
                     self.core(at, ty);
                     self.expr(at, value);
@@ -1700,6 +1709,10 @@ impl Shower<'_> {
                 Step::Clear { mutation, .. } => lines.push(format!("{indent}mutation:{} = none", self.component.mutations[*mutation].name.text)),
                 Step::Refresh { read, .. } => lines.push(format!("{indent}refresh read:{}", self.component.reads[*read].name.text)),
                 Step::Fire { trigger, .. } => lines.push(format!("{indent}fire {trigger}")),
+                Step::Haptic { preset, intensity, .. } => match intensity {
+                    Some(intensity) => lines.push(format!("{indent}haptic {} intensity={}", self.expr(preset), self.expr(intensity))),
+                    None => lines.push(format!("{indent}haptic {}", self.expr(preset))),
+                },
                 Step::Let { local, value, .. } => lines.push(format!("{indent}let:{local} = {}", self.expr(value))),
                 Step::Send { send, arguments, .. } => {
                     let declared = &self.program.sends[send.0];

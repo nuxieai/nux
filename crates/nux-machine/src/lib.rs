@@ -57,7 +57,10 @@ mod view;
 pub use address::{matched, navigate, readable, takes};
 pub use begin::{Begun, Declined, Offered, Trigger, begin, begin_at_rest, begin_on_platform, entry_facts_change, is_native_platform, rested};
 pub use counts::{Counts, EntryCounts, Marks, noted, unstarted};
-pub use effect::{CallId, CommandValue, DropExit, Effect, Ending, Id, NoteId, NoteKind, ObjectRef, SentId, Write};
+pub use effect::{
+    CallId, CommandValue, DropExit, Effect, Ending, HapticPreset, Id, MAX_HAPTICS_PER_STEP, NoteId, NoteKind,
+    ObjectRef, SentId, Write,
+};
 pub use eval::{Request, Trip, TripKind, TripSentence};
 pub use event::{Event, EventKind, Failure, FailureCode, GivenValue, Heard, Instance, Key, Moment, ReadAnswer, Reply, Side, Step, WebReturnMode};
 pub use events::{

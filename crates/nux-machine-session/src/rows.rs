@@ -69,6 +69,11 @@ pub enum Row {
         query: String,
         persisted_state: Vec<Argument>,
     },
+    /// Ephemeral client haptic actuation (`Effect::Haptic`).
+    Haptic {
+        preset: String,
+        intensity: f32,
+    },
 }
 
 /// One node of a call's arguments. The nodes are in pre-order: each
@@ -326,6 +331,10 @@ fn row(plan: &Plan, effect: &Effect) -> Result<Row, Uncarried> {
                 persisted_state: saved(t, persisted_state).ok_or(Uncarried::Plan)?,
             }
         }
+        Effect::Haptic { preset, intensity } => Row::Haptic {
+            preset: preset.as_str().to_owned(),
+            intensity: *intensity,
+        },
         Effect::Scene { .. } => return Err(Uncarried::Plan),
     })
 }

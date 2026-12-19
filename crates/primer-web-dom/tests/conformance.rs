@@ -2337,3 +2337,264 @@ component Home
         }
     }
 }
+
+#[test]
+fn compiled_one_shot_animation_with_haptics_stays_dom_only_without_animator_island() {
+    let main_pr = r#"
+keyframes pop
+  0ms opacity=0
+  400ms opacity=1
+  haptic
+    100ms duration=30ms intensity=0.9
+    250ms duration=20ms
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action confirm
+    haptic "success" intensity=0.8
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(confirm=confirm)
+
+component Home
+  props
+    confirm: action
+  view
+    column
+      box id="hero" animation="pop 400ms"
+        text "Ready"
+      button id="cta" press=confirm
+        text "Confirm"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile DOM experience with haptics");
+    assert!(
+        !bundle.manifest.has_canvas_islands,
+        "compiled one-shot with haptics must stay DOM-only: {:?}",
+        bundle.manifest.wasm_island_nodes
+    );
+    assert!(!bundle.manifest.needs_wasm_islands);
+    assert!(bundle.manifest.wasm_island_nodes.is_empty());
+    assert!(
+        !bundle.module_js.contains("canvasIsland("),
+        "compiled one-shot must not emit a canvas/animator island:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("host.onHaptic?.({ kind: \"preset\", preset: _hp, intensity: Math.min(1, _hi) })")
+            && bundle.module_js.contains("Number.isFinite(_hi) && _hi > 0"),
+        "missing hydration-buffered action haptic emission with runtime preset/intensity guard:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("hapticTracks:"),
+        "missing DOM hapticTracks prop on animated element:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("atMs: 100, durationMs: 30, intensity: 0.9")
+            && bundle.module_js.contains("atMs: 250, durationMs: 20, intensity: 0.5"),
+        "missing expected pulse entries in hapticTracks:\n{}",
+        bundle.module_js
+    );
+}
+
+#[test]
+fn haptic_only_keyframes_block_emits_haptic_tracks_decoupled_from_css() {
+    let main_pr = r#"
+keyframes rumble
+  haptic
+    0ms duration=25ms
+    200ms duration=40ms intensity=0.75
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Home
+  props
+    close: action
+  view
+    column
+      box id="card" animation="rumble 240ms 100ms infinite alternate"
+        text "Buzz"
+      button press=close
+        text "Done"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile haptic-only keyframes DOM experience");
+    assert!(!bundle.manifest.has_canvas_islands);
+    assert!(bundle.manifest.wasm_island_nodes.is_empty());
+    assert!(
+        !bundle.styles_css.contains("@keyframes"),
+        "haptic-only keyframes block should emit zero CSS @keyframes:\n{}",
+        bundle.styles_css
+    );
+    assert!(
+        bundle.module_js.contains("hapticTracks:")
+            && bundle.module_js.contains("delayMs: 100")
+            && bundle.module_js.contains("loop: \"alternate\"")
+            && bundle.module_js.contains("atMs: 0, durationMs: 25, intensity: 0.5")
+            && bundle.module_js.contains("atMs: 200, durationMs: 40, intensity: 0.75"),
+        "haptic-only keyframes must still emit independent JS hapticTracks:\n{}",
+        bundle.module_js
+    );
+}
+
+#[test]
+fn haptic_conditional_animator_routes_to_animator_island_without_mount_tracks() {
+    let main_pr = r#"
+keyframes alert_pulse
+  haptic
+    0ms duration=30ms intensity=0.9
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state armed = false
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action arm
+    armed = true
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(armed=armed, arm=arm, close=close)
+
+component Home
+  props
+    armed: boolean
+    arm: action
+    close: action
+  animator
+    layer main
+      entry
+        to idle
+      state idle
+        to active when=armed
+      state active animation="alert_pulse"
+  view
+    column
+      button press=arm
+        text "Arm"
+      button press=close
+        text "Close"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile conditional animator with haptic state");
+    assert!(
+        bundle.manifest.has_canvas_islands
+            && bundle
+                .manifest
+                .wasm_island_nodes
+                .iter()
+                .any(|node| node.kind == "animator"),
+        "conditional when-gated haptic animator must route to animator WASM island: {:?}",
+        bundle.manifest.wasm_island_nodes
+    );
+    assert!(
+        !bundle.module_js.contains("hapticTracks:"),
+        "conditional animator must not emit mount-time DOM hapticTracks:\n{}",
+        bundle.module_js
+    );
+}
+
+#[test]
+fn haptic_single_state_unconditional_animator_respects_state_speed() {
+    let main_pr = r#"
+keyframes pulse
+  haptic
+    100ms duration=30ms intensity=0.8
+    200ms duration=20ms intensity=0.6
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Home
+  props
+    close: action
+  animator
+    layer main
+      entry
+        to fast
+      state fast animation="pulse" speed=2
+  view
+    column
+      box id="hero"
+        text "Fast"
+      button press=close
+        text "Close"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile 1-state unconditional animator with speed=2");
+    assert!(
+        !bundle.manifest.has_canvas_islands,
+        "1-state unconditional animator stays pure DOM: {:?}",
+        bundle.manifest.wasm_island_nodes
+    );
+    assert!(
+        bundle.module_js.contains("atMs: 50, durationMs: 30, intensity: 0.8")
+            && bundle.module_js.contains("atMs: 100, durationMs: 20, intensity: 0.6")
+            && bundle.module_js.contains("durationMs: 110"),
+        "1-state animator hapticTracks must divide pulse timing and duration by AnimationState.speed=2:\n{}",
+        bundle.module_js
+    );
+
+    // Zero-speed single-state animator freezes at start_frame: only pulses at 0ms emit, never 1e6-scaled.
+    let zero_speed_pr = main_pr
+        .replace("100ms duration=30ms intensity=0.8", "0ms duration=30ms intensity=0.8")
+        .replace("speed=2", "speed=0");
+    let zero_plan = compile_source(&[("main.pr", zero_speed_pr.as_str())], "main");
+    let zero_bundle = compile_plan(&zero_plan).expect("compile 1-state animator with speed=0");
+    assert!(
+        zero_bundle.module_js.contains("atMs: 0, durationMs: 30, intensity: 0.8")
+            && !zero_bundle.module_js.contains("durationMs: 20")
+            && zero_bundle.module_js.contains("durationMs: 0, loop: \"once\""),
+        "speed=0 animator must emit only start-frame pulses at 0ms without 1e6 scaling:\n{}",
+        zero_bundle.module_js
+    );
+}

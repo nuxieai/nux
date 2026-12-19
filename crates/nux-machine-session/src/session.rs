@@ -1905,7 +1905,13 @@ impl Session {
         view = stepped.view;
         if changed
             && rec.ended().is_none()
-            && let Some(item) = self.world.device_with(&self.plan, now, environment.reduce_motion, environment.platform.clone())
+            && let Some(item) = self.world.device_with(
+                &self.plan,
+                now,
+                environment.reduce_motion,
+                environment.platform.clone(),
+                environment.supports_haptics,
+            )
         {
             let mut told = self.world.answers(&self.plan, rec.known(), now);
             told.push(item);
@@ -9235,7 +9241,10 @@ impl Delivery<'_> {
         self.run(|s| {
             let reduce_motion = environment.reduce_motion;
             let platform = environment.platform.clone();
-            let changed = s.world.reduce_motion != reduce_motion || s.world.platform != platform;
+            let supports_haptics = environment.supports_haptics;
+            let changed = s.world.reduce_motion != reduce_motion
+                || s.world.platform != platform
+                || s.world.supports_haptics != supports_haptics;
             let now = s.standalone_now(Moment(now));
             s.preflight_standalone_environment(&environment, changed, now)?;
             if s.record_open() {
@@ -9245,10 +9254,11 @@ impl Delivery<'_> {
                 s.device.alive.view.environment = environment;
             }
             let prev_world = (s.standalone && s.has_server_externs() && changed)
-                .then(|| (s.world.reduce_motion, s.world.platform.clone()));
+                .then(|| (s.world.reduce_motion, s.world.platform.clone(), s.world.supports_haptics));
             let result = s.with_standalone_server_rollback(|s| {
                 s.world.reduce_motion = reduce_motion;
                 s.world.platform = platform;
+                s.world.supports_haptics = supports_haptics;
                 if changed
                     && let Some(item) = s.world.device(&s.plan, now)
                 {
@@ -9257,10 +9267,11 @@ impl Delivery<'_> {
                 Ok(())
             });
             if result == Err(Status::ServerUnavailable)
-                && let Some((prev_rm, prev_plat)) = prev_world
+                && let Some((prev_rm, prev_plat, prev_haptics)) = prev_world
             {
                 s.world.reduce_motion = prev_rm;
                 s.world.platform = prev_plat;
+                s.world.supports_haptics = prev_haptics;
             }
             result
         })
@@ -11114,7 +11125,12 @@ component Home
         let built = nux_client_host::device_resource::value(
             t,
             row.ty,
-            nux_client_host::device_resource::DeviceSays { online: true, reduce_motion: true, platform: "ios".into() },
+            nux_client_host::device_resource::DeviceSays {
+                online: true,
+                reduce_motion: true,
+                platform: "ios".into(),
+                supports_haptics: true,
+            },
         );
         assert_eq!(
             built,

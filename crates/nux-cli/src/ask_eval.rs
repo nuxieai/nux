@@ -18,10 +18,11 @@ use nux::engine::script::{ScriptAssetRef, ScriptInputValue};
 use nux::engine::shader::ShaderNodeRole;
 use nux::engine::shape::PaintKind;
 use nux::engine::{
-    EngineDriver, EngineDriverRound, EngineFile, EnginePlayer, EnginePlayerEvent,
-    EnginePointerEvent, EnginePressKind, EngineStepInput, EngineStepOutput, EngineWriter, HbFont,
-    Model3dId, NodeIdx, NodeKind, ObjectRef as EngineObjectRef, Scene, Scene3dAudioCommand,
-    Scene3dId, ScriptEventPayload, ScriptEventReport, ShaderId, ShapeId, TextId, VideoAssetEntry,
+    EngineDriver, EngineDriverRound, EngineFile, EngineHapticCommand, EngineHapticCommandKind,
+    EnginePlayer, EnginePlayerEvent, EnginePointerEvent, EnginePressKind, EngineStepInput,
+    EngineStepOutput, EngineWriter, HbFont, Model3dId, NodeIdx, NodeKind,
+    ObjectRef as EngineObjectRef, Scene, Scene3dAudioCommand, Scene3dId, ScriptEventPayload,
+    ScriptEventReport, ShaderId, ShapeId, TextId, VideoAssetEntry,
 };
 use nux_render_api::{
     Factory, RecordingFactory, ShaderUniformValue, UniformField, UniformFieldKind,
@@ -64,6 +65,7 @@ pub(crate) enum EvalReadKind {
     TextSize,
     PathLength,
     Inputs,
+    Haptics,
 }
 
 impl EvalReadKind {
@@ -73,6 +75,7 @@ impl EvalReadKind {
             Self::TextSize => "text.size",
             Self::PathLength => "path.length",
             Self::Inputs => "inputs",
+            Self::Haptics => "haptics",
         }
     }
 }
@@ -426,6 +429,11 @@ pub(crate) fn parse_eval_json(raw: &str) -> Result<EvalQuery, String> {
         .into_iter()
         .find_map(|k| obj.get(k).and_then(JsonValue::as_str).map(|v| (k, v.to_owned())));
 
+    let read_str = obj
+        .get("read")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "`--eval` JSON must include `\"read\"` (`bounds`, `text.size`, `path.length`, `inputs`, or `haptics`)".to_owned())?;
+
     let (key_used, target, targets, all_targets) = if let Some(multi) = multi_targets_val {
         if let Some(s) = multi.as_str() {
             if s.trim() == "*" {
@@ -465,6 +473,8 @@ pub(crate) fn parse_eval_json(raw: &str) -> Result<EvalQuery, String> {
         } else {
             (k, t, None, false)
         }
+    } else if read_str == "haptics" {
+        ("haptics", String::new(), None, false)
     } else {
         return Err(
             "`--eval` JSON must name a target (`id`, `target`, `scene3d`, `element`, `text`, `path`, `shader`, `model3d`, or `targets`)"
@@ -472,18 +482,15 @@ pub(crate) fn parse_eval_json(raw: &str) -> Result<EvalQuery, String> {
         );
     };
 
-    let read_str = obj
-        .get("read")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| "`--eval` JSON must include `\"read\"` (`bounds`, `text.size`, `path.length`, or `inputs`)".to_owned())?;
     let read = match (key_used, read_str) {
         (_, "bounds") => EvalReadKind::Bounds,
         (_, "text.size") | ("text", "size") => EvalReadKind::TextSize,
         (_, "path.length") | ("path", "length") => EvalReadKind::PathLength,
         (_, "inputs") => EvalReadKind::Inputs,
+        (_, "haptics") => EvalReadKind::Haptics,
         _ => {
             return Err(format!(
-                "unsupported `read` value `{read_str}` (expected `bounds`, `text.size`, `path.length`, or `inputs`)"
+                "unsupported `read` value `{read_str}` (expected `bounds`, `text.size`, `path.length`, `inputs`, or `haptics`)"
             ));
         }
     };
@@ -614,11 +621,44 @@ pub(crate) fn parse_eval_json(raw: &str) -> Result<EvalQuery, String> {
     })
 }
 
+#[derive(Clone, Debug)]
+struct ActionHaptic {
+    preset: String,
+    intensity: f32,
+}
+
+#[derive(Clone, Debug)]
+struct HapticEventReport {
+    time_ms: f64,
+    kind: HapticEventKind,
+}
+
+#[derive(Clone, Debug)]
+enum HapticEventKind {
+    Prepare,
+    Preset {
+        source: &'static str,
+        owner_id: Option<u64>,
+        preset: String,
+        intensity: f32,
+    },
+    Pulse {
+        owner_id: u64,
+        duration_ms: u32,
+        intensity: f32,
+    },
+    Stop {
+        owner_id: u64,
+    },
+}
+
 struct PendingDriver {
     plan: Rc<Plan>,
     machine: Rc<RefCell<Option<MachineState>>>,
     now_ms: Rc<Cell<i64>>,
+    current_t_ms: Rc<Cell<f64>>,
     ops: Rc<RefCell<Vec<Operation>>>,
+    action_haptics: Rc<RefCell<Vec<(f64, ActionHaptic)>>>,
 }
 
 impl EngineDriver for PendingDriver {
@@ -720,7 +760,7 @@ impl EngineDriver for PendingDriver {
                             std::mem::take(&mut state.view),
                             event,
                         );
-                        let (ops, wake_update, ended) = collect_step_effects(&result.effects)?;
+                        let (ops, haptics, wake_update, ended) = collect_step_effects(&result.effects)?;
                         state.record = result.record;
                         state.view = result.view;
                         if let Some(next_wake) = wake_update {
@@ -728,6 +768,13 @@ impl EngineDriver for PendingDriver {
                         }
                         state.ended = ended;
                         routed_ops.extend(ops);
+                        if !haptics.is_empty() {
+                            let time_ms = self.current_t_ms.get();
+                            let mut queue = self.action_haptics.borrow_mut();
+                            for h in haptics {
+                                queue.push((time_ms, h));
+                            }
+                        }
                     }
                 }
             }
@@ -804,13 +851,15 @@ struct MachineState {
 
 struct StartedSession {
     ops: Vec<Operation>,
+    startup_haptics: Vec<ActionHaptic>,
     machine: Option<MachineState>,
 }
 
 fn collect_step_effects(
     effects: &[Effect],
-) -> Result<(Vec<Operation>, Option<Option<Moment>>, bool), String> {
+) -> Result<(Vec<Operation>, Vec<ActionHaptic>, Option<Option<Moment>>, bool), String> {
     let mut ops = Vec::new();
+    let mut haptics = Vec::new();
     let mut wake_update = None;
     let mut ended = false;
     for effect in effects {
@@ -819,6 +868,12 @@ fn collect_step_effects(
                 let batch = surface_operations(writes)
                     .map_err(|e| format!("could not encode scene operations: {e:?}"))?;
                 ops.extend(batch);
+            }
+            Effect::Haptic { preset, intensity } => {
+                haptics.push(ActionHaptic {
+                    preset: preset.as_str().to_owned(),
+                    intensity: *intensity,
+                });
             }
             Effect::WakeAt { at } => {
                 wake_update = Some(*at);
@@ -829,7 +884,7 @@ fn collect_step_effects(
             _ => {}
         }
     }
-    Ok((ops, wake_update, ended))
+    Ok((ops, haptics, wake_update, ended))
 }
 
 fn start_session(
@@ -847,7 +902,7 @@ fn start_session(
         let comp_id = find_component_by_name(plan, comp_name)
             .ok_or_else(|| format!("component `{comp_name}` not found in compiled plan"))?;
         let ops = preview_component_operations(plan, comp_id, viewport, dark, reduce_motion)?;
-        return Ok(StartedSession { ops, machine: None });
+        return Ok(StartedSession { ops, startup_haptics: Vec::new(), machine: None });
     }
 
     // 2. Start Experience via matching client `on <event>` entry when present,
@@ -924,7 +979,8 @@ fn start_session(
             kind: begun.event.kind,
         };
         let result = step(plan, record, view, event);
-        let (mut ops, wake_update, mut ended) = collect_step_effects(&result.effects)?;
+        let (mut ops, mut startup_haptics, wake_update, mut ended) =
+            collect_step_effects(&result.effects)?;
         let mut next_wake = wake_update.flatten();
         let mut cur_record = result.record;
         let mut cur_view = result.view;
@@ -950,9 +1006,10 @@ fn start_session(
                     kind: EventKind::Place { instance, place },
                 };
                 let place_res = step(plan, cur_record, cur_view, place_ev);
-                let (place_ops, place_wake, place_ended) =
+                let (place_ops, place_haptics, place_wake, place_ended) =
                     collect_step_effects(&place_res.effects)?;
                 ops.extend(place_ops);
+                startup_haptics.extend(place_haptics);
                 if let Some(w) = place_wake {
                     next_wake = w;
                 }
@@ -961,9 +1018,10 @@ fn start_session(
                 cur_view = place_res.view;
             }
         }
-        if !ops.is_empty() || next_wake.is_some() {
+        if !ops.is_empty() || next_wake.is_some() || !startup_haptics.is_empty() {
             return Ok(StartedSession {
                 ops,
+                startup_haptics,
                 machine: Some(MachineState {
                     record: cur_record,
                     view: cur_view,
@@ -990,7 +1048,7 @@ fn start_session(
         })
         .ok_or_else(|| "compiled Experience has no component with a view to evaluate".to_owned())?;
     let ops = preview_component_operations(plan, comp_id, viewport, dark, reduce_motion)?;
-    Ok(StartedSession { ops, machine: None })
+    Ok(StartedSession { ops, startup_haptics: Vec::new(), machine: None })
 }
 
 fn find_component_by_name(plan: &Plan, name: &str) -> Option<ComponentId> {
@@ -1144,20 +1202,97 @@ fn next_due_wake(machine: &Rc<RefCell<Option<MachineState>>>, target_ms: i64) ->
 struct StepEventsSink {
     script_events: Vec<ScriptEventReport>,
     audio_commands: Vec<Scene3dAudioCommand>,
+    haptics: Vec<HapticEventReport>,
 }
 
 impl StepEventsSink {
-    fn record(&mut self, out: EngineStepOutput) {
+    fn record(&mut self, substep_start_ms: f64, out: EngineStepOutput) {
         self.script_events.extend(out.script_events);
         self.audio_commands.extend(out.audio_commands);
+        self.record_engine_haptics(substep_start_ms, out.haptic_commands);
+    }
+
+    fn record_engine_haptics(&mut self, substep_start_ms: f64, commands: Vec<EngineHapticCommand>) {
+        for cmd in commands {
+            let cmd_time_ms = substep_start_ms + f64::from(cmd.offset_ms);
+            match cmd.kind {
+                EngineHapticCommandKind::Prepare => {
+                    self.haptics.push(HapticEventReport {
+                        time_ms: cmd_time_ms,
+                        kind: HapticEventKind::Prepare,
+                    });
+                }
+                EngineHapticCommandKind::Preset { owner_id, preset, intensity } => {
+                    self.haptics.push(HapticEventReport {
+                        time_ms: cmd_time_ms,
+                        kind: HapticEventKind::Preset {
+                            source: "engine",
+                            owner_id: Some(owner_id),
+                            preset: preset.to_owned(),
+                            intensity,
+                        },
+                    });
+                }
+                EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+                    for pulse in pulses {
+                        self.haptics.push(HapticEventReport {
+                            time_ms: substep_start_ms + f64::from(pulse.eval_offset_ms),
+                            kind: HapticEventKind::Pulse {
+                                owner_id,
+                                duration_ms: pulse.duration_ms,
+                                intensity: pulse.intensity,
+                            },
+                        });
+                    }
+                }
+                EngineHapticCommandKind::Stop { owner_id } => {
+                    self.haptics.push(HapticEventReport {
+                        time_ms: cmd_time_ms,
+                        kind: HapticEventKind::Stop { owner_id },
+                    });
+                }
+            }
+        }
+    }
+
+    fn record_action_haptics(&mut self, time_ms: f64, haptics: Vec<ActionHaptic>) {
+        for h in haptics {
+            self.haptics.push(HapticEventReport {
+                time_ms,
+                kind: HapticEventKind::Preset {
+                    source: "action",
+                    owner_id: None,
+                    preset: h.preset,
+                    intensity: h.intensity,
+                },
+            });
+        }
+    }
+
+    fn drain_driver_haptics(&mut self, pending_haptics: &Rc<RefCell<Vec<(f64, ActionHaptic)>>>) {
+        let drained = std::mem::take(&mut *pending_haptics.borrow_mut());
+        for (time_ms, h) in drained {
+            self.haptics.push(HapticEventReport {
+                time_ms,
+                kind: HapticEventKind::Preset {
+                    source: "action",
+                    owner_id: None,
+                    preset: h.preset,
+                    intensity: h.intensity,
+                },
+            });
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_to(
     plan: &Plan,
     machine: &Rc<RefCell<Option<MachineState>>>,
     now_ms: &Cell<i64>,
+    current_t_ms: &Cell<f64>,
     pending: &Rc<RefCell<Vec<Operation>>>,
+    pending_haptics: &Rc<RefCell<Vec<(f64, ActionHaptic)>>>,
     player: &mut EnginePlayer,
     factory: &mut RecordingFactory,
     current_t: &mut f64,
@@ -1181,22 +1316,29 @@ fn step_to(
             // Advance one bounded substep at a time so any script event fired
             // during an engine substep that schedules or replaces a wake is
             // observed before advancing past the new wake deadline.
+            let substep_start_ms = *current_t * 1000.0;
             let dt = remaining.min(f64::from(MAX_STEP_DT)) as f32;
             *current_t = (*current_t + f64::from(dt)).min(stop_t);
+            current_t_ms.set(*current_t * 1000.0);
             now_ms.set((*current_t * 1000.0).round() as i64);
             let out = player
                 .step(&EngineStepInput { dt, ..EngineStepInput::default() })
                 .map_err(|e| format!("engine step failed: {e:?}"))?;
             if let Some(s) = sink.as_deref_mut() {
-                s.record(out);
+                s.drain_driver_haptics(pending_haptics);
+                s.record(substep_start_ms, out);
+            } else {
+                pending_haptics.borrow_mut().clear();
             }
             continue;
         }
 
         if let Some(wake_moment) = due_wake {
             *current_t = stop_t;
+            let wake_ms = wake_moment.0 as f64;
+            current_t_ms.set(wake_ms);
             wakes_fired = wakes_fired.saturating_add(1);
-            let (ops, same_wake) = {
+            let (ops, wake_haptics, same_wake) = {
                 let mut guard = machine.borrow_mut();
                 let Some(state) = guard.as_mut() else {
                     break;
@@ -1212,21 +1354,30 @@ fn step_to(
                     kind: EventKind::Wake,
                 };
                 let result = step(plan, state.record.clone(), std::mem::take(&mut state.view), event);
-                let (ops, wake_update, ended) = collect_step_effects(&result.effects)?;
+                let (ops, haptics, wake_update, ended) = collect_step_effects(&result.effects)?;
                 state.record = result.record;
                 state.view = result.view;
                 state.next_wake = wake_update.flatten();
                 state.ended = ended;
-                (ops, state.next_wake == Some(wake_moment))
+                (ops, haptics, state.next_wake == Some(wake_moment))
             };
+            if let Some(s) = sink.as_deref_mut()
+                && !wake_haptics.is_empty()
+            {
+                s.record_action_haptics(wake_ms, wake_haptics);
+            }
             if !ops.is_empty() {
                 now_ms.set(wake_moment.0);
+                current_t_ms.set(wake_ms);
                 pending.borrow_mut().extend(ops);
                 let out = player
                     .step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() })
                     .map_err(|e| format!("engine step failed: {e:?}"))?;
                 if let Some(s) = sink.as_deref_mut() {
-                    s.record(out);
+                    s.drain_driver_haptics(pending_haptics);
+                    s.record(wake_ms, out);
+                } else {
+                    pending_haptics.borrow_mut().clear();
                 }
             }
             if same_wake {
@@ -1240,6 +1391,7 @@ fn step_to(
     }
 
     *current_t = target_t;
+    current_t_ms.set(target_t * 1000.0);
     now_ms.set(target_ms);
     // Run one recording draw pass so text shaping, shape composition, and bounds are fully realized.
     let mut renderer = factory.make_renderer();
@@ -1438,6 +1590,39 @@ fn audio_command_to_json(cmd: &Scene3dAudioCommand) -> JsonValue {
     JsonValue::Object(obj)
 }
 
+fn haptic_event_to_json(ev: &HapticEventReport) -> JsonValue {
+    let mut obj = Map::new();
+    obj.insert("timeMs".to_owned(), json_f64(ev.time_ms));
+    match &ev.kind {
+        HapticEventKind::Prepare => {
+            obj.insert("kind".to_owned(), JsonValue::String("prepare".to_owned()));
+        }
+        HapticEventKind::Preset { source, owner_id, preset, intensity } => {
+            obj.insert("kind".to_owned(), JsonValue::String("preset".to_owned()));
+            obj.insert("source".to_owned(), JsonValue::String((*source).to_owned()));
+            if let Some(id) = owner_id {
+                obj.insert("ownerId".to_owned(), JsonValue::Number(Number::from(*id)));
+            }
+            obj.insert("preset".to_owned(), JsonValue::String(preset.clone()));
+            obj.insert("intensity".to_owned(), json_f32(*intensity));
+        }
+        HapticEventKind::Pulse { owner_id, duration_ms, intensity } => {
+            obj.insert("kind".to_owned(), JsonValue::String("pulse".to_owned()));
+            obj.insert("ownerId".to_owned(), JsonValue::Number(Number::from(*owner_id)));
+            obj.insert(
+                "durationMs".to_owned(),
+                JsonValue::Number(Number::from(*duration_ms)),
+            );
+            obj.insert("intensity".to_owned(), json_f32(*intensity));
+        }
+        HapticEventKind::Stop { owner_id } => {
+            obj.insert("kind".to_owned(), JsonValue::String("stop".to_owned()));
+            obj.insert("ownerId".to_owned(), JsonValue::Number(Number::from(*owner_id)));
+        }
+    }
+    JsonValue::Object(obj)
+}
+
 fn resolve_element_point(
     scene: &Scene,
     target: &str,
@@ -1462,11 +1647,14 @@ fn execute_eval_step(
     plan: &Plan,
     machine: &Rc<RefCell<Option<MachineState>>>,
     now_ms: &Cell<i64>,
+    current_t_ms: &Cell<f64>,
     pending: &Rc<RefCell<Vec<Operation>>>,
+    pending_haptics: &Rc<RefCell<Vec<(f64, ActionHaptic)>>>,
     player: &mut EnginePlayer,
     factory: &mut RecordingFactory,
     current_t: &mut f64,
     read_texts: &[String],
+    all_haptics: &mut Vec<HapticEventReport>,
 ) -> Result<JsonValue, String> {
     let mut result = Map::new();
     result.insert("step".to_owned(), JsonValue::Number(Number::from(step_idx)));
@@ -1475,6 +1663,8 @@ fn execute_eval_step(
     match eval_step {
         EvalStep::TapElement { target, local, pointer_id } => {
             let ((wx, wy), (lx, ly)) = resolve_element_point(&player.scene, target, *local)?;
+            let step_ms = *current_t * 1000.0;
+            current_t_ms.set(step_ms);
             let down = player
                 .step(&EngineStepInput {
                     dt: 0.0,
@@ -1488,7 +1678,8 @@ fn execute_eval_step(
                 .map_err(|e| format!("engine step failed: {e:?}"))?;
             let mut pointer_hit = down.pointer_hit;
             let mut consumed = down.taken_pointer;
-            sink.record(down);
+            sink.drain_driver_haptics(pending_haptics);
+            sink.record(step_ms, down);
 
             let up = player
                 .step(&EngineStepInput {
@@ -1503,7 +1694,8 @@ fn execute_eval_step(
                 .map_err(|e| format!("engine step failed: {e:?}"))?;
             pointer_hit |= up.pointer_hit;
             consumed |= up.taken_pointer;
-            sink.record(up);
+            sink.drain_driver_haptics(pending_haptics);
+            sink.record(step_ms, up);
 
             let mut renderer = factory.make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
@@ -1522,6 +1714,8 @@ fn execute_eval_step(
             result.insert("consumed".to_owned(), JsonValue::Bool(consumed));
         }
         EvalStep::TapPoint { x, y, pointer_id } => {
+            let step_ms = *current_t * 1000.0;
+            current_t_ms.set(step_ms);
             let down = player
                 .step(&EngineStepInput {
                     dt: 0.0,
@@ -1535,7 +1729,8 @@ fn execute_eval_step(
                 .map_err(|e| format!("engine step failed: {e:?}"))?;
             let mut pointer_hit = down.pointer_hit;
             let mut consumed = down.taken_pointer;
-            sink.record(down);
+            sink.drain_driver_haptics(pending_haptics);
+            sink.record(step_ms, down);
 
             let up = player
                 .step(&EngineStepInput {
@@ -1550,7 +1745,8 @@ fn execute_eval_step(
                 .map_err(|e| format!("engine step failed: {e:?}"))?;
             pointer_hit |= up.pointer_hit;
             consumed |= up.taken_pointer;
-            sink.record(up);
+            sink.drain_driver_haptics(pending_haptics);
+            sink.record(step_ms, up);
 
             let mut renderer = factory.make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
@@ -1570,6 +1766,8 @@ fn execute_eval_step(
             } else {
                 ((*x, *y), None)
             };
+            let step_ms = *current_t * 1000.0;
+            current_t_ms.set(step_ms);
             let out = player
                 .step(&EngineStepInput {
                     dt: 0.0,
@@ -1583,7 +1781,8 @@ fn execute_eval_step(
                 .map_err(|e| format!("engine step failed: {e:?}"))?;
             let pointer_hit = out.pointer_hit;
             let consumed = out.taken_pointer;
-            sink.record(out);
+            sink.drain_driver_haptics(pending_haptics);
+            sink.record(step_ms, out);
             let mut renderer = factory.make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
@@ -1611,6 +1810,7 @@ fn execute_eval_step(
             } else {
                 ((*x, *y), None)
             };
+            let substep_start_ms = *current_t * 1000.0;
             let next_t = *current_t + f64::from(*dt);
             if next_t > MAX_EVAL_TIME {
                 return Err(format!(
@@ -1618,6 +1818,7 @@ fn execute_eval_step(
                 ));
             }
             *current_t = next_t;
+            current_t_ms.set(*current_t * 1000.0);
             now_ms.set((*current_t * 1000.0).round() as i64);
             let out = player
                 .step(&EngineStepInput {
@@ -1633,7 +1834,8 @@ fn execute_eval_step(
                 .map_err(|e| format!("engine step failed: {e:?}"))?;
             let pointer_hit = out.pointer_hit;
             let consumed = out.taken_pointer;
-            sink.record(out);
+            sink.drain_driver_haptics(pending_haptics);
+            sink.record(substep_start_ms, out);
             let mut renderer = factory.make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
@@ -1661,6 +1863,8 @@ fn execute_eval_step(
             } else {
                 ((*x, *y), None)
             };
+            let step_ms = *current_t * 1000.0;
+            current_t_ms.set(step_ms);
             let out = player
                 .step(&EngineStepInput {
                     dt: 0.0,
@@ -1674,7 +1878,8 @@ fn execute_eval_step(
                 .map_err(|e| format!("engine step failed: {e:?}"))?;
             let pointer_hit = out.pointer_hit;
             let consumed = out.taken_pointer;
-            sink.record(out);
+            sink.drain_driver_haptics(pending_haptics);
+            sink.record(step_ms, out);
             let mut renderer = factory.make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
@@ -1696,6 +1901,8 @@ fn execute_eval_step(
             result.insert("consumed".to_owned(), JsonValue::Bool(consumed));
         }
         EvalStep::PointerCancel { pointer_id } => {
+            let step_ms = *current_t * 1000.0;
+            current_t_ms.set(step_ms);
             let out = player
                 .step(&EngineStepInput {
                     dt: 0.0,
@@ -1704,7 +1911,8 @@ fn execute_eval_step(
                 })
                 .map_err(|e| format!("engine step failed: {e:?}"))?;
             let consumed = out.taken_pointer;
-            sink.record(out);
+            sink.drain_driver_haptics(pending_haptics);
+            sink.record(step_ms, out);
             let mut renderer = factory.make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
@@ -1721,7 +1929,9 @@ fn execute_eval_step(
                 plan,
                 machine,
                 now_ms,
+                current_t_ms,
                 pending,
+                pending_haptics,
                 player,
                 factory,
                 current_t,
@@ -1742,7 +1952,9 @@ fn execute_eval_step(
                 plan,
                 machine,
                 now_ms,
+                current_t_ms,
                 pending,
+                pending_haptics,
                 player,
                 factory,
                 current_t,
@@ -1755,7 +1967,9 @@ fn execute_eval_step(
         EvalStep::Environment { reduce_motion, dark } => {
             let mut new_rm = *reduce_motion;
             let mut new_dark = *dark;
-            let ops = {
+            let step_ms = *current_t * 1000.0;
+            current_t_ms.set(step_ms);
+            let (ops, env_haptics) = {
                 let mut guard = machine.borrow_mut();
                 if let Some(state) = guard.as_mut()
                     && !state.ended
@@ -1782,18 +1996,21 @@ fn execute_eval_step(
                         std::mem::take(&mut state.view),
                         ev,
                     );
-                    let (ops, wake_update, ended) = collect_step_effects(&res.effects)?;
+                    let (ops, haptics, wake_update, ended) = collect_step_effects(&res.effects)?;
                     state.record = res.record;
                     state.view = res.view;
                     if let Some(next_wake) = wake_update {
                         state.next_wake = next_wake;
                     }
                     state.ended = ended;
-                    ops
+                    (ops, haptics)
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 }
             };
+            if !env_haptics.is_empty() {
+                sink.record_action_haptics(step_ms, env_haptics);
+            }
             if let Some(rm) = new_rm {
                 player.scene.set_reduce_motion(rm);
             }
@@ -1803,7 +2020,8 @@ fn execute_eval_step(
             let out = player
                 .step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() })
                 .map_err(|e| format!("engine step failed: {e:?}"))?;
-            sink.record(out);
+            sink.drain_driver_haptics(pending_haptics);
+            sink.record(step_ms, out);
             let mut renderer = factory.make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
@@ -1826,6 +2044,11 @@ fn execute_eval_step(
         "audio".to_owned(),
         JsonValue::Array(sink.audio_commands.iter().map(audio_command_to_json).collect()),
     );
+    result.insert(
+        "haptics".to_owned(),
+        JsonValue::Array(sink.haptics.iter().map(haptic_event_to_json).collect()),
+    );
+    all_haptics.extend(sink.haptics);
     result.insert("ended".to_owned(), JsonValue::Bool(ended));
     if !read_texts.is_empty() {
         result.insert("texts".to_owned(), read_texts_snapshot(&player.scene, read_texts));
@@ -2391,7 +2614,7 @@ pub(crate) fn run_eval(
     let plan = built.loaded_plan();
 
     let viewport = viewport_override.or(query.viewport).unwrap_or(DEFAULT_VIEWPORT);
-    let StartedSession { ops, machine } = match start_session(
+    let StartedSession { ops, startup_haptics, machine } = match start_session(
         plan,
         viewport,
         query.event.as_deref(),
@@ -2420,19 +2643,34 @@ pub(crate) fn run_eval(
     let shared_plan = Rc::new(plan.clone());
     let shared_machine = Rc::new(RefCell::new(machine));
     let shared_now_ms = Rc::new(Cell::new(0i64));
+    let shared_current_t_ms = Rc::new(Cell::new(0.0f64));
     let pending = Rc::new(RefCell::new(ops));
+    let pending_haptics: Rc<RefCell<Vec<(f64, ActionHaptic)>>> = Rc::new(RefCell::new(Vec::new()));
     player.set_driver(Some(Box::new(PendingDriver {
         plan: Rc::clone(&shared_plan),
         machine: Rc::clone(&shared_machine),
         now_ms: Rc::clone(&shared_now_ms),
+        current_t_ms: Rc::clone(&shared_current_t_ms),
         ops: Rc::clone(&pending),
+        action_haptics: Rc::clone(&pending_haptics),
     })));
 
-    // Mount initial scene writes at t = 0 before advancing the evaluation clock
-    // so mounted nodes receive the full elapsed time of positive timestamps.
-    if let Err(err) = player.step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() }) {
-        return emit_eval_error(out, emit_json, &format!("engine step failed: {err:?}"));
+    let mut eval_sink = StepEventsSink::default();
+    if !startup_haptics.is_empty() {
+        eval_sink.record_action_haptics(0.0, startup_haptics);
     }
+
+    // Mount initial scene writes at t = 0 before advancing the evaluation clock
+    // so mounted nodes receive the full elapsed time of positive timestamps
+    // and any t = 0 mount pulses are captured into the haptic stream.
+    let mount_out = match player.step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() }) {
+        Ok(out) => out,
+        Err(err) => {
+            return emit_eval_error(out, emit_json, &format!("engine step failed: {err:?}"));
+        }
+    };
+    eval_sink.drain_driver_haptics(&pending_haptics);
+    eval_sink.record(0.0, mount_out);
 
     let mut current_t = 0.0f64;
     let mut step_results: Vec<JsonValue> = Vec::with_capacity(query.steps.len());
@@ -2448,11 +2686,14 @@ pub(crate) fn run_eval(
                 plan,
                 &shared_machine,
                 &shared_now_ms,
+                &shared_current_t_ms,
                 &pending,
+                &pending_haptics,
                 &mut player,
                 &mut factory,
                 &mut current_t,
                 &query.read_texts,
+                &mut eval_sink.haptics,
             ) {
                 Ok(res) => step_results.push(res),
                 Err(msg) => return emit_eval_error(out, emit_json, &msg),
@@ -2491,17 +2732,21 @@ pub(crate) fn run_eval(
     let mut results_by_idx: Vec<Option<JsonValue>> = vec![None; sample_times.len()];
     let mut detected_kind: Option<&'static str> = None;
 
+    let mut haptics_cursor = if query.steps.is_empty() { 0 } else { eval_sink.haptics.len() };
     for (orig_idx, target_t) in indexed_times {
+        let haptics_before = haptics_cursor;
         if let Err(msg) = step_to(
             plan,
             &shared_machine,
             &shared_now_ms,
+            &shared_current_t_ms,
             &pending,
+            &pending_haptics,
             &mut player,
             &mut factory,
             &mut current_t,
             target_t,
-            None,
+            Some(&mut eval_sink),
         ) {
             return emit_eval_error(out, emit_json, &msg);
         }
@@ -2523,6 +2768,16 @@ pub(crate) fn run_eval(
                 }
                 Err(e) => Err(e),
             },
+            EvalReadKind::Haptics => {
+                let mut obj = Map::new();
+                obj.insert("at".to_owned(), json_f64(target_t));
+                let slice = eval_sink.haptics.get(haptics_before..).unwrap_or(&[]);
+                obj.insert(
+                    "newHaptics".to_owned(),
+                    JsonValue::Array(slice.iter().map(haptic_event_to_json).collect()),
+                );
+                Ok(JsonValue::Object(obj))
+            }
         };
         match sample {
             Ok(val) => {
@@ -2532,6 +2787,7 @@ pub(crate) fn run_eval(
             }
             Err(msg) => return emit_eval_error(out, emit_json, &msg),
         }
+        haptics_cursor = eval_sink.haptics.len();
     }
 
     let samples: Vec<JsonValue> = results_by_idx.into_iter().flatten().collect();
@@ -2542,7 +2798,7 @@ pub(crate) fn run_eval(
             "targets".to_owned(),
             JsonValue::Array(names.into_iter().map(JsonValue::String).collect()),
         );
-    } else {
+    } else if !query.target.is_empty() {
         root_obj.insert("target".to_owned(), JsonValue::String(query.target.clone()));
     }
     root_obj.insert("read".to_owned(), JsonValue::String(query.read.as_str().to_owned()));
@@ -2562,6 +2818,12 @@ pub(crate) fn run_eval(
         }
     }
     root_obj.insert("samples".to_owned(), JsonValue::Array(samples));
+    if !eval_sink.haptics.is_empty() || query.read == EvalReadKind::Haptics {
+        root_obj.insert(
+            "haptics".to_owned(),
+            JsonValue::Array(eval_sink.haptics.iter().map(haptic_event_to_json).collect()),
+        );
+    }
     if !step_results.is_empty() {
         root_obj.insert("stepResults".to_owned(), JsonValue::Array(step_results));
         let ended = shared_machine.borrow().as_ref().is_some_and(|s| s.ended);

@@ -545,11 +545,27 @@ pub struct Keyframes {
     /// Its headings, in the order written, each the quoted `id` of an
     /// element with that element's frames beneath it ([`Heading`]).
     pub headings: Vec<Heading>,
+    /// Bare `haptic` track headings written beneath `keyframes`, in the order
+    /// written (at most one is permitted by the checker).
+    pub haptics: Vec<HapticTrack>,
     /// Whether the reader refused a line beneath it, so its frames are not
     /// all known.
     pub broken: bool,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,
+}
+
+/// Bare `haptic` track inside a `keyframes` block: its line, any erroneously
+/// written heading attributes, and its pulse lines beneath it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HapticTrack {
+    pub span: Span,
+    /// The keyword `haptic`.
+    pub word: Span,
+    /// Attributes written on the `haptic` line (refused by checker as `haptic.heading_attr`).
+    pub attributes: Vec<Attribute>,
+    /// Pulse lines beneath `haptic`, in the order written.
+    pub pulses: Vec<Frame>,
 }
 
 /// `animator` inside a component: its state machine, a layer a line
@@ -1251,6 +1267,8 @@ pub enum Step {
     Refresh { span: Span, read: Name, comments: Vec<Comment> },
     /// `fire celebrate`: fires a declared trigger of this component's `animator`.
     Fire { span: Span, trigger: Name, comments: Vec<Comment> },
+    /// `haptic "selection"` or `haptic "medium" intensity=0.85`.
+    Haptic { span: Span, preset: Expr, intensity: Option<Expr>, comments: Vec<Comment> },
     If { span: Span, condition: Expr, then: Vec<Step>, otherwise: Option<Steps>, comments: Vec<Comment> },
     /// `match picked` and its cases, each the lines that run when the
     /// value matched is that case. `broken` is whether a case's line was
@@ -2180,6 +2198,10 @@ pub enum Does {
     ExpectCalled { ext: Name, fields: Vec<Attribute>, paths: Vec<Vec<Name>> },
     /// `expect not called purchase`: an answered send by its name.
     ExpectNotCalled(Name),
+    /// `expect haptic "selection"` or `expect haptic "medium" intensity=0.85`.
+    ExpectHaptic { preset: Text, intensity: Option<Expr> },
+    /// `expect not haptic` (any haptic) or `expect not haptic "selection"`.
+    ExpectNotHaptic(Option<Text>),
     /// `size 390x844`: the size each presented page is given, a width and
     /// a height in whole points, each above zero.
     Size { width: u32, height: u32 },

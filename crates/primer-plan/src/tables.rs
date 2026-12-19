@@ -1797,6 +1797,42 @@ impl Tables {
         }
         Some(largest)
     }
+
+    /// Whether this plan uses any PRMP v34 haptic construct:
+    /// - `Instr::Haptic` in `code`,
+    /// - `KeyFrameHaptic` (`60010`) in motion/follow/exit/element parts,
+    /// - `LayoutCssStyle.hapticPrepare` (`61114`) in any compiled constant table, or
+    /// - the `device` resource shape exposing `"supportsHaptics"`.
+    pub fn uses_haptics(&self) -> bool {
+        use crate::flow::{KEYFRAME_HAPTIC_TYPE_KEY, LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY};
+
+        if self.code.iter().any(|instr| matches!(instr, Instr::Haptic { .. })) {
+            return true;
+        }
+        if self.motion_parts.iter().any(|p| p.kind == KEYFRAME_HAPTIC_TYPE_KEY)
+            || self.follow_parts.iter().any(|p| p.kind == KEYFRAME_HAPTIC_TYPE_KEY)
+            || self.exit_objects.iter().any(|p| p.kind == KEYFRAME_HAPTIC_TYPE_KEY)
+            || self.element_objects.iter().any(|p| p.kind == KEYFRAME_HAPTIC_TYPE_KEY)
+        {
+            return true;
+        }
+        if self.constants.iter().any(|c| c.property == LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY)
+            || self.site_constants.iter().any(|c| c.property == LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY)
+            || self.motion_constants.iter().any(|c| c.property == LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY)
+            || self.follow_constants.iter().any(|c| c.property == LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY)
+            || self.exit_constants.iter().any(|c| c.property == LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY)
+        {
+            return true;
+        }
+        self.resources.iter().any(|resource| {
+            self.string(resource.name) == Some("device")
+                && self.fields_of(resource.ty).is_some_and(|fields| {
+                    fields
+                        .iter()
+                        .any(|field| self.string(field.name) == Some("supportsHaptics"))
+                })
+        })
+    }
 }
 
 /// A number that is a whole count no larger than `MAX_ENTRY_ID`, as an id

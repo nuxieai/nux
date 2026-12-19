@@ -28,6 +28,8 @@ pub struct KeyframesDecl {
     /// Its headings, in the order written, each naming an element by its
     /// `id`; empty in a block of frames alone.
     pub headings: Vec<HeadingDecl>,
+    /// Its bare `haptic` sensory track, when written.
+    pub haptic: Option<HapticTrackDecl>,
     /// `work-start=`: where the part of it that plays starts.
     pub work_start: Option<Mark>,
     /// `work-end=`: where that part ends.
@@ -107,16 +109,58 @@ impl HeadingDecl {
     }
 }
 
+/// One pulse of a `haptic` track inside a `keyframes` block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HapticPulseDecl {
+    /// Its line in source.
+    pub span: Span,
+    /// Its timestamp head (`450ms`, `100%`, `from`, `to`).
+    pub head: Span,
+    /// When it fires: milliseconds from the block's start in a timed block,
+    /// else a percent (`0..=100`) of its length.
+    pub at: f64,
+    /// Pulse duration in milliseconds (`1..=10_000`).
+    pub duration_ms: u32,
+    /// Source span of the `duration=` attribute value.
+    pub duration_span: Span,
+    /// Pulse intensity (`0.0..=1.0`, default `0.5`).
+    pub intensity: f32,
+    /// Source span of the `intensity=` attribute value when written.
+    pub intensity_span: Option<Span>,
+}
+
+/// The bare `haptic` track inside a `keyframes` block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HapticTrackDecl {
+    /// Its line and every pulse beneath it.
+    pub span: Span,
+    /// The keyword `haptic`.
+    pub word: Span,
+    /// Pulses in strictly increasing `at` order.
+    pub pulses: Vec<HapticPulseDecl>,
+}
+
 impl KeyframesDecl {
+    /// Whether this block contains at least one haptic pulse.
+    pub fn has_haptics(&self) -> bool {
+        self.haptic.as_ref().is_some_and(|track| !track.pulses.is_empty())
+    }
+
     /// Its own length, in milliseconds: its last frame's time under any
-    /// heading, for a block in times, each list of frames being earliest
-    /// first. A block in percents has none.
+    /// heading or pulse end (`at + duration_ms`), for a block in times, each
+    /// list of frames being earliest first. A block in percents has none.
     pub fn length(&self) -> Option<f64> {
         if !self.timed {
             return None;
         }
         let last = |frames: &[FrameDecl]| frames.last().map_or(0.0, |frame| frame.at.max(0.0));
-        Some(self.headings.iter().map(|heading| last(&heading.frames)).fold(last(&self.frames), f64::max))
+        let visual_end = self.headings.iter().map(|heading| last(&heading.frames)).fold(last(&self.frames), f64::max);
+        let haptic_end = self
+            .haptic
+            .as_ref()
+            .map(|track| track.pulses.iter().map(|pulse| (pulse.at + f64::from(pulse.duration_ms)).max(0.0)).fold(0.0, f64::max))
+            .unwrap_or(0.0);
+        Some(visual_end.max(haptic_end))
     }
 
     /// The heading that names `id`, by its position.
