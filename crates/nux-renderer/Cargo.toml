@@ -19,7 +19,10 @@ renderer-metal = ["native-ore-metal-experimental", "rive-decoders"]
 # Exact native Metal renderer used by Apple product roots.
 native-metal-experimental = []
 # Builds the exact pinned Vulkan campaign without selecting it for shipping.
-native-vulkan-experimental = ["dep:ash", "dep:vk-mem"]
+native-vulkan-experimental = ["dep:ash", "dep:flate2", "dep:vk-mem"]
+# Exposes shader-build-authority minifier/makefile modules to library callers;
+# build.rs and tests still compile them via [build-dependencies]/[dev-dependencies].
+shader-build-tools = ["dep:regex"]
 # Mirrors --with_android_vulkan_atomics; non-Android Vulkan retains atomics.
 android-vulkan-atomics = []
 # Builds the exact pinned Dawn/Wagyu WebGPU campaign. In the browser,
@@ -57,16 +60,18 @@ ore-gl = []
 
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
+flate2 = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
 nux-image-codec = { path = "../nux-image-codec" }
 nux-render-api = { path = "../nux-render-api" }
 nux-ore-metal = { path = "../nux-ore-metal", default-features = false }
 png = "0.18"
-regex = "1"
+regex = { version = "1", optional = true }
 smallvec = "1.15.2"
 sha2 = "0.10"
 
 [build-dependencies]
+flate2 = "1"
 regex = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -96,6 +101,7 @@ web-sys = { version = "0.3", optional = true, features = ["Event", "EventTarget"
 nux-render-stream = { path = "../nux-render-stream" }
 nux-runtime = { path = "../nux-runtime", default-features = false, features = ["tools"] }
 pixel-compare = { path = "../../tools/pixel-compare" }
+regex = "1"
 
 [[example]]
 name = "native_metal_tracer_root"

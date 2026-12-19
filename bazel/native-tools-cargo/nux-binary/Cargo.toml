@@ -20,7 +20,7 @@ path = "lib.rs"
 [dependencies]
 "anyhow" = { "version" = "1" }
 "nux-script-signature" = { "path" = "../nux-script-signature" }
-"nux-schema" = { "path" = "../nux-schema" }
+"nux-schema" = { "path" = "../nux-schema", "default-features" = false }
 "serde" = { "version" = "1", "features" = ["derive"] }
 "serde_json" = { "version" = "1", "optional" = true }
 

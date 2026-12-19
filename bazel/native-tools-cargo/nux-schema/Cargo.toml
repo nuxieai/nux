@@ -12,5 +12,9 @@ build = false
 [lib]
 path = "lib.rs"
 
+[features]
+"default" = ["schema-metadata"]
+"schema-metadata" = []
+
 [dev-dependencies]
 "serde_json" = { "version" = "1" }

@@ -20,7 +20,8 @@ path = "lib.rs"
 "webgl2-test-support" = ["renderer-webgl2", "with-rive-tools"]
 "renderer-metal" = ["native-ore-metal-experimental", "rive-decoders"]
 "native-metal-experimental" = []
-"native-vulkan-experimental" = ["dep:ash", "dep:vk-mem"]
+"native-vulkan-experimental" = ["dep:ash", "dep:flate2", "dep:vk-mem"]
+"shader-build-tools" = ["dep:regex"]
 "android-vulkan-atomics" = []
 "native-webgpu-experimental" = ["dep:libc", "dep:wasm-bindgen", "dep:web-time"]
 "native-webgl2-experimental" = ["ore-gl", "dep:js-sys", "dep:wasm-bindgen", "dep:web-time", "dep:web-sys"]
@@ -37,12 +38,13 @@ path = "lib.rs"
 
 [dependencies]
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
+"flate2" = { "version" = "1", "optional" = true }
 "libc" = { "version" = "0.2", "optional" = true }
 "nux-image-codec" = { "path" = "../nux-image-codec" }
 "nux-render-api" = { "path" = "../nux-render-api" }
 "nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false }
 "png" = { "version" = "0.18" }
-"regex" = { "version" = "1" }
+"regex" = { "version" = "1", "optional" = true }
 "smallvec" = { "version" = "1.15.2" }
 "sha2" = { "version" = "0.10" }
 
@@ -50,8 +52,10 @@ path = "lib.rs"
 "nux-render-stream" = { "path" = "../nux-render-stream" }
 "nux-runtime" = { "path" = "../nux-runtime", "default-features" = false, "features" = ["tools"] }
 "pixel-compare" = { "path" = "../pixel-compare" }
+"regex" = { "version" = "1" }
 
 [build-dependencies]
+"flate2" = { "version" = "1" }
 "regex" = { "version" = "1" }
 
 [target."cfg(not(target_arch = \"wasm32\"))".dependencies]

@@ -40,7 +40,7 @@ nux = { path = "../nux", default-features = false }
 nux-render-api = { path = "../nux-render-api" }
 nux-runtime = { path = "../nux-runtime", default-features = false }
 nux-project-data = { path = "../nux-project-data" }
-nux-schema = { path = "../nux-schema" }
+nux-schema = { path = "../nux-schema", default-features = false }
 serde_json = "1"
 sha2 = "0.10"
 runtime-test-support = { path = "../../tools/runtime-test-support" }

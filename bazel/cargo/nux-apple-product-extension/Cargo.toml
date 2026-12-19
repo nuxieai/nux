@@ -24,4 +24,4 @@ path = "lib.rs"
 [dev-dependencies]
 "nux-project-data" = { "path" = "../nux-project-data" }
 "nux-runtime" = { "path" = "../nux-runtime", "default-features" = false }
-"nux-schema" = { "path" = "../nux-schema" }
+"nux-schema" = { "path" = "../nux-schema", "default-features" = false }

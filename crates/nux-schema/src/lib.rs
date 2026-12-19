@@ -131,13 +131,16 @@ pub struct Property {
     pub alternates: &'static [Key],
     pub declared_type: &'static str,
     pub runtime_type: FieldKind,
+    #[cfg(feature = "schema-metadata")]
     pub description: Option<&'static str>,
     pub initial_value: Option<&'static str>,
     pub initial_value_runtime: Option<&'static str>,
+    #[cfg(feature = "schema-metadata")]
     pub group: Option<&'static str>,
     /// Upstream's lazy sidecar group (rive-runtime 3fc5a3360): in the C++
     /// runtime build the property lives in `<Type><Group>Sidecar`, held as
     /// `Sidecar<...> m_<group>` and allocated on its first write.
+    #[cfg(feature = "schema-metadata")]
     pub sidecar: Option<&'static str>,
     pub nullable: bool,
     pub override_set: bool,
@@ -153,8 +156,11 @@ pub struct Property {
     pub bindable: bool,
     pub animates: bool,
     pub computed: bool,
+    #[cfg(feature = "schema-metadata")]
     pub journal: Option<bool>,
+    #[cfg(feature = "schema-metadata")]
     pub parentable: Option<i64>,
+    #[cfg(feature = "schema-metadata")]
     pub records: Option<bool>,
     pub exports_to_runtime_conditionally: bool,
     pub pure_virtual: bool,

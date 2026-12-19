@@ -1868,77 +1868,118 @@ impl LayoutTable {
                 AvailableSpace::MaxContent
             },
         };
-        let natural_sizes = &self.natural_sizes;
-        let _ = self.taffy.compute_layout_with_measure(
-            root_tid,
-            available,
-            |inputs, _tid, node_ctx, style| {
-                let Some(&mut node) = node_ctx else {
-                    return taffy::compute_leaf_layout(
-                        inputs,
-                        style,
-                        |_, _| 0.0,
-                        |_, _| Size::ZERO,
-                    );
-                };
-                match tree.kind(node) {
-                    NodeKind::Box => {
-                        if has_pictures && let Some(pic) = single_picture_child(tree, node) {
-                            match tree.kind(pic) {
-                                NodeKind::Image => {
-                                    LayoutOutput::from_outer_size(media.measure_for_taffy(
-                                        ImageId(tree.payload(pic)),
-                                        style,
-                                        inputs,
-                                    ))
+        // Keep a single concrete closure type across root + leaving-box solves so
+        // Taffy's layout engine and leaf solver are each monomorphized once.
+        #[allow(clippy::too_many_arguments)]
+        fn solve_taffy_subtree(
+            taffy: &mut TaffyTree<NodeIdx>,
+            natural_sizes: &HashMap<BoxId, (f32, f32)>,
+            tree: &TreeTable,
+            texts: &mut TextTable,
+            media: &MediaTable,
+            videos: &VideoTable,
+            input: &InputTable,
+            scripts: &mut ScriptTable,
+            tid: taffy::NodeId,
+            available: Size<AvailableSpace>,
+            check_pictures: bool,
+            measure_interactive: bool,
+        ) {
+            enum LeafMeasure<'a> {
+                Zero,
+                Natural(f32, f32),
+                Scripted(ScriptId, &'a mut ScriptTable),
+                Text(TextId, &'a mut TextTable),
+                TextInput(Option<TextStyleId>, String, &'a mut TextTable),
+            }
+
+            let _ = taffy.compute_layout_with_measure(
+                tid,
+                available,
+                |inputs, _tid, node_ctx, style| {
+                    let measure = match node_ctx {
+                        None => LeafMeasure::Zero,
+                        Some(&mut node) => match tree.kind(node) {
+                            NodeKind::Box => {
+                                if check_pictures
+                                    && let Some(pic) = single_picture_child(tree, node)
+                                {
+                                    match tree.kind(pic) {
+                                        NodeKind::Image => {
+                                            return LayoutOutput::from_outer_size(
+                                                media.measure_for_taffy(
+                                                    ImageId(tree.payload(pic)),
+                                                    style,
+                                                    inputs,
+                                                ),
+                                            );
+                                        }
+                                        NodeKind::Video => {
+                                            return LayoutOutput::from_outer_size(
+                                                videos.measure_for_taffy(
+                                                    VideoId(tree.payload(pic)),
+                                                    style,
+                                                    inputs,
+                                                ),
+                                            );
+                                        }
+                                        _ => LeafMeasure::Zero,
+                                    }
+                                } else if let Some(&(nw, nh)) =
+                                    natural_sizes.get(&BoxId(tree.payload(node)))
+                                {
+                                    LeafMeasure::Natural(nw, nh)
+                                } else {
+                                    LeafMeasure::Zero
                                 }
-                                NodeKind::Video => {
-                                    LayoutOutput::from_outer_size(videos.measure_for_taffy(
-                                        VideoId(tree.payload(pic)),
-                                        style,
-                                        inputs,
-                                    ))
-                                }
-                                _ => taffy::compute_leaf_layout(
-                                    inputs,
-                                    style,
-                                    |_, _| 0.0,
-                                    |_, _| Size::ZERO,
-                                ),
                             }
-                        } else if let Some(&(nw, nh)) =
-                            natural_sizes.get(&BoxId(tree.payload(node)))
-                        {
-                            taffy::compute_leaf_layout(
-                                inputs,
-                                style,
-                                |_, _| 0.0,
-                                |known, _| Size {
-                                    width: known.width.unwrap_or(nw),
-                                    height: known.height.unwrap_or(nh),
-                                },
-                            )
-                        } else {
-                            taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO)
-                        }
-                    }
-                    NodeKind::Image => LayoutOutput::from_outer_size(media.measure_for_taffy(
-                        ImageId(tree.payload(node)),
-                        style,
-                        inputs,
-                    )),
-                    NodeKind::Video => LayoutOutput::from_outer_size(videos.measure_for_taffy(
-                        VideoId(tree.payload(node)),
-                        style,
-                        inputs,
-                    )),
-                    NodeKind::ScriptedLayout => {
-                        let sid = ScriptId(tree.payload(node));
-                        taffy::compute_leaf_layout(
-                            inputs,
-                            style,
-                            |_, _| 0.0,
-                            |known, avail| {
+                            NodeKind::Image => {
+                                return LayoutOutput::from_outer_size(media.measure_for_taffy(
+                                    ImageId(tree.payload(node)),
+                                    style,
+                                    inputs,
+                                ));
+                            }
+                            NodeKind::Video => {
+                                return LayoutOutput::from_outer_size(videos.measure_for_taffy(
+                                    VideoId(tree.payload(node)),
+                                    style,
+                                    inputs,
+                                ));
+                            }
+                            NodeKind::ScriptedLayout if measure_interactive => {
+                                LeafMeasure::Scripted(ScriptId(tree.payload(node)), scripts)
+                            }
+                            NodeKind::Text => {
+                                LeafMeasure::Text(TextId(tree.payload(node)), texts)
+                            }
+                            NodeKind::TextInput if measure_interactive => {
+                                let ti_id = TextInputId(tree.payload(node));
+                                let style_id = tree.children(node).find_map(|c| {
+                                    (tree.kind(c) == NodeKind::TextStyle)
+                                        .then(|| TextStyleId(tree.payload(c)))
+                                });
+                                let display_text =
+                                    input.text_input(ti_id).map_or_else(String::new, |ti| {
+                                        if ti.obscured {
+                                            "•".repeat(ti.text.chars().count())
+                                        } else {
+                                            ti.text.clone()
+                                        }
+                                    });
+                                LeafMeasure::TextInput(style_id, display_text, texts)
+                            }
+                            _ => LeafMeasure::Zero,
+                        },
+                    };
+                    taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |known, avail| {
+                        match measure {
+                            LeafMeasure::Zero => Size::ZERO,
+                            LeafMeasure::Natural(nw, nh) => Size {
+                                width: known.width.unwrap_or(nw),
+                                height: known.height.unwrap_or(nh),
+                            },
+                            LeafMeasure::Scripted(sid, scripts) => {
                                 let max_w = known.width.unwrap_or_else(|| match avail.width {
                                     AvailableSpace::Definite(v) => v,
                                     _ => f32::INFINITY,
@@ -1954,43 +1995,32 @@ impl LayoutTable {
                                     width: w,
                                     height: h,
                                 }
-                            },
-                        )
-                    }
-                    NodeKind::Text => {
-                        let text_id = TextId(tree.payload(node));
-                        taffy::compute_leaf_layout(
-                            inputs,
-                            style,
-                            |_, _| 0.0,
-                            |known, avail| texts.measure_for_taffy(text_id, known, avail),
-                        )
-                    }
-                    NodeKind::TextInput => {
-                        let ti_id = TextInputId(tree.payload(node));
-                        let style_id = tree.children(node).find_map(|c| {
-                            (tree.kind(c) == NodeKind::TextStyle)
-                                .then(|| TextStyleId(tree.payload(c)))
-                        });
-                        let display_text = input.text_input(ti_id).map_or_else(String::new, |ti| {
-                            if ti.obscured {
-                                "•".repeat(ti.text.chars().count())
-                            } else {
-                                ti.text.clone()
                             }
-                        });
-                        taffy::compute_leaf_layout(
-                            inputs,
-                            style,
-                            |_, _| 0.0,
-                            |known, _avail| {
+                            LeafMeasure::Text(text_id, texts) => {
+                                texts.measure_for_taffy(text_id, known, avail)
+                            }
+                            LeafMeasure::TextInput(style_id, display_text, texts) => {
                                 texts.measure_text_input_for_taffy(style_id, &display_text, known)
-                            },
-                        )
-                    }
-                    _ => taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO),
-                }
-            },
+                            }
+                        }
+                    })
+                },
+            );
+        }
+
+        solve_taffy_subtree(
+            &mut self.taffy,
+            &self.natural_sizes,
+            tree,
+            texts,
+            media,
+            videos,
+            input,
+            scripts,
+            root_tid,
+            available,
+            has_pictures,
+            true,
         );
         stats.taffy_ran = true;
         self.last_root_size = (root_w, root_h);
@@ -2021,92 +2051,19 @@ impl LayoutTable {
                         AvailableSpace::MaxContent
                     },
                 };
-                let natural_sizes = &self.natural_sizes;
-                let _ = self.taffy.compute_layout_with_measure(
+                solve_taffy_subtree(
+                    &mut self.taffy,
+                    &self.natural_sizes,
+                    tree,
+                    texts,
+                    media,
+                    videos,
+                    input,
+                    scripts,
                     tid,
                     avail,
-                    |inputs, _tid, node_ctx, style| {
-                        let Some(&mut node) = node_ctx else {
-                            return taffy::compute_leaf_layout(
-                                inputs,
-                                style,
-                                |_, _| 0.0,
-                                |_, _| Size::ZERO,
-                            );
-                        };
-                        match tree.kind(node) {
-                            NodeKind::Box => {
-                                if let Some(pic) = single_picture_child(tree, node) {
-                                    match tree.kind(pic) {
-                                        NodeKind::Image => {
-                                            LayoutOutput::from_outer_size(media.measure_for_taffy(
-                                                ImageId(tree.payload(pic)),
-                                                style,
-                                                inputs,
-                                            ))
-                                        }
-                                        NodeKind::Video => {
-                                            LayoutOutput::from_outer_size(videos.measure_for_taffy(
-                                                VideoId(tree.payload(pic)),
-                                                style,
-                                                inputs,
-                                            ))
-                                        }
-                                        _ => taffy::compute_leaf_layout(
-                                            inputs,
-                                            style,
-                                            |_, _| 0.0,
-                                            |_, _| Size::ZERO,
-                                        ),
-                                    }
-                                } else if let Some(&(nw, nh)) =
-                                    natural_sizes.get(&BoxId(tree.payload(node)))
-                                {
-                                    taffy::compute_leaf_layout(
-                                        inputs,
-                                        style,
-                                        |_, _| 0.0,
-                                        |known, _| Size {
-                                            width: known.width.unwrap_or(nw),
-                                            height: known.height.unwrap_or(nh),
-                                        },
-                                    )
-                                } else {
-                                    taffy::compute_leaf_layout(
-                                        inputs,
-                                        style,
-                                        |_, _| 0.0,
-                                        |_, _| Size::ZERO,
-                                    )
-                                }
-                            }
-                            NodeKind::Image => LayoutOutput::from_outer_size(
-                                media.measure_for_taffy(ImageId(tree.payload(node)), style, inputs),
-                            ),
-                            NodeKind::Video => {
-                                LayoutOutput::from_outer_size(videos.measure_for_taffy(
-                                    VideoId(tree.payload(node)),
-                                    style,
-                                    inputs,
-                                ))
-                            }
-                            NodeKind::Text => {
-                                let text_id = TextId(tree.payload(node));
-                                taffy::compute_leaf_layout(
-                                    inputs,
-                                    style,
-                                    |_, _| 0.0,
-                                    |known, avail| texts.measure_for_taffy(text_id, known, avail),
-                                )
-                            }
-                            _ => taffy::compute_leaf_layout(
-                                inputs,
-                                style,
-                                |_, _| 0.0,
-                                |_, _| Size::ZERO,
-                            ),
-                        }
-                    },
+                    true,
+                    false,
                 );
             }
         }

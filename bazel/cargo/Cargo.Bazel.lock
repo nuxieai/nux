@@ -1,5 +1,5 @@
 {
-  "checksum": "8d631afc9e0ea911960a02e407b5b7d17c5221a0920ec4cfab99da52a53982a9",
+  "checksum": "de0d25b7d8a711904d54d4d84b796516b1552016fb3e6b1fd9aa38be2661715b",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5691,8 +5691,8 @@
       "build_script_attrs": {
         "deps": [
           {
-            "id": "regex 1.13.1",
-            "target": "regex"
+            "id": "flate2 1.1.9",
+            "target": "flate2"
           }
         ]
       },
@@ -5721,16 +5721,16 @@
               "target": "bytemuck"
             },
             {
+              "id": "flate2 1.1.9",
+              "target": "flate2"
+            },
+            {
               "id": "libc 0.2.186",
               "target": "libc"
             },
             {
               "id": "png 0.18.1",
               "target": "png"
-            },
-            {
-              "id": "regex 1.13.1",
-              "target": "regex"
             },
             {
               "id": "sha2 0.10.9",
@@ -5853,7 +5853,12 @@
           }
         },
         "deps_dev": {
-          "common": [],
+          "common": [
+            {
+              "id": "regex 1.13.1",
+              "target": "regex"
+            }
+          ],
           "selects": {
             "cfg(target_vendor = \"apple\")": [
               {
@@ -6062,6 +6067,10 @@
     },
     "nux-schema 0.12.0": {
       "common_attrs": {
+        "crate_features": [
+          "default",
+          "schema-metadata"
+        ],
         "deps_dev": [
           {
             "id": "serde_json 1.0.150",

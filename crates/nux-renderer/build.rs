@@ -246,8 +246,12 @@ fn generate_vulkan_spirv_module() -> io::Result<()> {
         ));
     }
 
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let spirv_out_dir = output.join("vulkan_spirv");
+    fs::create_dir_all(&spirv_out_dir)?;
+
     let mut generated = String::from(
-        "// Generated from the frozen upstream SPIR-V headers.\n\
+        "// Generated from the frozen upstream SPIR-V headers (lossless raw-deflate).\n\
          // Do not edit: tools/backend-port/import_vulkan_spirv_headers.py owns the inputs.\n",
     );
     let mut names = std::collections::BTreeSet::new();
@@ -268,14 +272,30 @@ fn generate_vulkan_spirv_module() -> io::Result<()> {
         }
         let words = word
             .find_iter(captures.get(2).unwrap().as_str())
-            .map(|value| value.as_str())
-            .collect::<Vec<_>>();
-        if words.first() != Some(&"0x07230203") {
+            .map(|value| {
+                u32::from_str_radix(value.as_str().trim_start_matches("0x"), 16)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+            })
+            .collect::<io::Result<Vec<u32>>>()?;
+        if words.first() != Some(&0x0723_0203) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{name} does not begin with the SPIR-V magic word"),
             ));
         }
+        let mut raw_bytes = Vec::with_capacity(words.len() * 4);
+        for word_val in &words {
+            raw_bytes.extend_from_slice(&word_val.to_le_bytes());
+        }
+        let mut encoder = flate2::write::DeflateEncoder::new(
+            Vec::new(),
+            flate2::Compression::best(),
+        );
+        io::Write::write_all(&mut encoder, &raw_bytes)?;
+        let compressed = encoder.finish()?;
+        let blob_name = format!("{name}.deflate");
+        fs::write(spirv_out_dir.join(&blob_name), &compressed)?;
+
         if name.contains("atomic") {
             generated.push_str(
                 "#[cfg(any(not(target_os = \"android\"), feature = \"android-vulkan-atomics\"))]\n",
@@ -285,16 +305,11 @@ fn generate_vulkan_spirv_module() -> io::Result<()> {
         }
         generated.push_str("pub(crate) static ");
         generated.push_str(name);
-        generated.push_str(": &[u32] = &[\n");
-        for chunk in words.chunks(8) {
-            generated.push_str("    ");
-            generated.push_str(&chunk.join(", "));
-            generated.push_str(",\n");
-        }
-        generated.push_str("];\n");
+        generated.push_str(": &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/vulkan_spirv/");
+        generated.push_str(&blob_name);
+        generated.push_str("\"));\n");
     }
 
-    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(output.join("vulkan_spirv_embedded.rs"), generated)
 }
 
