@@ -127,7 +127,7 @@ def _immediate_abort_rust_stdlib_impl(ctx):
         # NDK clang compiles C/C++ deps (e.g. vk-mem) with -moutline-atomics on aarch64;
         # enable compiler_builtins' pure-Rust aarch64_outline_atomics so __aarch64_*
         # helpers are provided without llvm-project compiler-rt C sources.
-        args.add("--extra-target-rustflag", "-Ctarget-feature=+outline-atomics")
+        args.add("--extra-target-rustflag=-Ctarget-feature=+outline-atomics")
 
     if target_triple.endswith("apple-ios") or target_triple.endswith("apple-ios-sim"):
         if ctx.fragments.apple.ios_minimum_os_flag:

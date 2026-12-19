@@ -218,7 +218,7 @@
     },
     "//bazel:immediate-abort-sysroot.bzl%immediate_abort_sysroot": {
       "general": {
-        "bzlTransitiveDigest": "bV8KKMt4B+grXqtD1vXSUq3l6jmsginfRHEa0tNRIxQ=",
+        "bzlTransitiveDigest": "K1cwgiAhbtYsLFmp+J/bN8Jkeb+UkH7a1FS6hoXHJT8=",
         "usagesDigest": "tkwhAt+ezjJ+gJ+6KdSralZDZvNYRklNWbrg1DMfCWw=",
         "recordedInputs": [
           "REPO_MAPPING:,rules_rust rules_rust+"
