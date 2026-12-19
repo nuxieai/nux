@@ -113,14 +113,16 @@ done
 header_contract="${verification_root}/public-contract.h"
 cat \
     "${repo_root}/crates/nux-capi/include/nux_capi.generated.h" \
-    "${repo_root}/crates/nux-apple-product-extension/include/nux_product_extension.h" > "${header_contract}"
+    "${repo_root}/crates/nux-apple-product-extension/include/nux_product_extension.h" \
+    "${repo_root}/crates/nux-machine-capi/include/nux_machine.h" > "${header_contract}"
 python3 "${script_dir}/apple_runtime_contract.py" header-symbols \
     "${header_contract}" \
     "portable=${repo_root}/crates/nux-capi/exports-v4-portable.txt" \
     "appleExtension=${repo_root}/crates/nux-capi/exports-v4-apple-metal-extension.txt" \
     "androidExtension=${repo_root}/crates/nux-capi/exports-v4-android-vulkan-extension.txt" \
     "androidAuthoredWgslExtension=${repo_root}/crates/nux-capi/exports-v4-android-authored-wgsl-extension.txt" \
-    "productExtension=${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt"
+    "productExtension=${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt" \
+    "machine=${repo_root}/crates/nux-machine-capi/exports-v1-machine.txt"
 
 for library in "${thin_libraries[@]}"; do
     sections="$("${rust_llvm_readobj}" --sections "${library}")"
@@ -134,7 +136,11 @@ for library in "${thin_libraries[@]}"; do
         "${symbols_path}" \
         "portable=${repo_root}/crates/nux-capi/exports-v4-portable.txt" \
         "appleExtension=${repo_root}/crates/nux-capi/exports-v4-apple-metal-extension.txt" \
-        "productExtension=${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt"
+        "productExtension=${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt" \
+        "machine=${repo_root}/crates/nux-machine-capi/exports-v1-machine.txt"
+    all_symbols_path="${verification_root}/$(basename "${library}").all-symbols"
+    "${rust_llvm_nm}" -j "${library}" > "${all_symbols_path}"
+    python3 "${script_dir}/apple_runtime_contract.py" compiler-free "${all_symbols_path}"
 done
 
 for framework in "${full_framework}" "${ios_framework}"; do
@@ -158,7 +164,7 @@ done
 "${script_dir}/check-nux-capi-layout.py"
 
 headers_dir="$(dirname "${full_macos}")/Headers"
-expected_headers="$(printf '%s\n' module.modulemap nux_capi.generated.h nux_capi.h nux_capi_apple.h nux_product_extension.h)"
+expected_headers="$(printf '%s\n' module.modulemap nux_capi.generated.h nux_capi.h nux_capi_apple.h nux_machine.h nux_product_extension.h)"
 while IFS= read -r packaged_headers; do
     actual_headers="$(cd "${packaged_headers}" && find . -mindepth 1 -maxdepth 1 -print | sed 's#^./##' | LC_ALL=C sort)"
     test "${actual_headers}" = "${expected_headers}"

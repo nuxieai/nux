@@ -9,3 +9,8 @@ module NuxC {
     link framework "CoreVideo"
     link framework "Security"
 }
+
+module NuxMachineC {
+    header "nux_machine.h"
+    export *
+}

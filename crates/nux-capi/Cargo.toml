@@ -19,11 +19,13 @@ apple-metal = ["nux/renderer-metal", "dep:dispatch2", "dep:nux-image-codec", "de
 android-vulkan = ["nux/renderer-vulkan", "dep:nux-image-codec", "dep:nux-renderer", "nux-renderer/renderer-vulkan"]
 apple-authored-msl = ["nux/ore-metal-authored-msl"]
 android-authored-wgsl = ["scripting", "nux/android-authored-wgsl", "dep:nux-project-data-scripting"]
+machine = ["dep:nux-machine-capi"]
 
 [dependencies]
 nux = { path = "../nux", default-features = false }
 nux-binary = { path = "../nux-binary" }
 nux-image-codec = { path = "../nux-image-codec", optional = true }
+nux-machine-capi = { path = "../nux-machine-capi", optional = true }
 nux-project-data-scripting = { path = "../nux-project-data-scripting", optional = true }
 nux-renderer = { path = "../nux-renderer", optional = true, default-features = false }
 nux-ore-metal = { path = "../nux-ore-metal", default-features = false }

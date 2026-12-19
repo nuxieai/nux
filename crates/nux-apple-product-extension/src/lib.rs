@@ -16,6 +16,11 @@
 #[used]
 static BUILD_PROVENANCE: &str = env!("NUX_APPLE_PRODUCT_EXTENSION_BUILD_PROVENANCE");
 
+// Link `nux-machine-capi` into the unified Apple staticlib so all `nux_machine_*`
+// C ABI entrypoints are exported alongside `nux_*` from one fat-LTO archive.
+#[cfg(feature = "apple-runtime")]
+extern crate nux_machine_capi;
+
 /// Import caller-authenticated Nuxie scene bytes after enabling the authored-
 /// data converter format and trusted native-shader authority used by published
 /// product experiences.

@@ -170,7 +170,9 @@ contract_fingerprint="$({
         "${repo_root}/crates/nux-capi/exports-v4-android-authored-wgsl-extension.txt" \
         "${repo_root}/crates/nux-apple-product-extension/include/nux_product_extension.h" \
         "${repo_root}/crates/nux-apple-product-extension/include/module.modulemap" \
-        "${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt"
+        "${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt" \
+        "${repo_root}/crates/nux-machine-capi/include/nux_machine.h" \
+        "${repo_root}/crates/nux-machine-capi/exports-v1-machine.txt"
 } | shasum -a 256 | awk '{ print $1 }')"
 
 xcode_version="$(xcodebuild -version | sed -n 's/^Xcode //p')"
@@ -245,6 +247,7 @@ cp "${repo_root}/crates/nux-capi/include/nux_capi.generated.h" "${headers_dir}/"
 cp "${repo_root}/crates/nux-capi/include/nux_capi_apple.h" "${headers_dir}/"
 cp "${repo_root}/crates/nux-apple-product-extension/include/nux_product_extension.h" "${headers_dir}/"
 cp "${repo_root}/crates/nux-apple-product-extension/include/module.modulemap" "${headers_dir}/"
+cp "${repo_root}/crates/nux-machine-capi/include/nux_machine.h" "${headers_dir}/"
 
 if [[ "${simulator_only}" -eq 1 ]]; then
     # The slice is the thin build a full run puts in the simulator slice's
@@ -308,10 +311,10 @@ PY
         = "BUILD_INPUTS.json Info.plist LICENSE THIRD_PARTY_NOTICES.md ios-arm64-simulator"
     packaged_library="${simulator_framework}/ios-arm64-simulator/libnux_apple_product_extension-simulator.a"
     test "$(lipo -archs "${packaged_library}")" = "arm64"
-    for header in module.modulemap nux_capi.generated.h nux_capi.h nux_capi_apple.h nux_product_extension.h; do
+    for header in module.modulemap nux_capi.generated.h nux_capi.h nux_capi_apple.h nux_machine.h nux_product_extension.h; do
         cmp "${headers_dir}/${header}" "${simulator_framework}/ios-arm64-simulator/Headers/${header}"
     done
-    test "$(find "${simulator_framework}/ios-arm64-simulator/Headers" -mindepth 1 | wc -l | tr -d '[:space:]')" = 5
+    test "$(find "${simulator_framework}/ios-arm64-simulator/Headers" -mindepth 1 | wc -l | tr -d '[:space:]')" = 6
     rust_compiler="$(rustup which --toolchain "${rust_toolchain}" rustc)"
     rust_host="$("${rust_compiler}" -vV | sed -n 's/^host: //p')"
     rust_bin="$("${rust_compiler}" --print sysroot)/lib/rustlib/${rust_host}/bin"
@@ -325,7 +328,10 @@ PY
         "${verification_root}/symbols" \
         "portable=${repo_root}/crates/nux-capi/exports-v4-portable.txt" \
         "appleExtension=${repo_root}/crates/nux-capi/exports-v4-apple-metal-extension.txt" \
-        "productExtension=${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt"
+        "productExtension=${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt" \
+        "machine=${repo_root}/crates/nux-machine-capi/exports-v1-machine.txt"
+    "${rust_bin}/llvm-nm" -j "${packaged_library}" > "${verification_root}/all-symbols"
+    python3 "${script_dir}/apple_runtime_contract.py" compiler-free "${verification_root}/all-symbols"
     python3 "${script_dir}/apple_runtime_contract.py" inputs \
         "${simulator_framework}/BUILD_INPUTS.json" "${build_inputs_hash}"
     strings "${packaged_library}" > "${verification_root}/provenance-strings"

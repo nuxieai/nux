@@ -6,7 +6,7 @@ repo_root="$(cd -P "${script_dir}/.." && pwd -P)"
 rust_toolchain="1.94.1"
 ndk_version="29.0.14206865"
 android_api="23"
-features="android-vulkan,scripting,android-authored-wgsl"
+features="android-vulkan,scripting,android-authored-wgsl,machine"
 targets=(aarch64-linux-android x86_64-linux-android)
 abis=(arm64-v8a x86_64)
 
@@ -106,10 +106,10 @@ if [[ "${plan_only}" -eq 1 ]]; then
         'android-api: 23' \
         'targets: aarch64-linux-android x86_64-linux-android' \
         'abis: arm64-v8a x86_64' \
-        'features: android-vulkan,scripting,android-authored-wgsl' \
+        'features: android-vulkan,scripting,android-authored-wgsl,machine' \
         "luau-bytecode-versions: ${luau_bounds_range}" \
-        'archive-tree: include/nux_capi.generated.h plus libnux_capi.so for each ABI' \
-        'qualification: ABI4 layout/header/exports, ELF architecture/DT_NEEDED/16-KiB LOAD alignment, provenance, checksums, size budget'
+        'archive-tree: include/nux_capi.generated.h, include/nux_machine.h, plus libnux_capi.so for each ABI' \
+        'qualification: ABI4 layout/header/exports, machine header/exports, ELF architecture/DT_NEEDED/API 23 loader checks, 16-KiB LOAD alignment, compiler-free, provenance, checksums, size budget'
     exit 0
 fi
 
@@ -253,7 +253,9 @@ for relative in \
     crates/nux-capi/exports-v4-portable.txt \
     crates/nux-capi/exports-v4-apple-metal-extension.txt \
     crates/nux-capi/exports-v4-android-vulkan-extension.txt \
-    crates/nux-capi/exports-v4-android-authored-wgsl-extension.txt
+    crates/nux-capi/exports-v4-android-authored-wgsl-extension.txt \
+    crates/nux-machine-capi/exports-v1-machine.txt \
+    crates/nux-machine-capi/include/nux_machine.h
 do
     if [[ ! -f "${repo_root}/${relative}" ]]; then
         echo "ABI-v4 release contract is missing: ${relative}" >&2
@@ -325,6 +327,8 @@ done
 
 cp "${repo_root}/crates/nux-capi/include/nux_capi.generated.h" \
     "${prebuilt_root}/include/nux_capi.generated.h"
+cp "${repo_root}/crates/nux-machine-capi/include/nux_machine.h" \
+    "${prebuilt_root}/include/nux_machine.h"
 if [[ "${NUX_SIZE_PROFILE:-0}" == "1" ]]; then
     mkdir -p "${size_profiles_dir}"
     for abi in "${abis[@]}"; do

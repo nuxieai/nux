@@ -14,10 +14,11 @@ path = "lib.rs"
 
 [features]
 "default" = ["apple-runtime"]
-"apple-runtime" = ["nux-capi/apple-authored-msl", "nux-capi/apple-metal", "nux-capi/scripting"]
+"apple-runtime" = ["dep:nux-machine-capi", "nux-capi/apple-authored-msl", "nux-capi/apple-metal", "nux-capi/scripting"]
 
 [dependencies]
 "nux-capi" = { "path" = "../nux-capi", "default-features" = false }
+"nux-machine-capi" = { "path" = "../nux-machine-capi", "optional" = true }
 "nux-project-data-scripting" = { "path" = "../nux-project-data-scripting" }
 
 [dev-dependencies]

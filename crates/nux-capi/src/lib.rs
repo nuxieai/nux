@@ -22,6 +22,12 @@
 mod live_moves;
 pub use live_moves::*;
 
+// Link `nux-machine-capi` into the unified Android cdylib so all `nux_machine_*`
+// entrypoints are exported alongside `nux_*` while keeping `nux_machine.h` separate
+// from `nux_capi.generated.h`.
+#[cfg(feature = "machine")]
+extern crate nux_machine_capi;
+
 mod asset_catalog;
 mod executor;
 pub use executor::*;
