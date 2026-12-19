@@ -85,6 +85,7 @@ class LaneTests(unittest.TestCase):
                 self.assertEqual(step['agents']['nuxie-platform'], 'macos')
                 self.assertEqual(self.execute(step), [
                     ['tools/bazel/install.sh'],
+                    ['rustup', 'toolchain', 'install', '1.94.1', '--profile', 'minimal', '--component', 'llvm-tools', '--no-self-update'],
                     ['make', 'nux-capi-distribution-contract-test', 'nux-capi-xcframeworks'],
                 ])
                 if environment:
