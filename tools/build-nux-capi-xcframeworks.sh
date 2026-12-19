@@ -99,6 +99,7 @@ ditto_path="$(command -v ditto)"
 swift_path="$(command -v swift)"
 clang_path="$(xcrun --find clang)"
 strip_path="$(xcrun --find strip)"
+nm_path="$(xcrun --find nm)"
 runtime_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${repo_root}/crates/nux-apple-product-extension/Cargo.toml" | head -1)"
 source_revision="$(git -C "${repo_root}" rev-parse --verify HEAD)"
 luau_bytecode_bounds_json="$(python3 "${script_dir}/apple_runtime_contract.py" luau-bytecode-bounds --repo-root "${repo_root}")"
@@ -126,6 +127,7 @@ simulator_framework="${output_root}/simulator/Nux.xcframework"
 simulator_archive="${output_root}/Nux-simulator.xcframework.zip"
 metadata_path="${output_root}/artifact-set.json"
 size_report_path="${output_root}/SIZE_REPORT.json"
+size_profiles_dir="${output_root}/size-profiles"
 build_inputs_path="${build_root}/BUILD_INPUTS.json"
 
 # Either kind of build clears the other's products, so one output directory
@@ -141,7 +143,8 @@ rm -rf \
     "${ios_archive}" \
     "${simulator_archive}" \
     "${metadata_path}" \
-    "${size_report_path}"
+    "${size_report_path}" \
+    "${size_profiles_dir}"
 if [[ "${simulator_only}" -eq 1 ]]; then
     mkdir -p \
         "${stripped_root}" \
@@ -216,9 +219,25 @@ for target in "${targets[@]}"; do
         --remove-section=__LLVM,__bitcode \
         --remove-section=__LLVM,__cmdline \
         "${stripped_root}/${target}/libnux_apple_product_extension.a"
+    if [[ "${NUX_SIZE_PROFILE:-0}" == "1" ]]; then
+        mkdir -p "${size_profiles_dir}"
+        python3 "${script_dir}/size-breakdown.py" \
+            "${stripped_root}/${target}/libnux_apple_product_extension.a" \
+            --nm "${nm_path}" \
+            --json "${size_profiles_dir}/libnux_apple_product_extension.${target}.pre-strip.json" \
+            --save-symbols "${size_profiles_dir}/libnux_apple_product_extension.${target}.pre-strip.symbols.txt" \
+            --quiet
+    fi
     # Preserve externally linkable symbols and relocations; local/debug symbols
     # are not part of the shipped static-library contract.
     "${strip_path}" -S -x "${stripped_root}/${target}/libnux_apple_product_extension.a"
+    if [[ "${NUX_SIZE_PROFILE:-0}" == "1" ]]; then
+        python3 "${script_dir}/size-breakdown.py" \
+            "${stripped_root}/${target}/libnux_apple_product_extension.a" \
+            --nm "${nm_path}" \
+            --json "${size_profiles_dir}/libnux_apple_product_extension.${target}.stripped.json" \
+            --quiet
+    fi
 done
 
 cp "${repo_root}/crates/nux-capi/include/nux_capi.h" "${headers_dir}/"

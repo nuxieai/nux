@@ -273,6 +273,7 @@ if [[ "${_NUXIE_POOL_NESTED:-}" != "1" && "${_NUXIE_LOCAL_FIRST_DECISION:-}" != 
         --source-date-epoch "${source_date_epoch}" \
         --ndk-root "${resolved_ndk_root}" || dist_status=$?
     if [[ "${dist_status}" -eq 0 ]]; then
+        rm -rf "${output_root}/size-profiles"
         exit 0
     elif [[ "${dist_status}" -ne 10 ]]; then
         exit "${dist_status}"
@@ -292,8 +293,9 @@ archive="${output_root}/NuxAndroid.zip"
 metadata="${output_root}/NuxAndroid.json"
 published_inputs="${output_root}/NuxAndroid-BUILD_INPUTS.json"
 size_report="${output_root}/NuxAndroid-SIZE_REPORT.json"
+size_profiles_dir="${output_root}/size-profiles"
 
-rm -rf "${build_root}"
+rm -rf "${build_root}" "${size_profiles_dir}"
 rm -f "${archive}" "${metadata}" "${published_inputs}" "${size_report}"
 mkdir -p \
     "${prebuilt_root}/include" \
@@ -330,9 +332,27 @@ cp "${ndk_sysroot_lib}/aarch64-linux-android/libc++_shared.so" \
     "${prebuilt_root}/jniLibs/arm64-v8a/libc++_shared.so"
 cp "${ndk_sysroot_lib}/x86_64-linux-android/libc++_shared.so" \
     "${prebuilt_root}/jniLibs/x86_64/libc++_shared.so"
+if [[ "${NUX_SIZE_PROFILE:-0}" == "1" ]]; then
+    mkdir -p "${size_profiles_dir}"
+    for abi in "${abis[@]}"; do
+        python3 "${script_dir}/size-breakdown.py" \
+            "${prebuilt_root}/jniLibs/${abi}/libnux_capi.so" \
+            --nm "${ndk_bin}/llvm-nm" \
+            --json "${size_profiles_dir}/libnux_capi.${abi}.pre-strip.json" \
+            --save-symbols "${size_profiles_dir}/libnux_capi.${abi}.pre-strip.symbols.txt" \
+            --quiet
+    done
+fi
 for abi in "${abis[@]}"; do
     "${ndk_bin}/llvm-strip" --strip-unneeded \
         "${prebuilt_root}/jniLibs/${abi}/libnux_capi.so"
+    if [[ "${NUX_SIZE_PROFILE:-0}" == "1" ]]; then
+        python3 "${script_dir}/size-breakdown.py" \
+            "${prebuilt_root}/jniLibs/${abi}/libnux_capi.so" \
+            --nm "${ndk_bin}/llvm-nm" \
+            --json "${size_profiles_dir}/libnux_capi.${abi}.stripped.json" \
+            --quiet
+    fi
 done
 
 python3 "${script_dir}/android_runtime_contract.py" package \

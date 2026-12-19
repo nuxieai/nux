@@ -1029,6 +1029,8 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
         raise ValueError(
             f"Android distribution output path {output_root} must be separate from trusted homelab receipts under {repo_root / '.nuxie/homelab'}"
         )
+    if os.environ.get("NUX_SIZE_PROFILE") == "1":
+        return ANDROID_DISTRIBUTION_FALLBACK_EXIT
 
     router = pool_router(["--nosystem_rc", "--nohome_rc"])
     if router is None or getattr(router, "runtime_android_distribution_supported", 0) < 1:
