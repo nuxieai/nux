@@ -2028,7 +2028,19 @@ impl BackgroundShaderCompiler {
         let compilerThread = unsafe { &mut *self.m_compilerThread.get() };
         if compilerThread.is_none() {
             let thread_self = CompilerSelfPtr(self as *const Self);
-            *compilerThread = Some(thread::spawn(move || Self::threadMain(thread_self)));
+            match thread::Builder::new().spawn(move || Self::threadMain(thread_self)) {
+                Ok(handle) => *compilerThread = Some(handle),
+                Err(_) => {
+                    // Fall back to the precompiled uber-shader path when the OS
+                    // refuses to spawn a background compiler thread.
+                    unsafe {
+                        (&mut *self.m_finishedJobs.get()).push(job);
+                    }
+                    drop(lock);
+                    self.m_workFinishedCondition.notify_all();
+                    return;
+                }
+            }
         }
         unsafe {
             (&mut *self.m_pendingJobs.get()).push_back(job);

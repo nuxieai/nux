@@ -37,10 +37,12 @@
 //    only when the call returns NUX_MACHINE_OK, except where a function says
 //    otherwise. Every out pointer must be non-NULL unless its function says it
 //    may be NULL.
-// 6. No call can crash the process on a NULL pointer, a handle the session
-//    list does not hold, or a fault inside the machine: a panic inside a call
-//    is caught, the call returns NUX_MACHINE_PANICKED, and every later call on
-//    that session returns NUX_MACHINE_PANICKED except `nux_machine_session_free`.
+// 6. No call can crash the process on a NULL pointer or a handle the session
+//    list does not hold. Shipping mobile binaries compile with abort-on-panic
+//    and enforce panic-freedom structurally; in non-abort host/test builds
+//    compiled with unwind, a panic inside a call is caught, the call returns
+//    NUX_MACHINE_PANICKED, and every later call on that session returns
+//    NUX_MACHINE_PANICKED except `nux_machine_session_free`.
 //
 // THE EFFECT ROWS
 //

@@ -460,7 +460,7 @@ impl AnimationDef {
     fn end_seconds(&self) -> f32 {
         let fps = self.fps.max(1) as f32;
         if self.enable_work_area {
-            self.work_end as f32 / fps
+            self.work_end.max(self.work_start) as f32 / fps
         } else {
             self.duration as f32 / fps
         }
@@ -5861,5 +5861,20 @@ mod tests {
             after_tiny_dt > mid_val,
             "expected positive carried velocity to overshoot past {mid_val}, got {after_tiny_dt}"
         );
+    }
+
+    #[test]
+    fn reversed_work_area_bounds_do_not_panic() {
+        let mut anim = AnimationDef::new();
+        anim.fps = 60;
+        anim.duration = 120;
+        anim.enable_work_area = true;
+        anim.work_start = 90;
+        anim.work_end = 30;
+        let start = anim.start_seconds();
+        let end = anim.end_seconds();
+        assert!(start <= end, "end_seconds ({end}) must be >= start_seconds ({start})");
+        assert_eq!(1.0f32.clamp(start, end), start);
+        assert_eq!(anim.duration_seconds(), 0.0);
     }
 }

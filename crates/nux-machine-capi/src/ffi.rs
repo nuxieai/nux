@@ -4800,6 +4800,7 @@ mod tests {
         sessions().remove(&0x50);
     }
 
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_panic_inside_a_call_poisons_the_session() {
         let session = listed(0x20);
