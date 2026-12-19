@@ -63,6 +63,9 @@ SHIPPING_FEATURES = ["apple-runtime"]
 RETIRED_PACKAGES = {
     "nux-apple-runtime",
     "nux-container",
+    "nux-luau-ast",
+    "nux-luau-bytecode",
+    "nux-luau-compiler",
     "nux-machine-capi-compile",
     "nux-machine-harness",
     "nuxie-apple-adapter",

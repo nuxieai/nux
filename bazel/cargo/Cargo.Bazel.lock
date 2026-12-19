@@ -1,5 +1,5 @@
 {
-  "checksum": "e5faef1f176eea9db7ca1912b1ee32b94c493e5489da30e8e0b63624fdacceec",
+  "checksum": "8d631afc9e0ea911960a02e407b5b7d17c5221a0920ec4cfab99da52a53982a9",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4927,6 +4927,7 @@
           "apple-authored-msl",
           "apple-metal",
           "default",
+          "machine",
           "scripting",
           "scripting-luau"
         ],

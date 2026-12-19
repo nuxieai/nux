@@ -164,6 +164,10 @@ done
 "${script_dir}/check-nux-capi-layout.py"
 
 headers_dir="$(dirname "${full_macos}")/Headers"
+cmp "${repo_root}/crates/nux-capi/include/nux_capi.generated.h" "${headers_dir}/nux_capi.generated.h"
+cmp "${repo_root}/crates/nux-apple-product-extension/include/nux_product_extension.h" "${headers_dir}/nux_product_extension.h"
+cmp "${repo_root}/crates/nux-machine-capi/include/nux_machine.h" "${headers_dir}/nux_machine.h"
+cmp "${repo_root}/crates/nux-apple-product-extension/include/module.modulemap" "${headers_dir}/module.modulemap"
 expected_headers="$(printf '%s\n' module.modulemap nux_capi.generated.h nux_capi.h nux_capi_apple.h nux_machine.h nux_product_extension.h)"
 while IFS= read -r packaged_headers; do
     actual_headers="$(cd "${packaged_headers}" && find . -mindepth 1 -maxdepth 1 -print | sed 's#^./##' | LC_ALL=C sort)"

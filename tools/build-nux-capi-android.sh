@@ -325,6 +325,8 @@ for index in "${!targets[@]}"; do
             --output "${prebuilt_root}/jniLibs/${abis[index]}/libnux_capi.so"
 done
 
+cp "${repo_root}/THIRD_PARTY_NOTICES.md" \
+    "${prebuilt_root}/THIRD_PARTY_NOTICES.md"
 cp "${repo_root}/crates/nux-capi/include/nux_capi.generated.h" \
     "${prebuilt_root}/include/nux_capi.generated.h"
 cp "${repo_root}/crates/nux-machine-capi/include/nux_machine.h" \

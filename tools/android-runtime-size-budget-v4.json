@@ -5,6 +5,7 @@
     "archiveBytes": 10485760,
     "expandedBytes": 22020096,
     "fileBytes": {
+      "THIRD_PARTY_NOTICES.md": 65536,
       "include/nux_capi.generated.h": 524288,
       "include/nux_machine.h": 262144,
       "jniLibs/arm64-v8a/libnux_capi.so": 9961472,
