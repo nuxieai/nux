@@ -209,6 +209,7 @@ pub struct NativeMetalFactory {
     /// capability/selector trace and split native ownership across two
     /// RenderContextMetal instances.
     mechanical: Rc<RefCell<mechanical_render_context::MechanicalRenderContext>>,
+    in_flight_tracker: Arc<mechanical_render_context::InFlightTracker>,
     mode: RenderMode,
 }
 
@@ -423,6 +424,7 @@ impl NativeMetalFactory {
             width,
             height,
         )?;
+        let in_flight_tracker = mechanical.in_flight_tracker();
         let mechanical = Rc::new(RefCell::new(mechanical));
         Ok(Self {
             device,
@@ -432,6 +434,7 @@ impl NativeMetalFactory {
             target_width: width,
             target_height: height,
             mechanical,
+            in_flight_tracker,
             mode,
         })
     }
@@ -475,17 +478,67 @@ impl NativeMetalFactory {
             .use_deterministic_validation_thresholds();
     }
 
+    /// Drains all committed in-flight Metal render, presentation, and ORE
+    /// command buffers on this factory. Used before surface resize, detach, or
+    /// explicit synchronization boundaries.
+    pub fn wait_for_gpu(&self) -> Result<(), RendererError> {
+        self.mechanical
+            .try_borrow_mut()
+            .map_err(|_| {
+                RendererError::NativeMetal(
+                    "cannot wait for GPU while Metal render context is actively borrowed".into(),
+                )
+            })?
+            .wait_for_gpu()
+    }
+
+    /// Returns whether any previously committed asynchronous Metal render,
+    /// presentation, or ORE command buffer has reported a GPU execution error.
+    pub fn has_async_gpu_error(&self) -> bool {
+        self.in_flight_tracker.has_async_gpu_error()
+    }
+
+    /// Consumes the first unreported asynchronous GPU execution error, if any,
+    /// before starting a new frame while keeping `has_async_gpu_error()` set.
+    pub fn take_pending_async_gpu_error(&self) -> Option<RendererError> {
+        self.in_flight_tracker
+            .take_async_error()
+            .map(RendererError::NativeMetal)
+    }
+
+    /// Clears per-frame offscreen canvas / ORE sub-pass completion tokens
+    /// before starting replay for a new presentation frame.
+    pub fn clear_frame_sub_completions(&self) {
+        self.mechanical.borrow_mut().clear_frame_sub_completions();
+    }
+
+    /// Captures the most recent ORE command-buffer completion token so the
+    /// enclosing presentation frame can observe its result directly.
+    pub fn capture_last_ore_submission(&self) {
+        self.mechanical.borrow_mut().capture_last_ore_submission();
+    }
+
     /// Replaces the dimensions used by subsequently created frames. Resize is
     /// rejected while the persistent mechanical context has an active frame;
-    /// completed generations are retired only after their source submission.
+    /// in-flight frames are drained before swapping the target generation.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RendererError> {
         validate_extent(width, height, self.source_capabilities().max_texture_size)?;
         // Construct every size-dependent Metal owner before replacement. If
         // any allocation fails, the current generation remains intact.
         let replacement = make_native_target_texture(&self.device, width, height)?;
-        self.mechanical
-            .borrow_mut()
-            .replace_target(replacement.clone(), width, height)?;
+        let mut mechanical = self.mechanical.try_borrow_mut().map_err(|_| {
+            RendererError::NativeMetal(
+                "cannot resize while Metal render context is actively borrowed".into(),
+            )
+        })?;
+        if mechanical.is_active_frame() {
+            return Err(RendererError::NativeMetal(
+                "cannot replace a mechanical target during an active frame".into(),
+            ));
+        }
+        mechanical.wait_for_gpu()?;
+        mechanical.replace_target(replacement.clone(), width, height)?;
+        drop(mechanical);
         *self.target_texture.borrow_mut() = replacement;
         self.target_width = width;
         self.target_height = height;
@@ -780,6 +833,54 @@ impl NativeMetalFactory {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct MetalRenderBufferSlotSync {
+    tracker: Option<Arc<mechanical_render_context::InFlightTracker>>,
+    last_mapped_back: Option<usize>,
+    slot_ever_mapped: [bool; 3],
+    slot_fence_epoch: [u64; 3],
+}
+
+impl MetalRenderBufferSlotSync {
+    pub(crate) fn is_attached(&self) -> bool {
+        self.tracker.is_some()
+    }
+}
+
+/// Synchronizes a mutable `RiveRenderBufferHandle` slot against committed
+/// Metal render submissions before CPU `map_mut` overwrites a recycled slot.
+/// Accesses the shared `InFlightTracker` directly so synchronization is never
+/// bypassed when `MechanicalRenderContext` is actively borrowed (e.g. inside
+/// `NativeMetalFactory::with_ore_context`).
+pub(crate) fn sync_mutable_render_buffer_slot(
+    back_idx: usize,
+    sync: &mut MetalRenderBufferSlotSync,
+) {
+    if back_idx >= sync.slot_fence_epoch.len() {
+        return;
+    }
+    let Some(tracker) = sync.tracker.as_ref() else {
+        return;
+    };
+    let current_epoch = tracker.current_submission_epoch();
+    if sync.last_mapped_back.is_some_and(|prev| prev != back_idx) {
+        // `frontBufferIdx()` advanced `back_idx` on the submission that
+        // switched `front` away from `retired_slot = (back_idx + 1) % 3`, so
+        // every submission that could have read `retired_slot` has epoch
+        // `<= current_epoch - 1`.
+        let retired_slot = (back_idx + 1) % 3;
+        if sync.slot_ever_mapped[retired_slot] {
+            sync.slot_fence_epoch[retired_slot] = current_epoch.saturating_sub(1);
+        }
+    }
+    sync.last_mapped_back = Some(back_idx);
+    sync.slot_ever_mapped[back_idx] = true;
+    let required_epoch = sync.slot_fence_epoch[back_idx];
+    if required_epoch != 0 {
+        tracker.wait_until_submission_completed(required_epoch);
+    }
+}
+
 /// Project the exact renderer-owned image through ORE's typed Metal bridge.
 /// The mechanical execution anchor proves the source texture's backend before
 /// interpreting its nativeHandle as an Objective-C MTLTexture.
@@ -898,8 +999,14 @@ impl Factory for NativeMetalFactory {
             size_in_bytes,
         );
         let domain = mechanical.borrow().resource_domain();
+        let tracker = Arc::clone(&self.in_flight_tracker);
         let source_buffer = source_buffer.map(|buffer| {
-            buffer.with_execution_domain(domain, Rc::clone(&mechanical) as Rc<dyn Any>)
+            buffer
+                .with_execution_domain(domain, Rc::clone(&mechanical) as Rc<dyn Any>)
+                .with_metal_slot_sync(MetalRenderBufferSlotSync {
+                    tracker: Some(tracker),
+                    ..MetalRenderBufferSlotSync::default()
+                })
         });
         Box::new(
             source_buffer.unwrap_or_else(|| panic!("mechanical render-buffer owner was not valid")),
@@ -2241,7 +2348,15 @@ impl NativeMetalFrame {
         completion: mechanical_render_context::MechanicalCompletionToken,
     ) -> Result<NativeMetalFrameOutput, RendererError> {
         let source_mode = self.mechanical.borrow().mode();
-        completion.wait()?;
+        if let Err(error) = completion.wait() {
+            if let RendererError::NativeMetal(ref msg) = error {
+                self.mechanical
+                    .borrow()
+                    .in_flight_tracker()
+                    .clear_pending_error_if_eq(msg);
+            }
+            return Err(error);
+        }
         let source_metrics = self.mechanical.borrow().execution_inventory();
         let (width, height, texture) = {
             let mechanical = self.mechanical.borrow();
@@ -2295,15 +2410,18 @@ impl NativeMetalFrame {
         &mut self,
         drawable: &ProtocolObject<dyn objc2_metal::MTLDrawable>,
         readback: Option<&NativeMetalReadback>,
+        on_present_complete: Option<Box<dyn FnOnce() + Send>>,
+        on_async_failure: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<NativeMetalExecutionInventory, RendererError> {
         let source_mode = self.mechanical.borrow().mode();
-        let completion = self.mechanical.borrow_mut().finish_present(
+        let _completion = self.mechanical.borrow_mut().finish_present(
             self.frame_number,
             self.frame_number,
             drawable,
             readback,
+            on_present_complete,
+            on_async_failure,
         )?;
-        completion.wait()?;
         let source_metrics = self.mechanical.borrow().execution_inventory();
         Ok(NativeMetalExecutionInventory::from_execution(
             source_mode,

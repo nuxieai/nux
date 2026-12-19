@@ -25,10 +25,11 @@ use super::*;
 use crate::mechanical_port::source::renderer::src::ore::metal::ore_buffer_metal_hpp::{
     BufferErrorSink, BufferMetalContextState,
 };
+use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_resource_hpp::AnyResourceHandle;
 
@@ -42,7 +43,12 @@ use objc2::rc::Retained;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 use objc2::runtime::ProtocolObject;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice};
+use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice};
+
+/// Default ring depth for in-flight Metal frames, matching
+/// `RenderContextMetalImpl`'s `kBufferRingSize` (= 3) and triple-buffered
+/// Metal swapchains.
+pub const MAX_IN_FLIGHT_FRAMES: usize = 3;
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 type NativeMetalDevice = Option<Retained<ProtocolObject<dyn MTLDevice>>>;
@@ -57,10 +63,434 @@ type NativeMetalQueue = Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>;
 type NativeMetalQueue = Option<()>;
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-type NativeMetalCommandBuffer = Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>;
+pub(crate) type RetainedMetalCommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+
+#[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+pub(crate) type RetainedMetalCommandBuffer = ();
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+type NativeMetalCommandBuffer = Option<RetainedMetalCommandBuffer>;
 
 #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
 type NativeMetalCommandBuffer = Option<()>;
+
+struct MetalSubmissionCompletionInner {
+    result: Option<Result<(), String>>,
+    on_error: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Product-facing result token for one ORE Metal command-buffer completion
+/// installed by `endFrame` / `end_frame_with_completion`.
+#[derive(Clone)]
+pub struct MetalSubmissionCompletion {
+    inner: Arc<(Mutex<MetalSubmissionCompletionInner>, Condvar)>,
+}
+
+impl MetalSubmissionCompletion {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(MetalSubmissionCompletionInner {
+                    result: None,
+                    on_error: None,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub fn result(&self) -> Option<Result<(), String>> {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .result
+            .clone()
+    }
+
+    pub fn wait(&self) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.result.is_none() {
+            guard = self
+                .inner
+                .1
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        guard
+            .result
+            .clone()
+            .unwrap_or_else(|| Err("ORE Metal completion missing result".to_owned()))
+    }
+
+    pub fn set_error_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let fire_now = {
+            let mut guard = self
+                .inner
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.result.as_ref() {
+                Some(Err(_)) => true,
+                Some(Ok(())) => false,
+                None => {
+                    guard.on_error = Some(hook.clone());
+                    false
+                }
+            }
+        };
+        if fire_now {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || hook()));
+        }
+    }
+
+    pub(crate) fn complete(&self, result: Result<(), String>) {
+        let failed = result.is_err();
+        let hook = {
+            let mut guard = self
+                .inner
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.result = Some(result);
+            self.inner.1.notify_all();
+            guard.on_error.take()
+        };
+        if failed {
+            if let Some(hook) = hook {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || hook()));
+            }
+        }
+    }
+}
+
+struct InFlightEntry {
+    serial: u64,
+    serial_completed: bool,
+    fully_retired: bool,
+}
+
+struct FramePipeliningInner {
+    in_flight: VecDeque<InFlightEntry>,
+    max_in_flight: usize,
+    retired_serial: u64,
+    peak_in_flight: usize,
+    // Keyed by underlying root `MTLTexture` pointer identity so multiple
+    // wrappers (`makeTexture`, `wrap_native_texture`, `wrapRiveTexture`,
+    // `mtlWrapTarget`) share upload fences; pruned as frames retire.
+    texture_use_serials: HashMap<usize, u64>,
+    pending_error: Option<String>,
+    had_error: bool,
+    on_error: Option<Arc<dyn Fn(String) + Send + Sync>>,
+}
+
+/// Bounded in-flight frame coordinator shared between `ContextMetal`,
+/// `TextureMetal`, and each committed command buffer's asynchronous completion
+/// handler.
+///
+/// Tracks committed serials in submission order with contiguous FIFO retirement:
+/// - `beginFrame` blocks only when `max_in_flight` frames have not yet retired,
+///   allowing `< max_in_flight` frames to overlap asynchronously with the GPU;
+/// - `mark_serial_completed` advances `completedSerial` monotonically (`Release`)
+///   strictly across the contiguous front of completed serials before product
+///   result publication;
+/// - `retire` pops contiguous fully-retired front entries only AFTER product
+///   results are published, ensuring `waitForGPU`, `Drop`, `prune_retired_commands`,
+///   and `BufferMetal` backing reuse never observe a premature release even under
+///   out-of-order completion handler dispatch.
+pub(crate) struct FramePipeliningState {
+    inner: Mutex<FramePipeliningInner>,
+    completed_cv: Condvar,
+    completed_serial: Arc<AtomicU64>,
+}
+
+impl FramePipeliningState {
+    pub(crate) fn new(completed_serial: Arc<AtomicU64>, max_in_flight: usize) -> Arc<Self> {
+        let bounded = max_in_flight.max(1);
+        Arc::new(Self {
+            inner: Mutex::new(FramePipeliningInner {
+                in_flight: VecDeque::with_capacity(bounded),
+                max_in_flight: bounded,
+                retired_serial: 0,
+                peak_in_flight: 0,
+                texture_use_serials: HashMap::new(),
+                pending_error: None,
+                had_error: false,
+                on_error: None,
+            }),
+            completed_cv: Condvar::new(),
+            completed_serial,
+        })
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, FramePipeliningInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn max_in_flight(&self) -> usize {
+        self.lock_inner().max_in_flight
+    }
+
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.lock_inner().in_flight.len()
+    }
+
+    pub(crate) fn peak_in_flight(&self) -> usize {
+        self.lock_inner().peak_in_flight
+    }
+
+    pub(crate) fn retired_serial(&self) -> u64 {
+        self.lock_inner().retired_serial
+    }
+
+    /// Blocks only when `max_in_flight` committed frames are still unretired.
+    pub(crate) fn wait_for_slot(&self) {
+        let mut inner = self.lock_inner();
+        while inner.in_flight.len() >= inner.max_in_flight {
+            inner = self
+                .completed_cv
+                .wait(inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Records that `texture_id` (root native `MTLTexture` identity) was bound
+    /// as a sampled texture or render-pass attachment in `serial`.
+    pub(crate) fn record_texture_use(&self, texture_id: usize, serial: u64) {
+        if texture_id == 0 || serial == 0 {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        inner
+            .texture_use_serials
+            .entry(texture_id)
+            .and_modify(|existing| *existing = (*existing).max(serial))
+            .or_insert(serial);
+    }
+
+    /// Blocks while any committed in-flight frame using `texture_id` has not
+    /// yet retired. Never blocks on an uncommitted current-frame use.
+    pub(crate) fn wait_for_texture_in_flight_use(&self, texture_id: usize) {
+        if texture_id == 0 {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        let Some(target_serial) = inner.texture_use_serials.get(&texture_id).copied() else {
+            return;
+        };
+        while inner
+            .in_flight
+            .front()
+            .is_some_and(|oldest| oldest.serial <= target_serial)
+        {
+            inner = self
+                .completed_cv
+                .wait(inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    pub(crate) fn set_error_hook(&self, hook: Option<Arc<dyn Fn(String) + Send + Sync>>) {
+        let mut inner = self.lock_inner();
+        inner.on_error = hook;
+    }
+
+    pub(crate) fn record_error(&self, error: String) {
+        let hook = {
+            let mut inner = self.lock_inner();
+            inner.had_error = true;
+            inner.pending_error.get_or_insert_with(|| error.clone());
+            inner.on_error.clone()
+        };
+        if let Some(hook) = hook {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(error)));
+        }
+    }
+
+    pub(crate) fn has_error(&self) -> bool {
+        self.lock_inner().had_error
+    }
+
+    pub(crate) fn take_error(&self) -> Option<String> {
+        self.lock_inner().pending_error.take()
+    }
+
+    /// Blocks while any committed in-flight frame with serial `<= target_serial`
+    /// has not yet retired. Never blocks on an uncommitted current-frame serial.
+    #[cfg(test)]
+    pub(crate) fn wait_until_in_flight_serial_retired(&self, target_serial: u64) {
+        let mut inner = self.lock_inner();
+        while inner
+            .in_flight
+            .front()
+            .is_some_and(|oldest| oldest.serial <= target_serial)
+        {
+            inner = self
+                .completed_cv
+                .wait(inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Records a frame serial right before its command buffer is committed and
+    /// returns a drop-safe guard that retires the slot after product completion
+    /// (or on abnormal block drop so waiters never deadlock).
+    pub(crate) fn record_submitted(
+        self: &Arc<Self>,
+        serial: u64,
+        on_abnormal_drop: Option<Box<dyn FnOnce() + Send>>,
+    ) -> InFlightCompletionGuard {
+        let mut inner = self.lock_inner();
+        inner.in_flight.push_back(InFlightEntry {
+            serial,
+            serial_completed: false,
+            fully_retired: false,
+        });
+        let len = inner.in_flight.len();
+        if len > inner.peak_in_flight {
+            inner.peak_in_flight = len;
+        }
+        drop(inner);
+        InFlightCompletionGuard {
+            pipelining: Arc::clone(self),
+            serial,
+            serial_published: false,
+            retired: false,
+            on_abnormal_drop,
+        }
+    }
+
+    fn publish_completed_serial(&self, safe_serial: u64) {
+        let mut observed = self.completed_serial.load(Ordering::Acquire);
+        while safe_serial > observed {
+            match self.completed_serial.compare_exchange_weak(
+                observed,
+                safe_serial,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => observed = actual,
+            }
+        }
+    }
+
+    /// Phase 1 of completion: mark `serial` done on the GPU and advance
+    /// `completedSerial` across the contiguous front without yet freeing the
+    /// admission slot or drain waiter (so product result publication happens
+    /// strictly before `waitForGPU` / `prune_retired_commands` can proceed).
+    pub(crate) fn mark_serial_completed(&self, serial: u64) {
+        let mut inner = self.lock_inner();
+        if let Some(entry) = inner.in_flight.iter_mut().find(|e| e.serial == serial) {
+            entry.serial_completed = true;
+        }
+        let mut safe_serial = inner.retired_serial;
+        for entry in &inner.in_flight {
+            if entry.serial_completed {
+                safe_serial = safe_serial.max(entry.serial);
+            } else {
+                break;
+            }
+        }
+        self.publish_completed_serial(safe_serial);
+    }
+
+    /// Phase 2 of completion: mark `serial` fully retired (product completion
+    /// already published) and pop contiguous retired front entries so ring
+    /// slots, `completedSerial`, and `retired_serial` advance together.
+    pub(crate) fn retire(&self, serial: u64) {
+        let mut inner = self.lock_inner();
+        if let Some(entry) = inner.in_flight.iter_mut().find(|e| e.serial == serial) {
+            entry.serial_completed = true;
+            entry.fully_retired = true;
+        }
+        let mut popped_any = false;
+        while inner
+            .in_flight
+            .front()
+            .is_some_and(|entry| entry.fully_retired)
+        {
+            if let Some(entry) = inner.in_flight.pop_front() {
+                inner.retired_serial = inner.retired_serial.max(entry.serial);
+                popped_any = true;
+            }
+        }
+        let retired = inner.retired_serial;
+        if popped_any {
+            inner
+                .texture_use_serials
+                .retain(|_, use_serial| *use_serial > retired);
+        }
+        let mut safe_serial = retired;
+        for entry in &inner.in_flight {
+            if entry.serial_completed {
+                safe_serial = safe_serial.max(entry.serial);
+            } else {
+                break;
+            }
+        }
+        self.publish_completed_serial(safe_serial);
+        if popped_any || inner.in_flight.is_empty() {
+            self.completed_cv.notify_all();
+        }
+    }
+
+    pub(crate) fn wait_until_drained(&self) {
+        let mut inner = self.lock_inner();
+        while !inner.in_flight.is_empty() {
+            inner = self
+                .completed_cv
+                .wait(inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+pub(crate) struct InFlightCompletionGuard {
+    pipelining: Arc<FramePipeliningState>,
+    serial: u64,
+    serial_published: bool,
+    retired: bool,
+    on_abnormal_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl InFlightCompletionGuard {
+    pub(crate) fn mark_serial_completed(&mut self) {
+        if !self.serial_published {
+            self.serial_published = true;
+            self.pipelining.mark_serial_completed(self.serial);
+        }
+    }
+
+    pub(crate) fn retire(&mut self) {
+        if !self.retired {
+            self.retired = true;
+            self.serial_published = true;
+            self.on_abnormal_drop = None;
+            self.pipelining.retire(self.serial);
+        }
+    }
+}
+
+impl Drop for InFlightCompletionGuard {
+    fn drop(&mut self) {
+        if !self.retired {
+            self.mark_serial_completed();
+            if let Some(on_abnormal_drop) = self.on_abnormal_drop.take() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    on_abnormal_drop();
+                }));
+            }
+            self.retire();
+        }
+    }
+}
 
 // namespace rive::ore
 
@@ -116,6 +546,13 @@ pub struct ContextMetal {
     // Nonowning-behavior safety adapter: its serial Arcs alias the two exact
     // authored member allocations above; it owns no parallel serial state.
     pub(crate) m_bufferState: ManuallyDrop<Arc<BufferMetalContextState>>,
+    // Bounded ring-buffered frame pipelining coordinator and committed
+    // command-buffer handles for deterministic `waitForGPU()` and `Drop`
+    // draining. Stored outside `m_pipelining` to prevent any reference cycle
+    // with completion blocks.
+    pub(crate) m_pipelining: ManuallyDrop<Arc<FramePipeliningState>>,
+    pub(crate) m_inFlightCommands: ManuallyDrop<VecDeque<(u64, RetainedMetalCommandBuffer)>>,
+    pub(crate) m_lastSubmission: ManuallyDrop<Option<MetalSubmissionCompletion>>,
 }
 
 impl Deref for ContextMetal {
@@ -134,6 +571,10 @@ impl DerefMut for ContextMetal {
 
 impl Drop for ContextMetal {
     fn drop(&mut self) {
+        // Drain any committed in-flight command buffers before tearing down
+        // the Metal queue/device so GPU completion handlers retire cleanly
+        // without deadlocking on an uncommitted `m_mtlCommandBuffer`.
+        self.drain_committed_in_flight();
         unsafe {
             // The authored `~ContextMetal()` body nils these three ARC owners
             // before C++ begins automatic reverse member destruction.
@@ -148,8 +589,12 @@ impl Drop for ContextMetal {
             *self.m_mtlDevice = None;
 
             // C++ now performs automatic reverse member destruction. Release
-            // the Rust safety adapter first because it is declared after the
-            // exact source aggregate, then tear that aggregate down in reverse.
+            // the Rust safety adapters first because they are declared after
+            // the exact source aggregate, then tear that aggregate down in
+            // reverse.
+            ManuallyDrop::drop(&mut self.m_lastSubmission);
+            ManuallyDrop::drop(&mut self.m_inFlightCommands);
+            ManuallyDrop::drop(&mut self.m_pipelining);
             #[cfg(test)]
             crate::gpu_resource::record_resource_drop_stage("ContextMetal.bufferStateAdapter");
             ManuallyDrop::drop(&mut self.m_bufferState);
@@ -228,10 +673,79 @@ impl ContextMetal {
 
     // uint64_t completedSerial() const
     // {
-    //     return m_completedSerial->load(std::memory_order_relaxed);
+    //     return m_completedSerial->load(std::memory_order_acquire);
     // }
     pub fn completedSerial(&self) -> u64 {
-        self.m_completedSerial.load(Ordering::Relaxed)
+        self.m_completedSerial.load(Ordering::Acquire)
+    }
+
+    /// Configured maximum number of simultaneously in-flight Metal frames.
+    pub fn max_in_flight_frames(&self) -> usize {
+        self.m_pipelining.max_in_flight()
+    }
+
+    /// Current number of committed Metal frames still executing on the GPU.
+    pub fn in_flight_frames(&self) -> usize {
+        self.m_pipelining.in_flight_count()
+    }
+
+    /// Peak concurrent in-flight frame count observed on this context.
+    pub fn peak_in_flight_frames(&self) -> usize {
+        self.m_pipelining.peak_in_flight()
+    }
+
+    /// Returns whether any committed ORE command buffer on this context has
+    /// failed asynchronously.
+    pub fn has_async_gpu_error(&self) -> bool {
+        self.m_pipelining.has_error()
+    }
+
+    /// Consumes the first unreported asynchronous ORE command-buffer failure,
+    /// if any, while keeping `has_async_gpu_error()` latched.
+    pub fn take_async_gpu_error(&self) -> Option<String> {
+        self.m_pipelining.take_error()
+    }
+
+    /// Installs an optional callback invoked whenever an ORE command buffer
+    /// fails asynchronously (including when `endFrame()` discards its token).
+    pub fn set_async_error_hook(&self, hook: Option<Arc<dyn Fn(String) + Send + Sync>>) {
+        self.m_pipelining.set_error_hook(hook);
+    }
+
+    /// Takes the completion token produced by the most recent `endFrame()` /
+    /// `end_frame_with_completion()` call on this context, if any.
+    pub fn take_last_submission(&mut self) -> Option<MetalSubmissionCompletion> {
+        self.m_lastSubmission.take()
+    }
+
+    pub(crate) fn prune_retired_commands(&mut self) {
+        // Prune only after `retire()` has published the product completion
+        // result, so `waitForGPU()` / `Drop` never skip a command whose handler
+        // published `completedSerial` but has not finished publishing `result()`.
+        let retired = self.m_pipelining.retired_serial();
+        while self
+            .m_inFlightCommands
+            .front()
+            .is_some_and(|(serial, _)| *serial <= retired)
+        {
+            self.m_inFlightCommands.pop_front();
+        }
+    }
+
+    pub(crate) fn drain_committed_in_flight(&mut self) {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        {
+            while let Some((_serial, command_buffer)) = self.m_inFlightCommands.pop_front() {
+                if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
+                    command_buffer.waitUntilCompleted();
+                }
+            }
+        }
+        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+        {
+            self.m_inFlightCommands.clear();
+        }
+        self.m_pipelining.wait_until_drained();
     }
 
     // id<MTLDevice> device() const { return m_mtlDevice; }
@@ -250,6 +764,10 @@ impl ContextMetal {
 
     // ContextMetal() : Context(nullptr) {}
     pub(crate) fn new() -> Self {
+        Self::with_max_in_flight(MAX_IN_FLIGHT_FRAMES)
+    }
+
+    pub(crate) fn with_max_in_flight(max_in_flight_frames: usize) -> Self {
         let base = Context::new(Features::default(), None);
         let errorSink: Arc<dyn BufferErrorSink> = base.state.clone();
         let currentSerial = Arc::new(AtomicU64::new(0));
@@ -259,6 +777,7 @@ impl ContextMetal {
             completedSerial.clone(),
             Some(Arc::downgrade(&errorSink)),
         );
+        let pipelining = FramePipeliningState::new(completedSerial.clone(), max_in_flight_frames);
         Self {
             base: ManuallyDrop::new(base),
             members: ManuallyDrop::new(ContextMetalMembers {
@@ -270,6 +789,11 @@ impl ContextMetal {
                 m_completedSerial: ManuallyDrop::new(completedSerial),
             }),
             m_bufferState: ManuallyDrop::new(bufferState),
+            m_pipelining: ManuallyDrop::new(pipelining),
+            m_inFlightCommands: ManuallyDrop::new(VecDeque::with_capacity(
+                max_in_flight_frames.max(1),
+            )),
+            m_lastSubmission: ManuallyDrop::new(None),
         }
     }
 

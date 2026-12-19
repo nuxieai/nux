@@ -19,6 +19,7 @@ use objc2_metal::{MTLDrawable, MTLTexture};
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// One renderer frame retaining the platform caller's presentation owner.
 ///
@@ -97,12 +98,43 @@ impl NativeMetalDrawableFrame {
     }
 
     /// Copies pixels on the presentation queue before handing the drawable to
-    /// Core Animation. Both GPU submissions complete before storage is released.
+    /// Core Animation. When `readback` is `Some`, both GPU submissions complete
+    /// synchronously before returning; otherwise presentation pipelines
+    /// asynchronously up to the backend buffer ring depth.
     pub fn finish_with_readback(
-        mut self,
+        self,
         readback: Option<&NativeMetalReadback>,
     ) -> Result<NativeMetalExecutionInventory, RendererError> {
-        let inventory = self.frame.finish_present(&self.drawable, readback)?;
+        self.finish_with_readback_and_completion(readback, None)
+    }
+
+    /// Commits renderer work and schedules presentation, invoking
+    /// `on_present_complete` exactly once: synchronously before returning when
+    /// `readback` is `Some` or on early pre-commit failure, and on Metal's
+    /// asynchronous completion callback thread for pipelined presentation.
+    pub fn finish_with_readback_and_completion(
+        self,
+        readback: Option<&NativeMetalReadback>,
+        on_present_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<NativeMetalExecutionInventory, RendererError> {
+        self.finish_with_readback_and_callbacks(readback, on_present_complete, None)
+    }
+
+    /// Same as `finish_with_readback_and_completion`, additionally invoking
+    /// `on_async_failure` if any GPU submission associated with this pipelined
+    /// presentation (render, ORE, or presentation) fails asynchronously.
+    pub fn finish_with_readback_and_callbacks(
+        mut self,
+        readback: Option<&NativeMetalReadback>,
+        on_present_complete: Option<Box<dyn FnOnce() + Send>>,
+        on_async_failure: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<NativeMetalExecutionInventory, RendererError> {
+        let inventory = self.frame.finish_present(
+            &self.drawable,
+            readback,
+            on_present_complete,
+            on_async_failure,
+        )?;
         self.mechanical.borrow_mut().replace_target(
             self.restore_texture.clone(),
             self.restore_width,

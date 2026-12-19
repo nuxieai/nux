@@ -89,7 +89,7 @@ impl BufferMetalContextState {
     }
 
     pub fn completedSerial(&self) -> u64 {
-        self.completed.load(Ordering::Relaxed)
+        self.completed.load(Ordering::Acquire)
     }
 
     pub fn isSerialComplete(&self, serial: u64) -> bool {
@@ -105,12 +105,12 @@ impl BufferMetalContextState {
 
     #[cfg(test)]
     pub(crate) fn completeSerial(&self, serial: u64) {
-        let mut completed = self.completed.load(Ordering::Relaxed);
+        let mut completed = self.completed.load(Ordering::Acquire);
         while serial > completed {
             match self.completed.compare_exchange_weak(
                 completed,
                 serial,
-                Ordering::Relaxed,
+                Ordering::Release,
                 Ordering::Relaxed,
             ) {
                 Ok(_) => break,
@@ -252,6 +252,13 @@ impl BufferMetal {
     pub fn current(&self) -> NativeMetalBuffer {
         let state = self.lockState();
         state.m_pool[state.m_currentIndex].mtl.clone()
+    }
+
+    /// Number of versioned native backings currently allocated in this buffer's
+    /// ring pool. Steady-state per-frame updates reuse retired backings and stay
+    /// bounded by the context's in-flight frame depth.
+    pub fn backing_count(&self) -> usize {
+        self.lockState().m_pool.len()
     }
 
     pub(super) fn lockState(&self) -> MutexGuard<'_, BufferMetalState> {

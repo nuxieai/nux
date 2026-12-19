@@ -550,6 +550,166 @@ fn solid_fill_renders_authored_pixels_on_metal() {
 }
 
 #[test]
+fn consecutive_present_frames_pipeline_and_deliver_every_completion_callback() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static RENDER_CALL_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    struct PipelinedCompletionProbe {
+        calls: AtomicUsize,
+        inline: AtomicBool,
+    }
+
+    unsafe extern "C" fn pipelined_completion(context: *mut c_void) {
+        let probe = unsafe { Arc::from_raw(context.cast::<PipelinedCompletionProbe>()) };
+        RENDER_CALL_ACTIVE.with(|active| {
+            if active.get() {
+                probe.inline.store(true, Ordering::Release);
+            }
+        });
+        probe.calls.fetch_add(1, Ordering::Release);
+    }
+
+    autoreleasepool(|_| {
+        let required = live_metal_test_required();
+        let bytes = solid_fill_artboard();
+        let mut renderer = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        let create_status = unsafe {
+            nux_renderer_new_metal(
+                ARTBOARD_SIZE,
+                ARTBOARD_SIZE,
+                &raw mut renderer,
+                &raw mut result,
+            )
+        };
+        if create_status != NuxStatus::Ok && !required {
+            if !result.is_null() {
+                assert_eq!(unsafe { nux_capi_result_free(result) }, NuxStatus::Ok);
+            }
+            return;
+        }
+        assert_eq!(create_status, NuxStatus::Ok);
+        unsafe { assert_result(result, NuxStatus::Ok) };
+
+        let mut file = ptr::null_mut();
+        result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_import_metal(
+                    renderer,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &NuxFileImportConfig::default(),
+                    &raw mut file,
+                    &raw mut result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(result, NuxStatus::Ok) };
+        let mut artboard = ptr::null_mut();
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &raw mut artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &raw mut player) },
+            NuxStatus::Ok
+        );
+        assert!(scheduling(player, 0.0).render_required);
+
+        let surface = layer(renderer, ARTBOARD_SIZE, ARTBOARD_SIZE);
+        surface.setMaximumDrawableCount(3);
+        let probe = Arc::new(PipelinedCompletionProbe {
+            calls: AtomicUsize::new(0),
+            inline: AtomicBool::new(false),
+        });
+        const FRAMES: usize = 6;
+        let mut submitted = 0_usize;
+        for frame_index in 0..FRAMES {
+            // Drain each frame's autoreleased `CAMetalDrawable` promptly so
+            // the 3-drawable `CAMetalLayer` pool can recycle across all 6 frames.
+            let presented = autoreleasepool(|_| {
+                let Some(drawable) = surface.nextDrawable() else {
+                    assert!(
+                        !required && frame_index == 0,
+                        "live Metal drawable became unavailable on frame {frame_index}"
+                    );
+                    return false;
+                };
+                let mut request = operation(
+                    NUX_METAL_DRAWABLE_STATE_AVAILABLE,
+                    Retained::as_ptr(&drawable).cast_mut().cast(),
+                );
+                request.completion_context = Arc::into_raw(Arc::clone(&probe)).cast_mut().cast();
+                request.completion_callback = Some(pipelined_completion);
+                RENDER_CALL_ACTIVE.with(|active| active.set(true));
+                let outcome = unsafe { render(renderer, player, request, NuxStatus::Ok) };
+                RENDER_CALL_ACTIVE.with(|active| active.set(false));
+                assert_eq!(outcome.disposition, NUX_RENDERER_DISPOSITION_PRESENTED);
+                assert!(outcome.draw_calls > 0);
+                true
+            });
+            if !presented {
+                break;
+            }
+            submitted += 1;
+        }
+        if submitted > 0 {
+            assert_eq!(
+                submitted, FRAMES,
+                "once drawables are available, all {FRAMES} pipelined frames must submit"
+            );
+        }
+
+        // Resize drains any in-flight GPU work cleanly without deadlocking.
+        let mut resize_outcome = NuxRendererOutcome::default();
+        result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_renderer_resize(
+                    renderer,
+                    ARTBOARD_SIZE * 2,
+                    ARTBOARD_SIZE * 2,
+                    &raw mut resize_outcome,
+                    &raw mut result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(result, NuxStatus::Ok) };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while probe.calls.load(Ordering::Acquire) < submitted && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            probe.calls.load(Ordering::Acquire),
+            submitted,
+            "every pipelined present frame must invoke its completion callback once"
+        );
+        assert!(
+            !probe.inline.load(Ordering::Acquire),
+            "present completion callbacks must never run inline on the render call stack"
+        );
+
+        assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+    });
+}
+
+#[test]
 fn layout_fit_renders_at_surface_scale() {
     assert_layout_pixels(
         64.0,

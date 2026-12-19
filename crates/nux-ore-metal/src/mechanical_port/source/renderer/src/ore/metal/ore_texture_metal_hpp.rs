@@ -15,10 +15,13 @@
 #![allow(non_upper_case_globals)]
 use super::*;
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 
 use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_resource_hpp::{
     AnyResourceHandle, GPUResource, GpuResourcePayload,
 };
+use crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_context_metal_hpp::FramePipeliningState;
+use crate::mechanical_port::source::renderer::src::ore::metal::ore_buffer_metal_hpp::BufferMetalContextState;
 #[cfg(test)]
 use crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_types_hpp::TextureDataDesc;
 use crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_types_hpp::{
@@ -66,6 +69,11 @@ pub struct TextureMetal {
     // `NativeMetalTexture` retains the non-nil Objective-C texture until the
     // enclosing logical TextureMetal owner is dropped.
     pub(crate) m_mtlTexture: ManuallyDrop<NativeMetalTexture>,
+    // Cross-frame synchronization for CPU-immediate `replaceRegion` uploads:
+    // shares use tracking in `FramePipeliningState` keyed by the underlying
+    // root `MTLTexture` identity across all wrappers of the same Metal texture.
+    pub(crate) m_contextState: ManuallyDrop<Option<Arc<BufferMetalContextState>>>,
+    pub(crate) m_pipelining: ManuallyDrop<Option<Arc<FramePipeliningState>>>,
 }
 
 // SAFETY: retained Metal textures support cross-thread retain/release and GPU
@@ -92,6 +100,56 @@ impl TextureMetal {
         Self {
             base: ManuallyDrop::new(Texture::new(desc)),
             m_mtlTexture: ManuallyDrop::new(None),
+            m_contextState: ManuallyDrop::new(None),
+            m_pipelining: ManuallyDrop::new(None),
+        }
+    }
+
+    pub(crate) fn attachSync(
+        &mut self,
+        context_state: Arc<BufferMetalContextState>,
+        pipelining: Arc<FramePipeliningState>,
+    ) {
+        *self.m_contextState = Some(context_state);
+        *self.m_pipelining = Some(pipelining);
+    }
+
+    /// Underlying root `MTLTexture` pointer identity shared by all wrappers and
+    /// views referencing the same GPU texture storage.
+    fn nativeTextureIdentity(&self) -> usize {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        {
+            let Some(mut texture) = (*self.m_mtlTexture).clone() else {
+                return 0;
+            };
+            while let Some(parent) = texture.parentTexture() {
+                texture = parent;
+            }
+            Retained::as_ptr(&texture) as usize
+        }
+        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+        {
+            0
+        }
+    }
+
+    /// Tags the underlying Metal texture with the current frame serial when
+    /// bound to an encoder or attached to a render pass so a subsequent CPU
+    /// `uploadImpl` (`replaceRegion`) waits for committed GPU uses first.
+    pub(crate) fn markBound(&self) {
+        if let (Some(context_state), Some(pipelining)) =
+            (self.m_contextState.as_ref(), self.m_pipelining.as_ref())
+        {
+            pipelining.record_texture_use(
+                self.nativeTextureIdentity(),
+                context_state.currentSerial(),
+            );
+        }
+    }
+
+    pub(crate) fn waitForInFlightReads(&self) {
+        if let Some(pipelining) = self.m_pipelining.as_ref() {
+            pipelining.wait_for_texture_in_flight_use(self.nativeTextureIdentity());
         }
     }
 
@@ -124,6 +182,8 @@ impl TextureMetal {
 impl Drop for TextureMetal {
     fn drop(&mut self) {
         unsafe {
+            ManuallyDrop::drop(&mut self.m_pipelining);
+            ManuallyDrop::drop(&mut self.m_contextState);
             ManuallyDrop::drop(&mut self.m_mtlTexture);
             ManuallyDrop::drop(&mut self.base);
         }

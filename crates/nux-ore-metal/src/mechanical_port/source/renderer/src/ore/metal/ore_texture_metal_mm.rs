@@ -93,6 +93,10 @@ impl TextureMetal {
             });
         }
 
+        // Synchronize against committed in-flight frames that sampled this
+        // texture before performing a CPU-immediate `replaceRegion` write.
+        self.waitForInFlightReads();
+
         let bytes = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
             .expect("TextureDataDesc data must be non-null");
         unsafe {

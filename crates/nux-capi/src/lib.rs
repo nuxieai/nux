@@ -402,6 +402,11 @@ struct ArtboardOccurrence {
         feature = "android-vulkan"
     ))]
     observed_renderer_generation: Cell<u64>,
+    /// Highest occurrence revision whose asynchronous Metal presentation
+    /// failed on the GPU; reconciled on the owner thread to restore render
+    /// demand without acknowledging newer revisions.
+    #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
+    failed_async_present_revision: Arc<std::sync::atomic::AtomicU64>,
     /// Each video's reused frame textures, by component id, for frames the
     /// renderer converts on the GPU. They go with the player.
     #[cfg(all(feature = "android-vulkan", target_os = "android"))]
@@ -456,7 +461,37 @@ impl ArtboardOccurrence {
         Ok(())
     }
 
+    #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
+    pub(crate) fn record_async_present_failure(
+        slot: &std::sync::atomic::AtomicU64,
+        revision: u64,
+    ) {
+        let mut observed = slot.load(std::sync::atomic::Ordering::Acquire);
+        while revision > observed {
+            match slot.compare_exchange_weak(
+                observed,
+                revision,
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => observed = actual,
+            }
+        }
+    }
+
     fn refresh_renderer_domain_invalidation(&self) -> Result<(), NuxStatus> {
+        #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
+        {
+            let failed_revision = self
+                .failed_async_present_revision
+                .swap(0, std::sync::atomic::Ordering::AcqRel);
+            if failed_revision != 0 && self.presented_render_revision.get() <= failed_revision {
+                // Re-open render demand for the failed presentation without
+                // acknowledging any newer revision or bumping render_revision.
+                self.presented_render_revision.set(0);
+            }
+        }
         #[cfg(any(
             all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
             feature = "android-vulkan"
@@ -3455,6 +3490,8 @@ pub unsafe extern "C" fn nux_artboard_instance_new(
                         feature = "android-vulkan"
                     ))]
                     observed_renderer_generation: Cell::new(0),
+                    #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
+                    failed_async_present_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     #[cfg(all(feature = "android-vulkan", target_os = "android"))]
                     video_frame_textures: RefCell::default(),
                     active: Cell::new(false),

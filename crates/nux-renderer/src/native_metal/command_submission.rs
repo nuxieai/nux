@@ -143,6 +143,67 @@ pub(crate) fn make_command_buffer_on_queue(
         .ok_or_else(|| RendererError::NativeMetal("Metal command buffer is nil".to_owned()))
 }
 
+struct CompletionCallbackSlot {
+    callback: Mutex<Option<Box<dyn FnOnce(Result<(), String>) + Send>>>,
+}
+
+impl CompletionCallbackSlot {
+    fn new(callback: Box<dyn FnOnce(Result<(), String>) + Send>) -> Self {
+        Self {
+            callback: Mutex::new(Some(callback)),
+        }
+    }
+
+    fn run(&self, result: Result<(), String>) {
+        let taken = self
+            .callback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(callback) = taken {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                callback(result);
+            }));
+        }
+    }
+}
+
+impl Drop for CompletionCallbackSlot {
+    fn drop(&mut self) {
+        self.run(Err(
+            "Metal command buffer completion handler dropped without invocation".to_owned(),
+        ));
+    }
+}
+
+/// Installs an asynchronous completion handler that invokes `on_complete`
+/// exactly once (either on Metal's completion thread or on abnormal block drop),
+/// then commits the command buffer without blocking the caller.
+pub(crate) fn commit_async_with_callback(
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    on_complete: impl FnOnce(Result<(), String>) + Send + 'static,
+) {
+    let slot = CompletionCallbackSlot::new(Box::new(on_complete));
+    let completed_handler = RcBlock::new(
+        move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal invokes the copied completion block with the
+            // completed command buffer retained for the callback.
+            let buffer = unsafe { buffer.as_ref() };
+            let command_result = command_buffer_result(
+                buffer.status(),
+                buffer.error().map(|error| format!("{error:?}")),
+            );
+            slot.run(command_result);
+        },
+    );
+    // SAFETY: Metal copies this heap block before returning and supplies a
+    // non-null retained command buffer to it.
+    unsafe {
+        command_buffer.addCompletedHandler(RcBlock::as_ptr(&completed_handler));
+    }
+    command_buffer.commit();
+}
+
 fn command_buffer_result(
     status: MTLCommandBufferStatus,
     error: Option<String>,
