@@ -1170,6 +1170,7 @@ version = "0.13.0"
 dependencies = [
  "nux-client-host",
  "nux-conversation",
+ "nux-engine",
  "nux-machine",
  "nux-scene-driver",
  "primer-compile",

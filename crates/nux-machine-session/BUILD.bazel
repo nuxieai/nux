@@ -51,7 +51,7 @@ rust_test(
     name = "nux-machine-session__unit_test",
     crate = ":nux-machine-session__test",
     crate_features = ["default"],
-    deps = ["//crates/primer-compile:primer-compile__test", "//crates/primer-folder:primer-folder__test"],
+    deps = ["//crates/nux-engine:nux-engine__test", "//crates/primer-compile:primer-compile__test", "//crates/primer-folder:primer-folder__test"],
     data = _compile_data,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nux-machine-session"),
 )

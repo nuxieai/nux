@@ -5850,8 +5850,14 @@ impl Bindings<'_> {
                 // drops with it; a placed arm's instance ends below. Neither
                 // writes `Hide` or `Reset`.
                 if let Some(was_arm) = created_obj(was) {
-                    let first = state.made.get_mut(k).and_then(Option::take).ok_or_else(Fault::mismatch)?;
-                    if !made::inside_hidden(self.plan, component, &state.showing, id) {
+                    let first = match state.made.get_mut(k).and_then(Option::take) {
+                        Some(id) => Some(id),
+                        None if state.fresh => None,
+                        None => return Err(Fault::mismatch()),
+                    };
+                    if let Some(first) = first
+                        && !made::inside_hidden(self.plan, component, &state.showing, id)
+                    {
                         let owner_exit_defs = if is_placed {
                             let ab_owner = out.artboard_owner(t, task.above.flatten());
                             out.state(ab_owner).map_or(&[][..], |s| s.exit_defs.as_slice())
@@ -8909,6 +8915,184 @@ pub fn component_initial_slots_and_props(
     let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget)?;
     let cv = start_from(t, component, resolved_props, &resolved_own, Some((&environment, &place)), &mut budget)?;
     Ok((cv.slots, cv.props))
+}
+
+/// Evaluate the placement value props supplied to the nested node at `target`
+/// in `nested` (given migrated ancestor states in `root_state` and `nested`) in
+/// `environment` at `place`.
+///
+/// Returns `(prop_index, value)` pairs for every value prop of the target
+/// component (action props are omitted because [`component_initial_slots_and_props`]
+/// supplies `Value::None` for them).
+#[allow(clippy::too_many_arguments)]
+pub fn nested_placement_props(
+    plan: &Plan,
+    root_component: ComponentId,
+    root_state: &ComponentView,
+    nested: &[Nested],
+    target: u32,
+    environment: &Environment,
+    place: Place,
+) -> Result<Vec<(u32, Value)>, Fault> {
+    let t = plan.tables();
+    let view_fault = |trip: Trip| Fault::check(Body::View, trip);
+    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let (component, filled, _, above) =
+        resolve_nested(t, plan.limits().max_view_depth, nested, target).ok_or_else(Fault::mismatch)?;
+    let props = t.props_of(component).ok_or_else(Fault::mismatch)?;
+    let target_entry = nested.get(target as usize).ok_or_else(Fault::mismatch)?;
+    let above_node = match filled {
+        Filled::Slot { caller, .. } => caller.to_opt(),
+        _ => above,
+    };
+    let above_state = match above_node {
+        None => root_state,
+        Some(i) => &nested.get(i as usize).ok_or_else(Fault::mismatch)?.state,
+    };
+    let params = match filled {
+        Filled::Slot { row_holder, .. } => match row_holder
+            .to_opt()
+            .and_then(|h| nested.get(h as usize))
+            .and_then(|n| n.state.item.as_ref())
+        {
+            Some(row) => Some(row.params(&mut budget).map_err(view_fault)?),
+            None => None,
+        },
+        _ => match &target_entry.state.item {
+            Some(row) => Some(row.params(&mut budget).map_err(view_fault)?),
+            None => None,
+        },
+    };
+    let (item_values, measures) = match &params {
+        Some((values, measures)) => (values.as_slice(), measures.as_slice()),
+        None => (&[] as &[Value], &[] as &[Measure]),
+    };
+    let from = match filled {
+        Filled::Arm(arm) => From::Above(
+            arm,
+            Above {
+                state: above_state,
+                item: item_values,
+                measures,
+                environment: Some((environment, &place)),
+            },
+        ),
+        Filled::Slot { arm, .. } => From::Slot(
+            arm,
+            Above {
+                state: above_state,
+                item: item_values,
+                measures,
+                environment: Some((environment, &place)),
+            },
+        ),
+        Filled::Route(_) | Filled::Given => return Err(Fault::mismatch()),
+    };
+
+    // For `Children` slot fills, resolve any carrier-inherited props from the
+    // immediate parent (`target_entry.parent`), matching `Bindings::node`.
+    let slot_parent_comp = if matches!(filled, Filled::Slot { .. }) {
+        match target_entry.parent {
+            None => Some(root_component),
+            Some(p) => resolve_nested(t, plan.limits().max_view_depth, nested, p).map(|(c, ..)| c),
+        }
+    } else {
+        None
+    };
+    let slot_parent_state = if matches!(filled, Filled::Slot { .. }) {
+        match target_entry.parent {
+            None => Some(root_state),
+            Some(p) => nested.get(p as usize).map(|n| &n.state),
+        }
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(props.len());
+    for (position, prop_row) in props.iter().enumerate() {
+        if !matches!(prop_row.ty, PropType::Value(_)) {
+            continue;
+        }
+        let mut inherited: Option<Value> = None;
+        if matches!(filled, Filled::Slot { .. })
+            && let Some(prop_name) = t.string(prop_row.name)
+            && matches!(prop_name, "inherited color" | "inherited color dark" | "inherited dark")
+            && let (Some(p_comp), Some(p_state)) = (slot_parent_comp, slot_parent_state)
+        {
+            let carrier = plan.slot_placement_carrier(p_comp);
+            match carrier {
+                primer_plan::SlotCarrierKind::None => {}
+                primer_plan::SlotCarrierKind::ColorOnly if prop_name == "inherited dark" => {}
+                primer_plan::SlotCarrierKind::ColorAndDark if prop_name == "inherited dark" => {
+                    inherited = Some(Value::some(Value::Bool(true)));
+                }
+                primer_plan::SlotCarrierKind::ColorAndLight if prop_name == "inherited dark" => {
+                    inherited = Some(Value::some(Value::Bool(false)));
+                }
+                primer_plan::SlotCarrierKind::All
+                | primer_plan::SlotCarrierKind::ColorOnly
+                | primer_plan::SlotCarrierKind::ColorAndDark
+                | primer_plan::SlotCarrierKind::ColorAndLight => {
+                    if let Some(p_props) = t.props_of(p_comp)
+                        && let Some(p_pos) = p_props.iter().position(|r| t.string(r.name) == Some(prop_name))
+                        && let Some(p_val) = p_state.props.get(p_pos)
+                        && !matches!(p_val, Value::None)
+                    {
+                        inherited = Some(p_val.clone());
+                    }
+                }
+            }
+        }
+        let val = match inherited {
+            Some(v) => v,
+            None => from.value(t, position, &mut budget)?,
+        };
+        let pos_u32 = u32::try_from(position).map_err(|_| Fault::mismatch())?;
+        out.push((pos_u32, val));
+    }
+    Ok(out)
+}
+
+/// Evaluate the active arm index (`Some(arm_pos)` or `None` when hidden) for a
+/// branch region (`If`, `Hidden`, `Match`) on `component` given its migrated
+/// `slots` and `props` in `environment` at `place`.
+///
+/// Returns `Some(target_arm)` when the region is a branch region whose subject
+/// evaluates cleanly, or `None` for non-branch regions (`Use`, `For`, `Children`)
+/// or if evaluation cannot be resolved.
+pub fn region_target_arm(
+    plan: &Plan,
+    component: ComponentId,
+    slots: &[Value],
+    props: &[Value],
+    region_k: usize,
+    environment: &Environment,
+    place: Place,
+) -> Option<Option<u32>> {
+    let t = plan.tables();
+    let region = t.regions_of(component)?.get(region_k)?;
+    if !matches!(region.kind, RegionKind::If | RegionKind::Hidden | RegionKind::Match) {
+        return None;
+    }
+    let subject_code = region.subject?;
+    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let reads = Reads {
+        own: slots,
+        props,
+        environment: Some((environment, &place)),
+        ..Reads::NOTHING
+    };
+    let out_value = evaluate(t, subject_code, &reads, None, &mut budget).ok()?;
+    match (region.kind, out_value.value) {
+        (RegionKind::If | RegionKind::Hidden, Value::Bool(true)) => Some(Some(0)),
+        (RegionKind::If | RegionKind::Hidden, Value::Bool(false)) => Some((region.arms.len > 1).then_some(1)),
+        (RegionKind::Match, Value::Number(n)) => {
+            let n = n.get();
+            let whole = n >= 0.0 && n.fract() == 0.0 && n < f64::from(region.arms.len);
+            Some(whole.then_some(n as u32))
+        }
+        _ => None,
+    }
 }
 
 /// Settle and reactively follow a migrated [`ComponentView`] tree for any
