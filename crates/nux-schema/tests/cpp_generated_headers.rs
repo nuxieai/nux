@@ -1,3 +1,5 @@
+#![cfg(feature = "schema-metadata")]
+
 use nux_schema::{
     CoreRegistryFieldKind, FieldKind, Property, RuntimeMixin, StoredFieldInitializer, UintStorage,
     core_registry_field_kind_by_property_key, core_registry_getter_field_kind_by_property_key,
@@ -5,6 +7,7 @@ use nux_schema::{
     generated::{DEFINITIONS, RUNTIME_MIXINS},
     is_callback_property_key, object_supports_property,
 };
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

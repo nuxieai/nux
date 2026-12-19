@@ -1265,11 +1265,67 @@ impl Schema {
         out.push_str("    }\n");
         out.push_str("}\n\n");
 
-        out.push_str("pub fn definition_by_type_key(key: u16) -> Option<&'static Definition> {\n");
-        out.push_str("    DEFINITIONS\n");
-        out.push_str("        .binary_search_by_key(&key, |definition| definition.type_key.int)\n");
+        let dense_len = defs
+            .iter()
+            .filter(|def| def.key <= 2048)
+            .map(|def| usize::from(def.key) + 1)
+            .max()
+            .unwrap_or(0);
+        let mut dense = vec![u16::MAX; dense_len];
+        let mut sparse: Vec<(u16, u16)> = Vec::new();
+        for (index, def) in defs.iter().enumerate() {
+            let idx = u16::try_from(index).expect("definition count fits in u16");
+            if usize::from(def.key) < dense_len {
+                dense[usize::from(def.key)] = idx;
+            } else {
+                sparse.push((def.key, idx));
+            }
+        }
+        sparse.sort_by_key(|&(key, _)| key);
+
+        out.push_str("static DEF_INDEX_BY_DENSE_KEY: &[u16] = &[\n");
+        for chunk in dense.chunks(16) {
+            out.push_str("    ");
+            for (i, &val) in chunk.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                if val == u16::MAX {
+                    out.push_str("u16::MAX,");
+                } else {
+                    out.push_str(&format!("{val},"));
+                }
+            }
+            out.push('\n');
+        }
+        out.push_str("];\n\n");
+
+        out.push_str("static DEF_SPARSE_KEYS: &[(u16, u16)] = &[\n");
+        for chunk in sparse.chunks(8) {
+            out.push_str("    ");
+            for (i, &(k, idx)) in chunk.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&format!("({k}, {idx}),"));
+            }
+            out.push('\n');
+        }
+        out.push_str("];\n\n");
+
+        out.push_str("fn definition_index_by_type_key(key: u16) -> Option<usize> {\n");
+        out.push_str("    if let Some(&index) = DEF_INDEX_BY_DENSE_KEY.get(usize::from(key)) {\n");
+        out.push_str("        return (index != u16::MAX).then_some(usize::from(index));\n");
+        out.push_str("    }\n");
+        out.push_str("    DEF_SPARSE_KEYS\n");
+        out.push_str("        .binary_search_by_key(&key, |&(k, _)| k)\n");
         out.push_str("        .ok()\n");
-        out.push_str("        .and_then(|index| DEFINITIONS.get(index))\n");
+        out.push_str("        .and_then(|pos| DEF_SPARSE_KEYS.get(pos))\n");
+        out.push_str("        .map(|&(_, index)| usize::from(index))\n");
+        out.push_str("}\n\n");
+
+        out.push_str("pub fn definition_by_type_key(key: u16) -> Option<&'static Definition> {\n");
+        out.push_str("    definition_index_by_type_key(key).and_then(|index| DEFINITIONS.get(index))\n");
         out.push_str("}\n\n");
 
         let mut name_order: Vec<(usize, &str)> = defs
@@ -1480,22 +1536,131 @@ impl Schema {
 
     fn render_hierarchy_property_lookup_table(
         &self,
-        _defs: &[RuntimeDefinition<'_>],
+        defs: &[RuntimeDefinition<'_>],
         _mixins: &[RuntimeDefinition<'_>],
     ) -> Result<String> {
+        let mut index_by_name = BTreeMap::new();
+        for (index, def) in defs.iter().enumerate() {
+            index_by_name.insert(def.name.as_str(), index);
+        }
+
+        let mut ancestor_pool: Vec<u16> = Vec::new();
+        let mut ancestor_ranges: Vec<(u16, u16)> = Vec::with_capacity(defs.len());
+        let mut prop_key_pool: Vec<(u16, u16)> = Vec::new();
+        let mut prop_key_ranges: Vec<(u16, u16)> = Vec::with_capacity(defs.len());
+
+        for def in defs {
+            let anc_start = u16::try_from(ancestor_pool.len())
+                .context("ancestor index pool overflowed u16")?;
+            let ancestors = self.ancestor_names(&def.file)?;
+            for ancestor in &ancestors {
+                let ancestor_index = *index_by_name
+                    .get(ancestor.as_str())
+                    .with_context(|| format!("ancestor {ancestor} missing from runtime defs"))?;
+                ancestor_pool.push(
+                    u16::try_from(ancestor_index).context("definition index overflowed u16")?,
+                );
+            }
+            let anc_len = u16::try_from(ancestors.len()).context("ancestor count overflowed u16")?;
+            ancestor_ranges.push((anc_start, anc_len));
+
+            let prop_start = u16::try_from(prop_key_pool.len())
+                .context("property key pool overflowed u16")?;
+            let mut pairs: Vec<(u16, u16)> = Vec::new();
+            for (prop_idx, property) in sorted_runtime_properties(def).into_iter().enumerate() {
+                let pidx = u16::try_from(prop_idx).context("property index overflowed u16")?;
+                for key in generated_property_keys(property) {
+                    pairs.push((key, pidx));
+                }
+            }
+            pairs.sort_by_key(|&(key, _)| key);
+            let prop_len = u16::try_from(pairs.len()).context("property key count overflowed u16")?;
+            prop_key_pool.extend(pairs);
+            prop_key_ranges.push((prop_start, prop_len));
+        }
+
         let mut out = String::new();
+        out.push_str("static DEF_ANCESTOR_INDEX_POOL: &[u16] = &[\n");
+        for chunk in ancestor_pool.chunks(16) {
+            out.push_str("    ");
+            for (i, &val) in chunk.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&format!("{val},"));
+            }
+            out.push('\n');
+        }
+        out.push_str("];\n\n");
+
+        out.push_str("static DEF_ANCESTOR_RANGES: &[(u16, u16)] = &[\n");
+        for chunk in ancestor_ranges.chunks(8) {
+            out.push_str("    ");
+            for (i, &(start, len)) in chunk.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&format!("({start}, {len}),"));
+            }
+            out.push('\n');
+        }
+        out.push_str("];\n\n");
+
+        out.push_str("static DEF_PROP_KEY_POOL: &[(u16, u16)] = &[\n");
+        for chunk in prop_key_pool.chunks(8) {
+            out.push_str("    ");
+            for (i, &(k, pidx)) in chunk.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&format!("({k}, {pidx}),"));
+            }
+            out.push('\n');
+        }
+        out.push_str("];\n\n");
+
+        out.push_str("static DEF_PROP_KEY_RANGES: &[(u16, u16)] = &[\n");
+        for chunk in prop_key_ranges.chunks(8) {
+            out.push_str("    ");
+            for (i, &(start, len)) in chunk.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&format!("({start}, {len}),"));
+            }
+            out.push('\n');
+        }
+        out.push_str("];\n\n");
+
+        out.push_str("fn definition_own_property_by_key(def_index: usize, property_key: u16) -> Option<(&'static str, &'static Property)> {\n");
+        out.push_str("    let &(start, len) = DEF_PROP_KEY_RANGES.get(def_index)?;\n");
+        out.push_str("    let start = usize::from(start);\n");
+        out.push_str("    let end = start.checked_add(usize::from(len))?;\n");
+        out.push_str("    let keys = DEF_PROP_KEY_POOL.get(start..end)?;\n");
+        out.push_str("    let pos = keys.binary_search_by_key(&property_key, |&(k, _)| k).ok()?;\n");
+        out.push_str("    let &(_, prop_index) = keys.get(pos)?;\n");
+        out.push_str("    let definition = DEFINITIONS.get(def_index)?;\n");
+        out.push_str("    let property = definition.properties.get(usize::from(prop_index))?;\n");
+        out.push_str("    Some((definition.name, property))\n");
+        out.push_str("}\n\n");
+
         out.push_str("pub fn property_by_key_in_hierarchy(\n");
         out.push_str("    type_key: u16,\n");
         out.push_str("    property_key: u16,\n");
         out.push_str(") -> Option<(&'static str, &'static Property)> {\n");
-        out.push_str("    let definition = definition_by_type_key(type_key)?;\n");
-        out.push_str("    if let Some(property) = definition.property_by_key(property_key) {\n");
-        out.push_str("        return Some((definition.name, property));\n");
+        out.push_str("    let def_index = definition_index_by_type_key(type_key)?;\n");
+        out.push_str("    if let Some(found) = definition_own_property_by_key(def_index, property_key) {\n");
+        out.push_str("        return Some(found);\n");
         out.push_str("    }\n");
-        out.push_str("    for &ancestor_name in definition.ancestors {\n");
-        out.push_str("        if let Some(ancestor) = definition_by_name(ancestor_name) {\n");
-        out.push_str("            if let Some(property) = ancestor.property_by_key(property_key) {\n");
-        out.push_str("                return Some((ancestor.name, property));\n");
+        out.push_str("    if let Some(&(anc_start, anc_len)) = DEF_ANCESTOR_RANGES.get(def_index) {\n");
+        out.push_str("        let start = usize::from(anc_start);\n");
+        out.push_str("        if let Some(end) = start.checked_add(usize::from(anc_len)) {\n");
+        out.push_str("            if let Some(ancestors) = DEF_ANCESTOR_INDEX_POOL.get(start..end) {\n");
+        out.push_str("                for &ancestor_index in ancestors {\n");
+        out.push_str("                    if let Some(found) = definition_own_property_by_key(usize::from(ancestor_index), property_key) {\n");
+        out.push_str("                        return Some(found);\n");
+        out.push_str("                    }\n");
+        out.push_str("                }\n");
         out.push_str("            }\n");
         out.push_str("        }\n");
         out.push_str("    }\n");

@@ -66,14 +66,14 @@ use crate::mechanical_port::source::renderer::src::shaders::flush_uniforms_glsl 
 use crate::mechanical_port::source::renderer::src::shaders::glsl_glsl as _;
 use crate::mechanical_port::source::renderer::src::shaders::hlsl_glsl as _;
 use crate::mechanical_port::source::renderer::src::shaders::init_clockwise_atomic_workaround_frag as _;
-#[cfg(any(test, feature = "shader-build-tools"))]
+#[cfg(test)]
 use crate::mechanical_port::source::renderer::src::shaders::makefile as _;
 use crate::mechanical_port::source::renderer::src::shaders::metal::color_ramp_metal as _;
 use crate::mechanical_port::source::renderer::src::shaders::metal::draw_metal as _;
 use crate::mechanical_port::source::renderer::src::shaders::metal::generate_draw_combinations_py as _;
 use crate::mechanical_port::source::renderer::src::shaders::metal::tessellate_metal as _;
 use crate::mechanical_port::source::renderer::src::shaders::metal_glsl as _;
-#[cfg(any(test, feature = "shader-build-tools"))]
+#[cfg(test)]
 use crate::mechanical_port::source::renderer::src::shaders::minify_py as _;
 use crate::mechanical_port::source::renderer::src::shaders::pls_load_store_ext_glsl as _;
 use crate::mechanical_port::source::renderer::src::shaders::render_atlas_glsl as _;

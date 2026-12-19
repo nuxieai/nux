@@ -47,11 +47,11 @@ pub(crate) mod backend_port_dependency_moltenvk;
 #[path = "mechanical_port/shader-build-authority/renderer_make_swiftshader_sh__build_input.rs"]
 pub(crate) mod backend_port_dependency_swiftshader;
 
-#[cfg(any(test, feature = "shader-build-tools"))]
+#[cfg(test)]
 #[path = "mechanical_port/shader-build-authority/renderer_src_shaders_makefile__build_input.rs"]
 pub(crate) mod backend_port_shader_build_graph;
 
-#[cfg(any(test, feature = "shader-build-tools"))]
+#[cfg(test)]
 #[path = "mechanical_port/shader-build-authority/renderer_src_shaders_minify_py__generator.rs"]
 pub(crate) mod backend_port_shader_minifier;
 
@@ -501,10 +501,10 @@ pub(crate) mod source {
                 pub(crate) mod gradient_packing_common_glsl;
                 pub(crate) mod hlsl_glsl;
                 pub(crate) mod init_clockwise_atomic_workaround_frag;
-                #[cfg(any(test, feature = "shader-build-tools"))]
+                #[cfg(test)]
                 pub(crate) mod makefile;
                 pub(crate) mod metal_glsl;
-                #[cfg(any(test, feature = "shader-build-tools"))]
+                #[cfg(test)]
                 pub(crate) mod minify_py;
                 pub(crate) mod pls_load_store_ext_glsl;
                 pub(crate) mod render_atlas_glsl;

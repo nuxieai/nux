@@ -1211,9 +1211,8 @@ fn runtime_mixins_are_separate_interfaces_with_exact_consumer_lookup() {
     assert!(generated.contains("5002 => DEF_0_RUNTIME_MIXINS"));
     assert!(generated.contains("5003 => DEF_1_RUNTIME_MIXINS"));
     assert!(!generated.contains("DEF_2_RUNTIME_MIXINS"));
-    assert!(generated.contains("(5002, 5001) => Some((\"HostChannels\", &MIXIN_0_PROPERTIES[0]))"));
-    assert!(generated.contains("(5003, 5001) => Some((\"HostChannels\", &MIXIN_0_PROPERTIES[0]))"));
-    assert!(!generated.contains("(5004, 5001)"));
+    assert!(!generated.contains("5004 => DEF_"));
+    assert!(generated.contains("for mixin in runtime_mixins_for_type_key(type_key)"));
     assert!(generated.contains("5001 => Some(CoreRegistryFieldKind::Uint)"));
     assert!(generated.contains("deserializes: false,\n        stores_field: false"));
     assert!(generated.contains("host_provided: true"));
@@ -1544,18 +1543,24 @@ fn augments_merge_into_their_upstream_definition_and_its_children() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Parent (5000) owns the property, and Child (5001) sees it through its
-    // ancestor, beside the properties both already had.
+    // Parent (5000, def 0) owns the augmented property (60023) and its own (5002),
+    // and Child (5001, def 1) sees Parent via DEF_ANCESTOR_INDEX_POOL beside its own (5003).
     assert!(
-        generated.contains("(5000, 60023) => Some((\"Parent\", &DEF_0_PROPERTIES["),
-        "Parent does not own the augmented property:\n{generated}"
+        generated.contains("(5002, 0), (60023, 1),"),
+        "Parent does not own its original + augmented property:\n{generated}"
     );
     assert!(
-        generated.contains("(5001, 60023) => Some((\"Parent\", &DEF_0_PROPERTIES["),
-        "Child does not see the augmented property:\n{generated}"
+        generated.contains("(5003, 0),"),
+        "Child does not own its own property:\n{generated}"
     );
-    assert!(generated.contains("(5000, 5002) => Some((\"Parent\", &DEF_0_PROPERTIES["));
-    assert!(generated.contains("(5001, 5003) => Some((\"Child\", &DEF_1_PROPERTIES["));
+    assert!(
+        generated.contains("static DEF_ANCESTOR_INDEX_POOL: &[u16] = &[\n    0,\n];"),
+        "Child does not point to Parent in DEF_ANCESTOR_INDEX_POOL:\n{generated}"
+    );
+    assert!(
+        generated.contains("static DEF_ANCESTOR_RANGES: &[(u16, u16)] = &[\n    (0, 0), (0, 1),\n];"),
+        "Child ancestor range does not include Parent:\n{generated}"
+    );
     assert!(generated.contains("60023 => Some(CoreRegistryFieldKind::Bool)"));
     assert_eq!(generated.matches("name: \"isHeld\"").count(), 1);
     // The augmentation is not a definition of its own.

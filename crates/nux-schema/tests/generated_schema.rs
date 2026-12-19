@@ -95,15 +95,18 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // and exposure add 3, and BoxFilter's 16 properties animate.
     assert_eq!(animatable_property_count, 382);
 
-    let grouped_property_count = DEFINITIONS
-        .iter()
-        .flat_map(|definition| definition.properties)
-        .filter(|property| property.group.is_some())
-        .count();
-    // Live-move records and text limits add no groups or non-coop fields, and
-    // among them LiveStep's flightAnimationId (62030) and LiveStepUnit's
-    // transfers (62029) are described.
-    assert_eq!(grouped_property_count, 73);
+    #[cfg(feature = "schema-metadata")]
+    {
+        let grouped_property_count = DEFINITIONS
+            .iter()
+            .flat_map(|definition| definition.properties)
+            .filter(|property| property.group.is_some())
+            .count();
+        // Live-move records and text limits add no groups or non-coop fields, and
+        // among them LiveStep's flightAnimationId (62030) and LiveStepUnit's
+        // transfers (62029) are described.
+        assert_eq!(grouped_property_count, 73);
+    }
 
     let non_coop_property_count = DEFINITIONS
         .iter()
@@ -112,29 +115,32 @@ fn generated_schema_exposes_current_runtime_definition_set() {
         .count();
     assert_eq!(non_coop_property_count, 8);
 
-    let described_property_count = DEFINITIONS
-        .iter()
-        .flat_map(|definition| definition.properties)
-        .filter(|property| property.description.is_some())
-        .count();
-    // Video's paused, position, duration, ended, state and drawnByScript and
-    // TextStyleDecoration's line are described, and so is each of CSS
-    // layout's 112 and CSS text's 2.
-    // StateTransition's isHold (60023) and ArtboardComponentList's
-    // rowArtboardId (60024), Nuxie augmentations, are described, and so are LiveStep's flightAnimationId (62030) and LiveStepUnit's
-    // transfers (62029), LiveFlight's key and sizeMode (62031, 62032), and
-    // upstream 515eb61d's aspectRatioAxisValue (546), KeyedRowArtboard's
-    // artboardId (60025) and ArtboardComponentList's isPageRows (60026), and
-    // SpringInterpolator's bounce, stiffness, damping and mass (60029 to 60032),
-    // PropertyTransition's five (60033 to 60037), AnimationFollow's six
-    // (60038 to 60043), DragSource's four (60044 to 60047), and
-    // ScriptInputImage and ScriptInputVideo's two (60048, 60049), and
-    // TextValueRun's pressable (60050), PropertyTransition's endEvent (60051),
-    // and StateMachineLayer's blendMode, mixValue, and mixInputId (60052 to 60054).
-    // Declarative GPU shaders and Model3d add 40 described properties, Scene3d,
-    // Scene3dEventSlot, ScriptInputModel3d, and ScriptInputMaterial3d add 12,
-    // and BoxFilter (16) + LiveFlight filterBlur/backdropBlur (2) add 18 more.
-    assert_eq!(described_property_count, 694);
+    #[cfg(feature = "schema-metadata")]
+    {
+        let described_property_count = DEFINITIONS
+            .iter()
+            .flat_map(|definition| definition.properties)
+            .filter(|property| property.description.is_some())
+            .count();
+        // Video's paused, position, duration, ended, state and drawnByScript and
+        // TextStyleDecoration's line are described, and so is each of CSS
+        // layout's 112 and CSS text's 2.
+        // StateTransition's isHold (60023) and ArtboardComponentList's
+        // rowArtboardId (60024), Nuxie augmentations, are described, and so are LiveStep's flightAnimationId (62030) and LiveStepUnit's
+        // transfers (62029), LiveFlight's key and sizeMode (62031, 62032), and
+        // upstream 515eb61d's aspectRatioAxisValue (546), KeyedRowArtboard's
+        // artboardId (60025) and ArtboardComponentList's isPageRows (60026), and
+        // SpringInterpolator's bounce, stiffness, damping and mass (60029 to 60032),
+        // PropertyTransition's five (60033 to 60037), AnimationFollow's six
+        // (60038 to 60043), DragSource's four (60044 to 60047), and
+        // ScriptInputImage and ScriptInputVideo's two (60048, 60049), and
+        // TextValueRun's pressable (60050), PropertyTransition's endEvent (60051),
+        // and StateMachineLayer's blendMode, mixValue, and mixInputId (60052 to 60054).
+        // Declarative GPU shaders and Model3d add 40 described properties, Scene3d,
+        // Scene3dEventSlot, ScriptInputModel3d, and ScriptInputMaterial3d add 12,
+        // and BoxFilter (16) + LiveFlight filterBlur/backdropBlur (2) add 18 more.
+        assert_eq!(described_property_count, 694);
+    }
 }
 
 #[test]
@@ -321,6 +327,7 @@ fn generated_schema_metadata_matches_reconciled_pinned_seed_json() {
                 json_field_kind(property_json),
                 "{label} runtime type"
             );
+            #[cfg(feature = "schema-metadata")]
             assert_eq!(
                 property.description,
                 json_str(property_json, "description"),
@@ -336,6 +343,7 @@ fn generated_schema_metadata_matches_reconciled_pinned_seed_json() {
                 json_str(property_json, "initialValueRuntime"),
                 "{label} initialValueRuntime"
             );
+            #[cfg(feature = "schema-metadata")]
             assert_eq!(
                 property.group,
                 json_str(property_json, "group"),
@@ -396,16 +404,19 @@ fn generated_schema_metadata_matches_reconciled_pinned_seed_json() {
                 json_bool_or_default(property_json, "computed", false),
                 "{label} computed"
             );
+            #[cfg(feature = "schema-metadata")]
             assert_eq!(
                 property.journal,
                 json_bool(property_json, "journal"),
                 "{label} journal"
             );
+            #[cfg(feature = "schema-metadata")]
             assert_eq!(
                 property.parentable,
                 json_i64(property_json, "parentable"),
                 "{label} parentable"
             );
+            #[cfg(feature = "schema-metadata")]
             assert_eq!(
                 property.records,
                 json_bool(property_json, "records"),
@@ -497,6 +508,7 @@ fn runtime_color_mixin_is_shared_metadata_not_a_core_type() {
             (property.key.int, property.key.name),
             json_key_tuple(property_json)
         );
+        #[cfg(feature = "schema-metadata")]
         assert_eq!(property.description, json_str(property_json, "description"));
         assert_eq!(
             property.initial_value,
@@ -623,6 +635,7 @@ fn passthrough_properties_are_known_but_not_deserialized_fields() {
 fn animates_metadata_matches_pinned_seed_surface() {
     let node = definition_by_name("Node").expect("Node exists");
     let x = node.property_by_key(13).expect("Node.x");
+    #[cfg(feature = "schema-metadata")]
     assert_eq!(x.group, Some("position"));
     assert!(x.override_get);
     assert!(x.animates);
@@ -803,11 +816,14 @@ fn semantic_check_state_metadata_matches_0d8ca59d_runtime_field() {
     );
     // The reconciled description must explain the current field, not the
     // historical independent isMixed boolean in the immutable public seed.
-    let description = checked.description.expect("check state description");
-    for meaning in ["0=unchecked", "1=checked", "2=mixed"] {
-        assert!(description.contains(meaning));
+    #[cfg(feature = "schema-metadata")]
+    {
+        let description = checked.description.expect("check state description");
+        for meaning in ["0=unchecked", "1=checked", "2=mixed"] {
+            assert!(description.contains(meaning));
+        }
+        assert!(!description.contains("isMixed"));
     }
-    assert!(!description.contains("isMixed"));
 }
 
 #[test]
@@ -836,28 +852,37 @@ fn cpp_generator_metadata_matches_pinned_seed_surface() {
 
     let file_asset_contents =
         definition_by_name("FileAssetContents").expect("FileAssetContents exists");
-    let bytes = file_asset_contents
-        .property_by_key(212)
-        .expect("FileAssetContents.bytes");
-    assert_eq!(bytes.description, Some("Byte data of the file."));
-    assert_eq!(bytes.records, Some(false));
-    assert_eq!(bytes.journal, None);
+    #[cfg(feature = "schema-metadata")]
+    {
+        let bytes = file_asset_contents
+            .property_by_key(212)
+            .expect("FileAssetContents.bytes");
+        assert_eq!(bytes.description, Some("Byte data of the file."));
+        assert_eq!(bytes.records, Some(false));
+        assert_eq!(bytes.journal, None);
+    }
 
     let signature = file_asset_contents
         .property_by_key(911)
         .expect("FileAssetContents.signature");
-    assert_eq!(signature.journal, Some(false));
-    assert_eq!(signature.records, None);
+    #[cfg(feature = "schema-metadata")]
+    {
+        assert_eq!(signature.journal, Some(false));
+        assert_eq!(signature.records, None);
+    }
+    let _ = signature;
 
     let script_asset = definition_by_name("ScriptAsset").expect("ScriptAsset exists");
     let generator_function_ref = script_asset
         .property_by_key(893)
         .expect("ScriptAsset.generatorFunctionRef");
     assert!(generator_function_ref.exports_to_runtime_conditionally);
+    #[cfg(feature = "schema-metadata")]
     assert_eq!(generator_function_ref.journal, Some(false));
 
     let view_model_instance =
         definition_by_name("ViewModelInstance").expect("ViewModelInstance exists");
+    #[cfg(feature = "schema-metadata")]
     assert_eq!(
         view_model_instance
             .property_by_key(566)
@@ -865,6 +890,7 @@ fn cpp_generator_metadata_matches_pinned_seed_surface() {
             .parentable,
         Some(1)
     );
+    let _ = view_model_instance;
 
     let shape_paint = definition_by_name("ShapePaint").expect("ShapePaint exists");
     assert!(
@@ -1236,6 +1262,7 @@ fn json_u64(json: &Value, key: &str) -> Option<u64> {
     json.get(key).and_then(Value::as_u64)
 }
 
+#[cfg(feature = "schema-metadata")]
 fn json_i64(json: &Value, key: &str) -> Option<i64> {
     json.get(key).and_then(Value::as_i64)
 }
