@@ -275,7 +275,7 @@
     "//bazel:shader-tools.bzl%shader_tools": {
       "general": {
         "bzlTransitiveDigest": "DK8jVVKhnpmX7a7maEgk3D1b5IpRZZUh5MdNU83U2/0=",
-        "usagesDigest": "5BN1tfAYYu+hIZUPkSsh6KiKYSbmiKdwegfb7oNHCao=",
+        "usagesDigest": "appZIZkF7vW2KovQBGb0aOSB5Gmou/dPMNXcrs64+jU=",
         "recordedInputs": [
           "REPO_MAPPING:,runtime_shader_ply +shader_tools+runtime_shader_ply"
         ],
