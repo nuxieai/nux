@@ -2583,6 +2583,25 @@ uint32_t nux_machine_start_entry_requires_server_answers(const NuxMachineSession
                                                          size_t start_index,
                                                          bool *out_requires);
 
+// Whether every server answer / server read required to start the
+// `start_index`-th event start entry of `session` is currently satisfied by
+// the session's loaded server answer and `Held` read answers. Always validates
+// that the loaded `Held` answers are well-formed for this plan first (even for
+// client-only entries). Returns `true` when the entry requires no server
+// answers and `Held` is well-formed; returns `false` when the entry requires
+// server facts or server-side start and no live server answer has been
+// delivered via `nux_machine_answer`, when any active startup server read (such
+// as an unassigned `assigned()` experiment read omitted from an `emptyHeld`
+// answer) fails to land current from `Held` at record creation, has arguments
+// mutated during startup, or may be refreshed by a startup action/task (unless
+// provably skipped). Conditional server reads proven inactive at startup
+// (including non-read server facts used solely in their arguments) are
+// excluded. Returns NUX_MACHINE_OUT_OF_RANGE when `start_index` is not below
+// the start count.
+uint32_t nux_machine_start_entry_server_reads_ready(const NuxMachineSession *session,
+                                                    size_t start_index,
+                                                    bool *out_ready);
+
 // Original global asset ordinals (`0..nux_machine_scene_asset_count`) required
 // by `route` (including routes reachable via `Presentation::in_scene()`
 // transitions: `fade`, `none`, and `custom`). Writes up to `capacity` sorted,

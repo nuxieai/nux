@@ -80,7 +80,7 @@ pub use record::{
 };
 pub use state::{Held, HeldAnswer, MutationRecord, Out, ReadRecord, ReadStatus, State, Waiting, constant_arguments, held_verdict, true_at_start, value_at_start};
 pub use swipe::{Gesture, SwipeDoes, swipe_would};
-pub use step::{DeadlineIs, Reach, Situation, Source, StepResult, Verdict, accepts, carried_taken, could_be_given, scene_reach, step, step_local_restore, verdict, view_trips};
+pub use step::{DeadlineIs, Reach, Situation, Source, StepResult, Verdict, accepts, carried_taken, could_be_given, scene_reach, step, step_local_restore, step_observing_server_reads, verdict, view_trips};
 pub use made::presentation_source_id;
 pub use view::{
     CarryCurveKey, CarryDefKey, CarryDefs, CarryEasing, CarryTrack, CarryTrackKey, CarryValue, ComponentView, Environment, InstanceView, Left, LiveMotion, Nested, Place,

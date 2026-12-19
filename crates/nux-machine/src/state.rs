@@ -188,6 +188,13 @@ pub struct HeldAnswer {
 }
 
 impl Held {
+    /// Whether this held-answer set is well formed for `t` under a fresh load
+    /// budget (the exact rule [`crate::begin`] enforces via [`Held::holds`]).
+    pub fn is_valid(&self, t: &Tables) -> bool {
+        let mut budget = Budget::for_load();
+        self.holds(t, &mut budget)
+    }
+
     /// Whether it is well formed for the plan, as what a host knows must
     /// be: each read one the plan has, named once, and each value inside
     /// the size rule as a read's answer is read, inside a `some`
@@ -541,6 +548,12 @@ impl State {
     pub fn read_status(&self, read: ReadId) -> Option<ReadStatus> {
         let asking = self.asking.get(read.index())?;
         Some(self.reads.get(read.index())?.status(asking.as_ref().map(|(value, _)| value)))
+    }
+
+    /// Whether `read`'s `when` held in the last pass (so its arguments were
+    /// evaluated and the read is active).
+    pub fn read_is_active(&self, read: ReadId) -> bool {
+        self.asking.get(read.index()).is_some_and(Option::is_some)
     }
 
     /// What a body reads over this state: its values with their measures

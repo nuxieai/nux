@@ -2205,3 +2205,231 @@ fn capi_haptic_row_and_environment_struct_size_versioning() {
     }
     free(opened.session);
 }
+
+#[test]
+fn start_entry_server_reads_ready_detects_empty_held_assigned_and_counted_entries() {
+    // Exact wire `Answer` fixtures from `fixtures/sdk/fast-launch/fast-launch-vectors.json`:
+    // - `currentEmptyHeldHex`: current=true, held=[]
+    // - `currentAssignedSleepHex`: current=true, held=[ReadId(0) => "sleep"]
+    const EMPTY_HELD_ANSWER: &[u8] =
+        b"PRMC\x04\x05\x00\x01\x00\x00\x00\x00\x00\x00\x00";
+    const ASSIGNED_SLEEP_ANSWER: &[u8] =
+        b"PRMC\x04\x05\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03\x05\x00\x00\x00sleep";
+
+    // 1. UNIV-8813 assigned-experiment plan (`assigned("headline")` + `exposed("headline")`).
+    let assigned_pr = "\
+use assigned, exposed from \"nuxie/experiments\"
+
+routes nav
+  welcome \"/\"
+
+event client opened()
+
+component Root
+  resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")
+  state asked = false
+
+  on opened
+    request
+
+  action request
+    asked = true
+
+  task show  when asked and not pending(headline) and here
+    change(present)
+
+  action present
+    exposed(\"headline\")
+    nav = push(nav, path(\"welcome\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Welcome(headline=headline)  presentation=\"cover\"
+
+component Welcome
+  props
+    headline: enum<\"calm\", \"sleep\">
+  view
+    text (headline == \"calm\" ? \"Calm\" : \"Sleep\")
+";
+    let built_assigned = built(assigned_pr, "assigned-exp");
+    let opened_assigned = open(&built_assigned.plan);
+    assert_eq!(opened_assigned.status, NUX_MACHINE_OK, "{}", opened_assigned.text);
+    let s = opened_assigned.session;
+
+    let mut requires = false;
+    let mut ready = true;
+    unsafe {
+        assert_eq!(nux_machine_start_entry_requires_server_answers(s, 0, &mut requires), NUX_MACHINE_OK);
+        assert!(requires);
+        // Before any `answer` arrives -> false.
+        assert_eq!(nux_machine_start_entry_server_reads_ready(s, 0, &mut ready), NUX_MACHINE_OK);
+        assert!(!ready, "before any answer arrives, assigned() entry must NOT be ready");
+
+        // Invalid answer bytes -> BytesRefused and still not ready.
+        assert_eq!(nux_machine_answer(s, b"bad".as_ptr(), 3), NUX_MACHINE_BYTES_REFUSED);
+        assert_eq!(nux_machine_start_entry_server_reads_ready(s, 0, &mut ready), NUX_MACHINE_OK);
+        assert!(!ready, "refused answer bytes must leave server_reads_ready false");
+
+        // HTTP 200 `emptyHeld` answer (omitting unassigned ReadId(0)) -> STILL false!
+        assert_eq!(
+            nux_machine_answer(s, EMPTY_HELD_ANSWER.as_ptr(), EMPTY_HELD_ANSWER.len()),
+            NUX_MACHINE_OK
+        );
+        assert_eq!(nux_machine_start_entry_server_reads_ready(s, 0, &mut ready), NUX_MACHINE_OK);
+        assert!(!ready, "emptyHeld omitting unassigned assigned() read must report ready = false");
+
+        // Answer carrying `assigned("headline") = "sleep"` -> true!
+        assert_eq!(
+            nux_machine_answer(s, ASSIGNED_SLEEP_ANSWER.as_ptr(), ASSIGNED_SLEEP_ANSWER.len()),
+            NUX_MACHINE_OK
+        );
+        assert_eq!(nux_machine_start_entry_server_reads_ready(s, 0, &mut ready), NUX_MACHINE_OK);
+        assert!(ready, "answer carrying assigned(\"headline\") = \"sleep\" must report ready = true");
+
+        // Starting now presents `"welcome"` immediately without pending!
+        assert_eq!(nux_machine_online(s, true, NINE), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_clear(s, true, NINE), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_presence(s, true, NINE), NUX_MACHINE_OK);
+        assert_eq!(start(s, "opened", NINE), NUX_MACHINE_OK);
+        let mut presented = 0usize;
+        assert_eq!(nux_machine_presented_count(s, &mut presented), NUX_MACHINE_OK);
+        assert_eq!(presented, 1, "assigned() start with held sleep answer must present welcome");
+
+        // Subsequent `emptyHeld` answer replaces held answers -> ready flips back to false.
+        assert_eq!(
+            nux_machine_answer(s, EMPTY_HELD_ANSWER.as_ptr(), EMPTY_HELD_ANSWER.len()),
+            NUX_MACHINE_OK
+        );
+        assert_eq!(nux_machine_start_entry_server_reads_ready(s, 0, &mut ready), NUX_MACHINE_OK);
+        assert!(!ready, "subsequent emptyHeld answer must flip ready back to false");
+
+        // Out-of-range and NULL error codes.
+        assert_eq!(nux_machine_start_entry_server_reads_ready(s, 1, &mut ready), NUX_MACHINE_OUT_OF_RANGE);
+        assert_eq!(nux_machine_start_entry_server_reads_ready(s, usize::MAX, &mut ready), NUX_MACHINE_OUT_OF_RANGE);
+        assert_eq!(nux_machine_start_entry_server_reads_ready(s, 0, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(nux_machine_start_entry_server_reads_ready(ptr::null(), 0, &mut ready), NUX_MACHINE_NULL_ARGUMENT);
+    }
+    free(s);
+
+    // 2. Client-ready entry (`requires_server_answers == false`) is ready = true before any answer
+    //    AND on standalone sessions.
+    let built_offer = built(OFFER, "client-ready-check");
+    let opened_offer = open(&built_offer.plan);
+    assert_eq!(opened_offer.status, NUX_MACHINE_OK, "{}", opened_offer.text);
+    let offer_s = opened_offer.session;
+    let mut offer_standalone: *mut NuxMachineSession = ptr::null_mut();
+    let mut offer_name = 0u64;
+    unsafe {
+        assert_eq!(
+            nux_machine_session_open_standalone(
+                built_offer.plan.as_ptr(),
+                built_offer.plan.len(),
+                &mut offer_standalone,
+                &mut offer_name,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut()
+            ),
+            NUX_MACHINE_OK
+        );
+        let mut r1 = false;
+        let mut r2 = false;
+        assert_eq!(nux_machine_start_entry_server_reads_ready(offer_s, 0, &mut r1), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_start_entry_server_reads_ready(offer_standalone, 0, &mut r2), NUX_MACHINE_OK);
+        assert!(r1, "client-ready entry must be ready before any server answer");
+        assert!(r2, "client-ready entry must be ready on standalone session");
+    }
+    free(offer_s);
+    free(offer_standalone);
+
+    // 3. Mixed entries (`quick_open` client-only + `promo_open` reading server `count(...)`):
+    //    - Before any answer: quick_open => true, promo_open => false.
+    //    - After HTTP 200 `emptyHeld` (count() == 0, 0 server reads): BOTH => true!
+    let mixed_pr = "\
+use count from \"nuxie/person\"
+
+routes nav
+  quick \"/\"
+  promo \"/promo\"
+
+event client quick_open()
+event client promo_open()
+
+component Root
+  resource seen = count(\"promo_open\")
+
+  on quick_open
+    open_quick
+  on promo_open
+    open_promo
+
+  action open_quick
+    nav = push(nav, path(\"quick\"))
+  action open_promo
+    if seen < 3
+      nav = push(nav, path(\"promo\"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"quick\"
+        Quick
+      if e.name == \"promo\"
+        Promo
+
+component Quick
+  view
+    text \"Quick\"
+
+component Promo
+  view
+    text \"Promo\"
+";
+    let built_mixed = built(mixed_pr, "mixed-ready");
+    let opened_mixed = open(&built_mixed.plan);
+    assert_eq!(opened_mixed.status, NUX_MACHINE_OK, "{}", opened_mixed.text);
+    let ms = opened_mixed.session;
+    unsafe {
+        let mut quick_ready = false;
+        let mut promo_ready = true;
+        assert_eq!(nux_machine_start_entry_server_reads_ready(ms, 0, &mut quick_ready), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_start_entry_server_reads_ready(ms, 1, &mut promo_ready), NUX_MACHINE_OK);
+        assert!(quick_ready, "client-only entry 0 must be ready before answer");
+        assert!(!promo_ready, "counted-event entry 1 must NOT be ready before answer");
+
+        assert_eq!(
+            nux_machine_answer(ms, EMPTY_HELD_ANSWER.as_ptr(), EMPTY_HELD_ANSWER.len()),
+            NUX_MACHINE_OK
+        );
+        assert_eq!(nux_machine_start_entry_server_reads_ready(ms, 0, &mut quick_ready), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_start_entry_server_reads_ready(ms, 1, &mut promo_ready), NUX_MACHINE_OK);
+        assert!(quick_ready);
+        assert!(promo_ready, "counted-event entry 1 must be ready once live emptyHeld answer arrives");
+    }
+    free(ms);
+
+    // 4. Standalone session on an assigned() plan remains fail-closed (ready = false).
+    let mut assigned_standalone: *mut NuxMachineSession = ptr::null_mut();
+    let mut assigned_name = 0u64;
+    unsafe {
+        assert_eq!(
+            nux_machine_session_open_standalone(
+                built_assigned.plan.as_ptr(),
+                built_assigned.plan.len(),
+                &mut assigned_standalone,
+                &mut assigned_name,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut()
+            ),
+            NUX_MACHINE_OK
+        );
+        let mut standalone_ready = true;
+        assert_eq!(
+            nux_machine_start_entry_server_reads_ready(assigned_standalone, 0, &mut standalone_ready),
+            NUX_MACHINE_OK
+        );
+        assert!(!standalone_ready, "server-dependent entry on standalone session must stay false");
+    }
+    free(assigned_standalone);
+}

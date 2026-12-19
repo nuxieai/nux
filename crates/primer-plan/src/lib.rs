@@ -81,6 +81,7 @@ pub use scene::{
     ComponentTransition, DEFAULT_PRESENTATION_CURVE, DEFAULT_PRESENTATION_DURATION_MS, FlightSizeMode, Hearing,
     PresentationTiming, SceneAsset, SharedElementKey, SharedElementRow, SharedElementTarget, TimingCurve, TimingHalf,
 };
+pub use screen_assets::EntryServerDependencies;
 pub use tables::{
     ActionRow, AnswerParts, AnsweredBy, DeriveRow, EnumValueRow, ExternRow, FAILURE_CODES, FeatureRow, FieldRow, Format, Goal, Header, Home, Mode,
     MutationRow, Place, PlanKind, PreparedRow, RESOURCE_STATES, ReadRow, RefreshRow, RuleKind, RuleRow, SlotRow, Start, Tables, TypeKind, WriteRow,

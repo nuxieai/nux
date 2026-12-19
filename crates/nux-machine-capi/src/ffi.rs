@@ -1299,6 +1299,29 @@ pub unsafe extern "C" fn nux_machine_start_entry_requires_server_answers(
 }
 
 /// # Safety
+/// `session` must be NULL or a live session; `out_ready` valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_start_entry_server_reads_ready(
+    session: *const NuxMachineSession,
+    start_index: usize,
+    out_ready: *mut bool,
+) -> u32 {
+    ffi_guard(|| {
+        reading(session, |s| {
+            if out_ready.is_null() {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            let Some(ready) = s.start_entry_server_reads_ready(start_index) else {
+                return NUX_MACHINE_OUT_OF_RANGE;
+            };
+            // SAFETY: checked non-NULL above; caller promised valid write pointer.
+            unsafe { put(out_ready, ready) };
+            NUX_MACHINE_OK
+        })
+    })
+}
+
+/// # Safety
 /// `session` must be NULL or a live session; `route`'s bytes readable;
 /// `out_ordinals` writable for `capacity` entries (NULL allowed only when
 /// `capacity == 0`); `out_count` valid for a write.
