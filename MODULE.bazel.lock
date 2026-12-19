@@ -219,7 +219,7 @@
     "//bazel:immediate-abort-sysroot.bzl%immediate_abort_sysroot": {
       "general": {
         "bzlTransitiveDigest": "jhqxg2pEXD82qBA5e56eqzwxMSEvOQiZGWmXI6lMaFo=",
-        "usagesDigest": "tkwhAt+ezjJ+gJ+6KdSralZDZvNYRklNWbrg1DMfCWw=",
+        "usagesDigest": "hMrt7UVKVddeDU/SAJFeLex5csjjWw3XMrsv8NAS024=",
         "recordedInputs": [
           "REPO_MAPPING:,rules_rust rules_rust+"
         ],
@@ -359,7 +359,7 @@
     "@@rules_android_ndk+//:extension.bzl%android_ndk_repository_extension": {
       "general": {
         "bzlTransitiveDigest": "j+NMXk5/a1vnDypModKL+ToEo/4o7DJeXSFhTfbJ7rI=",
-        "usagesDigest": "s7wKygKCBkyNlpoocnFrfMqoXmOkyAG3OVpf2okYgwo=",
+        "usagesDigest": "vKa8PH5xajOmlYP1Onr3v75AYkQDW768tfytRb3RU00=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "androidndk": {
