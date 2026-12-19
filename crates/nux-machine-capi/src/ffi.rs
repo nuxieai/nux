@@ -31,7 +31,7 @@ use nux_machine::Declined;
 use nux_machine_session::engine_path::NuxMachineSceneObject;
 use nux_machine_session::world::Clock;
 use nux_machine_session::{
-    self as session, Argument, ArgumentValue, AskedAbout, Control, Delivery, Given, HostFault, Reason, ResourceValueKind, Restore, Row, Session, SlotValue, Status, SwipeDown, WebReturnMode,
+    self as session, Argument, ArgumentValue, AskedAbout, Control, Delivery, Given, HostFault, OpenedPlan, Reason, ResourceValueKind, Restore, Row, Session, SlotValue, Status, SwipeDown, WebReturnMode,
 };
 
 use crate::driver::{self, NuxMachinePlayerDriver, NuxMachineSceneWriterCalls};
@@ -74,6 +74,7 @@ pub const NUX_MACHINE_KEY_INVALID: u32 = 41;
 pub const NUX_MACHINE_SERVER_UNAVAILABLE: u32 = 42;
 pub const NUX_MACHINE_UNKNOWN_RESOURCE: u32 = 43;
 pub const NUX_MACHINE_RESOURCE_DOES_NOT_FIT: u32 = 44;
+pub const NUX_MACHINE_NOT_A_PLAN: u32 = 45;
 
 // What the server answered about a send by its name, as the session took
 // it (`nux_machine_asked`).
@@ -759,6 +760,49 @@ struct Live {
 /// Every live session, by address.
 static SESSIONS: Mutex<BTreeMap<usize, Live>> = Mutex::new(BTreeMap::new());
 
+/// An immutable decoded plan handle shared across sessions (`nux_machine_plan_open`).
+pub struct NuxMachinePlan {
+    plan: OpenedPlan,
+}
+
+/// Every live shared plan handle, by address -> active reader count.
+static PLANS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn plans() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+    PLANS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct PlanEntered {
+    address: usize,
+}
+
+impl Drop for PlanEntered {
+    fn drop(&mut self) {
+        if let Some(readers) = plans().get_mut(&self.address) {
+            *readers = readers.saturating_sub(1);
+        }
+    }
+}
+
+fn reading_plan(plan: *const NuxMachinePlan, body: impl FnOnce(&OpenedPlan) -> u32) -> u32 {
+    if plan.is_null() {
+        return NUX_MACHINE_NULL_ARGUMENT;
+    }
+    let address = plan as usize;
+    let _entered = {
+        let mut list = plans();
+        let Some(readers) = list.get_mut(&address) else {
+            return NUX_MACHINE_NOT_A_PLAN;
+        };
+        *readers = readers.saturating_add(1);
+        PlanEntered { address }
+    };
+    // SAFETY: `address` is present in `PLANS` with an active reader count > 0,
+    // so `nux_machine_plan_free` returns `NUX_MACHINE_BUSY` until `_entered` drops.
+    let opened = unsafe { &(*plan).plan };
+    body(opened)
+}
+
 /// The next session's number.
 static NEXT_NUMBER: Mutex<u64> = Mutex::new(1);
 
@@ -993,6 +1037,271 @@ pub unsafe fn hand_out(
             NUX_MACHINE_REFUSED
         }
     }
+}
+
+/// # Safety
+/// `plan` must be readable for `plan_len` bytes, NULL only when its length is
+/// 0; `out_plan` and `out_plan_name` valid for a write; `refusals` writable
+/// for `refusals_capacity` bytes; `out_refusals_len` NULL or valid for a write.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nux_machine_plan_open(
+    plan: *const u8,
+    plan_len: usize,
+    out_plan: *mut *mut NuxMachinePlan,
+    out_plan_name: *mut u64,
+    refusals: *mut u8,
+    refusals_capacity: usize,
+    out_refusals_len: *mut usize,
+) -> u32 {
+    ffi_guard(|| {
+        if out_plan.is_null() || out_plan_name.is_null() || (refusals.is_null() && refusals_capacity != 0) {
+            return NUX_MACHINE_NULL_ARGUMENT;
+        }
+        // SAFETY: the caller promises `plan` is readable for `plan_len` bytes.
+        let Some(plan_bytes) = (unsafe { bytes_in(plan, plan_len) }) else {
+            return NUX_MACHINE_NULL_ARGUMENT;
+        };
+        match OpenedPlan::open(plan_bytes) {
+            Ok(opened) => {
+                let name = opened.name();
+                let held = Box::into_raw(Box::new(NuxMachinePlan { plan: opened }));
+                plans().insert(held.expose_provenance(), 0);
+                // SAFETY: checked non-NULL above; caller promised valid write pointers.
+                unsafe {
+                    put(out_plan, held);
+                    put(out_plan_name, name);
+                }
+                if !out_refusals_len.is_null() {
+                    // SAFETY: checked non-NULL above; caller promised valid write pointer.
+                    unsafe { put(out_refusals_len, 0) };
+                }
+                NUX_MACHINE_OK
+            }
+            Err(refused) => {
+                let text = format!("{refused}\n");
+                let bytes = text.as_bytes();
+                let written = bytes.len().min(refusals_capacity);
+                if written > 0 {
+                    // SAFETY: `refusals` is non-NULL and writable for `refusals_capacity` bytes.
+                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), refusals, written) };
+                }
+                // SAFETY: checked non-NULL above; caller promised valid write pointer.
+                unsafe { put(out_plan, core::ptr::null_mut()) };
+                if !out_refusals_len.is_null() {
+                    // SAFETY: checked non-NULL above; caller promised valid write pointer.
+                    unsafe { put(out_refusals_len, bytes.len()) };
+                }
+                NUX_MACHINE_REFUSED
+            }
+        }
+    })
+}
+
+/// # Safety
+/// `plan` must be NULL or a pointer `nux_machine_plan_open` gave that has not
+/// been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_plan_free(plan: *mut NuxMachinePlan) -> u32 {
+    ffi_guard(|| {
+        if plan.is_null() {
+            return NUX_MACHINE_OK;
+        }
+        let address = plan as usize;
+        {
+            let mut list = plans();
+            match list.get(&address) {
+                None => return NUX_MACHINE_NOT_A_PLAN,
+                Some(&readers) if readers > 0 => return NUX_MACHINE_BUSY,
+                Some(_) => {}
+            }
+            list.remove(&address);
+        }
+        // SAFETY: `address` was created by `Box::into_raw` in `nux_machine_plan_open`
+        // and removed from `PLANS` with zero active readers.
+        drop(unsafe { Box::from_raw(plan) });
+        NUX_MACHINE_OK
+    })
+}
+
+/// # Safety
+/// `plan` must be NULL or a live plan handle; `out_count` valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_plan_start_count(
+    plan: *const NuxMachinePlan,
+    out_count: *mut usize,
+) -> u32 {
+    ffi_guard(|| {
+        reading_plan(plan, |p| {
+            if out_count.is_null() {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            // SAFETY: checked non-NULL above; caller promised valid write pointer.
+            unsafe { put(out_count, p.plan().tables().starts().len()) };
+            NUX_MACHINE_OK
+        })
+    })
+}
+
+/// # Safety
+/// `plan` must be NULL or a live plan handle; `out_event` and `out_place`
+/// valid for writes. Borrowed `out_event` stays valid until `nux_machine_plan_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_plan_start_event(
+    plan: *const NuxMachinePlan,
+    index: usize,
+    out_event: *mut NuxMachineStr,
+    out_place: *mut u32,
+) -> u32 {
+    ffi_guard(|| {
+        reading_plan(plan, |p| {
+            if any_null(&[out_event.is_null(), out_place.is_null()]) {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            let starts = p.plan().tables().starts();
+            let Some(start) = starts.get(index) else {
+                return NUX_MACHINE_OUT_OF_RANGE;
+            };
+            // SAFETY: checked non-NULL above; `start.event` borrows from immutable `OpenedPlan`.
+            unsafe {
+                put(out_event, NuxMachineStr::of(start.event));
+                put(out_place, place(start.place));
+            }
+            NUX_MACHINE_OK
+        })
+    })
+}
+
+/// # Safety
+/// `plan` must be NULL or a live plan handle; `out_requires` valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_plan_start_entry_requires_server_answers(
+    plan: *const NuxMachinePlan,
+    start_index: usize,
+    out_requires: *mut bool,
+) -> u32 {
+    ffi_guard(|| {
+        reading_plan(plan, |p| {
+            if out_requires.is_null() {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            let Some(requires) = p.start_entry_requires_server_answers(start_index) else {
+                return NUX_MACHINE_OUT_OF_RANGE;
+            };
+            // SAFETY: checked non-NULL above; caller promised valid write pointer.
+            unsafe { put(out_requires, requires) };
+            NUX_MACHINE_OK
+        })
+    })
+}
+
+/// # Safety
+/// `plan` must be NULL or a live plan handle; `out_session` and `out_plan_name`
+/// valid for writes; `refusals` writable for `refusals_capacity` bytes;
+/// `out_refusals_len` NULL or valid for a write.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nux_machine_session_open_plan(
+    plan: *const NuxMachinePlan,
+    out_session: *mut *mut NuxMachineSession,
+    out_plan_name: *mut u64,
+    refusals: *mut u8,
+    refusals_capacity: usize,
+    out_refusals_len: *mut usize,
+) -> u32 {
+    ffi_guard(|| {
+        if out_session.is_null() || out_plan_name.is_null() || (refusals.is_null() && refusals_capacity != 0) {
+            return NUX_MACHINE_NULL_ARGUMENT;
+        }
+        reading_plan(plan, |p| {
+            let opened = Session::open_plan(p).map_err(|refused| format!("{refused}\n"));
+            // SAFETY: out pointers were checked non-NULL above and caller promised validity.
+            unsafe { hand_out(opened, out_session, out_plan_name, refusals, refusals_capacity, out_refusals_len) }
+        })
+    })
+}
+
+/// # Safety
+/// Same pointer requirements as [`nux_machine_session_open_plan`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nux_machine_session_open_plan_standalone(
+    plan: *const NuxMachinePlan,
+    out_session: *mut *mut NuxMachineSession,
+    out_plan_name: *mut u64,
+    refusals: *mut u8,
+    refusals_capacity: usize,
+    out_refusals_len: *mut usize,
+) -> u32 {
+    ffi_guard(|| {
+        if out_session.is_null() || out_plan_name.is_null() || (refusals.is_null() && refusals_capacity != 0) {
+            return NUX_MACHINE_NULL_ARGUMENT;
+        }
+        reading_plan(plan, |p| {
+            let opened = Session::open_plan_standalone(p).map_err(|refused| format!("{refused}\n"));
+            // SAFETY: out pointers were checked non-NULL above and caller promised validity.
+            unsafe { hand_out(opened, out_session, out_plan_name, refusals, refusals_capacity, out_refusals_len) }
+        })
+    })
+}
+
+/// # Safety
+/// `session` must be NULL or a live session; `out_requires` valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_start_entry_requires_server_answers(
+    session: *const NuxMachineSession,
+    start_index: usize,
+    out_requires: *mut bool,
+) -> u32 {
+    ffi_guard(|| {
+        reading(session, |s| {
+            if out_requires.is_null() {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            let Some(requires) = s.start_entry_requires_server_answers(start_index) else {
+                return NUX_MACHINE_OUT_OF_RANGE;
+            };
+            // SAFETY: checked non-NULL above; caller promised valid write pointer.
+            unsafe { put(out_requires, requires) };
+            NUX_MACHINE_OK
+        })
+    })
+}
+
+/// # Safety
+/// `session` must be NULL or a live session; `route`'s bytes readable;
+/// `out_ordinals` writable for `capacity` entries (NULL allowed only when
+/// `capacity == 0`); `out_count` valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_scene_screen_assets(
+    session: *const NuxMachineSession,
+    route: NuxMachineStr,
+    out_ordinals: *mut usize,
+    capacity: usize,
+    out_count: *mut usize,
+) -> u32 {
+    ffi_guard(|| {
+        reading(session, |s| {
+            if out_count.is_null() || (capacity > 0 && out_ordinals.is_null()) {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            // SAFETY: caller promises `route` bytes are readable.
+            let Ok(route_name) = (unsafe { route.read() }) else {
+                return NUX_MACHINE_NOT_UTF8;
+            };
+            let Some(ordinals) = s.scene_screen_assets(route_name) else {
+                return NUX_MACHINE_OUT_OF_RANGE;
+            };
+            let to_copy = ordinals.len().min(capacity);
+            if to_copy > 0 {
+                // SAFETY: `out_ordinals` is non-NULL and writable for `capacity >= to_copy` entries.
+                unsafe { core::ptr::copy_nonoverlapping(ordinals.as_ptr(), out_ordinals, to_copy) };
+            }
+            // SAFETY: checked non-NULL above; caller promised valid write pointer.
+            unsafe { put(out_count, ordinals.len()) };
+            NUX_MACHINE_OK
+        })
+    })
 }
 
 /// # Safety

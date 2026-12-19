@@ -1425,3 +1425,276 @@ component Home
     }
     free(opened.session);
 }
+
+#[test]
+fn shared_plan_handle_opens_cloud_and_standalone_sessions_without_reparsing() {
+    let built = built(OFFER, "shared-plan");
+    let mut plan: *mut NuxMachinePlan = ptr::null_mut();
+    let mut plan_name = 0u64;
+    let mut buf = vec![0u8; 1024];
+    let mut refusals_len = 0usize;
+    unsafe {
+        assert_eq!(
+            nux_machine_plan_open(
+                built.plan.as_ptr(),
+                built.plan.len(),
+                &mut plan,
+                &mut plan_name,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut refusals_len
+            ),
+            NUX_MACHINE_OK
+        );
+        assert!(!plan.is_null());
+        assert_eq!(plan_name, name_of(&built.plan));
+        assert_eq!(refusals_len, 0);
+
+        let mut start_count = 0usize;
+        assert_eq!(nux_machine_plan_start_count(plan, &mut start_count), NUX_MACHINE_OK);
+        assert_eq!(start_count, 1);
+
+        let mut event = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        let mut start_place = 99u32;
+        assert_eq!(nux_machine_plan_start_event(plan, 0, &mut event, &mut start_place), NUX_MACHINE_OK);
+        let event_str = core::str::from_utf8(core::slice::from_raw_parts(event.ptr, event.len)).unwrap();
+        assert_eq!(event_str, "upgrade_tapped");
+        assert_eq!(start_place, NUX_MACHINE_PLACE_CLIENT);
+
+        let mut requires_server = true;
+        assert_eq!(
+            nux_machine_plan_start_entry_requires_server_answers(plan, 0, &mut requires_server),
+            NUX_MACHINE_OK
+        );
+        assert!(!requires_server, "client-only device.onLine plan must not require server answers");
+
+        let mut s1: *mut NuxMachineSession = ptr::null_mut();
+        let mut s1_name = 0u64;
+        assert_eq!(
+            nux_machine_session_open_plan(plan, &mut s1, &mut s1_name, ptr::null_mut(), 0, ptr::null_mut()),
+            NUX_MACHINE_OK
+        );
+        assert_eq!(s1_name, plan_name);
+
+        let mut s2: *mut NuxMachineSession = ptr::null_mut();
+        let mut s2_name = 0u64;
+        assert_eq!(
+            nux_machine_session_open_plan_standalone(plan, &mut s2, &mut s2_name, ptr::null_mut(), 0, ptr::null_mut()),
+            NUX_MACHINE_OK
+        );
+        assert_eq!(s2_name, plan_name);
+
+        // Sessions remain valid after freeing the shared plan handle.
+        assert_eq!(nux_machine_plan_free(plan), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_plan_free(ptr::null_mut()), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_plan_free(plan), NUX_MACHINE_NOT_A_PLAN);
+
+        // `OFFER` checks `device.onLine`; mark both sessions online before starting.
+        assert_eq!(nux_machine_online(s1, true, NINE), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_online(s2, true, NINE), NUX_MACHINE_OK);
+        assert_eq!(start(s1, "upgrade_tapped", NINE), NUX_MACHINE_OK);
+        assert_eq!(start(s2, "upgrade_tapped", NINE), NUX_MACHINE_OK);
+        free(s1);
+        free(s2);
+    }
+}
+
+#[test]
+fn entry_server_dependency_detects_server_facts_actions_and_startup_tasks() {
+    // 1. Entry action reading server `count(...)` (unconditional start) must require server answers.
+    let counted_pr = "\
+use count from \"nuxie/person\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  resource shown = count(\"go\")
+  state seen = 0
+  on go
+    open
+  action open
+    seen = shown
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    let built_counted = built(counted_pr, "counted-action");
+    let opened = open(&built_counted.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    let mut requires = false;
+    unsafe {
+        assert_eq!(
+            nux_machine_start_entry_requires_server_answers(opened.session, 0, &mut requires),
+            NUX_MACHINE_OK
+        );
+    }
+    assert!(requires, "entry action reading server count() must require server answers");
+    free(opened.session);
+
+    // 2. Entry whose action only sets local state while a startup task checks server count() must require server answers.
+    let task_pr = "\
+use count from \"nuxie/person\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  resource shown = count(\"go\")
+  state asked = false
+  on go
+    mark
+  action mark
+    asked = true
+  task route_on_count  when asked and shown > 0 and here
+    change(present)
+  action present
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    let built_task = built(task_pr, "startup-task");
+    let opened_task = open(&built_task.plan);
+    assert_eq!(opened_task.status, NUX_MACHINE_OK, "{}", opened_task.text);
+    let mut task_requires = false;
+    unsafe {
+        assert_eq!(
+            nux_machine_start_entry_requires_server_answers(opened_task.session, 0, &mut task_requires),
+            NUX_MACHINE_OK
+        );
+    }
+    assert!(task_requires, "startup-reachable task reading server count() must require server answers");
+    free(opened_task.session);
+}
+
+#[test]
+fn screen_assets_preserve_global_ordinals_and_include_in_scene_custom_transitions() {
+    let pr = "\
+routes nav
+  first \"/\"
+  overlay \"/overlay\"
+  sheet_page \"/sheet\"
+
+event client go()
+
+component Root
+  on go
+    open
+  action open
+    nav = push(nav, path(\"first\"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"first\"
+        First  presentation=\"cover\"
+      if e.name == \"overlay\"
+        Overlay  presentation=\"custom\"
+      if e.name == \"sheet_page\"
+        SheetPage  presentation=\"sheet\" swipe=none
+
+component SheetPage
+  view
+    image \"assets/a_sheet_only.png\"
+
+component First
+  view
+    image \"assets/b_first.png\"
+
+component Overlay
+  view
+    image \"assets/c_custom_overlay.png\"
+";
+    let files = [("main.pr", pr)];
+    let assets = [
+        primer_compile::Asset {
+            path: "assets/a_sheet_only.png",
+            kind: primer_compile::AssetKind::Picture { width: 64, height: 64 },
+            bytes: 128,
+        },
+        primer_compile::Asset {
+            path: "assets/b_first.png",
+            kind: primer_compile::AssetKind::Picture { width: 64, height: 64 },
+            bytes: 128,
+        },
+        primer_compile::Asset {
+            path: "assets/c_custom_overlay.png",
+            kind: primer_compile::AssetKind::Picture { width: 64, height: 64 },
+            bytes: 128,
+        },
+    ];
+    let header = Header { app: "app", experience: "screen-assets", version: 1 };
+    let built = match primer_folder::compile(&Folder { root: "main", header, files: &files, assets: &assets, drawings: &[] }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("{}", refused.text(&files)),
+    };
+    let opened = open(&built.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+
+    // Collect global asset paths by original global ordinal.
+    let mut total_assets = 0usize;
+    unsafe {
+        assert_eq!(nux_machine_scene_asset_count(opened.session, &mut total_assets), NUX_MACHINE_OK);
+    }
+    let mut global_paths = Vec::new();
+    for pos in 0..total_assets {
+        let mut kind = 0u32;
+        let mut path = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        unsafe {
+            assert_eq!(nux_machine_scene_asset(opened.session, pos, &mut kind, &mut path), NUX_MACHINE_OK);
+            let s = if path.ptr.is_null() {
+                String::new()
+            } else {
+                core::str::from_utf8(core::slice::from_raw_parts(path.ptr, path.len)).unwrap().to_owned()
+            };
+            global_paths.push(s);
+        }
+    }
+    let sheet_ord = global_paths.iter().position(|p| p == "assets/a_sheet_only.png").expect("sheet asset");
+    let first_ord = global_paths.iter().position(|p| p == "assets/b_first.png").expect("first asset");
+    let custom_ord = global_paths.iter().position(|p| p == "assets/c_custom_overlay.png").expect("custom overlay asset");
+
+    // Query Screen 1 ("first"): must preserve original global ordinals, include `first_ord`
+    // AND in-scene `custom` transition `custom_ord`, and exclude separate-page `sheet_ord`!
+    let route = "first";
+    let route_str = NuxMachineStr { ptr: route.as_ptr(), len: route.len() };
+    let mut count = 0usize;
+    unsafe {
+        assert_eq!(nux_machine_scene_screen_assets(opened.session, route_str, ptr::null_mut(), 0, &mut count), NUX_MACHINE_OK);
+    }
+    let mut ordinals = vec![usize::MAX; count];
+    let mut count2 = 0usize;
+    unsafe {
+        assert_eq!(
+            nux_machine_scene_screen_assets(opened.session, route_str, ordinals.as_mut_ptr(), ordinals.len(), &mut count2),
+            NUX_MACHINE_OK
+        );
+    }
+    assert_eq!(count, count2);
+    assert!(ordinals.contains(&first_ord), "first screen must include its own original global ordinal {first_ord}: {ordinals:?}");
+    assert!(ordinals.contains(&custom_ord), "first screen must include in-scene custom transition asset {custom_ord}: {ordinals:?}");
+    assert!(!ordinals.contains(&sheet_ord), "first screen must exclude separate-page sheet asset {sheet_ord}: {ordinals:?}");
+
+    // Unknown route returns NUX_MACHINE_OUT_OF_RANGE.
+    let unknown = "does_not_exist";
+    let unknown_str = NuxMachineStr { ptr: unknown.as_ptr(), len: unknown.len() };
+    unsafe {
+        assert_eq!(
+            nux_machine_scene_screen_assets(opened.session, unknown_str, ptr::null_mut(), 0, &mut count),
+            NUX_MACHINE_OUT_OF_RANGE
+        );
+    }
+    free(opened.session);
+}

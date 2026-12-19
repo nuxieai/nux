@@ -7153,7 +7153,7 @@ pub(crate) fn adopt_session(
     // cleanly without touching any live tree.
     let Some(old_record) = session.device.alive.copy.as_ref() else {
         new_device.alive.view.shared_surface = true;
-        session.plan = plan;
+        session.plan = std::sync::Arc::new(plan);
         session.device = new_device;
         session.world.held = new_world_held;
         session.static_pictures = static_pictures;
@@ -7172,7 +7172,7 @@ pub(crate) fn adopt_session(
             shared_surface: true,
             ..View::default()
         };
-        session.plan = plan;
+        session.plan = std::sync::Arc::new(plan);
         session.device = new_device;
         session.world.held = new_world_held;
         session.static_pictures = static_pictures;
@@ -7557,7 +7557,7 @@ pub(crate) fn adopt_session(
     new_device.alive.copy = Some(final_record);
     new_device.alive.view = final_view;
 
-    let prev_plan = core::mem::replace(&mut session.plan, plan);
+    let prev_plan = core::mem::replace(&mut session.plan, std::sync::Arc::new(plan));
     session.device = new_device;
     session.world.held = new_world_held;
     session.static_pictures = static_pictures;
