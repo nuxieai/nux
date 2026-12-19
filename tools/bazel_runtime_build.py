@@ -61,6 +61,17 @@ ANDROID_PREBUILT_FILES = (
 )
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}\Z")
 _GIT_SHA_HEX = re.compile(r"^[0-9a-f]{40}\Z")
+_IMMEDIATE_ABORT_HOST_TOOL_REPOS = {
+    "macos_aarch64": "rust_macos_aarch64__aarch64-apple-darwin__stable_tools",
+    "macos_x86_64": "rust_macos_x86_64__x86_64-apple-darwin__stable_tools",
+    "linux_x86_64": "rust_linux_x86_64__x86_64-unknown-linux-gnu__stable_tools",
+    "linux_aarch64": "rust_linux_aarch64__aarch64-unknown-linux-gnu__stable_tools",
+}
+_STOCK_RUSTC_PATTERN = re.compile(r"(?:^|/)external/([^/]+)/rust_toolchain/bin/rustc$")
+_IMMEDIATE_ABORT_RUSTC_PATTERN = re.compile(
+    r"(?:^|/)external/([^/]*nux_immediate_abort_(macos_aarch64|macos_x86_64|linux_x86_64|linux_aarch64))/rust_toolchain_([^/]+)/bin/rustc$"
+)
+_EXTERNAL_RUSTC_FILE_PATTERN = re.compile(r"^(?:.*/)?external/([^/]+)/bin/rustc$")
 _NESTED_MODAL_STARTUP_PATTERN = re.compile(r"^--host_jvm_args=-Xmx[1-9][0-9]*m\Z")
 _NESTED_MODAL_REMOTE_CACHE_PATTERN = re.compile(r"^--remote_cache=grpc://127\.0\.0\.1:([1-9][0-9]{0,4})\Z")
 _NESTED_MODAL_COMMAND_LITERALS = frozenset({
@@ -463,11 +474,13 @@ class BazelRuntime:
     @staticmethod
     def options(target, *, ios="15.0", macos="12.0"):
         flags = ["--config=release",
+                 "--//bazel/immediate-abort-sysroot:enabled=true",
                  "--@rules_rust//rust/settings:lto=fat",
                  "--@rules_rust//rust/settings:codegen_units=1",
                  "--@rules_rust//rust/settings:extra_exec_rustc_flag=-Cstrip=none",
                  "--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=z",
-                 "--@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort",
+                 "--@rules_rust//rust/settings:extra_rustc_flag=-Zunstable-options",
+                 "--@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=immediate-abort",
                  "--@rules_rust//rust/settings:extra_rustc_flag=-Cdebuginfo=0"]
         jobs = os.environ.get("NUXIE_BAZEL_JOBS")
         if jobs and os.environ.get("NUXIE_CI_RUNNER_POLICY_VERSION") != "2":
@@ -535,15 +548,65 @@ class BazelRuntime:
         action = actions[0]
         arguments = action["arguments"]
         rustc_argument = arguments[arguments.index("--") + 1]
-        match = re.search(r"(?:^|/)external/([^/]+)/rust_toolchain/bin/rustc$", rustc_argument)
-        if match is None:
+        stdlib_targets = getattr(self, "_immediate_abort_stdlib_targets", None)
+        if stdlib_targets is None:
+            stdlib_targets = {}
+            self._immediate_abort_stdlib_targets = stdlib_targets
+        stock_match = _STOCK_RUSTC_PATTERN.search(rustc_argument)
+        immediate_match = _IMMEDIATE_ABORT_RUSTC_PATTERN.search(rustc_argument)
+        if stock_match is not None:
+            repository = self.external_root / stock_match.group(1)
+            stdlib_targets.pop(target, None)
+        elif immediate_match is not None:
+            host_key = immediate_match.group(2)
+            toolchain_target = immediate_match.group(3)
+            if toolchain_target != target:
+                raise ValueError(
+                    f"selected immediate-abort toolchain target {toolchain_target!r} does not match {target!r}"
+                )
+            host_tools_repo = _IMMEDIATE_ABORT_HOST_TOOL_REPOS[host_key]
+            rustc_files = [
+                line.strip()
+                for line in self.run("cquery", f"@{host_tools_repo}//:rustc", "--output=files").splitlines()
+                if line.strip()
+            ]
+            if len(rustc_files) != 1:
+                raise ValueError(f"cannot resolve host rustc repository for {host_tools_repo}: {rustc_files}")
+            host_match = _EXTERNAL_RUSTC_FILE_PATTERN.match(rustc_files[0])
+            if host_match is None:
+                raise ValueError(f"unexpected host rustc path for {host_tools_repo}: {rustc_files[0]}")
+            repository = self.external_root / host_match.group(1)
+            stdlib_targets[target] = f"@nux_immediate_abort_{host_key}//:rust_std-{target}"
+        else:
             raise ValueError(f"cannot resolve selected Rust toolchain: {rustc_argument}")
-        repository = self.external_root / match[1]
         rustc = repository / "bin/rustc"
         version = subprocess.check_output([rustc, "-vV"], text=True).strip().replace("\n", " ")
         if not version.startswith(f"rustc {RUST_VERSION} "):
             raise ValueError(f"selected Rust compiler must be {RUST_VERSION}: {version}")
         return repository, rustc, version
+
+    def rust_stdlib_digest(self, repository, target, **versions):
+        stdlib_target = getattr(self, "_immediate_abort_stdlib_targets", {}).get(target)
+        if stdlib_target is None:
+            return tree_digest(repository / "lib/rustlib" / target / "lib")
+        flags = self.options(target, **versions)
+        self.run("build", stdlib_target, *flags)
+        files = [
+            line.strip()
+            for line in self.run("cquery", stdlib_target, *flags, "--output=files").splitlines()
+            if line.strip()
+        ]
+        resolved = [
+            (Path(item) if Path(item).is_absolute() else self.execroot / item)
+            for item in files
+        ]
+        if not resolved or not all(path.is_file() and path.suffix == ".rlib" for path in resolved):
+            raise ValueError(f"immediate-abort stdlib target produced unexpected files for {target}: {files}")
+        records = sorted(
+            ({"path": path.name, "sha256": digest(path)} for path in resolved),
+            key=lambda item: item["path"],
+        )
+        return hashlib.sha256(canonical(records)).hexdigest()
 
     def closure(self, label, target, **versions):
         encoded = self.run("cquery", f"deps({label})", *self.options(target, **versions),
@@ -574,7 +637,7 @@ class BazelRuntime:
                   tomllib.loads((self.root / "Cargo.lock").read_text()).get("package", [])}
         for target in targets:
             repository, compiler, rustc_version = self.toolchain(label, target, **versions)
-            libraries[target] = tree_digest(repository / "lib/rustlib" / target / "lib")
+            libraries[target] = self.rust_stdlib_digest(repository, target, **versions)
             tools[f"rustc:{target}"] = digest(compiler)
             tools[f"rustc-libraries:{target}"] = tree_digest(repository / "lib")
             for crate in self.closure(label, target, **versions):
