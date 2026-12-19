@@ -49,7 +49,7 @@ nux-image-codec = { path = "../nux-image-codec" }
 nux-render-api = { path = "../nux-render-api" }
 nux-renderer = { path = "../nux-renderer", optional = true, default-features = false }
 nux-runtime = { path = "../nux-runtime", default-features = false }
-nux-schema = { path = "../nux-schema" }
+nux-schema = { path = "../nux-schema", default-features = false }
 nux-scripting = { path = "../nux-scripting", optional = true, default-features = false }
 sha2 = "0.10"
 
@@ -68,7 +68,7 @@ nux = { path = ".", default-features = false, features = ["scripting"] }
 nux-runtime = { path = "../nux-runtime", default-features = false }
 nux-binary = { path = "../nux-binary", features = ["test-support"] }
 nux-render-stream = { path = "../nux-render-stream" }
-nux-schema = { path = "../nux-schema" }
+nux-schema = { path = "../nux-schema", default-features = false }
 serde_json = "1"
 runtime-test-support = { path = "../../tools/runtime-test-support" }
 

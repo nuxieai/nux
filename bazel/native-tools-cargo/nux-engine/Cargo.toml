@@ -21,7 +21,7 @@ path = "lib.rs"
 "nux-luau-vm" = { "path" = "../nux-luau-vm", "optional" = true }
 "nux-model3d" = { "path" = "../nux-model3d" }
 "nux-render-api" = { "path" = "../nux-render-api" }
-"nux-schema" = { "path" = "../nux-schema" }
+"nux-schema" = { "path" = "../nux-schema", "default-features" = false }
 "taffy" = { "version" = "=0.15.0", "default-features" = false, "features" = ["block_layout", "content_size", "detailed_layout_info", "flexbox", "grid", "std", "taffy_tree"], "path" = "../taffy" }
 
 [dev-dependencies]

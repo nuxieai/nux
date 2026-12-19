@@ -1266,20 +1266,36 @@ impl Schema {
         out.push_str("}\n\n");
 
         out.push_str("pub fn definition_by_type_key(key: u16) -> Option<&'static Definition> {\n");
-        out.push_str("    object_kind_by_type_key(key).map(ObjectKind::definition)\n");
+        out.push_str("    DEFINITIONS\n");
+        out.push_str("        .binary_search_by_key(&key, |definition| definition.type_key.int)\n");
+        out.push_str("        .ok()\n");
+        out.push_str("        .and_then(|index| DEFINITIONS.get(index))\n");
         out.push_str("}\n\n");
 
-        out.push_str("pub fn definition_by_name(name: &str) -> Option<&'static Definition> {\n");
-        out.push_str("    match name {\n");
-        for (index, def) in defs.iter().enumerate() {
-            out.push_str(&format!(
-                "        {} => Some(&DEFINITIONS[{}]),\n",
-                rust_string(&def.name),
-                index
-            ));
+        let mut name_order: Vec<(usize, &str)> = defs
+            .iter()
+            .enumerate()
+            .map(|(index, def)| (index, def.name.as_str()))
+            .collect();
+        name_order.sort_by_key(|&(_, name)| name);
+        out.push_str("static DEF_INDICES_BY_NAME: &[u16] = &[\n");
+        for chunk in name_order.chunks(16) {
+            out.push_str("    ");
+            for (i, &(index, _)) in chunk.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&format!("{index},"));
+            }
+            out.push('\n');
         }
-        out.push_str("        _ => None,\n");
-        out.push_str("    }\n");
+        out.push_str("];\n\n");
+
+        out.push_str("pub fn definition_by_name(name: &str) -> Option<&'static Definition> {\n");
+        out.push_str("    DEF_INDICES_BY_NAME\n");
+        out.push_str("        .binary_search_by_key(&name, |&index| DEFINITIONS[usize::from(index)].name)\n");
+        out.push_str("        .ok()\n");
+        out.push_str("        .and_then(|pos| DEFINITIONS.get(usize::from(DEF_INDICES_BY_NAME[pos])))\n");
         out.push_str("}\n\n");
 
         out
@@ -1464,82 +1480,35 @@ impl Schema {
 
     fn render_hierarchy_property_lookup_table(
         &self,
-        defs: &[RuntimeDefinition<'_>],
-        mixins: &[RuntimeDefinition<'_>],
+        _defs: &[RuntimeDefinition<'_>],
+        _mixins: &[RuntimeDefinition<'_>],
     ) -> Result<String> {
-        let mut index_by_name = BTreeMap::new();
-        for (index, def) in defs.iter().enumerate() {
-            index_by_name.insert(def.name.as_str(), index);
-        }
-
-        let properties_by_definition = defs
-            .iter()
-            .map(sorted_runtime_properties)
-            .collect::<Vec<_>>();
-        let mut entries = BTreeMap::<(u16, u16), (usize, usize)>::new();
-
-        for (definition_index, def) in defs.iter().enumerate() {
-            let mut owner_indices = vec![definition_index];
-            for ancestor in self.ancestor_names(&def.file)? {
-                let ancestor_index = *index_by_name
-                    .get(ancestor.as_str())
-                    .with_context(|| format!("ancestor {ancestor} missing from runtime defs"))?;
-                owner_indices.push(ancestor_index);
-            }
-
-            for owner_index in owner_indices {
-                for (property_index, property) in properties_by_definition[owner_index]
-                    .iter()
-                    .copied()
-                    .enumerate()
-                {
-                    for property_key in generated_property_keys(property) {
-                        entries
-                            .entry((def.key, property_key))
-                            .or_insert((owner_index, property_index));
-                    }
-                }
-            }
-        }
-
         let mut out = String::new();
         out.push_str("pub fn property_by_key_in_hierarchy(\n");
         out.push_str("    type_key: u16,\n");
         out.push_str("    property_key: u16,\n");
         out.push_str(") -> Option<(&'static str, &'static Property)> {\n");
-        out.push_str("    match (type_key, property_key) {\n");
-        for ((type_key, property_key), (owner_index, property_index)) in entries {
-            out.push_str(&format!(
-                "        ({type_key}, {property_key}) => Some(({}, &DEF_{}_PROPERTIES[{}])),\n",
-                rust_string(&defs[owner_index].name),
-                owner_index,
-                property_index
-            ));
-        }
-        // Mixin resolver dispatch is over exact consuming coreType values;
-        // it does not make an interface a Core ancestor or copy its properties.
-        for def in defs {
-            for (mixin_index, mixin) in mixins.iter().enumerate() {
-                if !def.runtime_mixins.contains(&mixin.name) {
-                    continue;
-                }
-                for (property_index, property) in
-                    sorted_runtime_properties(mixin).into_iter().enumerate()
-                {
-                    for property_key in generated_property_keys(property) {
-                        out.push_str(&format!(
-                            "        ({}, {property_key}) => Some(({}, &MIXIN_{mixin_index}_PROPERTIES[{property_index}])),\n",
-                            def.key,
-                            rust_string(&mixin.name),
-                        ));
-                    }
-                }
-            }
-        }
-        out.push_str("        _ => None,\n");
+        out.push_str("    let definition = definition_by_type_key(type_key)?;\n");
+        out.push_str("    if let Some(property) = definition.property_by_key(property_key) {\n");
+        out.push_str("        return Some((definition.name, property));\n");
         out.push_str("    }\n");
+        out.push_str("    for &ancestor_name in definition.ancestors {\n");
+        out.push_str("        if let Some(ancestor) = definition_by_name(ancestor_name) {\n");
+        out.push_str("            if let Some(property) = ancestor.property_by_key(property_key) {\n");
+        out.push_str("                return Some((ancestor.name, property));\n");
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+        out.push_str("    for mixin in runtime_mixins_for_type_key(type_key) {\n");
+        out.push_str("        if let Some(property) = mixin.properties.iter().find(|property| {\n");
+        out.push_str("            property.key.int == property_key\n");
+        out.push_str("                || property.alternates.iter().any(|alt| alt.int == property_key)\n");
+        out.push_str("        }) {\n");
+        out.push_str("            return Some((mixin.name, property));\n");
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+        out.push_str("    None\n");
         out.push_str("}\n\n");
-
         Ok(out)
     }
 
@@ -1690,7 +1659,7 @@ impl Schema {
             field.variant()
         ));
         out.push_str(&format!(
-            "        description: {},\n",
+            "        #[cfg(feature = \"schema-metadata\")]\n        description: {},\n",
             option_string(property.raw.description.as_deref())
         ));
         out.push_str(&format!(
@@ -1702,11 +1671,11 @@ impl Schema {
             option_string(property.raw.initial_value_runtime.as_deref())
         ));
         out.push_str(&format!(
-            "        group: {},\n",
+            "        #[cfg(feature = \"schema-metadata\")]\n        group: {},\n",
             option_string(property.raw.group.as_deref())
         ));
         out.push_str(&format!(
-            "        sidecar: {},\n",
+            "        #[cfg(feature = \"schema-metadata\")]\n        sidecar: {},\n",
             option_string(property.raw.sidecar.as_deref())
         ));
         out.push_str(&format!("        nullable: {},\n", property.raw.nullable));
@@ -1739,15 +1708,15 @@ impl Schema {
         out.push_str(&format!("        animates: {},\n", property.raw.animates));
         out.push_str(&format!("        computed: {},\n", property.raw.computed));
         out.push_str(&format!(
-            "        journal: {},\n",
+            "        #[cfg(feature = \"schema-metadata\")]\n        journal: {},\n",
             option_bool(property.raw.journal)
         ));
         out.push_str(&format!(
-            "        parentable: {},\n",
+            "        #[cfg(feature = \"schema-metadata\")]\n        parentable: {},\n",
             option_i64(property.raw.parentable)
         ));
         out.push_str(&format!(
-            "        records: {},\n",
+            "        #[cfg(feature = \"schema-metadata\")]\n        records: {},\n",
             option_bool(property.raw.records)
         ));
         out.push_str(&format!(

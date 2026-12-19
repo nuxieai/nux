@@ -35,7 +35,7 @@ nux-script-signature = { path = "../nux-script-signature" }
 nux-binary = { path = "../nux-binary" }
 nux-image-codec = { path = "../nux-image-codec" }
 nux-render-api = { path = "../nux-render-api" }
-nux-schema = { path = "../nux-schema" }
+nux-schema = { path = "../nux-schema", default-features = false }
 skrifa = "0.45.1"
 # Stock Taffy with CSS layout semantics.
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }

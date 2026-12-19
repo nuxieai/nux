@@ -12,15 +12,40 @@ pub(crate) enum ShaderUnavailable {
     UndefinedSourceSymbol,
 }
 
+enum ShaderData {
+    Undefined,
+    Compressed(&'static [u8]),
+    Static(&'static [u32]),
+    Owned(Box<[u32]>),
+}
+
+fn inflate_spirv_words(compressed: &[u8]) -> Result<Box<[u32]>, ShaderUnavailable> {
+    use std::io::Read as _;
+    let mut decoder = flate2::read::DeflateDecoder::new(compressed);
+    let mut bytes = Vec::new();
+    decoder
+        .read_to_end(&mut bytes)
+        .map_err(|_| ShaderUnavailable::UndefinedSourceSymbol)?;
+    if bytes.len() % 4 != 0 {
+        return Err(ShaderUnavailable::UndefinedSourceSymbol);
+    }
+    let words = bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect::<Vec<u32>>()
+        .into_boxed_slice();
+    Ok(words)
+}
+
 /// Mutable source `Span<const uint32_t>` global with process lifetime.
 pub(crate) struct ShaderSlot {
-    words: RwLock<Option<&'static [u32]>>,
+    words: RwLock<ShaderData>,
 }
 
 impl ShaderSlot {
-    pub(crate) const fn embedded(words: &'static [u32]) -> Self {
+    pub(crate) const fn embedded_compressed(compressed: &'static [u8]) -> Self {
         Self {
-            words: RwLock::new(Some(words)),
+            words: RwLock::new(ShaderData::Compressed(compressed)),
         }
     }
 
@@ -29,40 +54,59 @@ impl ShaderSlot {
     /// no embedded definition and hotload never assigns it.
     pub(crate) const fn undefined() -> Self {
         Self {
-            words: RwLock::new(None),
+            words: RwLock::new(ShaderData::Undefined),
         }
     }
 
     pub(crate) fn read(&self) -> Result<ShaderRead<'_>, ShaderUnavailable> {
-        let guard = self
-            .words
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_none() {
-            return Err(ShaderUnavailable::UndefinedSourceSymbol);
+        loop {
+            let guard = self
+                .words
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*guard {
+                ShaderData::Undefined => return Err(ShaderUnavailable::UndefinedSourceSymbol),
+                ShaderData::Static(_) | ShaderData::Owned(_) => return Ok(ShaderRead { guard }),
+                ShaderData::Compressed(compressed) => {
+                    let compressed = *compressed;
+                    drop(guard);
+                    let mut write_guard = self
+                        .words
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if matches!(&*write_guard, ShaderData::Compressed(_)) {
+                        let words = inflate_spirv_words(compressed)?;
+                        *write_guard = ShaderData::Owned(words);
+                    }
+                    drop(write_guard);
+                }
+            }
         }
-        Ok(ShaderRead { guard })
     }
 
     pub(super) fn replace(&self, words: &'static [u32]) {
         *self
             .words
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(words);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ShaderData::Static(words);
     }
 }
 
 pub(crate) struct ShaderRead<'a> {
-    guard: RwLockReadGuard<'a, Option<&'static [u32]>>,
+    guard: RwLockReadGuard<'a, ShaderData>,
 }
 
 impl Deref for ShaderRead<'_> {
     type Target = [u32];
 
     fn deref(&self) -> &Self::Target {
-        self.guard
-            .as_ref()
-            .expect("ShaderRead is only constructed for a defined source symbol")
+        match &*self.guard {
+            ShaderData::Static(words) => words,
+            ShaderData::Owned(words) => words,
+            ShaderData::Undefined | ShaderData::Compressed(_) => {
+                unreachable!("ShaderRead is only constructed for materialized shader words")
+            }
+        }
     }
 }
 

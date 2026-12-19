@@ -12,7 +12,7 @@ mod embedded {
 
 macro_rules! embedded_shaders {
     ($($name:ident),+ $(,)?) => {
-        $(pub(crate) static $name: ShaderSlot = ShaderSlot::embedded(embedded::$name);)+
+        $(pub(crate) static $name: ShaderSlot = ShaderSlot::embedded_compressed(embedded::$name);)+
     };
 }
 

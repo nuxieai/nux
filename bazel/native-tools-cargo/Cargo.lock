@@ -1387,6 +1387,7 @@ dependencies = [
  "ash",
  "block2",
  "bytemuck",
+ "flate2",
  "js-sys",
  "libc",
  "nux-image-codec",

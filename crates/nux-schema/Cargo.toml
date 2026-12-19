@@ -8,6 +8,12 @@ repository.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = ["schema-metadata"]
+# Codegen/documentation metadata (description prose, group/sidecar/journal/parentable/records).
+# Runtime crates disable default features so mobile libraries omit non-runtime metadata tables.
+schema-metadata = []
+
 [dev-dependencies]
 serde_json = "1"
 

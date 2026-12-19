@@ -63,7 +63,7 @@ nux-renderer = { path = "../nux-renderer", default-features = false }
 # real .riv files in tests. dev-dependency only: nux-binary never becomes
 # part of nux-scripting's public dependency surface.
 nux-binary = { path = "../nux-binary", features = ["test-support"] }
-nux-schema = { path = "../nux-schema" }
+nux-schema = { path = "../nux-schema", default-features = false }
 nux-sriv = { path = "../nux-sriv" }
 libhydrogen = "=0.4.6"
 nux-luau-common = { path = "../nux-luau-common" }
