@@ -257,6 +257,10 @@ pub struct TextEntry {
     /// HarfRust shaped paragraphs — invalidated ONLY when text/font/style/axes change.
     shape_dirty: bool,
     codepoints: Vec<Unichar>,
+    /// Authored displayed-scalar offset (counting ALL alive runs with alive styles
+    /// after CSS `text-transform` / `white-space`, even if an earlier run's font is
+    /// not loaded yet) for each shaped codepoint in `codepoints`.
+    codepoint_display_offsets: Vec<usize>,
     /// Display string after CSS `text-transform` and `white-space` processing.
     display_text: String,
     /// Whether any style on this text disables line wrapping via CSS `white-space: nowrap`.
@@ -303,13 +307,23 @@ pub struct TextEntry {
 /// that cluster's trailing edge without ever overshooting.
 fn scalar_limit_to_shaped_glyph_cutoff_parts(
     codepoints: &[Unichar],
+    display_offsets: Option<&[usize]>,
     glyph_lookup: &GlyphLookup,
     visible_chars: usize,
 ) -> usize {
     if visible_chars == 0 || codepoints.is_empty() || glyph_lookup.empty() {
         return 0;
     }
-    let last_scalar = visible_chars.min(codepoints.len()).saturating_sub(1);
+    let shaped_visible = match display_offsets {
+        Some(offsets) if offsets.len() == codepoints.len() => {
+            offsets.partition_point(|&off| off < visible_chars)
+        }
+        _ => visible_chars.min(codepoints.len()),
+    };
+    if shaped_visible == 0 {
+        return 0;
+    }
+    let last_scalar = shaped_visible.saturating_sub(1);
     if last_scalar >= glyph_lookup.size() {
         return 0;
     }
@@ -333,12 +347,14 @@ pub(crate) fn scalar_limit_to_shaped_glyph_cutoff(
         };
         scalar_limit_to_shaped_glyph_cutoff_parts(
             &before.codepoints,
+            None,
             &before.glyph_lookup,
             visible_chars,
         )
     } else {
         scalar_limit_to_shaped_glyph_cutoff_parts(
             &entry.codepoints,
+            Some(&entry.codepoint_display_offsets),
             &entry.glyph_lookup,
             visible_chars,
         )
@@ -546,6 +562,7 @@ impl TextTable {
                 entry.modifier_groups.clear();
                 entry.shape_dirty = true;
                 entry.codepoints.clear();
+                entry.codepoint_display_offsets.clear();
                 entry.display_text.clear();
                 entry.css_nowrap = false;
                 entry.paragraphs.clear();
@@ -593,6 +610,7 @@ impl TextTable {
                 modifier_groups: Vec::new(),
                 shape_dirty: true,
                 codepoints: Vec::new(),
+                codepoint_display_offsets: Vec::new(),
                 display_text: String::new(),
                 css_nowrap: false,
                 paragraphs: Vec::new(),
@@ -797,6 +815,7 @@ impl TextTable {
             entry.styles.clear();
             entry.runs.clear();
             entry.codepoints.clear();
+            entry.codepoint_display_offsets.clear();
             entry.paragraphs.clear();
             entry.lines.clear();
             entry.render_styles.clear();
@@ -1085,28 +1104,36 @@ impl TextTable {
 
         let entry = self.text(id)?;
         let use_before = entry.reveal_before_text.is_some();
-        let (active_codepoints, active_paragraphs, active_lines, active_glyph_lookup, active_bounds) =
-            if use_before {
-                if let Some(before) = entry.reveal_before_shaped.as_ref() {
-                    (
-                        before.codepoints.as_slice(),
-                        before.paragraphs.as_slice(),
-                        before.lines.as_slice(),
-                        &before.glyph_lookup,
-                        before.bounds,
-                    )
-                } else {
-                    (&[][..], &[][..], &[][..], &entry.glyph_lookup, Aabb::default())
-                }
-            } else {
+        let (
+            active_codepoints,
+            active_display_offsets,
+            active_paragraphs,
+            active_lines,
+            active_glyph_lookup,
+            active_bounds,
+        ) = if use_before {
+            if let Some(before) = entry.reveal_before_shaped.as_ref() {
                 (
-                    entry.codepoints.as_slice(),
-                    entry.paragraphs.as_slice(),
-                    entry.lines.as_slice(),
-                    &entry.glyph_lookup,
-                    entry.bounds,
+                    before.codepoints.as_slice(),
+                    None,
+                    before.paragraphs.as_slice(),
+                    before.lines.as_slice(),
+                    &before.glyph_lookup,
+                    before.bounds,
                 )
-            };
+            } else {
+                (&[][..], None, &[][..], &[][..], &entry.glyph_lookup, Aabb::default())
+            }
+        } else {
+            (
+                entry.codepoints.as_slice(),
+                Some(entry.codepoint_display_offsets.as_slice()),
+                entry.paragraphs.as_slice(),
+                entry.lines.as_slice(),
+                &entry.glyph_lookup,
+                entry.bounds,
+            )
+        };
         let align_width = if wrap_width >= 0.0 {
             wrap_width
         } else {
@@ -1133,7 +1160,12 @@ impl TextTable {
             TextOverflow::Hidden | TextOverflow::Clipped | TextOverflow::Ellipsis
         ) && box_height > 0.0;
 
-        let clamped_visible = visible_chars.min(active_codepoints.len());
+        let clamped_visible = match active_display_offsets {
+            Some(offsets) if offsets.len() == active_codepoints.len() => {
+                offsets.partition_point(|&off| off < visible_chars)
+            }
+            _ => visible_chars.min(active_codepoints.len()),
+        };
         let cutoff = scalar_limit_to_shaped_glyph_cutoff(entry, visible_chars);
         let mut y = y_offset;
         let mut ellipsis_run = GlyphRun::new(0);
@@ -1960,6 +1992,8 @@ impl TextTable {
         let fallback_style = entry.styles.first().copied().unwrap_or(TextStyleId::NONE);
 
         let mut codepoints: Vec<Unichar> = Vec::new();
+        let mut codepoint_display_offsets: Vec<usize> = Vec::new();
+        let mut authored_offset: usize = 0;
         let mut text_runs: Vec<TextRun> = Vec::new();
         let mut style_order: Vec<TextStyleId> = Vec::new();
         let mut run_codepoint_ranges: Vec<(u32, u32, u32)> = Vec::new();
@@ -1983,17 +2017,30 @@ impl TextTable {
             else {
                 continue;
             };
-            let Some(font) = self.resolve_style_font(style_id) else {
-                continue;
-            };
-            let (font_size, line_height, letter_spacing, css_opts) = self
+            let Some((font_size, line_height, letter_spacing, css_opts)) = self
                 .styles
                 .get(style_id.as_usize())
                 .filter(|s| s.alive)
-                .map_or((12.0, -1.0, 0.0, None), |s| {
+                .map(|s| {
                     let opts = s.has_css_text.then_some((s.text_transform, s.white_space));
                     (s.font_size, s.line_height, s.letter_spacing, opts)
-                });
+                })
+            else {
+                continue;
+            };
+            let transformed = if text_str.is_empty() {
+                String::new()
+            } else if let Some((tt, ws)) = css_opts {
+                apply_css_text_transform(&text_str, tt, ws)
+            } else {
+                text_str
+            };
+            let Some(font) = self.resolve_style_font(style_id) else {
+                if !transformed.is_empty() {
+                    authored_offset = authored_offset.saturating_add(transformed.chars().count());
+                }
+                continue;
+            };
             if css_owned && css_strut.is_none() {
                 css_strut = Some(TextRun {
                     font: Some(font.clone()),
@@ -2008,7 +2055,7 @@ impl TextTable {
                     disable_ligatures: separate_glyphs,
                 });
             }
-            if text_str.is_empty() {
+            if transformed.is_empty() {
                 continue;
             }
             let style_slot = match style_order.iter().position(|&s| s == style_id) {
@@ -2019,13 +2066,12 @@ impl TextTable {
                     pos
                 }
             };
-            let transformed = if let Some((tt, ws)) = css_opts {
-                apply_css_text_transform(&text_str, tt, ws)
-            } else {
-                text_str
-            };
             let before = codepoints.len();
-            codepoints.extend(transformed.chars().map(u32::from));
+            for ch in transformed.chars() {
+                codepoints.push(u32::from(ch));
+                codepoint_display_offsets.push(authored_offset);
+                authored_offset = authored_offset.saturating_add(1);
+            }
             let count = (codepoints.len() - before) as u32;
             if count == 0 {
                 continue;
@@ -2075,6 +2121,7 @@ impl TextTable {
         if let Some(entry) = self.texts.get_mut(id.as_usize()) {
             entry.glyph_lookup.compute(&codepoints, &paragraphs);
             entry.codepoints = codepoints;
+            entry.codepoint_display_offsets = codepoint_display_offsets;
             entry.display_text = display_text;
             entry.css_nowrap = css_nowrap;
             entry.paragraphs = paragraphs;
@@ -2341,6 +2388,7 @@ impl TextTable {
             let reveal_cutoff = entry.reveal_char_limit.map(|limit| {
                 scalar_limit_to_shaped_glyph_cutoff_parts(
                     active_codepoints,
+                    (!use_before).then_some(entry.codepoint_display_offsets.as_slice()),
                     active_glyph_lookup,
                     limit,
                 )
@@ -2672,6 +2720,9 @@ impl TextTable {
         let reveal_cutoff = entry.reveal_char_limit.map(|limit| {
             scalar_limit_to_shaped_glyph_cutoff_parts(
                 active_codepoints,
+                before_ref
+                    .is_none()
+                    .then_some(entry.codepoint_display_offsets.as_slice()),
                 active_glyph_lookup,
                 limit,
             )
@@ -2943,6 +2994,9 @@ impl TextTable {
         let reveal_cutoff = entry.reveal_char_limit.map(|limit| {
             scalar_limit_to_shaped_glyph_cutoff_parts(
                 active_codepoints,
+                before_ref
+                    .is_none()
+                    .then_some(entry.codepoint_display_offsets.as_slice()),
                 active_glyph_lookup,
                 limit,
             )

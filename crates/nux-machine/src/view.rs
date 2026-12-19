@@ -8921,6 +8921,10 @@ pub fn component_initial_slots_and_props(
 /// in `nested` (given migrated ancestor states in `root_state` and `nested`) in
 /// `environment` at `place`.
 ///
+/// `adopted_rows` optionally supplies adopted [`RowItem`] overrides keyed by
+/// `nested` index so slotted descendants under a `for` row initialize from the
+/// adopted row item and index without mutating `nested[h].state.item`.
+///
 /// Returns `(prop_index, value)` pairs for every value prop of the target
 /// component (action props are omitted because [`component_initial_slots_and_props`]
 /// supplies `Value::None` for them).
@@ -8930,6 +8934,7 @@ pub fn nested_placement_props(
     root_component: ComponentId,
     root_state: &ComponentView,
     nested: &[Nested],
+    adopted_rows: &BTreeMap<u32, RowItem>,
     target: u32,
     environment: &Environment,
     place: Place,
@@ -8950,15 +8955,15 @@ pub fn nested_placement_props(
         Some(i) => &nested.get(i as usize).ok_or_else(Fault::mismatch)?.state,
     };
     let params = match filled {
-        Filled::Slot { row_holder, .. } => match row_holder
-            .to_opt()
-            .and_then(|h| nested.get(h as usize))
-            .and_then(|n| n.state.item.as_ref())
-        {
+        Filled::Slot { row_holder, .. } => match row_holder.to_opt().and_then(|h| {
+            adopted_rows
+                .get(&h)
+                .or_else(|| nested.get(h as usize).and_then(|n| n.state.item.as_ref()))
+        }) {
             Some(row) => Some(row.params(&mut budget).map_err(view_fault)?),
             None => None,
         },
-        _ => match &target_entry.state.item {
+        _ => match adopted_rows.get(&target).or(target_entry.state.item.as_ref()) {
             Some(row) => Some(row.params(&mut budget).map_err(view_fault)?),
             None => None,
         },

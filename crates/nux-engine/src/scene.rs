@@ -27825,4 +27825,101 @@ mod tests {
         assert_eq!(scene.text_reveal_displayed_len(plain), Some(15));
         assert_eq!(scene.text_reveal_displayed_len(eszett), Some(2));
     }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
+    fn text_reveal_partial_fonts_preserve_authored_scalar_offsets() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_STYLE_FONT_ASSET_ID,
+            PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+
+        // Round-6 Finding P2 #4: When a text object has multiple runs where an earlier run's
+        // font is not yet loaded ("ab", font 101) while a later run's font IS loaded ("cd",
+        // font 102), reveal cutoffs and caret bounds must index authored displayed-scalar
+        // offsets (0..4) rather than shifting "cd" down to 0..2.
+        let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+
+        let mut scene = Scene::with_size(300.0, 100.0);
+        // Register ONLY font 102 (leave font 101 unloaded, and no default font).
+        scene.register_font(102, font.clone());
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_TEXT, Some(ROOT), None)
+            // Style 1 (font 101 — unloaded initially)
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .set_unsigned(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_ASSET_ID, 101)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+            // Style 2 (font 102 — loaded initially)
+            .create(5, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(5), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .set_unsigned(ObjectRef::Id(5), PROP_TEXT_STYLE_FONT_ASSET_ID, 102)
+            .create(6, TYPE_FILL, Some(ObjectRef::Id(5)), None)
+            .create(7, TYPE_SOLID_COLOR, Some(ObjectRef::Id(6)), None)
+            .set_color(ObjectRef::Id(7), PROP_SOLID_COLOR_VALUE, 0xFF44_5566)
+            // Run 1: "ab" on Style 1 (unloaded)
+            .create(8, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(8), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(8), PROP_TEXT_RUN_TEXT, "ab")
+            // Run 2: "cd" on Style 2 (loaded)
+            .create(9, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(9), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(5))
+            .set_text(ObjectRef::Id(9), PROP_TEXT_RUN_TEXT, "cd");
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let t = ObjectRef::Id(1);
+        let tid = TextId(scene.tree.payload(scene.resolve_ref(t).unwrap()));
+        assert_eq!(scene.text_reveal_displayed_len(t), Some(4));
+
+        let style_path_pts = |s: &mut Scene, style_obj: u64| -> usize {
+            s.advance(0.0);
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            s.draw(&mut renderer, &mut factory);
+            let target_sid = TextStyleId(s.tree.payload(s.resolve_ref(ObjectRef::Id(style_obj)).unwrap()));
+            s.texts
+                .text(tid)
+                .unwrap()
+                .render_styles
+                .iter()
+                .find(|rs| rs.style_id == target_sid)
+                .map_or(0, |rs| rs.raw.points().len())
+        };
+
+        // visible_chars = 1 and 2 fall inside unloaded "ab" -> ZERO glyphs painted (NOT "c"!).
+        assert!(scene.set_text_reveal_chars(t, Some(1)));
+        assert_eq!(style_path_pts(&mut scene, 5), 0, "visible_chars=1 must NOT reveal 'c'");
+        let c0 = scene.text_reveal_caret_bounds(t, 0).unwrap();
+        let c1 = scene.text_reveal_caret_bounds(t, 1).unwrap();
+        assert!((c1.min_x - c0.min_x).abs() < 0.5, "caret at 1 must not jump past 'c': c0={c0:?} c1={c1:?}");
+
+        assert!(scene.set_text_reveal_chars(t, Some(2)));
+        assert_eq!(style_path_pts(&mut scene, 5), 0, "visible_chars=2 must NOT reveal 'c'");
+
+        // visible_chars = 3 reveals 'c' ONLY (non-empty and strictly fewer points than "cd" at 4).
+        assert!(scene.set_text_reveal_chars(t, Some(3)));
+        let pts_c = style_path_pts(&mut scene, 5);
+        assert!(pts_c > 0, "visible_chars=3 must reveal 'c'");
+        let c3 = scene.text_reveal_caret_bounds(t, 3).unwrap();
+        assert!(c3.min_x > c1.min_x + 4.0, "caret at 3 must advance past 'c': c1={c1:?} c3={c3:?}");
+
+        assert!(scene.set_text_reveal_chars(t, Some(4)));
+        let pts_cd = style_path_pts(&mut scene, 5);
+        assert!(pts_cd > pts_c, "visible_chars=4 must reveal both 'c' and 'd' ({pts_cd} > {pts_c})");
+
+        // Now register font 101: visible_chars = 1 reveals 'a' on Style 1 and ZERO on Style 2!
+        scene.register_font(101, font);
+        assert!(scene.set_text_reveal_chars(t, Some(1)));
+        assert!(style_path_pts(&mut scene, 2) > 0, "after font 101 loads, visible_chars=1 must reveal 'a'");
+        assert_eq!(style_path_pts(&mut scene, 5), 0, "after font 101 loads, visible_chars=1 must NOT reveal 'c'");
+        assert_eq!(scene.text_reveal_displayed_len(t), Some(4));
+    }
 }
