@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_PLAYER_ID: AtomicU64 = AtomicU64::new(1);
 
+use nux_kernels::math::aabb::Aabb;
 use nux_kernels::text::text_engine::FontRef;
 use nux_render_api::{Factory, RenderImage, Renderer};
 
@@ -1905,6 +1906,38 @@ impl EnginePlayer {
     /// and return its previous local opacity.
     pub fn set_node_opacity_override(&mut self, node: NodeIdx, opacity: f32) -> f32 {
         self.scene.set_node_opacity_override(node, opacity)
+    }
+
+    /// Ephemerally limit painted glyphs and decorations on `target` to the first
+    /// `visible_chars` displayed Unicode scalars without reflowing layout.
+    pub fn set_text_reveal_chars(
+        &mut self,
+        target: ObjectRef,
+        visible_chars: Option<usize>,
+    ) -> bool {
+        self.scene.set_text_reveal_chars(target, visible_chars)
+    }
+
+    /// Ephemerally paint `before` inside `target`'s reserved `after` layout box
+    /// without reflowing layout.
+    pub fn set_text_reveal_before_text(&mut self, target: ObjectRef, before: Option<&str>) -> bool {
+        self.scene.set_text_reveal_before_text(target, before)
+    }
+
+    /// Displayed Unicode scalar length of `target` (post CSS `text-transform` /
+    /// `white-space`).
+    pub fn text_reveal_displayed_len(&mut self, target: ObjectRef) -> Option<usize> {
+        self.scene.text_reveal_displayed_len(target)
+    }
+
+    /// Board-local caret rectangle immediately after the last revealed cluster for
+    /// `visible_chars` displayed Unicode scalars on `target`.
+    pub fn text_reveal_caret_bounds(
+        &mut self,
+        target: ObjectRef,
+        visible_chars: usize,
+    ) -> Option<Aabb> {
+        self.scene.text_reveal_caret_bounds(target, visible_chars)
     }
 
     /// Sync late assets and draw the current frame into `renderer`.

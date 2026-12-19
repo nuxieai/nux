@@ -2092,6 +2092,7 @@ impl<'p> Stepping<'p> {
             carried_placed: self.carried_placed.take(),
             environment: view.environment.clone(),
             admitting: false,
+            reevaluate_own: false,
         };
         let mut budget = Budget::new();
         match bindings.work_out(&mut view, &mut budget) {
