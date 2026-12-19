@@ -11,15 +11,16 @@
 //! are its. 61104 and 61105 are `TextStyleCssText`'s (css_text.rs), so no
 //! record here owns them.
 //!
-//! `LayoutCssStyle`'s `flightKey` (61108) and `pressBackgroundColor` (61111)
-//! have no slot: the flight key is a uint kept exact, and the pressed
-//! background color is an optional 32-bit ARGB color kept outside the numeric
-//! slots (record.rs). `visibility` (61109), `pressable` (61110),
-//! `pressOpacity` (61112) and `pressScale` (61113) have slots.
+//! `LayoutCssStyle`'s `flightKey` (61108), `pressBackgroundColor` (61111), and
+//! `hapticPrepare` (61114) have no numeric slot: the flight key is a uint kept
+//! exact, the pressed background color is an optional 32-bit ARGB color, and
+//! `hapticPrepare` is a bool kept outside the numeric slots (record.rs).
+//! `visibility` (61109), `pressable` (61110), `pressOpacity` (61112) and
+//! `pressScale` (61113) have slots.
 
 /// The first and last property keys of the CSS record band.
 pub const FIRST_KEY: u16 = 61000;
-pub const LAST_KEY: u16 = PRESS_SCALE;
+pub const LAST_KEY: u16 = HAPTIC_PREPARE;
 
 pub const LAYOUT_CSS_STYLE: u16 = 61000;
 pub const BOX_BORDER: u16 = 61001;
@@ -124,6 +125,10 @@ pub const PRESS_OPACITY: u16 = 61112;
 /// scale about its center while its press group holds a pointer (UNIV-7604).
 /// -1 means unset; not keyable or bindable; layout doesn't read it.
 pub const PRESS_SCALE: u16 = 61113;
+/// `LayoutCssStyle`'s `hapticPrepare`: true when `pointer_down` on this box
+/// should enqueue a deduplicated engine `Prepare` haptic pre-warm hint. Kept
+/// outside the numeric slots; not keyable or bindable; layout doesn't read it.
+pub const HAPTIC_PREPARE: u16 = 61114;
 
 /// How one property is stored. Enums are `uint8` on the wire and their
 /// largest valid value is given; numbers are `double` (an f32 at run time).
@@ -297,6 +302,7 @@ const KEYS: [KeySpec; (LAST_KEY - FIRST_KEY + 1) as usize] = [
     PN,      // 61111 pressBackgroundColor: no slot (record.rs keeps it apart)
     pn(-1.0), // 61112 pressOpacity (-1 unset)
     pn(-1.0), // 61113 pressScale (-1 unset)
+    PN,      // 61114 hapticPrepare: no slot (kept outside numeric slots)
 ];
 
 /// The type that owns `key`, and its first property key.
@@ -317,7 +323,8 @@ pub fn owner(key: u16) -> Option<(u16, u16)> {
         | PRESSABLE
         | PRESS_BACKGROUND_COLOR
         | PRESS_OPACITY
-        | PRESS_SCALE => Some((LAYOUT_CSS_STYLE, 61000)),
+        | PRESS_SCALE
+        | HAPTIC_PREPARE => Some((LAYOUT_CSS_STYLE, 61000)),
         _ => None,
     }
 }
@@ -325,9 +332,9 @@ pub fn owner(key: u16) -> Option<(u16, u16)> {
 /// The property range of a record type, as (first key, count).
 pub fn range(type_key: u16) -> Option<(u16, usize)> {
     match type_key {
-        // Its slots span the band to its `pressScale`; its flight key and
-        // pressed background color have no numeric slot (`field`).
-        LAYOUT_CSS_STYLE => Some((61000, 114)),
+        // Its slots span the band to `hapticPrepare`; its flight key,
+        // pressed background color, and `hapticPrepare` have no numeric slot (`field`).
+        LAYOUT_CSS_STYLE => Some((61000, 115)),
         // Its slots span to its style.
         BOX_BORDER => Some((BORDER_SIDES, 21)),
         BOX_GRADIENT => Some((GRADIENT_ANGLE, 12)),
@@ -340,7 +347,7 @@ pub fn range(type_key: u16) -> Option<(u16, usize)> {
 
 pub fn field(key: u16) -> Option<Field> {
     owner(key)?;
-    if key == FLIGHT_KEY || key == PRESS_BACKGROUND_COLOR {
+    if key == FLIGHT_KEY || key == PRESS_BACKGROUND_COLOR || key == HAPTIC_PREPARE {
         return None;
     }
     KEYS.get(usize::from(key - FIRST_KEY))
@@ -350,7 +357,11 @@ pub fn field(key: u16) -> Option<Field> {
 /// Whether layout (`css_layout::style`) reads `key`: a set of any key where
 /// this is false does not change layout and does not mark layout dirty.
 pub fn reaches_layout(key: u16) -> bool {
-    if owner(key).is_none() || key == FLIGHT_KEY || key == PRESS_BACKGROUND_COLOR {
+    if owner(key).is_none()
+        || key == FLIGHT_KEY
+        || key == PRESS_BACKGROUND_COLOR
+        || key == HAPTIC_PREPARE
+    {
         return false;
     }
     KEYS.get(usize::from(key - FIRST_KEY))
@@ -358,7 +369,8 @@ pub fn reaches_layout(key: u16) -> bool {
 }
 
 /// The registry's field id for a key: 0 for a uint (an enum), 2 for a
-/// double, 3 for a color, as `CoreRegistry::property_field_id` numbers them.
+/// double, 3 for a color, 4 for a bool, as `CoreRegistry::property_field_id`
+/// numbers them.
 pub fn field_id(key: i32) -> Option<i32> {
     let key = u16::try_from(key).ok()?;
     if key == FLIGHT_KEY {
@@ -366,6 +378,9 @@ pub fn field_id(key: i32) -> Option<i32> {
     }
     if key == PRESS_BACKGROUND_COLOR {
         return Some(3);
+    }
+    if key == HAPTIC_PREPARE {
+        return Some(4);
     }
     match field(key)? {
         Field::Enum { .. } => Some(0),
@@ -416,6 +431,13 @@ mod tests {
                     assert_eq!(field_id(i32::from(key)), Some(3));
                     continue;
                 }
+                if key == HAPTIC_PREPARE {
+                    // Kept outside numeric slots as an interaction pre-warm hint.
+                    assert_eq!((property.declared_type, field(key)), ("bool", None));
+                    assert_eq!(property.initial_value, Some("false"));
+                    assert_eq!(field_id(i32::from(key)), Some(4));
+                    continue;
+                }
                 let initial: f32 = property.initial_value.expect(name).parse().expect(name);
                 match (property.declared_type, field(key)) {
                     ("uint8", Some(Field::Enum { default, .. })) => {
@@ -433,12 +455,12 @@ mod tests {
         }
         // Every key of the band a record here owns with a slot is one of
         // theirs: the band's keys less the CSS text record's two, the flight
-        // key, and pressBackgroundColor, which have no numeric slot.
+        // key, pressBackgroundColor, and hapticPrepare, which have no numeric slot.
         let owned = (FIRST_KEY..=LAST_KEY)
             .filter(|&key| field(key).is_some())
             .count();
         assert_eq!(seen, owned);
-        assert_eq!(owned, usize::from(LAST_KEY - FIRST_KEY + 1) - 4);
+        assert_eq!(owned, usize::from(LAST_KEY - FIRST_KEY + 1) - 5);
         // Layout keys are display through columnGapPercent; paint, draw-order
         // and interaction keys do not reach layout.
         for key in DISPLAY..=COLUMN_GAP + 1 {

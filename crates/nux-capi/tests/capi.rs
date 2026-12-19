@@ -1811,3 +1811,309 @@ fn c_api_register_shader_accepts_per_platform_sliced_rstb_envelopes() {
 
     unsafe { nux_file_free(file) };
 }
+
+#[test]
+fn player_step_marshals_nux_haptic_host_commands_for_pulses_and_stop() {
+    use nux::engine::{
+        NxcbBuilder, ObjectRef, PROP_KEYFRAME_HAPTIC_DURATION_MS, PROP_KEYFRAME_HAPTIC_INTENSITY,
+        TYPE_KEYFRAME_HAPTIC,
+        motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_FRAME, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY,
+            TYPE_LINEAR_ANIMATION,
+        },
+        scene::TYPE_LAYOUT_COMPONENT,
+    };
+    use nux_capi::*;
+
+    const ROOT: ObjectRef = ObjectRef::Loaded(0);
+    let mut setup_b = NxcbBuilder::new();
+    setup_b
+        .create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+        .create(10, TYPE_LINEAR_ANIMATION, None, None)
+        .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 1000)
+        .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 100)
+        .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+        .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+        .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+        .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+        .set_unsigned(ObjectRef::Id(12), PROP_KEYED_PROPERTY_KEY, 0)
+        .create(13, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(12)), None)
+        .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 5)
+        .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_DURATION_MS, 3)
+        .set_number(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.8)
+        .create(14, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(12)), None)
+        .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 12)
+        .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_HAPTIC_DURATION_MS, 500)
+        .set_number(ObjectRef::Id(14), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.6)
+        .play(100, ObjectRef::Id(10), &[Some(ObjectRef::Id(1))]);
+    let setup_nxcb = setup_b.finish();
+
+    let mut stop_b = NxcbBuilder::new();
+    stop_b.end_motion(100);
+    let stop_nxcb = stop_b.finish();
+
+    struct DriverState {
+        batches: Vec<Vec<u8>>,
+        index: usize,
+    }
+
+    unsafe extern "C" fn drive_fn(
+        ctx: *mut std::ffi::c_void,
+        _round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *ctx.cast::<DriverState>() };
+        if state.index >= state.batches.len() {
+            return NuxStatus::Ok;
+        }
+        let nxcb = &state.batches[state.index];
+        state.index += 1;
+        let target = NuxSceneObject {
+            struct_size: u32::try_from(std::mem::size_of::<NuxSceneObject>()).unwrap(),
+            local_id: 0,
+            path: std::ptr::null(),
+            path_len: 0,
+            row_keys: std::ptr::null(),
+            row_key_count: 0,
+            created_id: 0,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+        };
+        let mut outcome = NuxSceneCommandOutcome {
+            struct_size: u32::try_from(std::mem::size_of::<NuxSceneCommandOutcome>()).unwrap(),
+            refusal: 0,
+            problem: 0,
+            has_command_index: false,
+            command_index: 0,
+            has_byte_offset: false,
+            byte_offset: 0,
+            reason: NuxStringView::default(),
+            revision: 0,
+            rebuilt: false,
+            created: std::ptr::null(),
+            created_count: 0,
+            dropped: std::ptr::null(),
+            dropped_count: 0,
+            moved: std::ptr::null(),
+            moved_count: 0,
+            played: std::ptr::null(),
+            played_count: 0,
+            ended: std::ptr::null(),
+            ended_count: 0,
+        };
+        unsafe {
+            nux_scene_writer_apply_commands(
+                writer,
+                &target,
+                nxcb.as_ptr(),
+                nxcb.len(),
+                &mut outcome,
+            )
+        }
+    }
+
+    let callbacks = NuxRenderCallbacks::default();
+    let mut file: *mut NuxFile = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_file_new_empty(200.0, 200.0, &callbacks, &mut file) },
+        NuxStatus::Ok
+    );
+    let mut inst: *mut NuxArtboardInstance = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_artboard_instance_new(file, 0, &mut inst) },
+        NuxStatus::Ok
+    );
+    let mut player: *mut NuxPlayer = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_new_default(inst, &mut player) },
+        NuxStatus::Ok
+    );
+    let mut state = DriverState {
+        batches: vec![setup_nxcb],
+        index: 0,
+    };
+    let driver = NuxPlayerDriver {
+        struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriver>()).unwrap(),
+        context: std::ptr::from_mut(&mut state).cast(),
+        drive: Some(drive_fn),
+        release: None,
+    };
+    assert_eq!(
+        unsafe { nux_player_driver_set(player, &driver) },
+        NuxStatus::Ok
+    );
+
+    // Step 1: driver installs setup_nxcb (no pulses at t=0).
+    let mut res1: *mut NuxPlayerStepResult = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            nux_player_step(
+                player,
+                &NuxPlayerStep {
+                    elapsed_seconds: 0.0,
+                    ..NuxPlayerStep::default()
+                },
+                &mut res1,
+            )
+        },
+        NuxStatus::Ok
+    );
+    unsafe { nux_player_step_result_free(res1) };
+
+    // Step 2: advance 16ms -> crosses both 5ms and 12ms pulses coalesced into one "nux.haptic" command!
+    let mut res2: *mut NuxPlayerStepResult = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            nux_player_step(
+                player,
+                &NuxPlayerStep {
+                    elapsed_seconds: 0.016,
+                    ..NuxPlayerStep::default()
+                },
+                &mut res2,
+            )
+        },
+        NuxStatus::Ok
+    );
+    let mut info = NuxPlayerStepInfo::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_info(res2, &mut info) },
+        NuxStatus::Ok
+    );
+    assert_eq!(info.host_command_count, 1);
+
+    let mut cmd_view = NuxHostCommandView::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_host_command(res2, 0, &mut cmd_view) },
+        NuxStatus::Ok
+    );
+    let cmd_name = unsafe {
+        std::str::from_utf8(std::slice::from_raw_parts(
+            cmd_view.name.data.cast(),
+            cmd_view.name.len,
+        ))
+        .unwrap()
+    };
+    assert_eq!(cmd_name, "nux.haptic");
+
+    let mut root_val = NuxHostValueView::default();
+    assert_eq!(
+        unsafe {
+            nux_player_step_result_host_value(res2, cmd_view.root_value_index, &mut root_val)
+        },
+        NuxStatus::Ok
+    );
+    assert_eq!(root_val.kind, NUX_HOST_VALUE_KIND_OBJECT);
+    assert_eq!(root_val.child_count, 4); // action, offsetMs, ownerId, pulses
+
+    let read_child = |res: *const NuxPlayerStepResult, parent_idx: usize, child_i: usize| {
+        let mut child = NuxHostValueChildView::default();
+        assert_eq!(
+            unsafe {
+                nux_player_step_result_host_value_child(res, parent_idx, child_i, &mut child)
+            },
+            NuxStatus::Ok
+        );
+        let key = if child.key.data.is_null() {
+            String::new()
+        } else {
+            unsafe {
+                std::str::from_utf8(std::slice::from_raw_parts(
+                    child.key.data.cast(),
+                    child.key.len,
+                ))
+                .unwrap()
+                .to_owned()
+            }
+        };
+        let mut val = NuxHostValueView::default();
+        assert_eq!(
+            unsafe { nux_player_step_result_host_value(res, child.value_index, &mut val) },
+            NuxStatus::Ok
+        );
+        (key, child.value_index, val)
+    };
+
+    let (k_action, _, v_action) = read_child(res2, cmd_view.root_value_index, 0);
+    assert_eq!(k_action, "action");
+    let action_str = unsafe {
+        std::str::from_utf8(std::slice::from_raw_parts(
+            v_action.string_value.data.cast(),
+            v_action.string_value.len,
+        ))
+        .unwrap()
+    };
+    assert_eq!(action_str, "pulses");
+
+    let (k_offset, _, v_offset) = read_child(res2, cmd_view.root_value_index, 1);
+    assert_eq!(k_offset, "offsetMs");
+    assert!((v_offset.number_value - 5.0).abs() < 1e-3);
+
+    let (k_owner, _, v_owner) = read_child(res2, cmd_view.root_value_index, 2);
+    assert_eq!(k_owner, "ownerId");
+    let owner_id = v_owner.number_value;
+    assert!(owner_id >= 1.0);
+
+    let (k_pulses, pulses_idx, v_pulses) = read_child(res2, cmd_view.root_value_index, 3);
+    assert_eq!(k_pulses, "pulses");
+    assert_eq!(v_pulses.kind, NUX_HOST_VALUE_KIND_LIST);
+    assert_eq!(v_pulses.child_count, 2);
+
+    let (_, p1_idx, v_p1) = read_child(res2, pulses_idx, 1);
+    assert_eq!(v_p1.kind, NUX_HOST_VALUE_KIND_OBJECT);
+    let (k_delay, _, v_delay) = read_child(res2, p1_idx, 0);
+    assert_eq!(k_delay, "delayMs");
+    assert!((v_delay.number_value - 4.0).abs() < 1e-3);
+    let (k_eval, _, v_eval) = read_child(res2, p1_idx, 3);
+    assert_eq!(k_eval, "evalOffsetMs");
+    assert!((v_eval.number_value - 12.0).abs() < 1e-3);
+    unsafe { nux_player_step_result_free(res2) };
+
+    // Step 3: driver ends motion 100 -> emits "nux.haptic" action="stop" with matching ownerId!
+    state.batches.push(stop_nxcb);
+    let mut res3: *mut NuxPlayerStepResult = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            nux_player_step(
+                player,
+                &NuxPlayerStep {
+                    elapsed_seconds: 0.016,
+                    ..NuxPlayerStep::default()
+                },
+                &mut res3,
+            )
+        },
+        NuxStatus::Ok
+    );
+    let mut info3 = NuxPlayerStepInfo::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_info(res3, &mut info3) },
+        NuxStatus::Ok
+    );
+    assert_eq!(info3.host_command_count, 1);
+    let mut cmd3 = NuxHostCommandView::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_host_command(res3, 0, &mut cmd3) },
+        NuxStatus::Ok
+    );
+    let (k_a3, _, v_a3) = read_child(res3, cmd3.root_value_index, 0);
+    assert_eq!(k_a3, "action");
+    let a3_str = unsafe {
+        std::str::from_utf8(std::slice::from_raw_parts(
+            v_a3.string_value.data.cast(),
+            v_a3.string_value.len,
+        ))
+        .unwrap()
+    };
+    assert_eq!(a3_str, "stop");
+    let (k_o3, _, v_o3) = read_child(res3, cmd3.root_value_index, 2);
+    assert_eq!(k_o3, "ownerId");
+    assert_eq!(v_o3.number_value, owner_id);
+
+    unsafe {
+        nux_player_step_result_free(res3);
+        nux_player_free(player);
+        nux_artboard_instance_free(inst);
+        nux_file_free(file);
+    }
+}

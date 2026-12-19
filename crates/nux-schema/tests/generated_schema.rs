@@ -20,11 +20,11 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // (62001–62003). Keyed lists add KeyedRowArtboard (60003), and spring
     // easings SpringInterpolator (60004), transitions PropertyTransition
     // (60005), AnimationFollow (60006), DragSource (60007), ScriptInputImage
-    // (60008), and ScriptInputVideo (60009). Declarative GPU shaders and native
+    // (60008), ScriptInputVideo (60009), and KeyFrameHaptic (60010). Declarative GPU shaders and native
     // 3D models add ShaderDrawable..Model3d (63000–63014), and procedural Luau
     // 3D scenes add Scene3d (63100), Scene3dEventSlot (63101),
     // ScriptInputModel3d (63102), and ScriptInputMaterial3d (63103).
-    assert_eq!(DEFINITIONS.len(), 402);
+    assert_eq!(DEFINITIONS.len(), 403);
     assert!(definition_by_name("Folder").is_none());
     assert!(definition_by_type_key(102).is_none());
     assert_eq!(
@@ -75,9 +75,10 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // blendMode, mixValue, and mixInputId (60052 to 60054) add four more.
     // Declarative GPU shaders and Model3d (63000–63073) add 59, Scene3d,
     // Scene3dEventSlot, ScriptInputModel3d, and ScriptInputMaterial3d
-    // (63100–63112) add 12, and BoxFilter (61120–61135) + LiveFlight
-    // filterBlur/backdropBlur (62048–62049) add 18 more.
-    assert_eq!(runtime_property_count, 957);
+    // (63100–63112) add 12, BoxFilter (61120–61135) + LiveFlight
+    // filterBlur/backdropBlur (62048–62049) add 18 more, and KeyFrameHaptic
+    // (60055–60056) + LayoutCssStyle.hapticPrepare (61114) add 3 more.
+    assert_eq!(runtime_property_count, 960);
 
     let animatable_property_count = DEFINITIONS
         .iter()
@@ -138,8 +139,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
         // and StateMachineLayer's blendMode, mixValue, and mixInputId (60052 to 60054).
         // Declarative GPU shaders and Model3d add 40 described properties, Scene3d,
         // Scene3dEventSlot, ScriptInputModel3d, and ScriptInputMaterial3d add 12,
-        // and BoxFilter (16) + LiveFlight filterBlur/backdropBlur (2) add 18 more.
-        assert_eq!(described_property_count, 694);
+        // and BoxFilter (16) + LiveFlight filterBlur/backdropBlur (2) add 18 more,
+        // and KeyFrameHaptic (2) + LayoutCssStyle.hapticPrepare (1) add 3 more.
+        assert_eq!(described_property_count, 697);
     }
 }
 
@@ -1571,4 +1573,41 @@ fn scene3d_definitions_match_schema() {
             Some(CoreRegistryFieldKind::Uint)
         );
     }
+}
+
+#[test]
+fn keyframe_haptic_and_haptic_prepare_match_schema() {
+    let kf = definition_by_type_key(60010).expect("KeyFrameHaptic");
+    assert_eq!(kf.name, "KeyFrameHaptic");
+    assert_eq!(kf.runtime_parent, Some("KeyFrame"));
+    assert!(kf.is_a("KeyFrame"));
+    assert!(object_supports_property(60010, 67)); // inherited KeyFrame.frame
+    let dur = kf.property_by_key(60055).expect("durationMs");
+    assert_eq!(dur.name, "durationMs");
+    assert_eq!(dur.runtime_type, FieldKind::Uint);
+    assert_eq!(
+        dur.stored_field_initializer(),
+        Some(StoredFieldInitializer::Uint(30))
+    );
+    let intensity = kf.property_by_key(60056).expect("intensity");
+    assert_eq!(intensity.name, "intensity");
+    assert_eq!(intensity.runtime_type, FieldKind::Double);
+    assert_eq!(
+        core_registry_field_kind_by_property_key(60055),
+        Some(CoreRegistryFieldKind::Uint)
+    );
+    assert_eq!(
+        core_registry_field_kind_by_property_key(60056),
+        Some(CoreRegistryFieldKind::Double)
+    );
+
+    let layout = definition_by_type_key(61000).expect("LayoutCssStyle");
+    let prepare = layout.property_by_key(61114).expect("hapticPrepare");
+    assert_eq!(prepare.name, "hapticPrepare");
+    assert_eq!(prepare.runtime_type, FieldKind::Bool);
+    assert!(object_supports_property(61000, 61114));
+    assert_eq!(
+        core_registry_field_kind_by_property_key(61114),
+        Some(CoreRegistryFieldKind::Bool)
+    );
 }

@@ -24,11 +24,12 @@ resolved explicitly.
 - DragSource: type 60007; properties 60044–60047.
 - ScriptInputImage: type 60008; property 60048.
 - ScriptInputVideo: type 60009; property 60049.
+- KeyFrameHaptic: type 60010 (extends upstream KeyFrame 29); properties 60055–60056.
 - StateTransition (upstream type 65, augmented by `state_transition_hold.json`): property 60023.
 - ArtboardComponentList (upstream type 559, augmented by `artboard_component_list_rows.json`): properties 60024 and 60026.
 - TextValueRun (upstream type 135, augmented by `text_value_run_pressable.json`): property 60050.
 - StateMachineLayer (upstream type 57, augmented by `state_machine_layer_mix.json`): properties 60052–60054.
-- LayoutCssStyle: type 61000; properties 61000–61082, 61099–61100 and 61106–61113.
+- LayoutCssStyle: type 61000; properties 61000–61082, 61099–61100 and 61106–61114.
 - BoxBorder: type 61001; properties 61083 and 61103.
 - BoxGradient: type 61002; properties 61084–61095.
 - BoxShadow: type 61003; property 61096.

@@ -224,6 +224,7 @@ pub struct LayoutTable {
     role: Vec<CssRole>,
     css_slot_idx: Vec<u32>,
     flight_key: Vec<u32>,
+    haptic_prepare: Vec<bool>,
     press_bg_color: Vec<Option<u32>>,
     press_look: Vec<PressLookState>,
     cursor_style: Vec<Option<CursorStyle>>,
@@ -307,6 +308,7 @@ impl LayoutTable {
             role: vec![CssRole::Artboard],
             css_slot_idx: vec![u32::MAX],
             flight_key: vec![0],
+            haptic_prepare: vec![false],
             press_bg_color: vec![None],
             press_look: vec![PressLookState::default()],
             cursor_style: vec![None],
@@ -372,6 +374,7 @@ impl LayoutTable {
             self.role.reserve(needed);
             self.css_slot_idx.reserve(needed);
             self.flight_key.reserve(needed);
+            self.haptic_prepare.reserve(needed);
             self.press_bg_color.reserve(needed);
             self.press_look.reserve(needed);
             self.cursor_style.reserve(needed);
@@ -510,6 +513,14 @@ impl LayoutTable {
     #[inline]
     pub fn flight_key(&self, id: BoxId) -> u32 {
         self.flight_key.get(id.as_usize()).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn haptic_prepare(&self, id: BoxId) -> bool {
+        self.haptic_prepare
+            .get(id.as_usize())
+            .copied()
+            .unwrap_or(false)
     }
 
     #[inline]
@@ -930,6 +941,9 @@ impl LayoutTable {
             if let Some(v) = self.flight_key.get_mut(i) {
                 *v = 0;
             }
+            if let Some(v) = self.haptic_prepare.get_mut(i) {
+                *v = false;
+            }
             if let Some(v) = self.press_bg_color.get_mut(i) {
                 *v = None;
             }
@@ -990,6 +1004,7 @@ impl LayoutTable {
             self.role.push(role);
             self.css_slot_idx.push(u32::MAX);
             self.flight_key.push(0);
+            self.haptic_prepare.push(false);
             self.press_bg_color.push(None);
             self.press_look.push(PressLookState::default());
             self.cursor_style.push(None);
@@ -1485,6 +1500,16 @@ impl LayoutTable {
             }
             return false;
         }
+        if key == keys::HAPTIC_PREPARE {
+            if let BorrowedValue::Bool(v) = value
+                && let Some(slot) = self.haptic_prepare.get_mut(bi)
+                && *slot != v
+            {
+                *slot = v;
+                return true;
+            }
+            return false;
+        }
         if key == keys::PRESS_BACKGROUND_COLOR {
             if let BorrowedValue::Color(v) = value
                 && let Some(slot) = self.press_bg_color.get_mut(bi)
@@ -1950,9 +1975,7 @@ impl LayoutTable {
                             NodeKind::ScriptedLayout if measure_interactive => {
                                 LeafMeasure::Scripted(ScriptId(tree.payload(node)), scripts)
                             }
-                            NodeKind::Text => {
-                                LeafMeasure::Text(TextId(tree.payload(node)), texts)
-                            }
+                            NodeKind::Text => LeafMeasure::Text(TextId(tree.payload(node)), texts),
                             NodeKind::TextInput if measure_interactive => {
                                 let ti_id = TextInputId(tree.payload(node));
                                 let style_id = tree.children(node).find_map(|c| {
@@ -1972,8 +1995,11 @@ impl LayoutTable {
                             _ => LeafMeasure::Zero,
                         },
                     };
-                    taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |known, avail| {
-                        match measure {
+                    taffy::compute_leaf_layout(
+                        inputs,
+                        style,
+                        |_, _| 0.0,
+                        |known, avail| match measure {
                             LeafMeasure::Zero => Size::ZERO,
                             LeafMeasure::Natural(nw, nh) => Size {
                                 width: known.width.unwrap_or(nw),
@@ -2002,8 +2028,8 @@ impl LayoutTable {
                             LeafMeasure::TextInput(style_id, display_text, texts) => {
                                 texts.measure_text_input_for_taffy(style_id, &display_text, known)
                             }
-                        }
-                    })
+                        },
+                    )
                 },
             );
         }

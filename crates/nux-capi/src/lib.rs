@@ -4486,9 +4486,17 @@ fn player_operation_body(
                 }
             })
             .collect();
-        let mut host_commands = Vec::with_capacity(converted.out.audio_commands.len());
-        let mut host_values =
-            Vec::with_capacity(converted.out.audio_commands.len().saturating_mul(6));
+        let mut host_commands = Vec::with_capacity(
+            converted.out.audio_commands.len() + converted.out.haptic_commands.len(),
+        );
+        let mut host_values = Vec::with_capacity(
+            converted
+                .out
+                .audio_commands
+                .len()
+                .saturating_mul(6)
+                .saturating_add(converted.out.haptic_commands.len().saturating_mul(6)),
+        );
         for cmd in converted.out.audio_commands {
             let action_idx = host_values.len();
             host_values.push(OwnedHostValue {
@@ -4581,6 +4589,243 @@ fn player_operation_body(
             });
             host_commands.push(OwnedHostCommand {
                 name: b"scene3d.audio".to_vec().into_boxed_slice(),
+                root_value_index,
+            });
+        }
+        for cmd in converted.out.haptic_commands {
+            let offset_idx = host_values.len();
+            host_values.push(OwnedHostValue {
+                kind: NuxHostValueKind::Number,
+                bool_value: false,
+                number_value: f64::from(cmd.offset_ms),
+                string_value: None,
+                children: Vec::new(),
+            });
+            let mut fields = Vec::with_capacity(5);
+            match cmd.kind {
+                nux::engine::EngineHapticCommandKind::Prepare => {
+                    let action_idx = host_values.len();
+                    host_values.push(OwnedHostValue {
+                        kind: NuxHostValueKind::String,
+                        bool_value: false,
+                        number_value: 0.0,
+                        string_value: Some(b"prepare".to_vec().into_boxed_slice()),
+                        children: Vec::new(),
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"action".to_vec().into_boxed_slice()),
+                        value_index: action_idx,
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"offsetMs".to_vec().into_boxed_slice()),
+                        value_index: offset_idx,
+                    });
+                }
+                nux::engine::EngineHapticCommandKind::Preset {
+                    owner_id,
+                    preset,
+                    intensity,
+                } => {
+                    let action_idx = host_values.len();
+                    host_values.push(OwnedHostValue {
+                        kind: NuxHostValueKind::String,
+                        bool_value: false,
+                        number_value: 0.0,
+                        string_value: Some(b"preset".to_vec().into_boxed_slice()),
+                        children: Vec::new(),
+                    });
+                    let owner_idx = host_values.len();
+                    host_values.push(OwnedHostValue {
+                        kind: NuxHostValueKind::Number,
+                        bool_value: false,
+                        number_value: owner_id as f64,
+                        string_value: None,
+                        children: Vec::new(),
+                    });
+                    let preset_idx = host_values.len();
+                    host_values.push(OwnedHostValue {
+                        kind: NuxHostValueKind::String,
+                        bool_value: false,
+                        number_value: 0.0,
+                        string_value: Some(preset.as_bytes().to_vec().into_boxed_slice()),
+                        children: Vec::new(),
+                    });
+                    let intensity_idx = host_values.len();
+                    host_values.push(OwnedHostValue {
+                        kind: NuxHostValueKind::Number,
+                        bool_value: false,
+                        number_value: f64::from(intensity),
+                        string_value: None,
+                        children: Vec::new(),
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"action".to_vec().into_boxed_slice()),
+                        value_index: action_idx,
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"offsetMs".to_vec().into_boxed_slice()),
+                        value_index: offset_idx,
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"ownerId".to_vec().into_boxed_slice()),
+                        value_index: owner_idx,
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"preset".to_vec().into_boxed_slice()),
+                        value_index: preset_idx,
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"intensity".to_vec().into_boxed_slice()),
+                        value_index: intensity_idx,
+                    });
+                }
+                nux::engine::EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+                    let action_idx = host_values.len();
+                    host_values.push(OwnedHostValue {
+                        kind: NuxHostValueKind::String,
+                        bool_value: false,
+                        number_value: 0.0,
+                        string_value: Some(b"pulses".to_vec().into_boxed_slice()),
+                        children: Vec::new(),
+                    });
+                    let owner_idx = host_values.len();
+                    host_values.push(OwnedHostValue {
+                        kind: NuxHostValueKind::Number,
+                        bool_value: false,
+                        number_value: owner_id as f64,
+                        string_value: None,
+                        children: Vec::new(),
+                    });
+                    let mut pulse_children = Vec::with_capacity(pulses.len());
+                    for pulse in pulses {
+                        let delay_idx = host_values.len();
+                        host_values.push(OwnedHostValue {
+                            kind: NuxHostValueKind::Number,
+                            bool_value: false,
+                            number_value: f64::from(pulse.delay_ms),
+                            string_value: None,
+                            children: Vec::new(),
+                        });
+                        let duration_idx = host_values.len();
+                        host_values.push(OwnedHostValue {
+                            kind: NuxHostValueKind::Number,
+                            bool_value: false,
+                            number_value: f64::from(pulse.duration_ms),
+                            string_value: None,
+                            children: Vec::new(),
+                        });
+                        let intensity_idx = host_values.len();
+                        host_values.push(OwnedHostValue {
+                            kind: NuxHostValueKind::Number,
+                            bool_value: false,
+                            number_value: f64::from(pulse.intensity),
+                            string_value: None,
+                            children: Vec::new(),
+                        });
+                        let eval_offset_idx = host_values.len();
+                        host_values.push(OwnedHostValue {
+                            kind: NuxHostValueKind::Number,
+                            bool_value: false,
+                            number_value: f64::from(pulse.eval_offset_ms),
+                            string_value: None,
+                            children: Vec::new(),
+                        });
+                        let pulse_obj_idx = host_values.len();
+                        host_values.push(OwnedHostValue {
+                            kind: NuxHostValueKind::Object,
+                            bool_value: false,
+                            number_value: 0.0,
+                            string_value: None,
+                            children: vec![
+                                OwnedHostValueChild {
+                                    key: Some(b"delayMs".to_vec().into_boxed_slice()),
+                                    value_index: delay_idx,
+                                },
+                                OwnedHostValueChild {
+                                    key: Some(b"durationMs".to_vec().into_boxed_slice()),
+                                    value_index: duration_idx,
+                                },
+                                OwnedHostValueChild {
+                                    key: Some(b"intensity".to_vec().into_boxed_slice()),
+                                    value_index: intensity_idx,
+                                },
+                                OwnedHostValueChild {
+                                    key: Some(b"evalOffsetMs".to_vec().into_boxed_slice()),
+                                    value_index: eval_offset_idx,
+                                },
+                            ],
+                        });
+                        pulse_children.push(OwnedHostValueChild {
+                            key: None,
+                            value_index: pulse_obj_idx,
+                        });
+                    }
+                    let pulses_idx = host_values.len();
+                    host_values.push(OwnedHostValue {
+                        kind: NuxHostValueKind::List,
+                        bool_value: false,
+                        number_value: 0.0,
+                        string_value: None,
+                        children: pulse_children,
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"action".to_vec().into_boxed_slice()),
+                        value_index: action_idx,
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"offsetMs".to_vec().into_boxed_slice()),
+                        value_index: offset_idx,
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"ownerId".to_vec().into_boxed_slice()),
+                        value_index: owner_idx,
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"pulses".to_vec().into_boxed_slice()),
+                        value_index: pulses_idx,
+                    });
+                }
+                nux::engine::EngineHapticCommandKind::Stop { owner_id } => {
+                    let action_idx = host_values.len();
+                    host_values.push(OwnedHostValue {
+                        kind: NuxHostValueKind::String,
+                        bool_value: false,
+                        number_value: 0.0,
+                        string_value: Some(b"stop".to_vec().into_boxed_slice()),
+                        children: Vec::new(),
+                    });
+                    let owner_idx = host_values.len();
+                    host_values.push(OwnedHostValue {
+                        kind: NuxHostValueKind::Number,
+                        bool_value: false,
+                        number_value: owner_id as f64,
+                        string_value: None,
+                        children: Vec::new(),
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"action".to_vec().into_boxed_slice()),
+                        value_index: action_idx,
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"offsetMs".to_vec().into_boxed_slice()),
+                        value_index: offset_idx,
+                    });
+                    fields.push(OwnedHostValueChild {
+                        key: Some(b"ownerId".to_vec().into_boxed_slice()),
+                        value_index: owner_idx,
+                    });
+                }
+            }
+            let root_value_index = host_values.len();
+            host_values.push(OwnedHostValue {
+                kind: NuxHostValueKind::Object,
+                bool_value: false,
+                number_value: 0.0,
+                string_value: None,
+                children: fields,
+            });
+            host_commands.push(OwnedHostCommand {
+                name: b"nux.haptic".to_vec().into_boxed_slice(),
                 root_value_index,
             });
         }
