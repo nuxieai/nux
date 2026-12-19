@@ -19,6 +19,10 @@ build:debuginfo --@rules_rust//rust/settings:extra_rustc_flag=-Cdebuginfo=line-t
 build:panic-abort --@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort
 build:panic-abort --@rules_rust//rust/settings:extra_rustc_flag=-Zpanic-abort-tests
 build:panic-abort --action_env=RUSTC_BOOTSTRAP=1
+# Hermetic immediate-abort sysroot opt-in (overrides the default -Cpanic=unwind above).
+build:immediate-abort --//bazel/immediate-abort-sysroot:enabled=true
+build:immediate-abort --@rules_rust//rust/settings:extra_rustc_flag=-Zunstable-options
+build:immediate-abort --@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=immediate-abort
 build:release --compilation_mode=opt
 build:release --@rules_rust//rust/settings:lto=fat
 build:release --@rules_rust//rust/settings:codegen_units=1

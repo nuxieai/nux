@@ -105,6 +105,7 @@ class EvidenceTests(unittest.TestCase):
         for relative in (
             ".bazelrc", ".bazelversion", "MODULE.bazel", "MODULE.bazel.lock",
             "bazel/cargo/Cargo.toml", "bazel/cargo/Cargo.lock", "bazel/cargo/Cargo.Bazel.lock",
+            "bazel/immediate-abort-sysroot/build_stdlib.py",
             "tools/bazel_runtime_build.py", "tools/bazel_runtime_query.bzl", "BUILD.bazel",
         ):
             self.write(relative, relative)
@@ -202,6 +203,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_selected_immediate_abort_toolchain_resolves_host_compiler_and_hashes_custom_stdlib(self):
         compiler = self.write("downloaded/rules_rust++rust+rust_macos_aarch64__aarch64-apple-darwin__stable_tools/bin/rustc", "selected compiler")
+        cargo = self.write("downloaded/rules_rust++rust+rust_macos_aarch64__aarch64-apple-darwin__stable_tools/bin/cargo", "selected cargo")
         self.write("downloaded/rules_rust++rust+rust_macos_aarch64__aarch64-apple-darwin__stable_tools/lib/librustc_driver.dylib", "driver")
         rlib_rel = f"bazel-out/darwin_arm64-opt/bin/external/+immediate_abort_sysroot+nux_immediate_abort_macos_aarch64/lib/rustlib/{TARGET}/lib/libstd.rlib"
         rlib_path = self.write(rlib_rel, "immediate-abort-std")
@@ -221,16 +223,24 @@ class EvidenceTests(unittest.TestCase):
             raise AssertionError(f"unexpected Bazel call: {command} {args}")
 
         self.runtime.run = fake_run
+        self.runtime.toolchain = lambda *args, **kwargs: BazelRuntime.toolchain(self.runtime, *args, **kwargs)
         with patch.object(BazelRuntime, "options", return_value=[]), patch(
             "tools.bazel_runtime_build.subprocess.check_output", return_value="rustc 1.94.1 selected\n"
         ):
-            repository, selected, _ = BazelRuntime.toolchain(self.runtime, LABEL, TARGET)
-            first_digest = BazelRuntime.rust_stdlib_digest(self.runtime, repository, TARGET)
+            repository, selected, _ = self.runtime.toolchain(LABEL, TARGET)
+            first_evidence = self.evidence()
+            self.assertEqual(first_evidence["toolBinaries"][f"cargo:{TARGET}"], digest(cargo))
+
+            cargo.write_text("selected cargo changed")
+            cargo_changed_evidence = self.evidence()
+            self.assertNotEqual(canonical(cargo_changed_evidence), canonical(first_evidence))
+            cargo.write_text("selected cargo")
+
             rlib_path.write_text("immediate-abort-std-changed")
-            second_digest = BazelRuntime.rust_stdlib_digest(self.runtime, repository, TARGET)
+            rlib_changed_evidence = self.evidence()
+            self.assertNotEqual(canonical(rlib_changed_evidence), canonical(first_evidence))
         self.assertEqual(repository, compiler.parent.parent)
         self.assertEqual(selected, compiler)
-        self.assertNotEqual(first_digest, second_digest)
 
     def test_selected_toolchain_is_available_before_execroot_links_are_created(self):
         compiler = self.write("downloaded/selected_toolchain/bin/rustc", "selected compiler")

@@ -625,6 +625,7 @@ class BazelRuntime:
                      if not any(part in ("target", ".git") or part.startswith("bazel-") for part in path.relative_to(self.root).parts))
         files.update(["Cargo.toml", "Cargo.lock", ".bazelrc", ".bazelversion", "MODULE.bazel", "MODULE.bazel.lock",
                       "bazel/cargo/Cargo.toml", "bazel/cargo/Cargo.lock", "bazel/cargo/Cargo.Bazel.lock",
+                      "bazel/immediate-abort-sysroot/build_stdlib.py",
                       "tools/bazel_runtime_build.py", "tools/bazel_runtime_query.bzl"])
         packages = {}
         libraries = {}
@@ -639,6 +640,8 @@ class BazelRuntime:
             repository, compiler, rustc_version = self.toolchain(label, target, **versions)
             libraries[target] = self.rust_stdlib_digest(repository, target, **versions)
             tools[f"rustc:{target}"] = digest(compiler)
+            if getattr(self, "_immediate_abort_stdlib_targets", {}).get(target) is not None:
+                tools[f"cargo:{target}"] = digest(repository / "bin/cargo")
             tools[f"rustc-libraries:{target}"] = tree_digest(repository / "lib")
             for crate in self.closure(label, target, **versions):
                 if crate["root"].startswith("external/") and "runtime_crates__" not in crate["root"].split("/")[1]:
