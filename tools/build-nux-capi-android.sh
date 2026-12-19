@@ -341,6 +341,12 @@ if [[ "${NUX_SIZE_PROFILE:-0}" == "1" ]]; then
     done
 fi
 for abi in "${abis[@]}"; do
+    # Verify no compiler-crate symbols were linked BEFORE llvm-strip removes local symbols.
+    "${ndk_bin}/llvm-nm" -j "${prebuilt_root}/jniLibs/${abi}/libnux_capi.so" \
+        > "${build_root}/pre-strip.${abi}.symbols.txt"
+    python3 "${script_dir}/android_runtime_contract.py" compiler-free \
+        "${build_root}/pre-strip.${abi}.symbols.txt"
+    rm -f "${build_root}/pre-strip.${abi}.symbols.txt"
     "${ndk_bin}/llvm-strip" --strip-unneeded \
         "${prebuilt_root}/jniLibs/${abi}/libnux_capi.so"
     if [[ "${NUX_SIZE_PROFILE:-0}" == "1" ]]; then

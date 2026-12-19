@@ -45,6 +45,7 @@ from tools.android_runtime_contract import sha256_bytes
 from tools.android_runtime_contract import size_report
 from tools.android_runtime_contract import validate_budget
 from tools.android_runtime_contract import validate_build_inputs
+from tools.android_runtime_contract import validate_compiler_free
 from tools.android_runtime_contract import validate_cross_host_report
 from tools.android_runtime_contract import validate_elf_header
 from tools.android_runtime_contract import validate_headers
@@ -348,6 +349,129 @@ class AbiAndElfContractTests(unittest.TestCase):
         truncated = aligned[:-1]
         with self.assertRaisesRegex(ContractError, "truncated ELF program-header"):
             android_runtime_contract.validate_elf_load_segments(truncated, "truncated.so")
+
+    def test_compiler_free_validation_and_cli_fail_closed(self) -> None:
+        validate_compiler_free("nux_player_create\nnux_machine_create\n")
+        with self.assertRaisesRegex(ContractError, "empty"):
+            validate_compiler_free("   \n\n")
+        with self.assertRaisesRegex(ContractError, "forbidden compiler crate symbols"):
+            validate_compiler_free("nux_player_create\n_ZN14primer_compile4emit17h0123456789abcdefE\n")
+
+        with tempfile.TemporaryDirectory() as directory:
+            clean = pathlib.Path(directory) / "clean.txt"
+            clean.write_text("nux_player_create\nnux_machine_create\n", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/android_runtime_contract.py"),
+                 "compiler-free", str(clean)],
+                check=True, capture_output=True, text=True,
+            )
+            leaked = pathlib.Path(directory) / "leaked.txt"
+            leaked.write_text(
+                "nux_player_create\n_ZN18rive_compiler_core7compile17h0123456789abcdefE\n",
+                encoding="utf-8",
+            )
+            rejected = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/android_runtime_contract.py"),
+                 "compiler-free", str(leaked)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("forbidden compiler crate symbols", rejected.stderr)
+
+    def test_android_elf_api23_rejects_dt_rel_and_verneed_hash_mismatch(self) -> None:
+        from tools import android_elf_api23
+
+        empty_elf = fake_elf(183)
+        with self.assertRaisesRegex(ValueError, "DT_REL relocations are unsupported"):
+            android_elf_api23._validate_no_native_elf_tls(
+                data=empty_elf,
+                e_machine=183,
+                sections=[],
+                dt_rela=None,
+                dt_relasz=None,
+                dt_relaent=None,
+                dt_rel=0x1000,
+                dt_relsz=16,
+                dt_relent=16,
+                dt_jmprel=None,
+                dt_pltrelsz=None,
+                dt_pltrel=None,
+                label="test.so",
+            )
+        with self.assertRaisesRegex(ValueError, "invalid DT_PLTREL"):
+            android_elf_api23._validate_no_native_elf_tls(
+                data=empty_elf,
+                e_machine=183,
+                sections=[],
+                dt_rela=None,
+                dt_relasz=None,
+                dt_relaent=None,
+                dt_rel=None,
+                dt_relsz=None,
+                dt_relent=None,
+                dt_jmprel=0x1000,
+                dt_pltrelsz=16,
+                dt_pltrel=17,
+                label="test.so",
+            )
+        with self.assertRaisesRegex(ValueError, "allocated SHT_REL section is unsupported"):
+            android_elf_api23._validate_no_native_elf_tls(
+                data=empty_elf,
+                e_machine=183,
+                sections=[
+                    android_elf_api23._ElfSection(
+                        sh_type=9,
+                        sh_flags=0x2,
+                        sh_offset=0x1000,
+                        sh_size=16,
+                        sh_link=0,
+                        sh_entsize=16,
+                        sh_name=0,
+                        sh_addr=0x1000,
+                        sh_info=0,
+                        sh_addralign=8,
+                    )
+                ],
+                dt_rela=None,
+                dt_relasz=None,
+                dt_relaent=None,
+                dt_rel=None,
+                dt_relsz=None,
+                dt_relent=None,
+                dt_jmprel=None,
+                dt_pltrelsz=None,
+                dt_pltrel=None,
+                label="test.so",
+            )
+
+        # Build a minimal ELF buffer with 1 PT_LOAD + VERNEED/VERNAUX having a bad vna_hash.
+        dynstr = b"\x00libc.so\x00LIBC\x00"
+        vn_file = dynstr.index(b"libc.so")
+        vna_name = dynstr.index(b"LIBC")
+        buf = bytearray(0x200)
+        buf[:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<HH", buf, 16, 3, 183)
+        struct.pack_into("<Q", buf, 32, 64)
+        struct.pack_into("<HH", buf, 54, 56, 1)
+        # PT_LOAD mapping [0, 0x200) -> vaddr [0, 0x200)
+        struct.pack_into("<IIQQQQQQ", buf, 64, 1, 5, 0, 0, 0, 0x200, 0x200, 0x4000)
+        verneed_off = 0x100
+        # Elf64_Verneed(vn_version=1, vn_cnt=1, vn_file, vn_aux=16, vn_next=0)
+        struct.pack_into("<HHIII", buf, verneed_off, 1, 1, vn_file, 16, 0)
+        # Elf64_Vernaux with deliberately wrong vna_hash
+        bad_hash = android_elf_api23._elf_sysv_hash("LIBC") ^ 1
+        struct.pack_into("<IHHII", buf, verneed_off + 16, bad_hash, 0, 2, vna_name, 0)
+        with self.assertRaisesRegex(ValueError, "VERNEED hash mismatch"):
+            android_elf_api23._validate_elf_verneed(
+                bytes(buf), verneed_off, 1, dynstr, [], "test.so"
+            )
+        # With the exact SysV hash it passes.
+        good_hash = android_elf_api23._elf_sysv_hash("LIBC")
+        struct.pack_into("<IHHII", buf, verneed_off + 16, good_hash, 0, 2, vna_name, 0)
+        parsed = android_elf_api23._validate_elf_verneed(
+            bytes(buf), verneed_off, 1, dynstr, [], "test.so"
+        )
+        self.assertEqual(parsed, {2: ("libc.so", "LIBC")})
 
     def test_every_packaged_shared_library_is_alignment_qualified(self) -> None:
         aligned = (

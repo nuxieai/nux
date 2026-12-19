@@ -230,6 +230,26 @@ xcrun --sdk macosx swiftc \
     -o "${consumer_root}/swift-product-extension-consumer"
 "${consumer_root}/swift-product-extension-consumer"
 
+cat > "${consumer_root}/machine_only_consumer.swift" <<'SWIFT'
+import NuxMachineC
+
+@main
+enum MachineOnlyConsumer {
+    static func main() {
+        precondition(nux_machine_session_free(nil) == NUX_MACHINE_OK)
+    }
+}
+SWIFT
+xcrun --sdk macosx swiftc \
+    -parse-as-library \
+    -sdk "${macos_sdk_path}" \
+    -target "arm64-apple-macos${NUX_APPLE_MACOS_DEPLOYMENT_TARGET:-12.0}" \
+    -I "${headers_dir}" \
+    "${consumer_root}/machine_only_consumer.swift" \
+    "${full_macos}" \
+    -o "${consumer_root}/swift-machine-only-consumer"
+"${consumer_root}/swift-machine-only-consumer"
+
 xcrun --sdk macosx clang \
     -std=c11 -Wall -Wextra -Werror \
     -target "arm64-apple-macos${NUX_APPLE_MACOS_DEPLOYMENT_TARGET:-12.0}" \
@@ -284,6 +304,14 @@ xcrun --sdk iphoneos swiftc \
     "${repo_root}/crates/nux-apple-product-extension/smoke/product_extension_consumer.swift" \
     "${full_device}" \
     -o "${consumer_root}/swift-product-extension-consumer-ios"
+xcrun --sdk iphoneos swiftc \
+    -parse-as-library \
+    -sdk "${iphoneos_sdk_path}" \
+    -target "arm64-apple-ios${NUX_APPLE_DEPLOYMENT_TARGET:-15.0}" \
+    -I "${device_headers}" \
+    "${consumer_root}/machine_only_consumer.swift" \
+    "${full_device}" \
+    -o "${consumer_root}/swift-machine-only-consumer-ios"
 xcrun --sdk iphoneos clang \
     -target "arm64-apple-ios${NUX_APPLE_DEPLOYMENT_TARGET:-15.0}" \
     -std=c11 -Wall -Wextra -Werror \

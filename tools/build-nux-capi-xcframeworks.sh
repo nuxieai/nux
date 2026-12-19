@@ -230,6 +230,12 @@ for target in "${targets[@]}"; do
             --save-symbols "${size_profiles_dir}/libnux_apple_product_extension.${target}.pre-strip.symbols.txt" \
             --quiet
     fi
+    # Verify no compiler-crate symbols were linked BEFORE strip removes local symbols.
+    "${nm_path}" -j "${stripped_root}/${target}/libnux_apple_product_extension.a" \
+        > "${stripped_root}/${target}/pre-strip.symbols.txt"
+    python3 "${script_dir}/apple_runtime_contract.py" compiler-free \
+        "${stripped_root}/${target}/pre-strip.symbols.txt"
+    rm -f "${stripped_root}/${target}/pre-strip.symbols.txt"
     # Preserve externally linkable symbols and relocations; local/debug symbols
     # are not part of the shipped static-library contract.
     "${strip_path}" -S -x "${stripped_root}/${target}/libnux_apple_product_extension.a"

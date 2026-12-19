@@ -594,6 +594,25 @@ class DistributionToolTests(unittest.TestCase):
                 self.assertIn(expected_error, res.stderr)
                 self.assertNotIn("warning:", res.stderr.lower())
 
+    def test_apple_modulemap_exposes_nux_machine_c_with_framework_autolinks(self) -> None:
+        modulemap = (
+            REPO_ROOT / "crates/nux-apple-product-extension/include/module.modulemap"
+        ).read_text(encoding="utf-8")
+        self.assertIn("module NuxMachineC {", modulemap)
+        machine_block = modulemap.split("module NuxMachineC {", 1)[1].split("}", 1)[0]
+        self.assertIn('header "nux_machine.h"', machine_block)
+        for framework in (
+            "Foundation",
+            "QuartzCore",
+            "Metal",
+            "CoreGraphics",
+            "ImageIO",
+            "CoreVideo",
+            "Security",
+        ):
+            self.assertIn(f'link framework "{framework}"', machine_block)
+        self.assertIn("nux_machine.h", self.apple_checker)
+
 
 if __name__ == "__main__":
     unittest.main()
