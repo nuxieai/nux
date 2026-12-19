@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -34,15 +35,26 @@ EXPECTED_CRATES = [
 ]
 
 
-def _load_builder():
-    spec = importlib.util.spec_from_file_location("nux_build_stdlib", BUILDER_PATH)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
+def _native_host_repo_and_triple() -> tuple[str, str] | None:
+    machine = platform.machine().lower()
+    if sys.platform == "darwin":
+        if machine in ("arm64", "aarch64"):
+            return "rust_macos_aarch64__aarch64-apple-darwin__stable_tools", "aarch64-apple-darwin"
+        if machine in ("x86_64", "amd64"):
+            return "rust_macos_x86_64__x86_64-apple-darwin__stable_tools", "x86_64-apple-darwin"
+    elif sys.platform.startswith("linux"):
+        if machine in ("x86_64", "amd64"):
+            return "rust_linux_x86_64__x86_64-unknown-linux-gnu__stable_tools", "x86_64-unknown-linux-gnu"
+        if machine in ("arm64", "aarch64"):
+            return "rust_linux_aarch64__aarch64-unknown-linux-gnu__stable_tools", "aarch64-unknown-linux-gnu"
+    return None
 
 
 def _find_cached_bazel_inputs() -> tuple[Path, Path] | None:
+    native = _native_host_repo_and_triple()
+    if native is None:
+        return None
+    repo_suffix, host_triple = native
     bazel = shutil.which("bazelisk") or shutil.which("bazel")
     if not bazel:
         return None
@@ -59,22 +71,24 @@ def _find_cached_bazel_inputs() -> tuple[Path, Path] | None:
     src_root = external / "+immediate_abort_sysroot+nux_rust_std_src"
     if not (src_root / "probe/Cargo.lock").is_file():
         return None
-    tool_candidates = sorted(external.glob("rules_rust++rust+rust_*__stable_tools"))
-    for candidate in tool_candidates:
-        if (candidate / "bin/cargo").is_file() and (candidate / "bin/rustc").is_file():
+    for candidate in sorted(external.glob(f"*{repo_suffix}")):
+        if (
+            (candidate / "bin/cargo").is_file()
+            and (candidate / "bin/rustc").is_file()
+            and (candidate / "lib/rustlib" / host_triple / "lib").is_dir()
+        ):
             return src_root, candidate
     return None
 
 
 class ImmediateAbortSysrootTests(unittest.TestCase):
-    def test_build_stdlib_is_reproducible_across_execroots_and_isolated_from_ambient_cargo_config(self):
+    def test_build_stdlib_cli_reproducible_across_sandbox_and_local_layouts_and_isolated(self):
         inputs = _find_cached_bazel_inputs()
         if inputs is None:
             self.skipTest("cached Bazel immediate-abort sysroot inputs not materialized in output_base")
         src_root, tools_root = inputs
-        builder = _load_builder()
 
-        def build_in_execroot(execroot: Path) -> tuple[dict[str, str], list[str]]:
+        def build_via_cli(execroot: Path, *, symlink_src_outside_execroot: bool) -> dict[str, str]:
             # Place a hostile ancestor .cargo/config.toml above execroot and inside a fake HOME.
             poisoned_cargo = execroot / ".cargo"
             poisoned_cargo.mkdir(parents=True)
@@ -83,50 +97,74 @@ class ImmediateAbortSysrootTests(unittest.TestCase):
                 '[target.aarch64-linux-android]\nrustflags = ["--invalid-poisoned-flag"]\n',
                 encoding="utf-8",
             )
-            fake_src = execroot / "ext/nux_rust_std_src"
-            fake_src.mkdir(parents=True)
-            shutil.copytree(src_root / "probe", fake_src / "probe")
-            os.symlink(src_root / "rust-src", fake_src / "rust-src")
-            os.symlink(src_root / "vendor", fake_src / "vendor")
 
-            probe_before = sorted(p.relative_to(fake_src / "probe").as_posix() for p in (fake_src / "probe").rglob("*"))
-            out_dir = execroot / "out/lib/rustlib/aarch64-linux-android/lib"
+            rel_src = Path("external/+immediate_abort_sysroot+nux_rust_std_src")
+            src_mount = execroot / rel_src
+            src_mount.parent.mkdir(parents=True, exist_ok=True)
+            if symlink_src_outside_execroot:
+                # Simulates --spawn_strategy=local where external/ symlinks outside execroot.
+                backing = execroot.parent / f"{execroot.name}-repo-contents"
+                backing.mkdir(parents=True)
+                shutil.copytree(src_root / "probe", backing / "probe")
+                os.symlink(src_root / "rust-src", backing / "rust-src")
+                os.symlink(src_root / "vendor", backing / "vendor")
+                os.symlink(backing, src_mount)
+                probe_dir = backing / "probe"
+            else:
+                # Simulates sandboxed execution where external/ is nested inside execroot.
+                src_mount.mkdir(parents=True)
+                shutil.copytree(src_root / "probe", src_mount / "probe")
+                os.symlink(src_root / "rust-src", src_mount / "rust-src")
+                os.symlink(src_root / "vendor", src_mount / "vendor")
+                probe_dir = src_mount / "probe"
 
-            old_env = os.environ.copy()
-            try:
-                os.environ["HOME"] = str(execroot)
-                os.environ["RUSTFLAGS"] = "--invalid-ambient-rustflag"
-                os.environ["CARGO_BUILD_RUSTC_WRAPPER"] = "/nonexistent/ambient-wrapper"
-                builder.build_stdlib(
-                    execroot=execroot,
-                    src_root=fake_src,
-                    cargo_bin=tools_root / "bin/cargo",
-                    rustc_bin=tools_root / "bin/rustc",
-                    target_triple="aarch64-linux-android",
-                    out_dir=out_dir,
-                    expected_crates=EXPECTED_CRATES,
-                    extra_target_rustflags=["-Ctarget-feature=+outline-atomics"],
-                )
-            finally:
-                os.environ.clear()
-                os.environ.update(old_env)
+            probe_before = sorted(p.relative_to(probe_dir).as_posix() for p in probe_dir.rglob("*"))
+            rel_out = Path("bazel-out/test/bin/lib/rustlib/aarch64-linux-android/lib")
+            cmd = [
+                sys.executable,
+                str(BUILDER_PATH),
+                "--target-triple",
+                "aarch64-linux-android",
+                "--src-root",
+                str(rel_src),
+                "--cargo",
+                str(tools_root / "bin/cargo"),
+                "--rustc",
+                str(tools_root / "bin/rustc"),
+                "--out-dir",
+                str(rel_out),
+                "--extra-target-rustflag=-Ctarget-feature=+outline-atomics",
+                *[arg for crate in EXPECTED_CRATES for arg in ("--expected-crate", crate)],
+            ]
+            env = os.environ.copy()
+            env["HOME"] = str(execroot)
+            env["RUSTFLAGS"] = "--invalid-ambient-rustflag"
+            env["CARGO_BUILD_RUSTC_WRAPPER"] = "/nonexistent/ambient-wrapper"
+            subprocess.run(cmd, cwd=execroot, env=env, check=True)
 
-            probe_after = sorted(p.relative_to(fake_src / "probe").as_posix() for p in (fake_src / "probe").rglob("*"))
+            probe_after = sorted(p.relative_to(probe_dir).as_posix() for p in probe_dir.rglob("*"))
             self.assertEqual(probe_after, probe_before, "builder must not mutate the source probe directory")
 
-            digests = {
+            out_dir = execroot / rel_out
+            return {
                 path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                 for path in sorted(out_dir.glob("lib*.rlib"))
             }
-            return digests, probe_after
 
-        with tempfile.TemporaryDirectory(prefix="nux-exec-a-") as dir_a, \
-             tempfile.TemporaryDirectory(prefix="nux-exec-b-longer-path-") as dir_b:
-            digests_a, _ = build_in_execroot(Path(dir_a))
-            digests_b, _ = build_in_execroot(Path(dir_b))
+        with tempfile.TemporaryDirectory(prefix="nux-repro-parent-") as parent:
+            sandbox_execroot = Path(parent) / "sandbox-execroot"
+            local_execroot = Path(parent) / "local-execroot-longer-path"
+            sandbox_execroot.mkdir()
+            local_execroot.mkdir()
+            sandbox_digests = build_via_cli(sandbox_execroot, symlink_src_outside_execroot=False)
+            local_digests = build_via_cli(local_execroot, symlink_src_outside_execroot=True)
 
-        self.assertEqual(len(digests_a), len(EXPECTED_CRATES))
-        self.assertEqual(digests_a, digests_b, "sysroot rlibs must be byte-identical across different execroots")
+        self.assertEqual(len(sandbox_digests), len(EXPECTED_CRATES))
+        self.assertEqual(
+            sandbox_digests,
+            local_digests,
+            "sysroot rlibs must be byte-identical across sandboxed and local execution layouts",
+        )
 
 
 if __name__ == "__main__":

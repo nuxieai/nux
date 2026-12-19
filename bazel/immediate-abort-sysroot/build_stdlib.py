@@ -138,18 +138,31 @@ def build_stdlib(
         home_dir.mkdir()
         target_dir.mkdir()
 
-        # Deduplicate longest-first so canonicalized and symlinked paths both remap cleanly.
+        # Deduplicate shortest-first: rustc applies the LAST matching --remap-path-prefix,
+        # so the most specific prefixes (rust-src, vendor, src_root, work_dir) must appear
+        # after execroot to produce identical remapped paths across local and sandboxed runs.
+        rust_src_dir = src_root / "rust-src"
+        vendor_dir = src_root / "vendor"
+        work_vendor_dir = work_dir / "vendor"
         remap_candidates = [
-            (str(src_root.resolve()), "/nux-sysroot-src"),
-            (str(src_root), "/nux-sysroot-src"),
-            (str(execroot.resolve()), "/nux-sysroot"),
             (str(execroot), "/nux-sysroot"),
-            (str(work_dir.resolve()), "/nux-sysroot-work"),
+            (str(execroot.resolve()), "/nux-sysroot"),
             (str(work_dir), "/nux-sysroot-work"),
+            (str(work_dir.resolve()), "/nux-sysroot-work"),
+            (str(src_root), "/nux-sysroot-src"),
+            (str(src_root.resolve()), "/nux-sysroot-src"),
+            (str(rust_src_dir), "/nux-sysroot-src/rust-src"),
+            (str(rust_src_dir.resolve()), "/nux-sysroot-src/rust-src"),
+            (str(vendor_dir), "/nux-sysroot-src/vendor"),
+            (str(vendor_dir.resolve()), "/nux-sysroot-src/vendor"),
+            (str(work_vendor_dir), "/nux-sysroot-src/vendor"),
+            (str(work_vendor_dir.resolve()), "/nux-sysroot-src/vendor"),
+            (f"{work_dir}/probe/../vendor", "/nux-sysroot-src/vendor"),
+            (f"{work_dir.resolve()}/probe/../vendor", "/nux-sysroot-src/vendor"),
         ]
         seen_keys: set[str] = set()
         remap_pairs: list[str] = []
-        for prefix, replacement in sorted(remap_candidates, key=lambda item: -len(item[0])):
+        for prefix, replacement in sorted(remap_candidates, key=lambda item: len(item[0])):
             if prefix and prefix not in seen_keys:
                 seen_keys.add(prefix)
                 remap_pairs.append(f"{prefix}={replacement}")

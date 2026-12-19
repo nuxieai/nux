@@ -1,6 +1,5 @@
 import %workspace%/.bazel-cache.bazelrc
 build --incompatible_enable_cc_toolchain_resolution
-build --@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=unwind
 # No Rust debug info by default: on macOS each linked test binary otherwise
 # gets a ~325 MB .dSYM, and a full local check set grows the output base past
 # 100 GiB. Panic messages keep their file and line without it. For backtraces
