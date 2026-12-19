@@ -1566,16 +1566,16 @@ impl Schema {
 
             let prop_start = u16::try_from(prop_key_pool.len())
                 .context("property key pool overflowed u16")?;
-            let mut pairs: Vec<(u16, u16)> = Vec::new();
+            let mut pairs_by_key = BTreeMap::<u16, u16>::new();
             for (prop_idx, property) in sorted_runtime_properties(def).into_iter().enumerate() {
                 let pidx = u16::try_from(prop_idx).context("property index overflowed u16")?;
                 for key in generated_property_keys(property) {
-                    pairs.push((key, pidx));
+                    pairs_by_key.entry(key).or_insert(pidx);
                 }
             }
-            pairs.sort_by_key(|&(key, _)| key);
-            let prop_len = u16::try_from(pairs.len()).context("property key count overflowed u16")?;
-            prop_key_pool.extend(pairs);
+            let prop_len = u16::try_from(pairs_by_key.len())
+                .context("property key count overflowed u16")?;
+            prop_key_pool.extend(pairs_by_key);
             prop_key_ranges.push((prop_start, prop_len));
         }
 

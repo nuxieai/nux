@@ -271,6 +271,7 @@ class AndroidConfigurationTests(unittest.TestCase):
             (ndk / "source.properties").write_text("Pkg.Desc = Android NDK\nPkg.Revision = 29.0.14206865\n")
             with patch.dict("os.environ", {"ANDROID_HOME": str(sdk)}, clear=True):
                 options = BazelRuntime.options(TARGET)
+                platform_only = BazelRuntime.platform_options(TARGET)
             self.assertIn(f"--repo_env=ANDROID_NDK_HOME={ndk}", options)
             self.assertIn("--//bazel/immediate-abort-sysroot:enabled=true", options)
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=z", options)
@@ -280,6 +281,7 @@ class AndroidConfigurationTests(unittest.TestCase):
             self.assertIn(f"--action_env=BINDGEN_EXTRA_CLANG_ARGS=--target={TARGET}23 "
                           f"--sysroot={prebuilt}/sysroot -I{prebuilt}/sysroot/usr/include/{TARGET}", options)
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cforce-unwind-tables=no", options)
+            self.assertNotIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cforce-unwind-tables=no", platform_only)
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Clink-arg=-Wl,-z,max-page-size=16384", options)
 
     def test_ndk_validates_source_properties_without_requiring_version_directory_name(self):
