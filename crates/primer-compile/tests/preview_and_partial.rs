@@ -436,3 +436,140 @@ fn complete_edits_matches_authority_still_to_replace_overlap_and_streaming_rules
         EditCompletion::Unmatched
     );
 }
+
+#[test]
+fn verify_edits_false_withholds_unverified_autofix_writes_while_keeping_guidance() {
+    let broken = r#"routes nav
+  home "/"
+
+component App
+  state n = if true then "text" else 1
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  view
+    text "Hi"
+"#;
+
+    let refused = check_with_options(
+        &[("main.pr", broken)],
+        CheckOptions {
+            verify_edits: false,
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("broken program must be refused");
+
+    assert!(!refused.refusals.is_empty());
+    for refusal in &refused.refusals {
+        assert!(
+            refusal.write.is_none(),
+            "verify_edits: false must withhold unverified candidate edit on {}: {:?}",
+            refusal.id,
+            refusal.write
+        );
+        assert!(!refusal.message.is_empty());
+        assert!(!refusal.fix.is_empty());
+    }
+}
+
+#[test]
+fn complete_edits_handles_same_line_replace_all_newline_boundary_trailing_escape_and_scale_bounds() {
+    // 1. Multiple replaceAll cuts on the SAME line must merge into one line-region
+    //    and NEVER corrupt or delete untouched following lines.
+    let same_line = "component Home\n  view\n    column width=12 height=12 gap=12 opacity=1\n      text \"suffix\"\n";
+    let repaired_same_line = complete_edit(same_line, "12", "(", true, false);
+    let EditCompletion::Completed(text) = repaired_same_line else {
+        panic!("expected Completed, got {repaired_same_line:?}");
+    };
+    assert!(
+        text.contains("text \"suffix\""),
+        "untouched following line must survive same-line replaceAll repair:\n{text}"
+    );
+    assert!(
+        read(&text).refusals.is_empty(),
+        "repaired same-line replaceAll must read cleanly:\n{text}"
+    );
+
+    // 2. Replacing a newline-terminated line with replacement text that has not
+    //    reached its trailing newline yet preserves BOTH replacement lines and sibling.
+    let with_sibling = "component Home\n  view\n    column\n      text \"Hello\"\n      text \"Sibling\"\n";
+    let repaired_nl = complete_edit(
+        with_sibling,
+        "      text \"Hello\"\n",
+        "      text \"One\"\n      text \"Two\"",
+        false,
+        false,
+    );
+    assert_eq!(
+        repaired_nl,
+        EditCompletion::Completed(
+            "component Home\n  view\n    column\n      text \"One\"\n      text \"Two\"\n      text \"Sibling\"\n"
+                .into()
+        )
+    );
+
+    // 3. Trailing lone `\` escape inside an existing string retains untouched inline suffix (`id="hi"`).
+    let with_attr = "component Home\n  view\n    text \"Hello\" id=\"hi\"\n";
+    assert_eq!(
+        complete_edit(with_attr, "Hello", "Wel\\", false, false),
+        EditCompletion::Completed(
+            "component Home\n  view\n    text \"Wel\" id=\"hi\"\n".into()
+        )
+    );
+
+    // 4. Childless view `if` and `keep if` headers are pruned so `check_with_options` succeeds!
+    for cond in ["if ready", "keep if ready"] {
+        let partial = format!(
+            "routes nav\n  home \"/\"\n\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      Home()\n\ncomponent Home\n  state ready = true\n  view\n    column\n      text \"Hi\"\n      {cond}"
+        );
+        let completed = complete_write(&partial);
+        assert!(
+            check_with_options(
+                &[("main.pr", &completed)],
+                CheckOptions {
+                    verify_edits: false,
+                    ..CheckOptions::default()
+                },
+                "main"
+            )
+            .is_ok(),
+            "completed prefix with childless `{cond}` must check clean:\n{completed}"
+        );
+    }
+
+    // 5. Large replaceAll expansion exceeding MAX_SOURCE_BYTES is rejected cleanly before allocation.
+    let huge_before = "a".repeat(65_536);
+    let huge_new = "b".repeat(65_536);
+    assert_eq!(
+        complete_edit(&huge_before, "a", &huge_new, true, true),
+        EditCompletion::Unmatched
+    );
+    assert_eq!(
+        complete_edit(&huge_before, "a", &huge_new, true, false),
+        EditCompletion::Unmatched
+    );
+
+    // 6. Batched replaceAll across 400 matches runs in linear time (bounded reads).
+    let mut big = String::from("component Home\n  view\n    column\n");
+    for _ in 0..400 {
+        big.push_str("      text \"Hello\"\n");
+    }
+    let start = std::time::Instant::now();
+    let EditCompletion::Completed(repaired_big) =
+        complete_edit(&big, "text \"Hello\"", "text \"Wel", true, false)
+    else {
+        panic!("expected Completed for 400-match replaceAll");
+    };
+    let elapsed = start.elapsed();
+    assert_eq!(repaired_big.matches("text \"Wel\"").count(), 400);
+    assert!(read(&repaired_big).refusals.is_empty());
+    assert!(
+        elapsed.as_secs() < 2,
+        "400-match batched replaceAll repair should stay fast (took {elapsed:?})"
+    );
+}
+

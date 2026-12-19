@@ -341,6 +341,12 @@ fn check_with_work_in_mode(
         Err(mut refused) => {
             if mode.verify_edits {
                 edits_tried(&mut refused, &found, files, assets, drawings, external, mode, root);
+            } else {
+                for refusal in &mut refused.refusals { // unmetered: the refusals listed, at most MAX_REFUSALS
+                    if !unverified(refusal.id) {
+                        refusal.write = None;
+                    }
+                }
             }
             (Err(refused), work)
         }

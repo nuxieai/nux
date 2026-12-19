@@ -57,6 +57,21 @@ rust_test(
 )
 
 rust_test(
+    name = "primer-plan__test_builder_indexing",
+    crate_name = "builder_indexing",
+    crate_root = "tests/builder_indexing.rs",
+    srcs = _test_sources,
+    compile_data = _compile_data,
+    data = _compile_data + [],
+    edition = "2024",
+    version = "0.12.0",
+    crate_features = ["default"],
+    deps = [":primer-plan__test"] + [],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-plan"),
+    rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-plan"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+)
+
+rust_test(
     name = "primer-plan__test_bytes_hostile",
     crate_name = "bytes_hostile",
     crate_root = "tests/bytes_hostile.rs",
