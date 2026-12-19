@@ -499,44 +499,45 @@ class AbiAndElfContractTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "APS2 magic"):
             android_elf_api23._decode_android_packed_rela_types(b"BAD!", "test.so")
-        # Independent DT_RELA and DT_ANDROID_RELA tables are both accepted by Android API 23 linker.
-        mixed_elf = fake_elf(183)
+        # Out-of-range 10-byte SLEB128 values (e.g. 2**64) must be rejected.
+        with self.assertRaisesRegex(ValueError, "out-of-range 64-bit SLEB128"):
+            android_elf_api23._decode_sleb128(b"\x80" * 9 + b"\x02", 0, "test.so")
+        with self.assertRaisesRegex(ValueError, "out-of-range 64-bit SLEB128"):
+            android_elf_api23._decode_sleb128(b"\x80" * 9 + b"\x7e", 0, "test.so")
+        self.assertEqual(
+            android_elf_api23._decode_sleb128(encode_sleb128((1 << 63) - 1), 0, "test.so")[0],
+            (1 << 63) - 1,
+        )
+        self.assertEqual(
+            android_elf_api23._decode_sleb128(encode_sleb128(-(1 << 63)), 0, "test.so")[0],
+            -(1 << 63),
+        )
+        # Independent DT_RELA and DT_ANDROID_RELA dynamic tables are both accepted by Android API 23 linker.
         rela_entry = struct.pack("<QQq", 0x1000, 1027, 0)
-        mixed_buf = mixed_elf + rela_entry + valid_aps2
-        rela_off = len(mixed_elf)
+        mixed_payload = rela_entry + valid_aps2
+        ph_off = 64
+        ph_size = 56
+        rela_off = ph_off + ph_size
         aps2_off = rela_off + len(rela_entry)
+        total_size = aps2_off + len(valid_aps2)
+        mixed_hdr = bytearray(64)
+        mixed_hdr[0:4] = b"\x7fELF"
+        mixed_hdr[4:7] = bytes([2, 1, 1])
+        struct.pack_into("<H", mixed_hdr, 16, 3)       # ET_DYN
+        struct.pack_into("<H", mixed_hdr, 18, 183)     # EM_AARCH64
+        struct.pack_into("<Q", mixed_hdr, 32, ph_off)  # e_phoff
+        struct.pack_into("<HH", mixed_hdr, 54, ph_size, 1)  # e_phentsize, e_phnum
+        pt_load = struct.pack("<IIQQQQQQ", 1, 4, 0, 0, 0, total_size, total_size, 0x4000)
+        mixed_buf = bytes(mixed_hdr) + pt_load + mixed_payload
         android_elf_api23._validate_no_native_elf_tls(
             data=mixed_buf,
             e_machine=183,
-            sections=[
-                android_elf_api23._ElfSection(
-                    sh_type=4,
-                    sh_flags=0x2,
-                    sh_offset=rela_off,
-                    sh_size=len(rela_entry),
-                    sh_link=0,
-                    sh_entsize=24,
-                    sh_name=0,
-                    sh_addr=0x2000,
-                    sh_info=0,
-                    sh_addralign=8,
-                ),
-                android_elf_api23._ElfSection(
-                    sh_type=0x60000002,
-                    sh_flags=0x2,
-                    sh_offset=aps2_off,
-                    sh_size=len(valid_aps2),
-                    sh_link=0,
-                    sh_entsize=0,
-                    sh_name=0,
-                    sh_addr=0x3000,
-                    sh_info=0,
-                    sh_addralign=1,
-                ),
-            ],
-            dt_rela=None,
-            dt_relasz=None,
-            dt_relaent=None,
+            sections=[],
+            dt_rela=rela_off,
+            dt_relasz=len(rela_entry),
+            dt_relaent=24,
+            dt_android_rela=aps2_off,
+            dt_android_relasz=len(valid_aps2),
             dt_rel=None,
             dt_relsz=None,
             dt_relent=None,

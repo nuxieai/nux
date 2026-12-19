@@ -506,6 +506,10 @@ def _decode_sleb128(buf: bytes, pos: int, label: str) -> tuple[int, int]:
                 result |= -(1 << shift)
             elif shift >= 64 and (byte & 0x40) != 0:
                 result -= 1 << shift
+            if result < -(1 << 63) or result >= (1 << 63):
+                raise ValueError(
+                    f"{label}: out-of-range 64-bit SLEB128 value in Android packed relocation table"
+                )
             return result, pos
 
 
