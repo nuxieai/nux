@@ -23,13 +23,13 @@
 //! the running session completely untouched on its previous plan.
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nux_machine::{
-    CommandValue, ComponentView, Counts, Effect, Environment, Event, EventKind, Held as MachineHeld, HeldAnswer, HeldExposure,
-    InstanceView, Key, Known, LiveMotion, Marks, MutationRecord, Nested, ObjectRef, OnStack, Place, Presented, ReadRecord, Record,
-    RecordId, RowItem, Saved, Sent, Shown as MachineShown, Side, Step, TaskRecord, View, Write, component_initial_slots_and_props,
-    follow_component_view, settle, step,
+    CommandValue, ComponentView, Counts, DropExit, Effect, Environment, Event, EventKind, Held as MachineHeld, HeldAnswer,
+    HeldExposure, InstanceView, Key, Known, LiveMotion, Marks, MutationRecord, Nested, ObjectRef, OnStack, Place, Presented,
+    ReadRecord, Record, RecordId, RowItem, Saved, Sent, Shown as MachineShown, Side, Step, TaskRecord, View, Write,
+    component_initial_slots_and_props, follow_component_view, nested_placement_props, region_target_arm, settle, step,
 };
 use primer_plan::{
     ArmId, BindingId, ComponentId, ConstantRow, ElementAt, ElementId, ElementObjectId, EngineValue, EntryId, ExitAnimationId,
@@ -1987,9 +1987,11 @@ enum AbOwnerKey {
 }
 
 /// Staged writes for one `InstanceView` during adoption, assembled in safe
-/// causal order (`End` -> `Create` -> `MoveId` -> `Drop` -> `SetId`) so new
-/// parents are created and reparented paired descendants are moved out BEFORE
-/// doomed ancestors are dropped.
+/// causal order (`End` -> `Create` -> `MoveId` -> `SetId` -> `Drop`) so new
+/// parents are created, reparented paired descendants are moved out, and all
+/// constant property updates land BEFORE doomed ancestors are dropped (so
+/// `nux-engine`'s `Scene::validate_stream` never flags rescued children with
+/// `BeingDropped`).
 #[derive(Default)]
 struct AdoptWrites {
     ends: Vec<Write>,
@@ -2006,14 +2008,14 @@ impl AdoptWrites {
             .len()
             .saturating_add(self.creates.len())
             .saturating_add(self.moves.len())
-            .saturating_add(self.drops.len())
-            .saturating_add(self.sets.len());
+            .saturating_add(self.sets.len())
+            .saturating_add(self.drops.len());
         let mut out = Vec::with_capacity(cap);
         out.extend(self.ends);
         out.extend(self.creates);
         out.extend(self.moves);
-        out.extend(self.drops);
         out.extend(self.sets);
+        out.extend(self.drops);
         out
     }
 }
@@ -2319,6 +2321,168 @@ fn object_has_removed_property(
     Ok(old_props.iter().any(|prop| !new_props.contains(prop)))
 }
 
+/// Schema type key for `LayoutComponent` (`NodeKind::Box`).
+const TYPE_LAYOUT_COMPONENT: u16 = 409;
+/// Schema type key for `BoxFilter` (at most one active per owner box).
+const TYPE_BOX_FILTER: u16 = 61006;
+
+/// Whether `kind` can be independently dropped by `Scene::validate_stream`
+/// (layout boxes and attachable record/shader/filter nodes).
+fn is_droppable_sub_object_kind(kind: u16) -> bool {
+    matches!(
+        kind,
+        TYPE_LAYOUT_COMPONENT
+            | TYPE_BOX_FILTER
+            | 62001 // LiveStep
+            | 62002 // LiveStepUnit
+            | 62003 // LiveFlight
+            | 63001 // ShaderEffect
+            | 63002 // ShaderPaint
+    )
+}
+
+/// Whether `kind` can be created directly under an already-existing (retained)
+/// parent in `Scene::validate_stream` without triggering `ParentNotNew`.
+fn is_creatable_under_retained_kind(kind: u16) -> bool {
+    matches!(
+        kind,
+        TYPE_LAYOUT_COMPONENT
+            | 524   // ElasticScrollPhysics
+            | 525   // ClampedScrollPhysics
+            | 647   // ScriptedTransition
+            | 972   // ScriptedInterpolator
+            | 60005 // PropertyTransition
+            | TYPE_BOX_FILTER
+            | 62001 // LiveStep
+            | 62002 // LiveStepUnit
+            | 62003 // LiveFlight
+            | 63001 // ShaderEffect
+            | 63002 // ShaderPaint
+    )
+}
+
+/// Check whether `(old_el, new_el)` can be paired in-place without emitting any
+/// `Scene::validate_stream`-illegal sub-object `Create` (`ParentNotNew` / duplicate
+/// `BoxFilter`) or `Drop` (`DropNotLayoutBox` / `DropInsideDrop`).
+///
+/// When in-place pairing is valid, returns `Ok(Some((new_to_old_pos, old_matched)))`.
+/// Otherwise returns `Ok(None)` so the caller falls back cleanly to recreating the
+/// owning layout box, rescuing paired child elements via `MoveId`, and dropping
+/// the old layout box.
+type InPlaceSubObjectMatch = (BTreeMap<u32, u32>, BTreeSet<u32>);
+
+#[allow(clippy::too_many_arguments)]
+fn match_element_in_place(
+    old_plan: &Plan,
+    old_el: ElementId,
+    old_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    old_placing_arms: &[ArmId],
+    old_bound_all: &BTreeSet<(ElementId, u32, u16)>,
+    new_plan: &Plan,
+    new_el: ElementId,
+    new_placing_arms: &[ArmId],
+    new_bound_all: &BTreeSet<(ElementId, u32, u16)>,
+    old_parent_dropped: bool,
+) -> Result<Option<InPlaceSubObjectMatch>, AdoptRefused> {
+    let old_t = old_plan.tables();
+    let new_t = new_plan.tables();
+    let Some(old_objs) = old_t.element_objects_of(old_el) else {
+        return Ok(None);
+    };
+    let Some(new_objs) = new_t.element_objects_of(new_el) else {
+        return Ok(None);
+    };
+    let (Some(old_root), Some(new_root)) = (old_objs.first(), new_objs.first()) else {
+        return Ok(None);
+    };
+    if old_root.kind != new_root.kind || !old_elem_ids.contains_key(&old_el) {
+        return Ok(None);
+    }
+    if object_has_removed_property(
+        old_plan,
+        old_el,
+        0,
+        old_placing_arms,
+        old_bound_all,
+        new_plan,
+        new_el,
+        0,
+        new_placing_arms,
+        new_bound_all,
+    )? {
+        return Ok(None);
+    }
+
+    let (mut new_to_old_pos, mut old_matched) = match_element_sub_objects(old_objs, new_objs);
+    for (new_pos, new_obj) in (0u32..).zip(new_objs).skip(1) {
+        let Some(&old_pos) = new_to_old_pos.get(&new_pos) else {
+            continue;
+        };
+        let parent_unmatched = new_obj
+            .parent
+            .is_some_and(|p| p > 0 && !new_to_old_pos.contains_key(&p));
+        let prop_removed = object_has_removed_property(
+            old_plan,
+            old_el,
+            old_pos,
+            old_placing_arms,
+            old_bound_all,
+            new_plan,
+            new_el,
+            new_pos,
+            new_placing_arms,
+            new_bound_all,
+        )?;
+        if parent_unmatched || prop_removed {
+            new_to_old_pos.remove(&new_pos);
+            old_matched.remove(&old_pos);
+        }
+    }
+
+    // Verify every unmatched parented old sub-object is independently droppable
+    // (and does not trigger `DropInsideDrop` when this element's old ancestor
+    // is being dropped in the same batch).
+    let mut dropped_sub: BTreeSet<u32> = BTreeSet::new();
+    for (old_pos, old_obj) in (0u32..).zip(old_objs).skip(1) {
+        if old_matched.contains(&old_pos) {
+            continue;
+        }
+        dropped_sub.insert(old_pos);
+        if old_obj.parent.is_some_and(|p| !dropped_sub.contains(&p))
+            && (old_parent_dropped || !is_droppable_sub_object_kind(old_obj.kind))
+        {
+            return Ok(None);
+        }
+    }
+
+    // Verify every newly created parented sub-object attached directly to a
+    // retained parent sub-object is allowed under `!parent_is_new` in
+    // `Scene::validate_stream` (and never creates a duplicate `BoxFilter`).
+    for (new_pos, new_obj) in (0u32..).zip(new_objs).skip(1) {
+        if new_to_old_pos.contains_key(&new_pos) {
+            continue;
+        }
+        let Some(np) = new_obj.parent else {
+            continue;
+        };
+        if let Some(&mapped_old_parent) = new_to_old_pos.get(&np) {
+            if !is_creatable_under_retained_kind(new_obj.kind) {
+                return Ok(None);
+            }
+            if new_obj.kind == TYPE_BOX_FILTER
+                && old_objs
+                    .iter()
+                    .skip(1)
+                    .any(|o| o.parent == Some(mapped_old_parent) && o.kind == TYPE_BOX_FILTER)
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    Ok(Some((new_to_old_pos, old_matched)))
+}
+
 /// Reconcile one content slice (`old_elements` vs `new_elements`) within a
 /// live component instance, keeping engine IDs for paired elements, staging
 /// `Create` / `Drop` / `SetId` writes, and recording the assigned live engine
@@ -2338,6 +2502,7 @@ fn reconcile_content_elements(
     new_comp: ComponentId,
     new_elements: &[ElementId],
     new_placing_arms: &[ArmId],
+    outer_holder_dropped: bool,
     new_holder_ref: &dyn Fn(ObjectId, &BTreeMap<ElementId, Vec<u64>>) -> Option<ObjectRef>,
     pairs: &PairIndex,
     engine_path: &[Step],
@@ -2360,43 +2525,42 @@ fn reconcile_content_elements(
     let old_bound_all = bound_properties_in_component_with(old_plan, old_comp, old_placing_arms, true);
     let new_bound_all = bound_properties_in_component_with(new_plan, new_comp, new_placing_arms, true);
 
-    // Determine effective element pairings within this live content group
-    // (requiring matching root object `kind` AND no removed constant/bound
-    // property on the root object; elements whose root property was removed
-    // fall back cleanly to Create + MoveId-rescue children + Drop).
+    // Determine effective element pairings within this live content group.
+    // Elements whose root or non-droppable/non-attachable sub-object cannot be
+    // updated in place fall back cleanly to Create + MoveId-rescue children + Drop.
     let mut paired_old_to_new: BTreeMap<ElementId, ElementId> = BTreeMap::new();
     let mut paired_new_to_old: BTreeMap<ElementId, ElementId> = BTreeMap::new();
+    let mut prematched_subs: BTreeMap<ElementId, (BTreeMap<u32, u32>, BTreeSet<u32>)> = BTreeMap::new();
     for &old_el in old_elements {
+        let old_parent_dropped = match old_t.elements.get(old_el.index()).map(|r| r.at) {
+            Some(ElementAt::Under { element, .. }) => !paired_old_to_new.contains_key(&element),
+            Some(ElementAt::Instance { .. } | ElementAt::Arm(_)) => outer_holder_dropped,
+            None => false,
+        };
         if let Some(&new_el) = pairs.old_to_new.get(&old_el)
             && new_set.contains(&new_el)
+            && let Some(sub_match) = match_element_in_place(
+                old_plan,
+                old_el,
+                old_elem_ids,
+                old_placing_arms,
+                &old_bound_all,
+                new_plan,
+                new_el,
+                new_placing_arms,
+                &new_bound_all,
+                old_parent_dropped,
+            )?
         {
-            let old_kind = old_t.element_objects_of(old_el).and_then(|o| o.first()).map(|o| o.kind);
-            let new_kind = new_t.element_objects_of(new_el).and_then(|o| o.first()).map(|o| o.kind);
-            if old_kind.is_some()
-                && old_kind == new_kind
-                && old_elem_ids.contains_key(&old_el)
-                && !object_has_removed_property(
-                    old_plan,
-                    old_el,
-                    0,
-                    old_placing_arms,
-                    &old_bound_all,
-                    new_plan,
-                    new_el,
-                    0,
-                    new_placing_arms,
-                    &new_bound_all,
-                )?
-            {
-                paired_old_to_new.insert(old_el, new_el);
-                paired_new_to_old.insert(new_el, old_el);
-                kept_old_out.insert(old_el);
-            }
+            paired_old_to_new.insert(old_el, new_el);
+            paired_new_to_old.insert(new_el, old_el);
+            prematched_subs.insert(new_el, sub_match);
+            kept_old_out.insert(old_el);
         }
     }
 
-    // 1. Collect dropped old elements (skipping elements whose ancestor is also dropped).
-    // Note: staged into `drops` and emitted AFTER `creates` and `moves`.
+    // 1. Collect dropped old elements (skipping elements whose ancestor in this
+    // group OR owning holder in another content group is already dropped).
     let mut dropped_old: BTreeSet<ElementId> = BTreeSet::new();
     let mut drops: Vec<Write> = Vec::new();
     for &old_el in old_elements {
@@ -2406,7 +2570,8 @@ fn reconcile_content_elements(
         dropped_old.insert(old_el);
         let ancestor_dropped = match old_t.elements.get(old_el.index()).map(|r| r.at) {
             Some(ElementAt::Under { element, .. }) => dropped_old.contains(&element),
-            _ => false,
+            Some(ElementAt::Instance { .. } | ElementAt::Arm(_)) => outer_holder_dropped,
+            None => false,
         };
         if !ancestor_dropped
             && let Some(root_id) = old_elem_ids.get(&old_el).and_then(|ids| ids.first()).copied()
@@ -2439,37 +2604,12 @@ fn reconcile_content_elements(
             let old_ids = old_elem_ids
                 .get(&old_el)
                 .ok_or_else(|| AdoptRefused::MachineRejected("missing old live element IDs".to_owned()))?;
-            let (mut new_to_old_pos, mut old_matched) = match_element_sub_objects(old_objs, new_objs);
+            let (new_to_old_pos, old_matched) = prematched_subs
+                .remove(&new_el)
+                .unwrap_or_else(|| match_element_sub_objects(old_objs, new_objs));
 
-            // Reject sub-object matches whose parent sub-object was rejected or
-            // that had any constant/bound property removed so stale properties
-            // never linger on kept sub-objects.
-            for (new_pos, new_obj) in (0u32..).zip(new_objs).skip(1) {
-                let Some(&old_pos) = new_to_old_pos.get(&new_pos) else {
-                    continue;
-                };
-                let parent_unmatched = new_obj
-                    .parent
-                    .is_some_and(|p| p > 0 && !new_to_old_pos.contains_key(&p));
-                let prop_removed = object_has_removed_property(
-                    old_plan,
-                    old_el,
-                    old_pos,
-                    old_placing_arms,
-                    &old_bound_all,
-                    new_plan,
-                    new_el,
-                    new_pos,
-                    new_placing_arms,
-                    &new_bound_all,
-                )?;
-                if parent_unmatched || prop_removed {
-                    new_to_old_pos.remove(&new_pos);
-                    old_matched.remove(&old_pos);
-                }
-            }
-
-            // Drop unmatched old sub-objects (skipping descendants of dropped sub-objects).
+            // Drop unmatched old sub-objects (guaranteed independently droppable
+            // by `match_element_in_place`; skip descendants of dropped sub-objects).
             let mut dropped_sub: BTreeSet<u32> = BTreeSet::new();
             for (old_pos, old_obj) in (0u32..).zip(old_objs).skip(1) {
                 if old_matched.contains(&old_pos) {
@@ -2716,7 +2856,7 @@ fn reconcile_content_elements(
     }
 
     // Stage into `AdoptWrites` so `AdoptWrites::finish` emits:
-    // End -> Create -> MoveId -> Drop -> SetId.
+    // End -> Create -> MoveId -> SetId -> Drop.
     writes_out.creates.extend(creates);
     writes_out.drops.extend(drops);
     writes_out.sets.extend(sets);
@@ -2828,270 +2968,12 @@ impl<'a> TreeOrderCtx<'a> {
         }
     }
 
-    fn walk_holder(
-        &self,
-        node: Option<u32>,
-        holder: ObjectId,
-        ep: &[Step],
-        parent_key: ParentKey,
-        out: &mut TreeChildOrder,
-        depth: usize,
-    ) {
-        if depth > MAX_TYPE_DEPTH {
-            return;
-        }
-        let Some((comp, state, elem_ids)) = self.node_info(node) else {
-            return;
-        };
-        let t = self.plan.tables();
-        let Some(comp_row) = t.components.get(comp.index()) else {
-            return;
-        };
-
-        let static_children: &[ElementId] = self
-            .plan
-            .made_object(comp, holder)
-            .and_then(|(h_el, h_pos)| self.under_children.get(&(node, h_el, h_pos)))
-            .map_or(&[], Vec::as_slice);
-
-        // Collect all seated items attached to `holder` in `node`, grouped by
-        // `seat.after` and sorted stably by `seat.order`.
-        let mut seated_by_after: BTreeMap<Option<ObjectId>, Vec<(u32, SeatedOrderItem)>> = BTreeMap::new();
-        for &el in self.plan.instance_content(comp) {
-            if elem_ids.contains_key(&el)
-                && let Some(ElementAt::Instance { holder: h, seat }) = t.elements.get(el.index()).map(|r| r.at)
-                && h == holder
-            {
-                seated_by_after
-                    .entry(seat.after)
-                    .or_default()
-                    .push((seat.order, SeatedOrderItem::Element(el)));
-            }
-        }
-        if let Some(regions) = t.regions_of(comp) {
-            for (k, region) in regions.iter().enumerate() {
-                if region.object != holder {
-                    continue;
-                }
-                let Some(seat) = region.seat else { continue };
-                let Ok(k_u32) = u32::try_from(k) else { continue };
-                let region_id = RegionId(comp_row.regions.start.saturating_add(k_u32));
-                if region.kind == RegionKind::For {
-                    if region
-                        .arms
-                        .nth(0)
-                        .and_then(|a| t.arms.get(a.index()))
-                        .is_some_and(|r| r.is_placed())
-                        && let Some(rows) = self.region_children.get(&(node, region_id))
-                    {
-                        for &row_idx in rows {
-                            seated_by_after
-                                .entry(seat.after)
-                                .or_default()
-                                .push((seat.order, SeatedOrderItem::PlacedNode(row_idx)));
-                        }
-                    }
-                    continue;
-                }
-                let Some(arm_pos) = state.showing.get(k).copied().flatten() else {
-                    continue;
-                };
-                if region.kind == RegionKind::Children {
-                    if let Some(children) = self.region_children.get(&(node, region_id)) {
-                        for &child_idx in children {
-                            if self
-                                .nested
-                                .get(child_idx as usize)
-                                .is_some_and(|n| n.step.key == Key::Arm(arm_pos))
-                            {
-                                seated_by_after
-                                    .entry(seat.after)
-                                    .or_default()
-                                    .push((seat.order, SeatedOrderItem::PlacedNode(child_idx)));
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let Some(arm_id) = region.arms.nth(arm_pos) else { continue };
-                let Some(arm_row) = t.arms.get(arm_id.index()) else { continue };
-                if arm_row.is_created_object() {
-                    seated_by_after
-                        .entry(seat.after)
-                        .or_default()
-                        .push((seat.order, SeatedOrderItem::InlineArm(arm_id)));
-                } else if arm_row.is_placed()
-                    && let Some(children) = self.region_children.get(&(node, region_id))
-                {
-                    for &child_idx in children {
-                        if self
-                            .nested
-                            .get(child_idx as usize)
-                            .is_some_and(|n| n.step.key == Key::Arm(arm_pos))
-                        {
-                            seated_by_after
-                                .entry(seat.after)
-                                .or_default()
-                                .push((seat.order, SeatedOrderItem::PlacedNode(child_idx)));
-                        }
-                    }
-                }
-            }
-        }
-        for items in seated_by_after.values_mut() {
-            items.sort_by_key(|(order, _)| *order);
-        }
-
-        let ep_key = step_path_key(ep);
-        let mut emitted_elements: Vec<ElementId> = Vec::new();
-        let record_elem = |el: ElementId,
-                           elem_ids: &BTreeMap<ElementId, Vec<u64>>,
-                           out: &mut TreeChildOrder,
-                           emitted: &mut Vec<ElementId>| {
-            let Some(&root_id) = elem_ids.get(&el).and_then(|ids| ids.first()) else {
-                return;
-            };
-            let key = (ep_key.clone(), parent_key);
-            if !out.children.contains_key(&key) {
-                out.parent_keys.push((ep_key.clone(), ep.to_vec(), parent_key));
-            }
-            out.children.entry(key).or_default().push(root_id);
-            out.parent_of.insert((ep_key.clone(), root_id), parent_key);
-            emitted.push(el);
-        };
-
-        let emit_seated = |items: &[(u32, SeatedOrderItem)],
-                           out: &mut TreeChildOrder,
-                           emitted: &mut Vec<ElementId>| {
-            for (_, item) in items {
-                match *item {
-                    SeatedOrderItem::Element(el) => record_elem(el, elem_ids, out, emitted),
-                    SeatedOrderItem::InlineArm(arm_id) => {
-                        for &arm_el in self.plan.arm_content(arm_id) {
-                            if matches!(t.elements.get(arm_el.index()).map(|r| r.at), Some(ElementAt::Arm(_))) {
-                                record_elem(arm_el, elem_ids, out, emitted);
-                            }
-                        }
-                    }
-                    SeatedOrderItem::PlacedNode(child_idx) => {
-                        self.walk_holder(
-                            Some(child_idx),
-                            ObjectId(0),
-                            ep,
-                            parent_key,
-                            out,
-                            depth.saturating_add(1),
-                        );
-                    }
-                }
-            }
-        };
-
-        if let Some(items) = seated_by_after.remove(&None) {
-            emit_seated(&items, out, &mut emitted_elements);
-        }
-        for &u in static_children {
-            record_elem(u, elem_ids, out, &mut emitted_elements);
-            if let Some(u_obj) = t.element_objects_of(u).and_then(|objs| objs.first()).and_then(|o| o.object)
-                && let Some(items) = seated_by_after.remove(&Some(u_obj))
-            {
-                emit_seated(&items, out, &mut emitted_elements);
-            }
-        }
-        for items in seated_by_after.values() {
-            emit_seated(items, out, &mut emitted_elements);
-        }
-
-        // Descend into every emitted element's sub-objects (strictly parent-before-child).
-        for el in emitted_elements {
-            let Some(objs) = t.element_objects_of(el) else { continue };
-            let Some(ids) = elem_ids.get(&el) else { continue };
-            for (pos, obj) in (0u32..).zip(objs) {
-                let Some(&obj_id) = ids.get(pos as usize) else { continue };
-                if let Some(el_obj) = obj.object {
-                    self.walk_holder(
-                        node,
-                        el_obj,
-                        ep,
-                        ParentKey::Id(obj_id),
-                        out,
-                        depth.saturating_add(1),
-                    );
-                } else if let Some(under) = self.under_children.get(&(node, el, pos)) {
-                    let sub_key = (ep_key.clone(), ParentKey::Id(obj_id));
-                    let mut sub_emitted = Vec::new();
-                    for &child_el in under {
-                        if let Some(&root_id) = elem_ids.get(&child_el).and_then(|cids| cids.first()) {
-                            if !out.children.contains_key(&sub_key) {
-                                out.parent_keys.push((ep_key.clone(), ep.to_vec(), ParentKey::Id(obj_id)));
-                            }
-                            out.children.entry(sub_key.clone()).or_default().push(root_id);
-                            out.parent_of.insert((ep_key.clone(), root_id), ParentKey::Id(obj_id));
-                            sub_emitted.push(child_el);
-                        }
-                    }
-                    for child_el in sub_emitted {
-                        self.walk_element_sub_objects(node, child_el, ep, out, depth.saturating_add(1));
-                    }
-                }
-            }
-        }
-    }
-
-    fn walk_element_sub_objects(
-        &self,
-        node: Option<u32>,
-        el: ElementId,
-        ep: &[Step],
-        out: &mut TreeChildOrder,
-        depth: usize,
-    ) {
-        if depth > MAX_TYPE_DEPTH {
-            return;
-        }
-        let Some((_, _, elem_ids)) = self.node_info(node) else {
-            return;
-        };
-        let t = self.plan.tables();
-        let Some(objs) = t.element_objects_of(el) else { return };
-        let Some(ids) = elem_ids.get(&el) else { return };
-        let ep_key = step_path_key(ep);
-        for (pos, obj) in (0u32..).zip(objs) {
-            let Some(&obj_id) = ids.get(pos as usize) else { continue };
-            if let Some(el_obj) = obj.object {
-                self.walk_holder(
-                    node,
-                    el_obj,
-                    ep,
-                    ParentKey::Id(obj_id),
-                    out,
-                    depth.saturating_add(1),
-                );
-            } else if let Some(under) = self.under_children.get(&(node, el, pos)) {
-                let sub_key = (ep_key.clone(), ParentKey::Id(obj_id));
-                let mut sub_emitted = Vec::new();
-                for &child_el in under {
-                    if let Some(&root_id) = elem_ids.get(&child_el).and_then(|cids| cids.first()) {
-                        if !out.children.contains_key(&sub_key) {
-                            out.parent_keys.push((ep_key.clone(), ep.to_vec(), ParentKey::Id(obj_id)));
-                        }
-                        out.children.entry(sub_key.clone()).or_default().push(root_id);
-                        out.parent_of.insert((ep_key.clone(), root_id), ParentKey::Id(obj_id));
-                        sub_emitted.push(child_el);
-                    }
-                }
-                for child_el in sub_emitted {
-                    self.walk_element_sub_objects(node, child_el, ep, out, depth.saturating_add(1));
-                }
-            }
-        }
-    }
-
     fn walk_artboard_node(&self, node: Option<u32>, ep: &[Step], out: &mut TreeChildOrder) {
         let Some((comp, _, _)) = self.node_info(node) else {
             return;
         };
         let t = self.plan.tables();
+        let ep_key = step_path_key(ep);
         let mut holders: BTreeSet<ObjectId> = BTreeSet::new();
         holders.insert(ObjectId(0));
         for &el in self.plan.instance_content(comp) {
@@ -3108,10 +2990,419 @@ impl<'a> TreeOrderCtx<'a> {
                 }
             }
         }
+
+        enum OrderTask {
+            Holder {
+                node: Option<u32>,
+                holder: ObjectId,
+                parent_key: ParentKey,
+            },
+            ElementSubObjects {
+                node: Option<u32>,
+                el: ElementId,
+            },
+        }
+        enum InlineStep {
+            Holder { node: Option<u32>, holder: ObjectId },
+            Element { node: Option<u32>, el: ElementId },
+            InlineArm { node: Option<u32>, arm_id: ArmId },
+        }
+
+        let mut queue: VecDeque<OrderTask> = VecDeque::new();
+        let mut visited_holders: BTreeSet<(Option<u32>, ObjectId, ParentKey)> = BTreeSet::new();
         for holder in holders {
-            self.walk_holder(node, holder, ep, ParentKey::File(holder.0), out, 0);
+            queue.push_back(OrderTask::Holder {
+                node,
+                holder,
+                parent_key: ParentKey::File(holder.0),
+            });
+        }
+
+        while let Some(task) = queue.pop_front() {
+            match task {
+                OrderTask::Holder {
+                    node: root_node,
+                    holder: root_holder,
+                    parent_key,
+                } => {
+                    if !visited_holders.insert((root_node, root_holder, parent_key)) {
+                        continue;
+                    }
+                    let mut inline_stack: Vec<InlineStep> = vec![InlineStep::Holder {
+                        node: root_node,
+                        holder: root_holder,
+                    }];
+                    let mut emitted_elements: Vec<(Option<u32>, ElementId)> = Vec::new();
+                    let mut visited_inline: BTreeSet<(Option<u32>, ObjectId)> = BTreeSet::new();
+
+                    while let Some(step) = inline_stack.pop() {
+                        match step {
+                            InlineStep::Element { node: n, el } => {
+                                let Some((_, _, elem_ids)) = self.node_info(n) else {
+                                    continue;
+                                };
+                                let Some(&root_id) = elem_ids.get(&el).and_then(|ids| ids.first()) else {
+                                    continue;
+                                };
+                                let key = (ep_key.clone(), parent_key);
+                                if !out.children.contains_key(&key) {
+                                    out.parent_keys.push((ep_key.clone(), ep.to_vec(), parent_key));
+                                }
+                                out.children.entry(key).or_default().push(root_id);
+                                out.parent_of.insert((ep_key.clone(), root_id), parent_key);
+                                emitted_elements.push((n, el));
+                            }
+                            InlineStep::InlineArm { node: n, arm_id } => {
+                                let Some((_, _, elem_ids)) = self.node_info(n) else {
+                                    continue;
+                                };
+                                for &arm_el in self.plan.arm_content(arm_id) {
+                                    if matches!(t.elements.get(arm_el.index()).map(|r| r.at), Some(ElementAt::Arm(_)))
+                                        && let Some(&root_id) = elem_ids.get(&arm_el).and_then(|ids| ids.first())
+                                    {
+                                        let key = (ep_key.clone(), parent_key);
+                                        if !out.children.contains_key(&key) {
+                                            out.parent_keys.push((ep_key.clone(), ep.to_vec(), parent_key));
+                                        }
+                                        out.children.entry(key).or_default().push(root_id);
+                                        out.parent_of.insert((ep_key.clone(), root_id), parent_key);
+                                        emitted_elements.push((n, arm_el));
+                                    }
+                                }
+                            }
+                            InlineStep::Holder { node: n, holder: h } => {
+                                if !visited_inline.insert((n, h)) {
+                                    continue;
+                                }
+                                let Some((c, st, elem_ids)) = self.node_info(n) else {
+                                    continue;
+                                };
+                                let Some(comp_row) = t.components.get(c.index()) else {
+                                    continue;
+                                };
+                                let static_children: &[ElementId] = self
+                                    .plan
+                                    .made_object(c, h)
+                                    .and_then(|(h_el, h_pos)| self.under_children.get(&(n, h_el, h_pos)))
+                                    .map_or(&[], Vec::as_slice);
+
+                                let mut seated_by_after: BTreeMap<Option<ObjectId>, Vec<(u32, SeatedOrderItem)>> =
+                                    BTreeMap::new();
+                                for &el in self.plan.instance_content(c) {
+                                    if elem_ids.contains_key(&el)
+                                        && let Some(ElementAt::Instance { holder: eh, seat }) =
+                                            t.elements.get(el.index()).map(|r| r.at)
+                                        && eh == h
+                                    {
+                                        seated_by_after
+                                            .entry(seat.after)
+                                            .or_default()
+                                            .push((seat.order, SeatedOrderItem::Element(el)));
+                                    }
+                                }
+                                if let Some(regions) = t.regions_of(c) {
+                                    for (k, region) in regions.iter().enumerate() {
+                                        if region.object != h {
+                                            continue;
+                                        }
+                                        let Some(seat) = region.seat else { continue };
+                                        let Ok(k_u32) = u32::try_from(k) else { continue };
+                                        let region_id = RegionId(comp_row.regions.start.saturating_add(k_u32));
+                                        if region.kind == RegionKind::For {
+                                            if region
+                                                .arms
+                                                .nth(0)
+                                                .and_then(|a| t.arms.get(a.index()))
+                                                .is_some_and(|r| r.is_placed())
+                                                && let Some(rows) = self.region_children.get(&(n, region_id))
+                                            {
+                                                for &row_idx in rows {
+                                                    seated_by_after
+                                                        .entry(seat.after)
+                                                        .or_default()
+                                                        .push((seat.order, SeatedOrderItem::PlacedNode(row_idx)));
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        let Some(arm_pos) = st.showing.get(k).copied().flatten() else {
+                                            continue;
+                                        };
+                                        if region.kind == RegionKind::Children {
+                                            if let Some(children) = self.region_children.get(&(n, region_id)) {
+                                                for &child_idx in children {
+                                                    if self
+                                                        .nested
+                                                        .get(child_idx as usize)
+                                                        .is_some_and(|cn| cn.step.key == Key::Arm(arm_pos))
+                                                    {
+                                                        seated_by_after
+                                                            .entry(seat.after)
+                                                            .or_default()
+                                                            .push((seat.order, SeatedOrderItem::PlacedNode(child_idx)));
+                                                    }
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        let Some(arm_id) = region.arms.nth(arm_pos) else { continue };
+                                        let Some(arm_row) = t.arms.get(arm_id.index()) else { continue };
+                                        if arm_row.is_created_object() {
+                                            seated_by_after
+                                                .entry(seat.after)
+                                                .or_default()
+                                                .push((seat.order, SeatedOrderItem::InlineArm(arm_id)));
+                                        } else if arm_row.is_placed()
+                                            && let Some(children) = self.region_children.get(&(n, region_id))
+                                        {
+                                            for &child_idx in children {
+                                                if self
+                                                    .nested
+                                                    .get(child_idx as usize)
+                                                    .is_some_and(|cn| cn.step.key == Key::Arm(arm_pos))
+                                                {
+                                                    seated_by_after
+                                                        .entry(seat.after)
+                                                        .or_default()
+                                                        .push((seat.order, SeatedOrderItem::PlacedNode(child_idx)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                for items in seated_by_after.values_mut() {
+                                    items.sort_by_key(|(order, _)| *order);
+                                }
+
+                                // Build ordered sequence of inline steps left-to-right, then push
+                                // in reverse onto the LIFO stack so they pop in exact left-to-right order.
+                                let mut ordered: Vec<InlineStep> = Vec::new();
+                                let push_seated = |items: &[(u32, SeatedOrderItem)], ordered: &mut Vec<InlineStep>| {
+                                    for (_, item) in items {
+                                        match *item {
+                                            SeatedOrderItem::Element(el) => {
+                                                ordered.push(InlineStep::Element { node: n, el });
+                                            }
+                                            SeatedOrderItem::InlineArm(arm_id) => {
+                                                ordered.push(InlineStep::InlineArm { node: n, arm_id });
+                                            }
+                                            SeatedOrderItem::PlacedNode(child_idx) => {
+                                                ordered.push(InlineStep::Holder {
+                                                    node: Some(child_idx),
+                                                    holder: ObjectId(0),
+                                                });
+                                            }
+                                        }
+                                    }
+                                };
+                                if let Some(items) = seated_by_after.remove(&None) {
+                                    push_seated(&items, &mut ordered);
+                                }
+                                for &u in static_children {
+                                    ordered.push(InlineStep::Element { node: n, el: u });
+                                    if let Some(u_obj) =
+                                        t.element_objects_of(u).and_then(|objs| objs.first()).and_then(|o| o.object)
+                                        && let Some(items) = seated_by_after.remove(&Some(u_obj))
+                                    {
+                                        push_seated(&items, &mut ordered);
+                                    }
+                                }
+                                for items in seated_by_after.values() {
+                                    push_seated(items, &mut ordered);
+                                }
+                                for s in ordered.into_iter().rev() {
+                                    inline_stack.push(s);
+                                }
+                            }
+                        }
+                    }
+
+                    // Enqueue every emitted element's sub-objects in strict parent-before-child BFS order.
+                    for (child_node, child_el) in emitted_elements {
+                        queue.push_back(OrderTask::ElementSubObjects {
+                            node: child_node,
+                            el: child_el,
+                        });
+                    }
+                }
+                OrderTask::ElementSubObjects { node: n, el } => {
+                    let Some((_, _, elem_ids)) = self.node_info(n) else {
+                        continue;
+                    };
+                    let Some(objs) = t.element_objects_of(el) else { continue };
+                    let Some(ids) = elem_ids.get(&el) else { continue };
+                    for (pos, obj) in (0u32..).zip(objs) {
+                        let Some(&obj_id) = ids.get(pos as usize) else { continue };
+                        if let Some(el_obj) = obj.object {
+                            queue.push_back(OrderTask::Holder {
+                                node: n,
+                                holder: el_obj,
+                                parent_key: ParentKey::Id(obj_id),
+                            });
+                        } else if let Some(under) = self.under_children.get(&(n, el, pos)) {
+                            let sub_key = (ep_key.clone(), ParentKey::Id(obj_id));
+                            for &child_el in under {
+                                if let Some(&root_id) = elem_ids.get(&child_el).and_then(|cids| cids.first()) {
+                                    if !out.children.contains_key(&sub_key) {
+                                        out.parent_keys.push((ep_key.clone(), ep.to_vec(), ParentKey::Id(obj_id)));
+                                    }
+                                    out.children.entry(sub_key.clone()).or_default().push(root_id);
+                                    out.parent_of.insert((ep_key.clone(), root_id), ParentKey::Id(obj_id));
+                                    queue.push_back(OrderTask::ElementSubObjects { node: n, el: child_el });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+/// Remove duplicate `Write::Drop`s and any `Write::Drop` whose pre-batch
+/// ancestor in `old_order` is already being dropped in the same batch (so
+/// cross-group drops can never trigger `DropInsideDrop` or `DropTwice`).
+fn prune_redundant_drops(old_order: &TreeChildOrder, drops: &mut Vec<Write>) {
+    let mut dropped_roots: BTreeSet<(StepPathKey, u64)> = BTreeSet::new();
+    for w in drops.iter() {
+        if let Write::Drop { at, id, exit: None } = w {
+            dropped_roots.insert((step_path_key(at), *id));
+        }
+    }
+    let mut seen: BTreeSet<(StepPathKey, u64)> = BTreeSet::new();
+    drops.retain(|w| {
+        let Write::Drop { at, id, .. } = w else {
+            return true;
+        };
+        let ep_key = step_path_key(at);
+        if !seen.insert((ep_key.clone(), *id)) {
+            return false;
+        }
+        let mut cur = *id;
+        let mut visited: BTreeSet<u64> = BTreeSet::new();
+        while visited.insert(cur) {
+            let Some(&parent_key) = old_order.parent_of.get(&(ep_key.clone(), cur)) else {
+                break;
+            };
+            let ParentKey::Id(pid) = parent_key else {
+                break;
+            };
+            if dropped_roots.contains(&(ep_key.clone(), pid)) {
+                return false;
+            }
+            cur = pid;
+        }
+        true
+    });
+}
+
+/// Build the live engine-space [`DropExit`] for dropping an old element that
+/// already has a live exit animation definition cached in `old_exit_defs`.
+fn drop_exit_for_old_element(
+    old_plan: &Plan,
+    old_el: ElementId,
+    old_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    old_exit_defs: &[(ExitAnimationId, u64)],
+    old_remap: &IdRemap,
+) -> Option<DropExit> {
+    let exit_id = old_plan.element_exit(old_el)?;
+    let m_def_id = old_exit_defs
+        .iter()
+        .find(|&&(id, _)| id == exit_id)
+        .map(|&(_, d)| d)?;
+    let def_id = old_remap.to_engine(m_def_id);
+    if def_id == 0 {
+        return None;
+    }
+    let targets_rows = old_plan.tables().exit_targets_of(exit_id)?;
+    let mut targets = Vec::with_capacity(targets_rows.len());
+    for row in targets_rows {
+        let target_id = old_elem_ids
+            .get(&row.element)
+            .and_then(|ids| ids.get(row.position as usize))
+            .copied()?;
+        targets.push(target_id);
+    }
+    Some(DropExit {
+        definition: def_id,
+        targets,
+    })
+}
+
+/// Whether reconciling a showing inline arm `(old_arm_els -> new_arm_els)` in
+/// Step 3 can preserve any live engine object or hosted child region; when
+/// `false`, Step 3 drops `old_arm_els` (unless its holder was already dropped)
+/// and leaves `showing[new_k] = None` so Step 4 creates `new_arm_els` only if
+/// the arm's condition still evaluates to true (preventing transient
+/// create-then-drop `DropNewObject` batches when a hidden arm is unpaired).
+#[allow(clippy::too_many_arguments)]
+fn inline_arm_has_live_continuity(
+    old_plan: &Plan,
+    old_comp: ComponentId,
+    old_state: &ComponentView,
+    old_arm_els: &[ElementId],
+    old_elem_ids: &BTreeMap<ElementId, Vec<u64>>,
+    old_placing_arms: &[ArmId],
+    new_plan: &Plan,
+    new_comp: ComponentId,
+    new_arm_els: &[ElementId],
+    new_placing_arms: &[ArmId],
+    region_map: &BTreeMap<usize, usize>,
+    pairs: &PairIndex,
+    outer_holder_dropped: bool,
+) -> Result<bool, AdoptRefused> {
+    let old_t = old_plan.tables();
+    let new_set: BTreeSet<ElementId> = new_arm_els.iter().copied().collect();
+    let old_bound_all = bound_properties_in_component_with(old_plan, old_comp, old_placing_arms, true);
+    let new_bound_all = bound_properties_in_component_with(new_plan, new_comp, new_placing_arms, true);
+
+    let mut paired_in_arm: BTreeSet<ElementId> = BTreeSet::new();
+    for &old_el in old_arm_els {
+        let old_parent_dropped = match old_t.elements.get(old_el.index()).map(|r| r.at) {
+            Some(ElementAt::Under { element, .. }) => !paired_in_arm.contains(&element),
+            Some(ElementAt::Instance { .. } | ElementAt::Arm(_)) => outer_holder_dropped,
+            None => false,
+        };
+        if let Some(&new_el) = pairs.old_to_new.get(&old_el)
+            && new_set.contains(&new_el)
+            && match_element_in_place(
+                old_plan,
+                old_el,
+                old_elem_ids,
+                old_placing_arms,
+                &old_bound_all,
+                new_plan,
+                new_el,
+                new_placing_arms,
+                &new_bound_all,
+                old_parent_dropped,
+            )?
+            .is_some()
+        {
+            paired_in_arm.insert(old_el);
+            return Ok(true);
+        }
+    }
+
+    // Also preserve continuity when a migrated sub-region (nested `if`/component)
+    // is hosted under one of `old_arm_els`.
+    let old_arm_set: BTreeSet<ElementId> = old_arm_els.iter().copied().collect();
+    if let Some(old_regions) = old_t.regions_of(old_comp) {
+        for (other_k, other_reg) in old_regions.iter().enumerate() {
+            if !region_map.contains_key(&other_k) {
+                continue;
+            }
+            let showing_other = old_state.showing.get(other_k).copied().flatten().is_some();
+            if showing_other
+                && let Some((holder_el, _)) = old_plan.made_object(old_comp, other_reg.object)
+                && old_arm_set.contains(&holder_el)
+            {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 fn collect_tree_child_orders(
@@ -3242,6 +3533,7 @@ fn reconcile_tree_sibling_order(
 
 /// Match old bindings to new bindings so unchanged bindings on paired elements
 /// preserve their `written` cache and emit zero redundant `SetId` writes.
+#[allow(clippy::too_many_arguments)]
 fn preserve_written_bindings(
     old_plan: &Plan,
     old_comp: ComponentId,
@@ -4432,6 +4724,7 @@ fn reconcile_component_tree(
             new_root_comp,
             new_root_ic,
             &[],
+            false,
             &new_root_holder_fn,
             pair_index,
             &[],
@@ -4499,7 +4792,42 @@ fn reconcile_component_tree(
                 .is_some_and(|r| r.is_created_object())
                 .then_some((new_k, new_arm_pos, new_arm_id))
         });
-        if let Some((new_k, new_arm_pos, new_arm_id)) = matched_new {
+        let holder_dropped = is_old_holder_dropped(
+            old_plan,
+            old_root_comp,
+            old_nested,
+            &old_node_comps,
+            None,
+            old_reg.object,
+            &kept_old_by_node,
+        );
+        let arm_hiding = matched_new.is_some_and(|(new_k, new_arm_pos, _)| {
+            region_target_arm(new_plan, new_root_comp, &root_slots, &root_props, new_k, env, place)
+                .is_some_and(|target| target != Some(new_arm_pos))
+        });
+        let should_reconcile_arm = if arm_hiding {
+            false
+        } else {
+            match matched_new {
+                Some((_, _, new_arm_id)) => inline_arm_has_live_continuity(
+                    old_plan,
+                    old_root_comp,
+                    old_root_state,
+                    old_arm_els,
+                    &old_root_elem_ids,
+                    &[],
+                    new_plan,
+                    new_root_comp,
+                    new_plan.arm_content(new_arm_id),
+                    &[],
+                    &root_region_map,
+                    pair_index,
+                    holder_dropped,
+                )?,
+                None => false,
+            }
+        };
+        if let Some((new_k, new_arm_pos, new_arm_id)) = matched_new.filter(|_| should_reconcile_arm) {
             if let Some(slot) = root_showing.get_mut(new_k) {
                 *slot = Some(new_arm_pos);
             }
@@ -4517,6 +4845,7 @@ fn reconcile_component_tree(
                 new_root_comp,
                 new_arm_els,
                 &[],
+                holder_dropped,
                 &new_root_holder_fn,
                 pair_index,
                 &[],
@@ -4547,26 +4876,35 @@ fn reconcile_component_tree(
                 shared_defs: arm_shared_defs,
             });
         } else {
-            // Unpaired showing arm: drop EVERY top-level `ElementAt::Arm(_)`
-            // root element if its holder element was actually kept.
-            let holder_dropped = is_old_holder_dropped(
-                old_plan,
-                old_root_comp,
-                old_nested,
-                &old_node_comps,
-                None,
-                old_reg.object,
-                &kept_old_by_node,
-            );
+            // Unpaired (or hiding) showing arm: drop EVERY top-level
+            // `ElementAt::Arm(_)` root element if its holder element was kept,
+            // playing any live cached exit animation when the arm is hiding,
+            // and let Step 4 mount the new arm only if it actually shows.
             if !holder_dropped {
+                let root_old_exits: &[(ExitAnimationId, u64)] = if is_empty_surface {
+                    &page_old_defs.exit_defs
+                } else {
+                    &old_root_state.exit_defs
+                };
                 for &arm_el in old_arm_els {
                     if matches!(old_t.elements.get(arm_el.index()).map(|r| r.at), Some(ElementAt::Arm(_)))
                         && let Some(root_id) = old_root_elem_ids.get(&arm_el).and_then(|ids| ids.first()).copied()
                     {
+                        let exit = if arm_hiding {
+                            drop_exit_for_old_element(
+                                old_plan,
+                                arm_el,
+                                &old_root_elem_ids,
+                                root_old_exits,
+                                old_remap,
+                            )
+                        } else {
+                            None
+                        };
                         inst_writes.drops.push(Write::Drop {
                             at: Vec::new(),
                             id: root_id,
-                            exit: None,
+                            exit,
                         });
                     }
                 }
@@ -4835,24 +5173,6 @@ fn reconcile_component_tree(
             None
         };
 
-        // Migrate nested component's own slots and props.
-        let (child_slots, child_props) = match slot_policy {
-            SlotAdoptionPolicy::PreserveLive => migrate_component_slots_and_props(
-                old_plan,
-                old_comp,
-                &old_node.state,
-                new_plan,
-                new_comp,
-                &[],
-                env.clone(),
-                place,
-            )?,
-            SlotAdoptionPolicy::ReevaluateAtRest { .. } => {
-                component_initial_slots_and_props(new_plan, new_comp, &[], &[], env.clone(), place)
-                    .map_err(|_| AdoptRefused::MachineRejected(format!("failed to initialize nested `{old_comp_name}`")))?
-            }
-        };
-
         let new_nested_idx = u32::try_from(new_nested.len())
             .map_err(|_| AdoptRefused::MachineRejected("nested index overflow".to_owned()))?;
         let child_region_map = match_regions(old_plan, old_comp, new_plan, new_comp, pair_index);
@@ -4864,6 +5184,69 @@ fn reconcile_component_tree(
         };
         let is_mounted = parent_mounted
             && (was_showing_arm || (!is_empty_surface && old_node.state.made_with.is_some()));
+
+        // Resolve updated placement props from the migrated parent chain in
+        // `new_plan` so newly added child own slots initialize from the new
+        // placement props under `PreserveLive` (and `ReevaluateAtRest`).
+        let child_prop_overrides: Vec<(u32, Value)> = {
+            let mut probe_nested = new_nested.clone();
+            probe_nested.push(Nested {
+                parent: new_parent,
+                step: new_step.clone(),
+                state: ComponentView {
+                    slots: Vec::new(),
+                    props: Vec::new(),
+                    item: new_item.clone(),
+                    written: Vec::new(),
+                    inputs: Vec::new(),
+                    showing: Vec::new(),
+                    made: Vec::new(),
+                    made_with: None,
+                    exit_defs: Vec::new(),
+                    follow_defs: Vec::new(),
+                    shared_defs: Vec::new(),
+                    follow_motions: Vec::new(),
+                    motion_defs: Vec::new(),
+                    live_motions: Vec::new(),
+                    carry_easing: None,
+                    carry_defs: None,
+                    fresh: true,
+                },
+            });
+            nested_placement_props(
+                new_plan,
+                new_root_comp,
+                &new_root_state,
+                &probe_nested,
+                new_nested_idx,
+                env,
+                place,
+            )
+            .unwrap_or_default()
+        };
+
+        // Migrate nested component's own slots and props.
+        let (child_slots, child_props) = match slot_policy {
+            SlotAdoptionPolicy::PreserveLive => migrate_component_slots_and_props(
+                old_plan,
+                old_comp,
+                &old_node.state,
+                new_plan,
+                new_comp,
+                &child_prop_overrides,
+                env.clone(),
+                place,
+            )?,
+            SlotAdoptionPolicy::ReevaluateAtRest { .. } => component_initial_slots_and_props(
+                new_plan,
+                new_comp,
+                &child_prop_overrides,
+                &[],
+                env.clone(),
+                place,
+            )
+            .map_err(|_| AdoptRefused::MachineRejected(format!("failed to initialize nested `{old_comp_name}`")))?,
+        };
 
         // Push placeholder node first so `placed_arm_chain_in` / `engine_path_in`
         // can inspect it.
@@ -4972,6 +5355,21 @@ fn reconcile_component_tree(
         // hidden `keep if` subtrees remain unmounted (`made_with: None`, `fresh: true`)
         // until the reactive pass actually shows them.
         if is_mounted {
+            let child_ic_holder_dropped = is_placed_node(old_plan, old_nested, Some(old_idx_u32))
+                && old_t
+                    .regions
+                    .get(old_node.step.region.index())
+                    .is_some_and(|reg| {
+                        is_old_holder_dropped(
+                            old_plan,
+                            old_root_comp,
+                            old_nested,
+                            &old_node_comps,
+                            old_node.parent,
+                            reg.object,
+                            &kept_old_by_node,
+                        )
+                    });
             let old_ic = if old_node.state.made_with.is_some() {
                 old_plan.instance_content(old_comp)
             } else {
@@ -4990,6 +5388,7 @@ fn reconcile_component_tree(
                     new_comp,
                     new_ic,
                     &new_placing,
+                    child_ic_holder_dropped,
                     &resolve_new_holder_for_child,
                     pair_index,
                     &new_ep,
@@ -5054,11 +5453,48 @@ fn reconcile_component_tree(
                     .is_some_and(|r| r.is_created_object())
                     .then_some((new_k, new_arm_pos, new_arm_id))
             });
-            if let Some((new_k, new_arm_pos, new_arm_id)) = matched_new {
-                if let Some(slot) = child_showing.get_mut(new_k) {
-                    *slot = Some(new_arm_pos);
-                }
-                if is_mounted {
+            if is_mounted {
+                let holder_dropped = is_old_holder_dropped(
+                    old_plan,
+                    old_root_comp,
+                    old_nested,
+                    &old_node_comps,
+                    Some(old_idx_u32),
+                    old_reg.object,
+                    &kept_old_by_node,
+                );
+                let child_arm_hiding = matched_new.is_some_and(|(new_k, new_arm_pos, _)| {
+                    new_nested.get(new_nested_idx as usize).is_some_and(|n| {
+                        region_target_arm(new_plan, new_comp, &n.state.slots, &n.state.props, new_k, env, place)
+                            .is_some_and(|target| target != Some(new_arm_pos))
+                    })
+                });
+                let should_reconcile_arm = if child_arm_hiding {
+                    false
+                } else {
+                    match matched_new {
+                        Some((_, _, new_arm_id)) => inline_arm_has_live_continuity(
+                            old_plan,
+                            old_comp,
+                            &old_node.state,
+                            old_arm_els,
+                            old_ids_for_node,
+                            &old_placing,
+                            new_plan,
+                            new_comp,
+                            new_plan.arm_content(new_arm_id),
+                            &new_placing,
+                            &child_region_map,
+                            pair_index,
+                            holder_dropped,
+                        )?,
+                        None => false,
+                    }
+                };
+                if let Some((new_k, new_arm_pos, new_arm_id)) = matched_new.filter(|_| should_reconcile_arm) {
+                    if let Some(slot) = child_showing.get_mut(new_k) {
+                        *slot = Some(new_arm_pos);
+                    }
                     let new_arm_els = new_plan.arm_content(new_arm_id);
                     let mut arm_shared_defs = Vec::new();
                     let mut arm_pooled_skip = BTreeSet::new();
@@ -5073,6 +5509,7 @@ fn reconcile_component_tree(
                         new_comp,
                         new_arm_els,
                         &new_placing,
+                        holder_dropped,
                         &resolve_new_holder_for_child,
                         pair_index,
                         &new_ep,
@@ -5105,26 +5542,37 @@ fn reconcile_component_tree(
                         live_ids: build_group_live_ids(new_arm_els, &child_elem_ids, &arm_pooled_skip),
                         shared_defs: arm_shared_defs,
                     });
-                }
-            } else if is_mounted {
-                let holder_dropped = is_old_holder_dropped(
-                    old_plan,
-                    old_root_comp,
-                    old_nested,
-                    &old_node_comps,
-                    Some(old_idx_u32),
-                    old_reg.object,
-                    &kept_old_by_node,
-                );
-                if !holder_dropped {
+                } else if !holder_dropped {
+                    let old_ab_owner = ab_owner_node_in(old_plan, old_nested, Some(old_idx_u32));
+                    let child_old_exits: &[(ExitAnimationId, u64)] = if is_empty_surface {
+                        &page_old_defs.exit_defs
+                    } else {
+                        match old_ab_owner {
+                            None => &old_root_state.exit_defs,
+                            Some(o) => old_nested
+                                .get(o as usize)
+                                .map_or(&[][..], |n| n.state.exit_defs.as_slice()),
+                        }
+                    };
                     for &arm_el in old_arm_els {
                         if matches!(old_t.elements.get(arm_el.index()).map(|r| r.at), Some(ElementAt::Arm(_)))
                             && let Some(root_id) = old_ids_for_node.get(&arm_el).and_then(|ids| ids.first()).copied()
                         {
+                            let exit = if child_arm_hiding {
+                                drop_exit_for_old_element(
+                                    old_plan,
+                                    arm_el,
+                                    old_ids_for_node,
+                                    child_old_exits,
+                                    old_remap,
+                                )
+                            } else {
+                                None
+                            };
                             inst_writes.drops.push(Write::Drop {
                                 at: new_ep.clone(),
                                 id: root_id,
-                                exit: None,
+                                exit,
                             });
                         }
                     }
@@ -5195,6 +5643,7 @@ fn reconcile_component_tree(
         &all_created_root_ids,
         &mut inst_writes,
     );
+    prune_redundant_drops(&old_tree_order, &mut inst_writes.drops);
 
     // Retain unchanged parentless animation definitions (`exit_defs`,
     // `follow_defs`, `motion_defs`) and ensure live reconciled elements with
@@ -5669,12 +6118,24 @@ pub fn adopt_component_view(
     )
     .map_err(|_| AdoptRefused::MachineRejected("migrated component view failed to settle or evaluate on new plan".to_owned()))?;
 
-    // 6. Combine Step 3 writes (already in engine ID space) with Step 4 writes
-    // translated via `remap`, and lower to `nux_scene_driver::Operation`s.
-    let mut all_writes = reconciled.step3_writes;
-    all_writes.extend(remap.translate_writes_to_engine(&step4_writes));
-    let operations = surface_operations(&all_writes)
-        .map_err(|_| AdoptRefused::MachineRejected("failed to lower surface operations".to_owned()))?;
+    // 6. Lower Step 3 (structural/constant diff, already in engine ID space)
+    // and Step 4 (reactive pass, translated via `remap`) as separate command
+    // batches so reactive writes execute against the post-Batch-1 tree (zero
+    // `BeingDropped` on rescued children and zero `DropNewObject`).
+    let mut operations = Vec::new();
+    if !reconciled.step3_writes.is_empty() {
+        operations.extend(
+            surface_operations(&reconciled.step3_writes)
+                .map_err(|_| AdoptRefused::MachineRejected("failed to lower structural operations".to_owned()))?,
+        );
+    }
+    let step4_engine_writes = remap.translate_writes_to_engine(&step4_writes);
+    if !step4_engine_writes.is_empty() {
+        operations.extend(
+            surface_operations(&step4_engine_writes)
+                .map_err(|_| AdoptRefused::MachineRejected("failed to lower reactive operations".to_owned()))?,
+        );
+    }
 
     Ok(AdoptedComponentView {
         view: final_view,
@@ -6018,12 +6479,13 @@ pub(crate) fn adopt_session(
         (new_record, settled_view, Vec::new())
     };
 
-    // 8. Combine Step 3 (structural/constant diff, already in engine IDs) and
+    // 8. Collect Step 3 (structural/constant diff, already in engine IDs) and
     // Step 4 (reactive re-evaluation, translated via `new_remaps` to engine IDs),
-    // and lower to `Operation`s before committing atomically!
+    // lowering them as separate command batches so reactive writes execute
+    // against the post-Step-3 tree before committing atomically!
     let mut new_fields = nux_scene_driver::Fields::new();
     seed_live_fields(&plan, &new_stack, &final_view, &mut new_fields);
-    let mut per_instance_writes: BTreeMap<u64, Vec<Write>> = per_instance_step3_writes;
+    let mut per_instance_step4_writes: BTreeMap<u64, Vec<Write>> = BTreeMap::new();
     let empty_remap = IdRemap::default();
 
     for effect in &step4_effects {
@@ -6040,7 +6502,7 @@ pub(crate) fn adopt_session(
         let bottom = page_of_instance.get(&instance.0).copied().unwrap_or(instance.0);
         let remap = new_remaps.get(&bottom).unwrap_or(&empty_remap);
         let translated = remap.translate_writes_to_engine(writes);
-        per_instance_writes.entry(instance.0).or_default().extend(translated);
+        per_instance_step4_writes.entry(instance.0).or_default().extend(translated);
     }
 
     // Build old ComponentId -> new ComponentId map before consuming `plan` so
@@ -6055,16 +6517,16 @@ pub(crate) fn adopt_session(
         }
     }
 
-    // Lower every instance's writes into `Operation`s to verify nothing fails
-    // before mutating `session`.
+    // Lower every instance's Step 3 and Step 4 writes into separate `Operation`
+    // batches to verify nothing fails before mutating `session`.
+    let mut per_instance_writes: BTreeMap<u64, Vec<Write>> = BTreeMap::new();
     let mut lowered_ops: BTreeMap<u64, Vec<Operation>> = BTreeMap::new();
     let mut all_writes: Vec<Write> = Vec::new();
     for entry in &new_stack {
         let inst_id = entry.instance.0;
-        let Some(writes) = per_instance_writes.get(&inst_id) else {
-            continue;
-        };
-        if writes.is_empty() {
+        let step3 = per_instance_step3_writes.get(&inst_id).map_or(&[][..], Vec::as_slice);
+        let step4 = per_instance_step4_writes.get(&inst_id).map_or(&[][..], Vec::as_slice);
+        if step3.is_empty() && step4.is_empty() {
             continue;
         }
         let overlay_z = overlay_row_z(plan.tables(), &new_stack, entry.instance);
@@ -6073,10 +6535,25 @@ pub(crate) fn adopt_session(
         } else {
             (Vec::new(), Vec::new())
         };
-        let ops = surface_row_operations_with_roots(writes, overlay_z, &existing_boxes, &existing_styles)
-            .map_err(|_| AdoptRefused::MachineRejected("failed to lower surface operations".to_owned()))?;
+        let mut ops = Vec::new();
+        if !step3.is_empty() {
+            ops.extend(
+                surface_row_operations_with_roots(step3, overlay_z, &existing_boxes, &existing_styles)
+                    .map_err(|_| AdoptRefused::MachineRejected("failed to lower structural operations".to_owned()))?,
+            );
+        }
+        if !step4.is_empty() {
+            ops.extend(
+                surface_row_operations_with_roots(step4, overlay_z, &existing_boxes, &existing_styles)
+                    .map_err(|_| AdoptRefused::MachineRejected("failed to lower reactive operations".to_owned()))?,
+            );
+        }
         lowered_ops.insert(inst_id, ops);
-        all_writes.extend(writes.iter().cloned());
+        let mut combined = Vec::with_capacity(step3.len().saturating_add(step4.len()));
+        combined.extend(step3.iter().cloned());
+        combined.extend(step4.iter().cloned());
+        all_writes.extend(combined.iter().cloned());
+        per_instance_writes.insert(inst_id, combined);
     }
 
     let standalone_given = if final_record.ended().is_none() && session.is_standalone() {
@@ -8318,9 +8795,17 @@ component FadedPage
             .object(comp, elem_id)
             .unwrap_or_else(|| panic!("object `{elem_id}` missing in `{comp_name}`"));
         let (el, _pos) = built.plan.made_object(comp, obj).expect("made object");
-        let before = built.plan.instance_place(el).expect("instance place");
-        let base = view.made_with.expect("made_with");
-        let count = built.plan.tables().element_objects_of(el).unwrap().len();
+        let t = built.plan.tables();
+        let (base, before) = if let Some(before) = built.plan.instance_place(el) {
+            (view.made_with.expect("made_with"), before)
+        } else {
+            let (arm, before) = built.plan.element_place(el).expect("element place");
+            let reg = t.arms[arm.index()].region;
+            let comp_row = &t.components[comp.index()];
+            let k = (reg.0 - comp_row.regions.start) as usize;
+            (view.made[k].expect("made[k]"), before)
+        };
+        let count = t.element_objects_of(el).unwrap().len();
         (0..count)
             .map(|off| remap.to_engine(base + before + off as u64))
             .collect()
@@ -8407,6 +8892,9 @@ component Card
         let card_v1 = component_by_name(&v1.plan, "Card");
         let (view1, nested1, init_writes) =
             nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place).expect("v1 view");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "add_delete_reorder init");
         let init_next_id = init_writes
             .iter()
             .filter_map(|w| match w {
@@ -8446,6 +8934,7 @@ component Card
             &pairs_12,
         )
         .expect("adopt v1->v2");
+        apply_ops_to_live_scene(&mut live_scene, &adopted2.operations, "add_delete_reorder v1->v2");
 
         assert!(adopted2.remap.is_bijective(), "v2 remap must be bijective");
         assert!(!adopted2.remap.is_empty(), "reorder+add+delete must produce non-empty remap");
@@ -8454,6 +8943,7 @@ component Card
         assert_eq!(component_view_element_engine_ids(&v2, "Card", "c", &adopted2.view, &adopted2.remap), c_ids_1);
         let d_ids_2 = component_view_element_engine_ids(&v2, "Card", "d", &adopted2.view, &adopted2.remap);
         assert!(d_ids_2.iter().all(|&id| id >= init_next_id && id < adopted2.next_engine_id));
+        assert_eq!(live_scene_box_children(&live_scene, root_ids_1[0]), vec![c_ids_1[0], d_ids_2[0], a_ids_1[0]]);
 
         let ops2 = decode_operations(&adopted2.operations);
         assert!(ops2.iter().any(|op| matches!(op, DecodedOp::Create { id, .. } if *id == d_ids_2[0])));
@@ -8484,10 +8974,13 @@ component Card
             &pairs_23,
         )
         .expect("adopt v2->v3 wrap");
+        apply_ops_to_live_scene(&mut live_scene, &adopted3.operations, "add_delete_reorder v2->v3 wrap");
 
         assert!(adopted3.remap.is_bijective());
         assert_eq!(component_view_element_engine_ids(&v3, "Card", "a", &adopted3.view, &adopted3.remap), a_ids_1);
         let wrap_ids_3 = component_view_element_engine_ids(&v3, "Card", "wrap", &adopted3.view, &adopted3.remap);
+        assert_eq!(live_scene_box_children(&live_scene, root_ids_1[0]), vec![c_ids_1[0], d_ids_2[0], wrap_ids_3[0]]);
+        assert_eq!(live_scene_box_children(&live_scene, wrap_ids_3[0]), vec![a_ids_1[0]]);
         let ops3 = decode_operations(&adopted3.operations);
         let create_wrap_pos = ops3
             .iter()
@@ -8523,6 +9016,8 @@ component Card
             &pairs_34,
         )
         .expect("adopt v3->v4 unwrap");
+        apply_ops_to_live_scene(&mut live_scene, &adopted4.operations, "add_delete_reorder v3->v4 unwrap");
+        assert_eq!(live_scene_box_children(&live_scene, root_ids_1[0]), vec![c_ids_1[0], d_ids_2[0], a_ids_1[0]]);
 
         assert!(adopted4.remap.is_bijective());
         assert_eq!(component_view_element_engine_ids(&v4, "Card", "a", &adopted4.view, &adopted4.remap), a_ids_1);
@@ -8538,6 +9033,58 @@ component Card
             .position(|op| matches!(op, DecodedOp::Drop { id } if *id == wrap_ids_3[0]))
             .expect("Drop wrap");
         assert!(rescue_a_pos < drop_wrap_pos, "A must be rescued by Move BEFORE wrap is Dropped");
+    }
+
+    fn apply_ops_to_live_scene(scene: &mut nux_engine::Scene, ops: &[Operation], label: &str) {
+        for (idx, op) in ops.iter().enumerate() {
+            match op {
+                Operation::Commands { buffer, .. } => {
+                    scene.apply_command_buffer(buffer).unwrap_or_else(|err| {
+                        panic!("{label}: batch #{idx} rejected by live nux_engine::Scene::validate_stream: {err:?}")
+                    });
+                }
+                Operation::SetCreated { id, property, value, .. } => {
+                    let mut b = nux_engine::NxcbBuilder::new();
+                    let target = nux_engine::ObjectRef::Id(*id);
+                    match value {
+                        primer_plan::property::Written::Number(v) => {
+                            b.set_number(target, *property, *v);
+                        }
+                        primer_plan::property::Written::Unsigned(v) => {
+                            b.set_unsigned(target, *property, *v);
+                        }
+                        primer_plan::property::Written::Bool(v) => {
+                            b.set_bool(target, *property, *v);
+                        }
+                        primer_plan::property::Written::Color(v) => {
+                            b.set_color(target, *property, *v);
+                        }
+                        primer_plan::property::Written::Text(s) => {
+                            b.set_text(target, *property, s);
+                        }
+                    }
+                    scene.apply_command_buffer(&b.finish()).unwrap_or_else(|err| {
+                        panic!("{label}: SetCreated #{idx} rejected by live nux_engine::Scene::validate_stream: {err:?}")
+                    });
+                }
+                _ => {}
+            }
+        }
+        scene.advance(0.0);
+    }
+
+    fn live_scene_box_children(scene: &nux_engine::Scene, parent_id: u64) -> Vec<u64> {
+        let Some(p_idx) = scene.resolve_ref(nux_engine::ObjectRef::Id(parent_id)) else {
+            return Vec::new();
+        };
+        scene
+            .node_children(p_idx.0)
+            .into_iter()
+            .filter_map(|slot| {
+                let cid = scene.node_command_id(slot)?;
+                (scene.tree.kind(nux_engine::NodeIdx(slot)) == nux_engine::tree::NodeKind::Box).then_some(cid)
+            })
+            .collect()
     }
 
     #[test]
@@ -8566,9 +9113,11 @@ component Card
         text "Child" id="child"
       column id="style_only" padding=12
         text "Keep" id="keep"
+      box id="attach_box" width=40 height=20
 "##;
         // `card` removes root `opacity=0.5` AND style `padding=24` -> whole `card` recreated, `child` rescued via MoveId before Drop!
-        // `style_only` removes ONLY `padding=12` (on LayoutCssStyle sub-object) -> root box keeps its ID while its LayoutCssStyle sub-object gets a fresh non-contiguous ID!
+        // `style_only` removes ONLY `padding=12` (on non-droppable LayoutCssStyle) -> owning box cleanly recreated, `keep` rescued via MoveId before Drop (zero `ParentNotNew` / `DropNotLayoutBox`)!
+        // `attach_box` keeps its root box ID while attaching a new `BoxFilter` (`filter="blur(4px)"`) -> non-contiguous sub-object IDs translated cleanly by `remap.to_engine`!
         let src_v2 = r##"
 routes nav
   card "/"
@@ -8591,6 +9140,7 @@ component Card
         text "Child" id="child"
       column id="style_only"
         text "Keep" id="keep"
+      box id="attach_box" width=40 height=20 filter="blur(4px)"
 "##;
 
         let v1 = build_empty(src_v1, "opened");
@@ -8602,6 +9152,10 @@ component Card
 
         let (view1, nested1, init_writes) =
             nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place).expect("v1 view");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "property_removal init");
+
         let next_id = init_writes
             .iter()
             .filter_map(|w| match w {
@@ -8617,6 +9171,10 @@ component Card
         let old_child_ids = component_view_element_engine_ids(&v1, "Card", "child", &view1, &remap1);
         let old_style_only_ids = component_view_element_engine_ids(&v1, "Card", "style_only", &view1, &remap1);
         let old_keep_ids = component_view_element_engine_ids(&v1, "Card", "keep", &view1, &remap1);
+        let old_attach_ids = component_view_element_engine_ids(&v1, "Card", "attach_box", &view1, &remap1);
+
+        let old_style_slot = live_scene.resolve_ref(nux_engine::ObjectRef::Id(old_style_only_ids[0])).unwrap();
+        assert_eq!(live_scene.node_solved_padding(old_style_slot.0), Some([12.0, 12.0, 12.0, 12.0]));
 
         let pairs = pair_same_structure(&v1, &v2);
         let adopted = adopt_component_view(
@@ -8636,27 +9194,47 @@ component Card
         )
         .expect("adopt property removal");
 
+        apply_ops_to_live_scene(&mut live_scene, &adopted.operations, "property_removal adopt");
+
         assert!(adopted.remap.is_bijective());
         let new_card_ids = component_view_element_engine_ids(&v2, "Card", "card", &adopted.view, &adopted.remap);
         let new_child_ids = component_view_element_engine_ids(&v2, "Card", "child", &adopted.view, &adopted.remap);
         let new_style_only_ids = component_view_element_engine_ids(&v2, "Card", "style_only", &adopted.view, &adopted.remap);
         let new_keep_ids = component_view_element_engine_ids(&v2, "Card", "keep", &adopted.view, &adopted.remap);
+        let new_attach_ids = component_view_element_engine_ids(&v2, "Card", "attach_box", &adopted.view, &adopted.remap);
 
-        // `card` was recreated, while `child` kept its exact live IDs.
+        // Both `card` and `style_only` cleanly recreated their owning layout boxes while rescuing children!
         assert_ne!(new_card_ids[0], old_card_ids[0], "card root with removed opacity must be recreated");
         assert_eq!(new_child_ids, old_child_ids, "paired child inside card must preserve all IDs");
-        assert_eq!(new_keep_ids, old_keep_ids);
-
-        // `style_only` kept its root box ID while replacing its LayoutCssStyle sub-object ->
-        // its sub-object IDs are now non-contiguous (`ids[1] != ids[0] + 1`), translated cleanly by `remap.to_engine`!
-        assert_eq!(new_style_only_ids[0], old_style_only_ids[0], "style_only root box keeps live ID");
-        assert!(new_style_only_ids.len() >= 2);
         assert_ne!(
-            new_style_only_ids[1],
-            new_style_only_ids[0] + 1,
-            "replaced sub-object must have non-contiguous engine ID: {new_style_only_ids:?}"
+            new_style_only_ids[0], old_style_only_ids[0],
+            "style_only with removed LayoutCssStyle padding must recreate owning box (zero ParentNotNew/DropNotLayoutBox)"
         );
-        assert_ne!(new_style_only_ids[1], old_style_only_ids[1]);
+        assert_eq!(new_keep_ids, old_keep_ids, "paired child `keep` inside recreated `style_only` must be rescued");
+        let new_style_slot = live_scene.resolve_ref(nux_engine::ObjectRef::Id(new_style_only_ids[0])).unwrap();
+        assert_eq!(
+            live_scene.node_solved_padding(new_style_slot.0),
+            Some([0.0, 0.0, 0.0, 0.0]),
+            "recreated style_only must have padding cleared in live Scene"
+        );
+        assert_eq!(live_scene_box_children(&live_scene, new_style_only_ids[0]), vec![old_keep_ids[0]]);
+
+        // `attach_box` kept its root box ID while attaching a `BoxFilter` sub-object ->
+        // its sub-object IDs are non-contiguous and cleanly translated by `remap.to_engine`!
+        assert_eq!(new_attach_ids[0], old_attach_ids[0], "attach_box keeps live root box ID");
+        assert!(new_attach_ids.len() > old_attach_ids.len());
+        let max_attach_id = new_attach_ids.iter().copied().max().unwrap();
+        assert!(
+            max_attach_id >= new_attach_ids[0] + (new_attach_ids.len() as u64),
+            "attached sub-object must have non-contiguous engine ID: {new_attach_ids:?}"
+        );
+        assert!(
+            new_attach_ids
+                .iter()
+                .enumerate()
+                .any(|(i, &id)| id != new_attach_ids[0] + i as u64),
+            "attached sub-object IDs must be non-contiguous: {new_attach_ids:?}"
+        );
 
         let ops = decode_operations(&adopted.operations);
         let create_new_card = ops
@@ -8674,15 +9252,20 @@ component Card
         assert!(create_new_card < move_child, "Create new card must precede Move child");
         assert!(move_child < drop_old_card, "Move child must precede Drop old card");
 
-        let create_new_style = ops
+        let create_new_style_box = ops
             .iter()
-            .position(|op| matches!(op, DecodedOp::Create { id, parent: Some(p), .. } if *id == new_style_only_ids[1] && *p == old_style_only_ids[0]))
-            .expect("Create replacement sub-object style");
-        let drop_old_style = ops
+            .position(|op| matches!(op, DecodedOp::Create { id, .. } if *id == new_style_only_ids[0]))
+            .expect("Create new style_only box");
+        let move_keep = ops
             .iter()
-            .position(|op| matches!(op, DecodedOp::Drop { id } if *id == old_style_only_ids[1]))
-            .expect("Drop old sub-object style");
-        assert!(create_new_style < drop_old_style, "Create replacement sub-object must precede Drop old sub-object");
+            .position(|op| matches!(op, DecodedOp::Move { id, parent: Some(p) } if *id == old_keep_ids[0] && *p == new_style_only_ids[0]))
+            .expect("Move keep into new style_only box");
+        let drop_old_style_box = ops
+            .iter()
+            .position(|op| matches!(op, DecodedOp::Drop { id } if *id == old_style_only_ids[0]))
+            .expect("Drop old style_only box");
+        assert!(create_new_style_box < move_keep);
+        assert!(move_keep < drop_old_style_box);
     }
 
     #[test]
@@ -8809,6 +9392,11 @@ component Card
             place,
         )
         .expect("v1 view");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut live_scene_rest = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene_rest, &init_ops, "reevaluate_at_rest init");
+        let mut live_scene_live = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene_live, &init_ops, "preserve_live init");
         let next_id = init_writes
             .iter()
             .filter_map(|w| match w {
@@ -8853,6 +9441,11 @@ component Card
             &pairs_12,
         )
         .expect("ReevaluateAtRest adopt");
+        apply_ops_to_live_scene(&mut live_scene_rest, &adopted_rest.operations, "reevaluate_at_rest adopt");
+        assert_eq!(
+            live_scene_rest.collect_subtree_text(0),
+            vec!["New", "PinnedBadge", "Sub2", "ChildNew", "New!"]
+        );
 
         assert_eq!(adopted_rest.view.slots[0], Value::Text("New".to_owned()));
         assert_eq!(adopted_rest.view.slots[1], Value::Text("PinnedBadge".to_owned()));
@@ -8909,6 +9502,11 @@ component Card
             &pairs_12c,
         )
         .expect("PreserveLive adopt");
+        apply_ops_to_live_scene(&mut live_scene_live, &adopted_live.operations, "preserve_live adopt");
+        assert_eq!(
+            live_scene_live.collect_subtree_text(0),
+            vec!["Old", "PinnedBadge", "Sub1", "ChildOld", "Old!"]
+        );
 
         assert_eq!(adopted_live.view.slots[0], Value::Text("Old".to_owned()));
         assert_eq!(adopted_live.view.slots[1], Value::Text("PinnedBadge".to_owned()));
@@ -9282,6 +9880,9 @@ component Card
 
         let (view1, nested1, init_writes) =
             nux_machine::component_view(&v_true.plan, card_true, &[], &[], env.clone(), place).expect("v_true");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "keep_if init");
         let next1 = init_writes
             .iter()
             .filter_map(|w| match w {
@@ -9313,6 +9914,7 @@ component Card
             &pairs_tf,
         )
         .expect("adopt true -> false");
+        apply_ops_to_live_scene(&mut live_scene, &hidden.operations, "keep_if true->false");
         assert_eq!(hidden.nested.len(), 1, "keep if retains hidden child node");
         assert_eq!(hidden.view.showing[0], None, "keep if region must not be showing");
         assert_eq!(hidden.nested[0].state.made_with, None, "hidden keep if child must have made_with=None");
@@ -9335,6 +9937,7 @@ component Card
             &pairs_ff,
         )
         .expect("adopt false -> false");
+        apply_ops_to_live_scene(&mut live_scene, &still_hidden.operations, "keep_if false->false");
         let ops_ff = decode_full_nxcb(&still_hidden.operations);
         assert!(
             !ops_ff.iter().any(|op| matches!(op, FullNxcbOp::Create { .. })),
@@ -9365,6 +9968,7 @@ component Card
             &pairs_ft,
         )
         .expect("adopt false -> true");
+        apply_ops_to_live_scene(&mut live_scene, &reshown.operations, "keep_if false->true");
         assert_eq!(reshown.view.showing[0], Some(0));
         assert!(reshown.nested[0].state.made_with.is_some());
         let ops_ft = decode_full_nxcb(&reshown.operations);
@@ -9436,6 +10040,9 @@ component Card
 
         let (view1, nested1, init_writes) =
             nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place).expect("v1");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "transparent_wrapper init");
         let next1 = init_writes
             .iter()
             .filter_map(|w| match w {
@@ -9468,6 +10075,8 @@ component Card
             &pairs,
         )
         .expect("adopt removing transparent and non-transparent wrappers");
+        apply_ops_to_live_scene(&mut live_scene, &adopted.operations, "transparent_wrapper adopt");
+        assert!(live_scene.collect_subtree_text(0).is_empty());
 
         assert!(adopted.nested.is_empty());
         let ops = decode_full_nxcb(&adopted.operations);
@@ -9570,6 +10179,8 @@ component Card
                 .collect()
         };
         apply_nxcb_to_tree(&decode_full_nxcb(&init_ops), &mut hwm, &mut children, &mut parent_of, &mut kinds);
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "sibling_order init");
 
         let remap1 = IdRemap::identity();
         let root_id = component_view_element_engine_ids(&v1, "Card", "root_col", &view1, &remap1)[0];
@@ -9609,6 +10220,8 @@ component Card
             "cross-group reorder MUST emit MoveId, got {ops2:?}"
         );
         apply_nxcb_to_tree(&ops2, &mut hwm, &mut children, &mut parent_of, &mut kinds);
+        apply_ops_to_live_scene(&mut live_scene, &adopted2.operations, "sibling_order v1->v2");
+        assert_eq!(live_scene_box_children(&live_scene, root_id), vec![badge_id, hi_id]);
         assert_eq!(
             layout_children(&children, &kinds, root_id),
             vec![badge_id, hi_id],
@@ -9640,6 +10253,7 @@ component Card
         .expect("adopt [Badge, hi] -> [hi, Mid, Badge]");
         let ops3 = decode_full_nxcb(&adopted3.operations);
         apply_nxcb_to_tree(&ops3, &mut hwm, &mut children, &mut parent_of, &mut kinds);
+        apply_ops_to_live_scene(&mut live_scene, &adopted3.operations, "sibling_order v2->v3");
         let mid_id = component_view_element_engine_ids(&v3, "Card", "mid", &adopted3.view, &adopted3.remap)[0];
         assert_eq!(
             layout_children(&children, &kinds, root_id),
@@ -9799,6 +10413,11 @@ component Card
 
         let (view1, nested1, init_writes) =
             nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place).expect("v1");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut live_scene_extra = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene_extra, &init_ops, "exit_defs_extra init");
+        let mut live_scene_hide = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene_hide, &init_ops, "exit_defs_hide init");
         assert_eq!(view1.exit_defs.len(), 1, "expected 1 multi-part exit_def on v1");
         let exit_def_id = view1.exit_defs[0].1;
         let max_init_create = init_writes
@@ -9834,6 +10453,7 @@ component Card
             &pairs_extra,
         )
         .expect("adopt with low next_engine_id");
+        apply_ops_to_live_scene(&mut live_scene_extra, &adopted_extra.operations, "exit_defs_extra adopt");
         let ops_extra = decode_full_nxcb(&adopted_extra.operations);
         let min_new_create = ops_extra
             .iter()
@@ -9872,6 +10492,7 @@ component Card
             &pairs_noop,
         )
         .expect("no-op adopt of visible exit-animated arm");
+        apply_ops_to_live_scene(&mut live_scene_hide, &noop.operations, "exit_defs noop adopt");
         assert!(
             noop.operations.is_empty(),
             "no-op adopt with exit_def must emit zero operations, got {:?}",
@@ -9897,6 +10518,7 @@ component Card
             &pairs_hide,
         )
         .expect("hide after no-op adopt");
+        apply_ops_to_live_scene(&mut live_scene_hide, &hidden.operations, "exit_defs hide adopt");
         let ops_hide = decode_full_nxcb(&hidden.operations);
         assert!(
             ops_hide.iter().any(|op| matches!(op, FullNxcbOp::Drop { exit_def: Some(def), .. } if *def == exit_def_id)),
@@ -9985,5 +10607,696 @@ component Card
             max_init_id + 1,
             adopted.next_engine_id
         );
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "motion_follow init");
+        apply_ops_to_live_scene(&mut live_scene, &adopted.operations, "motion_follow noop adopt");
+    }
+
+    #[test]
+    fn adopt_component_view_unpaired_hiding_arm_has_no_drop_new_object_in_live_scene() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        let make_src = |shown: bool, with_exit: bool| {
+            let exit_attr = if with_exit {
+                " -primer-exit-animation=\"fade_out 200ms linear\""
+            } else {
+                ""
+            };
+            format!(
+                r##"
+routes nav
+  card "/"
+
+event client opened()
+
+keyframes fade_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Card
+  state shown = {shown}
+  view
+    column id="root_col"
+      if shown
+        box id="chip" width=40 height=20{exit_attr}
+"##
+            )
+        };
+
+        for with_exit in [false, true] {
+            let v1 = build_empty(&make_src(true, with_exit), "opened");
+            let v2 = build_empty(&make_src(false, with_exit), "opened");
+            let env = nux_machine::Environment::default();
+            let place = nux_machine::Place::default();
+            let card_v1 = component_by_name(&v1.plan, "Card");
+            let card_v2 = component_by_name(&v2.plan, "Card");
+
+            let (view1, nested1, init_writes) =
+                nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place).expect("v1");
+            let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+            let mut scene = nux_engine::Scene::with_size(400.0, 800.0);
+            apply_ops_to_live_scene(&mut scene, &init_ops, "unpaired_hiding_arm init");
+            let next_id = init_writes
+                .iter()
+                .filter_map(|w| match w {
+                    Write::Create { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+
+            // Pair ONLY `root_col`, leaving `chip` unpaired while `shown` flips true -> false.
+            let pairs = vec![(key_by_id(&v1, "Card", "root_col"), key_by_id(&v2, "Card", "root_col"))];
+            let adopted = adopt_component_view(
+                &v1.plan,
+                &v2.plan,
+                card_v1,
+                card_v2,
+                &view1,
+                &nested1,
+                &IdRemap::identity(),
+                next_id,
+                &[],
+                SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+                env,
+                place,
+                &pairs,
+            )
+            .expect("adopt hiding unpaired arm");
+
+            apply_ops_to_live_scene(&mut scene, &adopted.operations, "unpaired_hiding_arm adopt");
+            let ops = decode_full_nxcb(&adopted.operations);
+            assert!(
+                !ops.iter().any(|op| matches!(op, FullNxcbOp::Create { .. })),
+                "hiding an unpaired arm (with_exit={with_exit}) must emit zero transient Create ops, got {ops:?}"
+            );
+            assert_eq!(adopted.view.showing[0], None);
+            if with_exit {
+                let exit_def_id = view1.exit_defs[0].1;
+                assert!(
+                    ops.iter().any(|op| matches!(op, FullNxcbOp::Drop { exit_def: Some(def), .. } if *def == exit_def_id)),
+                    "hiding exit-animated arm must still play exit animation {exit_def_id}, got {ops:?}"
+                );
+            } else {
+                let root_id = component_view_element_engine_ids(&v2, "Card", "root_col", &adopted.view, &adopted.remap)[0];
+                assert!(live_scene_box_children(&scene, root_id).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn adopt_component_view_unwrap_rescued_child_updates_constant_and_reactive_text_in_live_scene() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        let header = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+"##;
+        let src_v1 = format!(
+            r##"{header}
+component Card
+  state label = "BeforeReactive"
+  view
+    column id="root_col"
+      box id="wrap_const"
+        text "BeforeConst" id="const_txt"
+      box id="wrap_react"
+        text `${{label}}` id="react_txt"
+"##
+        );
+        let src_v2 = format!(
+            r##"{header}
+component Card
+  state label = "AfterReactive"
+  view
+    column id="root_col"
+      text "AfterConst" id="const_txt"
+      text `${{label}}` id="react_txt"
+"##
+        );
+
+        let v1 = build_empty(&src_v1, "opened");
+        let v2 = build_empty(&src_v2, "opened");
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card_v1 = component_by_name(&v1.plan, "Card");
+        let card_v2 = component_by_name(&v2.plan, "Card");
+
+        let (view1, nested1, init_writes) =
+            nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place).expect("v1");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut scene, &init_ops, "unwrap_update init");
+        assert_eq!(scene.collect_subtree_text(0), vec!["BeforeConst".to_owned(), "BeforeReactive".to_owned()]);
+
+        let next_id = init_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let remap1 = IdRemap::identity();
+        let const_ids_1 = component_view_element_engine_ids(&v1, "Card", "const_txt", &view1, &remap1);
+        let react_ids_1 = component_view_element_engine_ids(&v1, "Card", "react_txt", &view1, &remap1);
+        let root_id = component_view_element_engine_ids(&v1, "Card", "root_col", &view1, &remap1)[0];
+
+        let pairs = vec![
+            (key_by_id(&v1, "Card", "root_col"), key_by_id(&v2, "Card", "root_col")),
+            (key_by_id(&v1, "Card", "const_txt"), key_by_id(&v2, "Card", "const_txt")),
+            (key_by_id(&v1, "Card", "react_txt"), key_by_id(&v2, "Card", "react_txt")),
+        ];
+        let adopted = adopt_component_view(
+            &v1.plan,
+            &v2.plan,
+            card_v1,
+            card_v2,
+            &view1,
+            &nested1,
+            &remap1,
+            next_id,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env,
+            place,
+            &pairs,
+        )
+        .expect("unwrap + update both constant and reactive text");
+
+        apply_ops_to_live_scene(&mut scene, &adopted.operations, "unwrap_update adopt");
+        assert_eq!(component_view_element_engine_ids(&v2, "Card", "const_txt", &adopted.view, &adopted.remap), const_ids_1);
+        assert_eq!(component_view_element_engine_ids(&v2, "Card", "react_txt", &adopted.view, &adopted.remap), react_ids_1);
+        assert_eq!(live_scene_box_children(&scene, root_id), vec![const_ids_1[0], react_ids_1[0]]);
+        assert_eq!(scene.collect_subtree_text(0), vec!["AfterConst".to_owned(), "AfterReactive".to_owned()]);
+    }
+
+    #[test]
+    fn adopt_component_view_recreated_holder_suppresses_redundant_arm_drops_in_live_scene() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        let header = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Badge
+  view
+    text "UnpairedBadge" id="badge_txt"
+"##;
+        let src_v1 = format!(
+            r##"{header}
+component Card
+  state shown = true
+  view
+    column id="root_col" opacity=0.5
+      if shown
+        box id="arm_box" width=40 height=20
+          text "Rescued" id="rescued_txt"
+      if shown
+        box id="unpaired_arm_box" width=20 height=20
+      Badge
+"##
+        );
+        let src_v2 = format!(
+            r##"{header}
+component Card
+  state shown = true
+  view
+    column id="root_col"
+      if shown
+        box id="arm_box_v2" width=50 height=20
+          text "Rescued" id="rescued_txt"
+      if shown
+        box id="unpaired_arm_box_v2" width=30 height=20
+      Badge
+"##
+        );
+
+        let v1 = build_empty(&src_v1, "opened");
+        let v2 = build_empty(&src_v2, "opened");
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card_v1 = component_by_name(&v1.plan, "Card");
+        let card_v2 = component_by_name(&v2.plan, "Card");
+
+        let (view1, nested1, init_writes) =
+            nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place).expect("v1");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut scene, &init_ops, "recreated_holder init");
+        let next_id = init_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let remap1 = IdRemap::identity();
+        let rescued_ids_1 = component_view_element_engine_ids(&v1, "Card", "rescued_txt", &view1, &remap1);
+
+        // Pair `root_col` (opacity removed -> recreated!) and `rescued_txt` (rescued into new arm_box_v2),
+        // leaving `arm_box`, `unpaired_arm_box`, and `Badge`'s `badge_txt` unpaired!
+        let pairs = vec![
+            (key_by_id(&v1, "Card", "root_col"), key_by_id(&v2, "Card", "root_col")),
+            (key_by_id(&v1, "Card", "rescued_txt"), key_by_id(&v2, "Card", "rescued_txt")),
+        ];
+        let adopted = adopt_component_view(
+            &v1.plan,
+            &v2.plan,
+            card_v1,
+            card_v2,
+            &view1,
+            &nested1,
+            &remap1,
+            next_id,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env,
+            place,
+            &pairs,
+        )
+        .expect("adopt recreated holder with unpaired arm boxes");
+
+        apply_ops_to_live_scene(&mut scene, &adopted.operations, "recreated_holder adopt");
+        assert_eq!(component_view_element_engine_ids(&v2, "Card", "rescued_txt", &adopted.view, &adopted.remap), rescued_ids_1);
+        assert_eq!(scene.collect_subtree_text(0), vec!["Rescued".to_owned(), "UnpairedBadge".to_owned()]);
+    }
+
+    #[test]
+    fn adopt_component_view_preserve_live_nested_added_slot_uses_updated_placement_props() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        let header = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+"##;
+        let src_v1 = format!(
+            r##"{header}
+component Badge
+  props
+    prefix: string
+  state taps = 1
+  view
+    column id="badge_col"
+      text `${{prefix}}` id="prefix_txt"
+
+component Card
+  view
+    column id="root_col"
+      Badge(prefix="Old")
+"##
+        );
+        let src_v2 = format!(
+            r##"{header}
+component Badge
+  props
+    prefix: string
+  state taps = 1
+  state derived = prefix
+  view
+    column id="badge_col"
+      text `${{prefix}}` id="prefix_txt"
+      text `${{derived}}` id="derived_txt"
+
+component Card
+  view
+    column id="root_col"
+      Badge(prefix="New")
+"##
+        );
+
+        let v1 = build_empty(&src_v1, "opened");
+        let v2 = build_empty(&src_v2, "opened");
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card_v1 = component_by_name(&v1.plan, "Card");
+        let card_v2 = component_by_name(&v2.plan, "Card");
+
+        let (view1, mut nested1, init_writes) =
+            nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place).expect("v1");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut scene, &init_ops, "nested_placement_props init");
+
+        // Simulate a mutated live slot on Badge (`taps = 5`) before adoption.
+        nested1[0].state.slots[0] = Value::Number(Number::saturate(5.0));
+        let next_id = init_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let pairs = vec![
+            (key_by_id(&v1, "Card", "root_col"), key_by_id(&v2, "Card", "root_col")),
+            (key_by_id(&v1, "Badge", "badge_col"), key_by_id(&v2, "Badge", "badge_col")),
+            (key_by_id(&v1, "Badge", "prefix_txt"), key_by_id(&v2, "Badge", "prefix_txt")),
+        ];
+
+        let adopted = adopt_component_view(
+            &v1.plan,
+            &v2.plan,
+            card_v1,
+            card_v2,
+            &view1,
+            &nested1,
+            &IdRemap::identity(),
+            next_id,
+            &[],
+            SlotAdoptionPolicy::PreserveLive,
+            env,
+            place,
+            &pairs,
+        )
+        .expect("PreserveLive nested adopt with updated placement prop");
+
+        apply_ops_to_live_scene(&mut scene, &adopted.operations, "nested_placement_props adopt");
+        assert_eq!(adopted.nested.len(), 1);
+        assert_eq!(adopted.nested[0].state.props[0], Value::Text("New".to_owned()));
+        assert_eq!(
+            adopted.nested[0].state.slots[0],
+            Value::Number(Number::saturate(5.0)),
+            "existing live child slot `taps` must be preserved"
+        );
+        assert_eq!(
+            adopted.nested[0].state.slots[1],
+            Value::Text("New".to_owned()),
+            "newly added child slot `derived = prefix` must initialize from updated placement prop `New`, not `Old`"
+        );
+        assert_eq!(scene.collect_subtree_text(0), vec!["New".to_owned(), "New".to_owned()]);
+    }
+
+    #[test]
+    fn adopt_component_view_unmounted_keep_if_child_clears_stale_inner_if_visibility_in_live_scene() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        let make_src = |outer: bool, inner: bool| {
+            format!(
+                r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Child
+  props
+    inner: boolean
+  state saved = 9
+  view
+    column id="child_col"
+      if inner
+        text "InnerOn" id="inner_txt"
+
+component Card
+  state outer = {outer}
+  state inner = {inner}
+  view
+    column id="root_col"
+      keep if outer
+        Child(inner=inner)
+"##
+            )
+        };
+
+        let v_tt = build_empty(&make_src(true, true), "opened");
+        let v_ft = build_empty(&make_src(false, true), "opened");
+        let v_tf = build_empty(&make_src(true, false), "opened");
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card_tt = component_by_name(&v_tt.plan, "Card");
+        let card_ft = component_by_name(&v_ft.plan, "Card");
+        let card_tf = component_by_name(&v_tf.plan, "Card");
+
+        let (view1, nested1, init_writes) =
+            nux_machine::component_view(&v_tt.plan, card_tt, &[], &[], env.clone(), place).expect("v_tt");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut scene, &init_ops, "keep_if_inner init");
+        assert_eq!(scene.collect_subtree_text(0), vec!["InnerOn".to_owned()]);
+        let next1 = init_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+
+        // 1. Hide outer `keep if` (outer=true -> false) while inner was visible.
+        let hidden1 = adopt_component_view(
+            &v_tt.plan,
+            &v_ft.plan,
+            card_tt,
+            card_ft,
+            &view1,
+            &nested1,
+            &IdRemap::identity(),
+            next1,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env.clone(),
+            place,
+            &pair_same_structure(&v_tt, &v_ft),
+        )
+        .expect("hide keep-if child with visible inner if");
+        apply_ops_to_live_scene(&mut scene, &hidden1.operations, "keep_if_inner hide");
+        assert!(scene.collect_subtree_text(0).is_empty());
+        assert_eq!(hidden1.nested[0].state.made_with, None);
+
+        // 2. Re-adopt while still hidden: must not create anything or leave stale inner showing.
+        let hidden2 = adopt_component_view(
+            &v_ft.plan,
+            &v_ft.plan,
+            card_ft,
+            card_ft,
+            &hidden1.view,
+            &hidden1.nested,
+            &hidden1.remap,
+            hidden1.next_engine_id,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env.clone(),
+            place,
+            &pair_same_structure(&v_ft, &v_ft),
+        )
+        .expect("no-op adopt while hidden");
+        assert!(
+            !decode_full_nxcb(&hidden2.operations)
+                .iter()
+                .any(|op| matches!(op, FullNxcbOp::Create { .. })),
+            "still-hidden keep-if child must emit zero Creates"
+        );
+        assert_eq!(hidden2.nested[0].state.showing[0], None);
+
+        // 3. Re-show outer `keep if` with inner=false: must NOT fault with mismatch!
+        let reshown = adopt_component_view(
+            &v_ft.plan,
+            &v_tf.plan,
+            card_ft,
+            card_tf,
+            &hidden2.view,
+            &hidden2.nested,
+            &hidden2.remap,
+            hidden2.next_engine_id,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env,
+            place,
+            &pair_same_structure(&v_ft, &v_tf),
+        )
+        .expect("re-show keep-if child with inner=false");
+        apply_ops_to_live_scene(&mut scene, &reshown.operations, "keep_if_inner reshow");
+        assert_eq!(reshown.view.showing[0], Some(0));
+        assert!(reshown.nested[0].state.made_with.is_some());
+        assert_eq!(reshown.nested[0].state.showing[0], None);
+        assert!(scene.collect_subtree_text(0).is_empty());
+    }
+
+    #[test]
+    fn adopt_component_view_reconciles_sibling_order_beyond_64_nested_boxes_in_live_scene() {
+        // Run with an 8 MiB stack so unoptimized debug builds of `taffy` / `primer_compile`
+        // over 72 nested layout boxes never overflow the default 2 MiB Rust test thread stack.
+        std::thread::Builder::new()
+            .name("deep-72-box-adopt".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+                let make_chain = |comp_name: &str, prefix: &str, depth: usize, leaf_body: &str| {
+                    let mut s = format!("component {comp_name}\n  view\n");
+                    for d in 0..depth {
+                        let indent = "  ".repeat(d + 2);
+                        s.push_str(&format!("{indent}column id=\"{prefix}_{d}\"\n"));
+                    }
+                    let leaf_indent = "  ".repeat(depth + 2);
+                    for line in leaf_body.lines() {
+                        s.push_str(&format!("{leaf_indent}{line}\n"));
+                    }
+                    s
+                };
+                let make_deep = |badge_first: bool| {
+                    let leaf_body = if badge_first {
+                        "Badge\ntext \"DeepHi\" id=\"hi\""
+                    } else {
+                        "text \"DeepHi\" id=\"hi\"\nBadge"
+                    };
+                    // 3 chained components * 24 nested columns = 72 nested layout boxes (> MAX_TYPE_DEPTH = 64)!
+                    format!(
+                        r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Badge
+  view
+    text "DeepBadge" id="badge_txt"
+
+{}
+{}
+{}
+"##,
+                        make_chain("Leaf", "l", 24, leaf_body),
+                        make_chain("Mid", "m", 24, "Leaf"),
+                        make_chain("Card", "c", 24, "Mid"),
+                    )
+                };
+
+                let v1 = build_empty(&make_deep(false), "opened");
+                let v2 = build_empty(&make_deep(true), "opened");
+                let env = nux_machine::Environment::default();
+                let place = nux_machine::Place::default();
+                let card_v1 = component_by_name(&v1.plan, "Card");
+                let card_v2 = component_by_name(&v2.plan, "Card");
+
+                let (view1, nested1, init_writes) =
+                    nux_machine::component_view(&v1.plan, card_v1, &[], &[], env.clone(), place)
+                        .expect("v1 deep");
+                let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+                let mut scene = nux_engine::Scene::with_size(400.0, 800.0);
+                apply_ops_to_live_scene(&mut scene, &init_ops, "deep_72 init");
+                let next_id = init_writes
+                    .iter()
+                    .filter_map(|w| match w {
+                        Write::Create { id, .. } => Some(*id),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                let remap1 = IdRemap::identity();
+                // nested1: [0] = Mid, [1] = Leaf, [2] = Badge
+                let leaf_col_id = component_view_element_engine_ids(
+                    &v1,
+                    "Leaf",
+                    "l_23",
+                    &nested1[1].state,
+                    &remap1,
+                )[0];
+                let hi_id = component_view_element_engine_ids(
+                    &v1,
+                    "Leaf",
+                    "hi",
+                    &nested1[1].state,
+                    &remap1,
+                )[0];
+                let badge_id = nested1[2].state.made_with.expect("badge root");
+                assert_eq!(live_scene_box_children(&scene, leaf_col_id), vec![hi_id, badge_id]);
+
+                let adopted = adopt_component_view(
+                    &v1.plan,
+                    &v2.plan,
+                    card_v1,
+                    card_v2,
+                    &view1,
+                    &nested1,
+                    &remap1,
+                    next_id,
+                    &[],
+                    SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+                    env,
+                    place,
+                    &pair_same_structure(&v1, &v2),
+                )
+                .expect("adopt deep 72-level multi-component sibling reorder");
+
+                apply_ops_to_live_scene(&mut scene, &adopted.operations, "deep_72 adopt");
+                assert_eq!(
+                    live_scene_box_children(&scene, leaf_col_id),
+                    vec![badge_id, hi_id],
+                    "iterative traversal must reconcile sibling order past depth 64 in multi-component trees"
+                );
+            })
+            .expect("spawn deep test thread")
+            .join()
+            .expect("deep test thread panicked");
     }
 }

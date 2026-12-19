@@ -26018,7 +26018,7 @@ mod tests {
                 })
             }
             fn get_path(&self, glyph: GlyphId) -> RawPath {
-                if glyph == b' ' as u16 {
+                if glyph == b' ' as u16 || glyph == b'\n' as u16 {
                     return RawPath::default();
                 }
                 let mut p = RawPath::default();
@@ -26049,54 +26049,78 @@ mod tests {
                 let Some(first) = runs.first() else {
                     return Vec::new();
                 };
-                let mut glyphs: Vec<(GlyphId, u32, f32)> = Vec::new();
-                let mut i = 0usize;
-                while i < text.len() {
-                    let cp = text[i];
-                    if !first.disable_ligatures
-                        && cp == u32::from('f')
-                        && text.get(i + 1) == Some(&u32::from('i'))
-                    {
-                        glyphs.push((0xFB01, i as u32, first.size * 0.7));
-                        i += 2;
-                        continue;
+                // Split on hard line breaks (`\n`) into distinct `Paragraph`s, including
+                // the trailing `\n` as a zero-width glyph at the end of its paragraph —
+                // matching `HbFont` / `unicode-bidi` behavior so `Font::shape_text` closes
+                // word breaks cleanly and multi-paragraph height clipping is exercised faithfully.
+                let mut paragraphs = Vec::new();
+                let mut seg_start = 0usize;
+                while seg_start < text.len() {
+                    let seg_end = text[seg_start..]
+                        .iter()
+                        .position(|&cp| cp == u32::from('\n'))
+                        .map_or(text.len(), |rel| seg_start + rel + 1);
+                    let mut glyphs: Vec<(GlyphId, u32, f32)> = Vec::new();
+                    let mut i = seg_start;
+                    while i < seg_end {
+                        let cp = text[i];
+                        if !first.disable_ligatures
+                            && cp == u32::from('f')
+                            && i + 1 < seg_end
+                            && text.get(i + 1) == Some(&u32::from('i'))
+                        {
+                            glyphs.push((0xFB01, i as u32, first.size * 0.7));
+                            i += 2;
+                            continue;
+                        }
+                        if cp == u32::from('e')
+                            && i + 1 < seg_end
+                            && text.get(i + 1) == Some(&0x0301)
+                        {
+                            glyphs.push((b'e' as u16, i as u32, first.size * 0.5));
+                            glyphs.push((0x0301, i as u32, 0.0));
+                            i += 2;
+                            continue;
+                        }
+                        let adv = if cp == u32::from('\n') {
+                            0.0
+                        } else if cp == u32::from(' ') {
+                            first.size * 0.3
+                        } else {
+                            first.size * 0.5
+                        };
+                        glyphs.push(((cp as u16).max(1), i as u32, adv));
+                        i += 1;
                     }
-                    if cp == u32::from('e') && text.get(i + 1) == Some(&0x0301) {
-                        glyphs.push((b'e' as u16, i as u32, first.size * 0.5));
-                        glyphs.push((0x0301, i as u32, 0.0));
-                        i += 2;
-                        continue;
+                    if !glyphs.is_empty() {
+                        let is_rtl = text
+                            .get(seg_start)
+                            .is_some_and(|&cp| (0x0600..=0x06FF).contains(&cp));
+                        let mut gr = GlyphRun::new(glyphs.len());
+                        gr.font = first.font.clone();
+                        gr.size = first.size;
+                        gr.line_height = first.line_height;
+                        gr.letter_spacing = first.letter_spacing;
+                        gr.style_id = first.style_id;
+                        gr.level = u8::from(is_rtl);
+                        let mut x = 0.0f32;
+                        gr.xpos[0] = 0.0;
+                        for (gi, (gid, ti, adv)) in glyphs.into_iter().enumerate() {
+                            gr.glyphs[gi] = gid;
+                            gr.text_indices[gi] = ti;
+                            gr.advances[gi] = adv;
+                            gr.offsets[gi] = Vec2D::default();
+                            x += adv;
+                            gr.xpos[gi + 1] = x;
+                        }
+                        paragraphs.push(Paragraph {
+                            runs: vec![gr],
+                            level: u8::from(is_rtl),
+                        });
                     }
-                    let adv = if cp == u32::from(' ') {
-                        first.size * 0.3
-                    } else {
-                        first.size * 0.5
-                    };
-                    glyphs.push(((cp as u16).max(1), i as u32, adv));
-                    i += 1;
+                    seg_start = seg_end;
                 }
-                let is_rtl = text.first().is_some_and(|&cp| (0x0600..=0x06FF).contains(&cp));
-                let mut gr = GlyphRun::new(glyphs.len());
-                gr.font = first.font.clone();
-                gr.size = first.size;
-                gr.line_height = first.line_height;
-                gr.letter_spacing = first.letter_spacing;
-                gr.style_id = first.style_id;
-                gr.level = u8::from(is_rtl);
-                let mut x = 0.0f32;
-                gr.xpos[0] = 0.0;
-                for (gi, (gid, ti, adv)) in glyphs.into_iter().enumerate() {
-                    gr.glyphs[gi] = gid;
-                    gr.text_indices[gi] = ti;
-                    gr.advances[gi] = adv;
-                    gr.offsets[gi] = Vec2D::default();
-                    x += adv;
-                    gr.xpos[gi + 1] = x;
-                }
-                vec![Paragraph {
-                    runs: vec![gr],
-                    level: u8::from(is_rtl),
-                }]
+                paragraphs
             }
         }
 
@@ -27040,6 +27064,262 @@ mod tests {
             assert_eq!(
                 before_deco_x, base_deco_x,
                 "{label}: decoration x position jumped on no-wrap preview!"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
+    fn text_reveal_before_text_drives_displayed_len_and_caret_bounds() {
+        use crate::text::{
+            PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_SIZING,
+            PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_WIDTH, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+
+        // Finding 7: When `set_text_reveal_before_text` is active alongside `set_text_reveal_chars`,
+        // `text_reveal_displayed_len` and `text_reveal_caret_bounds` must query the active preview
+        // snapshot (matching painting 1-to-1) rather than the hidden authored text.
+        let mut scene = Scene::with_size(260.0, 100.0);
+        scene.set_default_font(make_reveal_cluster_test_font());
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_TEXT, Some(ROOT), None)
+            .set_unsigned(ObjectRef::Id(1), PROP_TEXT_SIZING, 1)
+            .set_number(ObjectRef::Id(1), PROP_TEXT_WIDTH, 200.0)
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(3, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(3), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(3), PROP_TEXT_RUN_TEXT, "Much Longer After");
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let text_ref = ObjectRef::Id(1);
+        assert_eq!(scene.text_reveal_displayed_len(text_ref), Some(17));
+        let authored_end = scene.text_reveal_caret_bounds(text_ref, 17).unwrap();
+        assert!(authored_end.min_x > 100.0);
+
+        // Activate preview `"Old"` (3 glyphs * 10px = 30px) + reveal limit 2 (`"Ol"` = 20px).
+        assert!(scene.set_text_reveal_before_text(text_ref, Some("Old")));
+        assert!(scene.set_text_reveal_chars(text_ref, Some(2)));
+        assert_eq!(
+            scene.text_reveal_displayed_len(text_ref),
+            Some(3),
+            "displayed_len must reflect active preview text"
+        );
+        let c0 = scene.text_reveal_caret_bounds(text_ref, 0).unwrap();
+        let c2 = scene.text_reveal_caret_bounds(text_ref, 2).unwrap();
+        let c3 = scene.text_reveal_caret_bounds(text_ref, 3).unwrap();
+        let c99 = scene.text_reveal_caret_bounds(text_ref, 99).unwrap();
+        assert!((c0.min_x - 0.0).abs() < 0.1);
+        assert!((c2.min_x - 20.0).abs() < 0.5, "got {c2:?}");
+        assert!((c3.min_x - 30.0).abs() < 0.5, "got {c3:?}");
+        assert_eq!(
+            c99.min_x, c3.min_x,
+            "caret over preview must clamp at preview end (30px), not authored end ({authored_end:?})"
+        );
+
+        // Clearing preview restores authored length and caret span cleanly.
+        assert!(scene.set_text_reveal_before_text(text_ref, None));
+        assert_eq!(scene.text_reveal_displayed_len(text_ref), Some(17));
+        assert_eq!(
+            scene.text_reveal_caret_bounds(text_ref, 17).unwrap().min_x,
+            authored_end.min_x
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
+    fn text_reveal_respects_height_clipping_across_hard_paragraph_breaks() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_DECORATION_LINE, PROP_TEXT_HEIGHT, PROP_TEXT_OVERFLOW,
+            PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_SIZING,
+            PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_WIDTH, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+            TYPE_TEXT_STYLE_DECORATION,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        // Finding 8: With 20px text in a solved 25px-tall box, `"abcdef\nghi"` / `"abc\ndef"`
+        // has two hard paragraphs (para 0 line 0: y 0..20, para 1 line 0: y 20..40 > 25.5).
+        // Both Hidden (1) and Ellipsis (3) overflow must clip paragraph 1 across standard paint,
+        // ShaderPaint glyph items, decorations, AND `text_reveal_caret_bounds` (for authored AND
+        // `reveal_before_text` preview)!
+        //
+        // Case A: Real Taffy-solved `Display::Flex` box (`width=200, height=25`) where Taffy
+        // itself solves `layout_height == 25.0` with zero manual overrides.
+        for (overflow, use_before) in [(1u32, false), (3u32, false), (1u32, true), (3u32, true)] {
+            let mut scene = Scene::with_size(200.0, 25.0);
+            scene.set_default_font(make_reveal_cluster_test_font());
+
+            let authored = if use_before { "Placeholder" } else { "abcdef\nghi" };
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1) // Flex (cross-axis stretches height=25)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 25.0)
+                .create(3, TYPE_TEXT, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(3), PROP_TEXT_SIZING, 2) // Fixed
+                .set_number(ObjectRef::Id(3), PROP_TEXT_WIDTH, 200.0)
+                .set_number(ObjectRef::Id(3), PROP_TEXT_HEIGHT, 25.0)
+                .set_unsigned(ObjectRef::Id(3), PROP_TEXT_OVERFLOW, overflow)
+                .create(4, TYPE_TEXT_STYLE, Some(ObjectRef::Id(3)), None)
+                .set_number(ObjectRef::Id(4), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(5, TYPE_FILL, Some(ObjectRef::Id(4)), None)
+                .create(6, TYPE_SOLID_COLOR, Some(ObjectRef::Id(5)), None)
+                .set_color(ObjectRef::Id(6), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+                .create(7, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(4)), None)
+                .set_unsigned(ObjectRef::Id(7), PROP_TEXT_DECORATION_LINE, 1)
+                .create(8, TYPE_TEXT_RUN, Some(ObjectRef::Id(3)), None)
+                .set_id(ObjectRef::Id(8), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(4))
+                .set_text(ObjectRef::Id(8), PROP_TEXT_RUN_TEXT, authored);
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+
+            let text_ref = ObjectRef::Id(3);
+            let text_id = TextId(scene.tree.payload(scene.resolve_ref(text_ref).unwrap()));
+            let t = scene.texts.text(text_id).unwrap();
+            assert!(
+                (t.layout_height - 25.0).abs() < 0.5,
+                "expected Taffy-solved layout_height 25.0, got {}",
+                t.layout_height
+            );
+            if use_before {
+                assert!(scene.set_text_reveal_before_text(text_ref, Some("abcdef\nghi")));
+            }
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            scene.draw(&mut renderer, &mut factory);
+
+            // 1. Standard outline path bounds stay on line 0 (<= 25.5px).
+            let render_max_y = scene
+                .texts
+                .text(text_id)
+                .unwrap()
+                .render_styles
+                .iter()
+                .filter(|rs| rs.has_glyphs)
+                .map(|rs| rs.raw.bounds().max_y)
+                .fold(0.0f32, f32::max);
+            assert!(
+                render_max_y <= 25.5,
+                "overflow={overflow} before={use_before}: standard render path painted clipped 2nd paragraph (max_y={render_max_y})"
+            );
+
+            // 2. ShaderPaint glyph items: all on line_index == 0, never leaking `"ghi"`.
+            //    - Hidden => 6 glyphs (`"abcdef"`)
+            //    - Ellipsis => when `layout_width == 60` (authored) -> `"abc..."` (6 glyphs);
+            //      when `layout_width == 110` (`"Placeholder"` reserved box) -> `"abcdef..."` (9 glyphs)!
+            scene.texts.prepare_glyph_paint_data(text_id);
+            let items = scene.texts.glyph_paint_items(text_id);
+            let expected_glyphs = if overflow == 3 && use_before { 9 } else { 6 };
+            assert_eq!(
+                items.len(),
+                expected_glyphs,
+                "overflow={overflow} before={use_before}: clipped 2nd paragraph leaked into glyph paint items"
+            );
+            assert!(items.iter().all(|it| it.meta.line_index == 0));
+
+            // 3. Decoration paths stay on line 0 (<= 25.5px).
+            let deco_max_y = scene
+                .texts
+                .decoration_paths(text_id)
+                .iter()
+                .map(|d| d.raw_path.bounds().max_y)
+                .fold(0.0f32, f32::max);
+            assert!(
+                deco_max_y <= 25.5,
+                "overflow={overflow} before={use_before}: decoration painted clipped 2nd paragraph (max_y={deco_max_y})"
+            );
+
+            // 4. Reveal caret across ALL scalar steps 0..=10 must stay strictly on line 0!
+            let len = scene.text_reveal_displayed_len(text_ref).unwrap();
+            assert_eq!(len, 10);
+            let carets: Vec<Aabb> = (0..=len)
+                .map(|k| scene.text_reveal_caret_bounds(text_ref, k).unwrap())
+                .collect();
+            for (k, rect) in carets.iter().enumerate() {
+                assert!(
+                    rect.max_y <= 25.5,
+                    "overflow={overflow} before={use_before}: caret at k={k} jumped to clipped 2nd paragraph: {rect:?}"
+                );
+            }
+            let expected_end_x = if overflow == 3 && use_before { 90.0 } else { 60.0 };
+            assert!(
+                (carets[len].min_x - expected_end_x).abs() < 0.5,
+                "overflow={overflow} before={use_before}: final caret x should clamp at {expected_end_x}, got {:?}",
+                carets.iter().map(|r| r.min_x).collect::<Vec<_>>()
+            );
+        }
+
+        // Case B: Real HarfBuzz font (`HbFont` / `roboto-input.ttf`) on `"abc\ndef"` with
+        // solved 200x25 box (wide enough that `"abc"` fits easily on line 0, verifying that
+        // `next_line_clips_height` across the paragraph break appends `"..."` under Ellipsis
+        // AND clips paragraph 1 under both Hidden and Ellipsis!).
+        let hb_font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+        for overflow in [1u32, 3u32] {
+            let mut scene = Scene::with_size(200.0, 25.0);
+            scene.set_default_font(hb_font.clone());
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 25.0)
+                .create(3, TYPE_TEXT, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(3), PROP_TEXT_SIZING, 2)
+                .set_number(ObjectRef::Id(3), PROP_TEXT_WIDTH, 200.0)
+                .set_number(ObjectRef::Id(3), PROP_TEXT_HEIGHT, 25.0)
+                .set_unsigned(ObjectRef::Id(3), PROP_TEXT_OVERFLOW, overflow)
+                .create(4, TYPE_TEXT_STYLE, Some(ObjectRef::Id(3)), None)
+                .set_number(ObjectRef::Id(4), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(5, TYPE_FILL, Some(ObjectRef::Id(4)), None)
+                .create(6, TYPE_SOLID_COLOR, Some(ObjectRef::Id(5)), None)
+                .set_color(ObjectRef::Id(6), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+                .create(7, TYPE_TEXT_RUN, Some(ObjectRef::Id(3)), None)
+                .set_id(ObjectRef::Id(7), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(4))
+                .set_text(ObjectRef::Id(7), PROP_TEXT_RUN_TEXT, "abc\ndef");
+            scene.apply_command_buffer(&b.finish()).expect("apply hb");
+            scene.advance(0.0);
+
+            let text_ref = ObjectRef::Id(3);
+            let text_id = TextId(scene.tree.payload(scene.resolve_ref(text_ref).unwrap()));
+            scene.texts.set_solved_size(text_id, 200.0, 25.0);
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            scene.draw(&mut renderer, &mut factory);
+
+            scene.texts.prepare_glyph_paint_data(text_id);
+            let items = scene.texts.glyph_paint_items(text_id);
+            assert_eq!(
+                items.len(),
+                if overflow == 3 { 6 } else { 3 },
+                "HbFont overflow={overflow}: expected {} glyphs on line 0",
+                if overflow == 3 { 6 } else { 3 }
+            );
+            assert!(items.iter().all(|it| it.meta.line_index == 0));
+            let caret_end = scene.text_reveal_caret_bounds(text_ref, 7).unwrap();
+            assert!(
+                caret_end.max_y <= 25.5,
+                "HbFont overflow={overflow}: caret jumped to clipped 2nd paragraph: {caret_end:?}"
             );
         }
     }

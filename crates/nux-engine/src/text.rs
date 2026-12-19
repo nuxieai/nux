@@ -320,16 +320,59 @@ fn scalar_limit_to_shaped_glyph_cutoff_parts(
     (last_glyph as usize).saturating_add(1)
 }
 
-/// Shared displayed-scalar-to-shaped-glyph cutoff for a [`TextEntry`].
+/// Shared displayed-scalar-to-shaped-glyph cutoff for a [`TextEntry`], reading
+/// the active preview snapshot when `reveal_before_text` is set so painting,
+/// `displayed_len`, and `reveal_caret_rect` stay 1-to-1 consistent.
 pub(crate) fn scalar_limit_to_shaped_glyph_cutoff(
     entry: &TextEntry,
     visible_chars: usize,
 ) -> usize {
-    scalar_limit_to_shaped_glyph_cutoff_parts(
-        &entry.codepoints,
-        &entry.glyph_lookup,
-        visible_chars,
-    )
+    if entry.reveal_before_text.is_some() {
+        let Some(before) = entry.reveal_before_shaped.as_ref() else {
+            return 0;
+        };
+        scalar_limit_to_shaped_glyph_cutoff_parts(
+            &before.codepoints,
+            &before.glyph_lookup,
+            visible_chars,
+        )
+    } else {
+        scalar_limit_to_shaped_glyph_cutoff_parts(
+            &entry.codepoints,
+            &entry.glyph_lookup,
+            visible_chars,
+        )
+    }
+}
+
+/// Whether the next visible line after `(pidx, lidx)` — either in the same
+/// paragraph or in a subsequent non-empty paragraph after a hard line break —
+/// exceeds `box_height`.
+fn next_line_clips_height(
+    active_lines: &[Vec<GlyphLine>],
+    pidx: usize,
+    lidx: usize,
+    y: f32,
+    paragraph_spacing: f32,
+    box_height: f32,
+) -> bool {
+    if let Some(next_in_para) = active_lines
+        .get(pidx)
+        .and_then(|pl| pl.get(lidx.saturating_add(1)))
+    {
+        return y + next_in_para.bottom > box_height + 0.5;
+    }
+    let Some(cur_last) = active_lines.get(pidx).and_then(|pl| pl.last()) else {
+        return false;
+    };
+    let mut next_y = y + cur_last.bottom + paragraph_spacing;
+    for next_para in active_lines.get(pidx.saturating_add(1)..).unwrap_or(&[]) {
+        if let Some(first_line) = next_para.first() {
+            return next_y + first_line.bottom > box_height + 0.5;
+        }
+        next_y += paragraph_spacing;
+    }
+    false
 }
 
 #[inline]
@@ -963,18 +1006,36 @@ impl TextTable {
     }
 
     /// Number of displayed Unicode scalar values in `id` (after CSS `text-transform` /
-    /// `white-space`), ensuring HarfRust shaping has populated `entry.codepoints`.
+    /// `white-space`), matching the active preview text when `reveal_before_text` is set.
     pub fn displayed_len(&mut self, id: TextId) -> Option<usize> {
         if !self.texts.get(id.as_usize()).is_some_and(|t| t.alive) {
             return None;
         }
         self.ensure_shaped(id);
+        let has_before = self
+            .texts
+            .get(id.as_usize())
+            .is_some_and(|t| t.reveal_before_text.is_some());
+        if has_before {
+            let wrap_width = match self.texts.get(id.as_usize()) {
+                Some(t) if t.layout_width.is_finite() => t.layout_width.max(0.0),
+                Some(t) if t.sizing != TextSizing::AutoWidth && t.width > 0.0 => t.width,
+                _ => -1.0,
+            };
+            self.ensure_reveal_before_shaped(id, wrap_width);
+            return self.text(id).map(|entry| {
+                entry
+                    .reveal_before_shaped
+                    .as_ref()
+                    .map_or(0, |b| b.codepoints.len())
+            });
+        }
         self.text(id).map(|entry| entry.codepoints.len())
     }
 
     /// Compute the text-local caret rectangle immediately after the last revealed cluster
     /// for `visible_chars` displayed scalars, using the shared `scalar_limit_to_shaped_glyph_cutoff`
-    /// helper over `entry.lines` without mutating Taffy layout.
+    /// helper over the active (preview or authored) lines without mutating Taffy layout.
     pub fn reveal_caret_rect(&mut self, id: TextId, visible_chars: usize) -> Option<Aabb> {
         if !self.texts.get(id.as_usize()).is_some_and(|t| t.alive) {
             return None;
@@ -986,12 +1047,33 @@ impl TextTable {
             _ => -1.0,
         };
         self.layout_lines_for_width(id, wrap_width);
+        self.ensure_reveal_before_shaped(id, wrap_width);
 
         let entry = self.text(id)?;
+        let use_before = entry.reveal_before_text.is_some();
+        let (active_paragraphs, active_lines, active_glyph_lookup, active_bounds) = if use_before {
+            if let Some(before) = entry.reveal_before_shaped.as_ref() {
+                (
+                    before.paragraphs.as_slice(),
+                    before.lines.as_slice(),
+                    &before.glyph_lookup,
+                    before.bounds,
+                )
+            } else {
+                (&[][..], &[][..], &entry.glyph_lookup, Aabb::default())
+            }
+        } else {
+            (
+                entry.paragraphs.as_slice(),
+                entry.lines.as_slice(),
+                &entry.glyph_lookup,
+                entry.bounds,
+            )
+        };
         let align_width = if wrap_width >= 0.0 {
             wrap_width
         } else {
-            entry.bounds.width()
+            entry.bounds.width().max(active_bounds.width())
         };
         let box_height = if entry.layout_height.is_finite() && entry.layout_height > 0.0 {
             entry.layout_height
@@ -1000,10 +1082,10 @@ impl TextTable {
         } else {
             0.0
         };
-        let y_offset = if box_height > entry.bounds.height() {
+        let y_offset = if box_height > active_bounds.height() {
             match entry.vertical_align {
-                VerticalTextAlign::Middle => (box_height - entry.bounds.height()) * 0.5,
-                VerticalTextAlign::Bottom => box_height - entry.bounds.height(),
+                VerticalTextAlign::Middle => (box_height - active_bounds.height()) * 0.5,
+                VerticalTextAlign::Bottom => box_height - active_bounds.height(),
                 VerticalTextAlign::Top | VerticalTextAlign::Unknown(_) => 0.0,
             }
         } else {
@@ -1021,29 +1103,35 @@ impl TextTable {
         let mut first_line_start: Option<Aabb> = None;
         let mut first_logical_leading: Option<(usize, Aabb)> = None;
         let mut best: Option<(usize, Aabb)> = None;
+        let mut total_line_idx: usize = 0;
 
-        'para_loop: for (pidx, paragraph) in entry.paragraphs.iter().enumerate() {
-            let Some(para_lines) = entry.lines.get(pidx) else {
+        'para_loop: for (pidx, paragraph) in active_paragraphs.iter().enumerate() {
+            let Some(para_lines) = active_lines.get(pidx) else {
                 continue;
             };
             for (lidx, line) in para_lines.iter().enumerate() {
-                if clip_height && lidx > 0 && y + line.bottom > box_height + 0.5 {
+                if clip_height && total_line_idx > 0 && y + line.bottom > box_height + 0.5 {
                     break 'para_loop;
                 }
                 let next_clips = clip_height
-                    && para_lines
-                        .get(lidx.saturating_add(1))
-                        .is_some_and(|nl| y + nl.bottom > box_height + 0.5);
-                let is_last = next_clips
-                    || (pidx.saturating_add(1) == entry.paragraphs.len()
+                    && next_line_clips_height(
+                        active_lines,
+                        pidx,
+                        lidx,
+                        y,
+                        entry.paragraph_spacing,
+                        box_height,
+                    );
+                let is_last_visible = next_clips
+                    || (pidx.saturating_add(1) == active_paragraphs.len()
                         && lidx.saturating_add(1) == para_lines.len());
                 let ordered = OrderedLine::new(
                     paragraph,
                     line,
                     align_width,
                     entry.align,
-                    want_ellipsis,
-                    is_last,
+                    want_ellipsis && is_last_visible,
+                    !next_clips,
                     &mut ellipsis_run,
                     y + line.baseline,
                 );
@@ -1065,7 +1153,7 @@ impl TextTable {
                     } else {
                         run.text_indices.get(gi).copied()
                     };
-                    if let Some(cluster_end) = glyph_cluster_end_index(&entry.glyph_lookup, cp_opt) {
+                    if let Some(cluster_end) = glyph_cluster_end_index(active_glyph_lookup, cp_opt) {
                         let leading_x = if run.dir() == TextDirection::Ltr {
                             x
                         } else {
@@ -1120,11 +1208,15 @@ impl TextTable {
                     x += adv;
                     itr.advance();
                 }
+                total_line_idx = total_line_idx.saturating_add(1);
+                if next_clips {
+                    break 'para_loop;
+                }
             }
             if let Some(last) = para_lines.last() {
                 y += last.bottom;
             }
-            if pidx.saturating_add(1) < entry.paragraphs.len() {
+            if pidx.saturating_add(1) < active_paragraphs.len() {
                 y += entry.paragraph_spacing;
             }
         }
@@ -2186,19 +2278,26 @@ impl TextTable {
             let pressable_run_ranges = &entry.pressable_run_ranges;
             let pressable_run_bounds = &mut entry.pressable_run_bounds;
 
+            let mut total_line_idx: usize = 0;
+
             'para_loop: for (pidx, paragraph) in active_paragraphs.iter().enumerate() {
                 let Some(para_lines) = active_lines.get(pidx) else {
                     continue;
                 };
                 for (lidx, line) in para_lines.iter().enumerate() {
-                    if clip_height && lidx > 0 && y + line.bottom > box_height + 0.5 {
+                    if clip_height && total_line_idx > 0 && y + line.bottom > box_height + 0.5 {
                         break 'para_loop;
                     }
                     let next_clips = clip_height
-                        && para_lines
-                            .get(lidx.saturating_add(1))
-                            .is_some_and(|nl| y + nl.bottom > box_height + 0.5);
-                    let is_last = next_clips
+                        && next_line_clips_height(
+                            active_lines,
+                            pidx,
+                            lidx,
+                            y,
+                            paragraph_spacing,
+                            box_height,
+                        );
+                    let is_last_visible = next_clips
                         || (pidx.saturating_add(1) == active_paragraphs.len()
                             && lidx.saturating_add(1) == para_lines.len());
                     let ordered = OrderedLine::new(
@@ -2206,8 +2305,8 @@ impl TextTable {
                         line,
                         align_width,
                         align,
-                        want_ellipsis,
-                        is_last,
+                        want_ellipsis && is_last_visible,
+                        !next_clips,
                         &mut ellipsis_run,
                         y + line.baseline,
                     );
@@ -2347,6 +2446,7 @@ impl TextTable {
                         }
                         itr.advance();
                     }
+                    total_line_idx = total_line_idx.saturating_add(1);
                     if next_clips {
                         break 'para_loop;
                     }
@@ -2523,14 +2623,19 @@ impl TextTable {
                 continue;
             };
             for (lidx, line) in para_lines.iter().enumerate() {
-                if clip_height && lidx > 0 && y + line.bottom > box_height + 0.5 {
+                if clip_height && line_index > 0 && y + line.bottom > box_height + 0.5 {
                     break 'para_loop;
                 }
                 let next_clips = clip_height
-                    && para_lines
-                        .get(lidx.saturating_add(1))
-                        .is_some_and(|nl| y + nl.bottom > box_height + 0.5);
-                let is_last = next_clips
+                    && next_line_clips_height(
+                        active_lines,
+                        pidx,
+                        lidx,
+                        y,
+                        entry.paragraph_spacing,
+                        box_height,
+                    );
+                let is_last_visible = next_clips
                     || (pidx.saturating_add(1) == active_paragraphs.len()
                         && lidx.saturating_add(1) == para_lines.len());
                 let ordered = OrderedLine::new(
@@ -2538,8 +2643,8 @@ impl TextTable {
                     line,
                     align_width,
                     entry.align,
-                    want_ellipsis,
-                    is_last,
+                    want_ellipsis && is_last_visible,
+                    !next_clips,
                     &mut ellipsis_run,
                     y + line.baseline,
                 );
@@ -2776,20 +2881,26 @@ impl TextTable {
         let mut y = y_offset;
         let mut ellipsis_run = GlyphRun::new(0);
         let want_ellipsis = entry.overflow == TextOverflow::Ellipsis && wrap_width >= 0.0;
+        let mut total_line_idx: usize = 0;
 
         'para_loop: for (pidx, paragraph) in active_paragraphs.iter().enumerate() {
             let Some(para_lines) = active_lines.get(pidx) else {
                 continue;
             };
             for (lidx, line) in para_lines.iter().enumerate() {
-                if clip_height && lidx > 0 && y + line.bottom > box_height + 0.5 {
+                if clip_height && total_line_idx > 0 && y + line.bottom > box_height + 0.5 {
                     break 'para_loop;
                 }
                 let next_clips = clip_height
-                    && para_lines
-                        .get(lidx.saturating_add(1))
-                        .is_some_and(|nl| y + nl.bottom > box_height + 0.5);
-                let is_last = next_clips
+                    && next_line_clips_height(
+                        active_lines,
+                        pidx,
+                        lidx,
+                        y,
+                        entry.paragraph_spacing,
+                        box_height,
+                    );
+                let is_last_visible = next_clips
                     || (pidx.saturating_add(1) == active_paragraphs.len()
                         && lidx.saturating_add(1) == para_lines.len());
                 let ordered = OrderedLine::new(
@@ -2797,8 +2908,8 @@ impl TextTable {
                     line,
                     align_width,
                     entry.align,
-                    want_ellipsis,
-                    is_last,
+                    want_ellipsis && is_last_visible,
+                    !next_clips,
                     &mut ellipsis_run,
                     y + line.baseline,
                 );
@@ -2853,6 +2964,7 @@ impl TextTable {
                     }
                     itr.advance();
                 }
+                total_line_idx = total_line_idx.saturating_add(1);
                 if next_clips {
                     break 'para_loop;
                 }

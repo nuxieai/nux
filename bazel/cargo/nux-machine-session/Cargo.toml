@@ -20,5 +20,6 @@ path = "lib.rs"
 "nux-scene-driver" = { "path" = "../nux-scene-driver" }
 
 [dev-dependencies]
+"nux-engine" = { "path" = "../nux-engine", "default-features" = false }
 "primer-compile" = { "path" = "../primer-compile" }
 "primer-folder" = { "path" = "../primer-folder" }

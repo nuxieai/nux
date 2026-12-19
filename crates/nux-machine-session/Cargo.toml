@@ -17,6 +17,7 @@ nux-scene-driver = { path = "../nux-scene-driver" }
 [dev-dependencies]
 # Builds the bytes a test opens, as a server builds them at publish. Never a
 # normal dependency: the session carries no compiler.
+nux-engine = { path = "../nux-engine", default-features = false }
 primer-compile = { path = "../primer-compile" }
 primer-folder = { path = "../primer-folder" }
 
