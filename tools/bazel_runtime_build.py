@@ -502,6 +502,7 @@ class BazelRuntime:
             if target not in ANDROID_TARGETS:
                 raise ValueError(f"unsupported Android target: {target}")
             flags.extend(["--extra_toolchains=@androidndk//:all",
+                          "--@rules_rust//rust/settings:extra_rustc_flag=-Cforce-unwind-tables=no",
                           "--@rules_rust//rust/settings:extra_rustc_flag=-Clink-arg=-Wl,-z,max-page-size=16384"])
             ndk = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT")
             if not ndk and os.environ.get("ANDROID_HOME"):

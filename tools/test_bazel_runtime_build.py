@@ -279,6 +279,7 @@ class AndroidConfigurationTests(unittest.TestCase):
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cdebuginfo=0", options)
             self.assertIn(f"--action_env=BINDGEN_EXTRA_CLANG_ARGS=--target={TARGET}23 "
                           f"--sysroot={prebuilt}/sysroot -I{prebuilt}/sysroot/usr/include/{TARGET}", options)
+            self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cforce-unwind-tables=no", options)
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Clink-arg=-Wl,-z,max-page-size=16384", options)
 
     def test_ndk_validates_source_properties_without_requiring_version_directory_name(self):
