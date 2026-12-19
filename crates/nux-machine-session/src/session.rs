@@ -378,12 +378,37 @@ pub enum SlotValue<'a> {
 /// One session, as the C interface holds it and as a Rust host or a test
 /// drives it: [`Session::delivery`] begins each call that delivers
 /// something, and [`Session::rows`] reads what it gave.
+fn collect_event_starts(plan: &Plan) -> std::sync::Arc<[EntryId]> {
+    plan.tables()
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(entry_idx, entry)| match entry.on {
+            On::Event(_) => u32::try_from(entry_idx).ok().map(EntryId),
+            On::Becomes(_) | On::BecomesNot(_) | On::Api | On::Rest(_) => None,
+        })
+        .collect()
+}
+
+fn start_event_for(plan: &Plan, entry_id: EntryId) -> Option<primer_plan::Start<'_>> {
+    let t = plan.tables();
+    let entry = t.entries.get(entry_id.index())?;
+    match entry.on {
+        On::Event(name) => Some(primer_plan::Start {
+            place: entry.starts,
+            event: t.string(name).unwrap_or_default(),
+        }),
+        On::Becomes(_) | On::BecomesNot(_) | On::Api | On::Rest(_) => None,
+    }
+}
+
 /// An immutable decoded & validated plan that can be shared across multiple
 /// [`Session`] instances (`Session::open_plan` / `Session::open_plan_standalone`)
 /// without re-decoding `plan.bin`.
 #[derive(Clone, Debug)]
 pub struct OpenedPlan {
     plan: std::sync::Arc<Plan>,
+    event_starts: std::sync::Arc<[EntryId]>,
     app_profile: bool,
 }
 
@@ -403,8 +428,10 @@ impl OpenedPlan {
         let provides = Provides::nothing()
             .performing(tables.externs.iter().map(|row| (tables.string(row.name).unwrap_or_default().to_owned(), row.place)));
         let plan = load_plan_with_limits(tables, &provides, limits).map_err(Refused::Load)?;
+        let event_starts = collect_event_starts(&plan);
         Ok(Self {
             plan: std::sync::Arc::new(plan),
+            event_starts,
             app_profile,
         })
     }
@@ -419,24 +446,38 @@ impl OpenedPlan {
         &self.plan
     }
 
+    /// How many event start entries this plan declares (aligned with
+    /// `Tables::starts()`), in O(1).
+    pub fn start_count(&self) -> usize {
+        self.event_starts.len()
+    }
+
+    /// The [`EntryId`] of the `start_index`-th event start entry (`None` when
+    /// `start_index` is out of range), in O(1).
+    pub fn start_entry_id(&self, start_index: usize) -> Option<EntryId> {
+        self.event_starts.get(start_index).copied()
+    }
+
+    /// The `index`-th event start entry (`None` when `index` is out of range),
+    /// in O(1).
+    pub fn start_event(&self, index: usize) -> Option<primer_plan::Start<'_>> {
+        let entry_id = self.start_entry_id(index)?;
+        start_event_for(&self.plan, entry_id)
+    }
+
     /// Returns whether the `start_index`-th event start entry may depend on
     /// server answers (`None` when `start_index` is out of range).
     pub fn start_entry_requires_server_answers(&self, start_index: usize) -> Option<bool> {
-        let (entry_idx, _) = self
-            .plan
-            .tables()
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| matches!(entry.on, primer_plan::On::Event(_)))
-            .nth(start_index)?;
-        let entry_id = u32::try_from(entry_idx).ok().map(primer_plan::EntryId)?;
+        let entry_id = self.start_entry_id(start_index)?;
         Some(self.plan.entry_requires_server_answers(entry_id))
     }
 }
 
 pub struct Session {
     pub(crate) plan: std::sync::Arc<Plan>,
+    /// Pre-indexed `On::Event(_)` entry ids (shared with [`OpenedPlan`]) for
+    /// O(1) indexed start enumeration.
+    event_starts: std::sync::Arc<[EntryId]>,
     /// The device the session runs on (`nux_client_host::Device`), the one
     /// place each of these is held: the copy of the record the Journey
     /// runs, once one has started; its view, and in it the client's
@@ -1741,12 +1782,12 @@ impl Session {
         if plan.app_profile {
             return Err(Refused::AppProfileRequiresStandalone);
         }
-        Self::from_arc_plan(std::sync::Arc::clone(&plan.plan), false)
+        Self::from_arc_plan(std::sync::Arc::clone(&plan.plan), std::sync::Arc::clone(&plan.event_starts), false)
     }
 
     /// Open a standalone session reusing an already-decoded [`OpenedPlan`].
     pub fn open_plan_standalone(plan: &OpenedPlan) -> Result<(Session, u64), Refused> {
-        Self::from_arc_plan(std::sync::Arc::clone(&plan.plan), true)
+        Self::from_arc_plan(std::sync::Arc::clone(&plan.plan), std::sync::Arc::clone(&plan.event_starts), true)
     }
 
     /// Returns the original global asset ordinals (`0..self.assets().len()`)
@@ -1763,19 +1804,37 @@ impl Session {
         Some(self.plan.scene_screen_assets_for_components(&components, true))
     }
 
+    /// How many event start entries this session's plan declares (aligned with
+    /// `Tables::starts()`), in O(1).
+    pub fn start_count(&self) -> usize {
+        self.event_starts.len()
+    }
+
+    /// The [`EntryId`] of the `start_index`-th event start entry (`None` when
+    /// `start_index` is out of range), in O(1).
+    pub fn start_entry_id(&self, start_index: usize) -> Option<EntryId> {
+        self.event_starts.get(start_index).copied()
+    }
+
+    /// The `index`-th event start entry (`None` when `index` is out of range),
+    /// in O(1).
+    pub fn start_event(&self, index: usize) -> Option<primer_plan::Start<'_>> {
+        let entry_id = self.start_entry_id(index)?;
+        start_event_for(&self.plan, entry_id)
+    }
+
     /// Returns whether the `start_index`-th event start entry may depend on
     /// server answers (`None` when `start_index` is out of range).
     pub fn start_entry_requires_server_answers(&self, start_index: usize) -> Option<bool> {
-        let (entry_idx, _) = self
-            .plan
-            .tables()
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| matches!(entry.on, primer_plan::On::Event(_)))
-            .nth(start_index)?;
-        let entry_id = u32::try_from(entry_idx).ok().map(primer_plan::EntryId)?;
+        let entry_id = self.start_entry_id(start_index)?;
         Some(self.plan.entry_requires_server_answers(entry_id))
+    }
+
+    /// Replaces the session's active [`Plan`] and rebuilds its pre-indexed
+    /// event start table atomically, returning the previous `Arc<Plan>`.
+    pub(crate) fn replace_plan(&mut self, plan: Plan) -> std::sync::Arc<Plan> {
+        self.event_starts = collect_event_starts(&plan);
+        core::mem::replace(&mut self.plan, std::sync::Arc::new(plan))
     }
 
     /// Whether this session was opened in standalone mode
@@ -2005,10 +2064,10 @@ impl Session {
 
     fn open_with_mode(plan: &[u8], standalone: bool, limits: PlanLimits) -> Result<(Session, u64), Refused> {
         let opened = OpenedPlan::open_with_limits(plan, limits, standalone)?;
-        Self::from_arc_plan(opened.plan, standalone)
+        Self::from_arc_plan(opened.plan, opened.event_starts, standalone)
     }
 
-    fn from_arc_plan(plan: std::sync::Arc<Plan>, standalone: bool) -> Result<(Session, u64), Refused> {
+    fn from_arc_plan(plan: std::sync::Arc<Plan>, event_starts: std::sync::Arc<[EntryId]>, standalone: bool) -> Result<(Session, u64), Refused> {
         let name = plan.name().0;
         let known = Known::start(plan.tables()).ok_or(Refused::NoStartingWorld)?;
         let mut device = Device::new(known, Counts::new(&plan), Marks::new(&plan));
@@ -2033,6 +2092,7 @@ impl Session {
             .collect();
         let session = Session {
             plan,
+            event_starts,
             device,
             rows: Vec::new(),
             ended: None,
@@ -7585,13 +7645,8 @@ impl Session {
     /// The entry surface (`Client`, `Server`, or `Web`) of the `start_index`-th
     /// event entry in the session's plan (aligned with `tables().starts()`).
     pub fn start_entry_surface(&self, start_index: usize) -> Option<primer_plan::EntrySurface> {
-        self.plan
-            .tables()
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.on, On::Event(_)))
-            .nth(start_index)
-            .map(|entry| entry.entry_surface)
+        let entry_id = self.start_entry_id(start_index)?;
+        self.plan.tables().entries.get(entry_id.index()).map(|entry| entry.entry_surface)
     }
 
     /// How many `resource` rows the session's plan declares.
