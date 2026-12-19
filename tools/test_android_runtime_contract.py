@@ -403,8 +403,99 @@ class AbiAndElfContractTests(unittest.TestCase):
 
         api23_syms = android_elf_api23._load_android_api23_symbols()
         self.assertNotIn("__android_log_is_loggable_len", api23_syms["liblog.so"][""])
-        self.assertIn(0x60000011, android_elf_api23.DISALLOWED_POST_API23_DYNAMIC_TAGS)
-        self.assertIn(0x60000012, android_elf_api23.DISALLOWED_POST_API23_DYNAMIC_TAGS)
+        self.assertIn(0x6000000F, android_elf_api23.DISALLOWED_POST_API23_DYNAMIC_TAGS)
+        self.assertIn(0x6FFFE000, android_elf_api23.DISALLOWED_POST_API23_DYNAMIC_TAGS)
+        self.assertNotIn(0x60000011, android_elf_api23.DISALLOWED_POST_API23_DYNAMIC_TAGS)
+        self.assertNotIn(0x60000012, android_elf_api23.DISALLOWED_POST_API23_DYNAMIC_TAGS)
+
+        def encode_sleb128(value: int) -> bytes:
+            out = bytearray()
+            while True:
+                byte = value & 0x7F
+                value >>= 7
+                if (value == 0 and (byte & 0x40) == 0) or (value == -1 and (byte & 0x40) != 0):
+                    out.append(byte)
+                    return bytes(out)
+                out.append(byte | 0x80)
+
+        # Valid APS2 table with 2 R_AARCH64_RELATIVE (1027) relocations grouped by info & offset delta.
+        valid_aps2 = b"".join([
+            b"APS2",
+            encode_sleb128(2),     # num_relocs
+            encode_sleb128(0x100), # base offset
+            encode_sleb128(2),     # group_size
+            encode_sleb128(1 | 2 | 8),  # grouped_by_info | grouped_by_offset_delta | has_addend
+            encode_sleb128(8),     # offset delta
+            encode_sleb128(1027),  # R_AARCH64_RELATIVE
+            encode_sleb128(0x10),  # addend 0
+            encode_sleb128(0x20),  # addend 1
+        ])
+        self.assertEqual(
+            android_elf_api23._decode_android_packed_rela_types(valid_aps2, "test.so"),
+            [1027, 1027],
+        )
+        # APS2 table containing a native TLS relocation (R_AARCH64_TLSDESC = 1031) must be rejected.
+        tls_aps2 = b"".join([
+            b"APS2",
+            encode_sleb128(1),
+            encode_sleb128(0x100),
+            encode_sleb128(1),
+            encode_sleb128(1),
+            encode_sleb128(1031),
+            encode_sleb128(8),
+        ])
+        tls_elf = fake_elf(183)
+        tls_off = len(tls_elf)
+        tls_buf = tls_elf + tls_aps2
+        with self.assertRaisesRegex(ValueError, "native ELF TLS relocation R_AARCH64_TLSDESC"):
+            android_elf_api23._validate_no_native_elf_tls(
+                data=tls_buf,
+                e_machine=183,
+                sections=[
+                    android_elf_api23._ElfSection(
+                        sh_type=0x60000002,
+                        sh_flags=0x2,
+                        sh_offset=tls_off,
+                        sh_size=len(tls_aps2),
+                        sh_link=0,
+                        sh_entsize=0,
+                        sh_name=0,
+                        sh_addr=0x1000,
+                        sh_info=0,
+                        sh_addralign=1,
+                    )
+                ],
+                dt_rela=None,
+                dt_relasz=None,
+                dt_relaent=None,
+                dt_rel=None,
+                dt_relsz=None,
+                dt_relent=None,
+                dt_jmprel=None,
+                dt_pltrelsz=None,
+                dt_pltrel=None,
+                label="test.so",
+            )
+        with self.assertRaisesRegex(ValueError, "APS2 magic"):
+            android_elf_api23._decode_android_packed_rela_types(b"BAD!", "test.so")
+        with self.assertRaisesRegex(ValueError, "both DT_RELA and DT_ANDROID_RELA"):
+            android_elf_api23._validate_no_native_elf_tls(
+                data=fake_elf(183),
+                e_machine=183,
+                sections=[],
+                dt_rela=0x1000,
+                dt_relasz=24,
+                dt_relaent=24,
+                dt_android_rela=0x2000,
+                dt_android_relasz=len(valid_aps2),
+                dt_rel=None,
+                dt_relsz=None,
+                dt_relent=None,
+                dt_jmprel=None,
+                dt_pltrelsz=None,
+                dt_pltrel=None,
+                label="test.so",
+            )
 
         empty_elf = fake_elf(183)
         with self.assertRaisesRegex(ValueError, "DT_REL relocations are unsupported"):

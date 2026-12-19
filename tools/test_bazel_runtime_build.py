@@ -283,6 +283,7 @@ class AndroidConfigurationTests(unittest.TestCase):
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cforce-unwind-tables=no", options)
             self.assertNotIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cforce-unwind-tables=no", platform_only)
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Clink-arg=-Wl,-z,max-page-size=16384", options)
+            self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Clink-arg=-Wl,--pack-dyn-relocs=android", options)
 
     def test_ndk_validates_source_properties_without_requiring_version_directory_name(self):
         with tempfile.TemporaryDirectory() as directory:
