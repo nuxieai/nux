@@ -1840,6 +1840,7 @@ impl EnginePlayer {
             }
             self.driver = Some(driver);
             if let Some(err) = driver_err {
+                self.scene.haptics.discard_pending();
                 return Err(err);
             }
         }
@@ -3942,6 +3943,10 @@ end
             player.scene.haptics.active_owner_count(),
             0,
             "driver fault must not publish or commit haptic active_owners"
+        );
+        assert!(
+            player.scene.haptics.take_pending().is_empty(),
+            "driver fault must discard pending haptic commands cleanly"
         );
     }
 }
