@@ -722,6 +722,10 @@ def _validate_no_native_elf_tls(
             _check_reloc_type(r_info & 0xFFFFFFFF)
 
     for off, size in packed_rela_ranges:
+        if off < 0 or off + size > len(data):
+            raise ValueError(
+                f"{label}: Android packed relocation range ({off:#x}, size {size}) exceeds ELF file size ({len(data)})"
+            )
         for r_type in _decode_android_packed_rela_types(data[off : off + size], label):
             _check_reloc_type(r_type)
 

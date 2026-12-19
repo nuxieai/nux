@@ -546,6 +546,29 @@ class AbiAndElfContractTests(unittest.TestCase):
             dt_pltrel=None,
             label="test.so",
         )
+        # Overstated DT_ANDROID_RELASZ / p_filesz past EOF must be rejected rather than silently truncated.
+        overstated_pt_load = struct.pack(
+            "<IIQQQQQQ", 1, 4, 0, 0, 0, total_size + 1, total_size + 1, 0x4000
+        )
+        overstated_buf = bytes(mixed_hdr) + overstated_pt_load + mixed_payload
+        with self.assertRaisesRegex(ValueError, "exceeds ELF file size"):
+            android_elf_api23._validate_no_native_elf_tls(
+                data=overstated_buf,
+                e_machine=183,
+                sections=[],
+                dt_rela=None,
+                dt_relasz=None,
+                dt_relaent=None,
+                dt_android_rela=aps2_off,
+                dt_android_relasz=len(valid_aps2) + 1,
+                dt_rel=None,
+                dt_relsz=None,
+                dt_relent=None,
+                dt_jmprel=None,
+                dt_pltrelsz=None,
+                dt_pltrel=None,
+                label="test.so",
+            )
 
         empty_elf = fake_elf(183)
         with self.assertRaisesRegex(ValueError, "DT_REL relocations are unsupported"):
