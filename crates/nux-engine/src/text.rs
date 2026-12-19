@@ -1005,6 +1005,40 @@ impl TextTable {
         Some(true)
     }
 
+    /// Compute post-CSS-transform scalar count directly from alive runs without
+    /// requiring resolved fonts (used before fonts load so `displayed_len` stays
+    /// consistent across pre-font and post-font queries and matches `reveal_before_text`).
+    fn authored_displayed_len(&self, entry: &TextEntry) -> usize {
+        let fallback_style = entry.styles.first().copied().unwrap_or(TextStyleId::NONE);
+        let mut count = 0usize;
+        for &run_id in &entry.runs {
+            let Some(run) = self.runs.get(run_id.as_usize()).filter(|r| r.alive) else {
+                continue;
+            };
+            if run.text.is_empty() {
+                continue;
+            }
+            let style_id = if run.style_id.is_some() {
+                run.style_id
+            } else {
+                fallback_style
+            };
+            let Some(style) = self.styles.get(style_id.as_usize()).filter(|s| s.alive) else {
+                continue;
+            };
+            if style.has_css_text {
+                count = count.saturating_add(
+                    apply_css_text_transform(&run.text, style.text_transform, style.white_space)
+                        .chars()
+                        .count(),
+                );
+            } else {
+                count = count.saturating_add(run.text.chars().count());
+            }
+        }
+        count
+    }
+
     /// Number of displayed Unicode scalar values in `id` (after CSS `text-transform` /
     /// `white-space`), matching the active preview text when `reveal_before_text` is set.
     pub fn displayed_len(&mut self, id: TextId) -> Option<usize> {
@@ -1030,7 +1064,7 @@ impl TextTable {
                     .map_or(0, |b| b.codepoints.len())
             });
         }
-        self.text(id).map(|entry| entry.codepoints.len())
+        self.text(id).map(|entry| self.authored_displayed_len(entry))
     }
 
     /// Compute the text-local caret rectangle immediately after the last revealed cluster
@@ -1261,18 +1295,46 @@ impl TextTable {
         }
 
         caret.or_else(|| {
-            let fallback_h = entry
-                .bounds
-                .height()
-                .max(
-                    entry
-                        .styles
-                        .first()
-                        .and_then(|sid| self.style(*sid))
-                        .map_or(14.0, |s| s.font_size.max(1.0)),
-                )
-                .max(14.0);
-            Some(Aabb::new(0.0, y_offset, 1.5, y_offset + fallback_h))
+            let primary_sid = self.primary_style_for_entry(entry);
+            let raw_h = self
+                .style(primary_sid)
+                .map(|s| {
+                    if s.line_height > 0.0 {
+                        s.line_height
+                    } else if let Some(font) = self.resolve_style_font_readonly(primary_sid) {
+                        if entry.css_owned {
+                            let m = font.css_line_metrics(s.font_size);
+                            (-m.ascent + m.descent).max(s.font_size)
+                        } else {
+                            let m = font.line_metrics();
+                            ((-m.ascent + m.descent) * s.font_size).max(s.font_size)
+                        }
+                    } else {
+                        s.font_size
+                    }
+                })
+                .unwrap_or(14.0)
+                .max(1.0);
+            let fallback_h = if box_height > 0.0 {
+                raw_h.min(box_height)
+            } else {
+                raw_h
+            };
+            let empty_x = match entry.align {
+                TextAlign::Center => align_width * 0.5,
+                TextAlign::Right => align_width,
+                TextAlign::Left | TextAlign::Unknown(_) => 0.0,
+            };
+            let empty_y = if box_height > fallback_h {
+                match entry.vertical_align {
+                    VerticalTextAlign::Middle => (box_height - fallback_h) * 0.5,
+                    VerticalTextAlign::Bottom => box_height - fallback_h,
+                    VerticalTextAlign::Top | VerticalTextAlign::Unknown(_) => 0.0,
+                }
+            } else {
+                0.0
+            };
+            Some(Aabb::new(empty_x, empty_y, empty_x + 1.5, empty_y + fallback_h))
         })
     }
 
