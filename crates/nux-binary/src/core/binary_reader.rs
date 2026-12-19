@@ -1,5 +1,5 @@
 use crate::StringValue;
-use anyhow::{Result, bail};
+use crate::{Result, bail};
 
 pub(crate) struct BinaryReader<'a> {
     pub(crate) bytes: &'a [u8],

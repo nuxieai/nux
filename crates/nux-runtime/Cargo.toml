@@ -27,7 +27,6 @@ default = ["js-host-seed"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-anyhow = "1"
 bytemuck = { version = "1.24", features = ["derive"] }
 harfrust = "0.12"
 nux-kernels = { path = "../nux-kernels" }

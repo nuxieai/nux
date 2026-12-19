@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, bail};
+pub mod error;
+pub use error::{Context, Error, Result};
 mod artboard_list_map_rule;
 mod binary_data_reader;
 mod binary_writer;
@@ -5673,7 +5674,7 @@ impl FieldValue {
 }
 
 pub fn read_runtime_file(bytes: &[u8]) -> Result<RuntimeFile> {
-    read_runtime_file_with_error_kind(bytes).map_err(anyhow::Error::new)
+    read_runtime_file_with_error_kind(bytes).map_err(Error::new)
 }
 
 /// Reads a runtime file with the FileAsset importers provided by a
@@ -5684,7 +5685,7 @@ pub fn read_runtime_file(bytes: &[u8]) -> Result<RuntimeFile> {
 /// profile so adjacent `FileAssetContents` records are retained for
 /// `ScriptAsset` and `ShaderAsset` records.
 pub fn read_runtime_file_with_scripting(bytes: &[u8]) -> Result<RuntimeFile> {
-    read_runtime_file_with_profile(bytes, true).map_err(anyhow::Error::new)
+    read_runtime_file_with_profile(bytes, true).map_err(Error::new)
 }
 
 /// Reads a runtime file with scripting-enabled FileAsset importers while
@@ -5708,7 +5709,7 @@ pub fn read_runtime_file_with_scripting_with_limits(
         max_runtime_objects,
         max_runtime_properties,
     )
-    .map_err(anyhow::Error::new)
+    .map_err(Error::new)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5739,12 +5740,12 @@ impl RuntimeReadError {
         }
     }
 
-    fn malformed(error: anyhow::Error) -> Self {
+    fn malformed(error: Error) -> Self {
         Self {
             kind: RuntimeReadErrorKind::Malformed,
             // Preserve the causal chain so parser-limit failures nested under
             // an object id remain diagnosable at the facade boundary.
-            message: format!("{error:#}"),
+            message: error.to_string(),
         }
     }
 }
@@ -5834,9 +5835,9 @@ fn read_runtime_file_with_profile_and_limits(
         if let Some(maximum) = max_runtime_objects
             && objects.len() >= maximum
         {
-            return Err(RuntimeReadError::malformed(anyhow::anyhow!(
+            return Err(RuntimeReadError::malformed(Error::msg(format!(
                 "Rive file contains more than {maximum} runtime objects"
-            )));
+            ))));
         }
         let id = u32::try_from(objects.len())
             .context("runtime object id does not fit in u32")

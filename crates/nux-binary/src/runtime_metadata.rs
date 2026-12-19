@@ -1,7 +1,7 @@
 //! Structural decoding for the native runtime's host metadata boundary.
 //! No importer, dependency graph, lifecycle, or data-binding behavior runs here.
 
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result, ensure};
 
 use crate::{
     RuntimeHeader, RuntimeImportStatus, RuntimeObject, RuntimePropertyBudget,

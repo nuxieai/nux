@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use nux_binary::{Context, Result};
 use nux_binary::read_runtime_file;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -24,7 +24,10 @@ fn main() -> Result<()> {
         import_statuses: file.import_statuses,
     };
 
-    println!("{}", serde_json::to_string_pretty(&summary)?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).context("serializing summary")?
+    );
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 //! Serialization of explicitly decoded/local-authoring descriptors.
 
 use crate::{BinaryWriter, FieldValue, HeaderFieldKind, RuntimeFile};
-use anyhow::{Result, bail, ensure};
+use crate::{Result, bail, ensure};
 
 /// Materialize a locally authored descriptor as ordinary Rive records so it
 /// follows the same import/lifecycle path as byte input. This is not a claimed

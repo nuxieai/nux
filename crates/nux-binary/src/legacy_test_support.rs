@@ -4,7 +4,7 @@
 //! `test-support` feature. New baseline tests and tools use the neutral fixture
 //! vocabulary instead.
 
-use anyhow::Result;
+use crate::Result;
 
 use crate::{FixtureProperty, FixtureRecord, FixtureValue, RuntimeFile};
 

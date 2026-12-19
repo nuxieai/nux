@@ -9,12 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "anyhow"
-version = "1.0.103"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
-
-[[package]]
 name = "arbitrary"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -291,7 +285,6 @@ dependencies = [
 name = "nux-binary"
 version = "0.14.0"
 dependencies = [
- "anyhow",
  "nux-schema",
  "nux-script-signature",
  "serde",
@@ -425,7 +418,6 @@ dependencies = [
 name = "nux-runtime"
 version = "0.14.0"
 dependencies = [
- "anyhow",
  "bytemuck",
  "harfrust",
  "js-sys",

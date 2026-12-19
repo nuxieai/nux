@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use nux_binary::{Result, bail, ensure};
 
 /// Optional host admission limits around the native source importer.
 /// Serialized allocation budgets are checked before import; actual imported
