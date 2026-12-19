@@ -13,7 +13,6 @@ inspect = ["dep:serde_json"]
 test-support = []
 
 [dependencies]
-anyhow = "1"
 nux-script-signature = { path = "../nux-script-signature" }
 nux-schema = { path = "../nux-schema", default-features = false }
 serde = { version = "1", features = ["derive"] }

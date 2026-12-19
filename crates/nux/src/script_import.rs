@@ -1,6 +1,6 @@
 //! Authenticated, factory-first host setup around the translated File importer.
 //! Script programs and object lifecycle belong to the native File, not this seam.
-use anyhow::{Context, Result};
+use nux_binary::{Context, Error, Result, ensure};
 use nux_render_api::{Factory, GpuCanvasShaderProvenance};
 use nux_runtime::{ScriptError, ScriptInstance, ScriptViewModel};
 use nux_scripting::host_commands::{HostCommand, HostCommandLimits};
@@ -33,7 +33,7 @@ impl HostCommandImportConfig {
         command_limits: HostCommandLimits,
     ) -> Result<Self> {
         let module_name = module_name.into();
-        anyhow::ensure!(
+        ensure!(
             !module_name.is_empty()
                 && module_name.len() <= nux_scripting::host_commands::MAX_HOST_MODULE_NAME_BYTES,
             "host module name must contain 1 to {} UTF-8 bytes",
@@ -44,7 +44,7 @@ impl HostCommandImportConfig {
             .context("invalid trusted script execution limits")?;
         command_limits
             .validate()
-            .map_err(|error| anyhow::anyhow!(error.to_string()))
+            .map_err(|error| Error::msg(error.to_string()))
             .context("invalid host command limits")?;
         Ok(Self {
             module_name,

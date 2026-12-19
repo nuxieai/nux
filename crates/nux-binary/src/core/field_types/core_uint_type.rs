@@ -1,5 +1,5 @@
 use crate::core::binary_reader::BinaryReader;
-use anyhow::Result;
+use crate::Result;
 
 pub(super) fn deserialize(reader: &mut BinaryReader<'_>, label: &str) -> Result<u64> {
     reader.read_var_uint_u32(label).map(u64::from)

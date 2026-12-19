@@ -8805,7 +8805,11 @@ impl Scene3dTable {
 
         let pass_params = Scene3dPassParams {
             pbr_shader_rstb: scene3d_pbr_shader_rstb(),
-            shadow_shader_rstb: scene3d_shadow_shader_rstb(),
+            shadow_shader_rstb: if use_directional_shadow {
+                scene3d_shadow_shader_rstb()
+            } else {
+                &[]
+            },
             assets: &asset_uploads,
             draws: &pass_draws,
             width: pixel_w,

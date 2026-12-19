@@ -41,7 +41,6 @@ scripting = [
 ]
 
 [dependencies]
-anyhow = "1"
 nux-engine = { path = "../nux-engine", default-features = false }
 nux-riv-convert = { path = "../nux-riv-convert" }
 nux-binary = { path = "../nux-binary" }

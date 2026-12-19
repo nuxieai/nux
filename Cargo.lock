@@ -922,7 +922,6 @@ dependencies = [
 name = "nux"
 version = "0.14.0"
 dependencies = [
- "anyhow",
  "ed25519-dalek",
  "nux",
  "nux-binary",
@@ -961,7 +960,6 @@ dependencies = [
 name = "nux-binary"
 version = "0.14.0"
 dependencies = [
- "anyhow",
  "nux-schema",
  "nux-script-signature",
  "serde",
@@ -1300,7 +1298,6 @@ dependencies = [
 name = "nux-runtime"
 version = "0.14.0"
 dependencies = [
- "anyhow",
  "bytemuck",
  "harfrust",
  "js-sys",

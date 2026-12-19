@@ -1,5 +1,5 @@
 {
-  "checksum": "d2837a29ca6ebd2e1d08160fa550dbf68bc4d66a640fed27881a804273af251f",
+  "checksum": "a07d0b9c05ad6f784c8d3a61ea7c78a56af156857aed257612fbc23f02e648d3",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4702,10 +4702,6 @@
         "deps": {
           "common": [
             {
-              "id": "anyhow 1.0.103",
-              "target": "anyhow"
-            },
-            {
               "id": "sha2 0.10.9",
               "target": "sha2"
             }
@@ -4826,10 +4822,6 @@
           "test-support"
         ],
         "deps": [
-          {
-            "id": "anyhow 1.0.103",
-            "target": "anyhow"
-          },
           {
             "id": "serde 1.0.228",
             "target": "serde"
@@ -6007,10 +5999,6 @@
         ],
         "deps": {
           "common": [
-            {
-              "id": "anyhow 1.0.103",
-              "target": "anyhow"
-            },
             {
               "id": "bytemuck 1.25.0",
               "target": "bytemuck"

@@ -1,5 +1,5 @@
 use crate::core::binary_reader::BinaryReader;
-use anyhow::{Context, Result};
+use crate::{Context, Result};
 use nux_schema::IntStorage;
 
 /// Header-defined `CoreIntType::zigzagEncode`.

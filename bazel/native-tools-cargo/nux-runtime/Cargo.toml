@@ -28,7 +28,6 @@ path = "lib.rs"
 [dependencies]
 "serde" = { "version" = "1", "features" = ["derive"] }
 "serde_json" = { "version" = "1" }
-"anyhow" = { "version" = "1" }
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
 "harfrust" = { "version" = "0.12" }
 "nux-kernels" = { "path" = "../nux-kernels" }

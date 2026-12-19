@@ -7,7 +7,7 @@ mod core_string_type;
 mod core_uint_type;
 
 use crate::{FieldValue, core::binary_reader::BinaryReader};
-use anyhow::{Context, Result, bail};
+use crate::{Context, Result, bail};
 use nux_schema::{FieldKind, Property, UintStorage};
 
 pub(crate) fn read_string_or_bytes_value(
