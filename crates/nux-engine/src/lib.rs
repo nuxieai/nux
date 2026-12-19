@@ -19,6 +19,7 @@
 pub mod draw_order;
 pub mod filter;
 pub mod flight;
+pub mod haptic;
 pub mod id;
 pub mod input;
 pub mod layout;
@@ -57,6 +58,11 @@ pub use flight::{
     FlightRenderOverride, FlightShadowOverride, FlightTable, LiveFlightRecord, LiveStepRecord,
     LiveStepUnitRecord, ResolvedSurfaceFlight, WorldRect,
 };
+pub use haptic::{
+    EngineHapticCommand, EngineHapticCommandKind, EngineHapticPulse, HAPTIC_PRESET_NAMES,
+    HapticQueue, MAX_ENGINE_HAPTIC_PLAYS_PER_STEP, MAX_HAPTIC_DURATION_MS, MIN_HAPTIC_DURATION_MS,
+    canonical_haptic_preset, preset_total_duration_ms,
+};
 pub use id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, FilterId, ImageId, Model3dId, NodeId, NodeIdx,
     ObjectRef, PaintId, PathId, Scene3dId, ScriptId, ScrollId, SemanticId, ShaderId, ShapeId,
@@ -72,9 +78,10 @@ pub use model3d::{
 };
 pub use motion::{
     ActiveStateMachineState, FOLLOW_AXIS_PRESENTATION, InterpolatorDef, LoopMode,
-    MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PROP_PRESENTATION_PROGRESS,
-    PropertyTransitionSpec, PropertyWrite, SPRING_MAX_SETTLE_S, SmInputError, SpringTransition,
-    StateChangeReport, TransitionValue, spring_eval_ivp, spring_ivp_rest_time,
+    MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PROP_KEYFRAME_HAPTIC_DURATION_MS,
+    PROP_KEYFRAME_HAPTIC_INTENSITY, PROP_PRESENTATION_PROGRESS, PropertyTransitionSpec,
+    PropertyWrite, SPRING_MAX_SETTLE_S, SmInputError, SpringTransition, StateChangeReport,
+    TYPE_KEYFRAME_HAPTIC, TransitionValue, spring_eval_ivp, spring_ivp_rest_time,
     spring_params_from_bounce, spring_params_from_physics,
 };
 pub use nux_kernels::text::font_hb::HbFont;

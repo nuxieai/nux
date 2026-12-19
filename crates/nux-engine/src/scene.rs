@@ -16,6 +16,7 @@ use nux_render_api::{
 use crate::draw_order::{DrawOp, DrawOrder, DrawStats, InterleavedDrawOp};
 use crate::filter::{FilterTable, TYPE_BOX_FILTER};
 use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
+use crate::haptic::{EngineHapticCommand, HapticQueue};
 use crate::id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, FastMap, FastSet, FilterId, ImageId, Model3dId,
     NodeId, NodeIdx, ObjectRef, PaintId, PathId, Scene3dId, ScriptId, ScrollId, SemanticId,
@@ -240,6 +241,7 @@ pub struct StepReport {
     pub script_events: Vec<ScriptEventReport>,
     pub ordered_reports: Vec<crate::player::EngineOrderedReport>,
     pub audio_commands: Vec<Scene3dAudioCommand>,
+    pub haptic_commands: Vec<EngineHapticCommand>,
     pub owes_time: bool,
 }
 
@@ -505,7 +507,7 @@ fn value_fits_prop(prop: &nux_schema::Property, property: u16, value: &BorrowedV
 }
 
 /// Validate `(tk, property)` exists and `value` matches its schema field kind,
-/// with an O(1) fast path for `LayoutCssStyle` properties (`61000..=61113`).
+/// with an O(1) fast path for `LayoutCssStyle` properties (`61000..=61114`).
 #[inline]
 fn validate_property_value(
     tk: u16,
@@ -518,6 +520,13 @@ fn validate_property_value(
                 value,
                 BorrowedValue::Unsigned(_) | BorrowedValue::Id(_) | BorrowedValue::Asset(_)
             ) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if property == css_keys::HAPTIC_PREPARE {
+            return if matches!(value, BorrowedValue::Bool(_)) {
                 Ok(())
             } else {
                 Err(BatchProblem::ValueDoesNotFit { property })
@@ -728,6 +737,7 @@ pub struct Scene {
     pub semantics: SemanticsTable,
     pub rigs: RigTable,
     pub flights: FlightTable,
+    pub haptics: HapticQueue,
     pub draw_order: DrawOrder,
     id_to_node: FastMap<CommandId, NodeId>,
     id_mark: CommandId,
@@ -878,6 +888,7 @@ impl Scene {
             semantics: SemanticsTable::new(),
             rigs: RigTable::new(),
             flights: FlightTable::new(),
+            haptics: HapticQueue::new(),
             draw_order: DrawOrder::new(),
             id_to_node: FastMap::default(),
             id_mark: 0,
@@ -1636,9 +1647,7 @@ impl Scene {
         &mut self,
         changed_ids: &std::collections::HashSet<u32>,
     ) {
-        let rebound_any = self
-            .models
-            .rebind_live_models_after_bulk_sync(changed_ids);
+        let rebound_any = self.models.rebind_live_models_after_bulk_sync(changed_ids);
         if !changed_ids.is_empty() || rebound_any {
             self.draw_order.mark_all_dirty();
             self.revision = self.revision.saturating_add(1);
@@ -3191,6 +3200,11 @@ impl Scene {
             DriverPropertyKind::Bool => {
                 if self.tree.kind(idx) == NodeKind::CssStyle {
                     let owner_box = BoxId(self.tree.payload(idx));
+                    if property == css_keys::HAPTIC_PREPARE {
+                        return Some(OwnedPropertyValue::Bool(
+                            self.layout.haptic_prepare(owner_box),
+                        ));
+                    }
                     if let Some(v) = self.layout.read_css_number(owner_box, property) {
                         return Some(OwnedPropertyValue::Bool(v != 0.0));
                     }
@@ -3616,6 +3630,15 @@ impl Scene {
         self.active_cursor = self
             .script_cursor_override
             .unwrap_or_else(|| self.layout.effective_cursor(&self.tree, outcome.hit));
+        if outcome.script_captured.is_none()
+            && let Some(pressed) = outcome.pressed_node
+            && self.tree.kind(pressed).is_layout_box()
+            && self
+                .layout
+                .haptic_prepare(BoxId(self.tree.payload(pressed)))
+        {
+            self.haptics.queue_prepare();
+        }
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
                 node,
@@ -3766,6 +3789,15 @@ impl Scene {
         self.active_cursor = self
             .script_cursor_override
             .unwrap_or_else(|| self.layout.effective_cursor(&self.tree, outcome.hit));
+        if outcome.script_captured.is_none()
+            && let Some(pressed) = outcome.pressed_node
+            && self.tree.kind(pressed).is_layout_box()
+            && self
+                .layout
+                .haptic_prepare(BoxId(self.tree.payload(pressed)))
+        {
+            self.haptics.queue_prepare();
+        }
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
                 node,
@@ -4026,6 +4058,15 @@ impl Scene {
         self.active_cursor = self
             .script_cursor_override
             .unwrap_or_else(|| self.layout.effective_cursor(&self.tree, outcome.hit));
+        if outcome.script_captured.is_none()
+            && let Some(pressed) = outcome.pressed_node
+            && self.tree.kind(pressed).is_layout_box()
+            && self
+                .layout
+                .haptic_prepare(BoxId(self.tree.payload(pressed)))
+        {
+            self.haptics.queue_prepare();
+        }
         if let Some((node, value)) = outcome.slide {
             self.pending_presses.push(PressReport {
                 node,
@@ -4404,10 +4445,13 @@ impl Scene {
                 }
             }
         }
-        let audio_commands = if take_audio {
-            self.scene3d.take_pending_audio()
+        let (audio_commands, haptic_commands) = if take_audio {
+            (
+                self.scene3d.take_pending_audio(),
+                self.haptics.take_pending(),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         StepReport {
             owes_time: advance.owes_time,
@@ -4422,6 +4466,7 @@ impl Scene {
             script_events,
             ordered_reports,
             audio_commands,
+            haptic_commands,
         }
     }
 
@@ -6302,12 +6347,15 @@ impl Scene {
         self.videos.flush_script_video_commands();
 
         self.motions.unbind_dead_follow_sources(&self.tree);
+        self.haptics.advance_clock(dt);
         let follow_sources = &self.follow_sources;
         let presentation_progress = &self.presentation_progress;
         let scrolls_ref = &self.scrolls;
         let tree_ref = &self.tree;
         let motion = self.motions.advance(
             dt,
+            tree_ref,
+            &mut self.haptics,
             |src_node, axis| {
                 if !tree_ref.is_idx_alive(src_node)
                     || tree_ref.flags(src_node).intersects(NodeFlags::ASLEEP)
@@ -8162,7 +8210,7 @@ impl Scene {
                     receipt.written = receipt.written.saturating_add(1);
                 }
                 CommandRecord::End { motion } => {
-                    if self.motions.end_motion(motion) {
+                    if self.motions.end_motion(motion, &mut self.haptics) {
                         receipt.ended.push(motion);
                     }
                 }
@@ -8192,7 +8240,9 @@ impl Scene {
                     let mut any_node_slept = false;
                     for target in ids.iter() {
                         if let ObjectRef::Id(cid) = target
-                            && self.motions.set_motion_sleep(cid, asleep)
+                            && self
+                                .motions
+                                .set_motion_sleep(cid, asleep, &mut self.haptics)
                         {
                             receipt.written = receipt.written.saturating_add(1);
                             continue;
@@ -8335,6 +8385,8 @@ impl Scene {
             self.node_names.remove(&r_idx);
             self.input.on_node_retired(r_idx);
             self.motions.cancel_transitions_for_node(r_idx);
+            self.motions
+                .stop_haptics_for_retired_node(r_idx, &mut self.haptics);
             self.flights
                 .on_node_dropped(r_idx, &mut self.layout, &self.tree);
             if self.tree.flags(r_idx).contains(NodeFlags::IS_STACKING_CTX) {
@@ -13905,7 +13957,9 @@ mod tests {
                 .create(img_id + 1, 1066, Some(ObjectRef::Id(img_id)), None)
                 .set_unsigned(ObjectRef::Id(img_id), PROP_IMAGE_ASSET_ID, 7);
         }
-        scene.apply_command_buffer(&b1.finish()).expect("mount images");
+        scene
+            .apply_command_buffer(&b1.finish())
+            .expect("mount images");
         scene.advance(0.0);
 
         let img_indices: Vec<NodeIdx> = [20u64, 22, 24, 26]
@@ -13922,7 +13976,9 @@ mod tests {
 
         let mut b2 = NxcbBuilder::new();
         b2.drop_element(ObjectRef::Id(15));
-        scene.apply_command_buffer(&b2.finish()).expect("drop image host");
+        scene
+            .apply_command_buffer(&b2.finish())
+            .expect("drop image host");
         for &img_idx in &img_indices {
             assert_eq!(
                 scene.layout.leaf_solved_rect(img_idx),
@@ -13950,7 +14006,9 @@ mod tests {
         for cid in 40..=49 {
             b3.create(cid, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(30)), None);
         }
-        scene.apply_command_buffer(&b3.finish()).expect("mount canvases");
+        scene
+            .apply_command_buffer(&b3.finish())
+            .expect("mount canvases");
         scene.advance(0.0);
 
         let mut recycled = false;
@@ -26271,17 +26329,32 @@ mod tests {
                 .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2) // Column
                 // Hug-sized Row
                 .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
-                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .create(
+                    11,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(10)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(11), css_keys::FLEX_DIRECTION, 0) // Row
                 .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
-                .create(13, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(12)), None)
+                .create(
+                    13,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(12)),
+                    None,
+                )
                 .create(14, TYPE_TEXT, Some(ObjectRef::Id(12)), None)
                 .create(15, TYPE_TEXT_STYLE, Some(ObjectRef::Id(14)), None)
                 .set_number(ObjectRef::Id(15), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
                 .create(16, TYPE_FILL, Some(ObjectRef::Id(15)), None)
                 .create(17, TYPE_SOLID_COLOR, Some(ObjectRef::Id(16)), None)
                 .set_color(ObjectRef::Id(17), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
-                .create(18, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(15)), None)
+                .create(
+                    18,
+                    TYPE_TEXT_STYLE_DECORATION,
+                    Some(ObjectRef::Id(15)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(18), PROP_TEXT_DECORATION_LINE, 3); // underline + line-through
             if case.uppercase {
                 b.create(19, TYPE_TEXT_CSS_TEXT, Some(ObjectRef::Id(15)), None)
@@ -26296,33 +26369,58 @@ mod tests {
             }
             // Right sibling in hug-sized Row
             b.create(25, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
-                .create(26, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(25)), None)
+                .create(
+                    26,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(25)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(26), css_keys::WIDTH_KIND, 1)
                 .set_number(ObjectRef::Id(26), css_keys::WIDTH_KIND + 1, 24.0)
                 .set_unsigned(ObjectRef::Id(26), css_keys::HEIGHT_KIND, 1)
                 .set_number(ObjectRef::Id(26), css_keys::HEIGHT_KIND + 1, 24.0)
                 // Wrapping Column (narrow width = 55px)
                 .create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
-                .create(31, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(30)), None)
+                .create(
+                    31,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(30)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(31), css_keys::FLEX_DIRECTION, 2) // Column
                 .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
                 .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 55.0)
                 .create(32, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
-                .create(33, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(32)), None)
+                .create(
+                    33,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(32)),
+                    None,
+                )
                 .create(34, TYPE_TEXT, Some(ObjectRef::Id(32)), None)
                 .create(35, TYPE_TEXT_STYLE, Some(ObjectRef::Id(34)), None)
                 .set_number(ObjectRef::Id(35), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
                 .create(36, TYPE_FILL, Some(ObjectRef::Id(35)), None)
                 .create(37, TYPE_SOLID_COLOR, Some(ObjectRef::Id(36)), None)
                 .set_color(ObjectRef::Id(37), PROP_SOLID_COLOR_VALUE, 0xFF33_4455)
-                .create(38, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(35)), None)
+                .create(
+                    38,
+                    TYPE_TEXT_STYLE_DECORATION,
+                    Some(ObjectRef::Id(35)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(38), PROP_TEXT_DECORATION_LINE, 3)
                 .create(40, TYPE_TEXT_RUN, Some(ObjectRef::Id(34)), None)
                 .set_id(ObjectRef::Id(40), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(35))
                 .set_text(ObjectRef::Id(40), PROP_TEXT_RUN_TEXT, "alpha beta gamma")
                 // Below sibling in wrapping Column
                 .create(45, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
-                .create(46, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(45)), None)
+                .create(
+                    46,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(45)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(46), css_keys::WIDTH_KIND, 1)
                 .set_number(ObjectRef::Id(46), css_keys::WIDTH_KIND + 1, 24.0)
                 .set_unsigned(ObjectRef::Id(46), css_keys::HEIGHT_KIND, 1)
@@ -26362,7 +26460,11 @@ mod tests {
             };
 
             let (_, full_rec, full_glyph_count, full_deco_w) = draw_snapshot(&mut scene);
-            assert!(full_deco_w > 0.0, "{}: expected non-empty decorations", case.name);
+            assert!(
+                full_deco_w > 0.0,
+                "{}: expected non-empty decorations",
+                case.name
+            );
             let initial_right_sib = aabb_bits(scene.node_world_bounds(right_sib_slot).unwrap());
             let initial_below_sib = aabb_bits(scene.node_world_bounds(below_sib_slot).unwrap());
 
@@ -26527,46 +26629,85 @@ mod tests {
                 .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2) // Column
                 // Hug-sized Row: [label("After Long Replacement"), right_sibling]
                 .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
-                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .create(
+                    11,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(10)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(11), css_keys::FLEX_DIRECTION, 0) // Row
                 .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
-                .create(13, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(12)), None)
+                .create(
+                    13,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(12)),
+                    None,
+                )
                 .create(14, TYPE_TEXT, Some(ObjectRef::Id(12)), None)
                 .create(15, TYPE_TEXT_STYLE, Some(ObjectRef::Id(14)), None)
                 .set_number(ObjectRef::Id(15), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
                 .create(16, TYPE_FILL, Some(ObjectRef::Id(15)), None)
                 .create(17, TYPE_SOLID_COLOR, Some(ObjectRef::Id(16)), None)
                 .set_color(ObjectRef::Id(17), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
-                .create(18, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(15)), None)
+                .create(
+                    18,
+                    TYPE_TEXT_STYLE_DECORATION,
+                    Some(ObjectRef::Id(15)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(18), PROP_TEXT_DECORATION_LINE, 3)
                 .create(20, TYPE_TEXT_RUN, Some(ObjectRef::Id(14)), None)
                 .set_id(ObjectRef::Id(20), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(15))
-                .set_text(ObjectRef::Id(20), PROP_TEXT_RUN_TEXT, "After Long Replacement");
+                .set_text(
+                    ObjectRef::Id(20),
+                    PROP_TEXT_RUN_TEXT,
+                    "After Long Replacement",
+                );
             if attach_shader_paint {
                 b.create(21, TYPE_SHADER_PAINT, Some(ObjectRef::Id(14)), None)
                     .set_unsigned(ObjectRef::Id(21), PROP_SHADER_PAINT_ASSET_ID, 602);
             }
             b.create(25, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
-                .create(26, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(25)), None)
+                .create(
+                    26,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(25)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(26), css_keys::WIDTH_KIND, 1)
                 .set_number(ObjectRef::Id(26), css_keys::WIDTH_KIND + 1, 20.0)
                 .set_unsigned(ObjectRef::Id(26), css_keys::HEIGHT_KIND, 1)
                 .set_number(ObjectRef::Id(26), css_keys::HEIGHT_KIND + 1, 20.0)
                 // Wrapping Column: [label("After Long Multi Line Label"), below_sibling]
                 .create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
-                .create(31, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(30)), None)
+                .create(
+                    31,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(30)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(31), css_keys::FLEX_DIRECTION, 2)
                 .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
                 .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 80.0)
                 .create(32, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
-                .create(33, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(32)), None)
+                .create(
+                    33,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(32)),
+                    None,
+                )
                 .create(34, TYPE_TEXT, Some(ObjectRef::Id(32)), None)
                 .create(35, TYPE_TEXT_STYLE, Some(ObjectRef::Id(34)), None)
                 .set_number(ObjectRef::Id(35), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
                 .create(36, TYPE_FILL, Some(ObjectRef::Id(35)), None)
                 .create(37, TYPE_SOLID_COLOR, Some(ObjectRef::Id(36)), None)
                 .set_color(ObjectRef::Id(37), PROP_SOLID_COLOR_VALUE, 0xFF22_3344)
-                .create(38, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(35)), None)
+                .create(
+                    38,
+                    TYPE_TEXT_STYLE_DECORATION,
+                    Some(ObjectRef::Id(35)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(38), PROP_TEXT_DECORATION_LINE, 3)
                 .create(40, TYPE_TEXT_RUN, Some(ObjectRef::Id(34)), None)
                 .set_id(ObjectRef::Id(40), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(35))
@@ -26576,7 +26717,12 @@ mod tests {
                     "After Long Multi Line Label",
                 )
                 .create(45, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
-                .create(46, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(45)), None)
+                .create(
+                    46,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(45)),
+                    None,
+                )
                 .set_unsigned(ObjectRef::Id(46), css_keys::WIDTH_KIND, 1)
                 .set_number(ObjectRef::Id(46), css_keys::WIDTH_KIND + 1, 20.0)
                 .set_unsigned(ObjectRef::Id(46), css_keys::HEIGHT_KIND, 1)
@@ -26622,8 +26768,14 @@ mod tests {
                 scene.scene_text(row_text_ref).as_deref(),
                 Ok("After Long Replacement")
             );
-            assert_ne!(before_rec, after_rec, "standard outline stream must swap to before text");
-            assert_eq!(before_glyphs, 3, "ShaderPaint glyph count must match `Old` (3 glyphs)");
+            assert_ne!(
+                before_rec, after_rec,
+                "standard outline stream must swap to before text"
+            );
+            assert_eq!(
+                before_glyphs, 3,
+                "ShaderPaint glyph count must match `Old` (3 glyphs)"
+            );
             assert!(
                 before_deco_w > 0.0 && before_deco_w < after_deco_w * 0.5,
                 "decoration path must shrink to `Old` ({before_deco_w} vs {after_deco_w})"
@@ -26678,7 +26830,7 @@ mod tests {
         clippy::arithmetic_side_effects
     )]
     fn text_reveal_caret_bounds_tracks_alignments_wrapping_ligatures_combining_and_uppercase_eszett()
-    {
+     {
         use crate::text::{
             PROP_TEXT_ALIGN, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_SIZING,
             PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_TRANSFORM, PROP_TEXT_WIDTH, TYPE_TEXT,
@@ -26712,7 +26864,12 @@ mod tests {
                 .set_unsigned(ObjectRef::Id(base + 2), PROP_TEXT_ALIGN, align)
                 .set_unsigned(ObjectRef::Id(base + 2), PROP_TEXT_SIZING, 1) // AutoHeight
                 .set_number(ObjectRef::Id(base + 2), PROP_TEXT_WIDTH, width)
-                .create(base + 3, TYPE_TEXT_STYLE, Some(ObjectRef::Id(base + 2)), None)
+                .create(
+                    base + 3,
+                    TYPE_TEXT_STYLE,
+                    Some(ObjectRef::Id(base + 2)),
+                    None,
+                )
                 .set_number(ObjectRef::Id(base + 3), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
                 .create(base + 4, TYPE_TEXT_RUN, Some(ObjectRef::Id(base + 2)), None)
                 .set_id(
@@ -26747,19 +26904,33 @@ mod tests {
             );
         }
         assert!((left_carets[5].min_x - 70.0).abs() < 0.01);
-        assert_eq!(left_carets[6].min_x, left_carets[5].min_x, "must clamp without overshoot");
-        assert_eq!(left_carets[7].min_x, left_carets[5].min_x, "must clamp without overshoot");
+        assert_eq!(
+            left_carets[6].min_x, left_carets[5].min_x,
+            "must clamp without overshoot"
+        );
+        assert_eq!(
+            left_carets[7].min_x, left_carets[5].min_x,
+            "must clamp without overshoot"
+        );
 
         // 2. Center-aligned "Hello" in 200px box (starts at 20 + (200 - 50)/2 = 95, ends at 145).
         let center_ref = ObjectRef::Id(22);
         let center_carets: Vec<Aabb> = (0..=6)
             .map(|k| scene.text_reveal_caret_bounds(center_ref, k).unwrap())
             .collect();
-        assert!((center_carets[0].min_x - 95.0).abs() < 0.5, "got {:?}", center_carets[0]);
+        assert!(
+            (center_carets[0].min_x - 95.0).abs() < 0.5,
+            "got {:?}",
+            center_carets[0]
+        );
         for k in 1..=5 {
             assert!(center_carets[k].min_x > center_carets[k - 1].min_x);
         }
-        assert!((center_carets[5].min_x - 145.0).abs() < 0.5, "got {:?}", center_carets[5]);
+        assert!(
+            (center_carets[5].min_x - 145.0).abs() < 0.5,
+            "got {:?}",
+            center_carets[5]
+        );
         assert_eq!(center_carets[6].min_x, center_carets[5].min_x);
 
         // 3. Right-aligned "Hello" in 200px box (starts at 20 + 200 - 50 = 170, ends at 220).
@@ -26768,11 +26939,19 @@ mod tests {
             .map(|k| scene.text_reveal_caret_bounds(right_ref, k).unwrap())
             .collect();
         assert!(right_carets[0].min_x > center_carets[0].min_x);
-        assert!((right_carets[0].min_x - 170.0).abs() < 0.5, "got {:?}", right_carets[0]);
+        assert!(
+            (right_carets[0].min_x - 170.0).abs() < 0.5,
+            "got {:?}",
+            right_carets[0]
+        );
         for k in 1..=5 {
             assert!(right_carets[k].min_x > right_carets[k - 1].min_x);
         }
-        assert!((right_carets[5].min_x - 220.0).abs() < 0.5, "got {:?}", right_carets[5]);
+        assert!(
+            (right_carets[5].min_x - 220.0).abs() < 0.5,
+            "got {:?}",
+            right_carets[5]
+        );
         assert_eq!(right_carets[6].min_x, right_carets[5].min_x);
 
         // 4. Multi-line wrapped "Hello world" (line 0: "Hello", line 1: "world").
@@ -26797,7 +26976,10 @@ mod tests {
             assert!((wrap_carets[k].min_y - line1_y).abs() < 0.01);
             assert!(wrap_carets[k].min_x > wrap_carets[k - 1].min_x);
         }
-        assert_eq!(wrap_carets[12], wrap_carets[11], "must clamp at end of line 1");
+        assert_eq!(
+            wrap_carets[12], wrap_carets[11],
+            "must clamp at end of line 1"
+        );
 
         // 5. Ligature `"office"` (`"fi"` at scalars 2..4):
         //    entering `'f'` at step 3 jumps past the full `"fi"` ligature, and step 4 clamps identically!
@@ -26859,7 +27041,10 @@ mod tests {
         let c3 = scene_hb.text_reveal_caret_bounds(eszett_ref, 3).unwrap();
         assert!(c1.min_x > c0.min_x, "first `S` must advance caret");
         assert!(c2.min_x > c1.min_x, "second `S` must advance caret");
-        assert_eq!(c3.min_x, c2.min_x, "must clamp at end of `SS` without overshoot");
+        assert_eq!(
+            c3.min_x, c2.min_x,
+            "must clamp at end of `SS` without overshoot"
+        );
     }
 
     #[test]
@@ -26904,7 +27089,11 @@ mod tests {
         let ell_ref = ObjectRef::Id(1);
         let len = scene_ell.text_reveal_displayed_len(ell_ref).unwrap();
         assert_eq!(len, "Wide WWWWWWWW".chars().count());
-        let ell_tid = TextId(scene_ell.tree.payload(scene_ell.resolve_ref(ell_ref).unwrap()));
+        let ell_tid = TextId(
+            scene_ell
+                .tree
+                .payload(scene_ell.resolve_ref(ell_ref).unwrap()),
+        );
         let painted_items = scene_ell.texts.collect_glyph_paint_items(ell_tid);
         let painted_max_x = painted_items
             .iter()
@@ -26957,7 +27146,9 @@ mod tests {
                     PROP_TEXT_RUN_TEXT,
                     "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}",
                 );
-            scene_rtl.apply_command_buffer(&brtl.finish()).expect("apply");
+            scene_rtl
+                .apply_command_buffer(&brtl.finish())
+                .expect("apply");
             scene_rtl.advance(0.0);
 
             let rtl_ref = ObjectRef::Id(1);
@@ -27163,7 +27354,11 @@ mod tests {
             let mut scene = Scene::with_size(200.0, 25.0);
             scene.set_default_font(make_reveal_cluster_test_font());
 
-            let authored = if use_before { "Placeholder" } else { "abcdef\nghi" };
+            let authored = if use_before {
+                "Placeholder"
+            } else {
+                "abcdef\nghi"
+            };
             let mut b = NxcbBuilder::new();
             b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
                 .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
@@ -27258,7 +27453,11 @@ mod tests {
                     "overflow={overflow} before={use_before}: caret at k={k} jumped to clipped 2nd paragraph: {rect:?}"
                 );
             }
-            let expected_end_x = if overflow == 3 && use_before { 90.0 } else { 60.0 };
+            let expected_end_x = if overflow == 3 && use_before {
+                90.0
+            } else {
+                60.0
+            };
             assert!(
                 (carets[len].min_x - expected_end_x).abs() < 0.5,
                 "overflow={overflow} before={use_before}: final caret x should clamp at {expected_end_x}, got {:?}",
@@ -27406,7 +27605,10 @@ mod tests {
             );
             let line1_count = items.iter().filter(|it| it.meta.line_index == 1).count();
             if reveal_limit != Some(13) {
-                assert_eq!(line1_count, 1, "reveal={reveal_limit:?}: line 1 `b` must paint without ellipsis");
+                assert_eq!(
+                    line1_count, 1,
+                    "reveal={reveal_limit:?}: line 1 `b` must paint without ellipsis"
+                );
             }
         }
         // Caret on line 0 (`k = 13`) must stop inside 70px (not ~191px)!
@@ -27442,7 +27644,10 @@ mod tests {
         ))
         .expect("decode roboto font");
 
-        for (label, align) in [("right_ellipsis_nowrap", 1u32), ("center_ellipsis_nowrap", 2u32)] {
+        for (label, align) in [
+            ("right_ellipsis_nowrap", 1u32),
+            ("center_ellipsis_nowrap", 2u32),
+        ] {
             let mut scene = Scene::with_size(70.0, 60.0);
             scene.set_default_font(hb_font.clone());
 
@@ -27553,7 +27758,11 @@ mod tests {
                 .set_text(ObjectRef::Id(5), PROP_TEXT_RUN_TEXT, text);
             scene.apply_command_buffer(&b.finish()).expect("apply");
             scene.advance(0.0);
-            let text_id = TextId(scene.tree.payload(scene.resolve_ref(ObjectRef::Id(1)).unwrap()));
+            let text_id = TextId(
+                scene
+                    .tree
+                    .payload(scene.resolve_ref(ObjectRef::Id(1)).unwrap()),
+            );
             scene.texts.set_solved_size(text_id, 200.0, 200.0);
             scene
         };
@@ -27568,8 +27777,14 @@ mod tests {
                 .map(|k| s.text_reveal_caret_bounds(t, k).unwrap())
                 .collect();
             assert!((c[0].min_x - 0.0).abs() < 0.5, "c0: {:?}", c[0]);
-            assert!(c[1].min_x > c[0].min_x + 4.0, "c1 must advance past 'a': {c:?}");
-            assert!((c[1].min_y - c[0].min_y).abs() < 0.5, "c1 must stay on line 0: {c:?}");
+            assert!(
+                c[1].min_x > c[0].min_x + 4.0,
+                "c1 must advance past 'a': {c:?}"
+            );
+            assert!(
+                (c[1].min_y - c[0].min_y).abs() < 0.5,
+                "c1 must stay on line 0: {c:?}"
+            );
             assert!(
                 c[2].min_y > c[1].min_y + 10.0,
                 "c2 (after '\\n') must move down to line 1: {c:?}"
@@ -27578,8 +27793,14 @@ mod tests {
                 (c[2].min_x - 0.0).abs() < 0.5,
                 "c2 must be at leading edge of line 1: {c:?}"
             );
-            assert!((c[3].min_y - c[2].min_y).abs() < 0.5, "c3 must stay on line 1: {c:?}");
-            assert!(c[3].min_x > c[2].min_x + 4.0, "c3 must advance past 'b': {c:?}");
+            assert!(
+                (c[3].min_y - c[2].min_y).abs() < 0.5,
+                "c3 must stay on line 1: {c:?}"
+            );
+            assert!(
+                c[3].min_x > c[2].min_x + 4.0,
+                "c3 must advance past 'b': {c:?}"
+            );
         }
 
         // 2. `"\nabc"` (len 4): 0 -> empty line 0, 1 -> leading edge of line 1 (before 'a'),
@@ -27663,7 +27884,10 @@ mod tests {
                 .collect();
             assert!((c[1].min_y - c[0].min_y).abs() < 0.5);
             assert!((c[2].min_y - c[1].min_y).abs() < 0.5);
-            assert!(c[3].min_y > c[2].min_y + 10.0, "CRLF c3 must advance to line 1: {c:?}");
+            assert!(
+                c[3].min_y > c[2].min_y + 10.0,
+                "CRLF c3 must advance to line 1: {c:?}"
+            );
             assert!((c[3].min_x - 0.0).abs() < 0.5);
             assert!((c[4].min_y - c[3].min_y).abs() < 0.5);
             assert!(c[4].min_x > c[3].min_x + 4.0);
@@ -27676,8 +27900,8 @@ mod tests {
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
         use crate::text::{
             PROP_TEXT_ALIGN, PROP_TEXT_HEIGHT, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT,
-            PROP_TEXT_SIZING, PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_VERTICAL_ALIGN,
-            PROP_TEXT_WIDTH, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+            PROP_TEXT_SIZING, PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_VERTICAL_ALIGN, PROP_TEXT_WIDTH,
+            TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
         };
 
         let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
@@ -27709,7 +27933,11 @@ mod tests {
                 .set_text(ObjectRef::Id(5), PROP_TEXT_RUN_TEXT, authored);
             scene.apply_command_buffer(&b.finish()).expect("apply");
             scene.advance(0.0);
-            let text_id = TextId(scene.tree.payload(scene.resolve_ref(ObjectRef::Id(1)).unwrap()));
+            let text_id = TextId(
+                scene
+                    .tree
+                    .payload(scene.resolve_ref(ObjectRef::Id(1)).unwrap()),
+            );
             scene.texts.set_solved_size(text_id, 200.0, 100.0);
             scene
         };
@@ -27720,8 +27948,13 @@ mod tests {
             let t = ObjectRef::Id(1);
             assert!(s.set_text_reveal_before_text(t, Some("")));
             assert_eq!(s.text_reveal_displayed_len(t), Some(0));
-            let c = s.text_reveal_caret_bounds(t, 0).expect("empty preview caret");
-            assert!((c.min_x - 100.0).abs() < 0.5, "centered caret must sit at x≈100: {c:?}");
+            let c = s
+                .text_reveal_caret_bounds(t, 0)
+                .expect("empty preview caret");
+            assert!(
+                (c.min_x - 100.0).abs() < 0.5,
+                "centered caret must sit at x≈100: {c:?}"
+            );
             assert!(
                 c.min_y >= 0.0 && c.min_y < c.max_y && c.max_y <= 100.0 + 0.01,
                 "bottom-aligned caret must sit cleanly inside [0, 100]: {c:?}"
@@ -27741,8 +27974,13 @@ mod tests {
             let mut s = make_scene("", 1, 2);
             let t = ObjectRef::Id(1);
             assert_eq!(s.text_reveal_displayed_len(t), Some(0));
-            let c = s.text_reveal_caret_bounds(t, 0).expect("authored empty caret");
-            assert!((c.min_x - 200.0).abs() < 0.5, "right-aligned caret must sit at x≈200: {c:?}");
+            let c = s
+                .text_reveal_caret_bounds(t, 0)
+                .expect("authored empty caret");
+            assert!(
+                (c.min_x - 200.0).abs() < 0.5,
+                "right-aligned caret must sit at x≈200: {c:?}"
+            );
             let mid_y = (c.min_y + c.max_y) * 0.5;
             assert!(
                 (mid_y - 50.0).abs() < 0.5,
@@ -27756,9 +27994,17 @@ mod tests {
             let mut s = make_scene("Non-empty", 0, 0);
             let t = ObjectRef::Id(1);
             assert!(s.set_text_reveal_before_text(t, Some("")));
-            let c = s.text_reveal_caret_bounds(t, 0).expect("top-left empty caret");
-            assert!((c.min_x - 0.0).abs() < 0.5, "left-aligned caret must sit at x≈0: {c:?}");
-            assert!((c.min_y - 0.0).abs() < 0.5, "top-aligned caret must sit at y≈0: {c:?}");
+            let c = s
+                .text_reveal_caret_bounds(t, 0)
+                .expect("top-left empty caret");
+            assert!(
+                (c.min_x - 0.0).abs() < 0.5,
+                "left-aligned caret must sit at x≈0: {c:?}"
+            );
+            assert!(
+                (c.min_y - 0.0).abs() < 0.5,
+                "top-aligned caret must sit at y≈0: {c:?}"
+            );
             assert!(c.max_y > 0.0 && c.max_y <= 100.0 + 0.01);
         }
     }
@@ -27884,7 +28130,10 @@ mod tests {
             let mut factory = nux_render_api::RecordingFactory::new();
             let mut renderer = factory.make_renderer();
             s.draw(&mut renderer, &mut factory);
-            let target_sid = TextStyleId(s.tree.payload(s.resolve_ref(ObjectRef::Id(style_obj)).unwrap()));
+            let target_sid = TextStyleId(
+                s.tree
+                    .payload(s.resolve_ref(ObjectRef::Id(style_obj)).unwrap()),
+            );
             s.texts
                 .text(tid)
                 .unwrap()
@@ -27896,30 +28145,54 @@ mod tests {
 
         // visible_chars = 1 and 2 fall inside unloaded "ab" -> ZERO glyphs painted (NOT "c"!).
         assert!(scene.set_text_reveal_chars(t, Some(1)));
-        assert_eq!(style_path_pts(&mut scene, 5), 0, "visible_chars=1 must NOT reveal 'c'");
+        assert_eq!(
+            style_path_pts(&mut scene, 5),
+            0,
+            "visible_chars=1 must NOT reveal 'c'"
+        );
         let c0 = scene.text_reveal_caret_bounds(t, 0).unwrap();
         let c1 = scene.text_reveal_caret_bounds(t, 1).unwrap();
-        assert!((c1.min_x - c0.min_x).abs() < 0.5, "caret at 1 must not jump past 'c': c0={c0:?} c1={c1:?}");
+        assert!(
+            (c1.min_x - c0.min_x).abs() < 0.5,
+            "caret at 1 must not jump past 'c': c0={c0:?} c1={c1:?}"
+        );
 
         assert!(scene.set_text_reveal_chars(t, Some(2)));
-        assert_eq!(style_path_pts(&mut scene, 5), 0, "visible_chars=2 must NOT reveal 'c'");
+        assert_eq!(
+            style_path_pts(&mut scene, 5),
+            0,
+            "visible_chars=2 must NOT reveal 'c'"
+        );
 
         // visible_chars = 3 reveals 'c' ONLY (non-empty and strictly fewer points than "cd" at 4).
         assert!(scene.set_text_reveal_chars(t, Some(3)));
         let pts_c = style_path_pts(&mut scene, 5);
         assert!(pts_c > 0, "visible_chars=3 must reveal 'c'");
         let c3 = scene.text_reveal_caret_bounds(t, 3).unwrap();
-        assert!(c3.min_x > c1.min_x + 4.0, "caret at 3 must advance past 'c': c1={c1:?} c3={c3:?}");
+        assert!(
+            c3.min_x > c1.min_x + 4.0,
+            "caret at 3 must advance past 'c': c1={c1:?} c3={c3:?}"
+        );
 
         assert!(scene.set_text_reveal_chars(t, Some(4)));
         let pts_cd = style_path_pts(&mut scene, 5);
-        assert!(pts_cd > pts_c, "visible_chars=4 must reveal both 'c' and 'd' ({pts_cd} > {pts_c})");
+        assert!(
+            pts_cd > pts_c,
+            "visible_chars=4 must reveal both 'c' and 'd' ({pts_cd} > {pts_c})"
+        );
 
         // Now register font 101: visible_chars = 1 reveals 'a' on Style 1 and ZERO on Style 2!
         scene.register_font(101, font);
         assert!(scene.set_text_reveal_chars(t, Some(1)));
-        assert!(style_path_pts(&mut scene, 2) > 0, "after font 101 loads, visible_chars=1 must reveal 'a'");
-        assert_eq!(style_path_pts(&mut scene, 5), 0, "after font 101 loads, visible_chars=1 must NOT reveal 'c'");
+        assert!(
+            style_path_pts(&mut scene, 2) > 0,
+            "after font 101 loads, visible_chars=1 must reveal 'a'"
+        );
+        assert_eq!(
+            style_path_pts(&mut scene, 5),
+            0,
+            "after font 101 loads, visible_chars=1 must NOT reveal 'c'"
+        );
         assert_eq!(scene.text_reveal_displayed_len(t), Some(4));
     }
 
@@ -27994,5 +28267,151 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "full caret sweep over 719 chars took too long ({elapsed:?})"
         );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn haptic_pointer_down_prepare_and_visibility_sleep_drop_lifecycle() {
+        use crate::haptic::EngineHapticCommandKind;
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_FRAME, PROP_KEYFRAME_HAPTIC_DURATION_MS,
+            PROP_KEYFRAME_HAPTIC_INTENSITY, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY,
+            TYPE_KEYFRAME_HAPTIC, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::nxcb::NxcbBuilder;
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 60.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::PRESSABLE, 1)
+            .set_bool(ObjectRef::Id(2), css_keys::HAPTIC_PREPARE, true)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 60.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::PRESSABLE, 1);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        let _ = scene.step(0.0);
+
+        // Pointer down on box 1 (hapticPrepare=true) emits deduplicated Prepare.
+        let r1 = scene.layout_rect(ObjectRef::Id(1)).expect("box 1 rect");
+        let _ = scene.pointer_down(r1.x + 10.0, r1.y + 10.0);
+        let _ = scene.pointer_up(r1.x + 10.0, r1.y + 10.0);
+        let _ = scene.pointer_down(r1.x + 15.0, r1.y + 15.0);
+        let rep1 = scene.step(0.0);
+        assert_eq!(rep1.haptic_commands.len(), 1);
+        assert_eq!(
+            rep1.haptic_commands[0].kind,
+            EngineHapticCommandKind::Prepare
+        );
+        let _ = scene.pointer_up(r1.x + 15.0, r1.y + 15.0);
+        let _ = scene.step(0.0);
+
+        // Pointer down on box 3 (hapticPrepare=false) emits zero Prepare.
+        let r3 = scene.layout_rect(ObjectRef::Id(3)).expect("box 3 rect");
+        let _ = scene.pointer_down(r3.x + 10.0, r3.y + 10.0);
+        let rep2 = scene.step(0.0);
+        assert!(rep2.haptic_commands.is_empty());
+
+        // Start a KeyFrameHaptic OneShot bound explicitly to box 1 via targets[0].
+        let mut b2 = NxcbBuilder::new();
+        b2.create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 1000)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 100)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_PROPERTY_KEY, 0)
+            .create(13, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_DURATION_MS, 500)
+            .set_number(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.8)
+            .play(100, ObjectRef::Id(10), &[Some(ObjectRef::Id(1))]);
+        scene
+            .apply_command_buffer(&b2.finish())
+            .expect("apply haptic motion");
+
+        let rep3 = scene.step(0.0);
+        assert_eq!(rep3.haptic_commands.len(), 1);
+        let owner_id = match &rep3.haptic_commands[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+                assert_eq!(pulses.len(), 1);
+                assert_eq!(pulses[0].duration_ms, 500);
+                *owner_id
+            }
+            other => panic!("expected Pulses, got {other:?}"),
+        };
+
+        // Hiding box 1 via CSS `visibility: hidden` stops its active haptic owner.
+        let mut b_hide = NxcbBuilder::new();
+        b_hide.set_unsigned(ObjectRef::Id(2), css_keys::VISIBILITY, 1);
+        scene
+            .apply_command_buffer(&b_hide.finish())
+            .expect("hide box 1");
+        let rep_hide = scene.step(0.016);
+        assert!(
+            rep_hide.haptic_commands.iter().any(|c| matches!(
+                c.kind,
+                EngineHapticCommandKind::Stop { owner_id: id } if id == owner_id
+            )),
+            "hiding owner_node must emit Stop: {:?}",
+            rep_hide.haptic_commands
+        );
+
+        // Re-show box 1, play motion 101, then put motion 101 to sleep via TAG_SLEEP -> emits Stop.
+        let mut b_sleep_play = NxcbBuilder::new();
+        b_sleep_play
+            .set_unsigned(ObjectRef::Id(2), css_keys::VISIBILITY, 0)
+            .play(101, ObjectRef::Id(10), &[Some(ObjectRef::Id(1))]);
+        scene
+            .apply_command_buffer(&b_sleep_play.finish())
+            .expect("play 101");
+        let rep4 = scene.step(0.0);
+        let owner_101 = match &rep4.haptic_commands[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, .. } => *owner_id,
+            other => panic!("expected Pulses, got {other:?}"),
+        };
+        let mut b_sleep = NxcbBuilder::new();
+        b_sleep.sleep(true, &[ObjectRef::Id(101)]);
+        scene
+            .apply_command_buffer(&b_sleep.finish())
+            .expect("sleep 101");
+        let rep_sleep = scene.step(0.016);
+        assert!(rep_sleep.haptic_commands.iter().any(|c| matches!(
+            c.kind,
+            EngineHapticCommandKind::Stop { owner_id: id } if id == owner_101
+        )));
+
+        // Play motion 102, then drop box 1 via TAG_DROP -> emits Stop!
+        let mut b_drop_play = NxcbBuilder::new();
+        b_drop_play.play(102, ObjectRef::Id(10), &[Some(ObjectRef::Id(1))]);
+        scene
+            .apply_command_buffer(&b_drop_play.finish())
+            .expect("play 102");
+        let rep5 = scene.step(0.0);
+        let owner_102 = match &rep5.haptic_commands[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, .. } => *owner_id,
+            other => panic!("expected Pulses, got {other:?}"),
+        };
+        let mut b_drop = NxcbBuilder::new();
+        b_drop.drop_element(ObjectRef::Id(1));
+        scene
+            .apply_command_buffer(&b_drop.finish())
+            .expect("drop box 1");
+        let rep_drop = scene.step(0.016);
+        assert!(rep_drop.haptic_commands.iter().any(|c| matches!(
+            c.kind,
+            EngineHapticCommandKind::Stop { owner_id: id } if id == owner_102
+        )));
     }
 }

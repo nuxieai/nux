@@ -1,0 +1,28 @@
+{
+  "name": "KeyFrameHaptic",
+  "key": {
+    "int": 60010,
+    "string": "keyframehaptic"
+  },
+  "extends": "animation/keyframe.json",
+  "properties": {
+    "durationMs": {
+      "type": "uint",
+      "initialValue": "30",
+      "key": {
+        "int": 60055,
+        "string": "durationms"
+      },
+      "description": "Physical duration of the haptic pulse in milliseconds (1..=10000), always measured in real-world time even inside percent or duration-stretched animations."
+    },
+    "intensity": {
+      "type": "double",
+      "initialValue": "0.5",
+      "key": {
+        "int": 60056,
+        "string": "intensity"
+      },
+      "description": "Perceptual haptic pulse intensity in 0.0..=1.0 (0.0 is a silent no-op; defaults to 0.5)."
+    }
+  }
+}

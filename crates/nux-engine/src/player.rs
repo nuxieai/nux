@@ -23,6 +23,7 @@ use nux_kernels::text::text_engine::FontRef;
 use nux_render_api::{Factory, RenderImage, Renderer};
 
 use crate::draw_order::{DrawOp, InterleavedDrawOp};
+use crate::haptic::EngineHapticCommand;
 use crate::id::{NodeIdx, ObjectRef};
 use crate::model3d::{BakedModel3d, Model3dTable};
 use crate::motion::StateChangeReport;
@@ -1150,6 +1151,7 @@ pub struct EngineStepOutput {
     pub script_events: Vec<ScriptEventReport>,
     pub ordered_reports: Vec<EngineOrderedReport>,
     pub audio_commands: Vec<Scene3dAudioCommand>,
+    pub haptic_commands: Vec<EngineHapticCommand>,
     pub focus_changed: bool,
     pub focused_node: Option<NodeIdx>,
     pub focus_handled: Vec<bool>,
@@ -1409,7 +1411,9 @@ impl EnginePlayer {
 
     /// Stop an active animation or state machine started via `start_animation` / `start_state_machine`.
     pub fn stop_motion(&mut self, motion_id: u64) -> bool {
-        self.scene.motions.end_motion(motion_id)
+        self.scene
+            .motions
+            .end_motion(motion_id, &mut self.scene.haptics)
     }
 
     /// Snapshot currently active live `StateMachine` layer states.
@@ -1841,6 +1845,7 @@ impl EnginePlayer {
         }
 
         let all_audio_commands = self.scene.scene3d.take_pending_audio();
+        let all_haptic_commands = self.scene.haptics.take_pending();
 
         Ok(EngineStepOutput {
             owes_time,
@@ -1861,6 +1866,7 @@ impl EnginePlayer {
             script_events: all_script_events,
             ordered_reports: all_ordered_reports,
             audio_commands: all_audio_commands,
+            haptic_commands: all_haptic_commands,
             focus_changed: any_focus_changed,
             focused_node: self.scene.input.focused_node(),
             focus_handled,
@@ -2585,29 +2591,71 @@ mod tests {
         b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
             // Hidden container (`visibility: hidden`).
             .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
-            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
             .set_unsigned(ObjectRef::Id(11), css_keys::VISIBILITY, 1)
             // Child inheriting hidden visibility.
             .create(12, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
             .create(13, TYPE_TEXT_INPUT, Some(ObjectRef::Id(12)), None)
-            .set_text(ObjectRef::Id(13), PROP_TEXT_INPUT_TEXT, "Hidden inside hidden")
+            .set_text(
+                ObjectRef::Id(13),
+                PROP_TEXT_INPUT_TEXT,
+                "Hidden inside hidden",
+            )
             .set_bool(ObjectRef::Id(13), PROP_TEXT_INPUT_MULTILINE, false)
             // Child opting back into `visibility: visible`.
-            .create(14, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), Some(ObjectRef::Id(12)))
-            .create(15, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(14)), None)
+            .create(
+                14,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(10)),
+                Some(ObjectRef::Id(12)),
+            )
+            .create(
+                15,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(14)),
+                None,
+            )
             .set_unsigned(ObjectRef::Id(15), css_keys::VISIBILITY, 0)
             .create(16, TYPE_TEXT_INPUT, Some(ObjectRef::Id(14)), None)
-            .set_text(ObjectRef::Id(16), PROP_TEXT_INPUT_TEXT, "Visible inside hidden")
+            .set_text(
+                ObjectRef::Id(16),
+                PROP_TEXT_INPUT_TEXT,
+                "Visible inside hidden",
+            )
             .set_bool(ObjectRef::Id(16), PROP_TEXT_INPUT_MULTILINE, false)
             // Collapsed container (`display: none`) containing an explicit `visibility: visible` child.
-            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), Some(ObjectRef::Id(10)))
-            .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
             .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 3)
             .create(22, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(20)), None)
-            .create(23, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(22)), None)
+            .create(
+                23,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(22)),
+                None,
+            )
             .set_unsigned(ObjectRef::Id(23), css_keys::VISIBILITY, 0)
             .create(24, TYPE_TEXT_INPUT, Some(ObjectRef::Id(22)), None)
-            .set_text(ObjectRef::Id(24), PROP_TEXT_INPUT_TEXT, "Hidden by collapsed branch")
+            .set_text(
+                ObjectRef::Id(24),
+                PROP_TEXT_INPUT_TEXT,
+                "Hidden by collapsed branch",
+            )
             .set_bool(ObjectRef::Id(24), PROP_TEXT_INPUT_MULTILINE, false);
 
         player.apply_command_buffer(&b.finish()).expect("apply");
@@ -2618,7 +2666,12 @@ mod tests {
             vec!["Visible inside hidden"]
         );
         let collapsed_child = player.scene.command_slot(22).expect("collapsed child slot");
-        assert!(player.scene.collect_subtree_text(collapsed_child).is_empty());
+        assert!(
+            player
+                .scene
+                .collect_subtree_text(collapsed_child)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3804,9 +3857,13 @@ end
             .create(5, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
             .set_id(ObjectRef::Id(5), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
             .set_text(ObjectRef::Id(5), PROP_TEXT_RUN_TEXT, "Hello");
-        player.apply_command_buffer(&b.finish()).expect("apply text");
+        player
+            .apply_command_buffer(&b.finish())
+            .expect("apply text");
         // Also run a step BEFORE the font arrives so layout settles at 0x0 with no font.
-        player.step(&EngineStepInput::default()).expect("pre-font step");
+        player
+            .step(&EngineStepInput::default())
+            .expect("pre-font step");
 
         // Now register the default font on `EngineFile` late — WITHOUT calling `step` or `draw`!
         let hb_font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
@@ -3834,6 +3891,57 @@ end
         assert!(
             (c5.min_y - c0.min_y).abs() < 0.5,
             "late font sync must re-solve layout so 'Hello' stays single-line: c0={c0:?} c5={c5:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn haptic_driver_fault_does_not_commit_active_owners() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_FRAME, PROP_KEYFRAME_HAPTIC_DURATION_MS,
+            PROP_KEYFRAME_HAPTIC_INTENSITY, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY,
+            TYPE_KEYFRAME_HAPTIC, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::scene::TYPE_LAYOUT_COMPONENT;
+
+        struct FaultDriver;
+        impl EngineDriver for FaultDriver {
+            fn drive(
+                &mut self,
+                _round: EngineDriverRound<'_>,
+                _writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                Err("injected fault".to_owned())
+            }
+        }
+
+        let file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        let mut player = file.instantiate(0).expect("instantiate");
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 1000)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 100)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_PROPERTY_KEY, 0)
+            .create(13, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_DURATION_MS, 500)
+            .set_number(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.8)
+            .play(100, ObjectRef::Id(10), &[Some(ObjectRef::Id(1))]);
+        player.apply_command_buffer(&b.finish()).expect("apply");
+        player.set_driver(Some(Box::new(FaultDriver)));
+
+        let err = player.step(&EngineStepInput::default()).unwrap_err();
+        assert!(matches!(err, PlayerError::DriverFault(_)));
+        assert_eq!(
+            player.scene.haptics.active_owner_count(),
+            0,
+            "driver fault must not publish or commit haptic active_owners"
         );
     }
 }

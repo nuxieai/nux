@@ -256,6 +256,7 @@ fn nuxie_definitions_stay_out_of_the_cpp_registry() {
             ("DragSource", 60007),
             ("ScriptInputImage", 60008),
             ("ScriptInputVideo", 60009),
+            ("KeyFrameHaptic", 60010),
             ("LayoutCssStyle", 61000),
             ("BoxBorder", 61001),
             ("BoxGradient", 61002),

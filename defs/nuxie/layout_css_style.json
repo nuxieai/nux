@@ -926,6 +926,14 @@
       },
       "initialValue": "-1",
       "description": "Pressed-look scale multiplier (above 0) applied about the box's center to its drawn scale while its press group holds a pointer, easing 120 ms down and 120 ms back. Negative (-1) means unset; layout doesn't read it."
+    },
+    "hapticPrepare": {
+      "type": "bool",
+      "key": {
+        "int": 61114
+      },
+      "initialValue": "false",
+      "description": "Hint set by the compiler when this element's press or change handler transitively triggers an imperative haptic statement. On pointer_down, nux-engine emits a deduplicated Prepare command so the host (e.g., iOS Taptic Engine) pre-warms before pointer_up. Not keyable or bindable; layout doesn't read it."
     }
   }
 }

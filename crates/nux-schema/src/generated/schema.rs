@@ -380,6 +380,7 @@ pub enum ObjectKind {
     DragSource,
     ScriptInputImage,
     ScriptInputVideo,
+    KeyFrameHaptic,
     LayoutCssStyle,
     BoxBorder,
     BoxGradient,
@@ -787,35 +788,36 @@ impl ObjectKind {
             Self::DragSource => &DEFINITIONS[370],
             Self::ScriptInputImage => &DEFINITIONS[371],
             Self::ScriptInputVideo => &DEFINITIONS[372],
-            Self::LayoutCssStyle => &DEFINITIONS[373],
-            Self::BoxBorder => &DEFINITIONS[374],
-            Self::BoxGradient => &DEFINITIONS[375],
-            Self::BoxShadow => &DEFINITIONS[376],
-            Self::BoxPaint => &DEFINITIONS[377],
-            Self::TextStyleCssText => &DEFINITIONS[378],
-            Self::BoxFilter => &DEFINITIONS[379],
-            Self::LiveStep => &DEFINITIONS[380],
-            Self::LiveStepUnit => &DEFINITIONS[381],
-            Self::LiveFlight => &DEFINITIONS[382],
-            Self::ShaderDrawable => &DEFINITIONS[383],
-            Self::ShaderEffect => &DEFINITIONS[384],
-            Self::ShaderPaint => &DEFINITIONS[385],
-            Self::ShaderInputFloat => &DEFINITIONS[386],
-            Self::ShaderInputVec2 => &DEFINITIONS[387],
-            Self::ShaderInputVec3 => &DEFINITIONS[388],
-            Self::ShaderInputVec4 => &DEFINITIONS[389],
-            Self::ShaderInputColor => &DEFINITIONS[390],
-            Self::ShaderInputBool => &DEFINITIONS[391],
-            Self::ShaderInputInt => &DEFINITIONS[392],
-            Self::ShaderInputImage => &DEFINITIONS[393],
-            Self::ShaderInputVideo => &DEFINITIONS[394],
-            Self::ShaderPass => &DEFINITIONS[395],
-            Self::Model3dAsset => &DEFINITIONS[396],
-            Self::Model3d => &DEFINITIONS[397],
-            Self::Scene3d => &DEFINITIONS[398],
-            Self::Scene3dEventSlot => &DEFINITIONS[399],
-            Self::ScriptInputModel3d => &DEFINITIONS[400],
-            Self::ScriptInputMaterial3d => &DEFINITIONS[401],
+            Self::KeyFrameHaptic => &DEFINITIONS[373],
+            Self::LayoutCssStyle => &DEFINITIONS[374],
+            Self::BoxBorder => &DEFINITIONS[375],
+            Self::BoxGradient => &DEFINITIONS[376],
+            Self::BoxShadow => &DEFINITIONS[377],
+            Self::BoxPaint => &DEFINITIONS[378],
+            Self::TextStyleCssText => &DEFINITIONS[379],
+            Self::BoxFilter => &DEFINITIONS[380],
+            Self::LiveStep => &DEFINITIONS[381],
+            Self::LiveStepUnit => &DEFINITIONS[382],
+            Self::LiveFlight => &DEFINITIONS[383],
+            Self::ShaderDrawable => &DEFINITIONS[384],
+            Self::ShaderEffect => &DEFINITIONS[385],
+            Self::ShaderPaint => &DEFINITIONS[386],
+            Self::ShaderInputFloat => &DEFINITIONS[387],
+            Self::ShaderInputVec2 => &DEFINITIONS[388],
+            Self::ShaderInputVec3 => &DEFINITIONS[389],
+            Self::ShaderInputVec4 => &DEFINITIONS[390],
+            Self::ShaderInputColor => &DEFINITIONS[391],
+            Self::ShaderInputBool => &DEFINITIONS[392],
+            Self::ShaderInputInt => &DEFINITIONS[393],
+            Self::ShaderInputImage => &DEFINITIONS[394],
+            Self::ShaderInputVideo => &DEFINITIONS[395],
+            Self::ShaderPass => &DEFINITIONS[396],
+            Self::Model3dAsset => &DEFINITIONS[397],
+            Self::Model3d => &DEFINITIONS[398],
+            Self::Scene3d => &DEFINITIONS[399],
+            Self::Scene3dEventSlot => &DEFINITIONS[400],
+            Self::ScriptInputModel3d => &DEFINITIONS[401],
+            Self::ScriptInputMaterial3d => &DEFINITIONS[402],
         }
     }
 
@@ -1203,6 +1205,7 @@ pub fn object_kind_by_type_key(key: u16) -> Option<ObjectKind> {
         60007 => Some(ObjectKind::DragSource),
         60008 => Some(ObjectKind::ScriptInputImage),
         60009 => Some(ObjectKind::ScriptInputVideo),
+        60010 => Some(ObjectKind::KeyFrameHaptic),
         61000 => Some(ObjectKind::LayoutCssStyle),
         61001 => Some(ObjectKind::BoxBorder),
         61002 => Some(ObjectKind::BoxGradient),
@@ -2352,35 +2355,36 @@ static DEF_SPARSE_KEYS: &[(u16, u16)] = &[
     (60007, 370),
     (60008, 371),
     (60009, 372),
-    (61000, 373),
-    (61001, 374),
-    (61002, 375),
-    (61003, 376),
-    (61004, 377),
-    (61005, 378),
-    (61006, 379),
-    (62001, 380),
-    (62002, 381),
-    (62003, 382),
-    (63000, 383),
-    (63001, 384),
-    (63002, 385),
-    (63003, 386),
-    (63004, 387),
-    (63005, 388),
-    (63006, 389),
-    (63007, 390),
-    (63008, 391),
-    (63009, 392),
-    (63010, 393),
-    (63011, 394),
-    (63012, 395),
-    (63013, 396),
-    (63014, 397),
-    (63100, 398),
-    (63101, 399),
-    (63102, 400),
-    (63103, 401),
+    (60010, 373),
+    (61000, 374),
+    (61001, 375),
+    (61002, 376),
+    (61003, 377),
+    (61004, 378),
+    (61005, 379),
+    (61006, 380),
+    (62001, 381),
+    (62002, 382),
+    (62003, 383),
+    (63000, 384),
+    (63001, 385),
+    (63002, 386),
+    (63003, 387),
+    (63004, 388),
+    (63005, 389),
+    (63006, 390),
+    (63007, 391),
+    (63008, 392),
+    (63009, 393),
+    (63010, 394),
+    (63011, 395),
+    (63012, 396),
+    (63013, 397),
+    (63014, 398),
+    (63100, 399),
+    (63101, 400),
+    (63102, 401),
+    (63103, 402),
 ];
 
 fn definition_index_by_type_key(key: u16) -> Option<usize> {
@@ -2401,25 +2405,25 @@ pub fn definition_by_type_key(key: u16) -> Option<&'static Definition> {
 static DEF_INDICES_BY_NAME: &[u16] = &[
     132, 360, 26, 369, 58, 59, 0, 265, 295, 321, 95, 157, 158, 210, 213, 212, 22, 8, 289, 283, 190,
     193, 192, 288, 270, 284, 191, 189, 221, 329, 125, 71, 72, 74, 69, 243, 73, 244, 70, 75, 322,
-    37, 374, 379, 375, 377, 376, 241, 39, 9, 349, 76, 10, 105, 31, 5, 27, 128, 145, 32, 127, 33,
+    37, 375, 380, 376, 378, 377, 241, 39, 9, 349, 76, 10, 105, 31, 5, 27, 128, 145, 32, 127, 33,
     43, 148, 120, 286, 301, 264, 118, 121, 298, 225, 224, 182, 183, 316, 206, 251, 252, 217, 216,
     250, 285, 271, 234, 218, 235, 236, 207, 246, 247, 156, 248, 232, 233, 302, 208, 222, 228, 174,
     230, 181, 79, 370, 237, 46, 45, 12, 98, 153, 242, 3, 60, 119, 61, 161, 249, 97, 100, 19, 338,
     347, 323, 339, 324, 147, 129, 231, 253, 254, 258, 261, 257, 255, 256, 260, 259, 344, 18, 357,
-    354, 318, 78, 96, 99, 151, 134, 28, 81, 152, 34, 29, 47, 356, 154, 130, 186, 331, 24, 25, 366,
-    136, 57, 159, 160, 373, 353, 355, 352, 30, 21, 307, 304, 116, 117, 110, 149, 109, 326, 327,
-    343, 332, 137, 336, 333, 328, 111, 108, 205, 382, 380, 381, 315, 103, 102, 397, 396, 226, 211,
-    209, 90, 89, 188, 187, 114, 112, 93, 115, 94, 92, 91, 113, 1, 122, 106, 14, 11, 13, 305, 15,
-    48, 368, 16, 6, 38, 86, 85, 398, 399, 245, 306, 312, 308, 371, 401, 400, 296, 309, 303, 372,
-    297, 359, 310, 294, 342, 313, 319, 314, 104, 320, 239, 238, 240, 135, 335, 337, 340, 383, 384,
-    391, 390, 386, 393, 392, 387, 388, 389, 394, 385, 395, 2, 20, 36, 40, 17, 133, 367, 49, 50, 56,
-    51, 300, 150, 299, 52, 54, 63, 325, 107, 53, 55, 62, 4, 138, 155, 139, 23, 317, 77, 41, 123,
-    341, 263, 272, 274, 273, 278, 277, 275, 142, 141, 140, 143, 276, 131, 358, 378, 365, 146, 362,
-    126, 361, 262, 124, 144, 35, 82, 83, 80, 87, 215, 68, 195, 194, 348, 64, 67, 214, 196, 334,
-    197, 287, 65, 311, 293, 199, 201, 198, 66, 203, 292, 202, 204, 223, 200, 84, 7, 44, 330, 101,
-    364, 363, 171, 165, 173, 291, 281, 351, 346, 282, 185, 162, 168, 177, 163, 178, 169, 268, 269,
-    219, 164, 180, 166, 290, 279, 350, 345, 280, 184, 176, 227, 175, 229, 170, 167, 179, 266, 267,
-    220, 172, 42, 88,
+    354, 318, 78, 96, 99, 151, 134, 28, 81, 152, 34, 29, 373, 47, 356, 154, 130, 186, 331, 24, 25,
+    366, 136, 57, 159, 160, 374, 353, 355, 352, 30, 21, 307, 304, 116, 117, 110, 149, 109, 326,
+    327, 343, 332, 137, 336, 333, 328, 111, 108, 205, 383, 381, 382, 315, 103, 102, 398, 397, 226,
+    211, 209, 90, 89, 188, 187, 114, 112, 93, 115, 94, 92, 91, 113, 1, 122, 106, 14, 11, 13, 305,
+    15, 48, 368, 16, 6, 38, 86, 85, 399, 400, 245, 306, 312, 308, 371, 402, 401, 296, 309, 303,
+    372, 297, 359, 310, 294, 342, 313, 319, 314, 104, 320, 239, 238, 240, 135, 335, 337, 340, 384,
+    385, 392, 391, 387, 394, 393, 388, 389, 390, 395, 386, 396, 2, 20, 36, 40, 17, 133, 367, 49,
+    50, 56, 51, 300, 150, 299, 52, 54, 63, 325, 107, 53, 55, 62, 4, 138, 155, 139, 23, 317, 77, 41,
+    123, 341, 263, 272, 274, 273, 278, 277, 275, 142, 141, 140, 143, 276, 131, 358, 379, 365, 146,
+    362, 126, 361, 262, 124, 144, 35, 82, 83, 80, 87, 215, 68, 195, 194, 348, 64, 67, 214, 196,
+    334, 197, 287, 65, 311, 293, 199, 201, 198, 66, 203, 292, 202, 204, 223, 200, 84, 7, 44, 330,
+    101, 364, 363, 171, 165, 173, 291, 281, 351, 346, 282, 185, 162, 168, 177, 163, 178, 169, 268,
+    269, 219, 164, 180, 166, 290, 279, 350, 345, 280, 184, 176, 227, 175, 229, 170, 167, 179, 266,
+    267, 220, 172, 42, 88,
 ];
 
 pub fn definition_by_name(name: &str) -> Option<&'static Definition> {
@@ -3275,6 +3279,8 @@ pub fn core_registry_field_kind_by_property_key(key: u16) -> Option<CoreRegistry
         60052 => Some(CoreRegistryFieldKind::Uint),
         60053 => Some(CoreRegistryFieldKind::Double),
         60054 => Some(CoreRegistryFieldKind::Uint),
+        60055 => Some(CoreRegistryFieldKind::Uint),
+        60056 => Some(CoreRegistryFieldKind::Double),
         61000 => Some(CoreRegistryFieldKind::Uint),
         61001 => Some(CoreRegistryFieldKind::Uint),
         61002 => Some(CoreRegistryFieldKind::Uint),
@@ -3389,6 +3395,7 @@ pub fn core_registry_field_kind_by_property_key(key: u16) -> Option<CoreRegistry
         61111 => Some(CoreRegistryFieldKind::Color),
         61112 => Some(CoreRegistryFieldKind::Double),
         61113 => Some(CoreRegistryFieldKind::Double),
+        61114 => Some(CoreRegistryFieldKind::Bool),
         61120 => Some(CoreRegistryFieldKind::Double),
         61121 => Some(CoreRegistryFieldKind::Double),
         61122 => Some(CoreRegistryFieldKind::Double),
@@ -4241,6 +4248,8 @@ pub fn core_registry_setter_field_kind_by_property_key(key: u16) -> Option<Field
         60052 => Some(FieldKind::Uint),
         60053 => Some(FieldKind::Double),
         60054 => Some(FieldKind::Uint),
+        60055 => Some(FieldKind::Uint),
+        60056 => Some(FieldKind::Double),
         61000 => Some(FieldKind::Uint),
         61001 => Some(FieldKind::Uint),
         61002 => Some(FieldKind::Uint),
@@ -4355,6 +4364,7 @@ pub fn core_registry_setter_field_kind_by_property_key(key: u16) -> Option<Field
         61111 => Some(FieldKind::Color),
         61112 => Some(FieldKind::Double),
         61113 => Some(FieldKind::Double),
+        61114 => Some(FieldKind::Bool),
         61120 => Some(FieldKind::Double),
         61121 => Some(FieldKind::Double),
         61122 => Some(FieldKind::Double),
@@ -5194,6 +5204,8 @@ pub fn core_registry_getter_field_kind_by_property_key(key: u16) -> Option<Field
         60052 => Some(FieldKind::Uint),
         60053 => Some(FieldKind::Double),
         60054 => Some(FieldKind::Uint),
+        60055 => Some(FieldKind::Uint),
+        60056 => Some(FieldKind::Double),
         61000 => Some(FieldKind::Uint),
         61001 => Some(FieldKind::Uint),
         61002 => Some(FieldKind::Uint),
@@ -5308,6 +5320,7 @@ pub fn core_registry_getter_field_kind_by_property_key(key: u16) -> Option<Field
         61111 => Some(FieldKind::Color),
         61112 => Some(FieldKind::Double),
         61113 => Some(FieldKind::Double),
+        61114 => Some(FieldKind::Bool),
         61120 => Some(FieldKind::Double),
         61121 => Some(FieldKind::Double),
         61122 => Some(FieldKind::Double),
@@ -38253,9 +38266,102 @@ static DEF_372_PROPERTIES: &[Property] = &[Property {
     bitmask_passthrough: None,
 }];
 
-static DEF_373_ANCESTORS: &[&str] = &["Component"];
+static DEF_373_ANCESTORS: &[&str] = &["KeyFrame"];
 
 static DEF_373_PROPERTIES: &[Property] = &[
+    Property {
+        name: "durationMs",
+        key: Key {
+            int: 60055,
+            name: "durationms",
+        },
+        alternates: &[],
+        declared_type: "uint",
+        runtime_type: FieldKind::Uint,
+        #[cfg(feature = "schema-metadata")]
+        description: Some(
+            "Physical duration of the haptic pulse in milliseconds (1..=10000), always measured in real-world time even inside percent or duration-stretched animations.",
+        ),
+        initial_value: Some("30"),
+        initial_value_runtime: None,
+        #[cfg(feature = "schema-metadata")]
+        group: None,
+        #[cfg(feature = "schema-metadata")]
+        sidecar: None,
+        nullable: false,
+        override_set: false,
+        override_get: false,
+        virtual_: false,
+        editor_only: false,
+        coop: true,
+        with_rive_tools_only: false,
+        stores_data: true,
+        deserializes: true,
+        stores_field: true,
+        encoded: false,
+        bindable: false,
+        animates: false,
+        computed: false,
+        #[cfg(feature = "schema-metadata")]
+        journal: None,
+        #[cfg(feature = "schema-metadata")]
+        parentable: None,
+        #[cfg(feature = "schema-metadata")]
+        records: None,
+        exports_to_runtime_conditionally: false,
+        pure_virtual: false,
+        passthrough: false,
+        bitmask_passthrough: None,
+    },
+    Property {
+        name: "intensity",
+        key: Key {
+            int: 60056,
+            name: "intensity",
+        },
+        alternates: &[],
+        declared_type: "double",
+        runtime_type: FieldKind::Double,
+        #[cfg(feature = "schema-metadata")]
+        description: Some(
+            "Perceptual haptic pulse intensity in 0.0..=1.0 (0.0 is a silent no-op; defaults to 0.5).",
+        ),
+        initial_value: Some("0.5"),
+        initial_value_runtime: None,
+        #[cfg(feature = "schema-metadata")]
+        group: None,
+        #[cfg(feature = "schema-metadata")]
+        sidecar: None,
+        nullable: false,
+        override_set: false,
+        override_get: false,
+        virtual_: false,
+        editor_only: false,
+        coop: true,
+        with_rive_tools_only: false,
+        stores_data: true,
+        deserializes: true,
+        stores_field: true,
+        encoded: false,
+        bindable: false,
+        animates: false,
+        computed: false,
+        #[cfg(feature = "schema-metadata")]
+        journal: None,
+        #[cfg(feature = "schema-metadata")]
+        parentable: None,
+        #[cfg(feature = "schema-metadata")]
+        records: None,
+        exports_to_runtime_conditionally: false,
+        pure_virtual: false,
+        passthrough: false,
+        bitmask_passthrough: None,
+    },
+];
+
+static DEF_374_ANCESTORS: &[&str] = &["Component"];
+
+static DEF_374_PROPERTIES: &[Property] = &[
     Property {
         name: "display",
         key: Key {
@@ -42208,11 +42314,55 @@ static DEF_373_PROPERTIES: &[Property] = &[
         passthrough: false,
         bitmask_passthrough: None,
     },
+    Property {
+        name: "hapticPrepare",
+        key: Key {
+            int: 61114,
+            name: "hapticPrepare",
+        },
+        alternates: &[],
+        declared_type: "bool",
+        runtime_type: FieldKind::Bool,
+        #[cfg(feature = "schema-metadata")]
+        description: Some(
+            "Hint set by the compiler when this element\'s press or change handler transitively triggers an imperative haptic statement. On pointer_down, nux-engine emits a deduplicated Prepare command so the host (e.g., iOS Taptic Engine) pre-warms before pointer_up. Not keyable or bindable; layout doesn\'t read it.",
+        ),
+        initial_value: Some("false"),
+        initial_value_runtime: None,
+        #[cfg(feature = "schema-metadata")]
+        group: None,
+        #[cfg(feature = "schema-metadata")]
+        sidecar: None,
+        nullable: false,
+        override_set: false,
+        override_get: false,
+        virtual_: false,
+        editor_only: false,
+        coop: true,
+        with_rive_tools_only: false,
+        stores_data: true,
+        deserializes: true,
+        stores_field: true,
+        encoded: false,
+        bindable: false,
+        animates: false,
+        computed: false,
+        #[cfg(feature = "schema-metadata")]
+        journal: None,
+        #[cfg(feature = "schema-metadata")]
+        parentable: None,
+        #[cfg(feature = "schema-metadata")]
+        records: None,
+        exports_to_runtime_conditionally: false,
+        pure_virtual: false,
+        passthrough: false,
+        bitmask_passthrough: None,
+    },
 ];
 
-static DEF_374_ANCESTORS: &[&str] = &["Component"];
+static DEF_375_ANCESTORS: &[&str] = &["Component"];
 
-static DEF_374_PROPERTIES: &[Property] = &[
+static DEF_375_PROPERTIES: &[Property] = &[
     Property {
         name: "sides",
         key: Key {
@@ -42301,9 +42451,9 @@ static DEF_374_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_375_ANCESTORS: &[&str] = &["Component"];
+static DEF_376_ANCESTORS: &[&str] = &["Component"];
 
-static DEF_375_PROPERTIES: &[Property] = &[
+static DEF_376_PROPERTIES: &[Property] = &[
     Property {
         name: "angle",
         key: Key {
@@ -42816,9 +42966,9 @@ static DEF_375_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_376_ANCESTORS: &[&str] = &["Component"];
+static DEF_377_ANCESTORS: &[&str] = &["Component"];
 
-static DEF_376_PROPERTIES: &[Property] = &[Property {
+static DEF_377_PROPERTIES: &[Property] = &[Property {
     name: "spread",
     key: Key {
         int: 61096,
@@ -42861,9 +43011,9 @@ static DEF_376_PROPERTIES: &[Property] = &[Property {
     bitmask_passthrough: None,
 }];
 
-static DEF_377_ANCESTORS: &[&str] = &["Component"];
+static DEF_378_ANCESTORS: &[&str] = &["Component"];
 
-static DEF_377_PROPERTIES: &[Property] = &[
+static DEF_378_PROPERTIES: &[Property] = &[
     Property {
         name: "width",
         key: Key {
@@ -43042,9 +43192,9 @@ static DEF_377_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_378_ANCESTORS: &[&str] = &["Component"];
+static DEF_379_ANCESTORS: &[&str] = &["Component"];
 
-static DEF_378_PROPERTIES: &[Property] = &[
+static DEF_379_PROPERTIES: &[Property] = &[
     Property {
         name: "textTransform",
         key: Key {
@@ -43135,9 +43285,9 @@ static DEF_378_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_379_ANCESTORS: &[&str] = &["Component"];
+static DEF_380_ANCESTORS: &[&str] = &["Component"];
 
-static DEF_379_PROPERTIES: &[Property] = &[
+static DEF_380_PROPERTIES: &[Property] = &[
     Property {
         name: "filterBlur",
         key: Key {
@@ -43812,9 +43962,9 @@ static DEF_379_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_380_ANCESTORS: &[&str] = &["ContainerComponent", "Component"];
+static DEF_381_ANCESTORS: &[&str] = &["ContainerComponent", "Component"];
 
-static DEF_380_PROPERTIES: &[Property] = &[
+static DEF_381_PROPERTIES: &[Property] = &[
     Property {
         name: "name",
         key: Key {
@@ -43987,9 +44137,9 @@ static DEF_380_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_381_ANCESTORS: &[&str] = &["ContainerComponent", "Component"];
+static DEF_382_ANCESTORS: &[&str] = &["ContainerComponent", "Component"];
 
-static DEF_381_PROPERTIES: &[Property] = &[
+static DEF_382_PROPERTIES: &[Property] = &[
     Property {
         name: "incomingUnitKey",
         key: Key {
@@ -44246,9 +44396,9 @@ static DEF_381_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_382_ANCESTORS: &[&str] = &["ContainerComponent", "Component"];
+static DEF_383_ANCESTORS: &[&str] = &["ContainerComponent", "Component"];
 
-static DEF_382_PROPERTIES: &[Property] = &[
+static DEF_383_PROPERTIES: &[Property] = &[
     Property {
         name: "key",
         key: Key {
@@ -45057,7 +45207,7 @@ static DEF_382_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_383_ANCESTORS: &[&str] = &[
+static DEF_384_ANCESTORS: &[&str] = &[
     "Drawable",
     "Node",
     "TransformComponent",
@@ -45066,7 +45216,7 @@ static DEF_383_ANCESTORS: &[&str] = &[
     "Component",
 ];
 
-static DEF_383_PROPERTIES: &[Property] = &[
+static DEF_384_PROPERTIES: &[Property] = &[
     Property {
         name: "shaderAssetId",
         key: Key {
@@ -45541,9 +45691,9 @@ static DEF_383_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_384_ANCESTORS: &[&str] = &["Component"];
+static DEF_385_ANCESTORS: &[&str] = &["Component"];
 
-static DEF_384_PROPERTIES: &[Property] = &[
+static DEF_385_PROPERTIES: &[Property] = &[
     Property {
         name: "shaderAssetId",
         key: Key {
@@ -45932,9 +46082,9 @@ static DEF_384_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_385_ANCESTORS: &[&str] = &["Component"];
+static DEF_386_ANCESTORS: &[&str] = &["Component"];
 
-static DEF_385_PROPERTIES: &[Property] = &[
+static DEF_386_PROPERTIES: &[Property] = &[
     Property {
         name: "shaderAssetId",
         key: Key {
@@ -46107,9 +46257,9 @@ static DEF_385_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_386_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
+static DEF_387_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
 
-static DEF_386_PROPERTIES: &[Property] = &[Property {
+static DEF_387_PROPERTIES: &[Property] = &[Property {
     name: "value",
     key: Key {
         int: 63030,
@@ -46152,9 +46302,9 @@ static DEF_386_PROPERTIES: &[Property] = &[Property {
     bitmask_passthrough: None,
 }];
 
-static DEF_387_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
+static DEF_388_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
 
-static DEF_387_PROPERTIES: &[Property] = &[
+static DEF_388_PROPERTIES: &[Property] = &[
     Property {
         name: "x",
         key: Key {
@@ -46241,9 +46391,9 @@ static DEF_387_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_388_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
+static DEF_389_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
 
-static DEF_388_PROPERTIES: &[Property] = &[
+static DEF_389_PROPERTIES: &[Property] = &[
     Property {
         name: "x",
         key: Key {
@@ -46372,9 +46522,9 @@ static DEF_388_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_389_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
+static DEF_390_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
 
-static DEF_389_PROPERTIES: &[Property] = &[
+static DEF_390_PROPERTIES: &[Property] = &[
     Property {
         name: "x",
         key: Key {
@@ -46545,9 +46695,9 @@ static DEF_389_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_390_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
+static DEF_391_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
 
-static DEF_390_PROPERTIES: &[Property] = &[Property {
+static DEF_391_PROPERTIES: &[Property] = &[Property {
     name: "colorValue",
     key: Key {
         int: 63040,
@@ -46590,9 +46740,9 @@ static DEF_390_PROPERTIES: &[Property] = &[Property {
     bitmask_passthrough: None,
 }];
 
-static DEF_391_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
+static DEF_392_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
 
-static DEF_391_PROPERTIES: &[Property] = &[Property {
+static DEF_392_PROPERTIES: &[Property] = &[Property {
     name: "value",
     key: Key {
         int: 63041,
@@ -46635,9 +46785,9 @@ static DEF_391_PROPERTIES: &[Property] = &[Property {
     bitmask_passthrough: None,
 }];
 
-static DEF_392_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
+static DEF_393_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
 
-static DEF_392_PROPERTIES: &[Property] = &[Property {
+static DEF_393_PROPERTIES: &[Property] = &[Property {
     name: "value",
     key: Key {
         int: 63042,
@@ -46680,9 +46830,9 @@ static DEF_392_PROPERTIES: &[Property] = &[Property {
     bitmask_passthrough: None,
 }];
 
-static DEF_393_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
+static DEF_394_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
 
-static DEF_393_PROPERTIES: &[Property] = &[Property {
+static DEF_394_PROPERTIES: &[Property] = &[Property {
     name: "assetId",
     key: Key {
         int: 63043,
@@ -46727,9 +46877,9 @@ static DEF_393_PROPERTIES: &[Property] = &[Property {
     bitmask_passthrough: None,
 }];
 
-static DEF_394_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
+static DEF_395_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
 
-static DEF_394_PROPERTIES: &[Property] = &[Property {
+static DEF_395_PROPERTIES: &[Property] = &[Property {
     name: "assetId",
     key: Key {
         int: 63044,
@@ -46774,9 +46924,9 @@ static DEF_394_PROPERTIES: &[Property] = &[Property {
     bitmask_passthrough: None,
 }];
 
-static DEF_395_ANCESTORS: &[&str] = &["Component"];
+static DEF_396_ANCESTORS: &[&str] = &["Component"];
 
-static DEF_395_PROPERTIES: &[Property] = &[
+static DEF_396_PROPERTIES: &[Property] = &[
     Property {
         name: "shaderAssetId",
         key: Key {
@@ -46947,9 +47097,9 @@ static DEF_395_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_396_ANCESTORS: &[&str] = &["FileAsset", "Asset"];
+static DEF_397_ANCESTORS: &[&str] = &["FileAsset", "Asset"];
 
-static DEF_396_PROPERTIES: &[Property] = &[
+static DEF_397_PROPERTIES: &[Property] = &[
     Property {
         name: "sourceKey",
         key: Key {
@@ -47036,7 +47186,7 @@ static DEF_396_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_397_ANCESTORS: &[&str] = &[
+static DEF_398_ANCESTORS: &[&str] = &[
     "Drawable",
     "Node",
     "TransformComponent",
@@ -47045,7 +47195,7 @@ static DEF_397_ANCESTORS: &[&str] = &[
     "Component",
 ];
 
-static DEF_397_PROPERTIES: &[Property] = &[
+static DEF_398_PROPERTIES: &[Property] = &[
     Property {
         name: "modelAssetId",
         key: Key {
@@ -47642,7 +47792,7 @@ static DEF_397_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_398_ANCESTORS: &[&str] = &[
+static DEF_399_ANCESTORS: &[&str] = &[
     "Drawable",
     "Node",
     "TransformComponent",
@@ -47651,7 +47801,7 @@ static DEF_398_ANCESTORS: &[&str] = &[
     "Component",
 ];
 
-static DEF_398_PROPERTIES: &[Property] = &[
+static DEF_399_PROPERTIES: &[Property] = &[
     Property {
         name: "scriptAssetId",
         key: Key {
@@ -48040,9 +48190,9 @@ static DEF_398_PROPERTIES: &[Property] = &[
     },
 ];
 
-static DEF_399_ANCESTORS: &[&str] = &["Component"];
+static DEF_400_ANCESTORS: &[&str] = &["Component"];
 
-static DEF_399_PROPERTIES: &[Property] = &[Property {
+static DEF_400_PROPERTIES: &[Property] = &[Property {
     name: "payloadKind",
     key: Key {
         int: 63110,
@@ -48085,9 +48235,9 @@ static DEF_399_PROPERTIES: &[Property] = &[Property {
     bitmask_passthrough: None,
 }];
 
-static DEF_400_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
+static DEF_401_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
 
-static DEF_400_PROPERTIES: &[Property] = &[Property {
+static DEF_401_PROPERTIES: &[Property] = &[Property {
     name: "assetId",
     key: Key {
         int: 63111,
@@ -48132,9 +48282,9 @@ static DEF_400_PROPERTIES: &[Property] = &[Property {
     bitmask_passthrough: None,
 }];
 
-static DEF_401_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
+static DEF_402_ANCESTORS: &[&str] = &["CustomProperty", "Component"];
 
-static DEF_401_PROPERTIES: &[Property] = &[Property {
+static DEF_402_PROPERTIES: &[Property] = &[Property {
     name: "assetId",
     key: Key {
         int: 63112,
@@ -48431,9 +48581,9 @@ static DEF_ANCESTOR_INDEX_POOL: &[u16] = &[
     326, 326, 288, 8, 330, 326, 326, 196, 195, 9, 326, 330, 116, 338, 116, 341, 97, 95, 97, 95,
     154, 326, 330, 279, 166, 165, 281, 164, 9, 338, 116, 200, 194, 9, 279, 166, 165, 281, 164, 9,
     9, 352, 9, 9, 353, 352, 9, 151, 28, 9, 10, 9, 97, 95, 21, 10, 9, 10, 9, 361, 10, 9, 98, 97, 95,
-    96, 12, 1, 35, 88, 10, 9, 9, 9, 154, 9, 9, 9, 148, 9, 148, 9, 9, 9, 9, 9, 9, 9, 9, 10, 9, 10,
-    9, 10, 9, 12, 1, 35, 88, 10, 9, 9, 9, 148, 9, 148, 9, 148, 9, 148, 9, 148, 9, 148, 9, 148, 9,
-    148, 9, 148, 9, 9, 97, 95, 12, 1, 35, 88, 10, 9, 12, 1, 35, 88, 10, 9, 9, 148, 9, 148, 9,
+    96, 12, 1, 35, 88, 10, 9, 9, 9, 154, 9, 9, 9, 148, 9, 148, 9, 28, 9, 9, 9, 9, 9, 9, 9, 10, 9,
+    10, 9, 10, 9, 12, 1, 35, 88, 10, 9, 9, 9, 148, 9, 148, 9, 148, 9, 148, 9, 148, 9, 148, 9, 148,
+    9, 148, 9, 148, 9, 9, 97, 95, 12, 1, 35, 88, 10, 9, 12, 1, 35, 88, 10, 9, 9, 148, 9, 148, 9,
 ];
 
 static DEF_ANCESTOR_RANGES: &[(u16, u16)] = &[
@@ -48817,28 +48967,29 @@ static DEF_ANCESTOR_RANGES: &[(u16, u16)] = &[
     (833, 1),
     (834, 1),
     (835, 1),
-    (836, 2),
-    (838, 2),
-    (840, 2),
-    (842, 6),
-    (848, 1),
+    (836, 1),
+    (837, 2),
+    (839, 2),
+    (841, 2),
+    (843, 6),
     (849, 1),
-    (850, 2),
-    (852, 2),
-    (854, 2),
-    (856, 2),
-    (858, 2),
-    (860, 2),
-    (862, 2),
-    (864, 2),
-    (866, 2),
-    (868, 1),
-    (869, 2),
-    (871, 6),
-    (877, 6),
-    (883, 1),
-    (884, 2),
-    (886, 2),
+    (850, 1),
+    (851, 2),
+    (853, 2),
+    (855, 2),
+    (857, 2),
+    (859, 2),
+    (861, 2),
+    (863, 2),
+    (865, 2),
+    (867, 2),
+    (869, 1),
+    (870, 2),
+    (872, 6),
+    (878, 6),
+    (884, 1),
+    (885, 2),
+    (887, 2),
 ];
 
 static DEF_PROP_KEY_POOL: &[(u16, u16)] = &[
@@ -49571,6 +49722,8 @@ static DEF_PROP_KEY_POOL: &[(u16, u16)] = &[
     (60047, 3),
     (60048, 0),
     (60049, 0),
+    (60055, 0),
+    (60056, 1),
     (61000, 0),
     (61001, 1),
     (61002, 2),
@@ -49664,6 +49817,7 @@ static DEF_PROP_KEY_POOL: &[(u16, u16)] = &[
     (61111, 90),
     (61112, 91),
     (61113, 92),
+    (61114, 93),
     (61083, 0),
     (61103, 1),
     (61084, 0),
@@ -50177,35 +50331,36 @@ static DEF_PROP_KEY_RANGES: &[(u16, u16)] = &[
     (723, 4),
     (727, 1),
     (728, 1),
-    (729, 93),
-    (822, 2),
-    (824, 12),
-    (836, 1),
-    (837, 4),
-    (841, 2),
-    (843, 16),
-    (859, 4),
-    (863, 6),
-    (869, 19),
-    (888, 11),
-    (899, 9),
-    (908, 4),
-    (912, 1),
-    (913, 2),
-    (915, 3),
-    (918, 4),
-    (922, 1),
-    (923, 1),
-    (924, 1),
+    (729, 2),
+    (731, 94),
+    (825, 2),
+    (827, 12),
+    (839, 1),
+    (840, 4),
+    (844, 2),
+    (846, 16),
+    (862, 4),
+    (866, 6),
+    (872, 19),
+    (891, 11),
+    (902, 9),
+    (911, 4),
+    (915, 1),
+    (916, 2),
+    (918, 3),
+    (921, 4),
     (925, 1),
     (926, 1),
-    (927, 4),
-    (931, 2),
-    (933, 14),
-    (947, 9),
-    (956, 1),
-    (957, 1),
-    (958, 1),
+    (927, 1),
+    (928, 1),
+    (929, 1),
+    (930, 4),
+    (934, 2),
+    (936, 14),
+    (950, 9),
+    (959, 1),
+    (960, 1),
+    (961, 1),
 ];
 
 fn definition_own_property_by_key(
@@ -57597,6 +57752,25 @@ pub static DEFINITIONS: &[Definition] = &[
         ancestors: DEF_372_ANCESTORS,
     },
     Definition {
+        name: "KeyFrameHaptic",
+        rust_variant: "KeyFrameHaptic",
+        file: "nuxie/keyframe_haptic.json",
+        type_key: Key {
+            int: 60010,
+            name: "keyframehaptic",
+        },
+        runtime_parent: Some("KeyFrame"),
+        raw_parent_file: Some("animation/keyframe.json"),
+        mixins: &[],
+        generic: None,
+        generic_pass_through: None,
+        exports_with_context: false,
+        abstract_: false,
+        cloneable: true,
+        properties: DEF_373_PROPERTIES,
+        ancestors: DEF_373_ANCESTORS,
+    },
+    Definition {
         name: "LayoutCssStyle",
         rust_variant: "LayoutCssStyle",
         file: "nuxie/layout_css_style.json",
@@ -57612,8 +57786,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_373_PROPERTIES,
-        ancestors: DEF_373_ANCESTORS,
+        properties: DEF_374_PROPERTIES,
+        ancestors: DEF_374_ANCESTORS,
     },
     Definition {
         name: "BoxBorder",
@@ -57631,8 +57805,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_374_PROPERTIES,
-        ancestors: DEF_374_ANCESTORS,
+        properties: DEF_375_PROPERTIES,
+        ancestors: DEF_375_ANCESTORS,
     },
     Definition {
         name: "BoxGradient",
@@ -57650,8 +57824,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_375_PROPERTIES,
-        ancestors: DEF_375_ANCESTORS,
+        properties: DEF_376_PROPERTIES,
+        ancestors: DEF_376_ANCESTORS,
     },
     Definition {
         name: "BoxShadow",
@@ -57669,8 +57843,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_376_PROPERTIES,
-        ancestors: DEF_376_ANCESTORS,
+        properties: DEF_377_PROPERTIES,
+        ancestors: DEF_377_ANCESTORS,
     },
     Definition {
         name: "BoxPaint",
@@ -57688,8 +57862,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_377_PROPERTIES,
-        ancestors: DEF_377_ANCESTORS,
+        properties: DEF_378_PROPERTIES,
+        ancestors: DEF_378_ANCESTORS,
     },
     Definition {
         name: "TextStyleCssText",
@@ -57707,8 +57881,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_378_PROPERTIES,
-        ancestors: DEF_378_ANCESTORS,
+        properties: DEF_379_PROPERTIES,
+        ancestors: DEF_379_ANCESTORS,
     },
     Definition {
         name: "BoxFilter",
@@ -57726,8 +57900,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_379_PROPERTIES,
-        ancestors: DEF_379_ANCESTORS,
+        properties: DEF_380_PROPERTIES,
+        ancestors: DEF_380_ANCESTORS,
     },
     Definition {
         name: "LiveStep",
@@ -57745,8 +57919,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_380_PROPERTIES,
-        ancestors: DEF_380_ANCESTORS,
+        properties: DEF_381_PROPERTIES,
+        ancestors: DEF_381_ANCESTORS,
     },
     Definition {
         name: "LiveStepUnit",
@@ -57764,8 +57938,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_381_PROPERTIES,
-        ancestors: DEF_381_ANCESTORS,
+        properties: DEF_382_PROPERTIES,
+        ancestors: DEF_382_ANCESTORS,
     },
     Definition {
         name: "LiveFlight",
@@ -57783,8 +57957,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_382_PROPERTIES,
-        ancestors: DEF_382_ANCESTORS,
+        properties: DEF_383_PROPERTIES,
+        ancestors: DEF_383_ANCESTORS,
     },
     Definition {
         name: "ShaderDrawable",
@@ -57802,8 +57976,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_383_PROPERTIES,
-        ancestors: DEF_383_ANCESTORS,
+        properties: DEF_384_PROPERTIES,
+        ancestors: DEF_384_ANCESTORS,
     },
     Definition {
         name: "ShaderEffect",
@@ -57821,8 +57995,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_384_PROPERTIES,
-        ancestors: DEF_384_ANCESTORS,
+        properties: DEF_385_PROPERTIES,
+        ancestors: DEF_385_ANCESTORS,
     },
     Definition {
         name: "ShaderPaint",
@@ -57840,8 +58014,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_385_PROPERTIES,
-        ancestors: DEF_385_ANCESTORS,
+        properties: DEF_386_PROPERTIES,
+        ancestors: DEF_386_ANCESTORS,
     },
     Definition {
         name: "ShaderInputFloat",
@@ -57859,8 +58033,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_386_PROPERTIES,
-        ancestors: DEF_386_ANCESTORS,
+        properties: DEF_387_PROPERTIES,
+        ancestors: DEF_387_ANCESTORS,
     },
     Definition {
         name: "ShaderInputVec2",
@@ -57878,8 +58052,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_387_PROPERTIES,
-        ancestors: DEF_387_ANCESTORS,
+        properties: DEF_388_PROPERTIES,
+        ancestors: DEF_388_ANCESTORS,
     },
     Definition {
         name: "ShaderInputVec3",
@@ -57897,8 +58071,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_388_PROPERTIES,
-        ancestors: DEF_388_ANCESTORS,
+        properties: DEF_389_PROPERTIES,
+        ancestors: DEF_389_ANCESTORS,
     },
     Definition {
         name: "ShaderInputVec4",
@@ -57916,8 +58090,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_389_PROPERTIES,
-        ancestors: DEF_389_ANCESTORS,
+        properties: DEF_390_PROPERTIES,
+        ancestors: DEF_390_ANCESTORS,
     },
     Definition {
         name: "ShaderInputColor",
@@ -57935,8 +58109,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_390_PROPERTIES,
-        ancestors: DEF_390_ANCESTORS,
+        properties: DEF_391_PROPERTIES,
+        ancestors: DEF_391_ANCESTORS,
     },
     Definition {
         name: "ShaderInputBool",
@@ -57954,8 +58128,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_391_PROPERTIES,
-        ancestors: DEF_391_ANCESTORS,
+        properties: DEF_392_PROPERTIES,
+        ancestors: DEF_392_ANCESTORS,
     },
     Definition {
         name: "ShaderInputInt",
@@ -57973,8 +58147,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_392_PROPERTIES,
-        ancestors: DEF_392_ANCESTORS,
+        properties: DEF_393_PROPERTIES,
+        ancestors: DEF_393_ANCESTORS,
     },
     Definition {
         name: "ShaderInputImage",
@@ -57992,8 +58166,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_393_PROPERTIES,
-        ancestors: DEF_393_ANCESTORS,
+        properties: DEF_394_PROPERTIES,
+        ancestors: DEF_394_ANCESTORS,
     },
     Definition {
         name: "ShaderInputVideo",
@@ -58011,8 +58185,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_394_PROPERTIES,
-        ancestors: DEF_394_ANCESTORS,
+        properties: DEF_395_PROPERTIES,
+        ancestors: DEF_395_ANCESTORS,
     },
     Definition {
         name: "ShaderPass",
@@ -58030,8 +58204,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_395_PROPERTIES,
-        ancestors: DEF_395_ANCESTORS,
+        properties: DEF_396_PROPERTIES,
+        ancestors: DEF_396_ANCESTORS,
     },
     Definition {
         name: "Model3dAsset",
@@ -58049,8 +58223,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_396_PROPERTIES,
-        ancestors: DEF_396_ANCESTORS,
+        properties: DEF_397_PROPERTIES,
+        ancestors: DEF_397_ANCESTORS,
     },
     Definition {
         name: "Model3d",
@@ -58068,8 +58242,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_397_PROPERTIES,
-        ancestors: DEF_397_ANCESTORS,
+        properties: DEF_398_PROPERTIES,
+        ancestors: DEF_398_ANCESTORS,
     },
     Definition {
         name: "Scene3d",
@@ -58087,8 +58261,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_398_PROPERTIES,
-        ancestors: DEF_398_ANCESTORS,
+        properties: DEF_399_PROPERTIES,
+        ancestors: DEF_399_ANCESTORS,
     },
     Definition {
         name: "Scene3dEventSlot",
@@ -58106,8 +58280,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_399_PROPERTIES,
-        ancestors: DEF_399_ANCESTORS,
+        properties: DEF_400_PROPERTIES,
+        ancestors: DEF_400_ANCESTORS,
     },
     Definition {
         name: "ScriptInputModel3d",
@@ -58125,8 +58299,8 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_400_PROPERTIES,
-        ancestors: DEF_400_ANCESTORS,
+        properties: DEF_401_PROPERTIES,
+        ancestors: DEF_401_ANCESTORS,
     },
     Definition {
         name: "ScriptInputMaterial3d",
@@ -58144,7 +58318,7 @@ pub static DEFINITIONS: &[Definition] = &[
         exports_with_context: false,
         abstract_: false,
         cloneable: true,
-        properties: DEF_401_PROPERTIES,
-        ancestors: DEF_401_ANCESTORS,
+        properties: DEF_402_PROPERTIES,
+        ancestors: DEF_402_ANCESTORS,
     },
 ];

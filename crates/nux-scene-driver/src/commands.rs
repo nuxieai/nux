@@ -20,7 +20,7 @@ pub const REVISION: u16 = 1;
 /// read against: the engine refuses a buffer written for another. Held
 /// equal to the engine's, at the runtime this checkout builds, by
 /// `nux-scene-driver`'s tests.
-pub const SCHEMA_DIGEST: u64 = 0xa5f7_bdc0_9b25_5ab5;
+pub const SCHEMA_DIGEST: u64 = 0x618c_1985_2809_8166;
 
 const MAGIC: [u8; 4] = *b"NXCB";
 const TAG_CREATE: u16 = 1;
@@ -89,27 +89,63 @@ pub struct SurfaceFlight {
 pub enum Command {
     /// Make an object of `kind` (a type key) under `parent` (or parentless for
     /// a command-made motion definition), right after `after`, or first.
-    Create { id: u64, kind: u16, parent: Option<Reference>, after: Option<Reference> },
+    Create {
+        id: u64,
+        kind: u16,
+        parent: Option<Reference>,
+        after: Option<Reference>,
+    },
     /// Write `value` to the property `property` of `object`.
-    Set { object: Reference, property: u16, value: Value },
+    Set {
+        object: Reference,
+        property: u16,
+        value: Value,
+    },
     /// Drop `element` and everything made under it, optionally playing an exit
     /// animation (`definition` with its target slots) until the exit finishes.
-    Drop { element: Reference, exit: Option<(Reference, Vec<Option<Reference>>)> },
+    Drop {
+        element: Reference,
+        exit: Option<(Reference, Vec<Option<Reference>>)>,
+    },
     /// Move the layout box `id` (and everything under it) under `parent`,
     /// right after `after`, or first when `after` is none.
-    Move { id: Reference, parent: Reference, after: Option<Reference> },
+    Move {
+        id: Reference,
+        parent: Reference,
+        after: Option<Reference>,
+    },
     /// Start a motion `motion` playing `definition` on `targets` (a slot left
     /// `None` may be bound later with `Bind`).
-    Play { motion: u64, definition: Reference, targets: Vec<Option<Reference>> },
+    Play {
+        motion: u64,
+        definition: Reference,
+        targets: Vec<Option<Reference>>,
+    },
     /// Start a follow motion `motion` playing `definition` on `targets`
     /// following `source` (or none to start unconnected at progress 0).
-    PlayFollow { motion: u64, definition: Reference, targets: Vec<Option<Reference>>, source: Option<Reference> },
+    PlayFollow {
+        motion: u64,
+        definition: Reference,
+        targets: Vec<Option<Reference>>,
+        source: Option<Reference>,
+    },
     /// Fill target slot `slot` of a live motion `motion` with `object`.
-    Bind { motion: u64, slot: u32, object: Reference },
+    Bind {
+        motion: u64,
+        slot: u32,
+        object: Reference,
+    },
     /// Rebind a live follow motion `motion` to `source` (or none to unbind).
-    BindSource { motion: u64, source: Option<Reference> },
+    BindSource {
+        motion: u64,
+        source: Option<Reference>,
+    },
     /// Write `value` to input `input` of a live animator motion `motion`.
-    Input { motion: u64, input: u64, value: Value },
+    Input {
+        motion: u64,
+        input: u64,
+        value: Value,
+    },
     /// Fire trigger `input` of a live animator motion `motion`.
     Fire { motion: u64, input: u64 },
     /// Stop a live motion `motion`.
@@ -137,7 +173,12 @@ pub fn encode(commands: &[Command]) -> Result<Vec<u8>, Uncarried> {
     for command in commands {
         let start = out.len();
         match command {
-            Command::Create { id, kind, parent, after } => {
+            Command::Create {
+                id,
+                kind,
+                parent,
+                after,
+            } => {
                 record(&mut out, TAG_CREATE);
                 out.extend_from_slice(&id.to_le_bytes());
                 out.extend_from_slice(&kind.to_le_bytes());
@@ -145,7 +186,11 @@ pub fn encode(commands: &[Command]) -> Result<Vec<u8>, Uncarried> {
                 reference(&mut out, *parent);
                 reference(&mut out, *after);
             }
-            Command::Set { object, property, value } => {
+            Command::Set {
+                object,
+                property,
+                value,
+            } => {
                 record(&mut out, TAG_SET);
                 reference(&mut out, Some(*object));
                 out.extend_from_slice(&property.to_le_bytes());
@@ -170,7 +215,11 @@ pub fn encode(commands: &[Command]) -> Result<Vec<u8>, Uncarried> {
                 reference(&mut out, Some(*parent));
                 reference(&mut out, *after);
             }
-            Command::Play { motion, definition, targets } => {
+            Command::Play {
+                motion,
+                definition,
+                targets,
+            } => {
                 record(&mut out, TAG_PLAY);
                 out.extend_from_slice(&motion.to_le_bytes());
                 reference(&mut out, Some(*definition));
@@ -180,7 +229,12 @@ pub fn encode(commands: &[Command]) -> Result<Vec<u8>, Uncarried> {
                     reference(&mut out, *target);
                 }
             }
-            Command::PlayFollow { motion, definition, targets, source } => {
+            Command::PlayFollow {
+                motion,
+                definition,
+                targets,
+                source,
+            } => {
                 record(&mut out, TAG_PLAY_FOLLOW);
                 out.extend_from_slice(&motion.to_le_bytes());
                 reference(&mut out, *source);
@@ -191,7 +245,11 @@ pub fn encode(commands: &[Command]) -> Result<Vec<u8>, Uncarried> {
                     reference(&mut out, *target);
                 }
             }
-            Command::Bind { motion, slot, object } => {
+            Command::Bind {
+                motion,
+                slot,
+                object,
+            } => {
                 record(&mut out, TAG_BIND);
                 out.extend_from_slice(&motion.to_le_bytes());
                 out.extend_from_slice(&slot.to_le_bytes());
@@ -202,7 +260,11 @@ pub fn encode(commands: &[Command]) -> Result<Vec<u8>, Uncarried> {
                 out.extend_from_slice(&motion.to_le_bytes());
                 reference(&mut out, *source);
             }
-            Command::Input { motion, input, value } => {
+            Command::Input {
+                motion,
+                input,
+                value,
+            } => {
                 record(&mut out, TAG_INPUT);
                 out.extend_from_slice(&motion.to_le_bytes());
                 out.extend_from_slice(&input.to_le_bytes());
@@ -245,7 +307,8 @@ pub fn encode(commands: &[Command]) -> Result<Vec<u8>, Uncarried> {
                 record(&mut out, TAG_END_FLIGHTS);
             }
         }
-        let length = u32::try_from(out.len().saturating_sub(start)).map_err(|_| Uncarried::TooLong)?;
+        let length =
+            u32::try_from(out.len().saturating_sub(start)).map_err(|_| Uncarried::TooLong)?;
         if let Some(at) = out.get_mut(start.saturating_add(4)..start.saturating_add(8)) {
             at.copy_from_slice(&length.to_le_bytes());
         }
@@ -416,8 +479,14 @@ pub fn command_buffer_media_assets(
         }
         if tag == TAG_CREATE && len >= CREATE_MIN_LEN {
             if let Some(rec) = buffer.get(offset..end) {
-                let id = rec.get(8..16).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_le_bytes);
-                let kind = rec.get(16..18).and_then(|s| <[u8; 2]>::try_from(s).ok()).map(u16::from_le_bytes);
+                let id = rec
+                    .get(8..16)
+                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                    .map(u64::from_le_bytes);
+                let kind = rec
+                    .get(16..18)
+                    .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                    .map(u16::from_le_bytes);
                 if let (Some(id), Some(kind)) = (id, kind)
                     && kind == crate::VIDEO_TYPE_KEY
                 {
@@ -427,7 +496,10 @@ pub fn command_buffer_media_assets(
         } else if tag == TAG_DROP && len >= DROP_MIN_LEN {
             if let Some(rec) = buffer.get(offset..end) {
                 let ref_tag = rec.get(8).copied();
-                let ref_id = rec.get(12..20).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_le_bytes);
+                let ref_id = rec
+                    .get(12..20)
+                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                    .map(u64::from_le_bytes);
                 if ref_tag == Some(REF_ID)
                     && let Some(id) = ref_id
                 {
@@ -437,8 +509,12 @@ pub fn command_buffer_media_assets(
         } else if tag == TAG_SET && len >= SET_PREFIX_LEN {
             if let Some(rec) = buffer.get(offset..end) {
                 let ref_tag = rec.get(8).copied();
-                let ref_id = rec.get(12..20).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_le_bytes);
-                let is_video_obj = ref_tag == Some(REF_ID) && ref_id.is_some_and(|id| video_ids.contains(&id));
+                let ref_id = rec
+                    .get(12..20)
+                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                    .map(u64::from_le_bytes);
+                let is_video_obj =
+                    ref_tag == Some(REF_ID) && ref_id.is_some_and(|id| video_ids.contains(&id));
                 let prop = rec
                     .get(20..22)
                     .and_then(|s| <[u8; 2]>::try_from(s).ok())
@@ -448,15 +524,16 @@ pub fn command_buffer_media_assets(
                     .get(24..28)
                     .and_then(|s| <[u8; 4]>::try_from(s).ok())
                     .map(|b| u32::from_le_bytes(b) as usize);
-                let target_is_video = if prop == Some(crate::IMAGE_ASSET_ID_PROPERTY) && is_video_obj {
-                    Some(true)
-                } else if prop == Some(crate::VIDEO_POSTER_ASSET_ID_PROPERTY)
-                    || (prop == Some(crate::IMAGE_ASSET_ID_PROPERTY) && !is_video_obj)
-                {
-                    Some(false)
-                } else {
-                    None
-                };
+                let target_is_video =
+                    if prop == Some(crate::IMAGE_ASSET_ID_PROPERTY) && is_video_obj {
+                        Some(true)
+                    } else if prop == Some(crate::VIDEO_POSTER_ASSET_ID_PROPERTY)
+                        || (prop == Some(crate::IMAGE_ASSET_ID_PROPERTY) && !is_video_obj)
+                    {
+                        Some(false)
+                    } else {
+                        None
+                    };
                 if let Some(is_video) = target_is_video
                     && kind == Some(VALUE_KIND_ASSET)
                     && let Some(name_len) = name_len
@@ -487,7 +564,12 @@ mod tests {
     #[test]
     fn command_buffer_image_assets_extracts_distinct_non_empty_image_asset_names() {
         let buf = encode(&[
-            Command::Create { id: 1, kind: 409, parent: Some(Reference::Loaded(0)), after: None },
+            Command::Create {
+                id: 1,
+                kind: 409,
+                parent: Some(Reference::Loaded(0)),
+                after: None,
+            },
             Command::Set {
                 object: Reference::Id(1),
                 property: crate::IMAGE_ASSET_ID_PROPERTY,
@@ -523,7 +605,10 @@ mod tests {
 
         assert_eq!(
             command_buffer_image_assets(&buf),
-            vec!["https://cdn.nuxie.io/a.png".to_owned(), "https://cdn.nuxie.io/b.png".to_owned()]
+            vec![
+                "https://cdn.nuxie.io/a.png".to_owned(),
+                "https://cdn.nuxie.io/b.png".to_owned()
+            ]
         );
         assert!(command_buffer_image_assets(&[]).is_empty());
         assert!(command_buffer_image_assets(b"not-a-command-buffer-header-at-all").is_empty());
@@ -535,13 +620,23 @@ mod tests {
 
         // Round 1: create Video(id=10) with empty initial src and Image(id=20).
         let round1 = encode(&[
-            Command::Create { id: 10, kind: crate::VIDEO_TYPE_KEY, parent: Some(Reference::Loaded(0)), after: None },
+            Command::Create {
+                id: 10,
+                kind: crate::VIDEO_TYPE_KEY,
+                parent: Some(Reference::Loaded(0)),
+                after: None,
+            },
             Command::Set {
                 object: Reference::Id(10),
                 property: crate::IMAGE_ASSET_ID_PROPERTY,
                 value: Value::Asset(String::new()),
             },
-            Command::Create { id: 20, kind: 409, parent: Some(Reference::Loaded(0)), after: None },
+            Command::Create {
+                id: 20,
+                kind: 409,
+                parent: Some(Reference::Loaded(0)),
+                after: None,
+            },
             Command::Set {
                 object: Reference::Id(20),
                 property: crate::IMAGE_ASSET_ID_PROPERTY,
@@ -550,7 +645,10 @@ mod tests {
         ])
         .expect("encode round1");
         let media1 = command_buffer_media_assets(&round1, &mut video_ids);
-        assert_eq!(media1.images, vec!["https://cdn.nuxie.io/hero-1.png".to_owned()]);
+        assert_eq!(
+            media1.images,
+            vec!["https://cdn.nuxie.io/hero-1.png".to_owned()]
+        );
         assert!(media1.videos.is_empty());
         assert!(video_ids.contains(&10));
         assert!(!video_ids.contains(&20));
@@ -590,7 +688,11 @@ mod tests {
         );
 
         // Round 3: dropping Video(id=10) removes it from tracked video_ids.
-        let round3 = encode(&[Command::Drop { element: Reference::Id(10), exit: None }]).expect("encode round3");
+        let round3 = encode(&[Command::Drop {
+            element: Reference::Id(10),
+            exit: None,
+        }])
+        .expect("encode round3");
         let media3 = command_buffer_media_assets(&round3, &mut video_ids);
         assert!(media3.images.is_empty());
         assert!(media3.videos.is_empty());
