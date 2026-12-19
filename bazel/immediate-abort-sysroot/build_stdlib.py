@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -181,9 +182,14 @@ def build_stdlib(
         shutil.copytree(src_root / "probe", probe_dir)
         os.symlink(src_root / "vendor", work_dir / "vendor")
 
-        wrapper_path = work_dir / "rustc-wrapper.py"
-        wrapper_path.write_text(f"#!{sys.executable}\n{_RUSTC_WRAPPER_BODY}", encoding="utf-8")
-        wrapper_path.chmod(0o755)
+        wrapper_script = work_dir / "rustc-wrapper.py"
+        wrapper_script.write_text(_RUSTC_WRAPPER_BODY, encoding="utf-8")
+        wrapper_launcher = work_dir / "rustc-wrapper.sh"
+        wrapper_launcher.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(wrapper_script))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrapper_launcher.chmod(0o755)
 
         cargo_home = work_dir / "cargo-home"
         home_dir = work_dir / "home"
@@ -241,7 +247,7 @@ def build_stdlib(
             "CARGO_TARGET_DIR": str(target_dir),
             "NUX_REAL_RUSTC": str(rustc_bin),
             "NUX_REMAP_PREFIXES_JSON": json.dumps(remap_pairs),
-            "RUSTC": str(wrapper_path),
+            "RUSTC": str(wrapper_launcher),
             "__CARGO_TESTS_ONLY_SRC_ROOT": str(src_root / "rust-src/library"),
             f"CARGO_TARGET_{target_env_key}_RUSTFLAGS": " ".join(rustflags),
         }
