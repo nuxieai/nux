@@ -404,11 +404,11 @@ fn glyph_is_revealed(
 }
 
 #[inline]
-fn line_spacing_align_width(effective_wrap: f32, max_width: f32) -> f32 {
-    if effective_wrap >= 0.0 {
-        effective_wrap
+fn line_spacing_align_width(wrap_width: f32, fallback_width: f32) -> f32 {
+    if wrap_width >= 0.0 {
+        wrap_width
     } else {
-        max_width
+        fallback_width
     }
 }
 
@@ -1122,15 +1122,12 @@ impl TextTable {
                         entry.paragraph_spacing,
                         box_height,
                     );
-                let is_last_visible = next_clips
-                    || (pidx.saturating_add(1) == active_paragraphs.len()
-                        && lidx.saturating_add(1) == para_lines.len());
                 let ordered = OrderedLine::new(
                     paragraph,
                     line,
                     align_width,
                     entry.align,
-                    want_ellipsis && is_last_visible,
+                    want_ellipsis,
                     !next_clips,
                     &mut ellipsis_run,
                     y + line.baseline,
@@ -1319,7 +1316,12 @@ impl TextTable {
             max_width = max_width.max(para_max);
             lines.push(para_lines);
         }
-        let align_width = line_spacing_align_width(effective_wrap, max_width);
+        let reserved_fallback = if entry.bounds.width() > 0.0 {
+            entry.bounds.width()
+        } else {
+            max_width
+        };
+        let align_width = line_spacing_align_width(wrap_width, reserved_fallback);
         let mut y = 0.0f32;
         for (pidx, paragraph) in paragraphs.iter().enumerate() {
             let Some(para_lines) = lines.get_mut(pidx) else {
@@ -1386,17 +1388,17 @@ impl TextTable {
                         .render_styles
                         .iter()
                         .any(|rs| rs.style_id == style_id && (rs.opacity_mod - 1.0).abs() < 1e-4);
-                let effective_wrap = if entry.wrap == TextWrap::NoWrap || entry.css_nowrap {
-                    -1.0
-                } else {
-                    wrap_width
-                };
                 let valid = has_slot
                     && entry.reveal_before_shaped.as_ref().is_some_and(|cached| {
+                        let reserved_fallback = if entry.bounds.width() > 0.0 {
+                            entry.bounds.width()
+                        } else {
+                            cached.bounds.width()
+                        };
                         cached.last_wrap_width.to_bits() == wrap_width.to_bits()
                             && cached.style_id == style_id
                             && cached.align_width_bits
-                                == line_spacing_align_width(effective_wrap, cached.bounds.width())
+                                == line_spacing_align_width(wrap_width, reserved_fallback)
                                     .to_bits()
                     });
                 Some((before.clone(), style_id, !has_slot, valid))
@@ -2042,7 +2044,7 @@ impl TextTable {
             entry.lines.push(para_lines);
         }
 
-        let align_width = line_spacing_align_width(effective_wrap, max_width);
+        let align_width = line_spacing_align_width(wrap_width, max_width);
 
         let mut y = 0.0f32;
         for (pidx, paragraph) in entry.paragraphs.iter().enumerate() {
@@ -2297,15 +2299,12 @@ impl TextTable {
                             paragraph_spacing,
                             box_height,
                         );
-                    let is_last_visible = next_clips
-                        || (pidx.saturating_add(1) == active_paragraphs.len()
-                            && lidx.saturating_add(1) == para_lines.len());
                     let ordered = OrderedLine::new(
                         paragraph,
                         line,
                         align_width,
                         align,
-                        want_ellipsis && is_last_visible,
+                        want_ellipsis,
                         !next_clips,
                         &mut ellipsis_run,
                         y + line.baseline,
@@ -2635,15 +2634,12 @@ impl TextTable {
                         entry.paragraph_spacing,
                         box_height,
                     );
-                let is_last_visible = next_clips
-                    || (pidx.saturating_add(1) == active_paragraphs.len()
-                        && lidx.saturating_add(1) == para_lines.len());
                 let ordered = OrderedLine::new(
                     paragraph,
                     line,
                     align_width,
                     entry.align,
-                    want_ellipsis && is_last_visible,
+                    want_ellipsis,
                     !next_clips,
                     &mut ellipsis_run,
                     y + line.baseline,
@@ -2900,15 +2896,12 @@ impl TextTable {
                         entry.paragraph_spacing,
                         box_height,
                     );
-                let is_last_visible = next_clips
-                    || (pidx.saturating_add(1) == active_paragraphs.len()
-                        && lidx.saturating_add(1) == para_lines.len());
                 let ordered = OrderedLine::new(
                     paragraph,
                     line,
                     align_width,
                     entry.align,
-                    want_ellipsis && is_last_visible,
+                    want_ellipsis,
                     !next_clips,
                     &mut ellipsis_run,
                     y + line.baseline,
