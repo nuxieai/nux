@@ -1687,14 +1687,160 @@ component Overlay
     assert!(ordinals.contains(&custom_ord), "first screen must include in-scene custom transition asset {custom_ord}: {ordinals:?}");
     assert!(!ordinals.contains(&sheet_ord), "first screen must exclude separate-page sheet asset {sheet_ord}: {ordinals:?}");
 
-    // Unknown route returns NUX_MACHINE_OUT_OF_RANGE.
+    // Unknown route returns NUX_MACHINE_OUT_OF_RANGE; NULL ptr with nonzero len returns NULL_ARGUMENT.
     let unknown = "does_not_exist";
     let unknown_str = NuxMachineStr { ptr: unknown.as_ptr(), len: unknown.len() };
+    let null_route = NuxMachineStr { ptr: ptr::null(), len: 4 };
     unsafe {
         assert_eq!(
             nux_machine_scene_screen_assets(opened.session, unknown_str, ptr::null_mut(), 0, &mut count),
             NUX_MACHINE_OUT_OF_RANGE
         );
+        assert_eq!(
+            nux_machine_scene_screen_assets(opened.session, null_route, ptr::null_mut(), 0, &mut count),
+            NUX_MACHINE_NULL_ARGUMENT
+        );
     }
     free(opened.session);
+}
+
+#[test]
+fn entry_server_dependency_handles_route_params_auto_server_reads_and_isolated_rest_tasks() {
+    // 1. Parameterized stack route prop (`Detail(which=e.params.id)`) compiles to
+    //    `Instr::Router(EntryParam(0))` and must not recurse/overflow.
+    let param_route_pr = "\
+routes nav
+  detail \"/detail/:id\"
+
+event client go()
+
+component Root
+  on go
+    open
+  action open
+    nav = push(nav, path(\"detail\", \"abc\"))
+  view
+    for e in stack(nav) key=e.id
+      Detail(which=e.params.id)
+
+component Detail
+  props
+    which: string
+  view
+    text which
+";
+    let built_param = built(param_route_pr, "param-route");
+    let opened_param = open(&built_param.plan);
+    assert_eq!(opened_param.status, NUX_MACHINE_OK, "{}", opened_param.text);
+    let mut requires_param = true;
+    unsafe {
+        assert_eq!(
+            nux_machine_start_entry_requires_server_answers(opened_param.session, 0, &mut requires_param),
+            NUX_MACHINE_OK
+        );
+    }
+    assert!(!requires_param, "client-only parameterized route must return false without overflowing");
+    free(opened_param.session);
+
+    // 2. Unconditional server read (`assigned(...)`) used only in a later button action is still
+    //    automatically issued by `Stepping::look` during startup and must return true.
+    let auto_read_pr = "\
+use assigned from \"nuxie/experiments\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  resource headline: enum<\"a\", \"b\"> = assigned(\"headline\")
+  state picked = \"\"
+  on go
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  action choose
+    picked = headline
+  view
+    for e in stack(nav) key=e.id
+      Home(choose=choose)
+
+component Home
+  props
+    choose: action
+  view
+    button id=\"choose\" press=choose
+      text \"Pick\"
+";
+    let built_auto = built(auto_read_pr, "auto-server-read");
+    let opened_auto = open(&built_auto.plan);
+    assert_eq!(opened_auto.status, NUX_MACHINE_OK, "{}", opened_auto.text);
+    let mut requires_auto = false;
+    unsafe {
+        assert_eq!(
+            nux_machine_start_entry_requires_server_answers(opened_auto.session, 0, &mut requires_auto),
+            NUX_MACHINE_OK
+        );
+    }
+    assert!(requires_auto, "automatically asked server read must require server answers");
+    free(opened_auto.session);
+
+    // 3. A separate `change(once(greet))` server task owns its own `On::Rest(Some(task))` entry
+    //    and must NOT mark an unrelated client-only `on go` entry as server-dependent.
+    let isolated_task_pr = "\
+send server notify_server()
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  on go
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  task announce  when here
+    change(once(greet))
+  action greet
+    notify_server()
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    let built_isolated = built(isolated_task_pr, "isolated-rest-task");
+    let opened_isolated = open(&built_isolated.plan);
+    assert_eq!(opened_isolated.status, NUX_MACHINE_OK, "{}", opened_isolated.text);
+    let mut start_count = 0usize;
+    unsafe {
+        assert_eq!(nux_machine_start_count(opened_isolated.session, &mut start_count), NUX_MACHINE_OK);
+    }
+    let mut found_go = false;
+    for idx in 0..start_count {
+        let mut ev = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        let mut place = 0u32;
+        unsafe {
+            assert_eq!(nux_machine_start_event(opened_isolated.session, idx, &mut ev, &mut place), NUX_MACHINE_OK);
+            let ev_str = if ev.ptr.is_null() {
+                ""
+            } else {
+                core::str::from_utf8(core::slice::from_raw_parts(ev.ptr, ev.len)).unwrap()
+            };
+            if ev_str == "go" {
+                found_go = true;
+                let mut requires_go = true;
+                assert_eq!(
+                    nux_machine_start_entry_requires_server_answers(opened_isolated.session, idx, &mut requires_go),
+                    NUX_MACHINE_OK
+                );
+                assert!(!requires_go, "client-only `on go` must ignore tasks owned by separate On::Rest entries");
+            }
+        }
+    }
+    assert!(found_go, "expected `go` start entry");
+    free(opened_isolated.session);
 }

@@ -1286,8 +1286,9 @@ pub unsafe extern "C" fn nux_machine_scene_screen_assets(
                 return NUX_MACHINE_NULL_ARGUMENT;
             }
             // SAFETY: caller promises `route` bytes are readable.
-            let Ok(route_name) = (unsafe { route.read() }) else {
-                return NUX_MACHINE_NOT_UTF8;
+            let route_name = match unsafe { route.read() } {
+                Ok(s) => s,
+                Err(status) => return status,
             };
             let Some(ordinals) = s.scene_screen_assets(route_name) else {
                 return NUX_MACHINE_OUT_OF_RANGE;

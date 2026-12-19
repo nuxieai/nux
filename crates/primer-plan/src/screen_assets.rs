@@ -2,12 +2,14 @@
 //! global ordinals into [`Plan::assets`]) and entry server-answer dependency
 //! classification.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
-use crate::flow::{ArmRoute, EngineValue, Fill, Shows};
-use crate::ids::{ActionId, ComponentId, DeriveId, EntryId, RowId, Rows, StrId};
-use crate::instr::{Code, Instr};
-use crate::known::{FactRef, Schedule};
+use crate::flow::{ArmRoute, EngineValue, Fill, On, Shows};
+use crate::ids::{
+    ActionId, ComponentId, ElementId, EntryId, ReadId, RowId, Rows, StrId, TaskId,
+};
+use crate::instr::{Code, Instr, RouterOp};
+use crate::known::{FactRef, Schedule, TaskRow};
 use crate::load::Plan;
 use crate::property::ValueKind;
 use crate::scene::SceneAsset;
@@ -35,6 +37,14 @@ fn asset_name(asset: &SceneAsset) -> &str {
         | SceneAsset::Model3d { path }
         | SceneAsset::Audio { path } => path.as_str(),
     }
+}
+
+/// Mirrors `nux-machine::tasks::own_row`: a task that owns a dedicated
+/// `On::Rest(Some(task))` entry runs only in records started by that entry.
+fn task_own_entry(t: &Tables, task: TaskId, row: &TaskRow) -> Option<EntryId> {
+    let entry = row.starts?;
+    matches!(t.entries.get(entry.index())?.on, On::Rest(Some(named)) if named == task)
+        .then_some(entry)
 }
 
 impl Plan {
@@ -76,6 +86,26 @@ impl Plan {
             return (0..assets.len()).collect();
         }
 
+        // Index global asset ordinals by name once: O(A).
+        let mut ordinals_by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(assets.len());
+        for (ordinal, asset) in assets.iter().enumerate() {
+            ordinals_by_name.entry(asset_name(asset)).or_default().push(ordinal);
+        }
+
+        // Pre-bucket follows and motions by component once: O(F + M).
+        let mut follows_by_comp: Vec<Vec<usize>> = vec![Vec::new(); t.components.len()];
+        for (idx, follow) in t.follows.iter().enumerate() {
+            if let Some(bucket) = follows_by_comp.get_mut(follow.component.index()) {
+                bucket.push(idx);
+            }
+        }
+        let mut motions_by_comp: Vec<Vec<usize>> = vec![Vec::new(); t.components.len()];
+        for (idx, motion) in t.motions.iter().enumerate() {
+            if let Some(bucket) = motions_by_comp.get_mut(motion.component.index()) {
+                bucket.push(idx);
+            }
+        }
+
         let mut visited = vec![false; t.components.len()];
         let mut queue = VecDeque::new();
         let enqueue = |comp: ComponentId, visited: &mut [bool], queue: &mut VecDeque<ComponentId>| {
@@ -103,21 +133,19 @@ impl Plan {
 
         let mut needed = vec![false; assets.len()];
         let mark_by_name = |name: &str, needed: &mut [bool]| {
-            for (ordinal, asset) in assets.iter().enumerate() {
-                if asset_name(asset) == name
-                    && let Some(flag) = needed.get_mut(ordinal)
-                {
-                    *flag = true;
+            if let Some(ordinals) = ordinals_by_name.get(name) {
+                for &ordinal in ordinals {
+                    if let Some(flag) = needed.get_mut(ordinal) {
+                        *flag = true;
+                    }
                 }
             }
         };
-        let mut mark_all_pictures = false;
-        let mut mark_all_videos = false;
 
         let record_asset_str = |str_id: StrId,
-                                    visited: &mut [bool],
-                                    queue: &mut VecDeque<ComponentId>,
-                                    needed: &mut [bool]| {
+                                visited: &mut [bool],
+                                queue: &mut VecDeque<ComponentId>,
+                                needed: &mut [bool]| {
             let Some(name) = t.string(str_id) else {
                 return;
             };
@@ -155,23 +183,23 @@ impl Plan {
                 }
             }
 
-            // Elements & exit animations belonging to this component.
-            for (elem_idx, elem) in t.elements.iter().enumerate() {
-                if elem.component != comp_id {
-                    continue;
-                }
-                for obj in rows_slice(elem.objects, &t.element_objects) {
-                    for constant in rows_slice(obj.constants, &t.constants) {
-                        if let EngineValue::Asset(str_id) = constant.value {
-                            record_asset_str(str_id, &mut visited, &mut queue, &mut needed);
+            // Elements & exit animations belonging to this component via sorted binary search + O(1) exit index.
+            let elem_start = t.elements.partition_point(|e| e.component < comp_id);
+            let elem_end = t.elements.partition_point(|e| e.component <= comp_id);
+            if let Some(comp_elems) = t.elements.get(elem_start..elem_end) {
+                for (offset, elem) in comp_elems.iter().enumerate() {
+                    for obj in rows_slice(elem.objects, &t.element_objects) {
+                        for constant in rows_slice(obj.constants, &t.constants) {
+                            if let EngineValue::Asset(str_id) = constant.value {
+                                record_asset_str(str_id, &mut visited, &mut queue, &mut needed);
+                            }
                         }
                     }
-                }
-                if let Ok(elem_u32) = u32::try_from(elem_idx) {
-                    for exit in &t.exit_animations {
-                        if exit.element.0 != elem_u32 {
-                            continue;
-                        }
+                    if let Some(elem_idx) = elem_start.checked_add(offset)
+                        && let Ok(elem_u32) = u32::try_from(elem_idx)
+                        && let Some(exit_id) = self.element_exit(ElementId(elem_u32))
+                        && let Some(exit) = t.exit_animations.get(exit_id.index())
+                    {
                         for obj in rows_slice(exit.objects, &t.exit_objects) {
                             for constant in rows_slice(obj.constants, &t.exit_constants) {
                                 if let EngineValue::Asset(str_id) = constant.value {
@@ -184,58 +212,79 @@ impl Plan {
             }
 
             // Follow and motion constant tables belonging to this component.
-            for follow in &t.follows {
-                if follow.component != comp_id {
-                    continue;
-                }
-                for part in rows_slice(follow.parts, &t.follow_parts) {
-                    for constant in rows_slice(part.constants, &t.follow_constants) {
-                        if let EngineValue::Asset(str_id) = constant.value {
-                            record_asset_str(str_id, &mut visited, &mut queue, &mut needed);
+            if let Some(follow_indices) = follows_by_comp.get(comp_id.index()) {
+                for &idx in follow_indices {
+                    if let Some(follow) = t.follows.get(idx) {
+                        for part in rows_slice(follow.parts, &t.follow_parts) {
+                            for constant in rows_slice(part.constants, &t.follow_constants) {
+                                if let EngineValue::Asset(str_id) = constant.value {
+                                    record_asset_str(str_id, &mut visited, &mut queue, &mut needed);
+                                }
+                            }
                         }
                     }
                 }
             }
-            for motion in &t.motions {
-                if motion.component != comp_id {
-                    continue;
-                }
-                for part in rows_slice(motion.parts, &t.motion_parts) {
-                    for constant in rows_slice(part.constants, &t.motion_constants) {
-                        if let EngineValue::Asset(str_id) = constant.value {
-                            record_asset_str(str_id, &mut visited, &mut queue, &mut needed);
+            if let Some(motion_indices) = motions_by_comp.get(comp_id.index()) {
+                for &idx in motion_indices {
+                    if let Some(motion) = t.motions.get(idx) {
+                        for part in rows_slice(motion.parts, &t.motion_parts) {
+                            for constant in rows_slice(part.constants, &t.motion_constants) {
+                                if let EngineValue::Asset(str_id) = constant.value {
+                                    record_asset_str(str_id, &mut visited, &mut queue, &mut needed);
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
 
-            // Bindings (element targets + site targets): faces and dynamic media.
-            let b_start = comp.bindings.start;
-            let b_end = comp.bindings.end().unwrap_or(u32::MAX);
-            for target in &t.binding_targets {
-                if target.binding.0 < b_start || target.binding.0 >= b_end {
-                    continue;
-                }
-                apply_binding_kind(
-                    target.kind,
-                    t,
-                    &mut mark_all_pictures,
-                    &mut mark_all_videos,
-                    &mut |name| mark_by_name(name, &mut needed),
-                );
+        // Single linear pass over binding targets for all reachable components: O(B + BT + ST).
+        let mut reachable_binding = vec![false; t.bindings.len()];
+        for (comp_idx, &was_visited) in visited.iter().enumerate() {
+            if !was_visited {
+                continue;
             }
-            for target in &t.site_targets {
-                if target.binding.0 < b_start || target.binding.0 >= b_end {
-                    continue;
-                }
-                apply_binding_kind(
-                    target.kind,
-                    t,
-                    &mut mark_all_pictures,
-                    &mut mark_all_videos,
-                    &mut |name| mark_by_name(name, &mut needed),
-                );
+            let Some(comp) = t.components.get(comp_idx) else {
+                continue;
+            };
+            let b_start = usize::try_from(comp.bindings.start).unwrap_or(usize::MAX);
+            let b_end = comp
+                .bindings
+                .end()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(usize::MAX);
+            if let Some(slice) = reachable_binding.get_mut(b_start..b_end) {
+                slice.fill(true);
             }
+        }
+
+        let mut mark_all_pictures = false;
+        let mut mark_all_videos = false;
+        for target in &t.binding_targets {
+            if !reachable_binding.get(target.binding.index()).copied().unwrap_or(false) {
+                continue;
+            }
+            apply_binding_kind(
+                target.kind,
+                t,
+                &mut mark_all_pictures,
+                &mut mark_all_videos,
+                &mut |name| mark_by_name(name, &mut needed),
+            );
+        }
+        for target in &t.site_targets {
+            if !reachable_binding.get(target.binding.index()).copied().unwrap_or(false) {
+                continue;
+            }
+            apply_binding_kind(
+                target.kind,
+                t,
+                &mut mark_all_pictures,
+                &mut mark_all_videos,
+                &mut |name| mark_by_name(name, &mut needed),
+            );
         }
 
         let has_script = needed
@@ -264,12 +313,11 @@ impl Plan {
 
     /// Returns `true` when starting `entry` may depend on server-evaluated
     /// answers (facts, `assigned()` experiments, server resources, server
-    /// reads, server externs, or startup-eligible tasks that read them).
+    /// reads automatically asked by `Stepping::look`, server externs, entry
+    /// exit conditions, or entry-eligible tasks that read them).
     ///
-    /// Conservative & fail-closed: returns `true` for out-of-range entries,
-    /// `Place::Server` starts, or whenever any entry condition, entry action,
-    /// fallback `else_` action, transitive `Derive`, or task body reads server
-    /// state.
+    /// Conservative, fail-closed, and strictly iterative (bounded O(N) time and
+    /// O(1) call-stack depth regardless of derive/read chain length).
     pub fn entry_requires_server_answers(&self, entry: EntryId) -> bool {
         let t = self.tables();
         let Some(row) = t.entries.get(entry.index()) else {
@@ -278,153 +326,178 @@ impl Plan {
         if row.starts == Place::Server {
             return true;
         }
+
+        let mut worklist: Vec<Code> = Vec::new();
         let mut visited_derives = vec![false; t.derives.len()];
-        if let Some(cond) = row.if_
-            && self.code_requires_server_answers(cond, &mut visited_derives)
-        {
-            return true;
+        let mut visited_reads = vec![false; t.reads.len()];
+        let mut visited_routes = vec![false; t.routes.len()];
+        let mut visited_stack_props = false;
+
+        let enqueue_action = |action: ActionId, worklist: &mut Vec<Code>| -> bool {
+            let Some(action_row) = t.actions.get(action.index()) else {
+                return false;
+            };
+            worklist.push(action_row.body);
+            true
+        };
+
+        // `Stepping::look` evaluates every declared read's `when` and `arguments`
+        // during the startup pass and automatically asks any pending server read.
+        for (read_idx, read_row) in t.reads.iter().enumerate() {
+            let Ok(read_u32) = u32::try_from(read_idx) else {
+                return true;
+            };
+            let read_id = ReadId(read_u32);
+            match t.read_source(read_id) {
+                Some(ext) if ext.place == Place::Client => {}
+                _ => return true,
+            }
+            if let Some(slot) = visited_reads.get_mut(read_idx)
+                && !*slot
+            {
+                *slot = true;
+                if let Some(when) = read_row.when {
+                    worklist.push(when);
+                }
+                worklist.push(read_row.arguments);
+            }
         }
-        if self.action_requires_server_answers(row.action, &mut visited_derives) {
+
+        if let Some(cond) = row.if_ {
+            worklist.push(cond);
+        }
+        if !enqueue_action(row.action, &mut worklist) {
             return true;
         }
         if let Some(else_action) = row.else_
-            && self.action_requires_server_answers(else_action, &mut visited_derives)
+            && !enqueue_action(else_action, &mut worklist)
         {
             return true;
         }
         for exit in rows_slice(row.exits, &t.exits) {
-            if self.code_requires_server_answers(exit.condition, &mut visited_derives) {
+            worklist.push(exit.condition);
+        }
+
+        // Tasks settle in the same start step (`nux-machine/src/step.rs`), except
+        // tasks that own a different `On::Rest(Some(task))` entry (`tasks.rs:403`).
+        for (task_idx, task) in t.tasks.iter().enumerate() {
+            let Ok(task_u32) = u32::try_from(task_idx) else {
+                return true;
+            };
+            if task_own_entry(t, TaskId(task_u32), task).is_some_and(|owner| owner != entry) {
+                continue;
+            }
+            worklist.push(task.when);
+            if let Some(key) = task.key {
+                worklist.push(key);
+            }
+            if let Schedule::AfterMoment(moment_code) = task.schedule {
+                worklist.push(moment_code);
+            }
+            if !enqueue_action(task.action, &mut worklist) {
                 return true;
             }
         }
-        // Tasks settle in the same start step (`nux-machine/src/step.rs`), so
-        // any task whose condition, key, schedule, or action reads server state
-        // keeps the start server-gated.
-        for task in &t.tasks {
-            if self.code_requires_server_answers(task.when, &mut visited_derives) {
-                return true;
-            }
-            if let Some(key) = task.key
-                && self.code_requires_server_answers(key, &mut visited_derives)
-            {
-                return true;
-            }
-            if let Schedule::AfterMoment(moment_code) = task.schedule
-                && self.code_requires_server_answers(moment_code, &mut visited_derives)
-            {
-                return true;
-            }
-            if self.action_requires_server_answers(task.action, &mut visited_derives) {
-                return true;
-            }
-        }
-        false
-    }
 
-    fn action_requires_server_answers(&self, action: ActionId, visited_derives: &mut [bool]) -> bool {
-        let Some(row) = self.tables().actions.get(action.index()) else {
-            return true;
-        };
-        self.code_requires_server_answers(row.body, visited_derives)
-    }
-
-    fn code_requires_server_answers(&self, code: Code, visited_derives: &mut [bool]) -> bool {
-        let t = self.tables();
-        let Some(instrs) = t.body(code) else {
-            return true;
-        };
-        for &instr in instrs {
-            match instr {
-                Instr::Fact(_) | Instr::SinceFact(FactRef::Host(_)) => return true,
-                Instr::SinceFact(FactRef::Derive(derive)) | Instr::Derive(derive) => {
-                    if self.derive_requires_server_answers(derive, visited_derives) {
-                        return true;
-                    }
-                }
-                Instr::Resource(res) | Instr::ResourceState { resource: res, .. } => {
-                    match t.resources.get(res.index()) {
-                        Some(row) if row.from == Place::Client => {}
-                        _ => return true,
-                    }
-                }
-                Instr::ReadValue(read)
-                | Instr::ReadPending(read)
-                | Instr::ReadFailed(read)
-                | Instr::ReadFailure { read, .. }
-                | Instr::ReadCurrent(read)
-                | Instr::Refresh(read) => {
-                    match t.read_source(read) {
-                        Some(ext) if ext.place == Place::Client => {}
-                        _ => return true,
-                    }
-                    if let Some(read_row) = t.read(read) {
-                        if let Some(when) = read_row.when
-                            && self.code_requires_server_answers(when, visited_derives)
-                        {
+        while let Some(code) = worklist.pop() {
+            let Some(instrs) = t.body(code) else {
+                return true;
+            };
+            for &instr in instrs {
+                match instr {
+                    Instr::Fact(_) | Instr::SinceFact(FactRef::Host(_)) => return true,
+                    Instr::SinceFact(FactRef::Derive(derive)) | Instr::Derive(derive) => {
+                        let Some(slot) = visited_derives.get_mut(derive.index()) else {
                             return true;
-                        }
-                        if self.code_requires_server_answers(read_row.arguments, visited_derives) {
-                            return true;
-                        }
-                    }
-                }
-                Instr::Send(ext) | Instr::SendInto { ext, .. } => match t.externs.get(ext.index()) {
-                    Some(row) if row.place == Place::Client => {}
-                    _ => return true,
-                },
-                Instr::Mutation(mutation)
-                | Instr::MutationPending(mutation)
-                | Instr::MutationFailed(mutation)
-                | Instr::MutationFailure { mutation, .. }
-                | Instr::ClearMutation(mutation) => {
-                    let has_server_sender = t.externs.iter().enumerate().any(|(ext_idx, ext)| {
-                        ext.place == Place::Server
-                            && u32::try_from(ext_idx)
-                                .ok()
-                                .is_some_and(|id| self.sends_into(crate::ids::ExternId(id), mutation))
-                    });
-                    if has_server_sender {
-                        return true;
-                    }
-                }
-                Instr::Go { route, .. } => {
-                    if let Some(route_row) = t.routes.get(route.index()) {
-                        for prop in rows_slice(route_row.props, &t.route_props) {
-                            if let Fill::Value(prop_code) = prop.fill
-                                && self.code_requires_server_answers(prop_code, visited_derives)
-                            {
+                        };
+                        if !*slot {
+                            *slot = true;
+                            let Some(derive_row) = t.derives.get(derive.index()) else {
                                 return true;
+                            };
+                            worklist.push(derive_row.body);
+                        }
+                    }
+                    Instr::Resource(res) | Instr::ResourceState { resource: res, .. } => {
+                        match t.resources.get(res.index()) {
+                            Some(res_row) if res_row.from == Place::Client => {}
+                            _ => return true,
+                        }
+                    }
+                    Instr::ReadValue(read)
+                    | Instr::ReadPending(read)
+                    | Instr::ReadFailed(read)
+                    | Instr::ReadFailure { read, .. }
+                    | Instr::ReadCurrent(read)
+                    | Instr::Refresh(read) => {
+                        match t.read_source(read) {
+                            Some(ext) if ext.place == Place::Client => {}
+                            _ => return true,
+                        }
+                        if let Some(slot) = visited_reads.get_mut(read.index())
+                            && !*slot
+                        {
+                            *slot = true;
+                            if let Some(read_row) = t.read(read) {
+                                if let Some(when) = read_row.when {
+                                    worklist.push(when);
+                                }
+                                worklist.push(read_row.arguments);
                             }
                         }
                     }
-                }
-                Instr::Router(_) => {
-                    for prop in &t.stack_props {
-                        if let Fill::Value(prop_code) = prop.fill
-                            && self.code_requires_server_answers(prop_code, visited_derives)
-                        {
+                    Instr::Send(ext) | Instr::SendInto { ext, .. } => {
+                        match t.externs.get(ext.index()) {
+                            Some(ext_row) if ext_row.place == Place::Client => {}
+                            _ => return true,
+                        }
+                    }
+                    Instr::Mutation(mutation)
+                    | Instr::MutationPending(mutation)
+                    | Instr::MutationFailed(mutation)
+                    | Instr::MutationFailure { mutation, .. }
+                    | Instr::ClearMutation(mutation) => {
+                        let has_server_sender = t.externs.iter().enumerate().any(|(ext_idx, ext)| {
+                            ext.place == Place::Server
+                                && u32::try_from(ext_idx)
+                                    .ok()
+                                    .is_some_and(|id| self.sends_into(crate::ids::ExternId(id), mutation))
+                        });
+                        if has_server_sender {
                             return true;
                         }
                     }
+                    Instr::Go { route, .. } => {
+                        let Some(slot) = visited_routes.get_mut(route.index()) else {
+                            return true;
+                        };
+                        if !*slot {
+                            *slot = true;
+                            if let Some(route_row) = t.routes.get(route.index()) {
+                                for prop in rows_slice(route_row.props, &t.route_props) {
+                                    if let Fill::Value(prop_code) = prop.fill {
+                                        worklist.push(prop_code);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Instr::Router(
+                        RouterOp::Push | RouterOp::Replace | RouterOp::Go | RouterOp::Open,
+                    ) if !visited_stack_props => {
+                        visited_stack_props = true;
+                        for prop in &t.stack_props {
+                            if let Fill::Value(prop_code) = prop.fill {
+                                worklist.push(prop_code);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-        false
-    }
 
-    fn derive_requires_server_answers(&self, derive: DeriveId, visited_derives: &mut [bool]) -> bool {
-        let Some(slot) = visited_derives.get_mut(derive.index()) else {
-            return true;
-        };
-        if *slot {
-            return false;
-        }
-        *slot = true;
-        let Some(row) = self.tables().derives.get(derive.index()) else {
-            return true;
-        };
-        self.code_requires_server_answers(row.body, visited_derives)
+        false
     }
 }
 
