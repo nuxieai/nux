@@ -192,7 +192,7 @@ pub fn check_in_with_media(
 }
 
 /// Options controlling [`check_with_options`] and [`check_with_work_options`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct CheckOptions<'a> {
     pub assets: &'a [crate::Asset<'a>],
     pub drawings: &'a [crate::Drawing<'a>],
@@ -209,15 +209,54 @@ pub struct CheckOptions<'a> {
     /// Hyphenated custom host module tags declared in `nux.toml` `[modules]`
     /// (admitted only when `app_profile` is `true`).
     pub host_modules: &'a [&'a str],
+    /// Whether to run post-refusal autofix edit verification trials (`edits_tried` /
+    /// `edits_hold`). Defaults to `true`. Preview and map-only checks set `false` to
+    /// avoid up to `1 + N` extra full-program checks on refused sources.
+    pub verify_edits: bool,
+    /// When `true`, an empty-starter root file paired with sibling `.pr` files declaring
+    /// components synthesizes a non-drawing `$preview_root` component so sibling screens
+    /// compile cleanly while the agent is still writing them before wiring `main.pr`.
+    /// Defaults to `false`.
+    pub preview_empty_root: bool,
+}
+
+impl Default for CheckOptions<'_> {
+    fn default() -> Self {
+        Self {
+            assets: &[],
+            drawings: &[],
+            media: &[],
+            external: crate::ExternalPackages::default(),
+            standalone: false,
+            app_profile: false,
+            host_modules: &[],
+            verify_edits: true,
+            preview_empty_root: false,
+        }
+    }
 }
 
 /// Internal profile/platform check mode threaded through `check_once` and edit
 /// trials without duplicating parameter lists.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct CheckMode<'a> {
     standalone: bool,
     app_profile: bool,
     host_modules: &'a [&'a str],
+    verify_edits: bool,
+    preview_empty_root: bool,
+}
+
+impl Default for CheckMode<'_> {
+    fn default() -> Self {
+        Self {
+            standalone: false,
+            app_profile: false,
+            host_modules: &[],
+            verify_edits: true,
+            preview_empty_root: false,
+        }
+    }
 }
 
 /// Checks a program with explicit [`CheckOptions`] (assets, drawings, media,
@@ -232,6 +271,8 @@ pub fn check_with_work_options(files: &[(&str, &str)], options: CheckOptions<'_>
         standalone: options.standalone || options.app_profile,
         app_profile: options.app_profile,
         host_modules: if options.app_profile { options.host_modules } else { &[] },
+        verify_edits: options.verify_edits,
+        preview_empty_root: options.preview_empty_root,
     };
     check_with_work_in_mode(files, options.assets, options.drawings, options.media, options.external, mode, root)
 }
@@ -298,7 +339,9 @@ fn check_with_work_in_mode(
     let (result, work, found) = check_once(files, assets, drawings, media, external, mode, root, false);
     match result {
         Err(mut refused) => {
-            edits_tried(&mut refused, &found, files, assets, drawings, external, mode, root);
+            if mode.verify_edits {
+                edits_tried(&mut refused, &found, files, assets, drawings, external, mode, root);
+            }
             (Err(refused), work)
         }
         checked => (checked, work),
@@ -599,11 +642,11 @@ fn check_once(
     let mut drawings = drawings.to_vec(); // unmetered: the reader's work, as above
     drawings.sort_by(|a, b| (a.set, a.name, a.body).cmp(&(b.set, b.name, b.body)).then(a.width.total_cmp(&b.width)).then(a.height.total_cmp(&b.height))); // unmetered: the reader's work, as above
     let mut refusals = Vec::new();
-    let (sources, paths, external_texts, bytes) = load(&in_path_order(files), external, &mut refusals);
+    let (mut sources, paths, external_texts, bytes) = load(&in_path_order(files), external, &mut refusals);
     let meter = Meter::new(meter::budget(bytes));
     let root_file = paths.get(root_path).copied().filter(|&file| sources.get(file).is_some_and(|s| !s.is_library()));
     if !refusals.is_empty() && !checkable(&sources, root_file) {
-        let found = placed(&refusals, &sources, root_path, tally);
+        let found = if mode.verify_edits || tally { placed(&refusals, &sources, root_path, tally) } else { Vec::new() };
         return (Err(finish(refusals, &sources, files, &external_texts, root_path, Stage::Reading)), meter.work(), found);
     }
     let root_component = root_file.and_then(|file| {
@@ -612,20 +655,47 @@ fn check_once(
         let component = source.file.declarations.iter().any(|declaration| matches!(declaration, syn::Declaration::Component(_)));
         component.then_some(file)
     });
-    let Some(root_file) = root_component else {
-        if refusals.is_empty()
-            && let Some(file) = root_file
-            && sources.iter().filter(|s| !s.is_library()).all(|s| is_empty_starter(&s.file)) // unmetered: empty starter check, one pass over handed-in files
-        {
-            return (Ok(empty_starter_checked(&sources, file, &assets, &drawings, mode.app_profile, bytes)), meter.work(), Vec::new());
+    let root_file = match root_component {
+        Some(file) => file,
+        None => {
+            if refusals.is_empty()
+                && let Some(file) = root_file
+                && sources.iter().filter(|s| !s.is_library()).all(|s| is_empty_starter(&s.file)) // unmetered: empty starter check, one pass over handed-in files
+            {
+                return (Ok(empty_starter_checked(&sources, file, &assets, &drawings, mode.app_profile, bytes)), meter.work(), Vec::new());
+            }
+            if mode.preview_empty_root
+                && let Some(file) = root_file
+                && sources.get(file).is_some_and(|s| is_empty_starter(&s.file))
+                && sources
+                    .iter() // unmetered: preview empty-root check, one pass over handed-in files
+                    .enumerate()
+                    .any(|(idx, s)| {
+                        idx != file
+                            && !s.is_library()
+                            && s.file.declarations.iter().any(|declaration| matches!(declaration, syn::Declaration::Component(_))) // unmetered: preview empty-root check, each handed-in file's declarations walked once
+                    })
+                && let Some(source) = sources.get_mut(file)
+            {
+                source.file.declarations.push(syn::Declaration::Component(syn::Component {
+                    span: Span::default(),
+                    name: syn::Name { text: "$preview_root".to_string(), span: Span::default() },
+                    transferable: None,
+                    members: Vec::new(),
+                    comments: Vec::new(),
+                    broken: Vec::new(),
+                }));
+                file
+            } else {
+                let (file, kind, message) = match root_file {
+                    Some(file) => (file, ids::ROOT_NO_COMPONENT, format!("`{root_path}` declares no component, and its first component is the program")),
+                    None => (0, ids::ROOT_MISSING, format!("no file handed in is `{root_path}`, the root this program names")),
+                };
+                refusals.push(Raised::new(file, WHOLE_FILE, kind, message, kind.remedy()));
+                let found = if mode.verify_edits || tally { placed(&refusals, &sources, root_path, tally) } else { Vec::new() };
+                return (Err(finish(refusals, &sources, files, &external_texts, root_path, Stage::Checking)), meter.work(), found);
+            }
         }
-        let (file, kind, message) = match root_file {
-            Some(file) => (file, ids::ROOT_NO_COMPONENT, format!("`{root_path}` declares no component, and its first component is the program")),
-            None => (0, ids::ROOT_MISSING, format!("no file handed in is `{root_path}`, the root this program names")),
-        };
-        refusals.push(Raised::new(file, WHOLE_FILE, kind, message, kind.remedy()));
-        let found = placed(&refusals, &sources, root_path, tally);
-        return (Err(finish(refusals, &sources, files, &external_texts, root_path, Stage::Checking)), meter.work(), found);
     };
     let mut checker = Checker::new(&sources, &meter, !refusals.is_empty(), mode);
     checker.assets = &assets;
@@ -719,7 +789,7 @@ fn check_once(
         // Nothing the checker raised is said in a place the reader refused
         // or left incomplete ([`Checker::raise`]).
         refusals.extend(checker.refusals); // unmetered: each was charged as it was raised
-        found = placed(&refusals, &sources, root_path, tally);
+        found = if mode.verify_edits || tally { placed(&refusals, &sources, root_path, tally) } else { Vec::new() };
         Err(finish(refusals, &sources, files, &external_texts, root_path, Stage::Checking))
     } else {
         let checked = checker.assemble(bytes);
