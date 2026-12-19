@@ -198,6 +198,47 @@ const PROP_SM_LAYER_BLEND_MODE: u16 = 60052;
 const PROP_SM_LAYER_MIX_VALUE: u16 = 60053;
 const PROP_SM_LAYER_MIX_INPUT_ID: u16 = 60054;
 
+/// One compiled haptic pulse on a motion's timeline.
+#[derive(Debug, Clone, Copy)]
+struct HapticBeat {
+    frame: f32,
+    duration_ms: u32,
+    intensity: f32,
+}
+
+/// Convert a `keyframes` block's optional `haptic` track into timeline-frame beats.
+fn haptic_beats(animation: &Animation, block: &KeyframesDecl) -> Vec<HapticBeat> {
+    let Some(track) = &block.haptic else {
+        return Vec::new();
+    };
+    track
+        .pulses
+        .iter() // unmetered: bounded by authored pulses in block
+        .map(|pulse| HapticBeat {
+            frame: animation.key(block, pulse.at),
+            duration_ms: pulse.duration_ms,
+            intensity: pulse.intensity,
+        })
+        .collect()
+}
+
+/// Build the `KeyedProperty` for a timeline's `KeyFrameHaptic` track (`property_key = 0`).
+fn haptic_keyed_property(id_prefix: &str, beats: &[HapticBeat]) -> KeyedProperty {
+    let id = format!("{id_prefix}.haptic");
+    let key_frames = beats
+        .iter() // unmetered: bounded by authored pulses in block
+        .enumerate()
+        .map(|(nth, beat)| KeyFrame::haptic(format!("{id}.{nth}"), beat.frame, beat.duration_ms, beat.intensity))
+        .collect();
+    KeyedProperty {
+        id,
+        property_key: 0,
+        value_type: KeyedPropertyValueType::Haptic,
+        mix_behavior: KeyedPropertyMixBehavior::Discrete,
+        key_frames,
+    }
+}
+
 /// One element's animation, as its element is drawn: written once the
 /// artboard's fade and steps are ([`Emit::motions`]).
 pub(super) struct Motion<'p> {
@@ -207,6 +248,9 @@ pub(super) struct Motion<'p> {
     /// plays on the clock of the element that plays the block: its tracks
     /// are that element's motion's ([`Emit::motions`]).
     joined: bool,
+    /// Authored `keyframes` block name (set on `!joined` player motions so
+    /// `build_command_time_motion` preserves block-name resolution in `scrub.rs`).
+    authored_block: Option<String>,
     /// How long one play lasts, in frames.
     duration: f32,
     /// How long it waits before its first play, in frames.
@@ -224,6 +268,10 @@ pub(super) struct Motion<'p> {
     /// `quantize=true`: each drawing holds until the next whole frame.
     quantize: bool,
     tracks: Vec<Track<'p>>,
+    /// Compiled `KeyFrameHaptic` pulses on this motion's timeline (player only).
+    haptics: Vec<HapticBeat>,
+    /// Explicit owner node whose visibility gates `haptics` (player element node).
+    haptic_owner: Option<Aimed>,
     /// With `animationend=`, the name of the event it fires when it ends
     /// ([`ended_event`]), and once written, that event's local id
     /// ([`Emit::ending_events`]).
@@ -245,9 +293,10 @@ pub(super) struct Motion<'p> {
 }
 
 impl Motion<'_> {
-    /// Whether any track of this motion targets a command-made object.
+    /// Whether any track or haptic owner of this motion targets a command-made object.
     pub(super) fn uses_made(&self) -> bool {
-        self.tracks.iter().any(|track| matches!(track.object, Aimed::Made { .. })) // unmetered: bounded by track count
+        matches!(self.haptic_owner, Some(Aimed::Made { .. }))
+            || self.tracks.iter().any(|track| matches!(track.object, Aimed::Made { .. })) // unmetered: bounded by track count
     }
 
     /// Whether this motion belongs to an `animator` state and targets a
@@ -976,6 +1025,7 @@ impl<'p> Emit<'p> {
         board.motions.push(Motion {
             clock: join.animation.clock,
             joined: true,
+            authored_block: None,
             duration: frames.duration,
             delay: frames.delay,
             infinite: join.animation.infinite,
@@ -985,6 +1035,8 @@ impl<'p> Emit<'p> {
             speed: frames.speed,
             quantize: block.quantize,
             tracks,
+            haptics: Vec::new(),
+            haptic_owner: None,
             ends: None,
             cue: None,
             state: join.animation.state,
@@ -1126,9 +1178,12 @@ impl<'p> Emit<'p> {
             range_end: follow.range_end,
             record: None,
         });
+        let haptics = if !joined { haptic_beats(animation, block) } else { Vec::new() };
+        let haptic_owner = (!haptics.is_empty()).then_some(Aimed::Record(drawn.at));
         board.motions.push(Motion {
             clock: animation.clock,
             joined,
+            authored_block: (!joined).then(|| block.name.text.clone()),
             duration,
             delay: frames.delay,
             infinite: animation.infinite,
@@ -1138,6 +1193,8 @@ impl<'p> Emit<'p> {
             speed: frames.speed,
             quantize: block.quantize,
             tracks,
+            haptics,
+            haptic_owner,
             ends: ended,
             cue,
             state: animation.state,
@@ -1252,9 +1309,14 @@ impl<'p> Emit<'p> {
             range_end: follow.range_end,
             record: None,
         });
+        let haptics = if !joined { haptic_beats(animation, block) } else { Vec::new() };
+        let haptic_owner = (!haptics.is_empty())
+            .then(|| position_of(Aimed::Record(drawn.at)).and_then(|pos| u32::try_from(pos).ok()).map(|position| Aimed::Made { made, position }))
+            .flatten();
         board.motions.push(Motion {
             clock: animation.clock,
             joined,
+            authored_block: (!joined).then(|| block.name.text.clone()),
             duration,
             delay: frames.delay,
             infinite: animation.infinite,
@@ -1264,6 +1326,8 @@ impl<'p> Emit<'p> {
             speed: frames.speed,
             quantize: block.quantize,
             tracks,
+            haptics,
+            haptic_owner,
             ends: ended,
             cue,
             state: animation.state,
@@ -1659,6 +1723,7 @@ impl<'p> Emit<'p> {
         board.motions.push(Motion {
             clock: keyed.clock,
             joined: true,
+            authored_block: None,
             duration: 0.0,
             delay: 0.0,
             infinite: keyed.infinite,
@@ -1668,6 +1733,8 @@ impl<'p> Emit<'p> {
             speed: 1.0,
             quantize: false,
             tracks,
+            haptics: Vec::new(),
+            haptic_owner: None,
             ends: None,
             cue: None,
             state: None,
@@ -2057,9 +2124,19 @@ impl<'p> Emit<'p> {
             Some((_, arm, _)) => ((!joined).then_some(arm).flatten(), !joined),
             None => (None, false),
         };
+        let haptics = if !joined && part.is_some() { haptic_beats(animation, block) } else { Vec::new() };
+        let haptic_owner = if !haptics.is_empty() {
+            part.and_then(|(_, node)| match made {
+                Some((made_idx, _, base)) => node.checked_sub(base).map(|position| Aimed::Made { made: made_idx, position }),
+                None => Some(Aimed::Record(node)),
+            })
+        } else {
+            None
+        };
         board.motions.push(Motion {
             clock: animation.clock,
             joined,
+            authored_block: (!joined && part.is_some()).then(|| block.name.text.clone()),
             duration,
             delay: frames.delay,
             infinite: animation.infinite,
@@ -2069,6 +2146,8 @@ impl<'p> Emit<'p> {
             speed: frames.speed,
             quantize: block.quantize,
             tracks,
+            haptics,
+            haptic_owner,
             ends,
             cue,
             state: animation.state,
@@ -2249,6 +2328,7 @@ impl<'p> Emit<'p> {
                     None => motions.push(Motion {
                         clock: one.clock,
                         joined: true,
+                        authored_block: None,
                         duration: 0.0,
                         delay: 0.0,
                         infinite: one.infinite,
@@ -2261,6 +2341,8 @@ impl<'p> Emit<'p> {
                         speed: 1.0,
                         quantize: false,
                         tracks: vec![track],
+                        haptics: Vec::new(),
+                        haptic_owner: None,
                         ends: None,
                         cue: None,
                         state: one.state,
@@ -2431,6 +2513,7 @@ impl<'p> Emit<'p> {
                         None => made_veil_motions.push(Motion {
                             clock: entry.clock,
                             joined: true,
+                            authored_block: None,
                             duration: 0.0,
                             delay: 0.0,
                             infinite: entry.infinite,
@@ -2440,6 +2523,8 @@ impl<'p> Emit<'p> {
                             speed: 1.0,
                             quantize: false,
                             tracks: vec![track],
+                            haptics: Vec::new(),
+                            haptic_owner: None,
                             ends: None,
                             cue: None,
                             state: entry.state,
@@ -3079,6 +3164,17 @@ impl<'p> Emit<'p> {
                 }
             }
         }
+        if !motion.haptics.is_empty()
+            && let Some(owner) = motion.haptic_owner
+        {
+            let slot = self.command_target_slot(board, component, styles, owner, &mut targets, &mut object_ids)?;
+            let keyed = haptic_keyed_property(name, &motion.haptics);
+            self.meter.charge(played.len().saturating_add(1));
+            match played.iter_mut().find(|(existing, _)| *existing == slot) { // unmetered: charged above
+                Some((_, properties)) => properties.push(keyed),
+                None => played.push((slot, vec![keyed])),
+            }
+        }
         let objects = |of: &str, keyed: Vec<(u32, Vec<KeyedProperty>)>| -> Vec<KeyedObject> {
             keyed
                 .into_iter() // unmetered: charged as each was keyed
@@ -3150,7 +3246,7 @@ impl<'p> Emit<'p> {
         self.meter.charge(states.len().saturating_add(transitions.len()));
         let state_machine = StateMachine {
             id: format!("{name}.machine"),
-            name: None,
+            name: motion.authored_block.clone(),
             artboard_id: None,
             inputs: Vec::new(),
             listeners: Vec::new(),
@@ -3498,6 +3594,36 @@ impl<'p> Emit<'p> {
                 None => keyed_by_slot.push((slot, vec![keyed])),
             }
         }
+        let beats = haptic_beats(animation, block);
+        if !beats.is_empty() {
+            // Component root owner gates animator state haptics by component mount & visibility.
+            // Placed components (`board.is_made`) forbid `MotionTarget::File` in `primer-plan`,
+            // so prefer a top-level made element, then any track target, then the first made
+            // element, and only fall back to `Aimed::Record(0)` on file-backed artboards.
+            let owner = board
+                .made
+                .iter() // unmetered: component top-level element lookup
+                .position(|m| matches!(m.at, super::MadeAt::Top { holder, .. } if holder == primer_plan::ObjectId(0)))
+                .or_else(|| board.made.iter().position(|m| matches!(m.at, super::MadeAt::Top { .. }))) // unmetered: component top-level element lookup
+                .map(|made| Aimed::Made { made, position: 0 })
+                .or_else(|| {
+                    tracks.iter().find_map(|t| match t.object { // unmetered: bounded by tracks
+                        Aimed::Made { made, .. } => Some(Aimed::Made { made, position: 0 }),
+                        _ => None,
+                    })
+                })
+                .or_else(|| (!board.made.is_empty()).then_some(Aimed::Made { made: 0, position: 0 }))
+                .or_else(|| (!board.is_made).then_some(Aimed::Record(0)));
+            if let Some(owner) = owner {
+                let slot = self.command_target_slot(board, component, styles, owner, targets, object_ids)?;
+                let keyed = haptic_keyed_property(id, &beats);
+                self.meter.charge(keyed_by_slot.len().saturating_add(1));
+                match keyed_by_slot.iter_mut().find(|(existing, _)| *existing == slot) { // unmetered: charged above
+                    Some((_, properties)) => properties.push(keyed),
+                    None => keyed_by_slot.push((slot, vec![keyed])),
+                }
+            }
+        }
         let keyed_objects: Vec<KeyedObject> = keyed_by_slot
             .into_iter() // unmetered: charged as each was keyed
             .map(|(slot, keyed_properties)| KeyedObject { id: format!("{id}.s{slot}"), object_key: format!("s{slot}"), keyed_properties })
@@ -3802,6 +3928,24 @@ impl<'p> Emit<'p> {
                     }
                 }
             }
+            if !motion.haptics.is_empty()
+                && let Some(owner) = motion.haptic_owner
+            {
+                let local_id = match owner {
+                    Aimed::Record(local_id) => Some(local_id),
+                    Aimed::StyleOf(at) => styles.get(&at).copied(),
+                    Aimed::Made { .. } => None,
+                };
+                if let Some(local_id) = local_id {
+                    object_ids.insert(format!("o{local_id}"), local_id);
+                    let keyed = haptic_keyed_property(&name, &motion.haptics);
+                    self.meter.charge(played.len().saturating_add(1));
+                    match played.iter_mut().find(|(object, _)| *object == local_id) { // unmetered: charged above
+                        Some((_, properties)) => properties.push(keyed),
+                        None => played.push((local_id, vec![keyed])),
+                    }
+                }
+            }
             let objects = |of: &str, keyed: Vec<(u32, Vec<KeyedProperty>)>| -> Vec<KeyedObject> {
                 keyed
                     .into_iter() // unmetered: charged as each was keyed
@@ -4041,7 +4185,8 @@ impl<'p> Emit<'p> {
                             if motion.clock == animation.clock { tracks.extend(motion.tracks) } else { rest.push(motion) }
                         }
                         stated = rest;
-                        let keyed_objects = self.keyed_tracks(&id, &tracks, styles, graph.object_ids)?;
+                        let mut keyed_objects = self.keyed_tracks(&id, &tracks, styles, graph.object_ids)?;
+                        self.append_scene_haptic_track(&mut keyed_objects, &id, animation, block, styles, graph.object_ids);
                         let loop_value = match (animation.infinite, animation.alternate) {
                             (false, _) => 0,
                             (true, false) => 1,
@@ -4104,7 +4249,8 @@ impl<'p> Emit<'p> {
                             }
                             stated = rest;
                             let anim_id = format!("{id}.b{e_idx}");
-                            let keyed_objects = self.keyed_tracks(&anim_id, &tracks, styles, graph.object_ids)?;
+                            let mut keyed_objects = self.keyed_tracks(&anim_id, &tracks, styles, graph.object_ids)?;
+                            self.append_scene_haptic_track(&mut keyed_objects, &anim_id, &entry.animation, block, styles, graph.object_ids);
                             let loop_value = match (entry.animation.infinite, entry.animation.alternate) {
                                 (false, _) => 0,
                                 (true, false) => 1,
@@ -4154,7 +4300,8 @@ impl<'p> Emit<'p> {
                             }
                             stated = rest;
                             let anim_id = format!("{id}.x{e_idx}");
-                            let keyed_objects = self.keyed_tracks(&anim_id, &tracks, styles, graph.object_ids)?;
+                            let mut keyed_objects = self.keyed_tracks(&anim_id, &tracks, styles, graph.object_ids)?;
+                            self.append_scene_haptic_track(&mut keyed_objects, &anim_id, &entry.animation, block, styles, graph.object_ids);
                             let loop_value = match (entry.animation.infinite, entry.animation.alternate) {
                                 (false, _) => 0,
                                 (true, false) => 1,
@@ -4276,6 +4423,36 @@ impl<'p> Emit<'p> {
             .into_iter() // unmetered: charged as each was keyed
             .map(|(local_id, keyed_properties)| KeyedObject { id: format!("{of}.o{local_id}"), object_key: format!("o{local_id}"), keyed_properties })
             .collect())
+    }
+
+    /// Append a `KeyFrameHaptic` track targeting the component's root box when
+    /// `block` defines a `haptic` track on the scene-file animator path.
+    fn append_scene_haptic_track(
+        &self,
+        keyed_objects: &mut Vec<KeyedObject>,
+        id: &str,
+        animation: &Animation,
+        block: &KeyframesDecl,
+        styles: &BTreeMap<u32, u32>,
+        object_ids: &mut HashMap<String, u32>,
+    ) {
+        let beats = haptic_beats(animation, block);
+        if beats.is_empty() {
+            return;
+        }
+        let owner = styles.keys().next().copied().unwrap_or(0);
+        let key = format!("o{owner}");
+        object_ids.insert(key.clone(), owner);
+        let prop = haptic_keyed_property(id, &beats);
+        if let Some(existing) = keyed_objects.iter_mut().find(|ko| ko.object_key == key) { // unmetered: bounded by keyed objects
+            existing.keyed_properties.push(prop);
+        } else {
+            keyed_objects.push(KeyedObject {
+                id: format!("{id}.o{owner}"),
+                object_key: key,
+                keyed_properties: vec![prop],
+            });
+        }
     }
 }
 

@@ -52,7 +52,9 @@ mod tables;
 pub mod take;
 mod value;
 
-pub use bytes::{BytesError, PLAN_FORMAT_VERSION, decode_plan, encode_plan};
+pub use bytes::{
+    BytesError, MIN_READ_PLAN_FORMAT_VERSION, PLAN_FORMAT_VERSION, decode_plan, encode_for_version, encode_plan,
+};
 pub use builder::{Arm, ArmFill, Builder, Emitter, ExitObject, FaceSlot, Label, MadeFollowPart, MadeMotionPart, MadeObject, MadeTarget, PressDisabled, SceneNames, SiteTarget, TaskSchedule, save_what_conditions_read, slots_read};
 pub use dump::{PlanName, write_text, write_value};
 pub use flow::{
@@ -61,7 +63,7 @@ pub use flow::{
     OwnSlotRow, PlanGoal,
     Detent, DetentRow, PathParamRow, Presentation, PropRow, PropType, RegionKind, RegionRow, RoutePropRow, RouteRow, RouteSurface, Router,
     IslandRow, ObjectArmRow, Shows, SlotFill, StackPropRow,
-    ArmRoute, BindingTargetRow, ConstantRow, ElementAt, ElementObjectRow, ElementRow, EngineValue, ExitAnimationRow, ExitObjectRow, ExitTargetRow, Seat, SiteConstantRow, SiteTargetRow, StackRouteRow, Swipe, SwipeControlRow, SwipeDisabled, SwipeMode, SwipeSideRow, When, DISABLED_KEY, TAP_EVENT, FollowPartRow, FollowRef, FollowRow, FollowTargetRow, MotionInputRow, MotionPartRow, MotionRow, MotionTarget, MotionTargetRow, MotionTriggerRow,
+    ArmRoute, BindingTargetRow, ConstantRow, ElementAt, ElementObjectRow, ElementRow, EngineValue, ExitAnimationRow, ExitObjectRow, ExitTargetRow, Seat, SiteConstantRow, SiteTargetRow, StackRouteRow, Swipe, SwipeControlRow, SwipeDisabled, SwipeMode, SwipeSideRow, When, DISABLED_KEY, TAP_EVENT, KEYFRAME_HAPTIC_DURATION_MS_KEY, KEYFRAME_HAPTIC_INTENSITY_KEY, KEYFRAME_HAPTIC_TYPE_KEY, LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY, FollowPartRow, FollowRef, FollowRow, FollowTargetRow, MotionInputRow, MotionPartRow, MotionRow, MotionTarget, MotionTargetRow, MotionTriggerRow,
 };
 pub use ids::{
     ActionId, ArgumentId, ArmId, ArmPropId, BindingId, ComponentActionId, ComponentId, DataId, DeriveId, EngineEventId,

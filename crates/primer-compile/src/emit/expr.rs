@@ -1365,6 +1365,17 @@ impl<'p> Emit<'p> {
                 self.at = (cx.file, *span);
                 code.fire(primer_plan::ObjectId(0), trigger.as_str());
             }
+            Step::Haptic { span, preset, intensity } => {
+                self.at = (cx.file, *span);
+                self.expr(code, cx, preset)?;
+                let has_intensity = if let Some(intensity) = intensity {
+                    self.expr_as(code, cx, intensity, &Ty::Number)?;
+                    true
+                } else {
+                    false
+                };
+                code.haptic(has_intensity);
+            }
             Step::Clear { span, mutation } => {
                 self.at = (cx.file, *span);
                 let index = *mutation;
@@ -1792,6 +1803,7 @@ fn step_span(step: &Step) -> crate::syntax::Span {
         | Step::Clear { span, .. }
         | Step::Refresh { span, .. }
         | Step::Fire { span, .. }
+        | Step::Haptic { span, .. }
         | Step::Let { span, .. }
         | Step::Send { span, .. }
         | Step::Action { span, .. }

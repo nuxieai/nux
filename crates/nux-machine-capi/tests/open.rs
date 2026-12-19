@@ -2102,3 +2102,106 @@ fn cached_event_start_index_excludes_non_event_entries_and_matches_tables_starts
         assert_eq!(nux_machine_plan_free(plan0), NUX_MACHINE_OK);
     }
 }
+
+#[test]
+fn capi_haptic_row_and_environment_struct_size_versioning() {
+    use core::mem::size_of;
+    use nux_machine_capi::{
+        NUX_MACHINE_ROW_HAPTIC, NUX_MACHINE_WRONG_KIND, NuxMachineEnvironment, NuxMachineStr,
+        nux_machine_effect_haptic_intensity, nux_machine_effect_haptic_preset, nux_machine_environment,
+    };
+
+    // 64-bit ABI size: 232 (pre-v34) -> 240 (v34 with trailing `supports_haptics: bool`).
+    assert_eq!(size_of::<NuxMachineEnvironment>(), 240);
+
+    let mut b = primer_plan::Builder::new("app", "capi_haptic", 1);
+    let act = b.action("buzz", &[], &[], |e| {
+        e.text("medium");
+        e.number(0.75);
+        e.haptic(true);
+        e.exit();
+    });
+    let entry = b.entry(act, &[]);
+    b.entry_on_event(entry, primer_plan::Place::Client, "go");
+    let bytes = primer_plan::encode_plan(&b.finish()).unwrap();
+    let opened = open(&bytes);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+
+    // Pre-v34 caller (232-byte struct_size without supports_haptics) still succeeds cleanly.
+    #[repr(C)]
+    struct EnvV29 {
+        struct_size: u32,
+        dark: bool,
+        platform_controls: bool,
+        text_size: f64,
+        style_sizes: [f64; 11],
+        style_weights: [f64; 11],
+        reduce_motion: bool,
+        locale: NuxMachineStr,
+        platform: NuxMachineStr,
+    }
+    assert_eq!(size_of::<EnvV29>(), 232);
+    let ios = "ios";
+    let env_v29 = EnvV29 {
+        struct_size: 232,
+        dark: false,
+        platform_controls: false,
+        text_size: 17.0,
+        style_sizes: [17.0; 11],
+        style_weights: [400.0; 11],
+        reduce_motion: false,
+        locale: NuxMachineStr { ptr: std::ptr::null(), len: 0 },
+        platform: NuxMachineStr { ptr: ios.as_ptr(), len: ios.len() },
+    };
+    unsafe {
+        assert_eq!(
+            nux_machine_environment(
+                opened.session,
+                (&raw const env_v29).cast::<NuxMachineEnvironment>(),
+                0,
+            ),
+            NUX_MACHINE_OK
+        );
+    }
+
+    // Full v34 caller (240 bytes with supports_haptics = true) also succeeds.
+    let env_v34 = NuxMachineEnvironment {
+        struct_size: 240,
+        dark: false,
+        platform_controls: false,
+        text_size: 17.0,
+        style_sizes: [17.0; 11],
+        style_weights: [400.0; 11],
+        reduce_motion: false,
+        locale: NuxMachineStr { ptr: std::ptr::null(), len: 0 },
+        platform: NuxMachineStr { ptr: ios.as_ptr(), len: ios.len() },
+        supports_haptics: true,
+    };
+    unsafe {
+        assert_eq!(nux_machine_environment(opened.session, &raw const env_v34, 1), NUX_MACHINE_OK);
+    }
+    assert_eq!(start(opened.session, "go", 10), NUX_MACHINE_OK);
+
+    let ks = kinds(opened.session);
+    let haptic_idx = ks
+        .iter()
+        .position(|k| *k == NUX_MACHINE_ROW_HAPTIC)
+        .expect("expected NUX_MACHINE_ROW_HAPTIC row");
+    let mut preset = NuxMachineStr { ptr: std::ptr::null(), len: 0 };
+    let mut intensity = 0.0_f32;
+    unsafe {
+        assert_eq!(nux_machine_effect_haptic_preset(opened.session, haptic_idx, &mut preset), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_effect_haptic_intensity(opened.session, haptic_idx, &mut intensity), NUX_MACHINE_OK);
+        let slice = std::slice::from_raw_parts(preset.ptr, preset.len);
+        assert_eq!(std::str::from_utf8(slice).unwrap(), "medium");
+        assert!((intensity - 0.75).abs() < 1e-6);
+
+        let non_haptic = ks.iter().position(|k| *k != NUX_MACHINE_ROW_HAPTIC).unwrap();
+        assert_eq!(nux_machine_effect_haptic_preset(opened.session, non_haptic, &mut preset), NUX_MACHINE_WRONG_KIND);
+        assert_eq!(
+            nux_machine_effect_haptic_intensity(opened.session, non_haptic, &mut intensity),
+            NUX_MACHINE_WRONG_KIND
+        );
+    }
+    free(opened.session);
+}

@@ -287,6 +287,10 @@ pub enum TestDoes {
     /// `expect not called purchase`: a send with an answer type in reach
     /// of the root.
     ExpectNotCalled(ExternId),
+    /// `expect haptic "selection"` or `expect haptic "medium" intensity=0.85`.
+    ExpectHaptic { preset: String, intensity: Option<f32> },
+    /// `expect not haptic` (any haptic) or `expect not haptic "selection"`.
+    ExpectNotHaptic(Option<String>),
     /// `size 390x844`: from now on each page presented on the device the
     /// steps act on, or on every device before any `on` line, is given
     /// this width and height, in points, with no insets.

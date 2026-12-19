@@ -67,7 +67,7 @@ use super::{Checker, Site};
 use super::look::Within;
 use super::svg as drawn;
 use crate::checked::{
-    self as out, Animation, Cue, Curve, CurveWritten, DragTimeline, Ease, Eased, Follow, FollowAxis, FollowRangeUnit, FrameDecl, HeadingDecl, KeyDecl, KeyValue, Keyed, KeyframesDecl, Mark, Press, ScrollTimeline, Shown, ViewNode,
+    self as out, Animation, Cue, Curve, CurveWritten, DragTimeline, Ease, Eased, Follow, FollowAxis, FollowRangeUnit, FrameDecl, HapticPulseDecl, HapticTrackDecl, HeadingDecl, KeyDecl, KeyValue, Keyed, KeyframesDecl, Mark, Press, ScrollTimeline, Shown, ViewNode,
 };
 use crate::hashed::HashSet;
 use crate::refusals::{self as ids, Raised, Remedy, Seen, Written};
@@ -276,10 +276,10 @@ impl<'a> Checker<'a> {
         host_tag_components: &[(HashSet<&'a str>, HashSet<&'a str>)],
     ) -> Option<KeyframesDecl> {
         let before = self.refusals.len();
-        // Its first frame read, under a heading or not, says whether it is
-        // in times: a heading whose frames were all refused gives none.
+        // Its first frame read, under a heading, bare `haptic`, or flat, says
+        // whether it is in times: a heading whose frames were all refused gives none.
         let mut first: Option<&syn::Frame> = None;
-        for frame in self.meter.each(syntax.frames.iter().chain(syntax.headings.iter().flat_map(|heading| heading.frames.iter()))) {
+        for frame in self.meter.each(syntax.frames.iter().chain(syntax.headings.iter().flat_map(|heading| heading.frames.iter())).chain(syntax.haptics.iter().flat_map(|track| track.pulses.iter()))) {
             if first.is_none_or(|earliest| frame.span.start < earliest.span.start) {
                 first = Some(frame);
             }
@@ -319,9 +319,15 @@ impl<'a> Checker<'a> {
             }
             headings.push(HeadingDecl { span: heading.span, id: heading.name.clone(), frames, from: None, to: None });
         }
+        let haptic = self.check_haptic_tracks(file, syntax, timed);
         let length = timed.then(|| {
             let last = |frames: &[FrameDecl]| frames.iter().map(|frame| frame.at).fold(0.0, f64::max); // unmetered: each frame charged as it was read
-            headings.iter().map(|heading| last(&heading.frames)).fold(last(&frames), f64::max) // unmetered: each heading charged as it was read
+            let visual = headings.iter().map(|heading| last(&heading.frames)).fold(last(&frames), f64::max); // unmetered: each heading charged as it was read
+            let haptic_end = haptic
+                .as_ref()
+                .map(|track| track.pulses.iter().map(|p| (p.at + f64::from(p.duration_ms)).max(0.0)).fold(0.0, f64::max)) // unmetered: each pulse charged as it was read
+                .unwrap_or(0.0);
+            visual.max(haptic_end)
         });
         let (fps, quantize, quantize_alone) = self.frame_rate(file, syntax);
         // Each heading's range, once the block's length is known.
@@ -345,7 +351,125 @@ impl<'a> Checker<'a> {
         let cued = cue.as_ref().map(|(cue, head, _)| (cue.at, *head));
         let off_frame = fps.map_or_else(Vec::new, |fps| self.off_frame(syntax, fps, timed, length, (work_start, work_end), cued));
         let cue = cue.map(|(cue, _, _)| cue);
-        Some(KeyframesDecl { file: out::FileId(file), span: syntax.span, name: syntax.name.clone(), timed, frames, headings, work_start, work_end, fps, quantize, off_frame, quantize_alone, cue })
+        Some(KeyframesDecl { file: out::FileId(file), span: syntax.span, name: syntax.name.clone(), timed, frames, headings, haptic, work_start, work_end, fps, quantize, off_frame, quantize_alone, cue })
+    }
+
+    /// Check the optional bare `haptic` sensory track inside a `keyframes` block.
+    fn check_haptic_tracks(&mut self, file: usize, syntax: &'a syn::Keyframes, timed: bool) -> Option<HapticTrackDecl> {
+        let first = syntax.haptics.first()?;
+        for extra in self.meter.each(syntax.haptics.iter().skip(1)) {
+            let message = format!("`{}` already has a `{}` track: a block holds at most one", syntax.name.text, words::HAPTIC);
+            let also = vec![Seen { file, at: first.word, note: format!("the first `{}` heading is here", words::HAPTIC) }];
+            self.raise(Raised { also, ..Raised::new(file, extra.word, ids::HAPTIC_HEADING_TWICE, message, ids::HAPTIC_HEADING_TWICE.remedy()) });
+        }
+        for attr in self.meter.each(&first.attributes) {
+            let message = format!("`{}` takes no attributes on its heading line", words::HAPTIC);
+            self.refuse(file, attr.name.span, ids::HAPTIC_HEADING_ATTR, message, ids::HAPTIC_HEADING_ATTR.remedy());
+        }
+        if first.pulses.is_empty() {
+            if !syntax.broken {
+                let message = format!("`{}` has no pulses beneath it: write at least one pulse line such as `0ms duration=20ms`", words::HAPTIC);
+                self.refuse(file, first.word, ids::HAPTIC_EMPTY, message, ids::HAPTIC_EMPTY.remedy());
+            }
+            return None;
+        }
+        let mut pulses: Vec<HapticPulseDecl> = Vec::new();
+        for pulse in self.meter.each(&first.pulses) {
+            let at = match (pulse.at, timed) {
+                (syn::FrameAt::Time(t), true) => t,
+                (syn::FrameAt::Percent(p), false) => p,
+                (_, _) => {
+                    let (first_kind, this_kind) = if timed { ("a time", "a percent") } else { ("a percent", "a time") };
+                    let message = format!("this block's first frame is {first_kind}, and this one is {this_kind}: a block's frames are all percents or all times");
+                    self.refuse(file, pulse.head, ids::KEYFRAMES_MIXED, message, ids::KEYFRAMES_MIXED.remedy());
+                    continue;
+                }
+            };
+            let mut duration: Option<(u32, Span)> = None;
+            let mut intensity: Option<(f32, Span)> = None;
+            let mut bad_attr = false;
+            for attr in self.meter.each(&pulse.attributes) {
+                let name = attr.name.text.as_str();
+                if name == words::MOVE_DURATION {
+                    if duration.is_some() {
+                        let message = format!("`{}=` is written twice on this pulse", words::MOVE_DURATION);
+                        self.refuse(file, attr.name.span, ids::HAPTIC_DURATION, message, ids::HAPTIC_DURATION.remedy());
+                        bad_attr = true;
+                        continue;
+                    }
+                    match haptic_pulse_duration_ms(&attr.value) {
+                        Some(ms) => duration = Some((ms, attr.value.span)),
+                        None => {
+                            let message = format!("`{}=` must be a positive time literal from `1ms` to `10000ms`", words::MOVE_DURATION);
+                            self.refuse(file, attr.value.span, ids::HAPTIC_DURATION, message, ids::HAPTIC_DURATION.remedy());
+                            bad_attr = true;
+                        }
+                    }
+                } else if name == words::INTENSITY {
+                    if intensity.is_some() {
+                        let message = format!("`{}=` is written twice on this pulse", words::INTENSITY);
+                        self.refuse(file, attr.name.span, ids::HAPTIC_INTENSITY, message, ids::HAPTIC_INTENSITY.remedy());
+                        bad_attr = true;
+                        continue;
+                    }
+                    match haptic_pulse_number_literal(&attr.value) {
+                        Some(n) if n.is_finite() && (0.0..=1.0).contains(&n) => intensity = Some((n as f32, attr.value.span)),
+                        _ => {
+                            let message = format!("`{}=` must be a finite number from `0` to `1`", words::INTENSITY);
+                            self.refuse(file, attr.value.span, ids::HAPTIC_INTENSITY, message, ids::HAPTIC_INTENSITY.remedy());
+                            bad_attr = true;
+                        }
+                    }
+                } else {
+                    let message = format!("`{name}` is not a valid attribute on a `{}` pulse: only `{}=` and `{}=` are allowed", words::HAPTIC, words::MOVE_DURATION, words::INTENSITY);
+                    self.refuse(file, attr.name.span, ids::HAPTIC_ATTR, message, ids::HAPTIC_ATTR.remedy());
+                    bad_attr = true;
+                }
+            }
+            let Some((duration_ms, duration_span)) = duration else {
+                if !bad_attr {
+                    let message = format!("this `{}` pulse is missing `{}=`: write a duration between `1ms` and `10000ms`", words::HAPTIC, words::MOVE_DURATION);
+                    self.refuse(file, pulse.head, ids::HAPTIC_DURATION, message, ids::HAPTIC_DURATION.remedy());
+                }
+                continue;
+            };
+            if let Some(prev) = pulses.last() {
+                if at <= prev.at {
+                    let message = format!(
+                        "`{}` is not after the previous pulse at `{}`: pulses under `{}` must be in strictly increasing order",
+                        spelled_at(at, timed),
+                        spelled_at(prev.at, timed),
+                        words::HAPTIC
+                    );
+                    self.refuse(file, pulse.head, ids::HAPTIC_ORDER, message, ids::HAPTIC_ORDER.remedy());
+                    continue;
+                }
+                if timed && at < prev.at + f64::from(prev.duration_ms) {
+                    let prev_end = prev.at + f64::from(prev.duration_ms);
+                    let message = format!(
+                        "`{}` overlaps the previous pulse (which ends at `{}`)",
+                        spelled_at(at, true),
+                        spelled_at(prev_end, true)
+                    );
+                    self.refuse(file, pulse.head, ids::HAPTIC_OVERLAP, message, ids::HAPTIC_OVERLAP.remedy());
+                    continue;
+                }
+            }
+            let (intensity_val, intensity_span) = match intensity {
+                Some((v, sp)) => (v, Some(sp)),
+                None => (0.5, None),
+            };
+            pulses.push(HapticPulseDecl {
+                span: pulse.span,
+                head: pulse.head,
+                at,
+                duration_ms,
+                duration_span,
+                intensity: intensity_val,
+                intensity_span,
+            });
+        }
+        Some(HapticTrackDecl { span: first.span, word: first.word, pulses })
     }
 
     /// Each line of a block unlike its first: a frame under no heading in
@@ -2080,7 +2204,17 @@ impl<'a> Checker<'a> {
         };
         let block = self.keyframes.get(index).and_then(|info| info.checked.as_ref())?;
         let length = block.length();
-        let (block_name, timed) = (block.name.text.clone(), block.timed);
+        let (block_name, timed, has_haptics) = (block.name.text.clone(), block.timed, block.has_haptics());
+        if has_haptics && (exit || followed || follow.is_some()) {
+            let message = format!(
+                "`{block_name}` contains a `{}` track, which is not supported on `{}=` or scroll/drag/presentation `{}=`",
+                words::HAPTIC,
+                words::EXIT_ANIMATION,
+                words::ANIMATION_TIMELINE
+            );
+            self.refuse(file, value.span, ids::HAPTIC_UNSUPPORTED_MODE, message, ids::HAPTIC_UNSUPPORTED_MODE.remedy());
+            return None;
+        }
         if refused {
             return None;
         }
@@ -2750,4 +2884,33 @@ fn work_in_order(first: Mark, last: Mark, length: Option<f64>) -> bool {
         (first, last) => place(first).zip(place(last)), // unmetered: two options, no loop
     };
     compared.is_none_or(|(first, last)| first < last)
+}
+
+/// Extract a compile-time positive duration literal in milliseconds (`1..=10_000`)
+/// for a `keyframes` `haptic` pulse `duration=` attribute.
+fn haptic_pulse_duration_ms(value: &syn::Expr) -> Option<u32> {
+    let ms = match &value.kind {
+        syn::ExprKind::Duration { count, unit: syn::Unit::Milliseconds } => f64::from(*count),
+        syn::ExprKind::Duration { count, unit: syn::Unit::Seconds } => f64::from(*count) * 1000.0,
+        syn::ExprKind::Time { value, unit: syn::Unit::Milliseconds } => *value,
+        syn::ExprKind::Time { value, unit: syn::Unit::Seconds } => *value * 1000.0,
+        _ => return None,
+    };
+    if !ms.is_finite() || !(1.0..=10_000.0).contains(&ms) {
+        return None;
+    }
+    Some(ms.round() as u32)
+}
+
+/// Extract a compile-time numeric literal (including unary minus) for a `keyframes`
+/// `haptic` pulse `intensity=` attribute.
+fn haptic_pulse_number_literal(value: &syn::Expr) -> Option<f64> {
+    match &value.kind {
+        syn::ExprKind::Number(n) => Some(*n),
+        syn::ExprKind::Negative(inner) => match inner.kind {
+            syn::ExprKind::Number(n) => Some(-n),
+            _ => None,
+        },
+        _ => None,
+    }
 }

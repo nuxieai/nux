@@ -1489,3 +1489,316 @@ component Stage
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn primer_ask_eval_haptics_action_only_mount_fractional_prepare_completion_visibility_and_explain() {
+    let make_temp = |tag: &str| {
+        let d = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).expect("mkdir temp");
+        d
+    };
+    // 1. Action-only folder with NO drawable component whose starting action only runs `haptic "selection"`.
+    let dir1 = make_temp("ask-eval-haptics-action-only");
+    fs::write(
+        dir1.join("main.pr"),
+        r#"event client ping()
+
+component App
+  on ping
+    buzz_once
+  action buzz_once
+    haptic "selection"
+"#,
+    )
+    .expect("write action-only main.pr");
+    let dir1_str = dir1.to_string_lossy().into_owned();
+    let mut out1 = Vec::new();
+    let code1 = run(
+        &os(&["ask", &dir1_str, "--eval", r#"{"read":"haptics","at":0}"#, "--json"]),
+        &mut out1,
+    );
+    assert_eq!(code1, CLEAN, "action-only haptic eval failed: {}", String::from_utf8_lossy(&out1));
+    let json1: serde_json::Value = serde_json::from_slice(&out1).expect("valid json1");
+    let h1 = json1["haptics"].as_array().expect("haptics array");
+    assert_eq!(h1.len(), 1, "expected 1 startup action haptic: {json1}");
+    assert_eq!(h1[0]["kind"].as_str(), Some("preset"));
+    assert_eq!(h1[0]["source"].as_str(), Some("action"));
+    assert_eq!(h1[0]["preset"].as_str(), Some("selection"));
+    assert_eq!(h1[0]["timeMs"].as_f64(), Some(0.0));
+    let _ = fs::remove_dir_all(&dir1);
+
+    // 2. Compiled `press=` handler end-to-end (direct action AND action-prop call site)
+    //    emitting `prepare` on `pointerDown` and `preset` on `tap`, PLUS `0ms` mount pulse,
+    //    `speed=2` fractional crossings (`1.0ms`, `4.5ms`), and two `3ms` pulses (`5ms`, `12ms`)
+    //    within a single `1/60s` substep.
+    let dir2 = make_temp("ask-eval-haptics-timing-and-prepare");
+    fs::write(
+        dir2.join("main.pr"),
+        r#"keyframes mount_and_double
+  0ms opacity=0.5
+  100ms opacity=1
+  haptic
+    0ms duration=4ms intensity=0.8
+    5ms duration=3ms intensity=0.6
+    12ms duration=3ms intensity=0.7
+    100ms duration=40ms intensity=0.95
+
+keyframes fast_pair
+  haptic
+    2ms duration=1ms intensity=0.5
+    9ms duration=1ms intensity=0.9
+    20ms duration=1ms intensity=0.4
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action root_buzz
+    haptic "medium" intensity=0.7
+  action plain_noop
+    nav = nav
+  view
+    for e in stack(nav) key=e.id
+      Home(on_prop_buzz=root_buzz, on_plain=plain_noop)
+
+component ChildCard
+  props
+    on_press: action
+  view
+    button id="prop_btn" width=120 height=44 press=on_press
+      text "Prop Buzz"
+
+component Home
+  props
+    on_prop_buzz: action
+    on_plain: action
+  action direct_buzz
+    haptic "success" intensity=0.9
+  animator
+    layer scaled
+      entry
+        to run
+      state run animation="fast_pair" speed=2
+  view
+    column width="100%" height="100%"
+      box id="hero" width=100 height=40 animation="mount_and_double"
+        text "Hero"
+      button id="direct_btn" width=120 height=44 press=direct_buzz
+        text "Direct Buzz"
+      ChildCard(on_press=on_prop_buzz)
+      button id="plain_btn" width=120 height=44 press=on_plain
+        text "Plain"
+"#,
+    )
+    .expect("write timing main.pr");
+    let dir2_str = dir2.to_string_lossy().into_owned();
+
+    // 2a. Timestamp-only evaluation captures 0ms mount pulse, speed=2 fractional pulses (1.0ms, 4.5ms),
+    //     two 3ms pulses (5.0ms, 12.0ms) inside one 1/60s substep, AND natural-completion terminal 100ms pulse
+    //     with ZERO Stop emitted on natural completion!
+    let mut out2a = Vec::new();
+    let code2a = run(
+        &os(&["ask", &dir2_str, "--eval", r#"{"read":"haptics","at":[0,0.016,0.12]}"#, "--json"]),
+        &mut out2a,
+    );
+    assert_eq!(code2a, CLEAN, "timing eval failed: {}", String::from_utf8_lossy(&out2a));
+    let json2a: serde_json::Value = serde_json::from_slice(&out2a).expect("valid json2a");
+    let h2a = json2a["haptics"].as_array().expect("haptics array");
+    let pulses: Vec<(f64, u64)> = h2a
+        .iter()
+        .filter(|e| e["kind"].as_str() == Some("pulse"))
+        .map(|e| {
+            (
+                e["timeMs"].as_f64().unwrap_or(-1.0),
+                e["durationMs"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect();
+    let has_pulse = |want_t: f64, want_dur: u64| -> bool {
+        pulses
+            .iter()
+            .any(|(t, d)| (*t - want_t).abs() < 0.05 && *d == want_dur)
+    };
+    assert!(has_pulse(0.0, 4), "missing 0ms mount pulse: {pulses:?}");
+    assert!(has_pulse(1.0, 1), "missing speed=2 1.0ms fractional pulse: {pulses:?}");
+    assert!(has_pulse(4.5, 1), "missing speed=2 4.5ms fractional pulse: {pulses:?}");
+    assert!(has_pulse(5.0, 3), "missing 5ms 3ms-pulse in 1/60s substep: {pulses:?}");
+    assert!(has_pulse(12.0, 3), "missing 12ms 3ms-pulse in 1/60s substep: {pulses:?}");
+    assert!(
+        has_pulse(100.0, 40),
+        "natural completion of build_command_time_motion must preserve terminal 100% pulse: {pulses:?}"
+    );
+    assert!(
+        !h2a.iter().any(|e| e["kind"].as_str() == Some("stop")),
+        "natural completion of one-shot must not emit stop: {h2a:?}"
+    );
+
+    // 2b. `pointerDown` emits `prepare` on BOTH direct `press=direct_buzz` AND action-prop `press=on_press`,
+    //     does NOT emit `prepare` on `plain_btn`, and `tap` emits action `preset` haptics.
+    let prep_query = r#"{"read":"haptics","steps":[{"pointerDown":[10,10],"target":"direct_btn"},{"tap":"direct_btn"},{"pointerDown":[10,10],"target":"prop_btn"},{"tap":"prop_btn"},{"pointerDown":[10,10],"target":"plain_btn"}]}"#;
+    let mut out2b = Vec::new();
+    let code2b = run(
+        &os(&["ask", &dir2_str, "--eval", prep_query, "--json"]),
+        &mut out2b,
+    );
+    assert_eq!(code2b, CLEAN, "prepare eval failed: {}", String::from_utf8_lossy(&out2b));
+    let json2b: serde_json::Value = serde_json::from_slice(&out2b).expect("valid json2b");
+    let sr2b = json2b["stepResults"].as_array().expect("stepResults");
+    assert!(
+        sr2b[0]["haptics"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["kind"].as_str() == Some("prepare"))),
+        "direct press= haptic button must emit Prepare on pointerDown: {}",
+        sr2b[0]
+    );
+    assert!(
+        sr2b[1]["haptics"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["kind"].as_str() == Some("preset") && e["preset"].as_str() == Some("success"))),
+        "direct button tap must emit action preset haptic: {}",
+        sr2b[1]
+    );
+    assert!(
+        sr2b[2]["haptics"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["kind"].as_str() == Some("prepare"))),
+        "action-prop press= haptic button must emit Prepare on pointerDown: {}",
+        sr2b[2]
+    );
+    assert!(
+        sr2b[3]["haptics"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["kind"].as_str() == Some("preset") && e["preset"].as_str() == Some("medium"))),
+        "action-prop button tap must emit root action preset haptic: {}",
+        sr2b[3]
+    );
+    assert!(
+        sr2b[4]["haptics"]
+            .as_array()
+            .is_some_and(|arr| !arr.iter().any(|e| e["kind"].as_str() == Some("prepare"))),
+        "non-haptic button must not emit Prepare on pointerDown: {}",
+        sr2b[4]
+    );
+    let _ = fs::remove_dir_all(&dir2);
+
+    // 3. Authored `exit-time=50%` interruption cancels mid-play haptic (`stop`),
+    //    AND hiding the explicit player owner node cancels/suppresses both haptic-only
+    //    and multi-descendant headed blocks!
+    let dir3 = make_temp("ask-eval-haptics-interrupt-and-visibility");
+    fs::write(
+        dir3.join("main.pr"),
+        r#"keyframes long_rumble
+  haptic
+    0ms duration=150ms intensity=0.9
+    200ms duration=50ms intensity=0.8
+
+keyframes quiet_rest
+  "hide_btn"
+    0ms opacity=1
+    100ms opacity=1
+
+keyframes headed_block
+  "a"
+    0ms opacity=0.5
+    200ms opacity=1
+  "b"
+    0ms opacity=0.8
+    200ms opacity=1
+  haptic
+    0ms duration=120ms intensity=0.7
+    150ms duration=40ms intensity=0.8
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  state show_player = true
+  action hide
+    show_player = false
+  animator
+    layer main
+      entry
+        to rumble
+      state rumble animation="long_rumble"
+        to quiet exit-time=50%
+      state quiet animation="quiet_rest"
+  view
+    column width="100%" height="100%"
+      button id="hide_btn" width=120 height=44 press=hide
+        text "Hide"
+      keep if show_player
+        column id="headed_owner" animation="headed_block infinite"
+          box id="a" width=40 height=20
+            text "A"
+          box id="b" width=40 height=20
+            text "B"
+"#,
+    )
+    .expect("write interrupt main.pr");
+    let dir3_str = dir3.to_string_lossy().into_owned();
+    let q3 = r#"{"read":"haptics","steps":[{"wait":0.05},{"tap":"hide_btn"},{"wait":0.16}]}"#;
+    let mut out3 = Vec::new();
+    let code3 = run(&os(&["ask", &dir3_str, "--eval", q3, "--json"]), &mut out3);
+    assert_eq!(code3, CLEAN, "interrupt/visibility eval failed: {}", String::from_utf8_lossy(&out3));
+    let json3: serde_json::Value = serde_json::from_slice(&out3).expect("valid json3");
+    let sr3 = json3["stepResults"].as_array().expect("stepResults");
+    let all3 = json3["haptics"].as_array().expect("haptics array");
+    let stop_count = all3
+        .iter()
+        .filter(|e| e["kind"].as_str() == Some("stop"))
+        .count();
+    assert!(
+        stop_count >= 2,
+        "expected >= 2 stops (headed_owner unmount + animator exit-time=50% interruption), got {stop_count}: {all3:?}"
+    );
+    assert!(
+        !sr3[2]["haptics"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["kind"].as_str() == Some("pulse"))),
+        "interrupted animator and hidden headed_owner must not fire later pulses: {}",
+        sr3[2]
+    );
+    let _ = fs::remove_dir_all(&dir3);
+
+    // 4. `nux explain` covers `haptic` word and all 11 `haptic.*` refusal kinds.
+    for topic in [
+        "haptic",
+        "haptic.preset",
+        "haptic.intensity",
+        "haptic.in_steps",
+        "haptic.heading_twice",
+        "haptic.heading_attr",
+        "haptic.empty",
+        "haptic.duration",
+        "haptic.attr",
+        "haptic.order",
+        "haptic.overlap",
+        "haptic.unsupported_mode",
+    ] {
+        let mut exp_out = Vec::new();
+        let exp_code = run(&os(&["explain", topic, "--json"]), &mut exp_out);
+        assert_eq!(
+            exp_code, CLEAN,
+            "`nux explain {topic}` failed: {}",
+            String::from_utf8_lossy(&exp_out)
+        );
+    }
+}

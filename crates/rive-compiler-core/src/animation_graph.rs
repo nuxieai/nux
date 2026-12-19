@@ -40,6 +40,10 @@ const TYPE_BLEND_ANIMATION_DIRECT: u16 = 77;
 const TYPE_KEYFRAME_BOOL: u16 = 84;
 const TYPE_KEYFRAME_STRING: u16 = 142;
 const TYPE_KEYFRAME_CALLBACK: u16 = 171;
+/// Nuxie's `KeyFrameHaptic` (`defs/nuxie/keyframe_haptic.json`).
+const TYPE_KEYFRAME_HAPTIC: u16 = 60010;
+const PROP_KEYFRAME_HAPTIC_DURATION_MS: u16 = 60055;
+const PROP_KEYFRAME_HAPTIC_INTENSITY: u16 = 60056;
 const TYPE_STATE_MACHINE_LISTENER_SINGLE: u16 = 114;
 const TYPE_LISTENER_TRIGGER_CHANGE: u16 = 115;
 const TYPE_LISTENER_BOOL_CHANGE: u16 = 117;
@@ -405,6 +409,11 @@ pub enum KeyedPropertyValueType {
     /// an `Event`'s `trigger` keyed fires the event. Its value is not read,
     /// and it eases along nothing.
     Callback,
+    /// A haptic pulse key (`KeyFrameHaptic`, type `60010`) carrying two
+    /// properties (`durationMs` `60055` and `intensity` `60056`) encoded in
+    /// `KeyFrame.value` as `{"durationMs": <u32>, "intensity": <f32>}`.
+    /// Extends `KeyFrame` (not `InterpolatingKeyFrame`) and eases along nothing.
+    Haptic,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,6 +432,22 @@ pub struct KeyFrame {
     pub value_type: KeyedPropertyValueType,
     pub value: Value,
     pub interpolation: Option<KeyFrameInterpolation>,
+}
+
+impl KeyFrame {
+    /// Construct a `KeyFrameHaptic` entry without requiring callers to depend on `serde_json`.
+    pub fn haptic(id: String, frame: f32, duration_ms: u32, intensity: f32) -> Self {
+        Self {
+            id,
+            frame,
+            value_type: KeyedPropertyValueType::Haptic,
+            value: serde_json::json!({
+                "durationMs": duration_ms,
+                "intensity": intensity,
+            }),
+            interpolation: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2127,10 +2152,12 @@ pub(crate) fn build_animation_graph_runtime_objects_with_seed_ids(
                         target_key: property_key.clone(),
                         reason: DependencyReason::ImportContext,
                     }];
-                    // A callback key is a frame alone: it holds no value
-                    // and eases along nothing.
+                    // Callback and haptic keys extend `KeyFrame` directly and ease along nothing.
                     let mut frame_properties = vec![runtime_uint(PROP_KEYFRAME_FRAME, frame_number)];
-                    if property.value_type != KeyedPropertyValueType::Callback {
+                    if !matches!(
+                        property.value_type,
+                        KeyedPropertyValueType::Callback | KeyedPropertyValueType::Haptic
+                    ) {
                         frame_properties.push(runtime_uint(
                             PROP_KEYFRAME_INTERPOLATION_TYPE,
                             publish_interpolation_type(frame.interpolation.as_ref()),
@@ -2247,7 +2274,7 @@ pub(crate) fn build_animation_graph_runtime_objects_with_seed_ids(
                         });
                     }
 
-                    let (frame_type_key, value_property) =
+                    let (frame_type_key, value_properties) =
                         publish_key_frame_value_property(property.value_type.clone(), &frame.value).ok_or_else(
                             || {
                                 AnimationGraphValidationError::new(
@@ -2258,7 +2285,7 @@ pub(crate) fn build_animation_graph_runtime_objects_with_seed_ids(
                                 )
                             },
                         )?;
-                    frame_properties.extend(value_property);
+                    frame_properties.extend(value_properties);
                     let frame_key = format!("{property_key}/keyFrame/{}", frame.id);
                     reserve_generated_object_id(
                         &mut object_ids_by_object_key,
@@ -2898,9 +2925,24 @@ fn publish_interpolation_type(interpolation: Option<&KeyFrameInterpolation>) -> 
 fn publish_key_frame_value_property(
     value_type: KeyedPropertyValueType,
     value: &Value,
-) -> Option<(u16, Option<RuntimeGraphPropertySpec>)> {
+) -> Option<(u16, Vec<RuntimeGraphPropertySpec>)> {
     if value_type == KeyedPropertyValueType::Callback {
-        return Some((TYPE_KEYFRAME_CALLBACK, None));
+        return Some((TYPE_KEYFRAME_CALLBACK, Vec::new()));
+    }
+    if value_type == KeyedPropertyValueType::Haptic {
+        let obj = value.as_object()?;
+        let duration_ms = u32::try_from(obj.get("durationMs")?.as_u64()?).ok()?;
+        let intensity = obj.get("intensity")?.as_f64()?;
+        if duration_ms == 0 || !intensity.is_finite() || !(0.0..=1.0).contains(&intensity) {
+            return None;
+        }
+        return Some((
+            TYPE_KEYFRAME_HAPTIC,
+            vec![
+                runtime_uint(PROP_KEYFRAME_HAPTIC_DURATION_MS, duration_ms),
+                runtime_double(PROP_KEYFRAME_HAPTIC_INTENSITY, intensity as f32),
+            ],
+        ));
     }
     let (type_key, property) = match value_type {
         KeyedPropertyValueType::Number => Some((
@@ -2933,9 +2975,9 @@ fn publish_key_frame_value_property(
             TYPE_KEYFRAME_STRING,
             runtime_string(PROP_KEYFRAME_STRING_VALUE, value.as_str()?.to_string()),
         )),
-        KeyedPropertyValueType::Callback => None,
+        KeyedPropertyValueType::Callback | KeyedPropertyValueType::Haptic => None,
     }?;
-    Some((type_key, Some(property)))
+    Some((type_key, vec![property]))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5492,7 +5534,9 @@ fn validate_linear_animation(
         for (property_index, property) in object.keyed_properties.iter().enumerate() {
             let property_path = format!("{object_path}.keyedProperties[{property_index}]");
             insert_id(&property.id, format!("{property_path}.id"), ids)?;
-            if !is_known_property_key(property.property_key) {
+            if !(property.value_type == KeyedPropertyValueType::Haptic && property.property_key == 0)
+                && !is_known_property_key(property.property_key)
+            {
                 return Err(AnimationGraphValidationError::new(
                     "animation.keyed_property.invalid_property_key",
                     format!("{property_path}.propertyKey"),
@@ -5522,9 +5566,11 @@ fn validate_linear_animation(
                         return Err(AnimationGraphValidationError::new("animation.keyframe.invalid_interpolation",format!("{frame_path}.interpolation")));
                     }
                 }
-                // A callback key eases along nothing.
-                if property.value_type == KeyedPropertyValueType::Callback
-                    && !matches!(frame.interpolation, None | Some(KeyFrameInterpolation::Hold))
+                // Callback and haptic keys ease along nothing.
+                if matches!(
+                    property.value_type,
+                    KeyedPropertyValueType::Callback | KeyedPropertyValueType::Haptic
+                ) && !matches!(frame.interpolation, None | Some(KeyFrameInterpolation::Hold))
                 {
                     return Err(AnimationGraphValidationError::new("animation.keyframe.invalid_interpolation", format!("{frame_path}.interpolation")));
                 }

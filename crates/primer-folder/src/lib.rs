@@ -962,6 +962,10 @@ pub struct Built {
     pub entry_events: Vec<(String, Vec<String>)>,
     /// Hosted web entry event name (`event web <name>`), if declared.
     pub web_entry_event: Option<String>,
+    /// Whether this Experience uses any Phase 1 haptic feature (`haptic`
+    /// action statements, `keyframes` `haptic` tracks, `hapticPrepare`, or
+    /// `device.supportsHaptics`), requiring PRMP v34 and native/web haptic support.
+    pub has_haptics: bool,
     /// What the compiler warns about, which fails nothing.
     pub warnings: Warnings,
     /// The root's tests ([`test`]).
@@ -1355,6 +1359,7 @@ fn finish_compile(
         })
         .unwrap_or_default();
     let web_entry_event = host.plan.tables().web_entry_event().map(str::to_owned);
+    let has_haptics = host.plan.tables().uses_haptics() || primer_compile::checked_uses_haptics(&program);
     Compiled::Built(Built {
         plan,
         server,
@@ -1364,6 +1369,7 @@ fn finish_compile(
         builtin_client_resources,
         entry_events,
         web_entry_event,
+        has_haptics,
         warnings: host.warnings,
         tests: host.tests,
         names: host.names,

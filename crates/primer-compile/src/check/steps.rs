@@ -314,6 +314,11 @@ impl<'a> Checker<'a> {
                 self.steps_reach(cx, trigger.span, &format!("`{}`, an animator trigger,", trigger.text));
                 Some((None, None))
             }
+            syn::Step::Haptic { span, .. } => {
+                let message = "a `haptic` runs on the person's device and cannot appear inside a server send's steps".to_string();
+                self.refuse(cx.file(), *span, ids::HAPTIC_IN_STEPS, message, ids::HAPTIC_IN_STEPS.remedy());
+                Some((None, None))
+            }
             syn::Step::Let { span, name, is, value, .. } => {
                 let (callee, arguments) = called(value)?;
                 let found = self.find(cx, callee, Space::Value);
@@ -746,7 +751,8 @@ impl<'a> Checker<'a> {
                     | Step::Action { span, .. }
                     | Step::Prop { span, .. }
                     | Step::Refresh { span, .. }
-                    | Step::Fire { span, .. } => {
+                    | Step::Fire { span, .. }
+                    | Step::Haptic { span, .. } => {
                         bad.push((
                             *span,
                             format!(

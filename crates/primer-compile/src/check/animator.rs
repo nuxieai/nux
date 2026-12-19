@@ -407,7 +407,7 @@ impl<'a> Checker<'a> {
     fn animator_animation(&mut self, file: usize, attribute: &'a syn::Attribute, layer: usize, place: usize) -> Option<crate::checked::Animation> {
         let mut played = self.animation(file, attribute, words::STATE, None, false, None)?;
         let block = self.keyframes.get(played.keyframes).and_then(|info| info.checked.as_ref())?;
-        if block.headings.is_empty() {
+        if block.headings.is_empty() && !(block.frames.is_empty() && block.has_haptics()) {
             let block = block.name.text.clone();
             let message = format!("`{block}` has no headings, and a state moves the elements of the view its block names: each under its quoted `id`");
             self.meter.charge(message.len());

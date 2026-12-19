@@ -1388,6 +1388,15 @@ pub(super) struct Emit<'p> {
     /// ([`unplayed_frame_values`]) rather than the blocks a shipped
     /// component plays.
     unplayed_frames: bool,
+    /// ShapeId of `nux/app`'s `Device` shape when imported.
+    pub(super) device_shape: Option<ShapeId>,
+    /// Whether this program reads `device.supportsHaptics` (or constructs/exposes
+    /// `Device` outside `nux/app::device`), requiring the 4-field `Device` shape.
+    pub(super) uses_device_supports_haptics: bool,
+    /// Per-component transitive flag: whether each action executes `Step::Haptic`.
+    haptic_actions: Vec<Vec<bool>>,
+    /// Per-component transitive flag: whether each action prop can reach `Step::Haptic`.
+    haptic_props: Vec<Vec<bool>>,
 }
 
 /// Synthetic prop positions added at the end of a component's plan props when
@@ -1970,6 +1979,8 @@ impl<'p> Emit<'p> {
         meter.charge(header.app.len().saturating_add(header.experience.len()));
         let root_file = program.components.get(program.root.0).map_or(FileId(0), |root| root.file);
         let start = Span::new(Pos::new(1, 1), Pos::new(1, 1));
+        let (device_shape, uses_device_supports_haptics) = device_supports_haptics_analysis(program, meter);
+        let (haptic_actions, haptic_props) = haptic_prepare_analysis(program, meter);
         Self {
             program,
             unlowered: program,
@@ -2034,7 +2045,39 @@ impl<'p> Emit<'p> {
             view_taps: HashMap::new(),
             viewed: Vec::new(),
             mapped: Vec::new(),
+            device_shape,
+            uses_device_supports_haptics,
+            haptic_actions,
+            haptic_props,
         }
+    }
+
+    /// Fields to emit for `shape`: omits trailing `supportsHaptics` from `nux/app`'s
+    /// `Device` shape when the program never reads `device.supportsHaptics`, keeping
+    /// non-haptic Experiences Stage-A v33 encodable.
+    pub(super) fn shape_fields_for<'f>(&self, shape: ShapeId, fields: &'f [FieldDecl]) -> &'f [FieldDecl] {
+        if self.device_shape == Some(shape) && !self.uses_device_supports_haptics && fields.len() > 3 {
+            fields.get(..3).unwrap_or(fields)
+        } else {
+            fields
+        }
+    }
+
+    /// Whether any `press=` or `change=` handler on `element` in `decl`
+    /// transitively executes `Step::Haptic` (driving `LayoutCssStyle.hapticPrepare`).
+    pub(super) fn element_haptic_prepare(&self, decl: &ComponentDecl, element: &ElementDecl) -> bool {
+        let Some(comp_idx) = self.meter.each(&self.program.components).position(|c| core::ptr::eq(c, decl)) else {
+            return false;
+        };
+        let check_press = |press: &Press| match press {
+            Press::Action { action, .. } => self.haptic_actions.get(comp_idx).and_then(|a| a.get(*action)).copied().unwrap_or(false),
+            Press::Prop { prop, .. } => self.haptic_props.get(comp_idx).and_then(|p| p.get(*prop)).copied().unwrap_or(false),
+        };
+        element.press.as_ref().is_some_and(check_press)
+            || element.toggle.as_ref().and_then(|t| t.change.as_ref()).is_some_and(check_press)
+            || element.slider.as_ref().and_then(|s| s.change.as_ref()).is_some_and(check_press)
+            || element.select.as_ref().and_then(|s| s.change.as_ref()).is_some_and(check_press)
+            || element.input.as_ref().and_then(|i| i.change.as_ref()).is_some_and(check_press)
     }
 
     /// Whether `checked` carries screen-level `move` flight keys.
@@ -2627,7 +2670,8 @@ impl<'p> Emit<'p> {
                 | Step::Action { .. }
                 | Step::Prop { .. }
                 | Step::Refresh { .. }
-                | Step::Fire { .. } => {}
+                | Step::Fire { .. }
+                | Step::Haptic { .. } => {}
             }
         }
     }
@@ -4603,7 +4647,9 @@ fn covered_tests(tests: &[TestDecl]) {
                 | TestDoes::ExpectSent { send: _, fields: _ } // the send's row, made by a line of the program (`test::sent_row`), constants
                 | TestDoes::ExpectNotSent(_)
                 | TestDoes::ExpectCalled { ext: _, fields: _ } // the extern's row, made by a line of the program (`test::called_row`), constants or a host's row
-                | TestDoes::ExpectNotCalled(_) => {}
+                | TestDoes::ExpectNotCalled(_)
+                | TestDoes::ExpectHaptic { preset: _, intensity: _ }
+                | TestDoes::ExpectNotHaptic(_) => {}
             }
         }
     }
@@ -4805,6 +4851,997 @@ fn covered_element(element: &ElementDecl) {
         let (Content::Fixed(_) | Content::Bound(_)) = max;
     }
     covered_view(children);
+}
+
+/// Whether a checked program uses any Phase 1 haptic feature: an imperative
+/// `haptic` action statement, a `keyframes` `haptic` track, or a read of
+/// `device.supportsHaptics`.
+pub fn checked_uses_haptics(program: &Checked) -> bool {
+    let meter = Meter::new(meter::budget(program.bytes));
+    if meter.each(&program.keyframes).any(crate::checked::KeyframesDecl::has_haptics) {
+        return true;
+    }
+    if device_supports_haptics_analysis(program, &meter).1 {
+        return true;
+    }
+    for component in meter.each(&program.components) {
+        for action in meter.each(&component.actions) {
+            if steps_contain_haptic(&action.steps, &meter) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn steps_contain_haptic(steps: &[Step], meter: &Meter) -> bool {
+    let mut stack: Vec<&[Step]> = vec![steps];
+    while let Some(slice) = stack.pop() {
+        meter.charge(1);
+        for step in meter.each(slice) {
+            match step {
+                Step::Haptic { .. } => return true,
+                Step::If { then, otherwise, .. } => {
+                    stack.push(then);
+                    if let Some(otherwise) = otherwise {
+                        stack.push(otherwise);
+                    }
+                }
+                Step::Match { cases, .. } => {
+                    for case in meter.each(cases) {
+                        stack.push(&case.steps);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn ty_mentions_shape(ty: &Ty, target: ShapeId, meter: &Meter) -> bool {
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        meter.charge(1);
+        match cur {
+            Ty::Shape(shape) if *shape == target => return true,
+            Ty::List(inner) | Ty::Optional(inner) => stack.push(inner),
+            Ty::Map { value, .. } => stack.push(value),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_uses_device_supports_haptics(root: &Expr, device_shape: ShapeId, meter: &Meter) -> bool {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        meter.charge(1);
+        match &expr.kind {
+            crate::checked::ExprKind::Field { field: crate::checked::Field::Shape { shape, index }, .. }
+                if *shape == device_shape && *index == 3 =>
+            {
+                return true;
+            }
+            crate::checked::ExprKind::Call(crate::checked::Call::Shape { shape, .. }) if *shape == device_shape => {
+                return true;
+            }
+            _ => {}
+        }
+        expr.each_part(&mut |part| stack.push(part));
+    }
+    false
+}
+
+fn steps_use_device_supports_haptics(steps: &[Step], device_shape: ShapeId, meter: &Meter) -> bool {
+    let mut stack: Vec<&[Step]> = vec![steps];
+    while let Some(slice) = stack.pop() {
+        meter.charge(1);
+        for step in meter.each(slice) {
+            match step {
+                Step::Assign { value, .. } | Step::Let { value, .. } => {
+                    if expr_uses_device_supports_haptics(value, device_shape, meter) {
+                        return true;
+                    }
+                }
+                Step::If { condition, then, otherwise, .. } => {
+                    if expr_uses_device_supports_haptics(condition, device_shape, meter) {
+                        return true;
+                    }
+                    stack.push(then);
+                    if let Some(otherwise) = otherwise {
+                        stack.push(otherwise);
+                    }
+                }
+                Step::Match { subject, cases, .. } => {
+                    if expr_uses_device_supports_haptics(subject, device_shape, meter) {
+                        return true;
+                    }
+                    for case in meter.each(cases) {
+                        stack.push(&case.steps);
+                    }
+                }
+                Step::SendInto { arguments, .. } | Step::Send { arguments, .. } => {
+                    for arg in meter.each(arguments) {
+                        if expr_uses_device_supports_haptics(&arg.value, device_shape, meter) {
+                            return true;
+                        }
+                    }
+                }
+                Step::Action { arguments, .. } | Step::Prop { arguments, .. } => {
+                    for arg in meter.each(arguments) {
+                        if expr_uses_device_supports_haptics(arg, device_shape, meter) {
+                            return true;
+                        }
+                    }
+                }
+                Step::Haptic { preset, intensity, .. } => {
+                    if expr_uses_device_supports_haptics(preset, device_shape, meter)
+                        || intensity.as_ref().is_some_and(|e| expr_uses_device_supports_haptics(e, device_shape, meter))
+                    {
+                        return true;
+                    }
+                }
+                Step::Request { .. } | Step::Clear { .. } | Step::Refresh { .. } | Step::Fire { .. } => {}
+            }
+        }
+    }
+    false
+}
+
+fn shown_uses_device_supports_haptics(shown: &Shown, device_shape: ShapeId, meter: &Meter) -> bool {
+    let mut stack = vec![shown];
+    while let Some(cur) = stack.pop() {
+        meter.charge(1);
+        match cur {
+            Shown::Bound(expr) | Shown::Fixed(expr) => {
+                if expr_uses_device_supports_haptics(expr, device_shape, meter) {
+                    return true;
+                }
+            }
+            Shown::Chosen { condition, then, otherwise } => {
+                if expr_uses_device_supports_haptics(condition, device_shape, meter) {
+                    return true;
+                }
+                stack.push(then);
+                stack.push(otherwise);
+            }
+            Shown::Apart(items) => {
+                for item in meter.each(items) {
+                    stack.push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn content_uses_device_supports_haptics(content: &Content, device_shape: ShapeId, meter: &Meter) -> bool {
+    expr_uses_device_supports_haptics(content.expr(), device_shape, meter)
+}
+
+fn press_uses_device_supports_haptics(press: &Press, device_shape: ShapeId, meter: &Meter) -> bool {
+    let args = match press {
+        Press::Action { arguments, .. } | Press::Prop { arguments, .. } => arguments,
+    };
+    meter.each(args).any(|arg| expr_uses_device_supports_haptics(arg, device_shape, meter))
+}
+
+fn fills_use_device_supports_haptics(fills: &[Fill], device_shape: ShapeId, meter: &Meter) -> bool {
+    for fill in meter.each(fills) {
+        match fill {
+            Fill::Value(expr) => {
+                if expr_uses_device_supports_haptics(expr, device_shape, meter) {
+                    return true;
+                }
+            }
+            Fill::Action { leading, .. } | Fill::Prop { leading, .. } => {
+                if meter.each(leading).any(|arg| expr_uses_device_supports_haptics(arg, device_shape, meter)) {
+                    return true;
+                }
+            }
+            Fill::Request { .. } => {}
+        }
+    }
+    false
+}
+
+fn attr_uses_device_supports_haptics(attr: &crate::checked::AttributeDecl, device_shape: ShapeId, meter: &Meter) -> bool {
+    let crate::checked::AttributeDecl { span: _, name: _, value, from: _, disabled, lines: _ } = attr;
+    shown_uses_device_supports_haptics(value, device_shape, meter)
+        || disabled.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+}
+
+fn shader_inputs_use_device_supports_haptics(inputs: &[crate::checked::ShaderInput], device_shape: ShapeId, meter: &Meter) -> bool {
+    for input in meter.each(inputs) {
+        if let crate::checked::ShaderInputValue::Value(shown) = &input.value
+            && shown_uses_device_supports_haptics(shown, device_shape, meter)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn use_uses_device_supports_haptics<'a>(
+    used: &'a crate::checked::UseDecl,
+    device_shape: ShapeId,
+    meter: &Meter,
+    node_stack: &mut Vec<&'a ViewNode>,
+) -> bool {
+    let crate::checked::UseDecl {
+        span: _,
+        name: _,
+        component: _,
+        id: _,
+        shared_element,
+        fills,
+        attributes,
+        scheme: _,
+        server: _,
+        children,
+        slot_fill,
+        slot_target: _,
+        placement_carrier: _,
+    } = used;
+    if fills_use_device_supports_haptics(fills, device_shape, meter)
+        || shared_element.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+        || slot_fill.as_ref().is_some_and(|(_, fills)| fills_use_device_supports_haptics(fills, device_shape, meter))
+    {
+        return true;
+    }
+    for attr in meter.each(attributes) {
+        if attr_uses_device_supports_haptics(attr, device_shape, meter) {
+            return true;
+        }
+    }
+    for child in meter.each(children) {
+        node_stack.push(child);
+    }
+    false
+}
+
+fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, meter: &Meter) -> bool {
+    let mut node_stack: Vec<&ViewNode> = Vec::new();
+    let mut elem_stack: Vec<&crate::checked::ElementDecl> = Vec::new();
+    for node in meter.each(nodes) {
+        node_stack.push(node);
+    }
+    loop {
+        meter.charge(1);
+        if let Some(el) = elem_stack.pop() {
+            let crate::checked::ElementDecl {
+                span: _,
+                tag: _,
+                id: _,
+                shared_element,
+                content,
+                attributes,
+                class: _,
+                disabled,
+                press,
+                swiperight,
+                swipeleft,
+                swipeup,
+                swipedown,
+                scroll_axis: _,
+                input,
+                toggle,
+                slider,
+                select,
+                option,
+                progress,
+                appearance: _,
+                scheme: _,
+                picture: _,
+                picture_placeholder: _,
+                picture_choices,
+                runtime_picture,
+                video,
+                canvas,
+                shader,
+                shader_effects,
+                shader_paint,
+                model3d,
+                scene3d,
+                symbol: _,
+                svg,
+                part,
+                face,
+                face_from,
+                animation: _,
+                enter_animation: _,
+                exit_animation: _,
+                animationend,
+                animationcue,
+                transitionend,
+                scroll_timeline: _,
+                drag_timeline: _,
+                roles: _,
+                run: _,
+                joins: _,
+                exit_joins: _,
+                children,
+                tags: _,
+                app,
+            } = el;
+            if content.as_ref().is_some_and(|c| content_uses_device_supports_haptics(c, device_shape, meter))
+                || disabled.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                || shared_element.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                || press.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                || swiperight.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                || swipeleft.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                || swipeup.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                || swipedown.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                || animationend.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                || animationcue.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                || transitionend.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                || picture_choices.as_ref().is_some_and(|p| expr_uses_device_supports_haptics(&p.expr, device_shape, meter))
+                || runtime_picture.as_ref().is_some_and(|p| expr_uses_device_supports_haptics(&p.expr, device_shape, meter))
+            {
+                return true;
+            }
+            for attr in meter.each(attributes) {
+                if attr_uses_device_supports_haptics(attr, device_shape, meter) {
+                    return true;
+                }
+            }
+            if let crate::checked::FaceDecl::Running { slant: Some(slant), .. } = face
+                && attr_uses_device_supports_haptics(slant, device_shape, meter)
+            {
+                return true;
+            }
+            for attr in meter.each(face_from) {
+                if attr_uses_device_supports_haptics(attr, device_shape, meter) {
+                    return true;
+                }
+            }
+            if let Some(crate::checked::InputDecl { value, change, submit, placeholder, maxlength: _, kind: _, appearance: _ }) = input
+                && (content_uses_device_supports_haptics(value, device_shape, meter)
+                    || placeholder.as_ref().is_some_and(|c| content_uses_device_supports_haptics(c, device_shape, meter))
+                    || change.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                    || submit.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter)))
+            {
+                return true;
+            }
+            if let Some(crate::checked::ToggleDecl { checked, change, appearance: _ }) = toggle
+                && (content_uses_device_supports_haptics(checked, device_shape, meter)
+                    || change.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter)))
+            {
+                return true;
+            }
+            if let Some(crate::checked::SliderDecl { value, min, max, step, change, appearance: _ }) = slider
+                && (content_uses_device_supports_haptics(value, device_shape, meter)
+                    || content_uses_device_supports_haptics(min, device_shape, meter)
+                    || content_uses_device_supports_haptics(max, device_shape, meter)
+                    || step.as_ref().is_some_and(|c| content_uses_device_supports_haptics(c, device_shape, meter))
+                    || change.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter)))
+            {
+                return true;
+            }
+            if let Some(crate::checked::SelectDecl { value, placeholder, change, appearance: _ }) = select
+                && (content_uses_device_supports_haptics(value, device_shape, meter)
+                    || placeholder.as_ref().is_some_and(|c| content_uses_device_supports_haptics(c, device_shape, meter))
+                    || change.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter)))
+            {
+                return true;
+            }
+            if let Some(crate::checked::OptionDecl { value, label }) = option
+                && (content_uses_device_supports_haptics(value, device_shape, meter)
+                    || content_uses_device_supports_haptics(label, device_shape, meter))
+            {
+                return true;
+            }
+            if let Some(crate::checked::ProgressDecl { value, max }) = progress
+                && (content_uses_device_supports_haptics(value, device_shape, meter)
+                    || content_uses_device_supports_haptics(max, device_shape, meter))
+            {
+                return true;
+            }
+            if let Some(crate::checked::Video {
+                source,
+                poster,
+                autoplay: _,
+                paused,
+                muted,
+                looping,
+                volume,
+                audio: _,
+                playback_rate,
+                current_time,
+                ended,
+                pause,
+                playing,
+                timeupdate,
+                durationchange,
+                fit: _,
+            }) = video
+            {
+                let source_uses = match source {
+                    crate::checked::VideoSource::Empty | crate::checked::VideoSource::One(_) => false,
+                    crate::checked::VideoSource::Choices(expr, _) | crate::checked::VideoSource::Runtime(expr) => {
+                        expr_uses_device_supports_haptics(expr, device_shape, meter)
+                    }
+                };
+                let poster_uses = poster.as_ref().is_some_and(|p| match p {
+                    crate::checked::VideoPoster::One(_) => false,
+                    crate::checked::VideoPoster::Choices(expr, _) | crate::checked::VideoPoster::Runtime(expr) => {
+                        expr_uses_device_supports_haptics(expr, device_shape, meter)
+                    }
+                });
+                if source_uses
+                    || poster_uses
+                    || paused.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || muted.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || looping.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || volume.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || playback_rate.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || current_time.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || ended.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                    || pause.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                    || playing.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                    || timeupdate.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                    || durationchange.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                {
+                    return true;
+                }
+            }
+            if let Some(crate::checked::Canvas { script: _, shaders: _, inputs, events }) = canvas {
+                for input in meter.each(inputs) {
+                    if let crate::checked::CanvasInputValue::Value(shown) = &input.value
+                        && shown_uses_device_supports_haptics(shown, device_shape, meter)
+                    {
+                        return true;
+                    }
+                }
+                for ev in meter.each(events) {
+                    if ev.action.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter)) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(crate::checked::Shader { path: _, geometry: _, paused, time_scale, feedback: _, depth, resolution_scale, inputs }) = shader
+                && (paused.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || time_scale.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || depth.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || resolution_scale.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || shader_inputs_use_device_supports_haptics(inputs, device_shape, meter))
+            {
+                return true;
+            }
+            for effect in meter.each(shader_effects) {
+                let crate::checked::ShaderEffect {
+                    span: _,
+                    id: _,
+                    path: _,
+                    enabled,
+                    max_sample_offset,
+                    geometry: _,
+                    paused,
+                    time_scale,
+                    resolution_scale,
+                    inputs,
+                } = effect;
+                if enabled.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || max_sample_offset.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || paused.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || time_scale.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || resolution_scale.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || shader_inputs_use_device_supports_haptics(inputs, device_shape, meter)
+                {
+                    return true;
+                }
+            }
+            if let Some(crate::checked::ShaderPaint { span: _, id: _, path: _, uses_stroke_uv: _, opacity, paused, time_scale, inputs }) = shader_paint
+                && (opacity.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || paused.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || time_scale.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || shader_inputs_use_device_supports_haptics(inputs, device_shape, meter))
+            {
+                return true;
+            }
+            if let Some(crate::checked::Model3d {
+                path: _,
+                yaw,
+                pitch,
+                distance,
+                fov,
+                orbit,
+                auto_rotate,
+                environment: _,
+                exposure,
+                tone_mapping: _,
+                clip,
+                clip_time,
+                paused,
+                shadow,
+            }) = model3d
+                && (yaw.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || pitch.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || distance.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || fov.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || orbit.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || auto_rotate.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || exposure.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || clip.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || clip_time.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || paused.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || shadow.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter)))
+            {
+                return true;
+            }
+            if let Some(scene3d) = scene3d {
+                let crate::checked::Scene3d {
+                    script: _,
+                    models: _,
+                    materials: _,
+                    images: _,
+                    audio: _,
+                    paused,
+                    time_scale,
+                    environment,
+                    exposure,
+                    tone_mapping: _,
+                    shadow: _,
+                    resolution_scale,
+                    reduce_motion: _,
+                    inputs,
+                    events,
+                } = scene3d.as_ref();
+                let env_uses = environment.as_ref().is_some_and(|env| match env {
+                    crate::checked::Scene3dEnvironment::Fixed(_) => false,
+                    crate::checked::Scene3dEnvironment::Bound(expr) => expr_uses_device_supports_haptics(expr, device_shape, meter),
+                });
+                if env_uses
+                    || paused.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || time_scale.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || exposure.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                    || resolution_scale.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                {
+                    return true;
+                }
+                for input in meter.each(inputs) {
+                    if let crate::checked::Scene3dInputValue::Value(shown) = &input.value
+                        && shown_uses_device_supports_haptics(shown, device_shape, meter)
+                    {
+                        return true;
+                    }
+                }
+                for ev in meter.each(events) {
+                    if ev.action.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter)) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(app) = app {
+                let crate::checked::AppElementDecl {
+                    host_module_tag: _,
+                    hatch: _,
+                    popover: _,
+                    popover_target: _,
+                    command_for: _,
+                    command: _,
+                    data_attrs,
+                    events,
+                } = app.as_ref();
+                for data_attr in meter.each(data_attrs) {
+                    if shown_uses_device_supports_haptics(&data_attr.value, device_shape, meter) {
+                        return true;
+                    }
+                }
+                for ev in meter.each(events) {
+                    if press_uses_device_supports_haptics(&ev.press, device_shape, meter) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(svg) = svg {
+                for svg_part in meter.each(&svg.parts) {
+                    elem_stack.push(svg_part);
+                }
+            }
+            if let Some(part) = part {
+                for sub_part in meter.each(&part.parts) {
+                    elem_stack.push(sub_part);
+                }
+            }
+            for child in meter.each(children) {
+                node_stack.push(child);
+            }
+            continue;
+        }
+        let Some(node) = node_stack.pop() else {
+            break;
+        };
+        match node {
+            ViewNode::Element(el) => elem_stack.push(el),
+            ViewNode::Use(used) => {
+                if use_uses_device_supports_haptics(used, device_shape, meter, &mut node_stack) {
+                    return true;
+                }
+            }
+            ViewNode::For(loop_node) => {
+                let crate::checked::ForDecl { span: _, name: _, index: _, list, item: _, key, row, body, inline: _ } = loop_node;
+                if expr_uses_device_supports_haptics(list, device_shape, meter)
+                    || expr_uses_device_supports_haptics(key, device_shape, meter)
+                    || use_uses_device_supports_haptics(row, device_shape, meter, &mut node_stack)
+                {
+                    return true;
+                }
+                for child in meter.each(body) {
+                    node_stack.push(child);
+                }
+            }
+            ViewNode::If { condition, then, otherwise, .. } => {
+                if expr_uses_device_supports_haptics(condition, device_shape, meter) {
+                    return true;
+                }
+                node_stack.push(then);
+                if let Some(otherwise) = otherwise {
+                    node_stack.push(otherwise);
+                }
+            }
+            ViewNode::Match { arm, cases, .. } => {
+                if expr_uses_device_supports_haptics(arm, device_shape, meter) {
+                    return true;
+                }
+                for case in meter.each(cases) {
+                    node_stack.push(&case.shows);
+                }
+            }
+            ViewNode::Children { .. } => {}
+        }
+    }
+    false
+}
+
+/// Identifies `nux/app`'s `Device` shape and whether the program reads
+/// `device.supportsHaptics` (or constructs/exposes `Device` outside the
+/// `nux/app` `device` resource).
+fn device_supports_haptics_analysis(program: &Checked, meter: &Meter) -> (Option<ShapeId>, bool) {
+    let mut device_resource_idx = None;
+    let mut device_shape = None;
+    for (idx, resource) in meter.each(program.resources.iter().enumerate()) {
+        if resource.name.text == crate::library::CONNECTION.1
+            && program.files.get(resource.file.0).is_some_and(|f| f.path == crate::library::CONNECTION.0)
+            && let Ty::Shape(shape) = resource.ty
+        {
+            device_resource_idx = Some(idx);
+            device_shape = Some(shape);
+            break;
+        }
+    }
+    let Some(device_shape) = device_shape else {
+        return (None, false);
+    };
+    // If any extern, send, other resource, or another shape's field exposes `Device`,
+    // keep the full 4-field shape so external boundaries always match the declared schema.
+    for (idx, resource) in meter.each(program.resources.iter().enumerate()) {
+        if Some(idx) != device_resource_idx && ty_mentions_shape(&resource.ty, device_shape, meter) {
+            return (Some(device_shape), true);
+        }
+    }
+    for ext in meter.each(&program.externs) {
+        if ext.answer.as_ref().is_some_and(|ty| ty_mentions_shape(ty, device_shape, meter))
+            || meter.each(&ext.parameters).any(|p| ty_mentions_shape(&p.ty, device_shape, meter))
+        {
+            return (Some(device_shape), true);
+        }
+    }
+    for send in meter.each(&program.sends) {
+        if meter.each(&send.parameters).any(|p| ty_mentions_shape(&p.ty, device_shape, meter)) {
+            return (Some(device_shape), true);
+        }
+    }
+    for (idx, shape) in meter.each(program.shapes.iter().enumerate()) {
+        if idx != device_shape.0 && meter.each(&shape.fields).any(|f| ty_mentions_shape(&f.ty, device_shape, meter)) {
+            return (Some(device_shape), true);
+        }
+    }
+    for func in meter.each(&program.functions) {
+        if expr_uses_device_supports_haptics(&func.body, device_shape, meter) {
+            return (Some(device_shape), true);
+        }
+    }
+    for fact in meter.each(&program.facts) {
+        if expr_uses_device_supports_haptics(&fact.value, device_shape, meter) {
+            return (Some(device_shape), true);
+        }
+    }
+    for block in meter.each(&program.keyframes) {
+        for frame in meter.each(&block.frames) {
+            for key in meter.each(&frame.keys) {
+                if let crate::checked::KeyValue::Look(crate::checked::Keyed::Worked(expr)) = &key.value
+                    && expr_uses_device_supports_haptics(expr, device_shape, meter)
+                {
+                    return (Some(device_shape), true);
+                }
+            }
+        }
+        for heading in meter.each(&block.headings) {
+            for frame in meter.each(&heading.frames) {
+                for key in meter.each(&frame.keys) {
+                    if let crate::checked::KeyValue::Look(crate::checked::Keyed::Worked(expr)) = &key.value
+                        && expr_uses_device_supports_haptics(expr, device_shape, meter)
+                    {
+                        return (Some(device_shape), true);
+                    }
+                }
+            }
+        }
+    }
+    for matched in meter.each(&program.matched) {
+        if let Some(expr) = matched
+            && expr_uses_device_supports_haptics(expr, device_shape, meter)
+        {
+            return (Some(device_shape), true);
+        }
+    }
+    for body in meter.each(&program.steps) {
+        if steps_use_device_supports_haptics(&body.steps, device_shape, meter)
+            || body.answer.as_ref().is_some_and(|expr| expr_uses_device_supports_haptics(expr, device_shape, meter))
+        {
+            return (Some(device_shape), true);
+        }
+    }
+    for comp in meter.each(&program.components) {
+        for hearing in meter.each(&comp.hearings) {
+            if meter.each(&hearing.values).any(|v| ty_mentions_shape(&v.ty, device_shape, meter)) {
+                return (Some(device_shape), true);
+            }
+        }
+        for state in meter.each(&comp.states) {
+            if expr_uses_device_supports_haptics(&state.value, device_shape, meter) {
+                return (Some(device_shape), true);
+            }
+        }
+        for derive in meter.each(&comp.derives) {
+            if expr_uses_device_supports_haptics(&derive.value, device_shape, meter) {
+                return (Some(device_shape), true);
+            }
+        }
+        for read in meter.each(&comp.reads) {
+            if read.when.as_ref().is_some_and(|e| expr_uses_device_supports_haptics(e, device_shape, meter))
+                || meter.each(&read.arguments).any(|a| expr_uses_device_supports_haptics(&a.value, device_shape, meter))
+            {
+                return (Some(device_shape), true);
+            }
+        }
+        for action in meter.each(&comp.actions) {
+            if steps_use_device_supports_haptics(&action.steps, device_shape, meter) {
+                return (Some(device_shape), true);
+            }
+        }
+        for task in meter.each(&comp.tasks) {
+            if expr_uses_device_supports_haptics(&task.when, device_shape, meter)
+                || task.key.as_ref().is_some_and(|e| expr_uses_device_supports_haptics(e, device_shape, meter))
+            {
+                return (Some(device_shape), true);
+            }
+        }
+        for host_tag in meter.each(&comp.host_tags) {
+            for attr in meter.each(&host_tag.placement) {
+                if attr_uses_device_supports_haptics(attr, device_shape, meter) {
+                    return (Some(device_shape), true);
+                }
+            }
+        }
+        if let Some(router) = &comp.router {
+            for route in meter.each(&router.routes) {
+                if fills_use_device_supports_haptics(&route.fills, device_shape, meter) {
+                    return (Some(device_shape), true);
+                }
+            }
+        }
+        if let Some(animator) = &comp.animator {
+            for layer in meter.each(&animator.layers) {
+                if let Some(crate::checked::LayerMix::Expr(expr)) = &layer.mix
+                    && expr_uses_device_supports_haptics(expr, device_shape, meter)
+                {
+                    return (Some(device_shape), true);
+                }
+                for mv in meter.each(&layer.entry) {
+                    if mv.when.as_ref().is_some_and(|e| expr_uses_device_supports_haptics(e, device_shape, meter)) {
+                        return (Some(device_shape), true);
+                    }
+                }
+                for mv in meter.each(&layer.any) {
+                    if mv.when.as_ref().is_some_and(|e| expr_uses_device_supports_haptics(e, device_shape, meter)) {
+                        return (Some(device_shape), true);
+                    }
+                }
+                for state in meter.each(&layer.states) {
+                    let crate::checked::AnimatorStateDecl { span: _, name: _, kind, entered, random: _, reset: _, moves } = state;
+                    if entered.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter)) {
+                        return (Some(device_shape), true);
+                    }
+                    for mv in meter.each(moves) {
+                        if mv.when.as_ref().is_some_and(|e| expr_uses_device_supports_haptics(e, device_shape, meter)) {
+                            return (Some(device_shape), true);
+                        }
+                    }
+                    match kind {
+                        crate::checked::AnimatorStateKind::Blend1D { by, .. } => {
+                            if expr_uses_device_supports_haptics(by, device_shape, meter) {
+                                return (Some(device_shape), true);
+                            }
+                        }
+                        crate::checked::AnimatorStateKind::BlendDirect { entries } => {
+                            for entry in meter.each(entries) {
+                                if let crate::checked::MixWeight::Expr(expr) = &entry.weight
+                                    && expr_uses_device_supports_haptics(expr, device_shape, meter)
+                                {
+                                    return (Some(device_shape), true);
+                                }
+                            }
+                        }
+                        crate::checked::AnimatorStateKind::Animation { .. }
+                        | crate::checked::AnimatorStateKind::Empty { .. } => {}
+                    }
+                }
+            }
+        }
+        if view_uses_device_supports_haptics(&comp.view, device_shape, meter) {
+            return (Some(device_shape), true);
+        }
+    }
+    (Some(device_shape), false)
+}
+
+/// Transitive fixed-point over all component actions and action props to
+/// determine which `press=` / `change=` handlers execute `Step::Haptic`
+/// (driving automatic `LayoutCssStyle.hapticPrepare` emission).
+fn haptic_prepare_analysis<'p>(program: &'p Checked, meter: &Meter) -> (Vec<Vec<bool>>, Vec<Vec<bool>>) {
+    let mut actions: Vec<Vec<bool>> = Vec::new();
+    let mut props: Vec<Vec<bool>> = Vec::new();
+    for comp in meter.each(&program.components) {
+        let mut comp_acts = Vec::new();
+        for action in meter.each(&comp.actions) {
+            comp_acts.push(steps_contain_haptic(&action.steps, meter));
+        }
+        actions.push(comp_acts);
+        let mut comp_props = Vec::new();
+        for _ in meter.each(&comp.props) {
+            comp_props.push(false);
+        }
+        props.push(comp_props);
+    }
+    // Collect all call-site fill bindings: `(caller_comp, callee_comp, prop_idx, fill_target)`.
+    let mut prop_edges: Vec<(usize, usize, usize, bool, usize)> = Vec::new();
+    for (caller_idx, comp) in meter.each(program.components.iter().enumerate()) {
+        if let Some(router) = &comp.router {
+            for route in meter.each(&router.routes) {
+                for (prop_idx, fill) in meter.each(route.fills.iter().enumerate()) {
+                    match fill {
+                        Fill::Action { action, .. } => prop_edges.push((caller_idx, route.component.0, prop_idx, true, *action)),
+                        Fill::Prop { prop, .. } => prop_edges.push((caller_idx, route.component.0, prop_idx, false, *prop)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut collect_use_edges = |used: &'p crate::checked::UseDecl, stack: &mut Vec<&'p ViewNode>| {
+            for (prop_idx, fill) in meter.each(used.fills.iter().enumerate()) {
+                match fill {
+                    Fill::Action { action, .. } => prop_edges.push((caller_idx, used.component.0, prop_idx, true, *action)),
+                    Fill::Prop { prop, .. } => prop_edges.push((caller_idx, used.component.0, prop_idx, false, *prop)),
+                    _ => {}
+                }
+            }
+            if let Some((slot_comp, fills)) = &used.slot_fill {
+                for (prop_idx, fill) in meter.each(fills.iter().enumerate()) {
+                    match fill {
+                        Fill::Action { action, .. } => prop_edges.push((caller_idx, slot_comp.0, prop_idx, true, *action)),
+                        Fill::Prop { prop, .. } => prop_edges.push((caller_idx, slot_comp.0, prop_idx, false, *prop)),
+                        _ => {}
+                    }
+                }
+            }
+            for child in meter.each(&used.children) {
+                stack.push(child);
+            }
+        };
+        let mut stack: Vec<&'p ViewNode> = Vec::new();
+        for node in meter.each(&comp.view) {
+            stack.push(node);
+        }
+        while let Some(node) = stack.pop() {
+            meter.charge(1);
+            match node {
+                ViewNode::Element(el) => {
+                    for child in meter.each(&el.children) {
+                        stack.push(child);
+                    }
+                }
+                ViewNode::Use(used) => {
+                    collect_use_edges(used, &mut stack);
+                }
+                ViewNode::For(loop_node) => {
+                    collect_use_edges(&loop_node.row, &mut stack);
+                    for child in meter.each(&loop_node.body) {
+                        stack.push(child);
+                    }
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    stack.push(then);
+                    if let Some(otherwise) = otherwise {
+                        stack.push(otherwise);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in meter.each(cases) {
+                        stack.push(&case.shows);
+                    }
+                }
+                ViewNode::Children { .. } => {}
+            }
+        }
+    }
+    // Fixed-point propagation: bounded by total actions + props (at most one pass per newly set bit).
+    let mut changed = true;
+    while changed {
+        meter.charge(1);
+        changed = false;
+        for (comp_idx, comp) in meter.each(program.components.iter().enumerate()) {
+            for (act_idx, action) in meter.each(comp.actions.iter().enumerate()) {
+                if actions.get(comp_idx).and_then(|a| a.get(act_idx)).copied().unwrap_or(false) {
+                    continue;
+                }
+                let (Some(comp_acts), Some(comp_props)) = (actions.get(comp_idx), props.get(comp_idx)) else {
+                    continue;
+                };
+                if steps_reach_haptic(&action.steps, comp_acts, comp_props, meter) {
+                    if let Some(slot) = actions.get_mut(comp_idx).and_then(|a| a.get_mut(act_idx)) {
+                        *slot = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for &(caller_idx, callee_idx, prop_idx, is_action, target_idx) in meter.each(&prop_edges) {
+            let source_has = if is_action {
+                actions.get(caller_idx).and_then(|a| a.get(target_idx)).copied().unwrap_or(false)
+            } else {
+                props.get(caller_idx).and_then(|p| p.get(target_idx)).copied().unwrap_or(false)
+            };
+            if source_has
+                && let Some(slot) = props.get_mut(callee_idx).and_then(|p| p.get_mut(prop_idx))
+                && !*slot
+            {
+                *slot = true;
+                changed = true;
+            }
+        }
+    }
+    (actions, props)
+}
+
+fn steps_reach_haptic(steps: &[Step], comp_actions: &[bool], comp_props: &[bool], meter: &Meter) -> bool {
+    let mut stack: Vec<&[Step]> = vec![steps];
+    while let Some(slice) = stack.pop() {
+        meter.charge(1);
+        for step in meter.each(slice) {
+            match step {
+                Step::Haptic { .. } => return true,
+                Step::Action { action, .. } if comp_actions.get(*action).copied().unwrap_or(false) => return true,
+                Step::Prop { prop, .. } if comp_props.get(*prop).copied().unwrap_or(false) => return true,
+                Step::If { then, otherwise, .. } => {
+                    stack.push(then);
+                    if let Some(otherwise) = otherwise {
+                        stack.push(otherwise);
+                    }
+                }
+                Step::Match { cases, .. } => {
+                    for case in meter.each(cases) {
+                        stack.push(&case.steps);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

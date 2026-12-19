@@ -26,6 +26,7 @@ use primer_plan::{
 };
 
 use crate::arith;
+use crate::effect::{HapticPreset, MAX_HAPTICS_PER_STEP};
 use crate::router;
 use crate::event::Moment;
 use crate::known::{Known, ResourceKnown, ResourceState};
@@ -493,6 +494,8 @@ pub(crate) struct OwnStores {
     pub call: Option<(u16, Vec<Value>, Measure)>,
     /// The triggers fired, in order: at most `MAX_REQUESTS`.
     pub fires: Vec<(ObjectId, StrId)>,
+    /// Ephemeral client haptics emitted by this component action, capped at `MAX_HAPTICS_PER_STEP`.
+    pub haptics: Vec<(HapticPreset, f32)>,
     /// Whether each own slot has been stored.
     stored: Vec<bool>,
     size: u32,
@@ -522,6 +525,8 @@ impl OwnStores {
 pub(crate) struct HeldStores {
     pub stores: Vec<Held>,
     pub requests: Vec<Request>,
+    /// Ephemeral client haptics emitted by this root action, capped at `MAX_HAPTICS_PER_STEP`.
+    pub haptics: Vec<(HapticPreset, f32)>,
     /// The size of what each request carries, in order.
     pub carried: Vec<u32>,
     /// The size of the held stores and of the reasons the requests carry.
@@ -550,6 +555,7 @@ impl HeldStores {
         Ok(HeldStores {
             stores: Vec::new(),
             requests: Vec::new(),
+            haptics: Vec::new(),
             carried: Vec::new(),
             size: 0,
             action: Some(action),
@@ -1155,6 +1161,44 @@ impl Machine<'_, '_> {
                     return Err(at(TripKind::RequestLimit));
                 }
                 own.fires.push((object, trigger));
+            }
+            Instr::Haptic { has_intensity } => {
+                if nesting > 0 {
+                    return Err(at(TripKind::RequestNotAllowed));
+                }
+                self.budget.spend(1, pc)?;
+                let raw_intensity = if has_intensity {
+                    let value = self.pop_value(pc, floor)?;
+                    let Value::Number(n) = value else {
+                        return Err(at(wrong("number", &value)));
+                    };
+                    n.get()
+                } else {
+                    1.0
+                };
+                let preset_val = self.pop_value(pc, floor)?;
+                let Value::Text(ref preset_name) = preset_val else {
+                    return Err(at(wrong("text", &preset_val)));
+                };
+                let target = if let Some(own) = self.own.as_deref_mut() {
+                    &mut own.haptics
+                } else if let Some(stores) = self.stores.as_deref_mut() {
+                    if stores.action.is_none() {
+                        return Err(at(TripKind::RequestNotAllowed));
+                    }
+                    &mut stores.haptics
+                } else {
+                    return Err(at(TripKind::RequestNotAllowed));
+                };
+                if raw_intensity.is_finite() && raw_intensity > 0.0 {
+                    let intensity = (raw_intensity as f32).clamp(0.0, 1.0);
+                    if intensity > 0.0
+                        && let Some(preset) = HapticPreset::parse(&preset_name)
+                        && target.len() < MAX_HAPTICS_PER_STEP
+                    {
+                        target.push((preset, intensity));
+                    }
+                }
             }
             Instr::Local(index) => {
                 let (value, measure, mark) = match self.locals.get(index as usize) {

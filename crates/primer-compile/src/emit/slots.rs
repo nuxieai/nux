@@ -797,6 +797,16 @@ fn charge_steps_clone(meter: &Meter, steps: &[ActionStep]) -> bool {
                 }
             }
             ActionStep::Request { .. } | ActionStep::Clear { .. } | ActionStep::Refresh { .. } | ActionStep::Fire { .. } => {}
+            ActionStep::Haptic { preset, intensity, .. } => {
+                if !charge_expr_clone(meter, preset) {
+                    return false;
+                }
+                if let Some(intensity) = intensity
+                    && !charge_expr_clone(meter, intensity)
+                {
+                    return false;
+                }
+            }
         }
         if meter.out() {
             return false;

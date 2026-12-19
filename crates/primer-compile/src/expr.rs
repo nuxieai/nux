@@ -379,6 +379,11 @@ impl Cursor {
         if self.eat_word(word) { Ok(()) } else { Err(self.expected(SYNTAX_EXPECTED, &format!("`{word}`"))) }
     }
 
+    /// Whether a token follows the current one.
+    pub fn has_second(&self) -> bool {
+        self.peek(1).is_some()
+    }
+
     /// Whether the token after the next one is a name: `purchase completed`.
     pub fn name_follows(&self) -> bool {
         matches!(self.peek(1), Some(Token::Name(_)))

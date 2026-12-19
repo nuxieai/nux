@@ -92,6 +92,7 @@ mod tag {
     pub(super) const ENV: u8 = 75;
     pub(super) const VALID: u8 = 76;
     pub(super) const PROBLEM: u8 = 77;
+    pub(super) const HAPTIC: u8 = 78;
 }
 
 /// The tags of [`RouterOp`]'s cases.
@@ -319,6 +320,10 @@ pub(super) fn write_instr(w: &mut W, instr: &Instr) {
             write_id(w, object);
             write_id(w, trigger);
         }
+        Instr::Haptic { has_intensity } => {
+            w.u8(tag::HAPTIC);
+            w.flag(has_intensity);
+        }
         Instr::Now => w.u8(tag::NOW),
         Instr::Here => w.u8(tag::HERE),
         Instr::Clear => w.u8(tag::CLEAR),
@@ -347,7 +352,7 @@ pub(super) fn write_instr(w: &mut W, instr: &Instr) {
     }
 }
 
-pub(super) fn read_instr(r: &mut R<'_>) -> Result<Instr, BytesError> {
+pub(super) fn read_instr(r: &mut R<'_>, format_version: u16) -> Result<Instr, BytesError> {
     Ok(match r.u8()? {
         tag::NUMBER => Instr::Number(r.float()?),
         tag::BOOL => Instr::Bool(r.flag()?),
@@ -443,6 +448,14 @@ pub(super) fn read_instr(r: &mut R<'_>) -> Result<Instr, BytesError> {
             let object = read_id(r)?;
             let trigger = read_id(r)?;
             Instr::Fire { object, trigger }
+        }
+        tag::HAPTIC => {
+            if format_version < super::PLAN_FORMAT_VERSION {
+                return Err(codes::unknown(TagTable::Instr, tag::HAPTIC));
+            }
+            Instr::Haptic {
+                has_intensity: r.flag()?,
+            }
         }
         tag::NOW => Instr::Now,
         tag::HERE => Instr::Here,

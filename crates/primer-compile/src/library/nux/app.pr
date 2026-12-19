@@ -2,6 +2,7 @@ shape Device
   onLine: boolean
   prefersReducedMotion: boolean
   platform: string
+  supportsHaptics: boolean
 
 shape PermissionStatus
   state: enum<"unknown", "prompt", "granted", "denied">

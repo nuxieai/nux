@@ -207,6 +207,11 @@ pub enum Instr {
     /// a write in the step's `scene` batch, after the properties. Only a
     /// component action asks.
     Fire { object: ObjectId, trigger: StrId },
+    /// Trigger an imperative client haptic preset.
+    ///
+    /// Pops `intensity: number` (when `has_intensity` is `true`, otherwise
+    /// defaults to `1.0`) then `preset: text` from the stack.
+    Haptic { has_intensity: bool },
 
     // What is known, and time. None may be read by a starting value.
     /// Push the event's `now`: a moment that grows with time.
@@ -544,6 +549,7 @@ impl Instr {
             | Instr::Fire { .. }
             | Instr::ClearMutation(_)
             | Instr::Refresh(_) => (0, 0),
+            Instr::Haptic { has_intensity } => (if has_intensity { 2 } else { 1 }, 0),
             Instr::Call(number) => (Builtin::from_number(number)?.arity(), 1),
         })
     }
@@ -580,6 +586,7 @@ impl Instr {
                 | Instr::Refresh(_)
                 | Instr::CallProp(_)
                 | Instr::Fire { .. }
+                | Instr::Haptic { .. }
         )
     }
 }

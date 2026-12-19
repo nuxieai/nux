@@ -856,7 +856,7 @@ impl Builder {
             e.ret();
         });
         let needs_client = self.t.body(body).unwrap_or(&[]).iter().any(|instr| match instr {
-            Instr::Go { .. } => true,
+            Instr::Go { .. } | Instr::Haptic { .. } => true,
             Instr::Router(op) => op.grows(),
             Instr::Send(ext) | Instr::SendInto { ext, .. } => {
                 self.t.externs.get(ext.index()).is_some_and(|x| x.place == Place::Client)
@@ -2859,6 +2859,11 @@ impl Emitter<'_> {
     pub fn fire(&mut self, object: ObjectId, trigger: &str) -> &mut Self {
         let trigger = self.string(trigger);
         self.raw(Instr::Fire { object, trigger })
+    }
+
+    /// Trigger an imperative client haptic preset (with optional intensity on stack).
+    pub fn haptic(&mut self, has_intensity: bool) -> &mut Self {
+        self.raw(Instr::Haptic { has_intensity })
     }
 
     pub fn ret(&mut self) -> &mut Self {

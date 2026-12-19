@@ -108,7 +108,9 @@ fn carried_within_limits(tests: &[CompiledTest]) {
                 | Act::ExpectHas(_)
                 | Act::ExpectMissing(_)
                 | Act::ExpectNotSent { .. }
-                | Act::ExpectNotCalled { .. } => Vec::new(),
+                | Act::ExpectNotCalled { .. }
+                | Act::ExpectHaptic { .. }
+                | Act::ExpectNotHaptic { .. } => Vec::new(),
                 Act::ExpectState { value, empty, .. } => core::iter::once(value).chain(empty).collect(),
                 // A constant's value is worked out when the test is compiled;
                 // both sides of the comparison are carried.
@@ -252,6 +254,14 @@ fn shown(plan: &Plan, act: &Act) -> String {
             format!("expect called {} {}", string(t.externs[ext.0 as usize].name), fields.join(" "))
         }
         Act::ExpectNotCalled { ext, .. } => format!("expect not called {}", string(t.externs[ext.0 as usize].name)),
+        Act::ExpectHaptic { preset, intensity } => match intensity {
+            Some(intensity) => format!("expect haptic {preset:?} intensity={intensity}"),
+            None => format!("expect haptic {preset:?}"),
+        },
+        Act::ExpectNotHaptic { preset } => match preset {
+            Some(preset) => format!("expect not haptic {preset:?}"),
+            None => "expect not haptic".to_string(),
+        },
     }
 }
 

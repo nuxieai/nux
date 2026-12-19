@@ -142,6 +142,17 @@ mod goal_removed;
 mod goal_segment;
 mod goal_system_event;
 mod goal_within;
+mod haptic_attr;
+mod haptic_duration;
+mod haptic_empty;
+mod haptic_heading_attr;
+mod haptic_heading_twice;
+mod haptic_in_steps;
+mod haptic_intensity;
+mod haptic_order;
+mod haptic_overlap;
+mod haptic_preset;
+mod haptic_unsupported_mode;
 mod host_one_name;
 mod id_not_text;
 mod id_twice;
@@ -661,6 +672,17 @@ pub mod public {
     pub use super::goal_segment::GOAL_SEGMENT;
     pub use super::goal_system_event::GOAL_SYSTEM_EVENT;
     pub use super::goal_within::GOAL_WITHIN;
+    pub use super::haptic_attr::HAPTIC_ATTR;
+    pub use super::haptic_duration::HAPTIC_DURATION;
+    pub use super::haptic_empty::HAPTIC_EMPTY;
+    pub use super::haptic_heading_attr::HAPTIC_HEADING_ATTR;
+    pub use super::haptic_heading_twice::HAPTIC_HEADING_TWICE;
+    pub use super::haptic_in_steps::HAPTIC_IN_STEPS;
+    pub use super::haptic_intensity::HAPTIC_INTENSITY;
+    pub use super::haptic_order::HAPTIC_ORDER;
+    pub use super::haptic_overlap::HAPTIC_OVERLAP;
+    pub use super::haptic_preset::HAPTIC_PRESET;
+    pub use super::haptic_unsupported_mode::HAPTIC_UNSUPPORTED_MODE;
     pub use super::host_one_name::HOST_ONE_NAME;
     pub use super::id_not_text::ID_NOT_TEXT;
     pub use super::id_twice::ID_TWICE;
@@ -1181,6 +1203,17 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(goal_segment::ORDER), goal_segment::GOAL_SEGMENT),
     (Some(goal_system_event::ORDER), goal_system_event::GOAL_SYSTEM_EVENT),
     (Some(goal_within::ORDER), goal_within::GOAL_WITHIN),
+    (Some(haptic_attr::ORDER), haptic_attr::HAPTIC_ATTR),
+    (Some(haptic_duration::ORDER), haptic_duration::HAPTIC_DURATION),
+    (Some(haptic_empty::ORDER), haptic_empty::HAPTIC_EMPTY),
+    (Some(haptic_heading_attr::ORDER), haptic_heading_attr::HAPTIC_HEADING_ATTR),
+    (Some(haptic_heading_twice::ORDER), haptic_heading_twice::HAPTIC_HEADING_TWICE),
+    (Some(haptic_in_steps::ORDER), haptic_in_steps::HAPTIC_IN_STEPS),
+    (Some(haptic_intensity::ORDER), haptic_intensity::HAPTIC_INTENSITY),
+    (Some(haptic_order::ORDER), haptic_order::HAPTIC_ORDER),
+    (Some(haptic_overlap::ORDER), haptic_overlap::HAPTIC_OVERLAP),
+    (Some(haptic_preset::ORDER), haptic_preset::HAPTIC_PRESET),
+    (Some(haptic_unsupported_mode::ORDER), haptic_unsupported_mode::HAPTIC_UNSUPPORTED_MODE),
     (Some(host_one_name::ORDER), host_one_name::HOST_ONE_NAME),
     (Some(id_not_text::ORDER), id_not_text::ID_NOT_TEXT),
     (Some(id_twice::ORDER), id_twice::ID_TWICE),
@@ -1786,6 +1819,17 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/goal_segment.rs", goal_segment::GOAL_SEGMENT),
     ("src/refusals/kinds/goal_system_event.rs", goal_system_event::GOAL_SYSTEM_EVENT),
     ("src/refusals/kinds/goal_within.rs", goal_within::GOAL_WITHIN),
+    ("src/refusals/kinds/haptic_attr.rs", haptic_attr::HAPTIC_ATTR),
+    ("src/refusals/kinds/haptic_duration.rs", haptic_duration::HAPTIC_DURATION),
+    ("src/refusals/kinds/haptic_empty.rs", haptic_empty::HAPTIC_EMPTY),
+    ("src/refusals/kinds/haptic_heading_attr.rs", haptic_heading_attr::HAPTIC_HEADING_ATTR),
+    ("src/refusals/kinds/haptic_heading_twice.rs", haptic_heading_twice::HAPTIC_HEADING_TWICE),
+    ("src/refusals/kinds/haptic_in_steps.rs", haptic_in_steps::HAPTIC_IN_STEPS),
+    ("src/refusals/kinds/haptic_intensity.rs", haptic_intensity::HAPTIC_INTENSITY),
+    ("src/refusals/kinds/haptic_order.rs", haptic_order::HAPTIC_ORDER),
+    ("src/refusals/kinds/haptic_overlap.rs", haptic_overlap::HAPTIC_OVERLAP),
+    ("src/refusals/kinds/haptic_preset.rs", haptic_preset::HAPTIC_PRESET),
+    ("src/refusals/kinds/haptic_unsupported_mode.rs", haptic_unsupported_mode::HAPTIC_UNSUPPORTED_MODE),
     ("src/refusals/kinds/host_one_name.rs", host_one_name::HOST_ONE_NAME),
     ("src/refusals/kinds/id_not_text.rs", id_not_text::ID_NOT_TEXT),
     ("src/refusals/kinds/id_twice.rs", id_twice::ID_TWICE),
@@ -2741,6 +2785,17 @@ const _: () = {
     let _: u32 = goal_segment::ORDER;
     let _: u32 = goal_system_event::ORDER;
     let _: u32 = goal_within::ORDER;
+    let _: u32 = haptic_attr::ORDER;
+    let _: u32 = haptic_duration::ORDER;
+    let _: u32 = haptic_empty::ORDER;
+    let _: u32 = haptic_heading_attr::ORDER;
+    let _: u32 = haptic_heading_twice::ORDER;
+    let _: u32 = haptic_in_steps::ORDER;
+    let _: u32 = haptic_intensity::ORDER;
+    let _: u32 = haptic_order::ORDER;
+    let _: u32 = haptic_overlap::ORDER;
+    let _: u32 = haptic_preset::ORDER;
+    let _: u32 = haptic_unsupported_mode::ORDER;
     let _: u32 = host_one_name::ORDER;
     let _: u32 = id_not_text::ORDER;
     let _: u32 = id_twice::ORDER;

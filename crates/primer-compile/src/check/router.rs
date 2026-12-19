@@ -1061,6 +1061,12 @@ impl<'a> Checker<'a> {
                     read(subject, &mut found);
                 }
                 Step::Request { .. } | Step::Clear { .. } | Step::Refresh { .. } | Step::Fire { .. } => {}
+                Step::Haptic { preset, intensity, .. } => {
+                    read(preset, &mut found);
+                    if let Some(intensity) = intensity {
+                        read(intensity, &mut found);
+                    }
+                }
                 Step::SendInto { arguments, .. } | Step::Send { arguments, .. } => {
                     for argument in self.meter.each(arguments.iter()) {
                         read(&argument.value, &mut found);

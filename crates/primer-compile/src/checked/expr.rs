@@ -130,6 +130,8 @@ pub enum Step {
     Refresh { span: Span, read: usize },
     /// `fire celebrate`: fires a declared trigger on this component's `animator`.
     Fire { span: Span, trigger: String },
+    /// `haptic "selection"` or `haptic "medium" intensity=0.85`.
+    Haptic { span: Span, preset: Expr, intensity: Option<Expr> },
 }
 
 /// One case of a `match` of lines: its pattern, and the lines it runs.

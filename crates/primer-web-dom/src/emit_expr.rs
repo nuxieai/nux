@@ -609,6 +609,26 @@ fn lower_region(
                         "{indent}{{ const _args = _s{depth}; tx.defer(() => host.onSend?.({lit}, _args, {{ library: {lib_lit}, side: {side_lit} }})); }}"
                     );
                 }
+                Instr::Haptic { has_intensity } => {
+                    const HAPTIC_PRESET_RE: &str =
+                        "/^(selection|light|medium|heavy|soft|rigid|success|warning|error|nudge|buzz)$/";
+                    if has_intensity {
+                        depth = depth.saturating_sub(2);
+                        let preset_slot = depth;
+                        let intensity_slot = depth.saturating_add(1);
+                        let _ = writeln!(
+                            out,
+                            "{indent}{{ const _hp = String(_s{preset_slot}), _hi = Number(_s{intensity_slot}); if ({HAPTIC_PRESET_RE}.test(_hp) && Number.isFinite(_hi) && _hi > 0) tx.defer(() => host.onHaptic?.({{ kind: \"preset\", preset: _hp, intensity: Math.min(1, _hi) }})); }}"
+                        );
+                    } else {
+                        depth = depth.saturating_sub(1);
+                        let preset_slot = depth;
+                        let _ = writeln!(
+                            out,
+                            "{indent}{{ const _hp = String(_s{preset_slot}); if ({HAPTIC_PRESET_RE}.test(_hp)) tx.defer(() => host.onHaptic?.({{ kind: \"preset\", preset: _hp, intensity: 1 }})); }}"
+                        );
+                    }
+                }
                 Instr::SendInto { ext, mutation } => {
                     depth = depth.saturating_sub(1);
                     let row = tables.externs.get(ext.index());

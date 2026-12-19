@@ -94,6 +94,10 @@ pub(super) enum Plain {
     Refused,
     /// What a `for` in a view shows a row for each item of: a list.
     ForList,
+    /// The preset argument of a `haptic` action line: a preset `string` or `enum`.
+    HapticPreset,
+    /// The `intensity=` argument of a `haptic` action line: a `number` in `0..=1`.
+    HapticIntensity,
 }
 
 /// What a declaration sets, said with the name it declares
@@ -385,6 +389,8 @@ impl<'a> Checker<'a> {
             Why::Plain(Plain::Operand(Operand::Template)) => "a template shows a value".to_string(),
             Why::Plain(Plain::Refused) => format!("this place holds {a_want} `{want_shown}`"),
             Why::Plain(Plain::ForList) => format!("a `{}` shows a row for each item of a list, such as {a_want} `{want_shown}`", words::FOR),
+            Why::Plain(Plain::HapticPreset) => format!("`{}` takes a preset `{}` (or an `enum` of valid presets)", words::HAPTIC, words::STRING),
+            Why::Plain(Plain::HapticIntensity) => format!("`{}=` takes a `{}` from `0` to `1`", words::INTENSITY, words::NUMBER),
         };
         let condition = matches!(expected.why, Why::Plain(Plain::Condition(_))) && !item;
         let atomic = written.filter(|written| atomic(written));
@@ -527,6 +533,12 @@ impl<'a> Checker<'a> {
                 Why::Plain(Plain::Refused) => Remedy::written(Written::PlainRefused, format!("Write {a_want} `{want_shown}` here.")),
                 Why::Plain(Plain::ForList) => {
                     Remedy::written(Written::PlainForList, format!("Write a list after `{}`, such as a prop of type `{want_shown}`.", words::IN))
+                }
+                Why::Plain(Plain::HapticPreset) => {
+                    Remedy::written(Written::PlainOperand, format!("Write a built-in haptic preset string (such as `\"selection\"`) after `{}`.", words::HAPTIC))
+                }
+                Why::Plain(Plain::HapticIntensity) => {
+                    Remedy::written(Written::PlainOperand, format!("Write a number between `0` and `1` after `{}=`.", words::INTENSITY))
                 }
             }
         };

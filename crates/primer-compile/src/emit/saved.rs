@@ -339,6 +339,12 @@ impl Walk<'_> {
                     }
                 }
                 Step::Request { .. } | Step::Clear { .. } | Step::Refresh { .. } | Step::Fire { .. } => {}
+                Step::Haptic { preset, intensity, .. } => {
+                    self.expr(preset);
+                    if let Some(intensity) = intensity {
+                        self.expr(intensity);
+                    }
+                }
                 Step::SendInto { arguments, .. } | Step::Send { arguments, .. } => {
                     for argument in meter.each(arguments.iter()) {
                         self.expr(&argument.value);

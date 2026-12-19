@@ -12,6 +12,74 @@ use crate::event::{Failure, Instance, Moment, Step};
 use crate::fault::FaultCode;
 use crate::record::RecordId;
 
+/// Maximum number of imperative `Effect::Haptic` commands emitted in a single step.
+pub const MAX_HAPTICS_PER_STEP: usize = 16;
+
+/// Closed set of 11 built-in haptic presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HapticPreset {
+    Selection,
+    Light,
+    Medium,
+    Heavy,
+    Soft,
+    Rigid,
+    Success,
+    Warning,
+    Error,
+    Nudge,
+    Buzz,
+}
+
+impl HapticPreset {
+    pub const ALL: [HapticPreset; 11] = [
+        HapticPreset::Selection,
+        HapticPreset::Light,
+        HapticPreset::Medium,
+        HapticPreset::Heavy,
+        HapticPreset::Soft,
+        HapticPreset::Rigid,
+        HapticPreset::Success,
+        HapticPreset::Warning,
+        HapticPreset::Error,
+        HapticPreset::Nudge,
+        HapticPreset::Buzz,
+    ];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "selection" => Some(Self::Selection),
+            "light" => Some(Self::Light),
+            "medium" => Some(Self::Medium),
+            "heavy" => Some(Self::Heavy),
+            "soft" => Some(Self::Soft),
+            "rigid" => Some(Self::Rigid),
+            "success" => Some(Self::Success),
+            "warning" => Some(Self::Warning),
+            "error" => Some(Self::Error),
+            "nudge" => Some(Self::Nudge),
+            "buzz" => Some(Self::Buzz),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Selection => "selection",
+            Self::Light => "light",
+            Self::Medium => "medium",
+            Self::Heavy => "heavy",
+            Self::Soft => "soft",
+            Self::Rigid => "rigid",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Error => "error",
+            Self::Nudge => "nudge",
+            Self::Buzz => "buzz",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     /// Present this route as this instance.
@@ -76,6 +144,12 @@ pub enum Effect {
         query: String,
         persisted_state: Vec<(SlotId, Value)>,
     },
+    /// Ephemeral client haptic actuation emitted by an action's `haptic`
+    /// statement. Never written to `record.sends` or the server outbox.
+    Haptic {
+        preset: HapticPreset,
+        intensity: f32,
+    },
 }
 
 impl Effect {
@@ -92,6 +166,7 @@ impl Effect {
             Effect::Save { .. } => "save",
             Effect::HandOver => "hand_over",
             Effect::OpenWebSurface { .. } => "open_web_surface",
+            Effect::Haptic { .. } => "haptic",
         }
     }
 }

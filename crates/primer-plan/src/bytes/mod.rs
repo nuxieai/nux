@@ -415,6 +415,7 @@
 //! | 75 | `env` | which field of the environment (table below) |
 //! | 76 | `valid` | a type row |
 //! | 77 | `problem` | a field row |
+//! | 78 | `haptic` | `has_intensity`, a yes or no (format version 34+) |
 //!
 //! A built-in, by the number `call` carries: 0 `length`, 1 `abs`,
 //! 2 `number_text`. The form carries the number as it is; a number no
@@ -521,8 +522,13 @@ pub use write::Writer;
 /// `presentationend`, adds `StackRouteRow.timing`, `SwipeMode`,
 /// `FollowRef::Presentation`, `ValueKind::FlightKey` (tag 35), typed
 /// `PresentationTiming` on `ComponentTransition`, and the `shared_elements`
-/// table for dynamic `shared-element=` keys.
-pub const PLAN_FORMAT_VERSION: u16 = 33;
+/// table for dynamic `shared-element=` keys; version 34 adds `Instr::Haptic`
+/// (tag 78), `KeyFrameHaptic` (`60010`) motion parts, `LayoutCssStyle.hapticPrepare`
+/// (`61114`), and the 4-field `Device` shape (`supportsHaptics`).
+pub const PLAN_FORMAT_VERSION: u16 = 34;
+
+/// Oldest plan format version accepted on decode during Stage A dual-read rollout.
+pub const MIN_READ_PLAN_FORMAT_VERSION: u16 = 33;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";
@@ -627,6 +633,8 @@ pub enum BytesError {
     NotPlan,
     /// The header names a format version this reader does not read.
     UnknownVersion { found: u16, known: u16 },
+    /// The plan uses features requiring a newer format version than requested.
+    RequiresNewerVersion { required: u16, target: u16 },
     /// The bytes ended first: `needed` more were wanted where `left` were.
     Truncated { needed: usize, left: usize },
     /// Bytes were left after the last pool.
@@ -676,6 +684,10 @@ impl fmt::Display for BytesError {
         match self {
             BytesError::NotPlan => write!(f, "not a plan's bytes: the magic is not PRMP"),
             BytesError::UnknownVersion { found, known } => write!(f, "plan format version {found}; this reader reads {known}"),
+            BytesError::RequiresNewerVersion { required, target } => write!(
+                f,
+                "plan uses features requiring format version {required}; cannot encode for version {target}"
+            ),
             BytesError::Truncated { needed, left } => write!(f, "cut short: {needed} bytes needed, {left} left"),
             BytesError::Trailing { left } => write!(f, "{left} bytes left after the last pool"),
             BytesError::TooLong { field, length, most } => write!(f, "{field}: length {length}, at most {most}"),
@@ -690,11 +702,30 @@ impl fmt::Display for BytesError {
 
 impl std::error::Error for BytesError {}
 
-/// A plan's tables, as bytes. Any tables encode, checked or not, as long as
-/// every length is inside its bound.
+/// A plan's tables, as bytes at [`PLAN_FORMAT_VERSION`]. Any tables encode,
+/// checked or not, as long as every length is inside its bound.
 pub fn encode_plan(tables: &Tables) -> Result<Vec<u8>, BytesError> {
+    encode_for_version(tables, PLAN_FORMAT_VERSION)
+}
+
+/// A plan's tables, as bytes at `version` (`MIN_READ_PLAN_FORMAT_VERSION..=PLAN_FORMAT_VERSION`).
+/// Fails closed with [`BytesError::RequiresNewerVersion`] when `version < 34`
+/// and `tables` uses any v34-only haptic construct.
+pub fn encode_for_version(tables: &Tables, version: u16) -> Result<Vec<u8>, BytesError> {
+    if !(MIN_READ_PLAN_FORMAT_VERSION..=PLAN_FORMAT_VERSION).contains(&version) {
+        return Err(BytesError::UnknownVersion {
+            found: version,
+            known: PLAN_FORMAT_VERSION,
+        });
+    }
+    if version < PLAN_FORMAT_VERSION && tables.uses_haptics() {
+        return Err(BytesError::RequiresNewerVersion {
+            required: PLAN_FORMAT_VERSION,
+            target: version,
+        });
+    }
     let mut w = W::new();
-    tables::write_plan(&mut w, tables)?;
+    tables::write_plan(&mut w, tables, version)?;
     Ok(w.finish())
 }
 

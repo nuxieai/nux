@@ -2847,3 +2847,257 @@ fn component_view_refuses_wrong_kind_and_out_of_range_own_state_with_fault() {
     assert_eq!(fault.code, FaultCode::ActionCheck);
     assert_eq!(fault.trip.unwrap().kind, TripKind::ValueLimit);
 }
+
+#[test]
+fn haptic_starting_action_counts_as_work_and_silent_is_unstarted() {
+    use crate::{Effect, Ending, Event, EventKind, HapticPreset, MAX_HAPTICS_PER_STEP, Moment, Record, RecordId, Side, View, step};
+
+    // 1. Non-silent haptic-only starting action counts as work -> emits Effect::Haptic + Finished, zero sends.
+    let mut b = Builder::new("app", "haptic_start", 1);
+    let act = b.action("buzz", &[], &[], |e| {
+        e.text("selection");
+        e.haptic(false);
+    });
+    let entry = b.entry(act, &[]);
+    let plan = crate::load_plan(b.finish(), &Provides::nothing()).unwrap();
+    let rec = Record::new(&plan, RecordId(1)).unwrap();
+    let res = step(
+        &plan,
+        rec,
+        View::default(),
+        Event {
+            plan: plan.name(),
+            generation: 0,
+            now: Moment(100),
+            side: Side::Client,
+            kind: EventKind::Start { entry, fields: vec![] },
+        },
+    );
+    assert_eq!(res.record.ended(), Some(Ending::Finished));
+    assert!(res.record.sends().is_empty(), "haptic must never write to record.sends");
+    assert!(
+        res.effects.contains(&Effect::Haptic {
+            preset: HapticPreset::Selection,
+            intensity: 1.0,
+        }),
+        "expected Effect::Haptic, got {:?}",
+        res.effects
+    );
+
+    // 2. Silent (intensity 0.0) and unknown runtime preset emit no Effect::Haptic -> Unstarted.
+    let mut b_silent = Builder::new("app", "haptic_silent", 1);
+    let act_s = b_silent.action("silent", &[], &[], |e| {
+        e.text("selection");
+        e.number(0.0);
+        e.haptic(true);
+        e.text("not_a_preset");
+        e.haptic(false);
+    });
+    let entry_s = b_silent.entry(act_s, &[]);
+    let plan_s = crate::load_plan(b_silent.finish(), &Provides::nothing()).unwrap();
+    let rec_s = Record::new(&plan_s, RecordId(2)).unwrap();
+    let res_s = step(
+        &plan_s,
+        rec_s,
+        View::default(),
+        Event {
+            plan: plan_s.name(),
+            generation: 0,
+            now: Moment(100),
+            side: Side::Client,
+            kind: EventKind::Start { entry: entry_s, fields: vec![] },
+        },
+    );
+    assert_eq!(res_s.record.ended(), Some(Ending::Unstarted));
+    assert!(!res_s.effects.iter().any(|e| matches!(e, Effect::Haptic { .. })));
+
+    // 3. Clamping (>1.0 -> 1.0, <0 -> silent) and MAX_HAPTICS_PER_STEP = 16 cap without faulting.
+    let mut b_cap = Builder::new("app", "haptic_cap", 1);
+    let act_c = b_cap.action("many", &[], &[], |e| {
+        e.text("light");
+        e.number(1.8);
+        e.haptic(true);
+        e.text("heavy");
+        e.number(-0.5);
+        e.haptic(true);
+        for _ in 0..20 {
+            e.text("medium");
+            e.number(0.4);
+            e.haptic(true);
+        }
+    });
+    let entry_c = b_cap.entry(act_c, &[]);
+    let plan_c = crate::load_plan(b_cap.finish(), &Provides::nothing()).unwrap();
+    let rec_c = Record::new(&plan_c, RecordId(3)).unwrap();
+    let res_c = step(
+        &plan_c,
+        rec_c,
+        View::default(),
+        Event {
+            plan: plan_c.name(),
+            generation: 0,
+            now: Moment(100),
+            side: Side::Client,
+            kind: EventKind::Start { entry: entry_c, fields: vec![] },
+        },
+    );
+    assert_eq!(res_c.record.ended(), Some(Ending::Finished));
+    let emitted: Vec<(HapticPreset, f32)> = res_c
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Haptic { preset, intensity } => Some((*preset, *intensity)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(emitted.len(), MAX_HAPTICS_PER_STEP);
+    assert_eq!(emitted[0], (HapticPreset::Light, 1.0));
+    assert_eq!(emitted[1], (HapticPreset::Medium, 0.4));
+}
+
+#[test]
+fn haptic_component_action_and_root_prop_chain_emit_in_order() {
+    use crate::{Effect, Event, EventKind, HapticPreset, Heard, Instance, Moment, Record, RecordId, Side, View, step};
+    use primer_plan::{Does, ObjectId, Presentation, TAP_EVENT};
+
+    let mut b = Builder::new("app", "haptic_comp", 1);
+    let root_buy = b.action("buy", &[], &[], |e| {
+        e.text("medium");
+        e.number(0.85);
+        e.haptic(true);
+    });
+    let comp = b.component("Card");
+    let buy_prop = b.action_prop(comp, "buy", &[]);
+    let pick = b.component_action(comp, "pick", &[], |e| {
+        e.text("selection");
+        e.haptic(false);
+        e.call_prop(buy_prop, 0);
+    });
+    let tap_handler = b.on(comp, ObjectId(0), TAP_EVENT, &[], Does::Action(pick), &[]);
+    let route = b.route("card", comp, Presentation::Push);
+    b.fill_action(route, buy_prop, root_buy, &[]);
+    let open = b.action("open", &[], &[], |e| {
+        e.go(route, false);
+    });
+    let entry = b.entry(open, &[]);
+    let plan = crate::load_plan(b.finish(), &Provides::nothing()).unwrap();
+    let rec = Record::new(&plan, RecordId(1)).unwrap();
+    let opened = step(
+        &plan,
+        rec,
+        View::default(),
+        Event {
+            plan: plan.name(),
+            generation: 0,
+            now: Moment(0),
+            side: Side::Client,
+            kind: EventKind::Start { entry, fields: vec![] },
+        },
+    );
+    let tapped = step(
+        &plan,
+        opened.record,
+        opened.view,
+        Event {
+            plan: plan.name(),
+            generation: 0,
+            now: Moment(10),
+            side: Side::Client,
+            kind: EventKind::Scene {
+                instance: Instance(1),
+                path: vec![],
+                heard: Heard::Handler(tap_handler),
+                values: vec![],
+            },
+        },
+    );
+    let emitted: Vec<(HapticPreset, f32)> = tapped
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Haptic { preset, intensity } => Some((*preset, *intensity)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        emitted,
+        vec![(HapticPreset::Selection, 1.0), (HapticPreset::Medium, 0.85)]
+    );
+}
+
+#[test]
+fn component_haptic_stripped_when_chained_root_action_faults() {
+    use crate::{Effect, Ending, Event, EventKind, Heard, Instance, Moment, Record, RecordId, Side, View, step};
+    use primer_plan::{Does, ObjectId, Presentation, TAP_EVENT};
+
+    let mut b = Builder::new("app", "haptic_comp_fault", 1);
+    let num_ty = b.number();
+    let slot = b.slot("x", num_ty, |e| {
+        e.number(0.0);
+    });
+    let root_boom = b.action("boom", &[], &[slot], |e| {
+        // Storing a string into a number slot trips ActionCheck and faults the root action
+        // after the component action queued a haptic.
+        e.text("wrong-type");
+        e.store(slot);
+    });
+    let comp = b.component("Card");
+    let boom_prop = b.action_prop(comp, "boom", &[]);
+    let pick = b.component_action(comp, "pick", &[], |e| {
+        e.text("selection");
+        e.haptic(false);
+        e.call_prop(boom_prop, 0);
+    });
+    let tap_handler = b.on(comp, ObjectId(0), TAP_EVENT, &[], Does::Action(pick), &[]);
+    let route = b.route("card", comp, Presentation::Push);
+    b.fill_action(route, boom_prop, root_boom, &[]);
+    let open = b.action("open", &[], &[], |e| {
+        e.go(route, false);
+    });
+    let entry = b.entry(open, &[]);
+    let plan = crate::load_plan(b.finish(), &Provides::nothing()).unwrap();
+    let rec = Record::new(&plan, RecordId(1)).unwrap();
+    let opened = step(
+        &plan,
+        rec,
+        View::default(),
+        Event {
+            plan: plan.name(),
+            generation: 0,
+            now: Moment(0),
+            side: Side::Client,
+            kind: EventKind::Start { entry, fields: vec![] },
+        },
+    );
+    let tapped = step(
+        &plan,
+        opened.record,
+        opened.view,
+        Event {
+            plan: plan.name(),
+            generation: 0,
+            now: Moment(10),
+            side: Side::Client,
+            kind: EventKind::Scene {
+                instance: Instance(1),
+                path: vec![],
+                heard: Heard::Handler(tap_handler),
+                values: vec![],
+            },
+        },
+    );
+    assert!(
+        matches!(tapped.record.ended, Some(Ending::Fault(_))),
+        "expected faulting root action to end record with Fault, got {:?}",
+        tapped.record.ended
+    );
+    let emitted: Vec<&Effect> = tapped
+        .effects
+        .iter()
+        .filter(|e| matches!(e, Effect::Haptic { .. }))
+        .collect();
+    assert!(
+        emitted.is_empty(),
+        "faulted step must strip previously queued component haptics, got {emitted:?}"
+    );
+}

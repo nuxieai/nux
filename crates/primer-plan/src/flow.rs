@@ -564,6 +564,15 @@ pub struct MotionPartRow {
     pub constants: Rows<MotionConstantId>,
 }
 
+/// Engine type key for `KeyFrameHaptic` (`defs/nuxie/keyframe_haptic.json`).
+pub const KEYFRAME_HAPTIC_TYPE_KEY: u16 = 60010;
+/// Engine property key for `KeyFrameHaptic.durationMs` (`uint`, default `30`).
+pub const KEYFRAME_HAPTIC_DURATION_MS_KEY: u16 = 60055;
+/// Engine property key for `KeyFrameHaptic.intensity` (`double`, default `0.5`).
+pub const KEYFRAME_HAPTIC_INTENSITY_KEY: u16 = 60056;
+/// Engine property key for `LayoutCssStyle.hapticPrepare` (`bool`, default `false`).
+pub const LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY: u16 = 61114;
+
 /// A row of `motion_targets`: one target slot of a command-route motion's
 /// `Play` / `Bind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

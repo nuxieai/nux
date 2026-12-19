@@ -285,6 +285,7 @@ fn run(plan: &Plan, record: Record, view: View, event: Event, restoring_local: b
         arriving: matches!(event.kind, EventKind::Arrive { .. }),
         starting: matches!(event.kind, EventKind::Start { .. }),
         restoring_local,
+        haptics_emitted: 0,
         armed_from: Vec::new(),
         firing: None,
         told: 0,
@@ -1346,6 +1347,8 @@ struct Stepping<'p> {
     /// Whether this step is resuming a standalone local checkpoint onto a
     /// freshly launched host with zero mounted views.
     restoring_local: bool,
+    /// Number of ephemeral `Effect::Haptic` effects emitted in this step (capped at `MAX_HAPTICS_PER_STEP`).
+    haptics_emitted: usize,
     /// For each task row, the latest moment among the values an `arrive`
     /// was given that changed a slot its `when` or key reads, which a task
     /// armed by `arm_given` is armed from (`given_moments`). Empty when no
@@ -1425,6 +1428,7 @@ impl<'p> Stepping<'p> {
             arriving: false,
             starting: false,
             restoring_local: false,
+            haptics_emitted: 0,
             armed_from: Vec::new(),
             firing: None,
             told: 0,
@@ -1674,7 +1678,12 @@ impl<'p> Stepping<'p> {
     /// start left behind. It is charged as it is without. `None` when the
     /// budget runs out.
     fn changed_nothing(&self, exited: bool, budget: &mut Budget) -> Option<bool> {
-        if !self.record.sends.is_empty() || self.effects.iter().any(|effect| matches!(effect, Effect::Call { .. })) {
+        if !self.record.sends.is_empty()
+            || self
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Call { .. } | Effect::Haptic { .. }))
+        {
             return Some(false);
         }
         let router = self.record.router;
@@ -2167,6 +2176,7 @@ impl<'p> Stepping<'p> {
             view.state = Some(started);
         }
         let mut at = Vec::with_capacity(ran.len());
+        let mut comp_haptics = Vec::new();
         for ran in ran {
             let state = match ran.node {
                 None => view.state.as_mut(),
@@ -2181,12 +2191,14 @@ impl<'p> Stepping<'p> {
                     }
                 }
             }
+            comp_haptics.extend(ran.haptics);
             at.push(StoredAt {
                 node: ran.node,
                 slots,
                 fires: ran.fires,
             });
         }
+        self.emit_haptics(comp_haptics);
         self.stored = Some(Stored {
             instance: presented.instance,
             at,
@@ -2783,6 +2795,7 @@ impl<'p> Stepping<'p> {
             saved_before,
             before_writes,
             ready,
+            haptics,
             exits,
         } = match transact(self.t, self.name, &mut self.record.state, transaction, budget) {
             Ok(committed) => committed,
@@ -2894,6 +2907,7 @@ impl<'p> Stepping<'p> {
                         rollback_slots: Vec::new(),
                     });
                     self.pending_web_open = true;
+                    self.emit_haptics(haptics);
                     for request in ready {
                         self.apply(request);
                     }
@@ -2967,6 +2981,7 @@ impl<'p> Stepping<'p> {
             }
         }
         // An answer ends the record once the other requests have applied.
+        self.emit_haptics(haptics);
         let mut answer = None;
         for request in ready {
             match request {
@@ -3005,6 +3020,19 @@ impl<'p> Stepping<'p> {
     /// presented, so nothing is popped or dismissed. A fault is still a
     /// fault. An `exit` after something changed is a counted start that
     /// exited.
+    fn emit_haptics(&mut self, haptics: Vec<(crate::effect::HapticPreset, f32)>) {
+        if self.side != Side::Client {
+            return;
+        }
+        for (preset, intensity) in haptics {
+            if self.haptics_emitted >= crate::effect::MAX_HAPTICS_PER_STEP {
+                break;
+            }
+            self.haptics_emitted = self.haptics_emitted.saturating_add(1);
+            self.effects.push(Effect::Haptic { preset, intensity });
+        }
+    }
+
     fn exited(&mut self, budget: &mut Budget) {
         if self.starting && self.t.header.kind == PlanKind::Experience {
             match self.changed_nothing(true, budget) {
@@ -3269,6 +3297,9 @@ impl<'p> Stepping<'p> {
     /// stamps and what it knows stay, as its told sends do until they are
     /// delivered.
     fn end(&mut self, reason: Ending) {
+        if matches!(reason, Ending::Fault(_)) {
+            self.effects.retain(|effect| !matches!(effect, Effect::Haptic { .. }));
+        }
         if !self.record.presented.is_empty() {
             self.record.presented.clear();
             self.effects.push(Effect::Dismiss { reason: None });

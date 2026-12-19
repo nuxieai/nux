@@ -25,7 +25,7 @@ use crate::refusals::{
 };
 use crate::syntax::{
     Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element,
-    Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Node, Nodes, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
+    Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Node, Nodes, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
      Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
     StepCase, ThenAt, Typed, Unit, Use, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
 };
@@ -1545,6 +1545,13 @@ impl Beneath for Heading {
     }
 }
 
+/// A `haptic` heading's lines beneath are its pulses, each read on its own.
+impl Beneath for HapticTrack {
+    fn owns_beneath(&self) -> bool {
+        false
+    }
+}
+
 /// A layer's lines beneath are its states, each read on its own.
 impl Beneath for Layer {
     fn owns_beneath(&self) -> bool {
@@ -2017,19 +2024,61 @@ impl Reader<'_> {
         let before = self.refusals.len();
         let mut frames = Vec::new();
         let mut headings = Vec::new();
+        let mut haptics = Vec::new();
         let mut comments = noted(line);
         for child in &line.children {
             also(&mut comments, child);
-            if past_skipped(&child.text).starts_with(words::QUOTE) {
+            let trimmed = past_skipped(&child.text);
+            if trimmed.starts_with(words::QUOTE) {
                 let read = self.heading(child, &mut comments);
                 headings.extend(self.keep(child, read));
+            } else if leading_name(trimmed) == words::HAPTIC {
+                let read = self.haptic_track(child, &mut comments);
+                haptics.extend(self.keep(child, read));
             } else {
                 let read = self.frame(child, true);
                 frames.extend(self.keep(child, read));
             }
         }
         let broken = self.refused_within(line, before);
-        Ok(Keyframes { span: line.block(), word, name, attributes, frames, headings, broken, comments })
+        Ok(Keyframes { span: line.block(), word, name, attributes, frames, headings, haptics, broken, comments })
+    }
+
+    /// Bare `haptic` heading inside a `keyframes` block and its pulse lines.
+    fn haptic_track(&mut self, line: &Line, comments: &mut Vec<Comment>) -> Read<HapticTrack> {
+        let mut cursor = start(line)?;
+        let at = cursor.here();
+        cursor.expect_word(words::HAPTIC)?;
+        let word = cursor.since(at);
+        let attributes = cursor.attributes()?;
+        let mut pulses = Vec::new();
+        for child in &line.children {
+            also(comments, child);
+            let read = self.haptic_pulse(child);
+            pulses.extend(self.keep(child, read));
+        }
+        Ok(HapticTrack { span: line.block(), word, attributes, pulses })
+    }
+
+    /// One pulse line under `keyframes` -> `haptic`, e.g. `450ms duration=30ms intensity=0.9`.
+    fn haptic_pulse(&mut self, line: &Line) -> Read<Frame> {
+        let text = line.text.split('\n').next().unwrap_or_default();
+        let written = text.split(char::is_whitespace).next().unwrap_or_default();
+        let head = along(line.start, count(written));
+        let Some(at) = frame_at(written) else {
+            return Err(foreign::frame_head(line, Refused::new(KEYFRAMES_FRAME, head, frame_head_refused(written))));
+        };
+        let after = text.get(written.len()..).unwrap_or_default();
+        let spaces = after.chars().take_while(|c| c.is_whitespace()).count();
+        let rest_at = Pos::new(line.start.line, line.start.column.saturating_add(count(written)).saturating_add(u32::try_from(spaces).unwrap_or(u32::MAX)));
+        let mut attributes = match rest_of(line, rest_at) {
+            Some(rest) if !rest.text.trim().is_empty() => start(&rest)?.attributes()?,
+            _ => Vec::new(),
+        };
+        for child in &line.children {
+            attributes.extend(self.attribute_line(child));
+        }
+        Ok(Frame { span: line.block(), at, head, attributes })
     }
 
     /// A heading of a `keyframes` block: the quoted `id` of an element,
@@ -2609,6 +2658,19 @@ impl Reader<'_> {
             cursor.finish()?;
             childless(line, "this line of an action")?;
             return Ok(Step::Fire { span, trigger, comments: noted(line) });
+        }
+        if cursor.is_word(words::HAPTIC) && !cursor.at_assignment() && !cursor.at_call() && cursor.has_second() {
+            cursor.expect_word(words::HAPTIC)?;
+            let preset = cursor.expression()?;
+            let intensity = if cursor.eat_word(words::INTENSITY) {
+                cursor.expect(words::EQUALS)?;
+                Some(cursor.expression()?)
+            } else {
+                None
+            };
+            cursor.finish()?;
+            childless(line, "this line of an action")?;
+            return Ok(Step::Haptic { span, preset, intensity, comments: noted(line) });
         }
         if cursor.is_word(words::LET) && cursor.name_follows() {
             cursor.expect_word(words::LET)?;
@@ -4855,22 +4917,44 @@ fn expectation(cursor: &mut Cursor) -> Read<Does> {
         let (fields, paths) = cursor.sent_fields()?;
         return Ok(Does::ExpectCalled { ext, fields, paths });
     }
+    if cursor.eat_word(words::HAPTIC) {
+        let preset = cursor.text("a haptic preset in quotes, as `\"selection\"`")?;
+        let intensity = if cursor.eat_word(words::INTENSITY) {
+            cursor.expect(words::EQUALS)?;
+            Some(cursor.expression()?)
+        } else {
+            None
+        };
+        return Ok(Does::ExpectHaptic { preset, intensity });
+    }
     if cursor.eat_word(words::NOT) {
+        if cursor.eat_word(words::HAPTIC) {
+            let preset = if cursor.at_text() {
+                Some(cursor.text("a haptic preset in quotes, as `\"selection\"`")?)
+            } else {
+                None
+            };
+            return Ok(Does::ExpectNotHaptic(preset));
+        }
         let made = if cursor.eat_word(words::SENT) {
             Made::Sent
         } else if cursor.eat_word(words::CALLED) {
             Made::Called
         } else {
             let forms = format!(
-                "`{}` or `{}`: `{} {} {} exposed`, `{} {} {} redeem`",
+                "`{}`, `{}` or `{}`: `{} {} {} exposed`, `{} {} {} redeem`, `{} {} {}`",
                 words::SENT,
+                words::CALLED,
+                words::HAPTIC,
+                words::EXPECT,
+                words::NOT,
+                words::SENT,
+                words::EXPECT,
+                words::NOT,
                 words::CALLED,
                 words::EXPECT,
                 words::NOT,
-                words::SENT,
-                words::EXPECT,
-                words::NOT,
-                words::CALLED
+                words::HAPTIC
             );
             return Err(cursor.expected(SYNTAX_EXPECTED, &forms));
         };
@@ -4886,6 +4970,7 @@ fn expectation(cursor: &mut Cursor) -> Read<Does> {
     }
     let not_sent = format!("{} {}", words::NOT, words::SENT);
     let not_called = format!("{} {}", words::NOT, words::CALLED);
+    let not_haptic = format!("{} {}", words::NOT, words::HAPTIC);
     Err(cursor.expected(
         SYNTAX_EXPECTED,
         &words::either(&[
@@ -4901,6 +4986,8 @@ fn expectation(cursor: &mut Cursor) -> Read<Does> {
             &not_sent,
             words::CALLED,
             &not_called,
+            words::HAPTIC,
+            &not_haptic,
         ]),
     ))
 }

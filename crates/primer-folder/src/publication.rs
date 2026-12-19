@@ -737,8 +737,9 @@ impl Publication {
             })
             .collect();
 
+        let has_haptics_field = if built.has_haptics { "\"hasHaptics\":true," } else { "" };
         format!(
-            "{{\"clientExterns\":[{}],\"entryEvents\":[{}],\"hasModel3d\":{has_model3d},\"hasNativeShaders\":{has_native_shaders},\"hasScripts\":{has_scripts},\"libraries\":[{}],\"requiredClientResources\":[{}]}}",
+            "{{\"clientExterns\":[{}],\"entryEvents\":[{}],{has_haptics_field}\"hasModel3d\":{has_model3d},\"hasNativeShaders\":{has_native_shaders},\"hasScripts\":{has_scripts},\"libraries\":[{}],\"requiredClientResources\":[{}]}}",
             externs_json.join(","),
             entries_json.join(","),
             libraries_json.join(","),

@@ -637,6 +637,13 @@ impl<'p> Code<'p> {
         self.add(Op::Fire { object, trigger });
     }
 
+    /// `haptic <preset> [intensity=<num>]` inside a client or component action.
+    pub(super) fn haptic(&mut self, has_intensity: bool) {
+        let instr = Instr::Haptic { has_intensity };
+        self.typed_only(&instr, None, false);
+        self.add(Op::I(instr));
+    }
+
     /// The values a resource asks its source `source` with, its declared
     /// values on the stack: the plan's body makes the record of them.
     pub(super) fn asks_with(&mut self, source: &str, declared: &[&Ty]) {

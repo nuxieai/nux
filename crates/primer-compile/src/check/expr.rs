@@ -4568,6 +4568,9 @@ pub(super) fn steps_set(steps: &[syn::Step], name: &str) -> bool {
         syn::Step::Send { mutation, call, .. } => mutation.text == name || expr_asks(call, name),
         syn::Step::Refresh { read, .. } => read.text == name,
         syn::Step::Fire { .. } => false,
+        syn::Step::Haptic { preset, intensity, .. } => {
+            expr_asks(preset, name) || intensity.as_ref().is_some_and(|expr| expr_asks(expr, name))
+        }
         syn::Step::Let { value, .. } => expr_asks(value, name),
         syn::Step::Call { call, .. } => expr_asks(call, name),
         syn::Step::If { condition, then, otherwise, .. } => {

@@ -1061,6 +1061,8 @@ fn instruction(out: &mut impl Write, instr: Instr) -> fmt::Result {
         Instr::StoreOwn(n) => write!(out, "store_own {n}"),
         Instr::CallProp(n) => write!(out, "call_prop {n}"),
         Instr::Fire { object, trigger } => write!(out, "fire o{} s{}", object.0, trigger.0),
+        Instr::Haptic { has_intensity: true } => write!(out, "haptic intensity"),
+        Instr::Haptic { has_intensity: false } => write!(out, "haptic"),
         Instr::Go { route, replace } => write!(out, "go p{} replace={replace}", route.0),
         Instr::Router(RouterOp::Path { route, count }) => write!(out, "path w{} {count}", route.0),
         Instr::Router(RouterOp::EntryParam(n)) => write!(out, "entry_param {n}"),

@@ -292,7 +292,7 @@ fn has_binding_named(tables: &Tables, bindings: &[BindingId], wanted: &str) -> b
     })
 }
 
-fn f32_to_clean_f64(v: f32) -> f64 {
+pub(crate) fn f32_to_clean_f64(v: f32) -> f64 {
     if v == 0.0 {
         return 0.0;
     }

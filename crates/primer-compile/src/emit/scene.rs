@@ -6039,6 +6039,9 @@ impl<'p> Emit<'p> {
         } else if element.press.is_some() || element.toggle.is_some() || element.select.is_some() || element.option.is_some() || has_active {
             css.push(property(keys.get("LayoutCssStyleBase::pressablePropertyKey"), V::Uint(1)));
         }
+        if self.element_haptic_prepare(viewed.decl, element) {
+            css.push(property(keys.get("LayoutCssStyleBase::hapticPreparePropertyKey"), V::Bool(true)));
+        }
         if let Some(direction) = direction.and_then(|word| Keywords::Direction.value(word)) {
             css.push(property(keys.get("LayoutCssStyleBase::flexDirectionPropertyKey"), V::Uint(direction)));
         }
