@@ -432,7 +432,28 @@ class AbiAndElfContractTests(unittest.TestCase):
         ])
         self.assertEqual(
             android_elf_api23._decode_android_packed_rela_types(valid_aps2, "test.so"),
-            [1027, 1027],
+            {1027},
+        )
+        # LLD zero-padding suffix after layout convergence must be accepted, non-zero trailing bytes rejected.
+        self.assertEqual(
+            android_elf_api23._decode_android_packed_rela_types(valid_aps2 + b"\x00\x00\x00", "test.so"),
+            {1027},
+        )
+        with self.assertRaisesRegex(ValueError, "non-zero trailing bytes"):
+            android_elf_api23._decode_android_packed_rela_types(valid_aps2 + b"\x00\x01", "test.so")
+        # Fully grouped APS2 entry with huge group_size must verify in O(1) without materializing entries.
+        huge_grouped_aps2 = b"".join([
+            b"APS2",
+            encode_sleb128(10**9),     # num_relocs
+            encode_sleb128(0x100),     # base offset
+            encode_sleb128(10**9),     # group_size
+            encode_sleb128(1 | 2),     # grouped_by_info | grouped_by_offset_delta (no per-entry bytes)
+            encode_sleb128(8),         # offset delta
+            encode_sleb128(1027),      # R_AARCH64_RELATIVE
+        ])
+        self.assertEqual(
+            android_elf_api23._decode_android_packed_rela_types(huge_grouped_aps2, "test.so"),
+            {1027},
         )
         # APS2 table containing a native TLS relocation (R_AARCH64_TLSDESC = 1031) must be rejected.
         tls_aps2 = b"".join([
@@ -478,24 +499,52 @@ class AbiAndElfContractTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "APS2 magic"):
             android_elf_api23._decode_android_packed_rela_types(b"BAD!", "test.so")
-        with self.assertRaisesRegex(ValueError, "both DT_RELA and DT_ANDROID_RELA"):
-            android_elf_api23._validate_no_native_elf_tls(
-                data=fake_elf(183),
-                e_machine=183,
-                sections=[],
-                dt_rela=0x1000,
-                dt_relasz=24,
-                dt_relaent=24,
-                dt_android_rela=0x2000,
-                dt_android_relasz=len(valid_aps2),
-                dt_rel=None,
-                dt_relsz=None,
-                dt_relent=None,
-                dt_jmprel=None,
-                dt_pltrelsz=None,
-                dt_pltrel=None,
-                label="test.so",
-            )
+        # Independent DT_RELA and DT_ANDROID_RELA tables are both accepted by Android API 23 linker.
+        mixed_elf = fake_elf(183)
+        rela_entry = struct.pack("<QQq", 0x1000, 1027, 0)
+        mixed_buf = mixed_elf + rela_entry + valid_aps2
+        rela_off = len(mixed_elf)
+        aps2_off = rela_off + len(rela_entry)
+        android_elf_api23._validate_no_native_elf_tls(
+            data=mixed_buf,
+            e_machine=183,
+            sections=[
+                android_elf_api23._ElfSection(
+                    sh_type=4,
+                    sh_flags=0x2,
+                    sh_offset=rela_off,
+                    sh_size=len(rela_entry),
+                    sh_link=0,
+                    sh_entsize=24,
+                    sh_name=0,
+                    sh_addr=0x2000,
+                    sh_info=0,
+                    sh_addralign=8,
+                ),
+                android_elf_api23._ElfSection(
+                    sh_type=0x60000002,
+                    sh_flags=0x2,
+                    sh_offset=aps2_off,
+                    sh_size=len(valid_aps2),
+                    sh_link=0,
+                    sh_entsize=0,
+                    sh_name=0,
+                    sh_addr=0x3000,
+                    sh_info=0,
+                    sh_addralign=1,
+                ),
+            ],
+            dt_rela=None,
+            dt_relasz=None,
+            dt_relaent=None,
+            dt_rel=None,
+            dt_relsz=None,
+            dt_relent=None,
+            dt_jmprel=None,
+            dt_pltrelsz=None,
+            dt_pltrel=None,
+            label="test.so",
+        )
 
         empty_elf = fake_elf(183)
         with self.assertRaisesRegex(ValueError, "DT_REL relocations are unsupported"):
