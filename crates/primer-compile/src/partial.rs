@@ -46,16 +46,38 @@ pub enum EditCompletion {
 }
 
 /// Completes a streaming `.pr` `Write` prefix into the largest syntactically
-/// plausible prefix, closing open `text "..."` literals for live typing, trimming
-/// incomplete trailing attributes/templates/bracket continuations, and pruning
-/// dangling childless block headers (bounded to at most 16 passes).
+/// plausible prefix `<= MAX_SOURCE_BYTES`, closing open `text "..."` literals for
+/// live typing, trimming incomplete trailing attributes/templates/bracket
+/// continuations, and pruning dangling childless block headers (bounded to at most
+/// 16 passes).
 pub fn complete_write(partial: &str) -> String {
     if partial.is_empty() {
         return String::new();
     }
-    let mut candidate = repair_eof_lexical(partial);
+    let bounded = truncate_to_utf8_limit(partial, MAX_SOURCE_BYTES);
+    let mut candidate = repair_eof_lexical(bounded);
+    if candidate.len() > MAX_SOURCE_BYTES {
+        let last_line_start = candidate
+            .rfind('\n')
+            .map_or(0, |pos| pos.saturating_add(1));
+        candidate = trim_trailing_newline_before(&candidate, last_line_start);
+        if candidate.len() > MAX_SOURCE_BYTES {
+            candidate = truncate_to_utf8_limit(&candidate, MAX_SOURCE_BYTES).to_owned();
+        }
+    }
     prune_tail_in_context("", &mut candidate, "");
     candidate
+}
+
+fn truncate_to_utf8_limit(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    text.get(..end).unwrap_or_default()
 }
 
 /// Single-entry convenience wrapper delegating to [`complete_edits`].
@@ -402,93 +424,266 @@ fn first_refusal_in_range(
     None
 }
 
-/// O(1) indexed line boundaries `(line_start_byte, line_end_byte_no_newline)` for a
-/// 1-based line number using precomputed `line_starts`.
-fn indexed_line_bounds(source: &str, line_starts: &[usize], one_based_line: u32) -> (usize, usize) {
-    let idx = usize::try_from(one_based_line.saturating_sub(1)).unwrap_or(0);
-    let start = line_starts.get(idx).copied().unwrap_or(0);
-    let next_start = line_starts
-        .get(idx.saturating_add(1))
-        .copied()
-        .unwrap_or(source.len());
-    let end = if next_start > start
-        && source.as_bytes().get(next_start.saturating_sub(1)) == Some(&b'\n')
-    {
-        let before_nl = next_start.saturating_sub(1);
-        if before_nl > start
-            && source.as_bytes().get(before_nl.saturating_sub(1)) == Some(&b'\r')
-        {
-            before_nl.saturating_sub(1)
-        } else {
-            before_nl
-        }
-    } else {
-        next_start
-    };
-    (start, end)
+/// Precomputed per-line offsets enabling O(1) line start, line end, and trailing
+/// non-whitespace checks across arbitrarily many same-line matches.
+struct LineIndex {
+    starts: Vec<usize>,
+    /// Byte offset immediately after the last non-whitespace byte (`!= ' ', '\t', '\r'`)
+    /// on each 0-based line (equal to `starts[i]` for blank lines).
+    last_non_ws: Vec<usize>,
 }
 
-/// Identifies indices in `cut_ranges` whose lines touch a refusal in `refusals`
-/// or whose final line is a dangling childless header, using O(1) indexed line
-/// boundaries (`line_starts`) and checking each line at most once for dangling headers.
+impl LineIndex {
+    fn of(source: &str) -> Self {
+        let mut starts = vec![0usize];
+        let mut last_non_ws = Vec::new();
+        let mut cur_last = 0usize;
+
+        for (idx, &byte) in source.as_bytes().iter().enumerate() {
+            if byte == b'\n' {
+                last_non_ws.push(cur_last);
+                let next_start = idx.saturating_add(1);
+                starts.push(next_start);
+                cur_last = next_start;
+            } else if byte != b' ' && byte != b'\t' && byte != b'\r' {
+                cur_last = idx.saturating_add(1);
+            }
+        }
+        last_non_ws.push(cur_last);
+
+        Self {
+            starts,
+            last_non_ws,
+        }
+    }
+
+    fn line_of(&self, byte_offset: usize) -> u32 {
+        let idx = self.starts.partition_point(|&start| start <= byte_offset);
+        u32::try_from(idx.max(1)).unwrap_or(u32::MAX)
+    }
+
+    /// O(1) `(line_start_byte, line_end_byte_no_newline)` for a 1-based line number.
+    fn bounds(&self, source: &str, one_based_line: u32) -> (usize, usize) {
+        let idx = usize::try_from(one_based_line.saturating_sub(1)).unwrap_or(0);
+        let start = self.starts.get(idx).copied().unwrap_or(0);
+        let next_start = self
+            .starts
+            .get(idx.saturating_add(1))
+            .copied()
+            .unwrap_or(source.len());
+        let end = if next_start > start
+            && source.as_bytes().get(next_start.saturating_sub(1)) == Some(&b'\n')
+        {
+            let before_nl = next_start.saturating_sub(1);
+            if before_nl > start
+                && source.as_bytes().get(before_nl.saturating_sub(1)) == Some(&b'\r')
+            {
+                before_nl.saturating_sub(1)
+            } else {
+                before_nl
+            }
+        } else {
+            next_start
+        };
+        (start, end)
+    }
+
+    /// O(1) check whether any non-whitespace byte appears after `byte_offset` on
+    /// `one_based_line`.
+    fn has_non_ws_after(&self, one_based_line: u32, byte_offset: usize) -> bool {
+        let idx = usize::try_from(one_based_line.saturating_sub(1)).unwrap_or(0);
+        self.last_non_ws
+            .get(idx)
+            .is_some_and(|&last| last > byte_offset)
+    }
+}
+
+/// Finds all balanced multi-line `(`/`[` bracket spans `(open_byte, close_byte, open_line, close_line)`
+/// in a single O(N) pass, sorted by `open_byte`, so cuts inside an existing multi-line
+/// continuation detect refusals on the enclosing closing delimiter (e.g. `]` on the next line).
+fn multiline_bracket_spans(source: &str, lines: &LineIndex) -> Vec<(usize, usize, u32, u32)> {
+    let mut within = Within::Code;
+    let mut escaped = false;
+    let mut at_line_indent = true;
+    let mut in_comment = false;
+    let mut stack: Vec<(usize, u32)> = Vec::new();
+    let mut spans: Vec<(usize, usize, u32, u32)> = Vec::new();
+
+    let mut chars = source.char_indices().peekable();
+    while let Some((byte, c)) = chars.next() {
+        if c == '\n' {
+            within = Within::Code;
+            escaped = false;
+            in_comment = false;
+            at_line_indent = true;
+            continue;
+        }
+        if in_comment {
+            continue;
+        }
+        if at_line_indent {
+            if c == ' ' || c == '\t' || c == '\r' {
+                continue;
+            }
+            if c == '/' && chars.peek().is_some_and(|&(_, next)| next == '/') {
+                in_comment = true;
+                at_line_indent = false;
+                continue;
+            }
+            at_line_indent = false;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        within = match within {
+            Within::Code if c == words::QUOTE => Within::Text,
+            Within::Code if c == words::TEMPLATE => Within::Template,
+            Within::Code if words::OPENERS.contains(&c) => {
+                stack.push((byte, lines.line_of(byte)));
+                Within::Code
+            }
+            Within::Code if words::CLOSERS.contains(&c) => {
+                if let Some((open_byte, open_line)) = stack.pop() {
+                    let close_line = lines.line_of(byte);
+                    if close_line > open_line {
+                        spans.push((open_byte, byte.saturating_add(1), open_line, close_line));
+                    }
+                }
+                Within::Code
+            }
+            Within::Code => Within::Code,
+            state @ (Within::Text | Within::Template | Within::ValueText)
+                if c == words::ESCAPE =>
+            {
+                escaped = true;
+                state
+            }
+            Within::Text if c == words::QUOTE => Within::Code,
+            Within::Template | Within::Value if c == words::TEMPLATE => Within::Code,
+            Within::Template
+                if c == words::TEMPLATE_VALUE
+                    && chars
+                        .peek()
+                        .is_some_and(|&(_, next)| next == words::TEMPLATE_VALUE_OPEN) =>
+            {
+                chars.next();
+                Within::Value
+            }
+            Within::Value if c == words::TEMPLATE_VALUE_CLOSE => Within::Template,
+            Within::Value if c == words::QUOTE => Within::ValueText,
+            Within::ValueText if c == words::QUOTE => Within::Value,
+            other => other,
+        };
+    }
+    spans.sort_unstable_by_key(|&(open_byte, close_byte, _, _)| (open_byte, close_byte));
+    spans
+}
+
+/// Returns the broadest enclosing `(open_line, close_line)` from `bracket_spans`
+/// containing `cut_start..=cut_end`, if any.
+fn enclosing_multiline_lines(
+    bracket_spans: &[(usize, usize, u32, u32)],
+    cut_start: usize,
+    cut_end: usize,
+) -> Option<(u32, u32)> {
+    if bracket_spans.is_empty() {
+        return None;
+    }
+    let upper = bracket_spans.partition_point(|&(open_byte, _, _, _)| open_byte <= cut_start);
+    let mut best: Option<(u32, u32)> = None;
+    for &(open_byte, close_byte, open_line, close_line) in bracket_spans.get(..upper)? {
+        if open_byte <= cut_start && cut_end <= close_byte {
+            best = Some(match best {
+                Some((min_l, max_l)) => (min_l.min(open_line), max_l.max(close_line)),
+                None => (open_line, close_line),
+            });
+        }
+    }
+    best
+}
+
+/// Identifies indices in `cut_ranges` whose lines (or enclosing multi-line bracket
+/// continuation) touch a refusal in `refusals` or whose last code line is a dangling
+/// childless header, using O(1) indexed line checks (`LineIndex`).
 fn find_refused_cuts(
     spliced: &str,
-    line_starts: &[usize],
+    lines: &LineIndex,
     cut_ranges: &[(usize, usize)],
     refusals: &[(u32, u32, u32, &'static str)],
+    old_ends_with_newline: bool,
     replacement_has_open_lex: bool,
 ) -> Vec<usize> {
-    let mut last_checked_dangling_line: Option<u32> = None;
-    let mut last_line_was_dangling = false;
+    let bracket_spans = if refusals.is_empty() {
+        Vec::new()
+    } else {
+        multiline_bracket_spans(spliced, lines)
+    };
+    let mut last_checked_dangling_key: Option<(u32, u32)> = None;
+    let mut last_dangling = false;
 
     cut_ranges
         .iter()
         .enumerate()
         .filter_map(|(idx, &(cut_start, cut_end))| {
-            let effective_end = cut_effective_end(spliced, cut_start, cut_end);
-            let start_line = line_number_at(line_starts, cut_start);
-            let end_line = line_number_at(line_starts, effective_end);
-            let next_line = if replacement_has_open_lex {
+            let effective_end =
+                cut_effective_end(spliced, cut_start, cut_end, old_ends_with_newline);
+            let start_line = lines.line_of(cut_start);
+            let end_line = lines.line_of(effective_end);
+            let mut check_start = start_line;
+            let mut check_end = if replacement_has_open_lex {
                 end_line.saturating_add(1)
             } else {
                 end_line
             };
-            if first_refusal_in_range(refusals, start_line, next_line).is_some() {
+            if let Some((enc_start, enc_end)) =
+                enclosing_multiline_lines(&bracket_spans, cut_start, effective_end)
+            {
+                check_start = check_start.min(enc_start);
+                check_end = check_end.max(enc_end);
+            }
+            if first_refusal_in_range(refusals, check_start, check_end).is_some() {
                 return Some(idx);
             }
 
-            // Only check dangling childless headers once per ending line, and only
-            // when the cut reaches the end of that line (no non-whitespace inline suffix).
-            let (_, end_line_end) = indexed_line_bounds(spliced, line_starts, end_line);
-            let same_line_tail = spliced
-                .get(effective_end..end_line_end)
-                .unwrap_or_default();
-            if !same_line_tail.trim().is_empty() {
+            // O(1) check: if non-whitespace remains after the cut on its ending line,
+            // it cannot be a dangling childless block header.
+            if lines.has_non_ws_after(end_line, effective_end) {
                 return None;
             }
-            if last_checked_dangling_line == Some(end_line) {
-                return last_line_was_dangling.then_some(idx);
+            let key = (start_line, end_line);
+            if last_checked_dangling_key == Some(key) {
+                return last_dangling.then_some(idx);
             }
-            let (end_line_start, _) = indexed_line_bounds(spliced, line_starts, end_line);
-            let last_line_text = spliced
-                .get(end_line_start..effective_end)
-                .unwrap_or_default();
+            let (region_start, _) = lines.bounds(spliced, start_line);
+            let (_, end_line_end) = lines.bounds(spliced, end_line);
+            let cut_region = spliced.get(region_start..effective_end).unwrap_or_default();
             let after_end = spliced.get(end_line_end..).unwrap_or_default();
-            let dangling = !last_line_text.trim().is_empty()
-                && !last_line_text.trim_start().starts_with("//")
-                && is_dangling_tail_header(last_line_text, after_end);
-            last_checked_dangling_line = Some(end_line);
-            last_line_was_dangling = dangling;
+            // Inspect the last non-blank, non-comment code line in the cut region so
+            // `if ready\n        ` and `if ready\n      // note` are caught.
+            let dangling = last_code_line_in_middle(cut_region, start_line)
+                .and_then(|(ls, le, _)| cut_region.get(ls..le))
+                .is_some_and(|last_code_line| is_dangling_tail_header(last_code_line, after_end));
+            last_checked_dangling_key = Some(key);
+            last_dangling = dangling;
             dangling.then_some(idx)
         })
         .collect()
 }
 
-/// If a cut ends right after a `\n`, returns the byte position before that
-/// terminating line break so the next untouched sibling line is not included in
-/// the cut's line range.
-fn cut_effective_end(spliced: &str, cut_start: usize, cut_end: usize) -> usize {
-    if cut_end > cut_start && spliced.as_bytes().get(cut_end.saturating_sub(1)) == Some(&b'\n') {
+/// Strips a trailing line break from `cut_end` ONLY when `old_ends_with_newline` is
+/// true (meaning the line after `\n` is an untouched sibling line, NOT an inline
+/// suffix displaced onto a new line by a newly inserted `\n`).
+fn cut_effective_end(
+    spliced: &str,
+    cut_start: usize,
+    cut_end: usize,
+    old_ends_with_newline: bool,
+) -> usize {
+    if old_ends_with_newline
+        && cut_end > cut_start
+        && spliced.as_bytes().get(cut_end.saturating_sub(1)) == Some(&b'\n')
+    {
         let before_nl = cut_end.saturating_sub(1);
         if before_nl > cut_start
             && spliced.as_bytes().get(before_nl.saturating_sub(1)) == Some(&b'\r')
@@ -515,10 +710,13 @@ struct RepairRegion {
     end: usize,
     /// Trailing untouched bytes on the final line of this region (after a single cut).
     tail_len: usize,
-    /// Individual `(cut_start_rel, cut_end_rel)` ranges inside a merged multi-cut
-    /// single-line region so broken tokens can be excised without deleting the
-    /// enclosing element or untouched attributes.
-    merged_cuts: Vec<(usize, usize)>,
+    /// Individual `(cut_start_rel, cut_end_rel)` ranges inside this region so
+    /// incomplete single-line tokens (including parenthesized expressions and
+    /// zero-width cuts) can be excised cleanly without dropping untouched attributes.
+    cut_spans: Vec<(usize, usize)>,
+    /// True when the cut sits inside a single-line balanced-bracket or multi-cut
+    /// attribute token where token excision preserves untouched sibling attributes.
+    can_excise_tokens: bool,
     trimmed_token_once: bool,
     done: bool,
 }
@@ -535,15 +733,21 @@ fn complete_partial_final_entry(
     old_ends_with_newline: bool,
     partial_new: &str,
 ) -> EditCompletion {
-    // If `old` ended with a line break and `partial_new` is non-empty without its
-    // trailing newline yet, restore that line boundary unconditionally so a trailing
-    // `// comment` or trailing spaces can never swallow or re-indent the untouched
-    // sibling line after `old`.
-    let base_replacement: String;
-    let primary_new: &str = if old_ends_with_newline
-        && !partial_new.is_empty()
+    // If `old` ended with a line break and `partial_new` does not end with one yet:
+    // - When `partial_new` is non-empty, restore `\n` so trailing comments/spaces
+    //   never swallow or re-indent the untouched sibling line.
+    // - When `partial_new` is empty AND any match starts mid-line (preserving leading
+    //   indentation before `old`), restore `\n` so that indentation does not merge
+    //   into the following sibling line and corrupt its indent.
+    let mid_line_match = found.iter().any(|&start| {
+        start > 0 && contents.as_bytes().get(start.saturating_sub(1)) != Some(&b'\n')
+    });
+    let need_restored_nl = old_ends_with_newline
         && !partial_new.ends_with('\n')
-    {
+        && (!partial_new.is_empty() || mid_line_match);
+
+    let base_replacement: String;
+    let primary_new: &str = if need_restored_nl {
         base_replacement = format!("{partial_new}\n");
         &base_replacement
     } else {
@@ -553,41 +757,48 @@ fn complete_partial_final_entry(
     let Some((raw_spliced, raw_cuts)) = splice_all(contents, found, old_len, primary_new) else {
         return EditCompletion::Unmatched;
     };
-    let raw_line_starts = line_start_offsets(&raw_spliced);
+    let raw_lines = LineIndex::of(&raw_spliced);
     let raw_refusals = refusal_spans(&raw_spliced);
     let raw_open_lex = has_unclosed_lexical_state(primary_new);
     let raw_bad = find_refused_cuts(
         &raw_spliced,
-        &raw_line_starts,
+        &raw_lines,
         &raw_cuts,
         &raw_refusals,
+        old_ends_with_newline,
         raw_open_lex,
     );
-    if raw_bad.is_empty() && !has_newly_unclosed_enclosing_bracket(contents, &raw_spliced, &raw_cuts) {
+    if raw_bad.is_empty()
+        && !has_newly_unclosed_enclosing_bracket(contents, &raw_spliced, &raw_cuts)
+    {
         return EditCompletion::Completed(raw_spliced);
     }
 
     // If `partial_new` ended with a trailing lone `\` escape, try stripping it
     // against the existing inline suffix before synthesizing quotes or dropping text.
-    let (mut working, mut line_starts, cut_ranges, bad_indices) =
+    let (mut working, mut lines, cut_ranges, bad_indices) =
         if has_trailing_odd_backslashes(partial_new) {
             let mut stripped = partial_new.to_owned();
             stripped.pop();
-            if old_ends_with_newline && !stripped.is_empty() && !stripped.ends_with('\n') {
+            if old_ends_with_newline
+                && !stripped.ends_with('\n')
+                && (!stripped.is_empty() || mid_line_match)
+            {
                 stripped.push('\n');
             }
             let Some((alt_spliced, alt_cuts)) = splice_all(contents, found, old_len, &stripped)
             else {
                 return EditCompletion::Unmatched;
             };
-            let alt_line_starts = line_start_offsets(&alt_spliced);
+            let alt_lines = LineIndex::of(&alt_spliced);
             let alt_refusals = refusal_spans(&alt_spliced);
             let alt_open_lex = has_unclosed_lexical_state(&stripped);
             let alt_bad = find_refused_cuts(
                 &alt_spliced,
-                &alt_line_starts,
+                &alt_lines,
                 &alt_cuts,
                 &alt_refusals,
+                old_ends_with_newline,
                 alt_open_lex,
             );
             if alt_bad.is_empty()
@@ -596,20 +807,19 @@ fn complete_partial_final_entry(
                 return EditCompletion::Completed(alt_spliced);
             }
             if alt_bad.len() <= raw_bad.len() {
-                (alt_spliced, alt_line_starts, alt_cuts, alt_bad)
+                (alt_spliced, alt_lines, alt_cuts, alt_bad)
             } else {
-                (raw_spliced, raw_line_starts, raw_cuts, raw_bad)
+                (raw_spliced, raw_lines, raw_cuts, raw_bad)
             }
         } else {
-            (raw_spliced, raw_line_starts, raw_cuts, raw_bad)
+            (raw_spliced, raw_lines, raw_cuts, raw_bad)
         };
 
     // If replacing `old` removed a closing bracket (`]`/`)`) for an enclosing
     // multi-line continuation opened before a cut (e.g. `old = "2\n  ]"`,
-    // `partial_new = "3"`), try restoring those missing closers at the cut boundary
-    // before falling into line pruning.
+    // `partial_new = "3"`), try restoring those missing closers at the cut boundary.
     if let Some(closed_brackets) =
-        try_close_enclosing_brackets(contents, &working, &cut_ranges)
+        try_close_enclosing_brackets(contents, &working, &cut_ranges, old_ends_with_newline)
     {
         if closed_brackets.len() > MAX_SOURCE_BYTES {
             return EditCompletion::Unmatched;
@@ -620,56 +830,71 @@ fn complete_partial_final_entry(
         }
     }
 
+    // Track whether any refused cut sat inside an enclosing multi-line continuation
+    // (whose original version in `contents` had zero refusals), so if pruning cannot
+    // repair the enclosing continuation cleanly we fall back to `contents`.
+    let before_refusals_empty = refusal_spans(contents).is_empty();
+    let initial_bracket_spans = multiline_bracket_spans(&working, &lines);
+    let any_cut_inside_multiline_brackets = bad_indices.iter().any(|&idx| {
+        cut_ranges.get(idx).is_some_and(|&(cs, ce)| {
+            let eff = cut_effective_end(&working, cs, ce, old_ends_with_newline);
+            enclosing_multiline_lines(&initial_bracket_spans, cs, eff).is_some()
+        })
+    });
+
     // Build strictly disjoint line-bounded regions using O(1) indexed line bounds.
     let mut regions: Vec<RepairRegion> = Vec::with_capacity(bad_indices.len());
     for idx in bad_indices {
         let Some(&(cut_start, cut_end)) = cut_ranges.get(idx) else {
             continue;
         };
-        let start_line = line_number_at(&line_starts, cut_start);
-        let (line_start, _) = indexed_line_bounds(&working, &line_starts, start_line);
-        let ends_at_nl = cut_end > cut_start
+        let start_line = lines.line_of(cut_start);
+        let (line_start, _) = lines.bounds(&working, start_line);
+        let ends_at_sibling_nl = old_ends_with_newline
+            && cut_end > cut_start
             && working.as_bytes().get(cut_end.saturating_sub(1)) == Some(&b'\n');
-        let (line_end, tail_len, eff_end) = if ends_at_nl {
-            let eff = cut_effective_end(&working, cut_start, cut_end);
+        let (line_end, tail_len, eff_end) = if ends_at_sibling_nl {
+            let eff = cut_effective_end(&working, cut_start, cut_end, true);
             (eff, 0usize, eff)
         } else {
-            let end_line = line_number_at(&line_starts, cut_end);
-            let (_, end_line_end) = indexed_line_bounds(&working, &line_starts, end_line);
+            let end_line = lines.line_of(cut_end);
+            let (_, end_line_end) = lines.bounds(&working, end_line);
             (end_line_end, end_line_end.saturating_sub(cut_end), cut_end)
         };
 
         if let Some(prev) = regions.last_mut()
             && line_start <= prev.end
         {
-            // Merge multiple refused cuts sharing a line while preserving their
-            // individual cut spans relative to `prev.start`.
-            if prev.merged_cuts.is_empty() {
-                let first_cut_end = prev.end.saturating_sub(prev.tail_len);
-                prev.merged_cuts.push((
-                    prev.start.saturating_sub(prev.start),
-                    first_cut_end.saturating_sub(prev.start),
-                ));
-            }
-            prev.merged_cuts.push((
+            prev.cut_spans.push((
                 cut_start.saturating_sub(prev.start),
                 eff_end.saturating_sub(prev.start),
             ));
             prev.end = prev.end.max(line_end);
             prev.tail_len = 0;
+            prev.can_excise_tokens = true;
         } else {
-            let mut merged_cuts = Vec::new();
-            // Store the first cut's exact local range in case a second cut on the
-            // same line merges into this region on the next iteration.
-            merged_cuts.push((
-                cut_start.saturating_sub(line_start),
-                eff_end.saturating_sub(line_start),
-            ));
+            let single_line = !working
+                .get(line_start..line_end)
+                .unwrap_or_default()
+                .contains('\n');
+            // For a single-line cut inside a parenthesized attribute expression
+            // (e.g. `column width=(12. + 3) height=20 opacity=1`), token excision
+            // removes ONLY that containing `width=(...)` attribute while keeping
+            // untouched attributes on both sides.
+            let cut_inside_inline_brackets = single_line
+                && tail_len > 0
+                && !scan_lex(working.get(line_start..cut_start).unwrap_or_default())
+                    .open_brackets
+                    .is_empty();
             regions.push(RepairRegion {
                 start: line_start,
                 end: line_end,
                 tail_len,
-                merged_cuts,
+                cut_spans: vec![(
+                    cut_start.saturating_sub(line_start),
+                    eff_end.saturating_sub(line_start),
+                )],
+                can_excise_tokens: cut_inside_inline_brackets,
                 trimmed_token_once: false,
                 done: false,
             });
@@ -677,19 +902,29 @@ fn complete_partial_final_entry(
     }
 
     // Pass 0: batched lexical repair across all disjoint regions in ONE linear pass.
-    // For merged multi-cut lines, excise only the broken tokens covering the cuts so
-    // the element header and untouched attributes survive intact.
+    // For multi-cut lines or single-line cuts inside balanced inline brackets, excise
+    // only the broken top-level tokens covering the cuts.
     let Some(repaired_pass0) = rebuild_with_regions(&working, &mut regions, |region, slice| {
-        if region.merged_cuts.len() > 1 {
-            let excised = excise_cut_tokens_on_line(slice, &region.merged_cuts);
-            region.merged_cuts.clear();
+        if region.can_excise_tokens && !slice.contains('\n') {
+            let excised = excise_cut_tokens_on_line(slice, &region.cut_spans);
+            region.cut_spans.clear();
+            region.can_excise_tokens = false;
+            region.tail_len = 0;
             return excised;
         }
-        region.merged_cuts.clear();
+        region.cut_spans.clear();
+        region.can_excise_tokens = false;
         if region.tail_len > 0 && region.tail_len <= slice.len() {
             let split = slice.len().saturating_sub(region.tail_len);
             let before_cut = slice.get(..split).unwrap_or_default();
             let tail = slice.get(split..).unwrap_or_default();
+            // Only preserve inline `tail` directly when `before_cut` doesn't insert
+            // a new line break right in front of `tail` (which would leave `tail`
+            // dangling on a badly indented new line).
+            if before_cut.ends_with('\n') {
+                region.tail_len = 0;
+                return repair_eof_lexical(before_cut);
+            }
             let repaired_before = repair_eof_lexical(before_cut);
             let mut out = String::with_capacity(repaired_before.len().saturating_add(tail.len()));
             out.push_str(&repaired_before);
@@ -709,7 +944,7 @@ fn complete_partial_final_entry(
             break;
         }
         let refusals = refusal_spans(&working);
-        line_starts = line_start_offsets(&working);
+        lines = LineIndex::of(&working);
         let mut any_changed = false;
 
         let Some(next_working) = rebuild_with_regions(&working, &mut regions, |region, slice| {
@@ -720,8 +955,8 @@ fn complete_partial_final_entry(
                 region.done = true;
                 return String::new();
             }
-            let r_start_line = line_number_at(&line_starts, region.start);
-            let r_end_line = line_number_at(&line_starts, region.end);
+            let r_start_line = lines.line_of(region.start);
+            let r_end_line = lines.line_of(region.end);
             let refusal_id = first_refusal_in_range(&refusals, r_start_line, r_end_line);
             let after_region = working.get(region.end..).unwrap_or_default();
 
@@ -736,7 +971,8 @@ fn complete_partial_final_entry(
                     let tail = slice.get(split..).unwrap_or_default();
                     if !region.trimmed_token_once
                         && !is_header_prunable_id(id)
-                        && let Some((ls, le, _)) = last_code_line_in_middle(before_cut, r_start_line)
+                        && let Some((ls, le, _)) =
+                            last_code_line_in_middle(before_cut, r_start_line)
                         && let Some(last_prefix_line) = before_cut.get(ls..le)
                         && let Some(shorter) = trim_last_token(last_prefix_line)
                     {
@@ -772,7 +1008,8 @@ fn complete_partial_final_entry(
                     region.trimmed_token_once = true;
                     if let Some(shorter) = trim_last_token(last_text) {
                         let prefix = slice.get(..ls).unwrap_or_default();
-                        let mut out = String::with_capacity(prefix.len().saturating_add(shorter.len()));
+                        let mut out =
+                            String::with_capacity(prefix.len().saturating_add(shorter.len()));
                         out.push_str(prefix);
                         out.push_str(&shorter);
                         return out;
@@ -807,11 +1044,13 @@ fn complete_partial_final_entry(
         }
     }
 
-    // If pruning left an enclosing multi-line construct newly unbalanced outside the
-    // repair region (for example, `old` removed a closing `]` and pruning emptied the
-    // replacement), fall back to the balanced original text rather than returning a
-    // half-deleted enclosing continuation.
+    // If pruning left an enclosing multi-line construct newly unbalanced or still
+    // refused (when `contents` itself read cleanly), fall back to `contents` rather
+    // than returning a broken enclosing continuation.
     if scan_lex(contents).open_brackets.is_empty() && !scan_lex(&working).open_brackets.is_empty() {
+        return EditCompletion::Completed(contents.to_owned());
+    }
+    if any_cut_inside_multiline_brackets && before_refusals_empty && !refusal_spans(&working).is_empty() {
         return EditCompletion::Completed(contents.to_owned());
     }
 
@@ -848,6 +1087,7 @@ fn try_close_enclosing_brackets(
     contents: &str,
     spliced: &str,
     cut_ranges: &[(usize, usize)],
+    old_ends_with_newline: bool,
 ) -> Option<String> {
     if !scan_lex(contents).open_brackets.is_empty() {
         return None;
@@ -856,11 +1096,10 @@ fn try_close_enclosing_brackets(
     if after_scan.open_brackets.is_empty() {
         return None;
     }
-    // Only synthesize closers for the single-cut case (the common multiline edit case).
-    let &(cut_start, cut_end) = cut_ranges.first()?;
     if cut_ranges.len() != 1 {
         return None;
     }
+    let &(cut_start, cut_end) = cut_ranges.first()?;
     let enclosing_openers: Vec<char> = after_scan
         .open_brackets
         .iter()
@@ -870,14 +1109,10 @@ fn try_close_enclosing_brackets(
     if enclosing_openers.is_empty() {
         return None;
     }
-    let eff_end = cut_effective_end(spliced, cut_start, cut_end);
+    let eff_end = cut_effective_end(spliced, cut_start, cut_end, old_ends_with_newline);
     let prefix = spliced.get(..eff_end)?;
     let suffix = spliced.get(eff_end..)?;
-    let mut out = String::with_capacity(
-        spliced
-            .len()
-            .saturating_add(enclosing_openers.len()),
-    );
+    let mut out = String::with_capacity(spliced.len().saturating_add(enclosing_openers.len()));
     out.push_str(prefix);
     for &opener in enclosing_openers.iter().rev() {
         let closer = match opener {
@@ -891,10 +1126,11 @@ fn try_close_enclosing_brackets(
     Some(out)
 }
 
-/// Excises only the whitespace-separated tokens on `line` that overlap any
-/// `(cut_start, cut_end)` in `cuts`, preserving the element header and untouched
-/// attributes on that line (for example, `column width=12. height=12. opacity=1`
-/// becomes `column opacity=1`).
+/// Excises only the top-level whitespace-separated tokens on `line` (keeping
+/// balanced `(...)` / `[...]` expressions and quotes whole) that overlap any
+/// sorted `(cut_start, cut_end)` in `cuts`, in a single linear `O(T + C)` pass.
+/// Zero-width cuts (`cut_start == cut_end`) match any token touching that boundary
+/// (such as `width=` after replacing `12` with `""`).
 fn excise_cut_tokens_on_line(line: &str, cuts: &[(usize, usize)]) -> String {
     let indent_len = line
         .len()
@@ -902,11 +1138,10 @@ fn excise_cut_tokens_on_line(line: &str, cuts: &[(usize, usize)]) -> String {
     let indent = line.get(..indent_len).unwrap_or_default();
     let body = line.get(indent_len..).unwrap_or_default();
 
-    // Split `body` into `(start_in_line, end_in_line)` whitespace-separated tokens
-    // while keeping quoted strings/templates intact.
     let mut tokens: Vec<(usize, usize)> = Vec::new();
     let mut within = Within::Code;
     let mut escaped = false;
+    let mut brackets: usize = 0;
     let mut token_start: Option<usize> = None;
 
     let mut chars = body.char_indices().peekable();
@@ -918,7 +1153,7 @@ fn excise_cut_tokens_on_line(line: &str, cuts: &[(usize, usize)]) -> String {
         }
         match within {
             Within::Code => {
-                if c == ' ' || c == '\t' {
+                if (c == ' ' || c == '\t') && brackets == 0 {
                     if let Some(start) = token_start.take() {
                         tokens.push((start, abs));
                     }
@@ -930,6 +1165,10 @@ fn excise_cut_tokens_on_line(line: &str, cuts: &[(usize, usize)]) -> String {
                         within = Within::Text;
                     } else if c == words::TEMPLATE {
                         within = Within::Template;
+                    } else if words::OPENERS.contains(&c) {
+                        brackets = brackets.saturating_add(1);
+                    } else if words::CLOSERS.contains(&c) {
+                        brackets = brackets.saturating_sub(1);
                     }
                 }
             }
@@ -976,11 +1215,29 @@ fn excise_cut_tokens_on_line(line: &str, cuts: &[(usize, usize)]) -> String {
         tokens.push((start, line.len()));
     }
 
+    // Both `tokens` and `cuts` are ascending; merge with one monotonic cursor.
     let mut kept_tokens: Vec<&str> = Vec::with_capacity(tokens.len());
+    let mut cut_idx = 0usize;
     for (tok_start, tok_end) in tokens {
-        let touches_cut = cuts.iter().any(|&(c_start, c_end)| {
-            let eff_c_end = c_end.max(c_start.saturating_add(1));
-            tok_start < eff_c_end && c_start < tok_end
+        // Advance past cuts strictly before `tok_start`.
+        while let Some(&(c_start, c_end)) = cuts.get(cut_idx) {
+            let strictly_before = if c_start == c_end {
+                c_end < tok_start
+            } else {
+                c_end <= tok_start
+            };
+            if strictly_before {
+                cut_idx = cut_idx.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let touches_cut = cuts.get(cut_idx).is_some_and(|&(c_start, c_end)| {
+            if c_start == c_end {
+                tok_start <= c_start && c_start <= tok_end
+            } else {
+                tok_start < c_end && c_start < tok_end
+            }
         });
         if !touches_cut && let Some(tok) = line.get(tok_start..tok_end) {
             kept_tokens.push(tok);
@@ -1041,8 +1298,6 @@ fn rebuild_with_regions(
         region.end = new_end;
         cursor = end;
 
-        // Consume a single trailing line break ONLY on the transition from
-        // non-empty to empty, never consuming untouched blank lines on later passes.
         if !slice.is_empty() && replaced.is_empty() && cursor < next_start {
             let rem = working.get(cursor..next_start).unwrap_or_default();
             if rem.starts_with("\r\n") {
@@ -1191,8 +1446,6 @@ fn repair_eof_lexical(fragment: &str) -> String {
         .rfind('\n')
         .map_or(0, |pos| pos.saturating_add(1));
 
-    // If an unclosed `(` or `[` opened on an earlier line, drop the entire
-    // unfinished multi-line bracket continuation group back to that line.
     if let Some(&(opener_line_start, _, _)) = scan.open_brackets.first()
         && opener_line_start < last_line_start
     {
@@ -1547,21 +1800,6 @@ fn trim_trailing_newline_before(text: &str, cut_byte: usize) -> String {
         .or_else(|| prefix.strip_suffix('\n'))
         .unwrap_or(prefix);
     trimmed.to_owned()
-}
-
-fn line_start_offsets(source: &str) -> Vec<usize> {
-    let mut starts = vec![0usize];
-    for (idx, byte) in source.bytes().enumerate() {
-        if byte == b'\n' {
-            starts.push(idx.saturating_add(1));
-        }
-    }
-    starts
-}
-
-fn line_number_at(line_starts: &[usize], byte_offset: usize) -> u32 {
-    let idx = line_starts.partition_point(|&start| start <= byte_offset);
-    u32::try_from(idx.max(1)).unwrap_or(u32::MAX)
 }
 
 fn count_newlines(text: &str) -> u32 {

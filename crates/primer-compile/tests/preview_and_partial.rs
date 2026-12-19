@@ -681,4 +681,117 @@ fn complete_edits_round2_regressions_same_line_decimal_inline_suffix_comment_new
     );
 }
 
+#[test]
+fn complete_edits_round3_regressions_empty_newline_midline_nl_brackets_parenthesized_attrs_zero_width_and_write_limit() {
+    // 1. Empty streaming replacement for mid-line newline-terminated `old` preserves sibling B.
+    let sib_ab = "component Home\n  view\n    column\n      text \"A\"\n      text \"B\"\n";
+    let EditCompletion::Completed(ab_after) =
+        complete_edit(sib_ab, "text \"A\"\n", "", false, false)
+    else {
+        panic!("expected Completed");
+    };
+    assert!(
+        ab_after.contains("      text \"B\""),
+        "sibling B must be preserved when old excludes leading indent:\n{ab_after}"
+    );
+    assert!(read(&ab_after).refusals.is_empty(), "{ab_after}");
+
+    // 2. Newly inserted `\n` before mid-line inline suffix does not leave dangling ` id="hi"`.
+    let inline_nl = "component Home\n  view\n    text \"Hello\" id=\"hi\"\n";
+    let EditCompletion::Completed(inline_nl_after) =
+        complete_edit(inline_nl, "text \"Hello\"", "text \"New\"\n", false, false)
+    else {
+        panic!("expected Completed");
+    };
+    assert!(
+        read(&inline_nl_after).refusals.is_empty(),
+        "mid-line inserted newline must not leave unreadable inline suffix:\n{inline_nl_after}"
+    );
+
+    // 3. Incomplete decimal inside existing multiline list detects refusal on closing `]`
+    //    and preserves readable balanced source.
+    let list_before = "component Home\n  state items = [\n    1,\n    2\n  ]\n  view\n    text \"Hi\"\n";
+    let EditCompletion::Completed(list_dec) =
+        complete_edit(list_before, "2", "3.", false, false)
+    else {
+        panic!("expected Completed");
+    };
+    assert!(
+        read(&list_dec).refusals.is_empty(),
+        "incomplete value inside multiline bracket must not return unreadable splice:\n{list_dec}"
+    );
+
+    // 4. Dangling `if ready` followed by trailing whitespace or comment before sibling is pruned.
+    let if_sib = "component Home\n  state ready = true\n  view\n    column\n      text \"A\"\n      text \"B\"\n";
+    for partial_new in ["if ready\n        ", "if ready\n      // note"] {
+        let EditCompletion::Completed(pruned) =
+            complete_edit(if_sib, "text \"A\"", partial_new, false, false)
+        else {
+            panic!("expected Completed");
+        };
+        assert!(
+            !pruned.contains("if ready"),
+            "childless `if ready` with trailing spaces/comment must be pruned:\n{pruned}"
+        );
+        assert!(pruned.contains("text \"B\""), "{pruned}");
+    }
+
+    // 5. Cut inside parenthesized attribute expression preserves untouched attributes.
+    let paren_attr = "component Home\n  view\n    column width=(12 + 3) height=20 opacity=1\n      text \"child\"\n";
+    let EditCompletion::Completed(paren_after) =
+        complete_edit(paren_attr, "12", "12.", false, false)
+    else {
+        panic!("expected Completed");
+    };
+    assert!(
+        paren_after.contains("column height=20 opacity=1"),
+        "untouched attributes outside parenthesized expression must be preserved:\n{paren_after}"
+    );
+    assert!(read(&paren_after).refusals.is_empty(), "{paren_after}");
+
+    // 6. Zero-width cuts (`12` -> `""`) in same-line replaceAll excise broken `attr=` tokens
+    //    and preserve `column`, `opacity=1`, and child text.
+    let zero_cut = "component Home\n  view\n    column width=12 height=12 opacity=1\n      text \"child\"\n";
+    let EditCompletion::Completed(zero_after) =
+        complete_edit(zero_cut, "12", "", true, false)
+    else {
+        panic!("expected Completed");
+    };
+    assert!(
+        zero_after.contains("column opacity=1"),
+        "zero-width cuts must excise broken width=/height= attributes:\n{zero_after}"
+    );
+    assert!(zero_after.contains("      text \"child\""), "{zero_after}");
+    assert!(read(&zero_after).refusals.is_empty(), "{zero_after}");
+
+    // 7. Linear-time whitespace replaceAll (6,000 matches) and merged-token excision.
+    let ws_before = format!("component Home\n  view\n    text \"{}\"\n", "a".repeat(6_000));
+    let t0 = std::time::Instant::now();
+    let EditCompletion::Completed(ws_after) =
+        complete_edit(&ws_before, "a", " ", true, false)
+    else {
+        panic!("expected Completed");
+    };
+    assert!(ws_after.contains(&" ".repeat(6_000)));
+    assert!(t0.elapsed().as_millis() < 500, "took {:?}", t0.elapsed());
+
+    // 8. `complete_write` enforces MAX_SOURCE_BYTES even when closing a trailing quote.
+    let prefix = "component Home\n  view\n    column\n      text \"ok\"\n";
+    let tail = "      text \"";
+    let filler_len = primer_compile::limits::MAX_SOURCE_BYTES - prefix.len() - tail.len();
+    let mut exact = String::with_capacity(primer_compile::limits::MAX_SOURCE_BYTES);
+    exact.push_str(prefix);
+    exact.push_str(tail);
+    exact.push_str(&"x".repeat(filler_len));
+    assert_eq!(exact.len(), primer_compile::limits::MAX_SOURCE_BYTES);
+    let completed = complete_write(&exact);
+    assert!(
+        completed.len() <= primer_compile::limits::MAX_SOURCE_BYTES,
+        "complete_write must never exceed MAX_SOURCE_BYTES (got {})",
+        completed.len()
+    );
+    assert!(read(&completed).refusals.is_empty(), "bounded write must read clean");
+}
+
+
 
