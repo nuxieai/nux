@@ -334,18 +334,18 @@ pub fn decode_straight_rgba_with_limit(
     let effective_limit = max_decoded_bytes.min(MAX_DECODED_IMAGE_BYTES);
     #[cfg(target_vendor = "apple")]
     let (width, height, pixels) = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        decode_apple_straight_png_rgba(data, effective_limit)?
+        let (expected_w, expected_h) = parse_png_ihdr_dimensions(data)?;
+        decoded_rgba_len_with_limit(expected_w, expected_h, Some(effective_limit))?;
+        let static_png = validate_png_chunks_and_extract_static(data)?;
+        let png_bytes = static_png.as_deref().unwrap_or(data);
+        decode_apple_straight_image_rgba(png_bytes, expected_w, expected_h, effective_limit)?
     } else if data.starts_with(&[0xff, 0xd8]) {
         let (expected_w, expected_h) = parse_jpeg_sof_dimensions(data)?;
         decoded_rgba_len_with_limit(expected_w, expected_h, Some(effective_limit))?;
         if !is_complete_jpeg_container(data) {
             return None;
         }
-        let (width, height, pixels) = decode_apple_image_rgba(data, Some(effective_limit), true)?;
-        if (width, height) != (expected_w, expected_h) {
-            return None;
-        }
-        (width, height, pixels)
+        decode_apple_straight_image_rgba(data, expected_w, expected_h, effective_limit)?
     } else {
         return None;
     };
@@ -2132,7 +2132,12 @@ fn parse_jpeg_sof_dimensions(data: &[u8]) -> Option<(u32, u32)> {
             let width = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
             let components = usize::from(payload[5]);
             let expected_len = components.checked_mul(3)?.checked_add(8)?;
-            if !matches!(precision, 8 | 12 | 16)
+            let valid_precision = match marker {
+                0xc0 => precision == 8,
+                0xc3 | 0xc7 | 0xcb | 0xcf => (2..=16).contains(&precision),
+                _ => matches!(precision, 8 | 12),
+            };
+            if !valid_precision
                 || width == 0
                 || height == 0
                 || components == 0
@@ -2174,9 +2179,106 @@ fn parse_webp_header_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// Verify PNG chunk structure and CRC32 integrity on all critical chunks plus
+/// `tRNS`. Returns `Ok`-like `Some(None)` for ordinary static PNGs, or
+/// `Some(Some(static_bytes))` with `acTL`/`fcTL`/`fdAT` animation chunks
+/// stripped when an APNG is supplied so Apple ImageIO decodes the static
+/// default image matching portable decoders.
 #[cfg(target_vendor = "apple")]
-fn decode_apple_straight_png_rgba(
+fn validate_png_chunks_and_extract_static(data: &[u8]) -> Option<Option<Vec<u8>>> {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut offset = 8usize;
+    let mut saw_ihdr = false;
+    let mut saw_idat = false;
+    let mut saw_iend = false;
+    let mut has_apng = false;
+
+    while offset < data.len() {
+        let header: &[u8; 8] = data.get(offset..)?.get(..8)?.try_into().ok()?;
+        let chunk_len = usize::try_from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]))
+        .ok()?;
+        let chunk_type = [header[4], header[5], header[6], header[7]];
+        let type_start = offset.checked_add(4)?;
+        let data_start = offset.checked_add(8)?;
+        let data_end = data_start.checked_add(chunk_len)?;
+        let crc_end = data_end.checked_add(4)?;
+        let crc_bytes: &[u8; 4] = data.get(data_end..crc_end)?.try_into().ok()?;
+        let expected_crc = u32::from_be_bytes(*crc_bytes);
+
+        let is_critical = (chunk_type[0] & 0x20) == 0;
+        if is_critical || &chunk_type == b"tRNS" {
+            let crc_slice = data.get(type_start..data_end)?;
+            if crc32_ieee(crc_slice) != expected_crc {
+                return None;
+            }
+        }
+        match &chunk_type {
+            b"IHDR" => {
+                if saw_ihdr || offset != 8 || chunk_len != 13 {
+                    return None;
+                }
+                saw_ihdr = true;
+            }
+            b"IDAT" => {
+                if !saw_ihdr {
+                    return None;
+                }
+                saw_idat = true;
+            }
+            b"acTL" | b"fcTL" | b"fdAT" => {
+                has_apng = true;
+            }
+            b"IEND" => {
+                if !saw_ihdr || !saw_idat || chunk_len != 0 {
+                    return None;
+                }
+                saw_iend = true;
+                offset = crc_end;
+                break;
+            }
+            _ => {}
+        }
+        offset = crc_end;
+    }
+
+    if !saw_iend {
+        return None;
+    }
+    if !has_apng {
+        return Some(None);
+    }
+
+    // Strip APNG animation chunks (`acTL`, `fcTL`, `fdAT`) so ImageIO decodes
+    // the PNG default image (`IDAT`), matching portable `png::Decoder`.
+    let mut static_png = Vec::new();
+    static_png.try_reserve_exact(offset).ok()?;
+    static_png.extend_from_slice(data.get(..8)?);
+    let mut pos = 8usize;
+    while pos < offset {
+        let header: &[u8; 8] = data.get(pos..)?.get(..8)?.try_into().ok()?;
+        let chunk_len = usize::try_from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]))
+        .ok()?;
+        let chunk_type = [header[4], header[5], header[6], header[7]];
+        let chunk_end = pos.checked_add(8)?.checked_add(chunk_len)?.checked_add(4)?;
+        if !matches!(&chunk_type, b"acTL" | b"fcTL" | b"fdAT") {
+            static_png.extend_from_slice(data.get(pos..chunk_end)?);
+        }
+        pos = chunk_end;
+    }
+    Some(Some(static_png))
+}
+
+#[cfg(target_vendor = "apple")]
+fn decode_apple_straight_image_rgba(
     data: &[u8],
+    expected_w: u32,
+    expected_h: u32,
     max_decoded_bytes: usize,
 ) -> Option<(u32, u32, Vec<u8>)> {
     const IMAGE_STATUS_COMPLETE: i32 = 0;
@@ -2189,14 +2291,12 @@ fn decode_apple_straight_png_rgba(
     const BITMAP_BYTE_ORDER_MASK: u32 = 7 << 12;
     const BITMAP_BYTE_ORDER_16_LITTLE: u32 = 1 << 12;
     const BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
+    const COLOR_SPACE_MODEL_CMYK: i32 = 2;
     const COLOR_SPACE_MODEL_INDEXED: i32 = 5;
 
-    let (expected_w, expected_h) = parse_png_ihdr_dimensions(data)?;
     let expected_rgba =
         decoded_rgba_len_with_limit(expected_w, expected_h, Some(max_decoded_bytes))?;
-    if !is_complete_png_container(data) {
-        return None;
-    }
+    let max_native_bytes = max_decoded_bytes.saturating_add(64 * 1024);
 
     let data_length = isize::try_from(data.len()).ok()?;
     let encoded = unsafe { CFDataCreate(std::ptr::null(), data.as_ptr(), data_length) };
@@ -2226,6 +2326,8 @@ fn decode_apple_straight_png_rgba(
         if (width, height) != (expected_w, expected_h) {
             return None;
         }
+        let w_usize = usize::try_from(width).ok()?;
+        let h_usize = usize::try_from(height).ok()?;
         let bpc = unsafe { CGImageGetBitsPerComponent(image) };
         let bpp = unsafe { CGImageGetBitsPerPixel(image) };
         let bytes_per_row = unsafe { CGImageGetBytesPerRow(image) };
@@ -2235,6 +2337,28 @@ fn decode_apple_straight_png_rgba(
             return None;
         }
         let byte_order = bitmap_info & BITMAP_BYTE_ORDER_MASK;
+
+        let total_rows_bytes = h_usize.checked_mul(bytes_per_row)?;
+        if total_rows_bytes > max_native_bytes {
+            return None;
+        }
+
+        let color_space = unsafe { CGImageGetColorSpace(image) };
+        let color_model = if color_space.is_null() {
+            -1
+        } else {
+            unsafe { CGColorSpaceGetModel(color_space) }
+        };
+        let is_indexed = color_model == COLOR_SPACE_MODEL_INDEXED;
+        let is_cmyk = color_model == COLOR_SPACE_MODEL_CMYK;
+
+        if !is_indexed {
+            if !matches!(bpc, 8 | 16) || bpp.checked_rem(bpc)? != 0 {
+                return None;
+            }
+        } else if bpc != 8 || bpp != 8 {
+            return None;
+        }
 
         let provider = unsafe { CGImageGetDataProvider(image) };
         if provider.is_null() {
@@ -2255,19 +2379,13 @@ fn decode_apple_straight_png_rgba(
             } else {
                 unsafe { std::slice::from_raw_parts(raw_ptr, raw_len) }
             };
-            let w_usize = usize::try_from(width).ok()?;
-            let h_usize = usize::try_from(height).ok()?;
-            let total_rows_bytes = h_usize.checked_mul(bytes_per_row)?;
             if total_rows_bytes > raw.len() {
                 return None;
             }
 
-            let color_space = unsafe { CGImageGetColorSpace(image) };
-            let is_indexed =
-                !color_space.is_null() && unsafe { CGColorSpaceGetModel(color_space) } == COLOR_SPACE_MODEL_INDEXED;
             if is_indexed {
                 let count = unsafe { CGColorSpaceGetColorTableCount(color_space) };
-                if count == 0 || bpc != 8 || bpp != 8 {
+                if count == 0 {
                     return None;
                 }
                 let table_len = count.checked_mul(3)?;
@@ -2278,7 +2396,8 @@ fn decode_apple_straight_png_rgba(
                     let row_start = y.checked_mul(bytes_per_row)?;
                     let row = raw.get(row_start..row_start.checked_add(w_usize)?)?;
                     let out_start = y.checked_mul(w_usize)?.checked_mul(4)?;
-                    let out_row = pixels.get_mut(out_start..out_start.checked_add(w_usize.checked_mul(4)?)?)?;
+                    let out_row =
+                        pixels.get_mut(out_start..out_start.checked_add(w_usize.checked_mul(4)?)?)?;
                     for (idx, dst) in row.iter().zip(out_row.chunks_exact_mut(4)) {
                         let base = usize::from(*idx).checked_mul(3)?;
                         let rgb = table.get(base..base.checked_add(3)?)?;
@@ -2290,11 +2409,8 @@ fn decode_apple_straight_png_rgba(
                 return Some(pixels);
             }
 
-            if !matches!(bpc, 8 | 16) || bpp % bpc != 0 {
-                return None;
-            }
-            let comp_bytes = bpc / 8;
-            let channels = bpp / bpc;
+            let comp_bytes = bpc.checked_div(8)?;
+            let channels = bpp.checked_div(bpc)?;
             let pixel_bytes = channels.checked_mul(comp_bytes)?;
             let row_pixel_bytes = w_usize.checked_mul(pixel_bytes)?;
             if row_pixel_bytes > bytes_per_row {
@@ -2312,7 +2428,8 @@ fn decode_apple_straight_png_rgba(
                 let row_start = y.checked_mul(bytes_per_row)?;
                 let row = raw.get(row_start..row_start.checked_add(row_pixel_bytes)?)?;
                 let out_start = y.checked_mul(w_usize)?.checked_mul(4)?;
-                let out_row = pixels.get_mut(out_start..out_start.checked_add(w_usize.checked_mul(4)?)?)?;
+                let out_row =
+                    pixels.get_mut(out_start..out_start.checked_add(w_usize.checked_mul(4)?)?)?;
                 for x in 0..w_usize {
                     let px_off = x.checked_mul(pixel_bytes)?;
                     let px = row.get(px_off..px_off.checked_add(pixel_bytes)?)?;
@@ -2320,33 +2437,52 @@ fn decode_apple_straight_png_rgba(
                         let off = i.checked_mul(comp_bytes)?.checked_add(msb_offset)?;
                         px.get(off).copied()
                     };
-                    let rgba = match (channels, alpha_info, little_32) {
-                        (1, ALPHA_NONE, _) => {
-                            let g = c(0)?;
-                            [g, g, g, 255]
+                    let rgba = if is_cmyk {
+                        if channels != 4 || alpha_info != ALPHA_NONE {
+                            return None;
                         }
-                        (2, ALPHA_LAST, _) => {
-                            let g = c(0)?;
-                            [g, g, g, c(1)?]
+                        let (cv, mv, yv, kv) = if little_32 {
+                            (c(3)?, c(2)?, c(1)?, c(0)?)
+                        } else {
+                            (c(0)?, c(1)?, c(2)?, c(3)?)
+                        };
+                        [
+                            scale_u8_div_255(cv, kv),
+                            scale_u8_div_255(mv, kv),
+                            scale_u8_div_255(yv, kv),
+                            255,
+                        ]
+                    } else {
+                        match (channels, alpha_info, little_32) {
+                            (1, ALPHA_NONE, _) => {
+                                let g = c(0)?;
+                                [g, g, g, 255]
+                            }
+                            (2, ALPHA_LAST, _) => {
+                                let g = c(0)?;
+                                [g, g, g, c(1)?]
+                            }
+                            (2, ALPHA_FIRST, _) => {
+                                let a = c(0)?;
+                                let g = c(1)?;
+                                [g, g, g, a]
+                            }
+                            (3, ALPHA_NONE, _) => [c(0)?, c(1)?, c(2)?, 255],
+                            (4, ALPHA_LAST, false) => [c(0)?, c(1)?, c(2)?, c(3)?],
+                            (4, ALPHA_LAST, true) => [c(3)?, c(2)?, c(1)?, c(0)?],
+                            (4, ALPHA_FIRST, false) => [c(1)?, c(2)?, c(3)?, c(0)?],
+                            (4, ALPHA_FIRST, true) => [c(2)?, c(1)?, c(0)?, c(3)?],
+                            (4, ALPHA_NONE_SKIP_LAST, false) => [c(0)?, c(1)?, c(2)?, 255],
+                            (4, ALPHA_NONE_SKIP_LAST, true) => [c(3)?, c(2)?, c(1)?, 255],
+                            (4, ALPHA_NONE_SKIP_FIRST, false) => [c(1)?, c(2)?, c(3)?, 255],
+                            (4, ALPHA_NONE_SKIP_FIRST, true) => [c(2)?, c(1)?, c(0)?, 255],
+                            _ => return None,
                         }
-                        (2, ALPHA_FIRST, _) => {
-                            let a = c(0)?;
-                            let g = c(1)?;
-                            [g, g, g, a]
-                        }
-                        (3, ALPHA_NONE, _) => [c(0)?, c(1)?, c(2)?, 255],
-                        (4, ALPHA_LAST, false) => [c(0)?, c(1)?, c(2)?, c(3)?],
-                        (4, ALPHA_LAST, true) => [c(3)?, c(2)?, c(1)?, c(0)?],
-                        (4, ALPHA_FIRST, false) => [c(1)?, c(2)?, c(3)?, c(0)?],
-                        (4, ALPHA_FIRST, true) => [c(2)?, c(1)?, c(0)?, c(3)?],
-                        (4, ALPHA_NONE_SKIP_LAST, false) => [c(0)?, c(1)?, c(2)?, 255],
-                        (4, ALPHA_NONE_SKIP_LAST, true) => [c(3)?, c(2)?, c(1)?, 255],
-                        (4, ALPHA_NONE_SKIP_FIRST, false) => [c(1)?, c(2)?, c(3)?, 255],
-                        (4, ALPHA_NONE_SKIP_FIRST, true) => [c(2)?, c(1)?, c(0)?, 255],
-                        _ => return None,
                     };
                     let dst_off = x.checked_mul(4)?;
-                    out_row.get_mut(dst_off..dst_off.checked_add(4)?)?.copy_from_slice(&rgba);
+                    out_row
+                        .get_mut(dst_off..dst_off.checked_add(4)?)?
+                        .copy_from_slice(&rgba);
                 }
             }
             Some(pixels)
@@ -3797,6 +3933,102 @@ mod tests {
                 "straight-alpha PNG mismatch for {name}"
             );
         }
+
+        // Corrupt IDAT payload byte must be rejected rather than returning corrupted pixels.
+        let mut corrupt_idat = encoded.clone();
+        if let Some(idat_pos) = corrupt_idat.windows(4).position(|w| w == b"IDAT") {
+            let payload_idx = idat_pos + 6;
+            corrupt_idat[payload_idx] ^= 0x55;
+            assert_eq!(super::decode_straight_rgba_with_limit(&corrupt_idat, 1024), None);
+        }
+
+        // APNG with a separate default image must decode the static default image.
+        let mut apng = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut apng, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_animated(1, 0).expect("apng animation");
+            enc.set_sep_def_img(true).expect("separate default image");
+            let mut writer = enc.write_header().expect("apng header");
+            writer
+                .write_image_data(&[42, 77, 93, 127])
+                .expect("default image");
+            writer
+                .write_image_data(&[22, 120, 100, 30])
+                .expect("frame 0");
+        }
+        let apng_decoded =
+            super::decode_straight_rgba_with_limit(&apng, 1024).expect("apng straight decode");
+        assert_eq!(apng_decoded.pixels, [42, 77, 93, 127]);
+
+        // Lossless SOF3 JPEG with 10-bit precision must pass header preflight.
+        let sof3_10bit_jpeg = [
+            0xff, 0xd8, // SOI
+            0xff, 0xc3, // SOF3 (lossless)
+            0x00, 0x0b, // length = 11 (8 + 3 * 1)
+            0x0a, // 10-bit precision
+            0x00, 0x04, // height = 4
+            0x00, 0x08, // width = 8
+            0x01, // 1 component
+            0x01, 0x11, 0x00, // component descriptor
+            0xff, 0xd9, // EOI
+        ];
+        assert_eq!(
+            preflight_encoded_image(&sof3_10bit_jpeg),
+            Some(DecodedImageDimensions {
+                width: 8,
+                height: 4,
+            })
+        );
+
+        // Profiled JPEG (embedded ICC profile) must preserve untransformed raw channels in
+        // `decode_straight_rgba_with_limit` — identical bit-for-bit to the same JPEG with its
+        // APP2 ICC_PROFILE segment removed (unlike color-managed `decode_image_rgba`).
+        let stream = include_str!(
+            "../../../fixtures/renderer/streams/riv/clipping_and_draw_order.rive-stream"
+        );
+        let corpus_jpeg = stream
+            .lines()
+            .find_map(|line| line.strip_prefix("decodeImage "))
+            .and_then(|line| line.split_once("data="))
+            .map(|(_, hex)| {
+                hex.as_bytes()
+                    .chunks_exact(2)
+                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .expect("profiled corpus JPEG");
+        let mut stripped_jpeg = Vec::with_capacity(corpus_jpeg.len());
+        stripped_jpeg.extend_from_slice(&corpus_jpeg[..2]);
+        let mut jpos = 2usize;
+        let mut removed_icc = false;
+        while jpos < corpus_jpeg.len() {
+            assert_eq!(corpus_jpeg[jpos], 0xff);
+            let marker = corpus_jpeg[jpos + 1];
+            if marker == 0xda {
+                stripped_jpeg.extend_from_slice(&corpus_jpeg[jpos..]);
+                break;
+            }
+            let seg_len = u16::from_be_bytes([corpus_jpeg[jpos + 2], corpus_jpeg[jpos + 3]]) as usize;
+            let seg_end = jpos + 2 + seg_len;
+            if marker == 0xe2 && corpus_jpeg[jpos + 4..seg_end].starts_with(b"ICC_PROFILE\0") {
+                removed_icc = true;
+            } else {
+                stripped_jpeg.extend_from_slice(&corpus_jpeg[jpos..seg_end]);
+            }
+            jpos = seg_end;
+        }
+        assert!(removed_icc, "corpus JPEG fixture must carry an ICC_PROFILE segment");
+
+        let profiled_straight = super::decode_straight_rgba_with_limit(&corpus_jpeg, 1024 * 1024)
+            .expect("straight profiled JPEG decode");
+        let stripped_straight = super::decode_straight_rgba_with_limit(&stripped_jpeg, 1024 * 1024)
+            .expect("straight unprofiled JPEG decode");
+        assert_eq!(
+            profiled_straight, stripped_straight,
+            "straight JPEG decode must ignore embedded ICC profiles and match unprofiled samples bit-for-bit"
+        );
     }
 
     #[test]
