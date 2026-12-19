@@ -72,6 +72,21 @@ rust_test(
 )
 
 rust_test(
+    name = "primer-folder__test_compile_preview",
+    crate_name = "compile_preview",
+    crate_root = "tests/compile_preview.rs",
+    srcs = _test_sources,
+    compile_data = _compile_data,
+    data = _compile_data + [],
+    edition = "2024",
+    version = "0.12.0",
+    crate_features = ["default"],
+    deps = [":primer-folder__test"] + ["//crates/nux-machine:nux-machine__test", "//crates/nux-model3d:nux-model3d__test", "//crates/primer-compile:primer-compile__test", "//crates/primer-plan:primer-plan__test", "//crates/scripted-resource-compiler:scripted-resource-compiler__test"] + crate_deps(["sha2"], package_name = "bazel/cargo/primer-folder"),
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/primer-folder"),
+    rustc_env = dict(dict({"CARGO_PKG_NAME": "primer-folder"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+)
+
+rust_test(
     name = "primer-folder__test_files",
     crate_name = "files",
     crate_root = "tests/files.rs",
