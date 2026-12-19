@@ -27518,6 +27518,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
     fn text_reveal_caret_bounds_tracks_hard_breaks_and_empty_lines() {
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
         use crate::text::{
@@ -27667,5 +27668,161 @@ mod tests {
             assert!((c[4].min_y - c[3].min_y).abs() < 0.5);
             assert!(c[4].min_x > c[3].min_x + 4.0);
         }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
+    fn text_reveal_empty_caret_respects_horizontal_and_vertical_alignment_inside_box() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_ALIGN, PROP_TEXT_HEIGHT, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT,
+            PROP_TEXT_SIZING, PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_VERTICAL_ALIGN,
+            PROP_TEXT_WIDTH, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+
+        let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+
+        // Round-5 Finding P2 #6: When active text (authored "" or reveal_before_text = Some(""))
+        // produces zero shaped lines, the fallback caret must apply BOTH horizontal alignment
+        // (Left/Center/Right) and vertical alignment (Top/Middle/Bottom) inside the reserved box
+        // instead of placing the caret at `(0, box_height..box_height+lh)` outside the box.
+        let make_scene = |authored: &str, h_align: u32, v_align: u32| {
+            let mut scene = Scene::with_size(240.0, 140.0);
+            scene.set_default_font(font.clone());
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_TEXT, Some(ROOT), None)
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_SIZING, 2) // Fixed
+                .set_number(ObjectRef::Id(1), PROP_TEXT_WIDTH, 200.0)
+                .set_number(ObjectRef::Id(1), PROP_TEXT_HEIGHT, 100.0)
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_ALIGN, h_align)
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_VERTICAL_ALIGN, v_align)
+                .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+                .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+                .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+                .create(5, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+                .set_id(ObjectRef::Id(5), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+                .set_text(ObjectRef::Id(5), PROP_TEXT_RUN_TEXT, authored);
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+            let text_id = TextId(scene.tree.payload(scene.resolve_ref(ObjectRef::Id(1)).unwrap()));
+            scene.texts.set_solved_size(text_id, 200.0, 100.0);
+            scene
+        };
+
+        // 1. Centered (2), Bottom-aligned (1) 200x100 box with `reveal_before_text = Some("")`.
+        {
+            let mut s = make_scene("Hello\nWorld", 2, 1);
+            let t = ObjectRef::Id(1);
+            assert!(s.set_text_reveal_before_text(t, Some("")));
+            assert_eq!(s.text_reveal_displayed_len(t), Some(0));
+            let c = s.text_reveal_caret_bounds(t, 0).expect("empty preview caret");
+            assert!((c.min_x - 100.0).abs() < 0.5, "centered caret must sit at x≈100: {c:?}");
+            assert!(
+                c.min_y >= 0.0 && c.min_y < c.max_y && c.max_y <= 100.0 + 0.01,
+                "bottom-aligned caret must sit cleanly inside [0, 100]: {c:?}"
+            );
+            assert!(
+                (c.max_y - 100.0).abs() < 0.5,
+                "bottom-aligned caret bottom must align to box height 100: {c:?}"
+            );
+            assert!(
+                c.height() >= 20.0 && c.height() <= 40.0,
+                "fallback caret height should reflect 20px style line metrics: {c:?}"
+            );
+        }
+
+        // 2. Right-aligned (1), Middle-aligned (2) 200x100 box with authored empty `""`.
+        {
+            let mut s = make_scene("", 1, 2);
+            let t = ObjectRef::Id(1);
+            assert_eq!(s.text_reveal_displayed_len(t), Some(0));
+            let c = s.text_reveal_caret_bounds(t, 0).expect("authored empty caret");
+            assert!((c.min_x - 200.0).abs() < 0.5, "right-aligned caret must sit at x≈200: {c:?}");
+            let mid_y = (c.min_y + c.max_y) * 0.5;
+            assert!(
+                (mid_y - 50.0).abs() < 0.5,
+                "middle-aligned caret center must sit at y≈50: {c:?}"
+            );
+            assert!(c.min_y >= 0.0 && c.max_y <= 100.0 + 0.01);
+        }
+
+        // 3. Left-aligned (0), Top-aligned (0) 200x100 box with `reveal_before_text = Some("")`.
+        {
+            let mut s = make_scene("Non-empty", 0, 0);
+            let t = ObjectRef::Id(1);
+            assert!(s.set_text_reveal_before_text(t, Some("")));
+            let c = s.text_reveal_caret_bounds(t, 0).expect("top-left empty caret");
+            assert!((c.min_x - 0.0).abs() < 0.5, "left-aligned caret must sit at x≈0: {c:?}");
+            assert!((c.min_y - 0.0).abs() < 0.5, "top-aligned caret must sit at y≈0: {c:?}");
+            assert!(c.max_y > 0.0 && c.max_y <= 100.0 + 0.01);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
+    fn text_reveal_displayed_len_consistent_before_and_after_font_load() {
+        use crate::text::{
+            PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_STYLE_FONT_SIZE,
+            PROP_TEXT_TRANSFORM, TYPE_TEXT, TYPE_TEXT_CSS_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+
+        // Round-5 Finding P2 #7: `text_reveal_displayed_len` must report the exact same
+        // post-CSS-transform scalar length BEFORE fonts are registered as AFTER font load,
+        // matching `reveal_before_text`.
+        let mut scene = Scene::with_size(300.0, 120.0);
+        let mut b = NxcbBuilder::new();
+        // Plain text `"Hello the world"` (15 scalars)
+        b.create(1, TYPE_TEXT, Some(ROOT), None)
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 16.0)
+            .create(3, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(3), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(3), PROP_TEXT_RUN_TEXT, "Hello the world")
+            // CSS `text-transform: uppercase` on `"ß"` -> `"SS"` (2 scalars)
+            .create(11, TYPE_TEXT, Some(ROOT), None)
+            .create(12, TYPE_TEXT_STYLE, Some(ObjectRef::Id(11)), None)
+            .set_number(ObjectRef::Id(12), PROP_TEXT_STYLE_FONT_SIZE, 16.0)
+            .create(13, TYPE_TEXT_CSS_TEXT, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_TEXT_TRANSFORM, 1) // uppercase
+            .create(14, TYPE_TEXT_RUN, Some(ObjectRef::Id(11)), None)
+            .set_id(ObjectRef::Id(14), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(12))
+            .set_text(ObjectRef::Id(14), PROP_TEXT_RUN_TEXT, "\u{00df}");
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let plain = ObjectRef::Id(1);
+        let eszett = ObjectRef::Id(11);
+
+        // BEFORE font load:
+        assert_eq!(scene.text_reveal_displayed_len(plain), Some(15));
+        assert_eq!(scene.text_reveal_displayed_len(eszett), Some(2));
+
+        // Preview text BEFORE font load matches authored length too:
+        assert!(scene.set_text_reveal_before_text(plain, Some("Hello the world")));
+        assert!(scene.set_text_reveal_before_text(eszett, Some("\u{00df}")));
+        assert_eq!(scene.text_reveal_displayed_len(plain), Some(15));
+        assert_eq!(scene.text_reveal_displayed_len(eszett), Some(2));
+        assert!(scene.set_text_reveal_before_text(plain, None));
+        assert!(scene.set_text_reveal_before_text(eszett, None));
+
+        // Register default font and re-verify identical displayed lengths AFTER font load:
+        let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+        scene.set_default_font(font);
+        scene.advance(0.0);
+
+        assert_eq!(scene.text_reveal_displayed_len(plain), Some(15));
+        assert_eq!(scene.text_reveal_displayed_len(eszett), Some(2));
+        assert!(scene.set_text_reveal_before_text(plain, Some("Hello the world")));
+        assert!(scene.set_text_reveal_before_text(eszett, Some("\u{00df}")));
+        assert_eq!(scene.text_reveal_displayed_len(plain), Some(15));
+        assert_eq!(scene.text_reveal_displayed_len(eszett), Some(2));
     }
 }

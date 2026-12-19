@@ -9241,6 +9241,32 @@ pub fn follow_component_view(
     Ok((new_state, new_nested, writes, final_next_id))
 }
 
+/// Evaluate every value prop supplied by `on` (`Shown::Route` or `Shown::Entry`)
+/// against `record`, returning `(prop_index, value)` pairs for use when adopting
+/// a live session onto `plan`. Returns `None` if any value prop fails to evaluate.
+pub fn route_prop_values(plan: &Plan, record: &Record, on: OnStack) -> Option<Vec<(u32, Value)>> {
+    let t = plan.tables();
+    let comp = match on.shown {
+        Shown::Route(route) => t.routes.get(route.index()).map(|row| row.component)?,
+        Shown::Entry(route) => t.stack_routes.get(route.index()).map(|row| row.component)?,
+    };
+    let props = t.props_of(comp)?;
+    let root = Root {
+        record,
+        now: Record::clock_of(record.now),
+    };
+    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let mut out = Vec::with_capacity(props.len());
+    for (pos, prop) in props.iter().enumerate() {
+        if matches!(prop.ty, PropType::Value(_)) {
+            let val = prop_value(t, on, pos, &root, &mut budget).ok()?;
+            let pos_u32 = u32::try_from(pos).ok()?;
+            out.push((pos_u32, val));
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::arithmetic_side_effects)]
 mod tests {

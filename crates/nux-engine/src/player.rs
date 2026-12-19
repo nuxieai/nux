@@ -3780,6 +3780,7 @@ end
     }
 
     #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
     fn page_player_text_reveal_syncs_late_default_font_before_step_or_draw() {
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
         use crate::text::{
