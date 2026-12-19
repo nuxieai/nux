@@ -55,13 +55,27 @@ impl Plan {
     }
 
     /// Resolves a route name (in `routes` or `stack_routes`) to every matching
-    /// [`ComponentId`] in declaration order, deduplicated in O(R + C) time.
+    /// [`ComponentId`] in declaration order, caching per-`StrId` comparisons
+    /// for strict linear-time behavior.
     pub fn route_components(&self, route: &str) -> Vec<ComponentId> {
         let t = self.tables();
         let mut seen = vec![false; t.components.len()];
+        let mut name_match: Vec<Option<bool>> = vec![None; t.strings.len()];
         let mut out = Vec::new();
+        let mut matches_name = |name: StrId| -> bool {
+            if let Some(slot) = name_match.get_mut(name.index()) {
+                if let Some(cached) = *slot {
+                    return cached;
+                }
+                let matched = t.string(name) == Some(route);
+                *slot = Some(matched);
+                matched
+            } else {
+                false
+            }
+        };
         for row in &t.routes {
-            if t.string(row.name) == Some(route)
+            if matches_name(row.name)
                 && let Some(flag) = seen.get_mut(row.component.index())
                 && !*flag
             {
@@ -70,7 +84,7 @@ impl Plan {
             }
         }
         for row in &t.stack_routes {
-            if t.string(row.name) == Some(route)
+            if matches_name(row.name)
                 && let Some(flag) = seen.get_mut(row.component.index())
                 && !*flag
             {
@@ -206,6 +220,13 @@ impl Plan {
             let Some(comp) = t.components.get(comp_id.index()) else {
                 continue;
             };
+            // Mixed scene-file + command-built views (e.g. `compile_with_scene_components_in_file`)
+            // hold static scene objects in the `.riv` file without command-built `instance_content`.
+            // Fall back conservatively to all assets whenever a reachable component is not wholly
+            // command-built.
+            if comp.objects > 0 && self.instance_content(comp_id).is_empty() {
+                return (0..assets.len()).collect();
+            }
 
             // Regions -> arms: child components, slot fills, and site constants.
             for region in rows_slice(comp.regions, &t.regions) {
@@ -530,12 +551,18 @@ impl Plan {
             let Some(instrs) = t.body(code) else {
                 return true;
             };
-            let mut literal_paths: usize = 0;
-            let mut stack_grows: usize = 0;
-            let mut has_param = false;
+            let mut jump_targets = vec![false; instrs.len()];
             for &instr in instrs {
+                if let Instr::Jump(target) | Instr::JumpIfFalse(target) | Instr::JumpIfNone(target) = instr
+                    && let Ok(idx) = usize::try_from(target)
+                    && let Some(flag) = jump_targets.get_mut(idx)
+                {
+                    *flag = true;
+                }
+            }
+            let mut unresolved_stack_grow = false;
+            for (pc, &instr) in instrs.iter().enumerate() {
                 match instr {
-                    Instr::Param(_) => has_param = true,
                     Instr::Fact(_) | Instr::SinceFact(FactRef::Host(_)) => return true,
                     Instr::SinceFact(FactRef::Derive(derive)) | Instr::Derive(derive) => {
                         let Some(slot) = visited_derives.get_mut(derive.index()) else {
@@ -626,30 +653,39 @@ impl Plan {
                             }
                         }
                     }
-                    Instr::Router(RouterOp::Path { route, .. }) => {
-                        literal_paths = literal_paths.saturating_add(1);
-                        if !enqueue_stack_route(
-                            route,
-                            &mut visited_stack_routes,
-                            &mut worklist,
-                            &mut visited_codes,
-                            &mut visited_actions,
-                        ) {
-                            return true;
-                        }
-                    }
                     Instr::Router(
                         RouterOp::Push | RouterOp::Replace | RouterOp::Go | RouterOp::Open,
                     ) => {
-                        stack_grows = stack_grows.saturating_add(1);
+                        // A router push/replace/go/open whose immediately preceding instruction
+                        // (with no branch landing directly on this op) is a literal `Path`
+                        // statically resolves to that exact route; any dynamic/branched
+                        // location operand conservatively falls back to all stack routes.
+                        let direct_route = pc
+                            .checked_sub(1)
+                            .filter(|_| !jump_targets.get(pc).copied().unwrap_or(true))
+                            .and_then(|prev| instrs.get(prev))
+                            .and_then(|prev| match prev {
+                                Instr::Router(RouterOp::Path { route, .. }) => Some(*route),
+                                _ => None,
+                            });
+                        if let Some(route) = direct_route {
+                            if !enqueue_stack_route(
+                                route,
+                                &mut visited_stack_routes,
+                                &mut worklist,
+                                &mut visited_codes,
+                                &mut visited_actions,
+                            ) {
+                                return true;
+                            }
+                        } else {
+                            unresolved_stack_grow = true;
+                        }
                     }
                     _ => {}
                 }
             }
-            if stack_grows > 0
-                && (has_param || stack_grows > literal_paths)
-                && !visited_all_stack_routes
-            {
+            if unresolved_stack_grow && !visited_all_stack_routes {
                 visited_all_stack_routes = true;
                 for idx in 0..t.stack_routes.len() {
                     let Ok(id_u32) = u32::try_from(idx) else {
