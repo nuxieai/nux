@@ -7126,6 +7126,7 @@ pub(crate) fn adopt_session(
     new_device.disk.counts = migrate_counts(old_t, &session.device.disk.counts, &plan);
     *new_device.marks_mut() = migrate_marks(old_t, session.device.marks(), &plan, &new_idx);
     *new_device.known_mut() = migrate_known(old_t, session.device.known(), &new_idx)?;
+    new_device.clear_held();
     let new_world_held = migrate_held_answers(old_t, &session.world.held, &new_idx);
     if let Some(old_given) = session.device.disk.given.as_ref() {
         let migrated_given = migrate_given_checkpoint(old_plan, old_given, &plan, &new_idx, &new_world_held, session.now)?;

@@ -352,6 +352,60 @@ impl World {
         Some(known)
     }
 
+    /// Returns `session_now` clamped up to the latest override timestamp in
+    /// `self.overrides` so [`nux_machine::Record::make`] validates all known
+    /// timestamps cleanly during startup readiness probing.
+    pub(crate) fn probe_now(&self, session_now: Moment) -> Moment {
+        let mut max_ms = session_now.0;
+        for item in &self.overrides {
+            let changed = match item {
+                KnownItem::Fact { changed, .. } | KnownItem::Resource { changed, .. } => changed.0,
+            };
+            if changed > max_ms {
+                max_ms = changed;
+            }
+        }
+        Moment(max_ms)
+    }
+
+    /// Whether `self.overrides` contains an explicit override for `resource`.
+    pub(crate) fn has_resource_override(&self, resource: ResourceId) -> bool {
+        self.overrides
+            .iter()
+            .any(|item| matches!(item, KnownItem::Resource { resource: r, .. } if *r == resource))
+    }
+
+    /// Per-resource masks for `plan.tables().resources`:
+    /// - `clock_dependent[res]`: `true` when `res` is a non-overridden
+    ///   `next HH:MM` resource and `self.clock.is_some()` (its value changes
+    ///   with `start(now)`).
+    /// - `future_time_of_day[res]`: `true` when `res` is a non-overridden
+    ///   `next HH:MM` resource (so direct `after(next HH:MM, ...)` is
+    ///   guaranteed strictly future or `none` on a fresh start).
+    pub(crate) fn clock_resource_masks(&self, plan: &Plan) -> (Vec<bool>, Vec<bool>) {
+        let t = plan.tables();
+        let mut clock_dependent = vec![false; t.resources.len()];
+        let mut future_time_of_day = vec![false; t.resources.len()];
+        let has_clock = self.clock.is_some();
+        for (idx, row) in t.resources.iter().enumerate() {
+            if let Ok(id) = u32::try_from(idx) {
+                let res = ResourceId(id);
+                let is_tod = t.string(row.name).is_some_and(|name| time_of_day(name).is_some());
+                if is_tod && !self.has_resource_override(res) {
+                    if let Some(slot) = future_time_of_day.get_mut(idx) {
+                        *slot = true;
+                    }
+                    if has_clock
+                        && let Some(slot) = clock_dependent.get_mut(idx)
+                    {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        (clock_dependent, future_time_of_day)
+    }
+
     /// Records a host-answered fact or resource override for subsequent
     /// starts, replacing any earlier override for the same fact or resource
     /// while preserving `Known::fact_holds` invariants:

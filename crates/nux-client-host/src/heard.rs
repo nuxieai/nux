@@ -70,6 +70,13 @@ impl<K> Device<K> {
         &self.alive.held
     }
 
+    /// Clears the held answers kept from the server (e.g. when a host adopts a
+    /// replacement plan whose read rows may have changed, so stale `ReadId`s
+    /// cannot survive into subsequent starts).
+    pub fn clear_held(&mut self) {
+        self.alive.held = Held::default();
+    }
+
     /// It asked and reaches the server (the model's `syncUp`): it says
     /// first whether its app is `open`, with or without anything else to
     /// say. From an open app that is hearing from her; a closed app says it

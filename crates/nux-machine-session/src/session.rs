@@ -478,6 +478,9 @@ pub struct Session {
     /// Pre-indexed `On::Event(_)` entry ids (shared with [`OpenedPlan`]) for
     /// O(1) indexed start enumeration.
     event_starts: std::sync::Arc<[EntryId]>,
+    /// Whether a live server `Answer` has been delivered via [`Delivery::answer`]
+    /// for the session's current plan (reset on [`Session::replace_plan`]).
+    server_answer_received: bool,
     /// The device the session runs on (`nux_client_host::Device`), the one
     /// place each of these is held: the copy of the record the Journey
     /// runs, once one has started; its view, and in it the client's
@@ -1830,10 +1833,390 @@ impl Session {
         Some(self.plan.entry_requires_server_answers(entry_id))
     }
 
+    /// Returns whether every server answer / server read required to start the
+    /// `start_index`-th event start entry is currently satisfied by the
+    /// session's loaded server answer and `Held` read answers (`None` when
+    /// `start_index` is out of range).
+    ///
+    /// - Always normalizes and validates the session's exact effective `Held`
+    ///   set (`Session::held()` / `Held::is_valid`, matching `nux_machine::begin`)
+    ///   first, returning `Some(false)` for malformed held answers even on
+    ///   client-only entries.
+    /// - Client-ready entries (`!requires_server_answers`) with a valid held set
+    ///   return `Some(true)`.
+    /// - Entries with malformed metadata or non-read server dependencies
+    ///   (such as `Place::Server` starts, `count(...)` facts, server resources,
+    ///   or server externs) require a live [`Delivery::answer`] for the current
+    ///   plan (`server_answer_received`).
+    /// - For zero-parameter entries, dry-runs `nux-machine`'s real startup path
+    ///   (`Record::make` + `step`, or `step_local_restore` when joining an open
+    ///   restored standalone checkpoint) against a throwaway copy so genuine
+    ///   initialization faults, branch-sensitive writes, task schedules (such as
+    ///   `after(next 18:00, ...)`), per-step task semantics, and active server
+    ///   read status match actual `start()` with zero static drift. For
+    ///   parameterized entries, validates `Record::make` and conservatively
+    ///   checks startup read invalidation.
+    pub fn start_entry_server_reads_ready(&self, start_index: usize) -> Option<bool> {
+        let entry_id = self.start_entry_id(start_index)?;
+        let t = self.plan.tables();
+        let entry_row = t.entries.get(entry_id.index())?;
+
+        // Match `Session::held()` exactly (including `world.held` deduplication),
+        // borrowing `device.held()` with zero clones when `world.held` is empty.
+        let merged;
+        let held = if self.world.held.answers.is_empty() {
+            self.device.held()
+        } else {
+            merged = self.held();
+            &merged
+        };
+        if !held.is_valid(t) {
+            return Some(false);
+        }
+
+        let (clock_dependent_resources, future_time_of_day_resources) =
+            self.world.clock_resource_masks(&self.plan);
+        let deps = self.plan.entry_server_dependencies_with_clock_resources(
+            entry_id,
+            &clock_dependent_resources,
+            &future_time_of_day_resources,
+        );
+        if !deps.requires_server_answers {
+            return Some(true);
+        }
+        if deps.malformed {
+            return Some(false);
+        }
+        if deps.has_non_read_server_dependency && !self.server_answer_received {
+            return Some(false);
+        }
+        if deps.server_reads.is_empty()
+            && deps.conditional_reads_with_non_read_deps.is_empty()
+            && !deps.has_server_mutation
+        {
+            return Some(true);
+        }
+
+        let Some(params) = t.params(entry_row.action) else {
+            return Some(false);
+        };
+        let entry_side = match entry_row.starts {
+            primer_plan::Place::Client => Side::Client,
+            primer_plan::Place::Server => Side::Server,
+        };
+        let probe_now = self.world.probe_now(self.now);
+        let has_pending_server_mutation = |rec: &Record| -> bool {
+            rec.mutations().iter().any(|m| {
+                m.out
+                    .iter()
+                    .map(|o| o.ext)
+                    .chain(m.waiting.iter().map(|w| w.ext))
+                    .any(|ext| {
+                        t.externs
+                            .get(ext.index())
+                            .is_none_or(|row| row.place != primer_plan::Place::Client)
+                    })
+            })
+        };
+        let mut watch_active_reads: Vec<ReadId> = deps.clock_arg_reads.clone();
+        if !self.server_answer_received {
+            for &read_id in &deps.conditional_reads_with_non_read_deps {
+                if !watch_active_reads.contains(&read_id) {
+                    watch_active_reads.push(read_id);
+                }
+            }
+        }
+
+        // Standalone restored checkpoint path: `Session::start_with_trigger`
+        // joins an open `disk.given` record via `Arrive` + abandoned-call
+        // settlement instead of creating a fresh record. Dry-run that exact
+        // join path and fail closed if any server call, queued server mutation,
+        // mid-step non-current/pending server read, active watched read, fault,
+        // server extern, clock-dependent startup action, or armed/due
+        // server-affecting task (including rearmed keyed Change tasks) exists.
+        if self.standalone
+            && self.device.alive.copy.is_none()
+            && let Some(saved) = self.device.disk.given.as_ref()
+            && let Ok(saved_record) = Record::load(&self.plan, saved.clone())
+            && saved_record.ended().is_none()
+            && saved_record.plan() == self.plan.name()
+            && saved_record.entry() == Some(entry_id)
+            && self.device.disk.ended != Some((saved_record.id(), saved_record.generation()))
+        {
+            if (saved_record.owed().entry.is_some() && !params.is_empty())
+                || deps.has_clock_dependent_startup_action
+            {
+                return Some(false);
+            }
+            let mut restored_watch_tasks: Vec<primer_plan::TaskId> = Vec::new();
+            for (idx, &affects_server) in deps.server_affecting_tasks.iter().enumerate() {
+                if affects_server {
+                    let Ok(id) = u32::try_from(idx) else {
+                        return Some(false);
+                    };
+                    restored_watch_tasks.push(primer_plan::TaskId(id));
+                }
+            }
+            let arrive_now = Moment(probe_now.0.max(saved_record.now().map_or(0, |m| m.0)));
+            let Some(known) = self.world.known(&self.plan, arrive_now) else {
+                return Some(false);
+            };
+            let mut items = nux_machine::holders_items(t, &known);
+            self.merge_host_resource_items(&mut items, arrive_now);
+            let abandoned = pending_calls(&saved_record);
+            let generation = saved_record.generation();
+            let view = View {
+                instances: Vec::new(),
+                left: Vec::new(),
+                environment: self.device.alive.view.environment.clone(),
+                shared_surface: self.device.alive.view.shared_surface,
+            };
+            let arrive_event = Event {
+                now: arrive_now,
+                side: Side::Client,
+                plan: self.plan.name(),
+                generation,
+                kind: EventKind::Arrive { items, given: Vec::new() },
+            };
+            let (mut res, mut saw_non_current) = nux_machine::step_observing_server_reads(
+                &self.plan,
+                saved_record,
+                view,
+                arrive_event,
+                true,
+                &watch_active_reads,
+                &restored_watch_tasks,
+            );
+            if saw_non_current
+                || res
+                    .effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::End { reason: Ending::Fault(_), .. } | Effect::Call { place: primer_plan::Place::Server, .. }))
+                || has_pending_server_mutation(&res.record)
+                || step_invokes_server_extern(&self.plan, &res.effects, &res.record)
+            {
+                return Some(false);
+            }
+            for call in abandoned {
+                if res.record.ended().is_some() {
+                    break;
+                }
+                let reply_event = Event {
+                    now: arrive_now,
+                    side: Side::Client,
+                    plan: self.plan.name(),
+                    generation: res.record.generation(),
+                    kind: EventKind::Reply {
+                        call,
+                        reply: Reply::Failure(Failure {
+                            code: FailureCode::Error,
+                            reason: "interrupted".to_owned(),
+                            message: "Standalone session relaunched before the pending call completed.".to_owned(),
+                        }),
+                    },
+                };
+                let (next_res, next_non_current) = nux_machine::step_observing_server_reads(
+                    &self.plan,
+                    res.record,
+                    res.view,
+                    reply_event,
+                    false,
+                    &watch_active_reads,
+                    &restored_watch_tasks,
+                );
+                res = next_res;
+                saw_non_current |= next_non_current;
+                if saw_non_current
+                    || res
+                        .effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::End { reason: Ending::Fault(_), .. } | Effect::Call { place: primer_plan::Place::Server, .. }))
+                    || has_pending_server_mutation(&res.record)
+                    || step_invokes_server_extern(&self.plan, &res.effects, &res.record)
+                {
+                    return Some(false);
+                }
+            }
+            if restored_watch_tasks.iter().any(|task| {
+                res.record
+                    .tasks()
+                    .get(task.index())
+                    .is_some_and(|rec| matches!(rec.state, nux_machine::TaskState::Armed { .. } | nux_machine::TaskState::Due { .. }))
+            }) {
+                return Some(false);
+            }
+            for &read_id in &deps.server_reads {
+                if res.record.state().read_is_active(read_id)
+                    && !res
+                        .record
+                        .state()
+                        .read_status(read_id)
+                        .is_some_and(|st| st.current && !st.pending)
+                {
+                    return Some(false);
+                }
+            }
+            for &read_id in &watch_active_reads {
+                if res.record.state().read_is_active(read_id) {
+                    return Some(false);
+                }
+            }
+            return Some(true);
+        }
+
+        if deps.has_clock_dependent_startup_action {
+            return Some(false);
+        }
+        let Some(known) = self.world.known(&self.plan, probe_now) else {
+            return Some(false);
+        };
+        let started_known = known.as_started_on(t, entry_side);
+        let Ok(record) = Record::make(&self.plan, RecordId(FIRST_RECORD), &started_known, held, probe_now) else {
+            return Some(false);
+        };
+        let make_active: Vec<bool> = (0..t.reads.len())
+            .map(|idx| u32::try_from(idx).is_ok_and(|id| record.state().read_is_active(ReadId(id))))
+            .collect();
+        let make_current_clean: Vec<bool> = (0..t.reads.len())
+            .map(|idx| {
+                u32::try_from(idx)
+                    .ok()
+                    .and_then(|id| record.state().read_status(ReadId(id)))
+                    .is_some_and(|st| st.current && !st.pending)
+            })
+            .collect();
+
+        // Parameterized entries cannot be dry-run without event field values;
+        // validate `Record::make` and conservatively check static startup read
+        // invalidation (separating guard vs argument invalidation so provably
+        // inactive conditional reads are not rejected for unrelated argument writes).
+        if !params.is_empty() {
+            if deps.has_server_mutation || !deps.watch_after_moment_tasks.is_empty() {
+                return Some(false);
+            }
+            if self.standalone && deps.has_non_read_server_dependency {
+                return Some(false);
+            }
+            let is_param_inactive = |read_id: ReadId| -> bool {
+                t.read(read_id).is_some_and(|row| row.when.is_some())
+                    && !make_active.get(read_id.index()).copied().unwrap_or(true)
+                    && !self.plan.read_when_may_change_at_start(read_id, &deps)
+            };
+            for &read_id in &watch_active_reads {
+                if !is_param_inactive(read_id) {
+                    return Some(false);
+                }
+            }
+            for &read_id in &deps.server_reads {
+                if is_param_inactive(read_id) {
+                    continue;
+                }
+                if !make_current_clean.get(read_id.index()).copied().unwrap_or(false)
+                    || self
+                        .plan
+                        .read_arguments_or_refresh_may_invalidate_at_start(read_id, &deps)
+                {
+                    return Some(false);
+                }
+            }
+            return Some(true);
+        }
+
+        // Every server read that was active at `Record::make` MUST land current
+        // and non-pending, and no watched conditional server-fact or
+        // clock-argument read may be active at `Record::make` (even if a startup
+        // action later disables its `when` guard).
+        for &read_id in &watch_active_reads {
+            if make_active.get(read_id.index()).copied().unwrap_or(true) {
+                return Some(false);
+            }
+        }
+        for &read_id in &deps.server_reads {
+            if make_active.get(read_id.index()).copied().unwrap_or(false)
+                && !make_current_clean.get(read_id.index()).copied().unwrap_or(false)
+            {
+                return Some(false);
+            }
+        }
+
+        // Zero-parameter fresh start: dry-run the real `nux_machine::step` on
+        // the throwaway `Record` + `View`, observing active server reads,
+        // watched conditional/clock-arg reads, and non-future server-affecting
+        // `AfterMoment` tasks across every committed derivation, refresh, and
+        // task pass so transient invalidations/disarms match real `start()`.
+        let view = View {
+            instances: Vec::new(),
+            left: Vec::new(),
+            environment: self.device.alive.view.environment.clone(),
+            shared_surface: self.device.alive.view.shared_surface,
+        };
+        let start_event = Event {
+            now: probe_now,
+            side: entry_side,
+            plan: self.plan.name(),
+            generation: 0,
+            kind: EventKind::Start {
+                entry: entry_id,
+                fields: Vec::new(),
+            },
+        };
+        let (res, saw_non_current) = nux_machine::step_observing_server_reads(
+            &self.plan,
+            record,
+            view,
+            start_event,
+            false,
+            &watch_active_reads,
+            &deps.watch_after_moment_tasks,
+        );
+
+        if saw_non_current
+            || has_pending_server_mutation(&res.record)
+            || res.effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::End { reason: Ending::Fault(_), .. }
+                        | Effect::Call { place: primer_plan::Place::Server, .. }
+                )
+            })
+        {
+            return Some(false);
+        }
+        if self.standalone && step_invokes_server_extern(&self.plan, &res.effects, &res.record) {
+            return Some(false);
+        }
+        if deps.watch_after_moment_tasks.iter().any(|task| {
+            res.record
+                .tasks()
+                .get(task.index())
+                .is_some_and(|rec| matches!(rec.state, nux_machine::TaskState::Armed { .. } | nux_machine::TaskState::Due { .. }))
+        }) {
+            return Some(false);
+        }
+        for &read_id in &watch_active_reads {
+            if res.record.state().read_is_active(read_id) {
+                return Some(false);
+            }
+        }
+        for &read_id in &deps.server_reads {
+            if res.record.state().read_is_active(read_id)
+                && !res
+                    .record
+                    .state()
+                    .read_status(read_id)
+                    .is_some_and(|st| st.current && !st.pending)
+            {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// Replaces the session's active [`Plan`] and rebuilds its pre-indexed
     /// event start table atomically, returning the previous `Arc<Plan>`.
     pub(crate) fn replace_plan(&mut self, plan: Plan) -> std::sync::Arc<Plan> {
         self.event_starts = collect_event_starts(&plan);
+        self.server_answer_received = false;
         core::mem::replace(&mut self.plan, std::sync::Arc::new(plan))
     }
 
@@ -2099,6 +2482,7 @@ impl Session {
         let session = Session {
             plan,
             event_starts,
+            server_answer_received: false,
             device,
             rows: Vec::new(),
             ended: None,
@@ -9950,6 +10334,7 @@ impl Delivery<'_> {
             if s.device.answer(s.plan.tables(), answer, environment) {
                 s.forget_journey();
             }
+            s.server_answer_received = true;
             Ok(())
         })
         .0
@@ -19722,5 +20107,1974 @@ component DetailPage
         .unwrap();
         s.adopt(plan2, &[]).expect("adopt mid-scrub must cleanly force-cancel InteractiveBack and succeed");
         assert_eq!(s.interactive_back_active(), None);
+    }
+
+    #[test]
+    fn start_entry_server_reads_ready_covers_multi_read_holdout_server_place_malformed_and_adopt() {
+        use nux_conversation::Answer;
+        use nux_machine::{Held as MachineHeld, HeldAnswer};
+        use primer_plan::{Builder, Place, Provides, ReadId, Value, encode_plan};
+
+        let encode_held = |answers: Vec<HeldAnswer>| -> Vec<u8> {
+            conversation::encode_answer(&Answer {
+                current: true,
+                heard: None,
+                elsewhere: false,
+                has: None,
+                held: MachineHeld { answers },
+            })
+            .expect("encode answer")
+        };
+
+        // Exact wire parity check against `fast-launch-vectors.json` hex strings.
+        let empty_wire = encode_held(Vec::new());
+        assert_eq!(empty_wire, b"PRMC\x04\x05\x00\x01\x00\x00\x00\x00\x00\x00\x00");
+        let sleep_wire = encode_held(vec![HeldAnswer {
+            read: ReadId(0),
+            value: Value::Text("sleep".to_owned()),
+        }]);
+        assert_eq!(
+            sleep_wire,
+            b"PRMC\x04\x05\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03\x05\x00\x00\x00sleep"
+        );
+
+        // 1. Multiple server reads (`customer` + `assigned`): partial Held => false, complete => true;
+        //    also verify `Session::hold` (preview without Delivery::answer) and holdout `Value::None`.
+        let multi_pr = "\
+use customer from \"nuxie/person\"
+use assigned from \"nuxie/experiments\"
+
+shape Profile
+  plan: option<string>
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  resource who: Profile = customer()
+  resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")
+
+  on go
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (multi_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", multi_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "multi-reads", version: 1 },
+        )
+        .expect("multi-reads compiles");
+        let deps = multi_plan.entry_server_dependencies(EntryId(0));
+        assert!(deps.requires_server_answers);
+        assert!(!deps.has_non_read_server_dependency);
+        assert_eq!(deps.server_reads, vec![ReadId(0), ReadId(1)]);
+
+        let multi_bytes = encode_plan(multi_plan.tables()).expect("encode multi");
+        let (mut ms, _) = Session::open(&multi_bytes).expect("open multi");
+        assert_eq!(ms.start_entry_server_reads_ready(0), Some(false));
+
+        // Partial Held: only ReadId(0) answered (`customer`), ReadId(1) (`assigned`) omitted -> false.
+        let partial_wire = encode_held(vec![HeldAnswer {
+            read: ReadId(0),
+            value: Value::Record(vec![Value::None]),
+        }]);
+        ms.delivery().unwrap().answer(&partial_wire).expect("deliver partial");
+        assert_eq!(ms.start_entry_server_reads_ready(0), Some(false));
+
+        // Complete Held: both ReadId(0) and ReadId(1) answered -> true.
+        let complete_wire = encode_held(vec![
+            HeldAnswer {
+                read: ReadId(0),
+                value: Value::Record(vec![Value::None]),
+            },
+            HeldAnswer {
+                read: ReadId(1),
+                value: Value::Text("sleep".to_owned()),
+            },
+        ]);
+        ms.delivery().unwrap().answer(&complete_wire).expect("deliver complete");
+        assert_eq!(ms.start_entry_server_reads_ready(0), Some(true));
+
+        // Non-fitting values (unknown enum variant or `Value::None` on a plain enum) land a
+        // `shape` failure (`current == false`) -> must report ready = false!
+        let bad_variant_wire = encode_held(vec![
+            HeldAnswer {
+                read: ReadId(0),
+                value: Value::Record(vec![Value::None]),
+            },
+            HeldAnswer {
+                read: ReadId(1),
+                value: Value::Text("unknown_variant".to_owned()),
+            },
+        ]);
+        ms.delivery().unwrap().answer(&bad_variant_wire).expect("deliver unknown variant");
+        assert_eq!(ms.start_entry_server_reads_ready(0), Some(false));
+
+        let plain_none_wire = encode_held(vec![
+            HeldAnswer {
+                read: ReadId(0),
+                value: Value::Record(vec![Value::None]),
+            },
+            HeldAnswer {
+                read: ReadId(1),
+                value: Value::None,
+            },
+        ]);
+        ms.delivery().unwrap().answer(&plain_none_wire).expect("deliver plain enum none");
+        assert_eq!(ms.start_entry_server_reads_ready(0), Some(false));
+
+        // Optional enum holdout (`option<enum<...>>` answered with `Value::None`) fits its
+        // declared answer type (`held_verdict == Ok`) -> ready = true!
+        let opt_enum_pr = "\
+use assigned from \"nuxie/experiments\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  resource headline: option<enum<\"calm\", \"sleep\">> = assigned(\"headline\")
+
+  on go
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (opt_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", opt_enum_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "opt-holdout", version: 1 },
+        )
+        .expect("opt-holdout compiles");
+        let opt_bytes = encode_plan(opt_plan.tables()).expect("encode opt");
+        let (mut opt_s, _) = Session::open(&opt_bytes).expect("open opt");
+        assert_eq!(opt_s.start_entry_server_reads_ready(0), Some(false));
+        let opt_holdout_wire = encode_held(vec![HeldAnswer { read: ReadId(0), value: Value::None }]);
+        opt_s.delivery().unwrap().answer(&opt_holdout_wire).expect("deliver opt holdout");
+        assert_eq!(opt_s.start_entry_server_reads_ready(0), Some(true));
+        let opt_assigned_wire = encode_held(vec![HeldAnswer {
+            read: ReadId(0),
+            value: Value::Some(Box::new(Value::Text("sleep".to_owned()))),
+        }]);
+        opt_s.delivery().unwrap().answer(&opt_assigned_wire).expect("deliver opt assigned");
+        assert_eq!(opt_s.start_entry_server_reads_ready(0), Some(true));
+        let opt_bad_wire = encode_held(vec![HeldAnswer {
+            read: ReadId(0),
+            value: Value::Some(Box::new(Value::Text("bogus".to_owned()))),
+        }]);
+        opt_s.delivery().unwrap().answer(&opt_bad_wire).expect("deliver opt bogus");
+        assert_eq!(opt_s.start_entry_server_reads_ready(0), Some(false));
+
+        // Malformed Held (out-of-range ReadId(99) or duplicate ReadId(0)) -> fail-closed false!
+        let oob_wire = encode_held(vec![
+            HeldAnswer { read: ReadId(0), value: Value::Record(vec![Value::None]) },
+            HeldAnswer { read: ReadId(1), value: Value::Text("sleep".to_owned()) },
+            HeldAnswer { read: ReadId(99), value: Value::Bool(true) },
+        ]);
+        ms.delivery().unwrap().answer(&oob_wire).expect("deliver oob held");
+        assert_eq!(ms.start_entry_server_reads_ready(0), Some(false));
+
+        let dup_wire = encode_held(vec![
+            HeldAnswer { read: ReadId(0), value: Value::Record(vec![Value::None]) },
+            HeldAnswer { read: ReadId(0), value: Value::Record(vec![Value::None]) },
+        ]);
+        ms.delivery().unwrap().answer(&dup_wire).expect("deliver dup held");
+        assert_eq!(ms.start_entry_server_reads_ready(0), Some(false));
+
+        // Adopting a 1-read plan after receiving 2 server answers clears stale `device.alive.held`
+        // so supplying the new 1 read via `Session::hold` agrees with `Session::start` (no Declined::Known).
+        let (mut adopted_s, _) = Session::open(&multi_bytes).expect("open 2-read plan");
+        adopted_s.delivery().unwrap().answer(&complete_wire).expect("deliver 2 server answers");
+        assert_eq!(adopted_s.start_entry_server_reads_ready(0), Some(true));
+        adopted_s.adopt(opt_plan.clone(), &[]).expect("adopt 1-read plan over 2-read plan");
+        assert_eq!(adopted_s.start_entry_server_reads_ready(0), Some(false));
+        adopted_s.hold(MachineHeld {
+            answers: vec![HeldAnswer { read: ReadId(0), value: Value::None }],
+        });
+        assert_eq!(adopted_s.start_entry_server_reads_ready(0), Some(true));
+        adopted_s.delivery().unwrap().start("go", 100).expect("start after adopt must not decline with Known");
+        assert_eq!(adopted_s.presented_count(), 1);
+
+        // Editor preview `Session::hold` (without `Delivery::answer`) satisfies read-only deps,
+        // including duplicate entries deduplicated identically to `Session::held()`.
+        let (mut preview, _) = Session::open(&multi_bytes).expect("open preview");
+        assert_eq!(preview.start_entry_server_reads_ready(0), Some(false));
+        preview.hold(MachineHeld {
+            answers: vec![
+                HeldAnswer { read: ReadId(0), value: Value::Record(vec![Value::None]) },
+                HeldAnswer { read: ReadId(0), value: Value::Record(vec![Value::None]) },
+                HeldAnswer { read: ReadId(1), value: Value::Text("calm".to_owned()) },
+            ],
+        });
+        assert_eq!(preview.start_entry_server_reads_ready(0), Some(true));
+        preview.delivery().unwrap().start("go", 100).expect("preview with deduplicated hold starts");
+        assert!(!preview.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // 2. Inactive conditional server read (`crates/primer-compile/fixtures/username`):
+        //    `check_username(name=asked) when asked != ""` is proven inactive at startup, so
+        //    static `requires_server_answers` stays conservative (`true`) while dynamic readiness
+        //    reports `true` after `emptyHeld` and starts immediately with zero server calls.
+        let username_files = [
+            ("main.pr", include_str!("../../primer-compile/fixtures/username/main.pr")),
+            ("app.pr", include_str!("../../primer-compile/fixtures/username/app.pr")),
+        ];
+        let (username_plan, _, _) = primer_compile::compile_with_scene(
+            &username_files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "username", version: 1 },
+        )
+        .expect("username fixture compiles");
+        let username_bytes = encode_plan(username_plan.tables()).expect("encode username");
+        let (mut us, _) = Session::open(&username_bytes).expect("open username");
+        assert_eq!(us.start_entry_requires_server_answers(0), Some(true));
+        us.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld to username");
+        assert_eq!(us.start_entry_server_reads_ready(0), Some(true), "inactive conditional server read must be ready");
+        us.delivery().unwrap().start("signup_started", 100).expect("username starts immediately");
+        assert_eq!(us.presented_count(), 1);
+        assert!(!us.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // Inactive conditional server read whose `arguments` read `count("go")` must NOT require
+        // a live server answer (even on a standalone session), because `nux-machine` skips
+        // evaluating `arguments` when `when` is false!
+        let inactive_arg_fact_pr = "\
+use check_username from \"app\"
+use count from \"nuxie/person\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  state asked = \"\"
+  resource seen = count(\"go\")
+  resource check = check_username(name=(seen > 0 ? asked : \"guest\"))  when asked != \"\"
+
+  on go
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (inactive_arg_plan, _, _) = primer_compile::compile_with_scene(
+            &[
+                ("main.pr", inactive_arg_fact_pr),
+                ("app.pr", include_str!("../../primer-compile/fixtures/username/app.pr")),
+            ],
+            "main",
+            &primer_compile::Header { app: "app", experience: "inactive-arg-fact", version: 1 },
+        )
+        .expect("inactive-arg-fact compiles");
+        let inactive_arg_bytes = encode_plan(inactive_arg_plan.tables()).expect("encode inactive-arg-fact");
+        let (mut ias, _) = Session::open_standalone(&inactive_arg_bytes).expect("open standalone inactive-arg-fact");
+        assert_eq!(ias.start_entry_requires_server_answers(0), Some(true));
+        assert_eq!(
+            ias.start_entry_server_reads_ready(0),
+            Some(true),
+            "server fact used only in proven-inactive conditional read arguments must not block standalone start"
+        );
+        ias.delivery().unwrap().start("go", 100).expect("standalone inactive-arg-fact starts cleanly");
+        assert_eq!(ias.presented_count(), 1);
+        assert!(!ias.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // Contrast A: conditional server read whose `when` is initially false at `Record::make`
+        // but becomes true during startup action (`asked = "alice"`): `Record::make` skips landing
+        // any `Held` answer, so starting emits a server call EVEN WITH `check_ok_wire` loaded ->
+        // readiness MUST report `false` both before and after `check_ok_wire`!
+        let active_cond_pr = "\
+use check_username from \"app\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  state asked = \"\"
+  resource check = check_username(name=asked)  when asked != \"\"
+
+  on go
+    request
+  action request
+    asked = \"alice\"
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (active_cond_plan, _, _) = primer_compile::compile_with_scene(
+            &[
+                ("main.pr", active_cond_pr),
+                ("app.pr", include_str!("../../primer-compile/fixtures/username/app.pr")),
+            ],
+            "main",
+            &primer_compile::Header { app: "app", experience: "active-cond", version: 1 },
+        )
+        .expect("active-cond compiles");
+        let active_cond_bytes = encode_plan(active_cond_plan.tables()).expect("encode active-cond");
+        let (mut acs, _) = Session::open(&active_cond_bytes).expect("open active-cond");
+        acs.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            acs.start_entry_server_reads_ready(0),
+            Some(false),
+            "conditional read activated by startup action must NOT be ready on emptyHeld"
+        );
+        let check_ok_wire = encode_held(vec![HeldAnswer {
+            read: ReadId(0),
+            value: Value::Record(vec![Value::Bool(false)]),
+        }]);
+        acs.delivery().unwrap().answer(&check_ok_wire).expect("deliver check answer");
+        assert_eq!(
+            acs.start_entry_server_reads_ready(0),
+            Some(false),
+            "held answer cannot land at Record::make when `when` is initially false"
+        );
+        acs.delivery().unwrap().start("go", 100).expect("start active-cond");
+        assert!(
+            acs.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, awaited: true, .. })),
+            "actual start emits awaited server call for check_username"
+        );
+
+        // Contrast B: unconditional server read whose `arguments` are mutated by the startup
+        // action (`asked` changes from "" to "alice"): held answer landed for "" is invalidated
+        // and `Stepping::look` emits a new server call for "alice" -> readiness MUST report `false`!
+        let arg_mut_pr = "\
+use check_username from \"app\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  state asked = \"\"
+  resource check = check_username(name=asked)
+
+  on go
+    request
+  action request
+    asked = \"alice\"
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (arg_mut_plan, _, _) = primer_compile::compile_with_scene(
+            &[
+                ("main.pr", arg_mut_pr),
+                ("app.pr", include_str!("../../primer-compile/fixtures/username/app.pr")),
+            ],
+            "main",
+            &primer_compile::Header { app: "app", experience: "arg-mut", version: 1 },
+        )
+        .expect("arg-mut compiles");
+        let arg_mut_bytes = encode_plan(arg_mut_plan.tables()).expect("encode arg-mut");
+        let (mut ams, _) = Session::open(&arg_mut_bytes).expect("open arg-mut");
+        ams.delivery().unwrap().answer(&check_ok_wire).expect("deliver check answer for empty args");
+        assert_eq!(
+            ams.start_entry_server_reads_ready(0),
+            Some(false),
+            "startup write changing unconditional read arguments must report ready = false"
+        );
+        ams.delivery().unwrap().start("go", 100).expect("start arg-mut");
+        assert!(
+            ams.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, awaited: true, .. })),
+            "actual start emits awaited server call for updated argument"
+        );
+
+        // 3. Startup action explicitly executing `refresh headline` invalidates any pre-start
+        //    `Held` answer (`ReadRecord::refreshed` sets `pending = true`) -> ready = false,
+        //    WHEREAS a guarded `if pending(headline) { refresh headline }` or a task guarded by
+        //    `when pending(headline)` is provably skipped when `Held` supplies `"sleep"` -> ready = true!
+        let refresh_pr = "\
+use assigned from \"nuxie/experiments\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")
+
+  on go
+    request
+  action request
+    refresh headline
+  task show  when not pending(headline) and here
+    change(present)
+  action present
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (refresh_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", refresh_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "startup-refresh", version: 1 },
+        )
+        .expect("startup-refresh compiles");
+        let refresh_bytes = encode_plan(refresh_plan.tables()).expect("encode refresh");
+        let (mut rs, _) = Session::open(&refresh_bytes).expect("open refresh");
+        rs.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep to startup-refresh");
+        assert_eq!(
+            rs.start_entry_server_reads_ready(0),
+            Some(false),
+            "unconditional startup `refresh` must report ready = false even with valid Held answer"
+        );
+
+        let guarded_refresh_pr = "\
+use assigned from \"nuxie/experiments\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")
+
+  on go
+    request
+  action request
+    if pending(headline)
+      refresh headline
+    nav = push(nav, path(\"home\"))
+  task retry  when pending(headline)
+    change(refetch)
+  action refetch
+    refresh headline
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (guarded_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", guarded_refresh_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "guarded-refresh", version: 1 },
+        )
+        .expect("guarded-refresh compiles");
+        let guarded_bytes = encode_plan(guarded_plan.tables()).expect("encode guarded-refresh");
+        let (mut gs, _) = Session::open(&guarded_bytes).expect("open guarded-refresh");
+        gs.delivery().unwrap().answer(&empty_wire).expect("emptyHeld");
+        assert_eq!(gs.start_entry_server_reads_ready(0), Some(false));
+        gs.delivery().unwrap().answer(&sleep_wire).expect("assignedSleep");
+        assert_eq!(
+            gs.start_entry_server_reads_ready(0),
+            Some(true),
+            "provably skipped `if pending(headline)` and `when pending(headline)` refreshes must report ready = true"
+        );
+        gs.delivery().unwrap().start("go", 100).expect("guarded-refresh starts immediately");
+        assert_eq!(gs.presented_count(), 1);
+        assert!(!gs.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // 4. Client-only 0-read plan with malformed Held (out-of-range ReadId(0)) must report
+        //    ready = false (matching `begin::handed` declining with Declined::Known).
+        let mut b_client_only = Builder::new("app", "client-only-malformed", 1);
+        let noop_c = b_client_only.action("noop", &[], &[], |_| {});
+        let e_c = b_client_only.entry(noop_c, &[]);
+        b_client_only.entry_on_event(e_c, Place::Client, "go");
+        let client_only_plan = Plan::load(b_client_only.finish(), &Provides::nothing()).expect("client-only loads");
+        let client_only_bytes = encode_plan(client_only_plan.tables()).expect("encode client-only");
+        let (mut cs, _) = Session::open(&client_only_bytes).expect("open client-only");
+        assert_eq!(cs.start_entry_server_reads_ready(0), Some(true));
+        cs.delivery().unwrap().answer(&sleep_wire).expect("deliver OOB ReadId(0) to 0-read plan");
+        assert_eq!(
+            cs.start_entry_server_reads_ready(0),
+            Some(false),
+            "malformed out-of-range Held on client-only entry must report ready = false"
+        );
+
+        // 5. `Place::Server` start entry: alone AND paired with a server read; also verify
+        //    `entry_requires_server_answers` early-exit parity across many server entries & derives.
+        let mut b_many = Builder::new("app", "many-server-entries", 1);
+        let bool_ty = b_many.boolean();
+        for i in 0..200 {
+            b_many.derive(&format!("d{i}"), bool_ty, |e| {
+                e.boolean(true);
+            });
+        }
+        let noop_m = b_many.action("noop", &[], &[], |_| {});
+        for i in 0..200 {
+            let e = b_many.entry(noop_m, &[]);
+            b_many.entry_on_event(e, Place::Server, &format!("ev_{i}"));
+        }
+        let many_plan = Plan::load(b_many.finish(), &Provides::nothing()).expect("many-server loads");
+        for i in 0..200u32 {
+            assert!(many_plan.entry_requires_server_answers(EntryId(i)));
+        }
+        assert!(many_plan.entry_server_dependencies(EntryId(0)).requires_server_answers);
+
+        let mut b_srv_only = Builder::new("app", "srv-only", 1);
+        let noop = b_srv_only.action("noop", &[], &[], |_| {});
+        let e_srv = b_srv_only.entry(noop, &[]);
+        b_srv_only.entry_on_event(e_srv, Place::Server, "promoted");
+        let srv_only_plan = Plan::load(b_srv_only.finish(), &Provides::nothing()).expect("srv-only loads");
+        let srv_only_bytes = encode_plan(srv_only_plan.tables()).expect("encode srv-only");
+        let (mut s_srv, _) = Session::open(&srv_only_bytes).expect("open srv-only");
+        assert_eq!(s_srv.start_entry_server_reads_ready(0), Some(false));
+        s_srv.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(s_srv.start_entry_server_reads_ready(0), Some(true));
+
+        // Adopting a new plan resets `server_answer_received`, requiring a fresh server answer!
+        s_srv.adopt(srv_only_plan.clone(), &[]).expect("adopt resets server_answer_received");
+        assert_eq!(s_srv.start_entry_server_reads_ready(0), Some(false));
+        s_srv.delivery().unwrap().answer(&empty_wire).expect("fresh answer after adopt");
+        assert_eq!(s_srv.start_entry_server_reads_ready(0), Some(true));
+
+        // `Place::Server` entry WITH a server read (`assigned`) must still require that read in Held!
+        let mut b_srv_read = Builder::new("app", "srv-with-read", 1);
+        let str_ty = b_srv_read.text();
+        let src = b_srv_read.declare_source("assigned", &[("name", str_ty)], Place::Server, str_ty);
+        let r0 = b_srv_read.read("headline", src, 1, |e| {
+            e.text("headline");
+        });
+        let noop2 = b_srv_read.action("noop", &[], &[], |_| {});
+        let e_srv2 = b_srv_read.entry(noop2, &[]);
+        b_srv_read.entry_on_event(e_srv2, Place::Server, "promoted");
+        let srv_read_plan = Plan::load(
+            b_srv_read.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server)]),
+        )
+        .expect("srv-read loads");
+        let srv_read_deps = srv_read_plan.entry_server_dependencies(e_srv2);
+        assert!(srv_read_deps.has_non_read_server_dependency);
+        assert_eq!(srv_read_deps.server_reads, vec![r0]);
+
+        let srv_read_bytes = encode_plan(srv_read_plan.tables()).expect("encode srv-read");
+        let (mut s_srv2, _) = Session::open(&srv_read_bytes).expect("open srv-read");
+        assert_eq!(s_srv2.start_entry_server_reads_ready(0), Some(false));
+        s_srv2.delivery().unwrap().answer(&empty_wire).expect("emptyHeld");
+        assert_eq!(s_srv2.start_entry_server_reads_ready(0), Some(false));
+        s_srv2.delivery().unwrap().answer(&sleep_wire).expect("assignedSleep");
+        assert_eq!(s_srv2.start_entry_server_reads_ready(0), Some(true));
+
+        // 6. Server read whose argument depends on a known host fact (`count("go")`)
+        //    must evaluate against the session's known world: ready = false before
+        //    live server answer, ready = true after valid held answer (matching
+        //    immediate start with zero server calls).
+        let fact_arg_pr = "\
+use count from \"nuxie/person\"
+
+routes nav
+  home \"/\"
+
+event client go()
+source server check_count(n: number): string
+
+component Root
+  resource seen = count(\"go\")
+  resource info: string = check_count(n=seen)
+
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (fact_arg_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", fact_arg_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "fact-arg", version: 1 },
+        )
+        .expect("fact-arg compiles");
+        let fact_arg_bytes = encode_plan(fact_arg_plan.tables()).expect("encode fact-arg");
+        let (mut s_fact_arg, _) = Session::open(&fact_arg_bytes).expect("open fact-arg");
+        assert_eq!(s_fact_arg.start_entry_server_reads_ready(0), Some(false));
+        s_fact_arg.delivery().unwrap().answer(&empty_wire).expect("emptyHeld");
+        assert_eq!(s_fact_arg.start_entry_server_reads_ready(0), Some(false));
+        let ok_wire = encode_held(vec![HeldAnswer { read: ReadId(0), value: Value::text("ok") }]);
+        s_fact_arg.delivery().unwrap().answer(&ok_wire).expect("valid held for fact-arg");
+        assert_eq!(
+            s_fact_arg.start_entry_server_reads_ready(0),
+            Some(true),
+            "server read whose argument depends on known count() must report ready = true after valid held answer"
+        );
+        s_fact_arg.delivery().unwrap().start("go", 100).expect("fact-arg starts immediately");
+        assert_eq!(s_fact_arg.presented_count(), 1);
+        assert!(!s_fact_arg.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // 7. Provably inactive startup task writing `asked` (guarded by `clicked = false`
+        //    which no startup action writes) must NOT falsely invalidate conditional
+        //    server read `check_username(name=asked) when asked != ""`.
+        let inactive_task_write_pr = "\
+routes nav
+  home \"/\"
+
+event client go()
+source server check_username(name: string): boolean
+
+component Root
+  state clicked: boolean = false
+  state asked: string = \"\"
+  resource check: boolean = check_username(name=asked)  when asked != \"\"
+
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path(\"home\"))
+  task submit  when clicked
+    change(do_submit)
+  action do_submit
+    asked = \"alice\"
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (itw_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", inactive_task_write_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "inactive-task-write", version: 1 },
+        )
+        .expect("inactive-task-write compiles");
+        let itw_bytes = encode_plan(itw_plan.tables()).expect("encode inactive-task-write");
+        let (mut s_itw, _) = Session::open(&itw_bytes).expect("open inactive-task-write");
+        assert_eq!(
+            s_itw.start_entry_server_reads_ready(0),
+            Some(true),
+            "writes from provably inactive startup task must not taint conditional server read"
+        );
+        s_itw.delivery().unwrap().start("go", 100).expect("inactive-task-write starts immediately");
+        assert_eq!(s_itw.presented_count(), 1);
+        assert!(!s_itw.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // 8. Active startup task with guarded refresh AND unrelated read/write of a
+        //    startup-written slot (`nav = push(nav, path("home"))`) must prove the
+        //    refresh is skipped (both before and after the nav write), while a
+        //    refresh actually guarded by the mutated slot still reports ready = false.
+        let task_unrelated_write_pr = "\
+use assigned from \"nuxie/experiments\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  state ready_flag: boolean = true
+  resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")
+
+  on go
+    noop
+  action noop
+    ready_flag = true
+  task setup  when ready_flag and here
+    change(do_setup)
+  action do_setup
+    if pending(headline)
+      refresh headline
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (tuw_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", task_unrelated_write_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "task-unrelated-write", version: 1 },
+        )
+        .expect("task-unrelated-write compiles");
+        let tuw_bytes = encode_plan(tuw_plan.tables()).expect("encode task-unrelated-write");
+        let (mut s_tuw, _) = Session::open(&tuw_bytes).expect("open task-unrelated-write");
+        s_tuw.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_tuw.start_entry_server_reads_ready(0),
+            Some(true),
+            "guarded refresh in active task with unrelated nav read/write must report ready = true"
+        );
+        s_tuw.delivery().unwrap().start("go", 100).expect("task-unrelated-write starts immediately");
+        assert_eq!(s_tuw.presented_count(), 1);
+        assert!(!s_tuw.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // Conversely, when the refresh guard DOES depend on a startup-mutated slot,
+        // readiness must fail closed (`Some(false)`).
+        let task_tainted_refresh_pr = "\
+use assigned from \"nuxie/experiments\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  state trigger_refresh: boolean = false  persist
+  resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")
+
+  on go
+    set_flag
+  action set_flag
+    trigger_refresh = true
+    nav = push(nav, path(\"home\"))
+  task maybe_refresh  when true
+    change(do_maybe)
+  action do_maybe
+    if trigger_refresh
+      refresh headline
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (ttr_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", task_tainted_refresh_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "task-tainted-refresh", version: 1 },
+        )
+        .expect("task-tainted-refresh compiles");
+        let ttr_bytes = encode_plan(ttr_plan.tables()).expect("encode task-tainted-refresh");
+        let (mut s_ttr, _) = Session::open(&ttr_bytes).expect("open task-tainted-refresh");
+        s_ttr.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_ttr.start_entry_server_reads_ready(0),
+            Some(false),
+            "refresh guarded by startup-mutated slot must report ready = false"
+        );
+
+        // 9. Separate load vs step budgets: 24 valid server reads each holding a
+        //    60,000-byte text answer must report ready = true (matching `Record::make`
+        //    separating `Budget::for_load()` from `Budget::new()`).
+        let mut b_big_held = Builder::new("app", "big-held-budget", 1);
+        let str_big = b_big_held.text();
+        let src_big = b_big_held.declare_source("fetch", &[("k", str_big)], Place::Server, str_big);
+        let mut big_answers = Vec::new();
+        let payload = "x".repeat(60_000);
+        for i in 0..24u32 {
+            let k = format!("k{i}");
+            let r = b_big_held.read(&format!("r{i}"), src_big, 1, |e| {
+                e.text(&k);
+            });
+            big_answers.push(HeldAnswer { read: r, value: Value::text(&payload) });
+        }
+        let home_c = b_big_held.component("Home");
+        let home_rt = b_big_held.route("home", home_c, primer_plan::Presentation::Push);
+        let noop_big = b_big_held.action("noop", &[], &[], |e| {
+            e.go(home_rt, false);
+        });
+        let e_big = b_big_held.entry(noop_big, &[]);
+        b_big_held.entry_on_event(e_big, Place::Client, "go");
+        let big_plan = Plan::load(
+            b_big_held.finish(),
+            &Provides::nothing().performing([("fetch", Place::Server)]),
+        )
+        .expect("big-held plan loads");
+        let big_bytes = encode_plan(big_plan.tables()).expect("encode big-held");
+        let (mut s_big, _) = Session::open(&big_bytes).expect("open big-held");
+        let big_wire = encode_held(big_answers);
+        s_big.delivery().unwrap().answer(&big_wire).expect("deliver 24x60KB held");
+        assert_eq!(
+            s_big.start_entry_server_reads_ready(0),
+            Some(true),
+            "24 valid 60KB held answers must report ready = true under separate load/step budgets"
+        );
+        s_big.delivery().unwrap().start("go", 100).expect("big-held starts cleanly");
+        assert!(!s_big.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // 10. Restored standalone checkpoint with an overdue/pending `after(1s, ...)`
+        //     task that activates a conditional server read must report ready = false
+        //     (matching `start()` returning `Err(ServerUnavailable)` on `Arrive`).
+        let checkpoint_timer_pr = "\
+routes nav
+  home \"/\"
+
+event client go()
+source server check_username(name: string): boolean
+
+component Root
+  state asked: string = \"\"  persist
+  resource check: boolean = check_username(name=asked)  when asked != \"\"
+
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path(\"home\"))
+  task arm_check  when asked == \"\"
+    after(1s, set_asked)
+  action set_asked
+    asked = \"alice\"
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (cp_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", checkpoint_timer_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "cp-timer", version: 1 },
+        )
+        .expect("cp-timer compiles");
+        let cp_bytes = encode_plan(cp_plan.tables()).expect("encode cp-timer");
+        let (mut s_cp1, _) = Session::open_standalone(&cp_bytes).expect("open standalone 1");
+        assert_eq!(s_cp1.start_entry_server_reads_ready(0), Some(true));
+        s_cp1.delivery().unwrap().start("go", 100).expect("initial standalone start succeeds");
+        let saved_disk = s_cp1.disk().expect("save standalone disk");
+        let (mut s_cp2, _) = Session::open_standalone(&cp_bytes).expect("open standalone 2");
+        s_cp2.restore(&saved_disk).expect("restore standalone checkpoint");
+        assert_eq!(
+            s_cp2.start_entry_server_reads_ready(0),
+            Some(false),
+            "restored standalone checkpoint with pending timer activating server read must report ready = false"
+        );
+        assert_eq!(
+            s_cp2.delivery().unwrap().start("go", 2000),
+            Err(Status::ServerUnavailable),
+            "overdue timer on Arrive triggers server read refusal in standalone"
+        );
+
+        // 11. Genuine `Record::make` ActionCheck fault (40KB + 40KB string concat > MAX_VALUE_SIZE)
+        //     must report ready = false (matching `start` immediately faulting without presenting).
+        let init_fault_pr = "\
+routes nav
+  home \"/\"
+
+event client go()
+source server fetch(k: string): string
+
+component Root
+  resource r0: string = fetch(k=\"a\")
+  derive boom = `${r0}${r0}`
+  resource r1: string = fetch(k=\"b\")
+
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (fault_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", init_fault_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "init-fault", version: 1 },
+        )
+        .expect("init-fault compiles");
+        let fault_bytes = encode_plan(fault_plan.tables()).expect("encode init-fault");
+        let (mut s_fault, _) = Session::open(&fault_bytes).expect("open init-fault");
+        let huge_wire = encode_held(vec![
+            HeldAnswer { read: ReadId(0), value: Value::text("a".repeat(40_000)) },
+            HeldAnswer { read: ReadId(1), value: Value::text("ok") },
+        ]);
+        s_fault.delivery().unwrap().answer(&huge_wire).expect("deliver 40KB held");
+        assert_eq!(
+            s_fault.start_entry_server_reads_ready(0),
+            Some(false),
+            "genuine Record::make ActionCheck fault must report ready = false"
+        );
+
+        // 12. Branch-sensitive entry writes: `if pending(headline) { asked = "alice" }`
+        //     must NOT activate `check_username(name=asked) when asked != ""` when
+        //     `headline` landed current.
+        let skipped_entry_write_pr = "\
+use assigned from \"nuxie/experiments\"
+
+routes nav
+  home \"/\"
+
+event client go()
+source server check_username(name: string): boolean
+
+component Root
+  state asked: string = \"\"
+  resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")
+  resource check: boolean = check_username(name=asked)  when asked != \"\"
+
+  on go
+    open_home
+  action open_home
+    if pending(headline)
+      asked = \"alice\"
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (sew_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", skipped_entry_write_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "skipped-entry-write", version: 1 },
+        )
+        .expect("skipped-entry-write compiles");
+        let sew_bytes = encode_plan(sew_plan.tables()).expect("encode skipped-entry-write");
+        let (mut s_sew, _) = Session::open(&sew_bytes).expect("open skipped-entry-write");
+        s_sew.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_sew.start_entry_server_reads_ready(0),
+            Some(true),
+            "entry write inside skipped `if pending(headline)` branch must not block readiness"
+        );
+        s_sew.delivery().unwrap().start("go", 100).expect("skipped-entry-write starts immediately");
+        assert_eq!(s_sew.presented_count(), 1);
+        assert!(!s_sew.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // 13. Future clock task `after(next 18:00, update)` refreshing `headline`
+        //     never fires during a fresh start (World::next_at is strictly > now or absent)
+        //     and must report ready = true once `headline` is held.
+        let next_clock_pr = "\
+use assigned from \"nuxie/experiments\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")
+
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path(\"home\"))
+  task evening  when true
+    after(next 18:00, refetch)
+  action refetch
+    refresh headline
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (nc_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", next_clock_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "next-clock", version: 1 },
+        )
+        .expect("next-clock compiles");
+        let nc_bytes = encode_plan(nc_plan.tables()).expect("encode next-clock");
+        let (mut s_nc, _) = Session::open(&nc_bytes).expect("open next-clock");
+        s_nc.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_nc.start_entry_server_reads_ready(0),
+            Some(true),
+            "future `after(next 18:00, ...)` refresh task must report ready = true"
+        );
+        s_nc.delivery().unwrap().start("go", 100).expect("next-clock starts immediately");
+        assert_eq!(s_nc.presented_count(), 1);
+        assert!(!s_nc.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // 14. Task's own write `again = true` after `if again { refresh headline }`
+        //     reads pre-commit `again = false` and runs once per step -> ready = true!
+        let self_write_task_pr = "\
+use assigned from \"nuxie/experiments\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  state again: boolean = false  persist
+  resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")
+
+  on go
+    open_home
+  action open_home
+    nav = push(nav, path(\"home\"))
+  task mark_seen  when true
+    change(do_mark)
+  action do_mark
+    if again
+      refresh headline
+    again = true
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (swt_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", self_write_task_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "self-write-task", version: 1 },
+        )
+        .expect("self-write-task compiles");
+        let swt_bytes = encode_plan(swt_plan.tables()).expect("encode self-write-task");
+        let (mut s_swt, _) = Session::open(&swt_bytes).expect("open self-write-task");
+        s_swt.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_swt.start_entry_server_reads_ready(0),
+            Some(true),
+            "task's own write `again = true` after `if again {{ refresh headline }}` must report ready = true"
+        );
+        s_swt.delivery().unwrap().start("go", 100).expect("self-write-task starts immediately");
+        assert_eq!(s_swt.presented_count(), 1);
+        assert!(!s_swt.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // 15. Clock-dependent task guard (`when now > 100` refreshing `headline`) must
+        //     report ready = false even before `start("go", 200)` advances the clock,
+        //     whereas storing `now` in an unrelated `opened_at` slot must report ready = true.
+        let mut b_clk_task = Builder::new("app", "clock-task-guard", 1);
+        let str_ct = b_clk_task.text();
+        let src_ct = b_clk_task.declare_source("assigned", &[("name", str_ct)], Place::Server, str_ct);
+        let r_ct = b_clk_task.read("headline", src_ct, 1, |e| {
+            e.text("headline");
+        });
+        let c_ct = b_clk_task.component("Home");
+        let rt_ct = b_clk_task.route("home", c_ct, primer_plan::Presentation::Push);
+        let open_ct = b_clk_task.action("open", &[], &[], |e| {
+            e.go(rt_ct, false);
+        });
+        let refetch_ct = b_clk_task.action("refetch", &[], &[], |e| {
+            e.refresh(r_ct);
+        });
+        b_clk_task.task(
+            "later_refresh",
+            |e| {
+                e.now().moment(100).greater();
+            },
+            primer_plan::TaskSchedule::Change,
+            refetch_ct,
+        );
+        let e_ct = b_clk_task.entry(open_ct, &[]);
+        b_clk_task.entry_on_event(e_ct, Place::Client, "go");
+        let clk_task_plan = Plan::load(
+            b_clk_task.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server)]),
+        )
+        .expect("clock-task-guard loads");
+        let clk_task_bytes = encode_plan(clk_task_plan.tables()).expect("encode clock-task-guard");
+        let (mut s_ct, _) = Session::open(&clk_task_bytes).expect("open clock-task-guard");
+        s_ct.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_ct.start_entry_server_reads_ready(0),
+            Some(false),
+            "clock-dependent task guard (`now > 100`) refreshing server read must report ready = false"
+        );
+
+        // Unrelated clock write (`opened_at = now`) must NOT block a satisfied constant-arg read.
+        let mut b_clk_unrel = Builder::new("app", "clock-unrelated-write", 1);
+        let str_cu = b_clk_unrel.text();
+        let mom_cu = b_clk_unrel.moment();
+        let opt_mom_cu = b_clk_unrel.optional(mom_cu);
+        let opened_at = b_clk_unrel.slot("opened_at", opt_mom_cu, |e| {
+            e.none();
+        });
+        let src_cu = b_clk_unrel.declare_source("assigned", &[("name", str_cu)], Place::Server, str_cu);
+        let _r_cu = b_clk_unrel.read("headline", src_cu, 1, |e| {
+            e.text("headline");
+        });
+        let c_cu = b_clk_unrel.component("Home");
+        let rt_cu = b_clk_unrel.route("home", c_cu, primer_plan::Presentation::Push);
+        let open_cu = b_clk_unrel.action("open", &[], &[opened_at], |e| {
+            e.now().some().store(opened_at).go(rt_cu, false);
+        });
+        let e_cu = b_clk_unrel.entry(open_cu, &[]);
+        b_clk_unrel.entry_on_event(e_cu, Place::Client, "go");
+        let clk_unrel_plan = Plan::load(
+            b_clk_unrel.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server)]),
+        )
+        .expect("clock-unrelated-write loads");
+        let clk_unrel_bytes = encode_plan(clk_unrel_plan.tables()).expect("encode clock-unrelated-write");
+        let (mut s_cu, _) = Session::open(&clk_unrel_bytes).expect("open clock-unrelated-write");
+        s_cu.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_cu.start_entry_server_reads_ready(0),
+            Some(true),
+            "writing `now` to an unrelated slot must not block a satisfied held server read"
+        );
+        s_cu.delivery().unwrap().start("go", 200).expect("clock-unrelated-write starts immediately");
+        assert!(!s_cu.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })));
+
+        // 16. Initially active server read disabled during startup (`need = current(read)`)
+        //     must STILL report ready = false when Held is empty.
+        let disable_active_pr = "\
+routes nav
+  home \"/\"
+
+event client go()
+source server check_username(name: string): boolean
+
+component Root
+  state need: boolean = true
+  resource check: boolean = check_username(name=\"alice\")  when need
+
+  on go
+    open_home
+  action open_home
+    need = not pending(check)
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (da_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", disable_active_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "disable-active", version: 1 },
+        )
+        .expect("disable-active compiles");
+        let da_bytes = encode_plan(da_plan.tables()).expect("encode disable-active");
+        let (mut s_da, _) = Session::open(&da_bytes).expect("open disable-active");
+        s_da.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_da.start_entry_server_reads_ready(0),
+            Some(false),
+            "initially active server read with missing Held must report ready = false even if startup disables its guard"
+        );
+
+        // 17. Entry with an awaited server mutation and ZERO declared server reads must
+        //     report ready = false even after `emptyHeld` (consistent with plans that also
+        //     declare an unrelated inactive read).
+        let mut b_srv_mut = Builder::new("app", "srv-mutation-only", 1);
+        let str_sm = b_srv_mut.text();
+        let ans_sm = b_srv_mut.shape(&[("ok", str_sm)]);
+        let ext_sm = b_srv_mut.declare_answered("submit", &[("v", str_sm)], Place::Server, ans_sm);
+        let mut_sm = b_srv_mut.mutation("sub", ans_sm, primer_plan::Mode::Newest, None);
+        let send_sm = b_srv_mut.action("do_send", &[], &[], |e| {
+            e.text("hi").send_into(ext_sm, mut_sm, 1);
+        });
+        let e_sm = b_srv_mut.entry(send_sm, &[]);
+        b_srv_mut.entry_on_event(e_sm, Place::Client, "go");
+        let srv_mut_plan = Plan::load(
+            b_srv_mut.finish(),
+            &Provides::nothing().performing([("submit", Place::Server)]),
+        )
+        .expect("srv-mutation-only loads");
+        let srv_mut_bytes = encode_plan(srv_mut_plan.tables()).expect("encode srv-mutation-only");
+        let (mut s_sm, _) = Session::open(&srv_mut_bytes).expect("open srv-mutation-only");
+        s_sm.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_sm.start_entry_server_reads_ready(0),
+            Some(false),
+            "entry emitting an awaited server mutation on start must report ready = false"
+        );
+
+        // 18. Parameterized entries:
+        //     (a) `since(true_derive) != none` transitions during step 1 stamping -> ready = false;
+        //     (b) provably inactive read (`when asked`, `asked = false` unwritten) whose argument
+        //         slot `key` is written by the parameterized action -> ready = true!
+        let mut b_param_stamp = Builder::new("app", "param-stamp", 1);
+        let str_ps = b_param_stamp.text();
+        let d_fact = b_param_stamp.derive_fact("always_on", |e| {
+            e.boolean(true);
+        });
+        let src_ps = b_param_stamp.declare_source("fetch", &[("k", str_ps)], Place::Server, str_ps);
+        let r_ps = b_param_stamp.read("r", src_ps, 1, |e| {
+            e.text("k");
+        });
+        b_param_stamp.read_when(r_ps, |e| {
+            e.since_fact(primer_plan::FactRef::Derive(d_fact)).none().not_equal();
+        });
+        let c_ps = b_param_stamp.component("Home");
+        let rt_ps = b_param_stamp.route("home", c_ps, primer_plan::Presentation::Push);
+        let act_ps = b_param_stamp.action("open", &[("x", str_ps)], &[], |e| {
+            e.go(rt_ps, false);
+        });
+        let e_ps = b_param_stamp.entry(act_ps, &[]);
+        b_param_stamp.entry_on_event(e_ps, Place::Client, "go");
+        let param_stamp_plan = Plan::load(
+            b_param_stamp.finish(),
+            &Provides::nothing().performing([("fetch", Place::Server)]),
+        )
+        .expect("param-stamp loads");
+        let param_stamp_bytes = encode_plan(param_stamp_plan.tables()).expect("encode param-stamp");
+        let (mut s_ps, _) = Session::open(&param_stamp_bytes).expect("open param-stamp");
+        s_ps.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_ps.start_entry_server_reads_ready(0),
+            Some(false),
+            "parameterized entry with `since(derived_fact)` conditional read must report ready = false"
+        );
+
+        let mut b_param_inact = Builder::new("app", "param-inactive-arg", 1);
+        let str_pi = b_param_inact.text();
+        let bool_pi = b_param_inact.boolean();
+        let asked_pi = b_param_inact.slot("asked", bool_pi, |e| {
+            e.boolean(false);
+        });
+        let key_pi = b_param_inact.slot("key", str_pi, |e| {
+            e.text("");
+        });
+        let src_pi = b_param_inact.declare_source("fetch", &[("k", str_pi)], Place::Server, str_pi);
+        let r_pi = b_param_inact.read("r", src_pi, 1, |e| {
+            e.slot(key_pi);
+        });
+        b_param_inact.read_when(r_pi, |e| {
+            e.slot(asked_pi);
+        });
+        let c_pi = b_param_inact.component("Home");
+        let rt_pi = b_param_inact.route("home", c_pi, primer_plan::Presentation::Push);
+        let act_pi = b_param_inact.action("open", &[("k", str_pi)], &[key_pi], |e| {
+            e.param(0).store(key_pi).go(rt_pi, false);
+        });
+        let e_pi = b_param_inact.entry(act_pi, &[]);
+        b_param_inact.entry_on_event(e_pi, Place::Client, "go");
+        let param_inact_plan = Plan::load(
+            b_param_inact.finish(),
+            &Provides::nothing().performing([("fetch", Place::Server)]),
+        )
+        .expect("param-inactive-arg loads");
+        let param_inact_bytes = encode_plan(param_inact_plan.tables()).expect("encode param-inactive-arg");
+        let (s_pi, _) = Session::open(&param_inact_bytes).expect("open param-inactive-arg");
+        assert_eq!(
+            s_pi.start_entry_server_reads_ready(0),
+            Some(true),
+            "parameterized entry writing argument slot of a provably inactive read must report ready = true"
+        );
+
+        // 19. Queued server mutation behind a client send in `Mode::Queue` must report ready = false.
+        let mut b_qmut = Builder::new("app", "queued-server-mut", 1);
+        let str_q = b_qmut.text();
+        let ans_q = b_qmut.shape(&[("ok", str_q)]);
+        let ext_cli = b_qmut.declare_answered("cli_step", &[("v", str_q)], Place::Client, ans_q);
+        let ext_srv = b_qmut.declare_answered("srv_step", &[("v", str_q)], Place::Server, ans_q);
+        let mut_q = b_qmut.mutation("q", ans_q, primer_plan::Mode::Queue, None);
+        let act_q = b_qmut.action("enqueue_both", &[], &[], |e| {
+            e.text("a").send_into(ext_cli, mut_q, 1).text("b").send_into(ext_srv, mut_q, 1);
+        });
+        let e_q = b_qmut.entry(act_q, &[]);
+        b_qmut.entry_on_event(e_q, Place::Client, "go");
+        let qmut_plan = Plan::load(
+            b_qmut.finish(),
+            &Provides::nothing().performing([("cli_step", Place::Client), ("srv_step", Place::Server)]),
+        )
+        .expect("queued-server-mut loads");
+        let qmut_bytes = encode_plan(qmut_plan.tables()).expect("encode queued-server-mut");
+        let (mut s_q, _) = Session::open(&qmut_bytes).expect("open queued-server-mut");
+        s_q.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_q.start_entry_server_reads_ready(0),
+            Some(false),
+            "queued server mutation behind client send in Mode::Queue must report ready = false"
+        );
+
+        // 20. Clock-dependent entry exit (`now < 100`) gating a startup refresh must report ready = false;
+        //     unrelated UI derive (`now < 100`) alongside a held constant-arg read must report ready = true;
+        //     and a read guarded by `ask and now > 100` where entry sets `ask = true` and ends must report ready = false.
+        let mut b_exit_clk = Builder::new("app", "clock-exit-refresh", 1);
+        let str_ec = b_exit_clk.text();
+        let src_ec = b_exit_clk.declare_source("assigned", &[("name", str_ec)], Place::Server, str_ec);
+        let r_ec = b_exit_clk.read("headline", src_ec, 1, |e| {
+            e.text("headline");
+        });
+        let act_ec = b_exit_clk.action("refetch", &[], &[], |e| {
+            e.refresh(r_ec);
+        });
+        let e_ec = b_exit_clk.entry(act_ec, &[&|e| {
+            e.now().moment(100).less();
+        }]);
+        b_exit_clk.entry_on_event(e_ec, Place::Client, "go");
+        let exit_clk_plan = Plan::load(
+            b_exit_clk.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server)]),
+        )
+        .expect("clock-exit-refresh loads");
+        let exit_clk_bytes = encode_plan(exit_clk_plan.tables()).expect("encode clock-exit-refresh");
+        let (mut s_ec, _) = Session::open(&exit_clk_bytes).expect("open clock-exit-refresh");
+        s_ec.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_ec.start_entry_server_reads_ready(0),
+            Some(false),
+            "clock-dependent entry exit gating a startup refresh must report ready = false"
+        );
+
+        let mut b_ui_timer = Builder::new("app", "unrelated-ui-timer", 1);
+        let str_ut = b_ui_timer.text();
+        let bool_ut = b_ui_timer.boolean();
+        let _ui_derive = b_ui_timer.derive("banner_soon", bool_ut, |e| {
+            e.now().moment(100).less();
+        });
+        let src_ut = b_ui_timer.declare_source("assigned", &[("name", str_ut)], Place::Server, str_ut);
+        let _r_ut = b_ui_timer.read("headline", src_ut, 1, |e| {
+            e.text("headline");
+        });
+        let c_ut = b_ui_timer.component("Home");
+        let rt_ut = b_ui_timer.route("home", c_ut, primer_plan::Presentation::Push);
+        let act_ut = b_ui_timer.action("open", &[], &[], |e| {
+            e.go(rt_ut, false);
+        });
+        let e_ut = b_ui_timer.entry(act_ut, &[]);
+        b_ui_timer.entry_on_event(e_ut, Place::Client, "go");
+        let ui_timer_plan = Plan::load(
+            b_ui_timer.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server)]),
+        )
+        .expect("unrelated-ui-timer loads");
+        let ui_timer_bytes = encode_plan(ui_timer_plan.tables()).expect("encode unrelated-ui-timer");
+        let (mut s_ut, _) = Session::open(&ui_timer_bytes).expect("open unrelated-ui-timer");
+        s_ut.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_ut.start_entry_server_reads_ready(0),
+            Some(true),
+            "unrelated UI timer derive (`now < 100`) must not block readiness for a held constant-arg read"
+        );
+
+        let mut b_end_clk = Builder::new("app", "ended-read-clock", 1);
+        let str_ek = b_end_clk.text();
+        let bool_ek = b_end_clk.boolean();
+        let ask_ek = b_end_clk.slot("ask", bool_ek, |e| {
+            e.boolean(false);
+        });
+        let src_ek = b_end_clk.declare_source("fetch", &[("k", str_ek)], Place::Server, str_ek);
+        let r_ek = b_end_clk.read("r", src_ek, 1, |e| {
+            e.text("k");
+        });
+        b_end_clk.read_when(r_ek, |e| {
+            let done = e.label();
+            let after = e.label();
+            e.slot(ask_ek).jump_if_false(done);
+            e.now().moment(100).greater().jump(after);
+            e.place(done).boolean(false);
+            e.place(after);
+        });
+        let act_ek = b_end_clk.action("set_ask", &[], &[ask_ek], |e| {
+            e.boolean(true).store(ask_ek);
+        });
+        let e_ek = b_end_clk.entry(act_ek, &[]);
+        b_end_clk.entry_on_event(e_ek, Place::Client, "go");
+        let end_clk_plan = Plan::load(
+            b_end_clk.finish(),
+            &Provides::nothing().performing([("fetch", Place::Server)]),
+        )
+        .expect("ended-read-clock loads");
+        let end_clk_bytes = encode_plan(end_clk_plan.tables()).expect("encode ended-read-clock");
+        let (mut s_ek, _) = Session::open(&end_clk_bytes).expect("open ended-read-clock");
+        s_ek.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_ek.start_entry_server_reads_ready(0),
+            Some(false),
+            "server read with clock-dependent guard must stay ready = false even when probe ends and drops derives"
+        );
+
+        // 21. Transient mid-step invalidation undone by a Change task (`key = "b"` -> `pending(r)` -> `key = "a"`)
+        //     must report ready = false because startup observed the missing-answer state.
+        let transient_inval_pr = "\
+routes nav
+  home \"/\"
+
+event client go()
+source server fetch(k: string): string
+
+component Root
+  state k: string = \"a\"
+  resource r: string = fetch(k=k)
+
+  on go
+    flip
+  action flip
+    k = \"b\"
+  task revert  when pending(r) and here
+    change(do_revert)
+  action do_revert
+    k = \"a\"
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (ti_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", transient_inval_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "transient-inval", version: 1 },
+        )
+        .expect("transient-inval compiles");
+        let ti_bytes = encode_plan(ti_plan.tables()).expect("encode transient-inval");
+        let (mut s_ti, _) = Session::open(&ti_bytes).expect("open transient-inval");
+        let a_wire = encode_held(vec![HeldAnswer { read: ReadId(0), value: Value::text("val") }]);
+        s_ti.delivery().unwrap().answer(&a_wire).expect("deliver held for k=a");
+        assert_eq!(
+            s_ti.start_entry_server_reads_ready(0),
+            Some(false),
+            "mid-step server read invalidation observed and undone by a Change task must report ready = false"
+        );
+
+        // 22. Parameterized entry with deferred `after(next 18:00, refetch)` task and
+        //     positive-delay `after(5s, send_srv_mut)` task must report ready = true once held.
+        let param_deferred_pr = "\
+use assigned from \"nuxie/experiments\"
+
+routes nav
+  home \"/\"
+
+shape Ack
+  ok: boolean
+
+event client go(tag: string)
+send server ping(): Ack
+
+component Root
+  resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")
+  mutation m: Ack  then done
+
+  on go
+    open_home
+  action open_home(tag: string)
+    nav = push(nav, path(\"home\"))
+  task evening  when true
+    after(next 18:00, refetch)
+  task delayed_ping  when true
+    after(5s, send_srv_mut)
+  action refetch
+    refresh headline
+  action send_srv_mut
+    send m = ping()
+  action done
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (pd_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", param_deferred_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "param-deferred", version: 1 },
+        )
+        .expect("param-deferred compiles");
+        let pd_bytes = encode_plan(pd_plan.tables()).expect("encode param-deferred");
+        let (mut s_pd, _) = Session::open(&pd_bytes).expect("open param-deferred");
+        s_pd.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_pd.start_entry_server_reads_ready(0),
+            Some(true),
+            "parameterized entry with deferred `after(next 18:00, refetch)` must report ready = true"
+        );
+
+        // 23. Restored standalone checkpoint with a keyed `Change` task that
+        //     changes its own key on its 1st firing (staying Armed at `saved_now`)
+        //     and activates a server read on its 2nd firing at `saved_now + 1`
+        //     must report ready = false.
+        let rearmed_change_pr = "\
+routes nav
+  home \"/\"
+
+event client go()
+source server fetch(k: string): string
+
+component Root
+  state stage: number = 0  persist
+  state ask: boolean = false  persist
+  resource r: string = fetch(\"k\")  when ask
+
+  on go
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  task rearm_task  when stage < 2  key=stage
+    change(advance)
+  action advance
+    if stage == 0
+      stage = 1
+    else
+      ask = true
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (ra_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", rearmed_change_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "rearmed-change", version: 1 },
+        )
+        .expect("rearmed-change compiles");
+        let ra_bytes = encode_plan(ra_plan.tables()).expect("encode rearmed-change");
+        let (mut s_ra1, _) = Session::open_standalone(&ra_bytes).expect("open rearm 1");
+        s_ra1.delivery().unwrap().start("go", 200).expect("initial start fires stage 0 -> 1");
+        let ra_disk = s_ra1.disk().expect("save rearm disk");
+        let (mut s_ra2, _) = Session::open_standalone(&ra_bytes).expect("open rearm 2");
+        s_ra2.restore(&ra_disk).expect("restore rearm disk");
+        assert_eq!(
+            s_ra2.start_entry_server_reads_ready(0),
+            Some(false),
+            "restored checkpoint with rearmed keyed Change task activating server read must report ready = false"
+        );
+        assert_eq!(
+            s_ra2.delivery().unwrap().start("go", 201),
+            Err(Status::ServerUnavailable),
+            "starting at saved_now + 1 fires rearmed task and refuses server read in standalone"
+        );
+
+        // 24. `AfterMoment(100)` refresh task guarded by a true flag followed by
+        //     a `Change` task clearing that flag must report ready = false;
+        //     an `AfterMoment(100)` refresh task guarded by literal `false`
+        //     must still report ready = true.
+        let mut b_am_disarm = Builder::new("app", "after-moment-disarm", 1);
+        let str_ad = b_am_disarm.text();
+        let bool_ad = b_am_disarm.boolean();
+        let flag_ad = b_am_disarm.slot("flag", bool_ad, |e| {
+            e.boolean(true);
+        });
+        let src_ad = b_am_disarm.declare_source("assigned", &[("name", str_ad)], Place::Server, str_ad);
+        let r_ad = b_am_disarm.read("headline", src_ad, 1, |e| {
+            e.text("headline");
+        });
+        let c_ad = b_am_disarm.component("Home");
+        let rt_ad = b_am_disarm.route("home", c_ad, primer_plan::Presentation::Push);
+        let act_open_ad = b_am_disarm.action("open", &[], &[], |e| {
+            e.go(rt_ad, false);
+        });
+        let act_refetch_ad = b_am_disarm.action("refetch", &[], &[], |e| {
+            e.refresh(r_ad);
+        });
+        let act_clear_ad = b_am_disarm.action("clear", &[], &[flag_ad], |e| {
+            e.boolean(false).store(flag_ad);
+        });
+        b_am_disarm.task(
+            "due_refetch",
+            |e| {
+                e.slot(flag_ad);
+            },
+            primer_plan::TaskSchedule::AfterMoment(&|e| {
+                e.moment(100).some();
+            }),
+            act_refetch_ad,
+        );
+        b_am_disarm.task(
+            "disarm_flag",
+            |e| {
+                e.slot(flag_ad);
+            },
+            primer_plan::TaskSchedule::Change,
+            act_clear_ad,
+        );
+        let e_ad = b_am_disarm.entry(act_open_ad, &[]);
+        b_am_disarm.entry_on_event(e_ad, Place::Client, "go");
+        let ad_plan = Plan::load(
+            b_am_disarm.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server)]),
+        )
+        .expect("after-moment-disarm loads");
+        let ad_bytes = encode_plan(ad_plan.tables()).expect("encode after-moment-disarm");
+        let (mut s_ad, _) = Session::open(&ad_bytes).expect("open after-moment-disarm");
+        s_ad.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_ad.start_entry_server_reads_ready(0),
+            Some(false),
+            "AfterMoment(100) refresh task disarmed later by a Change task must report ready = false"
+        );
+
+        let mut b_am_false = Builder::new("app", "after-moment-false", 1);
+        let str_af = b_am_false.text();
+        let src_af = b_am_false.declare_source("assigned", &[("name", str_af)], Place::Server, str_af);
+        let r_af = b_am_false.read("headline", src_af, 1, |e| {
+            e.text("headline");
+        });
+        let c_af = b_am_false.component("Home");
+        let rt_af = b_am_false.route("home", c_af, primer_plan::Presentation::Push);
+        let act_open_af = b_am_false.action("open", &[], &[], |e| {
+            e.go(rt_af, false);
+        });
+        let act_refetch_af = b_am_false.action("refetch", &[], &[], |e| {
+            e.refresh(r_af);
+        });
+        b_am_false.task(
+            "never_due",
+            |e| {
+                e.boolean(false);
+            },
+            primer_plan::TaskSchedule::AfterMoment(&|e| {
+                e.moment(100).some();
+            }),
+            act_refetch_af,
+        );
+        let e_af = b_am_false.entry(act_open_af, &[]);
+        b_am_false.entry_on_event(e_af, Place::Client, "go");
+        let af_plan = Plan::load(
+            b_am_false.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server)]),
+        )
+        .expect("after-moment-false loads");
+        let af_bytes = encode_plan(af_plan.tables()).expect("encode after-moment-false");
+        let (mut s_af, _) = Session::open(&af_bytes).expect("open after-moment-false");
+        s_af.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_af.start_entry_server_reads_ready(0),
+            Some(true),
+            "AfterMoment(100) refresh task with `when false` must report ready = true"
+        );
+
+        // 25. Clock-dependent `Instr::Exit` in entry action (`if now < 100 { exit }`)
+        //     preventing an unconditional `Change` refresh task at probe time 0
+        //     must report ready = false.
+        let mut b_act_exit = Builder::new("app", "clock-action-exit", 1);
+        let str_ae = b_act_exit.text();
+        let src_ae = b_act_exit.declare_source("assigned", &[("name", str_ae)], Place::Server, str_ae);
+        let r_ae = b_act_exit.read("headline", src_ae, 1, |e| {
+            e.text("headline");
+        });
+        let act_ae = b_act_exit.action("maybe_exit", &[], &[], |e| {
+            let l_after = e.label();
+            e.now().moment(100).less().jump_if_false(l_after);
+            e.exit();
+            e.place(l_after);
+        });
+        let act_ref_ae = b_act_exit.action("refetch", &[], &[], |e| {
+            e.refresh(r_ae);
+        });
+        b_act_exit.task(
+            "always_refetch",
+            |e| {
+                e.boolean(true);
+            },
+            primer_plan::TaskSchedule::Change,
+            act_ref_ae,
+        );
+        let e_ae = b_act_exit.entry(act_ae, &[]);
+        b_act_exit.entry_on_event(e_ae, Place::Client, "go");
+        let ae_plan = Plan::load(
+            b_act_exit.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server)]),
+        )
+        .expect("clock-action-exit loads");
+        let ae_bytes = encode_plan(ae_plan.tables()).expect("encode clock-action-exit");
+        let (mut s_ae, _) = Session::open(&ae_bytes).expect("open clock-action-exit");
+        s_ae.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_ae.start_entry_server_reads_ready(0),
+            Some(false),
+            "clock-dependent `Instr::Exit` gating a Change refresh task must report ready = false"
+        );
+
+        // 26. With a UTC clock installed, a server read guarded by comparing
+        //     `next 00:01` against a fixed moment must report ready = false.
+        struct UtcMinuteClock;
+        impl Clock for UtcMinuteClock {
+            fn next_time_of_day(&self, now: Moment, _hour: u8, minute: u8) -> Option<Moment> {
+                let day = 86_400_000i64;
+                let target = i64::from(minute) * 60_000;
+                let base = now.0.div_euclid(day) * day + target;
+                Some(Moment(if base > now.0 { base } else { base + day }))
+            }
+        }
+        let mut b_tod_guard = Builder::new("app", "tod-resource-guard", 1);
+        let str_tg = b_tod_guard.text();
+        let mom_tg = b_tod_guard.moment();
+        let res_tg = b_tod_guard.resource("next 00:01", mom_tg, Place::Client, true);
+        let src_tg = b_tod_guard.declare_source("fetch", &[("k", str_tg)], Place::Server, str_tg);
+        let r_tg = b_tod_guard.read("r", src_tg, 1, |e| {
+            e.text("k");
+        });
+        b_tod_guard.read_when(r_tg, |e| {
+            e.resource(res_tg).moment(60_000).some().not_equal();
+        });
+        let c_tg = b_tod_guard.component("Home");
+        let rt_tg = b_tod_guard.route("home", c_tg, primer_plan::Presentation::Push);
+        let act_tg = b_tod_guard.action("open", &[], &[], |e| {
+            e.go(rt_tg, false);
+        });
+        let e_tg = b_tod_guard.entry(act_tg, &[]);
+        b_tod_guard.entry_on_event(e_tg, Place::Client, "go");
+        let tg_plan = Plan::load(
+            b_tod_guard.finish(),
+            &Provides::nothing().performing([("fetch", Place::Server)]),
+        )
+        .expect("tod-resource-guard loads");
+        let tg_bytes = encode_plan(tg_plan.tables()).expect("encode tod-resource-guard");
+        let (mut s_tg, _) = Session::open(&tg_bytes).expect("open tod-resource-guard");
+        s_tg.delivery().unwrap().clock(Box::new(UtcMinuteClock), 0).expect("set clock");
+        assert_eq!(
+            s_tg.start_entry_server_reads_ready(0),
+            Some(false),
+            "read guarded by non-overridden `next HH:MM` resource with a clock installed must report ready = false"
+        );
+
+        // 27. Transient refresh of a held, active server read later disabled by
+        //     a `when pending(read)` task must report ready = false.
+        let mut b_tref = Builder::new("app", "transient-refresh", 1);
+        let str_tr = b_tref.text();
+        let bool_tr = b_tref.boolean();
+        let on_tr = b_tref.slot("on", bool_tr, |e| {
+            e.boolean(true);
+        });
+        let src_tr = b_tref.declare_source("assigned", &[("name", str_tr)], Place::Server, str_tr);
+        let r_tr = b_tref.read("headline", src_tr, 1, |e| {
+            e.text("headline");
+        });
+        b_tref.read_when(r_tr, |e| {
+            e.slot(on_tr);
+        });
+        let act_tr = b_tref.action("refetch", &[], &[], |e| {
+            e.refresh(r_tr);
+        });
+        let act_off_tr = b_tref.action("disable", &[], &[on_tr], |e| {
+            e.boolean(false).store(on_tr);
+        });
+        b_tref.task(
+            "disable_when_pending",
+            |e| {
+                e.read_pending(r_tr);
+            },
+            primer_plan::TaskSchedule::Change,
+            act_off_tr,
+        );
+        let e_tr = b_tref.entry(act_tr, &[]);
+        b_tref.entry_on_event(e_tr, Place::Client, "go");
+        let tr_plan = Plan::load(
+            b_tref.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server)]),
+        )
+        .expect("transient-refresh loads");
+        let tr_bytes = encode_plan(tr_plan.tables()).expect("encode transient-refresh");
+        let (mut s_tr, _) = Session::open(&tr_bytes).expect("open transient-refresh");
+        s_tr.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_tr.start_entry_server_reads_ready(0),
+            Some(false),
+            "transient refresh of a held active server read disabled by `when pending(read)` must report ready = false"
+        );
+
+        // 28. Conditional client source taking a server fact (`Fact`) as an
+        //     argument, enabled by the entry action and disabled by a
+        //     `when pending(check)` task, must report ready = false before any
+        //     server answer.
+        let mut b_tcf = Builder::new("app", "transient-cond-fact", 1);
+        let num_tcf = b_tcf.number();
+        let bool_tcf = b_tcf.boolean();
+        let fact_tcf = b_tcf.fact("go_count", num_tcf, primer_plan::Value::number(0.0).unwrap());
+        let active_tcf = b_tcf.slot("active", bool_tcf, |e| {
+            e.boolean(false);
+        });
+        let src_tcf = b_tcf.declare_source("check_count", &[("n", num_tcf)], Place::Client, bool_tcf);
+        let r_tcf = b_tcf.read("check", src_tcf, 1, |e| {
+            e.fact(fact_tcf);
+        });
+        b_tcf.read_when(r_tcf, |e| {
+            e.slot(active_tcf);
+        });
+        let c_tcf = b_tcf.component("Home");
+        let rt_tcf = b_tcf.route("home", c_tcf, primer_plan::Presentation::Push);
+        let act_open_tcf = b_tcf.action("open", &[], &[active_tcf], |e| {
+            e.boolean(true).store(active_tcf).go(rt_tcf, false);
+        });
+        let act_dis_tcf = b_tcf.action("disable", &[], &[active_tcf], |e| {
+            e.boolean(false).store(active_tcf);
+        });
+        b_tcf.task(
+            "hide_when_pending",
+            |e| {
+                e.read_pending(r_tcf);
+            },
+            primer_plan::TaskSchedule::Change,
+            act_dis_tcf,
+        );
+        let e_tcf = b_tcf.entry(act_open_tcf, &[]);
+        b_tcf.entry_on_event(e_tcf, Place::Client, "go");
+        let tcf_plan = Plan::load(
+            b_tcf.finish(),
+            &Provides::nothing().performing([("check_count", Place::Client)]),
+        )
+        .expect("transient-cond-fact loads");
+        let tcf_bytes = encode_plan(tcf_plan.tables()).expect("encode transient-cond-fact");
+        let (s_tcf, _) = Session::open(&tcf_bytes).expect("open transient-cond-fact");
+        assert_eq!(
+            s_tcf.start_entry_server_reads_ready(0),
+            Some(false),
+            "transient activation of a conditional client read using a server fact must report ready = false before server answer"
+        );
+
+        // 29. Server read guarded by an initially-false slot never written by
+        //     startup, with `now > 100` in its argument, must report ready = true.
+        let mut b_inact_clk = Builder::new("app", "inactive-clock-arg", 1);
+        let bool_ic = b_inact_clk.boolean();
+        let str_ic = b_inact_clk.text();
+        let en_ic = b_inact_clk.slot("enabled", bool_ic, |e| {
+            e.boolean(false);
+        });
+        let src_ic = b_inact_clk.declare_source("fetch", &[("late", bool_ic)], Place::Server, str_ic);
+        let r_ic = b_inact_clk.read("r", src_ic, 1, |e| {
+            e.now().moment(100).greater();
+        });
+        b_inact_clk.read_when(r_ic, |e| {
+            e.slot(en_ic);
+        });
+        let c_ic = b_inact_clk.component("Home");
+        let rt_ic = b_inact_clk.route("home", c_ic, primer_plan::Presentation::Push);
+        let act_ic = b_inact_clk.action("open", &[], &[], |e| {
+            e.go(rt_ic, false);
+        });
+        let e_ic = b_inact_clk.entry(act_ic, &[]);
+        b_inact_clk.entry_on_event(e_ic, Place::Client, "go");
+        let ic_plan = Plan::load(
+            b_inact_clk.finish(),
+            &Provides::nothing().performing([("fetch", Place::Server)]),
+        )
+        .expect("inactive-clock-arg loads");
+        let ic_bytes = encode_plan(ic_plan.tables()).expect("encode inactive-clock-arg");
+        let (s_ic, _) = Session::open(&ic_bytes).expect("open inactive-clock-arg");
+        assert_eq!(
+            s_ic.start_entry_server_reads_ready(0),
+            Some(true),
+            "provably inactive server read with `now > 100` in arguments must report ready = true"
+        );
+
+        // 30. Action containing BOTH `opened_at = now` AND `if pending(headline) { refresh headline }`
+        //     must report ready = true when `headline` is held.
+        let mut b_mixed_clk = Builder::new("app", "unrelated-now-with-conditional-refresh", 1);
+        let str_mc = b_mixed_clk.text();
+        let mom_mc = b_mixed_clk.moment();
+        let opened_mc = b_mixed_clk.slot("opened_at", mom_mc, |e| {
+            e.moment(0);
+        });
+        let src_mc = b_mixed_clk.declare_source("assigned", &[("name", str_mc)], Place::Server, str_mc);
+        let r_mc = b_mixed_clk.read("headline", src_mc, 1, |e| {
+            e.text("headline");
+        });
+        let c_mc = b_mixed_clk.component("Home");
+        let rt_mc = b_mixed_clk.route("home", c_mc, primer_plan::Presentation::Push);
+        let act_mc = b_mixed_clk.action("open", &[], &[opened_mc], |e| {
+            let l_done = e.label();
+            e.now().store(opened_mc);
+            e.read_pending(r_mc).jump_if_false(l_done);
+            e.refresh(r_mc);
+            e.place(l_done).go(rt_mc, false);
+        });
+        let e_mc = b_mixed_clk.entry(act_mc, &[]);
+        b_mixed_clk.entry_on_event(e_mc, Place::Client, "go");
+        let mc_plan = Plan::load(
+            b_mixed_clk.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server)]),
+        )
+        .expect("unrelated-now-with-conditional-refresh loads");
+        let mc_bytes = encode_plan(mc_plan.tables()).expect("encode unrelated-now-with-conditional-refresh");
+        let (mut s_mc, _) = Session::open(&mc_bytes).expect("open unrelated-now-with-conditional-refresh");
+        s_mc.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_mc.start_entry_server_reads_ready(0),
+            Some(true),
+            "`opened_at = now` alongside skipped `if pending(headline) {{ refresh headline }}` must report ready = true"
+        );
+
+        // 31. Restored standalone checkpoint with a literal-false server read
+        //     and an unrelated delayed UI timer (`after(5s, update_ui)`) must
+        //     report ready = true both before saving and after restoring.
+        let restored_ui_timer_pr = "\
+routes nav
+  home \"/\"
+
+event client go()
+source server check_username(name: string): boolean
+
+component Root
+  state banner: boolean = false
+  resource check: boolean = check_username(\"alice\")  when false
+
+  on go
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  task show_banner  when true
+    after(5s, set_banner)
+  action set_banner
+    banner = true
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+        let (rut_plan, _, _) = primer_compile::compile_with_scene(
+            &[("main.pr", restored_ui_timer_pr)],
+            "main",
+            &primer_compile::Header { app: "app", experience: "restored-ui-timer", version: 1 },
+        )
+        .expect("restored-ui-timer compiles");
+        let rut_bytes = encode_plan(rut_plan.tables()).expect("encode restored-ui-timer");
+        let (mut s_rut1, _) = Session::open_standalone(&rut_bytes).expect("open restored-ui-timer 1");
+        assert_eq!(
+            s_rut1.start_entry_server_reads_ready(0),
+            Some(true),
+            "unrelated UI timer + inactive server read must report ready = true before saving"
+        );
+        s_rut1.delivery().unwrap().start("go", 100).expect("initial standalone start succeeds");
+        let rut_disk = s_rut1.disk().expect("save restored-ui-timer disk");
+        let (mut s_rut2, _) = Session::open_standalone(&rut_bytes).expect("open restored-ui-timer 2");
+        s_rut2.restore(&rut_disk).expect("restore restored-ui-timer disk");
+        assert_eq!(
+            s_rut2.start_entry_server_reads_ready(0),
+            Some(true),
+            "restored standalone checkpoint with unrelated UI timer and inactive server read must report ready = true"
+        );
+        s_rut2.delivery().unwrap().start("go", 10_000).expect("start after UI timer deadline succeeds");
     }
 }

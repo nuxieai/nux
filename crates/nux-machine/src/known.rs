@@ -315,7 +315,7 @@ impl Known {
     /// What is known as a record started on `side` holds it: on the server
     /// with what only her device knows open ([`Known::open_holders_own`]),
     /// on a client as handed in.
-    pub(crate) fn as_started_on(&self, t: &Tables, side: Side) -> Known {
+    pub fn as_started_on(&self, t: &Tables, side: Side) -> Known {
         let mut known = self.clone();
         if side == Side::Server {
             known.open_holders_own(t);

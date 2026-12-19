@@ -216,7 +216,7 @@ pub struct StepResult {
 /// returns the record exactly as it came, with no effects, and the view as
 /// settled against it (on the server, empty).
 pub fn step(plan: &Plan, record: Record, view: View, event: Event) -> StepResult {
-    run(plan, record, view, event, false).0
+    run(plan, record, view, event, false, false, &[], &[]).0
 }
 
 /// Standalone local relaunch variant of [`step`]: resumes an already-presented
@@ -225,7 +225,30 @@ pub fn step(plan: &Plan, record: Record, view: View, event: Event) -> StepResult
 /// writes for surviving pages while stripping spurious `Pop`/`Scene` effects
 /// for instances that were never mounted on the fresh host.
 pub fn step_local_restore(plan: &Plan, record: Record, view: View, event: Event) -> StepResult {
-    run(plan, record, view, event, true).0
+    run(plan, record, view, event, true, false, &[], &[]).0
+}
+
+/// Runs [`step`] (or [`step_local_restore`] when `restoring_local` is `true`)
+/// while observing every committed state derivation, refresh, and task pass
+/// during the step, returning `(StepResult, saw_unsatisfied_server_work)`:
+/// - any active non-client read that is non-current or pending (including
+///   transient refreshes even if a later task disables or restores the read),
+/// - any read in `watch_active_reads` (e.g. conditional server-fact reads or
+///   clock-argument reads) becoming active at any point during the step,
+/// - any task in `watch_armed_tasks` (e.g. server-affecting `AfterMoment` or
+///   restored tasks) entering `Armed` or `Due` at any point during the step.
+pub fn step_observing_server_reads(
+    plan: &Plan,
+    record: Record,
+    view: View,
+    event: Event,
+    restoring_local: bool,
+    watch_active_reads: &[ReadId],
+    watch_armed_tasks: &[TaskId],
+) -> (StepResult, bool) {
+    let (res, _, saw_non_current) =
+        run(plan, record, view, event, restoring_local, true, watch_active_reads, watch_armed_tasks);
+    (res, saw_non_current)
 }
 
 /// The fault step 11's work ends the record in for this event, if it trips,
@@ -233,11 +256,23 @@ pub fn step_local_restore(plan: &Plan, record: Record, view: View, event: Event)
 /// check refuses the event, or whose record ends before step 11, does not
 /// reach it.
 pub fn view_trips(plan: &Plan, record: Record, view: View, event: Event) -> Option<FaultCode> {
-    run(plan, record, view, event, false).1
+    run(plan, record, view, event, false, false, &[], &[]).1
 }
 
-/// The step, and the fault its step 11 tripped in.
-fn run(plan: &Plan, record: Record, view: View, event: Event, restoring_local: bool) -> (StepResult, Option<FaultCode>) {
+/// The step, the fault its step 11 tripped in, and whether any watched server
+/// read or task became unsatisfied/armed during the step (when
+/// `observe_server_reads` is enabled).
+#[allow(clippy::too_many_arguments)]
+fn run(
+    plan: &Plan,
+    record: Record,
+    view: View,
+    event: Event,
+    restoring_local: bool,
+    observe_server_reads: bool,
+    watch_active_reads: &[ReadId],
+    watch_armed_tasks: &[TaskId],
+) -> (StepResult, Option<FaultCode>, bool) {
     // The budget comes first; everything after charges it.
     let mut budget = Budget::new();
     let client = event.side == Side::Client;
@@ -262,7 +297,7 @@ fn run(plan: &Plan, record: Record, view: View, event: Event, restoring_local: b
             view,
             effects: Vec::new(),
         };
-        return (result, None);
+        return (result, None, false);
     };
     let mut changed = Changed::new(plan.tables());
     changed.now = record.now != Some(event.now);
@@ -285,6 +320,10 @@ fn run(plan: &Plan, record: Record, view: View, event: Event, restoring_local: b
         arriving: matches!(event.kind, EventKind::Arrive { .. }),
         starting: matches!(event.kind, EventKind::Start { .. }),
         restoring_local,
+        observe_server_reads,
+        watch_active_reads,
+        watch_armed_tasks,
+        saw_non_current_server_read: false,
         haptics_emitted: 0,
         armed_from: Vec::new(),
         firing: None,
@@ -381,7 +420,7 @@ fn run(plan: &Plan, record: Record, view: View, event: Event, restoring_local: b
         view,
         effects: stepping.effects,
     };
-    (result, stepping.view_tripped)
+    (result, stepping.view_tripped, stepping.saw_non_current_server_read)
 }
 
 /// What a `scene` reaches, for a model that has no view: whether the step
@@ -1315,7 +1354,7 @@ pub fn verdict(x: Situation) -> Verdict {
 }
 
 /// A step under way, past step 1.
-struct Stepping<'p> {
+struct Stepping<'p, 'o> {
     plan: &'p Plan,
     t: &'p Tables,
     name: PlanName,
@@ -1347,6 +1386,21 @@ struct Stepping<'p> {
     /// Whether this step is resuming a standalone local checkpoint onto a
     /// freshly launched host with zero mounted views.
     restoring_local: bool,
+    /// When `true` ([`step_observing_server_reads`]), checks active server reads,
+    /// watched reads, and watched armed tasks after every committed derivation,
+    /// refresh, and task pass during the step.
+    observe_server_reads: bool,
+    /// Additional reads (conditional server-fact reads / clock-argument reads)
+    /// whose activation at any point during the step sets
+    /// `saw_non_current_server_read`.
+    watch_active_reads: &'o [ReadId],
+    /// Tasks whose entering `Armed` or `Due` at any point during the step sets
+    /// `saw_non_current_server_read`.
+    watch_armed_tasks: &'o [TaskId],
+    /// Set to `true` if any active server read was non-current/pending, any
+    /// watched read became active, or any watched task became armed/due while
+    /// `observe_server_reads` is enabled.
+    saw_non_current_server_read: bool,
     /// Number of ephemeral `Effect::Haptic` effects emitted in this step (capped at `MAX_HAPTICS_PER_STEP`).
     haptics_emitted: usize,
     /// For each task row, the latest moment among the values an `arrive`
@@ -1407,10 +1461,10 @@ enum Turn {
     Fault(FaultCode),
 }
 
-impl<'p> Stepping<'p> {
+impl<'p, 'o> Stepping<'p, 'o> {
     /// A stepping outside a step, for ending a record with its effects: no
     /// view and nothing changed.
-    fn outside(plan: &'p Plan, record: Record, side: Side, now: Moment) -> Stepping<'p> {
+    fn outside(plan: &'p Plan, record: Record, side: Side, now: Moment) -> Stepping<'p, 'static> {
         let mut stepping = Stepping {
             plan,
             t: plan.tables(),
@@ -1438,6 +1492,10 @@ impl<'p> Stepping<'p> {
             has_web_surface: plan.tables().has_web_surface(),
             pending_web_open: false,
             step_writes: BTreeMap::new(),
+            observe_server_reads: false,
+            watch_active_reads: &[],
+            watch_armed_tasks: &[],
+            saw_non_current_server_read: false,
         };
         stepping.before = stepping.router_entries();
         stepping
@@ -2052,7 +2110,10 @@ impl<'p> Stepping<'p> {
         let none = |_: ActionId| false;
         let looked = tasks::pass(t, &reads, now, &fired, &none, phone, own, &from, &mut record.tasks, budget);
         match looked {
-            Ok(_) => false,
+            Ok(_) => {
+                self.note_server_reads();
+                false
+            }
             Err(fault) => {
                 self.end(Ending::Fault(fault.code));
                 true
@@ -2209,6 +2270,47 @@ impl<'p> Stepping<'p> {
         }
     }
 
+    fn note_server_reads(&mut self) {
+        if !self.observe_server_reads || self.saw_non_current_server_read {
+            return;
+        }
+        for (idx, row) in self.t.reads.iter().enumerate() {
+            if self.t.externs.get(row.source.index()).is_some_and(|e| e.place == Place::Client) {
+                continue;
+            }
+            if let Ok(id) = u32::try_from(idx) {
+                let read = ReadId(id);
+                if self.record.state.read_is_active(read)
+                    && !self
+                        .record
+                        .state
+                        .read_status(read)
+                        .is_some_and(|st| st.current && !st.pending)
+                {
+                    self.saw_non_current_server_read = true;
+                    return;
+                }
+            }
+        }
+        for &read in self.watch_active_reads {
+            if self.record.state.read_is_active(read) {
+                self.saw_non_current_server_read = true;
+                return;
+            }
+        }
+        for &task in self.watch_armed_tasks {
+            if self
+                .record
+                .tasks
+                .get(task.index())
+                .is_some_and(|rec| matches!(rec.state, TaskState::Armed { .. } | TaskState::Due { .. }))
+            {
+                self.saw_non_current_server_read = true;
+                return;
+            }
+        }
+    }
+
     /// Work the derives, and the reads' `when`s and arguments with them,
     /// out again over the record as it is, at `now`, stamping the derives
     /// marked as facts. `true` when the record ended.
@@ -2218,7 +2320,10 @@ impl<'p> Stepping<'p> {
             known: &self.record.known,
         };
         match self.record.state.rework(self.t, Some(env), true, budget) {
-            Ok(()) => false,
+            Ok(()) => {
+                self.note_server_reads();
+                false
+            }
             Err(fault) => {
                 self.end(Ending::Fault(fault.code));
                 true
@@ -2541,6 +2646,7 @@ impl<'p> Stepping<'p> {
             record.refreshed();
             self.changed.reads = true;
         }
+        self.note_server_reads();
     }
 
     /// The look: each read's facts catch up with its `when` and arguments
@@ -2798,7 +2904,10 @@ impl<'p> Stepping<'p> {
             haptics,
             exits,
         } = match transact(self.t, self.name, &mut self.record.state, transaction, budget) {
-            Ok(committed) => committed,
+            Ok(committed) => {
+                self.note_server_reads();
+                committed
+            }
             Err(fault) => {
                 self.end(Ending::Fault(fault.code));
                 return true;
@@ -3115,12 +3224,16 @@ impl<'p> Stepping<'p> {
                     },
                 },
             };
+            self.note_server_reads();
             match turn {
                 Turn::Fault(code) => {
                     self.end(Ending::Fault(code));
                     return true;
                 }
                 Turn::Task(task, armed, due) => {
+                    if self.observe_server_reads && self.watch_armed_tasks.contains(&task) {
+                        self.saw_non_current_server_read = true;
+                    }
                     if let Some(seen) = fired_tasks.get_mut(task.index()) {
                         *seen = true;
                     }
