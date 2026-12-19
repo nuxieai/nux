@@ -209,7 +209,7 @@ class DeterministicArchiveTests(unittest.TestCase):
         contents = validate_zip(first)
         self.assertEqual(list(contents), list(EXPECTED_FILES))
         with zipfile.ZipFile(first) as archive:
-            self.assertEqual(len(archive.infolist()), 4)
+            self.assertEqual(len(archive.infolist()), 5)
             for record in archive.infolist():
                 self.assertEqual(record.date_time, ZIP_TIMESTAMP)
                 self.assertEqual(stat.S_IMODE(record.external_attr >> 16), 0o644)
@@ -223,7 +223,7 @@ class DeterministicArchiveTests(unittest.TestCase):
         malformed = self.root / "malformed.zip"
         with zipfile.ZipFile(malformed, "w") as archive:
             archive.writestr("../escape", b"x")
-        with self.assertRaisesRegex(ContractError, "exact four-file tree"):
+        with self.assertRaisesRegex(ContractError, "exact five-file tree"):
             validate_zip(malformed)
 
 
@@ -356,6 +356,13 @@ class AbiAndElfContractTests(unittest.TestCase):
             validate_compiler_free("   \n\n")
         with self.assertRaisesRegex(ContractError, "forbidden compiler crate symbols"):
             validate_compiler_free("nux_player_create\n_ZN14primer_compile4emit17h0123456789abcdefE\n")
+        for luau_sym in (
+            "_ZN17nux_luau_compiler7compile17h0123456789abcdefE",
+            "_ZN12nux_luau_ast5parse17h0123456789abcdefE",
+            "_ZN17nux_luau_bytecode6encode17h0123456789abcdefE",
+        ):
+            with self.assertRaisesRegex(ContractError, "forbidden compiler crate symbols"):
+                validate_compiler_free(f"nux_player_create\n{luau_sym}\n")
 
         with tempfile.TemporaryDirectory() as directory:
             clean = pathlib.Path(directory) / "clean.txt"
@@ -380,6 +387,11 @@ class AbiAndElfContractTests(unittest.TestCase):
 
     def test_android_elf_api23_rejects_dt_rel_and_verneed_hash_mismatch(self) -> None:
         from tools import android_elf_api23
+
+        api23_syms = android_elf_api23._load_android_api23_symbols()
+        self.assertNotIn("__android_log_is_loggable_len", api23_syms["liblog.so"][""])
+        self.assertIn(0x60000011, android_elf_api23.DISALLOWED_POST_API23_DYNAMIC_TAGS)
+        self.assertIn(0x60000012, android_elf_api23.DISALLOWED_POST_API23_DYNAMIC_TAGS)
 
         empty_elf = fake_elf(183)
         with self.assertRaisesRegex(ValueError, "DT_REL relocations are unsupported"):

@@ -84,6 +84,9 @@ ROOT_RESOLVED_FEATURES = [
 ]
 EMBEDDED_FEATURES = "android-vulkan,android-authored-wgsl,scripting,machine"
 FORBIDDEN_COMPILER_PACKAGES = frozenset({
+    "nux-luau-ast",
+    "nux-luau-bytecode",
+    "nux-luau-compiler",
     "nux-machine-capi-compile",
     "nux-machine-harness",
     "primer-compile",
@@ -97,6 +100,7 @@ ABI_TARGETS = {
     "x86_64": ("x86_64-linux-android", 62),
 }
 EXPECTED_FILES = (
+    "THIRD_PARTY_NOTICES.md",
     "include/nux_capi.generated.h",
     "include/nux_machine.h",
     "jniLibs/arm64-v8a/libnux_capi.so",
@@ -119,6 +123,7 @@ DISTRIBUTION_INPUTS = (
     ".bazelversion",
     "MODULE.bazel",
     "MODULE.bazel.lock",
+    "THIRD_PARTY_NOTICES.md",
     "bazel/platforms/BUILD.bazel",
     "tools/android_api23_symbols.json",
     "tools/android_elf_api23.py",
@@ -618,7 +623,7 @@ def validate_zip(archive: pathlib.Path) -> dict[str, bytes]:
         records = packaged.infolist()
         names = [record.filename for record in records]
         if names != list(EXPECTED_FILES):
-            raise ContractError(f"Android ZIP entries differ from the exact four-file tree: {names}")
+            raise ContractError(f"Android ZIP entries differ from the exact five-file tree: {names}")
         contents: dict[str, bytes] = {}
         for record in records:
             path = pathlib.PurePosixPath(record.filename)
@@ -1555,6 +1560,9 @@ def verify_artifact(
     committed_machine_header = (repo_root / "crates/nux-machine-capi/include/nux_machine.h").read_bytes()
     if contents["include/nux_machine.h"] != committed_machine_header:
         raise ContractError("packaged nux_machine.h differs byte-for-byte from its source")
+    committed_notices = (repo_root / "THIRD_PARTY_NOTICES.md").read_bytes()
+    if contents["THIRD_PARTY_NOTICES.md"] != committed_notices:
+        raise ContractError("packaged THIRD_PARTY_NOTICES.md differs byte-for-byte from its source")
     package_names = {
         pkg["name"]
         for pkg in build_inputs.get("packages", [])

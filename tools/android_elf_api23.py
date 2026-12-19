@@ -34,6 +34,8 @@ DISALLOWED_POST_API23_DYNAMIC_TAGS: dict[int, str] = {
     37: "DT_RELRENT",
     0x6000000F: "DT_ANDROID_REL",
     0x60000010: "DT_ANDROID_RELSZ",
+    0x60000011: "DT_ANDROID_RELA",
+    0x60000012: "DT_ANDROID_RELASZ",
     0x6FFFE000: "DT_ANDROID_RELR",
     0x6FFFE001: "DT_ANDROID_RELRSZ",
     0x6FFFE003: "DT_ANDROID_RELRENT",
@@ -56,10 +58,13 @@ NATIVE_ELF_TLS_RELOCATIONS: dict[int, dict[int, str]] = {
     },
 }
 COMPILER_CRATES = (
-    "primer_compile",
-    "primer_folder",
+    "nux_luau_ast",
+    "nux_luau_bytecode",
+    "nux_luau_compiler",
     "nux_machine_capi_compile",
     "nux_machine_harness",
+    "primer_compile",
+    "primer_folder",
     "rive_compiler_core",
 )
 
