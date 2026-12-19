@@ -2973,11 +2973,21 @@ fn reconcile_content_elements(
                     for (property, new_val) in new_consts {
                         // Skip properties actively driven by a binding in the new
                         // plan (Step 4's reactive pass will evaluate and emit `SetId`
-                        // if needed).
-                        if new_bound.contains(&(new_el, new_pos, property)) {
+                        // if needed), EXCEPT when an effective constant `site_constant`
+                        // overrides the child's own binding (in which case Step 4
+                        // suppresses the child's binding and this constant must win).
+                        let new_site_const = matches!(
+                            site_override_state(new_plan, new_placing_arms, new_el, new_pos, property),
+                            SiteOverrideState::Constant(_)
+                        );
+                        if !new_site_const && new_bound.contains(&(new_el, new_pos, property)) {
                             continue;
                         }
-                        let was_bound = old_bound.contains(&(old_el, old_pos, property));
+                        let old_site_const = matches!(
+                            site_override_state(old_plan, old_placing_arms, old_el, old_pos, property),
+                            SiteOverrideState::Constant(_)
+                        );
+                        let was_bound = !old_site_const && old_bound.contains(&(old_el, old_pos, property));
                         let changed = was_bound || old_consts.get(&property) != Some(&new_val);
                         if changed {
                             sets.push(Write::SetId {
@@ -5034,6 +5044,23 @@ fn match_compatible_shared_defs(
     }
     let mut used_old_shared_ids: BTreeSet<u64> = BTreeSet::new();
     for pass in 0u8..3 {
+        if pass == 1 {
+            // Reserve every old shared def owned by a paired element before
+            // fallback matching so an unpaired/prepended box never steals a
+            // paired element's retained ID even when the paired box changed
+            // its own easing constants.
+            for &(old_def, old_m_id) in old_shared_defs {
+                if old_def_owners
+                    .get(&old_def)
+                    .is_some_and(|(_, old_el)| pair_index.old_to_new.contains_key(old_el))
+                {
+                    let e_id = old_remap.to_engine(old_m_id);
+                    if e_id > 0 && e_id < upper {
+                        used_old_shared_ids.insert(e_id);
+                    }
+                }
+            }
+        }
         for &(new_el, new_comp_name, new_def) in &candidates {
             if matched.contains_key(&new_def) {
                 continue;
@@ -5989,7 +6016,8 @@ fn reconcile_component_tree(
             && !enclosing_hidden
             && holder_mounted
             && (old_is_placed || new_reg_row.reset)
-            && matches!(new_reg_row.kind, RegionKind::If | RegionKind::Hidden | RegionKind::Match)
+            && (matches!(new_reg_row.kind, RegionKind::If | RegionKind::Hidden | RegionKind::Match)
+                || (new_reg_row.kind == RegionKind::Children && new_reg_row.subject.is_some()))
             && match new_step.key {
                 Key::Arm(arm_pos) => region_target_arm(
                     new_plan,
@@ -7297,6 +7325,16 @@ pub(crate) fn adopt_session(
             &mut pooled_exit_defs,
         )?;
 
+        let has_new_surface_root = is_empty_surface
+            && old_iv.asleep
+            && reconciled.step3_batches.iter().flatten().any(|w| {
+                matches!(
+                    w,
+                    Write::Create { at, parent: Some(ObjectRef::File(ObjectId(0))), .. }
+                        | Write::MoveId { at, parent: ObjectRef::File(ObjectId(0)), .. }
+                        if at.is_empty()
+                )
+            });
         per_instance_step3_batches.insert(instance.0, reconciled.step3_batches);
         new_instances.push(InstanceView {
             instance,
@@ -7304,7 +7342,7 @@ pub(crate) fn adopt_session(
             state: Some(reconciled.root_state),
             nested: reconciled.nested,
             next_id: *engine_next,
-            asleep: old_iv.asleep,
+            asleep: old_iv.asleep && !has_new_surface_root,
         });
         for group in reconciled.groups {
             page_groups.entry(bottom).or_default().push((stack_idx, group));
@@ -14773,6 +14811,520 @@ component Card
             (bounds2.width() - 100.0).abs() < 0.5,
             "removing site override must rewrite Badge's binding width=100 to live Scene, got {:?}",
             bounds2
+        );
+    }
+
+    #[test]
+    fn adopt_component_view_easing_change_with_prepended_old_easing_box_in_live_scene() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        // Round-7 Finding P1 #1: When an edit BOTH changes a paired box's easing (`ease` ->
+        // `ease-in-out`) AND prepends an unpaired box using the old easing (`ease`), Pass 1/2
+        // must NOT steal the paired box's retained interpolator ID, and a subsequent easing
+        // change must apply cleanly to a live Scene with zero `NoSuchObject` errors.
+        let src_v1 = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Card
+  state active = false
+  view
+    column id="root_col"
+      box id="kept_box" width=40 height=20 background-color=(active ? "#224466" : "#112233") transition="background-color 200ms ease"
+"##;
+        let src_v2 = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Card
+  state active = false
+  view
+    column id="root_col"
+      box id="prepended_box" width=40 height=20 background-color=(active ? "#335577" : "#112233") transition="background-color 200ms ease"
+      box id="kept_box" width=40 height=20 background-color=(active ? "#224466" : "#112233") transition="background-color 200ms ease-in-out"
+"##;
+        let src_v3 = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Card
+  state active = false
+  view
+    column id="root_col"
+      box id="prepended_box" width=40 height=20 background-color=(active ? "#335577" : "#112233") transition="background-color 200ms ease"
+      box id="kept_box" width=40 height=20 background-color=(active ? "#224466" : "#112233") transition="background-color 200ms ease-out"
+"##;
+
+        let v1 = build_empty(src_v1, "opened");
+        let v2 = build_empty(src_v2, "opened");
+        let v3 = build_empty(src_v3, "opened");
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card1 = component_by_name(&v1.plan, "Card");
+        let card2 = component_by_name(&v2.plan, "Card");
+        let card3 = component_by_name(&v3.plan, "Card");
+
+        let (view1, nested1, init_writes) =
+            nux_machine::component_view(&v1.plan, card1, &[], &[], env.clone(), place).expect("v1");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "easing_prepend init");
+
+        let next1 = init_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+
+        let pairs_12 = vec![
+            (key_by_id(&v1, "Card", "root_col"), key_by_id(&v2, "Card", "root_col")),
+            (key_by_id(&v1, "Card", "kept_box"), key_by_id(&v2, "Card", "kept_box")),
+        ];
+        let a12 = adopt_component_view(
+            &v1.plan,
+            &v2.plan,
+            card1,
+            card2,
+            &view1,
+            &nested1,
+            &IdRemap::identity(),
+            next1,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env.clone(),
+            place,
+            &pairs_12,
+        )
+        .expect("v1 -> v2 change easing while prepending box with old easing");
+        apply_ops_to_live_scene(&mut live_scene, &a12.operations, "easing_prepend v1->v2");
+
+        let v2_shared_engine: Vec<u64> = a12
+            .view
+            .shared_defs
+            .iter()
+            .map(|&(_, m)| a12.remap.to_engine(m))
+            .collect();
+        assert_eq!(v2_shared_engine.len(), 2, "expected 2 distinct shared_defs, got {v2_shared_engine:?}");
+        assert_ne!(
+            v2_shared_engine[0], v2_shared_engine[1],
+            "prepended box must not alias kept_box's retained interpolator ID"
+        );
+
+        let a23 = adopt_component_view(
+            &v2.plan,
+            &v3.plan,
+            card2,
+            card3,
+            &a12.view,
+            &a12.nested,
+            &a12.remap,
+            a12.next_engine_id,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env,
+            place,
+            &pair_same_structure(&v2, &v3),
+        )
+        .expect("v2 -> v3 second easing change");
+        apply_ops_to_live_scene(&mut live_scene, &a23.operations, "easing_prepend v2->v3");
+    }
+
+    #[test]
+    fn adopt_session_covered_page_recreated_root_stays_asleep_beneath_overlay_in_live_scene() {
+        // Round-7 Finding P1 #2: When a covered page (`asleep == true`) beneath a
+        // `presentation="none"` overlay has its root recreated in Step 3 (e.g. removing an
+        // animation on the root), Step 4 must sleep the newly created root so it stays hidden
+        // beneath the overlay until the overlay pops!
+        let make_src = |with_anim: bool| {
+            let anim = if with_anim { " animation=\"fade_out 1000ms linear\"" } else { "" };
+            format!(
+                r##"
+routes nav
+  home "/"
+  detail "/detail"
+
+event client opened()
+
+keyframes fade_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  on opened
+    open_home
+  action open_home
+    nav = push(nav, path("home"))
+  action open_detail
+    nav = push(nav, path("detail"))
+  action close_detail
+    nav = back(nav)
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(go=open_detail) presentation="cover"
+      if e.name == "detail"
+        Detail(close=close_detail) presentation="none"
+
+component Home
+  props
+    go: action
+  view
+    column id="home_col"{anim}
+      button id="go_btn" press=go
+        text "Go" id="go_txt"
+      text "HomeHidden" id="home_hidden"
+
+component Detail
+  props
+    close: action
+  view
+    column id="detail_col"
+      button id="close_btn" press=close
+        text "DetailTop" id="detail_top"
+"##
+            )
+        };
+
+        let v1 = build_empty(&make_src(true), "opened");
+        let v2 = build_empty(&make_src(false), "opened");
+
+        let (mut session, _) = Session::open(&v1.plan_bytes).expect("open v1");
+        session.delivery().unwrap().online(true, 100).unwrap();
+        session.delivery().unwrap().start("opened", 200).unwrap();
+        let home_page = session.presented(0).expect("home page").presentation;
+
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        let init_ops = drain_round(&mut session, home_page);
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "covered_sleep init");
+        assert_eq!(
+            live_scene.collect_subtree_text(0),
+            vec!["Go".to_owned(), "HomeHidden".to_owned()]
+        );
+
+        // Push `presentation="none"` Detail overlay covering Home (Home goes asleep).
+        let go_btn_id = live_id_by_authored(&session, &v1.names, home_page, "Home", "go_btn");
+        session
+            .delivery()
+            .unwrap()
+            .scene_press(home_page, PressTarget::Created(go_btn_id), &[], 300)
+            .unwrap();
+        let detail_pres = session.presented(1).expect("detail overlay").presentation;
+        session.write_phase(detail_pres, Phase::Entering).expect("entering");
+        let overlay_ops = drain_round(&mut session, home_page);
+        apply_ops_to_live_scene(&mut live_scene, &overlay_ops, "covered_sleep detail");
+        session.write_phase(detail_pres, Phase::Idle).expect("idle");
+        assert_eq!(live_scene.collect_subtree_text(0), vec!["DetailTop".to_owned()]);
+        assert!(
+            session
+                .device()
+                .alive
+                .view
+                .of(Instance(home_page.instance))
+                .expect("home iv")
+                .asleep,
+            "Home must be asleep beneath Detail before adopt"
+        );
+
+        // Adopt v2 removing `animation` from Home's root `home_col` (recreating Home's root).
+        let pairs = pair_same_structure(&v1, &v2);
+        session.adopt(v2.plan, &pairs).expect("adopt removing covered root anim");
+        let adopt_ops = drain_round(&mut session, home_page);
+        apply_ops_to_live_scene(&mut live_scene, &adopt_ops, "covered_sleep adopt");
+
+        // Home's recreated root MUST remain asleep beneath Detail (NOT leaking HomeHidden)!
+        assert!(
+            session
+                .device()
+                .alive
+                .view
+                .of(Instance(home_page.instance))
+                .expect("home iv after adopt")
+                .asleep,
+            "Home must remain asleep after recreating its root beneath Detail"
+        );
+        assert_eq!(
+            live_scene.collect_subtree_text(0),
+            vec!["DetailTop".to_owned()],
+            "Home's recreated root must stay asleep and hidden beneath Detail"
+        );
+
+        // Pop Detail overlay -> Home wakes cleanly and renders `"Go"` and `"HomeHidden"`.
+        let close_btn_id = live_id_by_authored(&session, &v2.names, detail_pres, "Detail", "close_btn");
+        session
+            .delivery()
+            .unwrap()
+            .scene_press(home_page, PressTarget::Created(close_btn_id), &[], 400)
+            .unwrap();
+        session.write_phase(detail_pres, Phase::Exiting).expect("detail exiting");
+        session.left(detail_pres).expect("detail left");
+        let pop_ops = drain_round(&mut session, home_page);
+        apply_ops_to_live_scene(&mut live_scene, &pop_ops, "covered_sleep pop detail");
+        assert_eq!(
+            live_scene.collect_subtree_text(0),
+            vec!["Go".to_owned(), "HomeHidden".to_owned()]
+        );
+    }
+
+    #[test]
+    fn adopt_component_view_adding_site_override_writes_constant_over_nested_binding_in_live_scene() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        // Round-7 Finding P2 #3: Adding a constant use-site override (`Badge` -> `Badge width=240`)
+        // over a retained child binding (`state w = 100`, `box width=w`) must emit `width = 240`
+        // in Step 3 instead of skipping because the child has a binding (which Step 4 suppresses).
+        let make_src = |override_width: bool| {
+            let site_attr = if override_width { " width=240" } else { "" };
+            format!(
+                r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component Badge
+  state w = 100
+  view
+    box id="badge_box" width=w height=40
+
+component Card
+  view
+    column id="root_col"
+      Badge{site_attr}
+"##
+            )
+        };
+
+        let v1 = build_empty(&make_src(false), "opened");
+        let v2 = build_empty(&make_src(true), "opened");
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card1 = component_by_name(&v1.plan, "Card");
+        let card2 = component_by_name(&v2.plan, "Card");
+        let badge1 = component_by_name(&v1.plan, "Badge");
+        let badge2 = component_by_name(&v2.plan, "Badge");
+
+        let (view1, nested1, init_writes) =
+            nux_machine::component_view(&v1.plan, card1, &[], &[], env.clone(), place).expect("v1");
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "add_site_override init");
+        live_scene.advance(0.0);
+
+        let badge_box_id = |built: &Built, comp: ComponentId, state: &nux_machine::ComponentView, remap: &IdRemap| {
+            let obj = built.names.object(comp, "badge_box").expect("badge_box obj");
+            let (el, _pos) = built.plan.made_object(comp, obj).expect("badge_box made");
+            let ids = super::collect_old_element_ids(&built.plan, comp, state, &state.shared_defs, remap);
+            ids[&el][0]
+        };
+        let box_id1 = badge_box_id(&v1, badge1, &nested1[0].state, &IdRemap::identity());
+        let node1 = live_scene
+            .resolve_ref(nux_engine::ObjectRef::Id(box_id1))
+            .expect("badge_box node1");
+        let bounds1 = live_scene.node_world_bounds(node1.0).expect("bounds1");
+        assert!(
+            (bounds1.width() - 100.0).abs() < 0.5,
+            "initial Badge without override must measure 100px, got {:?}",
+            bounds1
+        );
+
+        let next1 = init_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let adopted = adopt_component_view(
+            &v1.plan,
+            &v2.plan,
+            card1,
+            card2,
+            &view1,
+            &nested1,
+            &IdRemap::identity(),
+            next1,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env,
+            place,
+            &pair_same_structure(&v1, &v2),
+        )
+        .expect("adopt adding constant site width=240 override");
+        apply_ops_to_live_scene(&mut live_scene, &adopted.operations, "add_site_override adopt");
+        live_scene.advance(0.0);
+
+        let box_id2 = badge_box_id(&v2, badge2, &adopted.nested[0].state, &adopted.remap);
+        let node2 = live_scene
+            .resolve_ref(nux_engine::ObjectRef::Id(box_id2))
+            .expect("badge_box node2");
+        let bounds2 = live_scene.node_world_bounds(node2.0).expect("bounds2");
+        assert!(
+            (bounds2.width() - 240.0).abs() < 0.5,
+            "adding site width=240 override over child binding must update live Scene to 240px, got {:?}",
+            bounds2
+        );
+    }
+
+    #[test]
+    fn adopt_component_view_hiding_guarded_children_exits_with_old_text_in_live_scene() {
+        use crate::{IdRemap, SlotAdoptionPolicy, adopt_component_view};
+
+        // Round-7 Finding P2 #4: Hiding a guarded `if shown` around `children` (`RegionKind::Children`
+        // with `subject.is_some()`) holding a slotted card with a 200ms exit animation while changing
+        // its label `"Old"` -> `"New"` must drop the slotted card with its cached exit animation and
+        // preserve `"Old"` while exiting (without updating its text to `"New"` first).
+        let make_src = |shown: bool, label: &str| {
+            format!(
+                r##"
+routes nav
+  card "/"
+
+event client opened()
+
+keyframes fade_out
+  0% opacity=1
+  100% opacity=0
+
+component App
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card presentation="cover"
+
+component GuardedWrapper
+  slot
+  state shown = {shown}
+  view
+    column id="wrap_col"
+      if shown
+        children
+
+component ExitingCard
+  view
+    box id="card_box" width=80 height=30 -primer-exit-animation="fade_out 200ms linear"
+      text "{label}" id="card_lbl"
+
+component Card
+  view
+    column id="root_col"
+      GuardedWrapper
+        ExitingCard
+"##
+            )
+        };
+
+        let v1 = build_empty(&make_src(true, "Old"), "opened");
+        let v2 = build_empty(&make_src(false, "New"), "opened");
+        let env = nux_machine::Environment::default();
+        let place = nux_machine::Place::default();
+        let card1 = component_by_name(&v1.plan, "Card");
+        let card2 = component_by_name(&v2.plan, "Card");
+
+        let (view1, nested1, init_writes) =
+            nux_machine::component_view(&v1.plan, card1, &[], &[], env.clone(), place).expect("v1");
+        assert!(!view1.exit_defs.is_empty(), "slotted ExitingCard exit_def must be cached");
+        let exit_def_id = view1.exit_defs[0].1;
+
+        let init_ops = nux_scene_driver::surface_operations(&init_writes).expect("init ops");
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "guarded_children init");
+        assert_eq!(live_scene.collect_subtree_text(0), vec!["Old".to_owned()]);
+
+        let next1 = init_writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let adopted = adopt_component_view(
+            &v1.plan,
+            &v2.plan,
+            card1,
+            card2,
+            &view1,
+            &nested1,
+            &IdRemap::identity(),
+            next1,
+            &[],
+            SlotAdoptionPolicy::ReevaluateAtRest { overridden_own: &[] },
+            env,
+            place,
+            &pair_same_structure(&v1, &v2),
+        )
+        .expect("adopt hiding guarded children");
+
+        let ops = decode_full_nxcb(&adopted.operations);
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, FullNxcbOp::Drop { exit_def: Some(def), .. } if *def == exit_def_id)),
+            "hiding guarded children must emit Drop with cached exit_def={exit_def_id}, got: {ops:?}"
+        );
+        apply_ops_to_live_scene(&mut live_scene, &adopted.operations, "guarded_children hide");
+        // At t=0 while exiting, slotted card MUST keep `"Old"` (NOT updated to `"New"`)!
+        assert_eq!(
+            live_scene.collect_subtree_text(0),
+            vec!["Old".to_owned()],
+            "exiting slotted card must keep Old label while playing exit animation"
+        );
+        // After advancing past 200ms, the exiting card finishes and is removed cleanly.
+        live_scene.advance(0.35);
+        assert!(
+            live_scene.collect_subtree_text(0).is_empty(),
+            "exiting slotted card must be removed after 350ms"
         );
     }
 }

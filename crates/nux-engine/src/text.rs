@@ -1167,11 +1167,53 @@ impl TextTable {
             _ => visible_chars.min(active_codepoints.len()),
         };
         let cutoff = scalar_limit_to_shaped_glyph_cutoff(entry, visible_chars);
+        let line_raw_min_cp = |paragraph: &Paragraph, line: &GlyphLine| -> (Option<usize>, Option<usize>) {
+            let mut min_cp: Option<usize> = None;
+            let r_start = line.start_run_index as usize;
+            let r_end = (line.end_run_index as usize).min(paragraph.runs.len().saturating_sub(1));
+            if r_start < paragraph.runs.len() {
+                for ridx in r_start..=r_end {
+                    let Some(run) = paragraph.runs.get(ridx) else {
+                        continue;
+                    };
+                    let g_start = if ridx == r_start {
+                        line.start_glyph_index as usize
+                    } else {
+                        0
+                    };
+                    let g_end = if ridx == r_end {
+                        (line.end_glyph_index as usize).min(run.text_indices.len())
+                    } else {
+                        run.text_indices.len()
+                    };
+                    if let Some(slice) = run.text_indices.get(g_start..g_end)
+                        && let (Some(&first), Some(&last)) = (slice.first(), slice.last())
+                    {
+                        let lo = first.min(last) as usize;
+                        min_cp = Some(min_cp.map_or(lo, |prev| prev.min(lo)));
+                    }
+                }
+            }
+            let fallback_start = min_cp.or_else(|| {
+                paragraph
+                    .runs
+                    .get(r_start)
+                    .and_then(|r| {
+                        r.text_indices
+                            .get(line.start_glyph_index as usize)
+                            .or_else(|| r.text_indices.first())
+                    })
+                    .map(|&c| c as usize)
+            });
+            (min_cp, fallback_start)
+        };
+
+        // Locate the winning visible line in O(lines) without constructing
+        // `OrderedLine` (which clones touched runs) for every wrapped line.
         let mut y = y_offset;
-        let mut ellipsis_run = GlyphRun::new(0);
-        let want_ellipsis = entry.overflow == TextOverflow::Ellipsis && wrap_width >= 0.0;
-        let mut caret: Option<Aabb> = None;
         let mut total_line_idx: usize = 0;
+        let mut prev_candidate: Option<(usize, usize, f32, bool, usize)> = None;
+        let mut target_candidate: Option<(usize, usize, f32, bool, usize)> = None;
 
         'para_loop: for (pidx, paragraph) in active_paragraphs.iter().enumerate() {
             let Some(para_lines) = active_lines.get(pidx) else {
@@ -1190,127 +1232,29 @@ impl TextTable {
                         entry.paragraph_spacing,
                         box_height,
                     );
-                let ordered = OrderedLine::new(
-                    paragraph,
-                    line,
-                    align_width,
-                    entry.align,
-                    want_ellipsis,
-                    !next_clips,
-                    &mut ellipsis_run,
-                    y + line.baseline,
-                );
-                let mut x = ordered.start_x();
-                let line_top = y + line.top;
-                let line_bottom = y + line.bottom;
-                let line_empty_rect = Aabb::new(x, line_top, x + 1.5, line_bottom);
-                let mut line_min_cp: Option<usize> = None;
-                let mut line_first_leading: Option<(usize, Aabb)> = None;
-                let mut line_best_revealed: Option<(usize, Aabb)> = None;
-                let mut itr = ordered.begin();
-                let end = ordered.end();
-                while itr != end {
-                    let run = itr.run();
-                    let is_ellipsis = itr.is_ellipsis();
-                    let gi = itr.glyph_index() as usize;
-                    let adv = run.advances.get(gi).copied().unwrap_or(0.0);
-                    let cp_opt = if is_ellipsis {
-                        itr.ellipsis_source_text_index()
-                    } else {
-                        run.text_indices.get(gi).copied()
-                    };
-                    if let Some(cp) = cp_opt {
-                        let cp_usize = cp as usize;
-                        line_min_cp = Some(line_min_cp.map_or(cp_usize, |prev| prev.min(cp_usize)));
-                    }
-                    if let Some(cluster_end) = glyph_cluster_end_index(active_glyph_lookup, cp_opt) {
-                        let leading_x = if run.dir() == TextDirection::Ltr {
-                            x
-                        } else {
-                            x + adv
-                        };
-                        let leading_rect = Aabb::new(leading_x, line_top, leading_x + 1.5, line_bottom);
-                        match line_first_leading {
-                            None => line_first_leading = Some((cluster_end, leading_rect)),
-                            Some((prev_cluster, _)) if cluster_end < prev_cluster => {
-                                line_first_leading = Some((cluster_end, leading_rect));
-                            }
-                            Some((prev_cluster, prev_rect)) if cluster_end == prev_cluster => {
-                                let chosen_x = if run.dir() == TextDirection::Ltr {
-                                    leading_x.min(prev_rect.min_x)
-                                } else {
-                                    leading_x.max(prev_rect.min_x)
-                                };
-                                line_first_leading = Some((
-                                    cluster_end,
-                                    Aabb::new(chosen_x, line_top, chosen_x + 1.5, line_bottom),
-                                ));
-                            }
-                            Some(_) => {}
-                        }
-                        if cutoff > 0 && cluster_end < cutoff {
-                            let edge_x = if run.dir() == TextDirection::Ltr {
-                                x + adv
-                            } else {
-                                x
-                            };
-                            let rect = Aabb::new(edge_x, line_top, edge_x + 1.5, line_bottom);
-                            match line_best_revealed {
-                                None => line_best_revealed = Some((cluster_end, rect)),
-                                Some((prev_cluster, _)) if cluster_end > prev_cluster => {
-                                    line_best_revealed = Some((cluster_end, rect));
-                                }
-                                Some((prev_cluster, prev_rect)) if cluster_end == prev_cluster => {
-                                    let chosen_x = if run.dir() == TextDirection::Ltr {
-                                        edge_x.max(prev_rect.min_x)
-                                    } else {
-                                        edge_x.min(prev_rect.min_x)
-                                    };
-                                    line_best_revealed = Some((
-                                        cluster_end,
-                                        Aabb::new(chosen_x, line_top, chosen_x + 1.5, line_bottom),
-                                    ));
-                                }
-                                Some(_) => {}
-                            }
-                        }
-                    }
-                    x += adv;
-                    itr.advance();
-                }
-
-                let line_start_cp = line_min_cp
-                    .or_else(|| ordered.empty_line_code_point_index().map(|c| c as usize))
-                    .or_else(|| {
-                        paragraph
-                            .runs
-                            .get(line.start_run_index as usize)
-                            .and_then(|r| {
-                                r.text_indices
-                                    .get(line.start_glyph_index as usize)
-                                    .or_else(|| r.text_indices.first())
-                            })
-                            .map(|&c| c as usize)
-                    });
-                let line_leading_rect = line_first_leading
-                    .map(|(_, rect)| rect)
-                    .unwrap_or(line_empty_rect);
+                let (raw_min_cp, start_cp) = line_raw_min_cp(paragraph, line);
                 let is_hard_line_start = total_line_idx == 0
                     || lidx == 0
-                    || line_start_cp
+                    || start_cp
                         .and_then(|s| s.checked_sub(1))
                         .and_then(|prev| active_codepoints.get(prev))
                         .is_some_and(|&cp| {
                             matches!(cp, 0x0A | 0x0B | 0x0C | 0x0D | 0x85 | 0x2028 | 0x2029)
                         });
-                if total_line_idx == 0
-                    || (is_hard_line_start
-                        && line_start_cp.is_some_and(|start_cp| clamped_visible >= start_cp))
+                let has_revealed = cutoff > 0
+                    && raw_min_cp
+                        .and_then(|cp| glyph_cluster_end_index(active_glyph_lookup, Some(cp as u32)))
+                        .is_some_and(|ce| ce < cutoff);
+                let is_candidate = total_line_idx == 0
+                    || (is_hard_line_start && start_cp.is_some_and(|s| clamped_visible >= s))
+                    || has_revealed;
+                if is_candidate {
+                    prev_candidate = target_candidate;
+                    target_candidate = Some((pidx, lidx, y, next_clips, total_line_idx));
+                } else if total_line_idx > 0
+                    && start_cp.is_some_and(|s| s > clamped_visible)
                 {
-                    caret = Some(line_leading_rect);
-                }
-                if let Some((_, rect)) = line_best_revealed {
-                    caret = Some(rect);
+                    break 'para_loop;
                 }
 
                 total_line_idx = total_line_idx.saturating_add(1);
@@ -1325,6 +1269,149 @@ impl TextTable {
                 y += entry.paragraph_spacing;
             }
         }
+
+        let mut ellipsis_run = GlyphRun::new(0);
+        let want_ellipsis = entry.overflow == TextOverflow::Ellipsis && wrap_width >= 0.0;
+        let eval_candidate = |(pidx, lidx, line_y, next_clips, cand_total_idx): (
+            usize,
+            usize,
+            f32,
+            bool,
+            usize,
+        ),
+                              ellipsis_run: &mut GlyphRun|
+         -> Option<Aabb> {
+            let paragraph = active_paragraphs.get(pidx)?;
+            let line = active_lines.get(pidx)?.get(lidx)?;
+            let ordered = OrderedLine::new(
+                paragraph,
+                line,
+                align_width,
+                entry.align,
+                want_ellipsis,
+                !next_clips,
+                ellipsis_run,
+                line_y + line.baseline,
+            );
+            let mut x = ordered.start_x();
+            let line_top = line_y + line.top;
+            let line_bottom = line_y + line.bottom;
+            let line_empty_rect = Aabb::new(x, line_top, x + 1.5, line_bottom);
+            let mut line_min_cp: Option<usize> = None;
+            let mut line_first_leading: Option<(usize, Aabb)> = None;
+            let mut line_best_revealed: Option<(usize, Aabb)> = None;
+            let mut itr = ordered.begin();
+            let end = ordered.end();
+            while itr != end {
+                let run = itr.run();
+                let is_ellipsis = itr.is_ellipsis();
+                let gi = itr.glyph_index() as usize;
+                let adv = run.advances.get(gi).copied().unwrap_or(0.0);
+                let cp_opt = if is_ellipsis {
+                    itr.ellipsis_source_text_index()
+                } else {
+                    run.text_indices.get(gi).copied()
+                };
+                if let Some(cp) = cp_opt {
+                    let cp_usize = cp as usize;
+                    line_min_cp = Some(line_min_cp.map_or(cp_usize, |prev| prev.min(cp_usize)));
+                }
+                if let Some(cluster_end) = glyph_cluster_end_index(active_glyph_lookup, cp_opt) {
+                    let leading_x = if run.dir() == TextDirection::Ltr {
+                        x
+                    } else {
+                        x + adv
+                    };
+                    let leading_rect = Aabb::new(leading_x, line_top, leading_x + 1.5, line_bottom);
+                    match line_first_leading {
+                        None => line_first_leading = Some((cluster_end, leading_rect)),
+                        Some((prev_cluster, _)) if cluster_end < prev_cluster => {
+                            line_first_leading = Some((cluster_end, leading_rect));
+                        }
+                        Some((prev_cluster, prev_rect)) if cluster_end == prev_cluster => {
+                            let chosen_x = if run.dir() == TextDirection::Ltr {
+                                leading_x.min(prev_rect.min_x)
+                            } else {
+                                leading_x.max(prev_rect.min_x)
+                            };
+                            line_first_leading = Some((
+                                cluster_end,
+                                Aabb::new(chosen_x, line_top, chosen_x + 1.5, line_bottom),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                    if cutoff > 0 && cluster_end < cutoff {
+                        let edge_x = if run.dir() == TextDirection::Ltr {
+                            x + adv
+                        } else {
+                            x
+                        };
+                        let rect = Aabb::new(edge_x, line_top, edge_x + 1.5, line_bottom);
+                        match line_best_revealed {
+                            None => line_best_revealed = Some((cluster_end, rect)),
+                            Some((prev_cluster, _)) if cluster_end > prev_cluster => {
+                                line_best_revealed = Some((cluster_end, rect));
+                            }
+                            Some((prev_cluster, prev_rect)) if cluster_end == prev_cluster => {
+                                let chosen_x = if run.dir() == TextDirection::Ltr {
+                                    edge_x.max(prev_rect.min_x)
+                                } else {
+                                    edge_x.min(prev_rect.min_x)
+                                };
+                                line_best_revealed = Some((
+                                    cluster_end,
+                                    Aabb::new(chosen_x, line_top, chosen_x + 1.5, line_bottom),
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                x += adv;
+                itr.advance();
+            }
+
+            let line_start_cp = line_min_cp
+                .or_else(|| ordered.empty_line_code_point_index().map(|c| c as usize))
+                .or_else(|| {
+                    paragraph
+                        .runs
+                        .get(line.start_run_index as usize)
+                        .and_then(|r| {
+                            r.text_indices
+                                .get(line.start_glyph_index as usize)
+                                .or_else(|| r.text_indices.first())
+                        })
+                        .map(|&c| c as usize)
+                });
+            let line_leading_rect = line_first_leading
+                .map(|(_, rect)| rect)
+                .unwrap_or(line_empty_rect);
+            let is_hard_line_start = cand_total_idx == 0
+                || lidx == 0
+                || line_start_cp
+                    .and_then(|s| s.checked_sub(1))
+                    .and_then(|prev| active_codepoints.get(prev))
+                    .is_some_and(|&cp| {
+                        matches!(cp, 0x0A | 0x0B | 0x0C | 0x0D | 0x85 | 0x2028 | 0x2029)
+                    });
+            let mut out = None;
+            if cand_total_idx == 0
+                || (is_hard_line_start
+                    && line_start_cp.is_some_and(|start_cp| clamped_visible >= start_cp))
+            {
+                out = Some(line_leading_rect);
+            }
+            if let Some((_, rect)) = line_best_revealed {
+                out = Some(rect);
+            }
+            out
+        };
+
+        let caret = target_candidate
+            .and_then(|c| eval_candidate(c, &mut ellipsis_run))
+            .or_else(|| prev_candidate.and_then(|c| eval_candidate(c, &mut ellipsis_run)));
 
         caret.or_else(|| {
             let primary_sid = self.primary_style_for_entry(entry);
