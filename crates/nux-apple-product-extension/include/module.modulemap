@@ -13,4 +13,11 @@ module NuxC {
 module NuxMachineC {
     header "nux_machine.h"
     export *
+    link framework "Foundation"
+    link framework "QuartzCore"
+    link framework "Metal"
+    link framework "CoreGraphics"
+    link framework "ImageIO"
+    link framework "CoreVideo"
+    link framework "Security"
 }

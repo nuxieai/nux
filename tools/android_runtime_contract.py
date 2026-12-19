@@ -217,6 +217,18 @@ def require_semver(value: object, label: str) -> str:
     return value
 
 
+def validate_compiler_free(nm_output: str) -> None:
+    """Fail if any symbol belongs to a compiler crate (primer_compile, etc.)."""
+    names = [line.strip().split()[-1] for line in nm_output.splitlines() if line.strip()]
+    if not names:
+        raise ContractError("compiler-free symbol list is empty")
+    leaked = find_compiler_symbols(names)
+    if leaked:
+        raise ContractError(
+            f"shipping library contains forbidden compiler crate symbols ({len(leaked)}): {leaked[:5]}"
+        )
+
+
 def luau_bytecode_version_bounds(repo_root: pathlib.Path | None = None) -> tuple[int, int]:
     """Read (VERSION_MIN, VERSION_MAX) directly from nux-luau-vm."""
     return _shared_luau_bytecode_version_bounds(
@@ -1847,6 +1859,9 @@ def create_parser() -> argparse.ArgumentParser:
     verify.add_argument("--release-revision")
     verify.add_argument("--expected-source-revision")
     verify.add_argument("--cross-host-report", type=pathlib.Path)
+
+    compiler_free = subparsers.add_parser("compiler-free")
+    compiler_free.add_argument("nm_output", type=pathlib.Path)
     return parser
 
 
@@ -1914,6 +1929,8 @@ def main(arguments: Sequence[str]) -> int:
             ),
         )
         print("NuxAndroid.zip satisfies the immutable ABI-v4 Android contract")
+    elif parsed.command == "compiler-free":
+        validate_compiler_free(parsed.nm_output.read_text(encoding="utf-8"))
     return 0
 
 

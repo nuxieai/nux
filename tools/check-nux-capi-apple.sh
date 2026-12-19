@@ -109,6 +109,7 @@ cp "$repo_dir/crates/nux-capi/include/nux_capi.generated.h" "$headers_dir/"
 cp "$repo_dir/crates/nux-capi/include/nux_capi_apple.h" "$headers_dir/"
 cp "$repo_dir/crates/nux-apple-product-extension/include/nux_product_extension.h" "$headers_dir/"
 cp "$repo_dir/crates/nux-apple-product-extension/include/module.modulemap" "$headers_dir/"
+cp "$repo_dir/crates/nux-machine-capi/include/nux_machine.h" "$headers_dir/"
 
 for target in "${targets[@]}"; do
     case "$target" in

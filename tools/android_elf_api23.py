@@ -26,9 +26,14 @@ ALLOWED_ANDROID_API23_VERNEEDS: dict[str, frozenset[str]] = {
 }
 ANDROID_MACHINE_TO_ABI = {183: "arm64-v8a", 62: "x86_64"}
 DISALLOWED_POST_API23_DYNAMIC_TAGS: dict[int, str] = {
+    17: "DT_REL",
+    18: "DT_RELSZ",
+    19: "DT_RELENT",
     35: "DT_RELRSZ",
     36: "DT_RELR",
     37: "DT_RELRENT",
+    0x6000000F: "DT_ANDROID_REL",
+    0x60000010: "DT_ANDROID_RELSZ",
     0x6FFFE000: "DT_ANDROID_RELR",
     0x6FFFE001: "DT_ANDROID_RELRSZ",
     0x6FFFE003: "DT_ANDROID_RELRENT",
@@ -318,8 +323,14 @@ def _validate_elf_verneed(
             if aux in seen_aux or aux + 16 > len(data):
                 raise ValueError(f"{label}: malformed Elf64_Vernaux chain for {file_name!r}")
             seen_aux.add(aux)
-            _vna_hash, _vna_flags, vna_other, vna_name, vna_next = struct.unpack_from("<IHHII", data, aux)
+            vna_hash, _vna_flags, vna_other, vna_name, vna_next = struct.unpack_from("<IHHII", data, aux)
             ver_name = _read_c_string(dynstr, vna_name, label)
+            expected_hash = _elf_sysv_hash(ver_name)
+            if vna_hash != expected_hash:
+                raise ValueError(
+                    f"{label}: VERNEED hash mismatch for {ver_name!r} from {file_name!r} "
+                    f"(got {vna_hash:#x}, expected {expected_hash:#x})"
+                )
             if ver_name not in allowed_versions:
                 raise ValueError(
                     f"{label}: requires post-API-{ANDROID_API_LEVEL} symbol version {ver_name!r} "
@@ -484,10 +495,12 @@ def _validate_no_native_elf_tls(
 
     if dt_relaent is not None and dt_relaent != 24:
         raise ValueError(f"{label}: invalid DT_RELAENT {dt_relaent} (expected 24 for ELF64)")
-    if dt_relent is not None and dt_relent != 16:
-        raise ValueError(f"{label}: invalid DT_RELENT {dt_relent} (expected 16 for ELF64)")
-    if dt_pltrel is not None and dt_pltrel not in (7, 17):
-        raise ValueError(f"{label}: invalid DT_PLTREL {dt_pltrel} (expected DT_RELA=7 or DT_REL=17)")
+    if dt_rel is not None or dt_relsz is not None or dt_relent is not None:
+        raise ValueError(f"{label}: DT_REL relocations are unsupported by Android API {ANDROID_API_LEVEL} 64-bit linker")
+    if dt_pltrel is not None and dt_pltrel != 7:
+        raise ValueError(
+            f"{label}: invalid DT_PLTREL {dt_pltrel} (Android API {ANDROID_API_LEVEL} 64-bit linker requires DT_RELA=7)"
+        )
 
     disallowed_relocs = NATIVE_ELF_TLS_RELOCATIONS.get(e_machine, {})
     reloc_ranges: list[tuple[int, int, int]] = []
@@ -528,8 +541,12 @@ def _validate_no_native_elf_tls(
             _add_dyn_reloc_range(dt_jmprel, dt_pltrelsz, 24, 24, "DT_JMPREL")
 
     for sec in sections:
-        if sec.sh_type in (4, 9) and (sec.sh_flags & 0x2) != 0 and sec.sh_size > 0:
-            expected_ent = 24 if sec.sh_type == 4 else 16
+        if sec.sh_type == 9 and (sec.sh_flags & 0x2) != 0 and sec.sh_size > 0:
+            raise ValueError(
+                f"{label}: allocated SHT_REL section is unsupported by Android API {ANDROID_API_LEVEL} 64-bit linker"
+            )
+        if sec.sh_type == 4 and (sec.sh_flags & 0x2) != 0 and sec.sh_size > 0:
+            expected_ent = 24
             if sec.sh_entsize != expected_ent or sec.sh_size % expected_ent != 0:
                 raise ValueError(
                     f"{label}: malformed allocated relocation section (entsize={sec.sh_entsize}, "

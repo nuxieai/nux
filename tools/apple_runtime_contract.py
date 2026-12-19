@@ -117,6 +117,8 @@ def _validate_luau_bytecode_version_bounds(
 def validate_compiler_free(nm_output: str) -> None:
     """Fail if any symbol belongs to a compiler crate (primer_compile, etc.)."""
     names = [line.strip().split()[-1] for line in nm_output.splitlines() if line.strip()]
+    if not names:
+        raise ContractError("compiler-free symbol list is empty")
     leaked = find_compiler_symbols(names)
     if leaked:
         raise ContractError(
@@ -977,6 +979,7 @@ def main(arguments: list[str]) -> int:
         "inputs <BUILD_INPUTS.json> <sha256> | "
         "symbol-partitions <nm-output> NAME=<manifest>... | "
         "header-symbols <header> NAME=<manifest>... | "
+        "compiler-free <nm-output> | "
         "slice-provenance <strings> <artifact-set.json> <BUILD_INPUTS.json> <target> | "
         "distribution <artifact-set.json> [--match-checkout] | "
         "simulator-only <artifact-set.json> [--match-checkout] | "

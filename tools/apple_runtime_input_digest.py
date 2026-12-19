@@ -47,6 +47,8 @@ PACKAGING_INPUTS = (
     "crates/nux-machine-capi/exports-v1-machine.txt",
     "crates/nux-machine-capi/include/nux_machine.h",
     "crates/nux-luau-vm/src/bytecode/mod.rs",
+    "tools/android_api23_symbols.json",
+    "tools/android_elf_api23.py",
     "tools/apple_runtime_contract.py",
     "tools/apple_runtime_input_digest.py",
     "tools/build-nux-capi-xcframeworks.sh",
