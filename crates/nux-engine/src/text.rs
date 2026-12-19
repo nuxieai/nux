@@ -309,7 +309,7 @@ fn scalar_limit_to_shaped_glyph_cutoff_parts(
     if visible_chars == 0 || codepoints.is_empty() || glyph_lookup.empty() {
         return 0;
     }
-    let last_scalar = visible_chars.min(codepoints.len()) - 1;
+    let last_scalar = visible_chars.min(codepoints.len()).saturating_sub(1);
     if last_scalar >= glyph_lookup.size() {
         return 0;
     }
@@ -358,6 +358,15 @@ fn glyph_is_revealed(
         return false;
     }
     glyph_cluster_end_index(glyph_lookup, cp_opt).is_some_and(|cluster_end| cluster_end < limit)
+}
+
+#[inline]
+fn line_spacing_align_width(effective_wrap: f32, max_width: f32) -> f32 {
+    if effective_wrap >= 0.0 {
+        effective_wrap
+    } else {
+        max_width
+    }
 }
 
 /// Statistics returned by [`TextTable::rebuild_dirty`].
@@ -1008,7 +1017,9 @@ impl TextTable {
         let cutoff = scalar_limit_to_shaped_glyph_cutoff(entry, visible_chars);
         let mut y = y_offset;
         let mut ellipsis_run = GlyphRun::new(0);
+        let want_ellipsis = entry.overflow == TextOverflow::Ellipsis && wrap_width >= 0.0;
         let mut first_line_start: Option<Aabb> = None;
+        let mut first_logical_leading: Option<(usize, Aabb)> = None;
         let mut best: Option<(usize, Aabb)> = None;
 
         'para_loop: for (pidx, paragraph) in entry.paragraphs.iter().enumerate() {
@@ -1019,13 +1030,20 @@ impl TextTable {
                 if clip_height && lidx > 0 && y + line.bottom > box_height + 0.5 {
                     break 'para_loop;
                 }
+                let next_clips = clip_height
+                    && para_lines
+                        .get(lidx.saturating_add(1))
+                        .is_some_and(|nl| y + nl.bottom > box_height + 0.5);
+                let is_last = next_clips
+                    || (pidx.saturating_add(1) == entry.paragraphs.len()
+                        && lidx.saturating_add(1) == para_lines.len());
                 let ordered = OrderedLine::new(
                     paragraph,
                     line,
                     align_width,
                     entry.align,
-                    false,
-                    false,
+                    want_ellipsis,
+                    is_last,
                     &mut ellipsis_run,
                     y + line.baseline,
                 );
@@ -1035,17 +1053,44 @@ impl TextTable {
                 if first_line_start.is_none() {
                     first_line_start = Some(Aabb::new(x, line_top, x + 1.5, line_bottom));
                 }
-                if cutoff > 0 {
-                    let mut itr = ordered.begin();
-                    let end = ordered.end();
-                    while itr != end {
-                        let run = itr.run();
-                        let gi = itr.glyph_index() as usize;
-                        let adv = run.advances.get(gi).copied().unwrap_or(0.0);
-                        let cp_opt = run.text_indices.get(gi).copied();
-                        if let Some(cluster_end) = glyph_cluster_end_index(&entry.glyph_lookup, cp_opt)
-                            && cluster_end < cutoff
-                        {
+                let mut itr = ordered.begin();
+                let end = ordered.end();
+                while itr != end {
+                    let run = itr.run();
+                    let is_ellipsis = itr.is_ellipsis();
+                    let gi = itr.glyph_index() as usize;
+                    let adv = run.advances.get(gi).copied().unwrap_or(0.0);
+                    let cp_opt = if is_ellipsis {
+                        itr.ellipsis_source_text_index()
+                    } else {
+                        run.text_indices.get(gi).copied()
+                    };
+                    if let Some(cluster_end) = glyph_cluster_end_index(&entry.glyph_lookup, cp_opt) {
+                        let leading_x = if run.dir() == TextDirection::Ltr {
+                            x
+                        } else {
+                            x + adv
+                        };
+                        let leading_rect = Aabb::new(leading_x, line_top, leading_x + 1.5, line_bottom);
+                        match first_logical_leading {
+                            None => first_logical_leading = Some((cluster_end, leading_rect)),
+                            Some((prev_cluster, _)) if cluster_end < prev_cluster => {
+                                first_logical_leading = Some((cluster_end, leading_rect));
+                            }
+                            Some((prev_cluster, prev_rect)) if cluster_end == prev_cluster => {
+                                let chosen_x = if run.dir() == TextDirection::Ltr {
+                                    leading_x.min(prev_rect.min_x)
+                                } else {
+                                    leading_x.max(prev_rect.min_x)
+                                };
+                                first_logical_leading = Some((
+                                    cluster_end,
+                                    Aabb::new(chosen_x, line_top, chosen_x + 1.5, line_bottom),
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                        if cutoff > 0 && cluster_end < cutoff {
                             let edge_x = if run.dir() == TextDirection::Ltr {
                                 x + adv
                             } else {
@@ -1071,20 +1116,23 @@ impl TextTable {
                                 Some(_) => {}
                             }
                         }
-                        x += adv;
-                        itr.advance();
                     }
+                    x += adv;
+                    itr.advance();
                 }
             }
             if let Some(last) = para_lines.last() {
                 y += last.bottom;
             }
-            if pidx + 1 < entry.paragraphs.len() {
+            if pidx.saturating_add(1) < entry.paragraphs.len() {
                 y += entry.paragraph_spacing;
             }
         }
 
-        best.map(|(_, rect)| rect).or(first_line_start).or_else(|| {
+        best.map(|(_, rect)| rect)
+            .or_else(|| first_logical_leading.map(|(_, rect)| rect))
+            .or(first_line_start)
+            .or_else(|| {
             let fallback_h = entry
                 .bounds
                 .height()
@@ -1179,13 +1227,7 @@ impl TextTable {
             max_width = max_width.max(para_max);
             lines.push(para_lines);
         }
-        let align_width = if effective_wrap >= 0.0 {
-            effective_wrap
-        } else if wrap_width >= 0.0 {
-            wrap_width
-        } else {
-            entry.bounds.width().max(max_width)
-        };
+        let align_width = line_spacing_align_width(effective_wrap, max_width);
         let mut y = 0.0f32;
         for (pidx, paragraph) in paragraphs.iter().enumerate() {
             let Some(para_lines) = lines.get_mut(pidx) else {
@@ -1214,7 +1256,7 @@ impl TextTable {
             if let Some(last) = para_lines.last() {
                 y += last.bottom;
             }
-            if pidx + 1 < paragraphs.len() {
+            if pidx.saturating_add(1) < paragraphs.len() {
                 y += entry.paragraph_spacing;
             }
         }
@@ -1252,18 +1294,18 @@ impl TextTable {
                         .render_styles
                         .iter()
                         .any(|rs| rs.style_id == style_id && (rs.opacity_mod - 1.0).abs() < 1e-4);
-                let align_w = if wrap_width >= 0.0 {
-                    wrap_width
+                let effective_wrap = if entry.wrap == TextWrap::NoWrap || entry.css_nowrap {
+                    -1.0
                 } else {
-                    entry.bounds.width()
+                    wrap_width
                 };
                 let valid = has_slot
                     && entry.reveal_before_shaped.as_ref().is_some_and(|cached| {
                         cached.last_wrap_width.to_bits() == wrap_width.to_bits()
                             && cached.style_id == style_id
-                            && (wrap_width >= 0.0
-                                || cached.align_width_bits
-                                    == align_w.max(cached.bounds.width()).to_bits())
+                            && cached.align_width_bits
+                                == line_spacing_align_width(effective_wrap, cached.bounds.width())
+                                    .to_bits()
                     });
                 Some((before.clone(), style_id, !has_slot, valid))
             })
@@ -1908,11 +1950,7 @@ impl TextTable {
             entry.lines.push(para_lines);
         }
 
-        let align_width = if effective_wrap >= 0.0 {
-            effective_wrap
-        } else {
-            max_width
-        };
+        let align_width = line_spacing_align_width(effective_wrap, max_width);
 
         let mut y = 0.0f32;
         for (pidx, paragraph) in entry.paragraphs.iter().enumerate() {
@@ -1942,7 +1980,7 @@ impl TextTable {
             if let Some(last) = para_lines.last() {
                 y += last.bottom;
             }
-            if pidx + 1 < entry.paragraphs.len() {
+            if pidx.saturating_add(1) < entry.paragraphs.len() {
                 y += entry.paragraph_spacing;
             }
         }
@@ -2158,10 +2196,11 @@ impl TextTable {
                     }
                     let next_clips = clip_height
                         && para_lines
-                            .get(lidx + 1)
+                            .get(lidx.saturating_add(1))
                             .is_some_and(|nl| y + nl.bottom > box_height + 0.5);
                     let is_last = next_clips
-                        || (pidx + 1 == active_paragraphs.len() && lidx + 1 == para_lines.len());
+                        || (pidx.saturating_add(1) == active_paragraphs.len()
+                            && lidx.saturating_add(1) == para_lines.len());
                     let ordered = OrderedLine::new(
                         paragraph,
                         line,
@@ -2192,8 +2231,9 @@ impl TextTable {
                                 run.text_indices.get(gi).copied()
                             };
                             if glyph_is_revealed(active_glyph_lookup, cp_opt, reveal_cutoff) {
-                                if run.glyph_render_kind(gi) == GlyphRenderKind::Outline {
-                                    let glyph_id = run.glyphs[gi];
+                                if run.glyph_render_kind(gi) == GlyphRenderKind::Outline
+                                    && let Some(&glyph_id) = run.glyphs.get(gi)
+                                {
                                     let offset = run.offsets.get(gi).copied().unwrap_or_default();
                                     let glyph_path = font.glyph_path(glyph_id);
                                     if !glyph_path.empty() {
@@ -2314,7 +2354,7 @@ impl TextTable {
                 if let Some(last) = para_lines.last() {
                     y += last.bottom;
                 }
-                if pidx + 1 < active_paragraphs.len() {
+                if pidx.saturating_add(1) < active_paragraphs.len() {
                     y += paragraph_spacing;
                 }
             }
@@ -2488,10 +2528,11 @@ impl TextTable {
                 }
                 let next_clips = clip_height
                     && para_lines
-                        .get(lidx + 1)
+                        .get(lidx.saturating_add(1))
                         .is_some_and(|nl| y + nl.bottom > box_height + 0.5);
                 let is_last = next_clips
-                    || (pidx + 1 == active_paragraphs.len() && lidx + 1 == para_lines.len());
+                    || (pidx.saturating_add(1) == active_paragraphs.len()
+                        && lidx.saturating_add(1) == para_lines.len());
                 let ordered = OrderedLine::new(
                     paragraph,
                     line,
@@ -2609,7 +2650,7 @@ impl TextTable {
             if let Some(last) = para_lines.last() {
                 y += last.bottom;
             }
-            if pidx + 1 < active_paragraphs.len() {
+            if pidx.saturating_add(1) < active_paragraphs.len() {
                 y += entry.paragraph_spacing;
             }
         }
@@ -2746,10 +2787,11 @@ impl TextTable {
                 }
                 let next_clips = clip_height
                     && para_lines
-                        .get(lidx + 1)
+                        .get(lidx.saturating_add(1))
                         .is_some_and(|nl| y + nl.bottom > box_height + 0.5);
                 let is_last = next_clips
-                    || (pidx + 1 == active_paragraphs.len() && lidx + 1 == para_lines.len());
+                    || (pidx.saturating_add(1) == active_paragraphs.len()
+                        && lidx.saturating_add(1) == para_lines.len());
                 let ordered = OrderedLine::new(
                     paragraph,
                     line,
@@ -2818,7 +2860,7 @@ impl TextTable {
             if let Some(last) = para_lines.last() {
                 y += last.bottom;
             }
-            if pidx + 1 < active_paragraphs.len() {
+            if pidx.saturating_add(1) < active_paragraphs.len() {
                 y += entry.paragraph_spacing;
             }
         }
@@ -3166,7 +3208,7 @@ impl TextTable {
             if let Some(last) = para_lines.last() {
                 y += last.bottom;
             }
-            if pidx + 1 < entry.paragraphs.len() {
+            if pidx.saturating_add(1) < entry.paragraphs.len() {
                 y += entry.paragraph_spacing;
             }
         }
@@ -3230,7 +3272,7 @@ impl TextTable {
             if let Some(last) = para_lines.last() {
                 y += last.bottom;
             }
-            if pidx + 1 < entry.paragraphs.len() {
+            if pidx.saturating_add(1) < entry.paragraphs.len() {
                 y += entry.paragraph_spacing;
             }
         }

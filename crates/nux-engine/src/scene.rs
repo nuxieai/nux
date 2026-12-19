@@ -25955,6 +25955,12 @@ mod tests {
     ///   (base advance 10px + zero-width combining accent with its own outline)
     /// - `' '` emits a 6px space with empty outline
     /// - every other scalar emits a 1-to-1 glyph (advance 10px, distinct outline per glyph)
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
     fn make_reveal_cluster_test_font() -> nux_kernels::text::text_engine::FontRef {
         use nux_kernels::math::raw_path::RawPath;
         use nux_kernels::math::vec2d::Vec2D;
@@ -26069,12 +26075,14 @@ mod tests {
                     glyphs.push(((cp as u16).max(1), i as u32, adv));
                     i += 1;
                 }
+                let is_rtl = text.first().is_some_and(|&cp| (0x0600..=0x06FF).contains(&cp));
                 let mut gr = GlyphRun::new(glyphs.len());
                 gr.font = first.font.clone();
                 gr.size = first.size;
                 gr.line_height = first.line_height;
                 gr.letter_spacing = first.letter_spacing;
                 gr.style_id = first.style_id;
+                gr.level = u8::from(is_rtl);
                 let mut x = 0.0f32;
                 gr.xpos[0] = 0.0;
                 for (gi, (gid, ti, adv)) in glyphs.into_iter().enumerate() {
@@ -26087,7 +26095,7 @@ mod tests {
                 }
                 vec![Paragraph {
                     runs: vec![gr],
-                    level: 0,
+                    level: u8::from(is_rtl),
                 }]
             }
         }
@@ -26112,6 +26120,12 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
     fn text_reveal_chars_updates_all_three_paths_with_zero_sibling_reflow() {
         use crate::shader::{PROP_SHADER_PAINT_ASSET_ID, TYPE_SHADER_PAINT};
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
@@ -26456,6 +26470,12 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
     fn text_reveal_before_text_swaps_all_three_paths_with_zero_sibling_reflow() {
         use crate::shader::{PROP_SHADER_PAINT_ASSET_ID, TYPE_SHADER_PAINT};
         use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
@@ -26626,6 +26646,12 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
     fn text_reveal_caret_bounds_tracks_alignments_wrapping_ligatures_combining_and_uppercase_eszett()
     {
         use crate::text::{
@@ -26809,5 +26835,212 @@ mod tests {
         assert!(c1.min_x > c0.min_x, "first `S` must advance caret");
         assert!(c2.min_x > c1.min_x, "second `S` must advance caret");
         assert_eq!(c3.min_x, c2.min_x, "must clamp at end of `SS` without overshoot");
+    }
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
+    fn text_reveal_caret_bounds_tracks_ellipsis_and_rtl_leading_edge() {
+        use crate::text::{
+            PROP_TEXT_ALIGN, PROP_TEXT_HEIGHT, PROP_TEXT_OVERFLOW, PROP_TEXT_RUN_STYLE_ID,
+            PROP_TEXT_RUN_TEXT, PROP_TEXT_SIZING, PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_WIDTH,
+            PROP_TEXT_WRAP, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+
+        // 1. Finding 9: 70px no-wrap ellipsized label (`"Wide WWWWWWWW"`, real HbFont)
+        //    must stop the reveal caret at the visible trailing edge of the ellipsized line
+        //    instead of marching past the ellipsis to the full unclipped width.
+        let mut scene_ell = Scene::with_size(70.0, 120.0);
+        let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+        scene_ell.set_default_font(font);
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_TEXT, Some(ROOT), None)
+            .set_unsigned(ObjectRef::Id(1), PROP_TEXT_SIZING, 2) // Fixed
+            .set_number(ObjectRef::Id(1), PROP_TEXT_WIDTH, 70.0)
+            .set_number(ObjectRef::Id(1), PROP_TEXT_HEIGHT, 40.0)
+            .set_unsigned(ObjectRef::Id(1), PROP_TEXT_WRAP, 1) // NoWrap
+            .set_unsigned(ObjectRef::Id(1), PROP_TEXT_OVERFLOW, 3) // Ellipsis
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(3, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(3), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(3), PROP_TEXT_RUN_TEXT, "Wide WWWWWWWW");
+        scene_ell.apply_command_buffer(&b.finish()).expect("apply");
+        scene_ell.advance(0.0);
+
+        let ell_ref = ObjectRef::Id(1);
+        let len = scene_ell.text_reveal_displayed_len(ell_ref).unwrap();
+        assert_eq!(len, "Wide WWWWWWWW".chars().count());
+        let ell_tid = TextId(scene_ell.tree.payload(scene_ell.resolve_ref(ell_ref).unwrap()));
+        let painted_items = scene_ell.texts.collect_glyph_paint_items(ell_tid);
+        let painted_max_x = painted_items
+            .iter()
+            .map(|it| it.meta.glyph_box[0] + it.meta.glyph_box[2])
+            .fold(0.0f32, f32::max);
+        assert!(
+            painted_max_x > 20.0 && painted_max_x <= 70.5,
+            "painted ellipsized line should fit within 70px, got {painted_max_x}"
+        );
+        let ell_carets: Vec<Aabb> = (0..=len)
+            .map(|k| scene_ell.text_reveal_caret_bounds(ell_ref, k).unwrap())
+            .collect();
+        assert!(ell_carets[1].min_x > ell_carets[0].min_x);
+        let end_x = ell_carets[len].min_x;
+        assert!(
+            end_x >= painted_max_x && end_x <= 70.0 && (end_x - painted_max_x) < 3.0,
+            "ellipsized caret end ({end_x}) must land at the pen advance right after painted ellipsis ink ({painted_max_x}) inside 70px (all: {:?})",
+            ell_carets.iter().map(|r| r.min_x).collect::<Vec<_>>()
+        );
+        // Must remain monotonically non-decreasing and clamped once truncated.
+        for k in 1..=len {
+            assert!(
+                ell_carets[k].min_x >= ell_carets[k - 1].min_x - 0.01,
+                "caret went backwards at step {k}: {} < {}",
+                ell_carets[k].min_x,
+                ell_carets[k - 1].min_x
+            );
+            assert!(ell_carets[k].min_x <= 72.0);
+        }
+
+        // 2. Finding 10: RTL text (`"مرحبا"`) must start at the logical leading edge (visual
+        //    RIGHT edge of the run) at visible_chars=0 and advance strictly right-to-left,
+        //    for both right-aligned (200 -> 150) and left-aligned (50 -> 0) boxes.
+        for (align, expect_start, expect_end) in
+            [(1u32, 200.0f32, 150.0f32), (0u32, 50.0f32, 0.0f32)]
+        {
+            let mut scene_rtl = Scene::with_size(200.0, 120.0);
+            scene_rtl.set_default_font(make_reveal_cluster_test_font());
+            let mut brtl = NxcbBuilder::new();
+            brtl.create(1, TYPE_TEXT, Some(ROOT), None)
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_SIZING, 1)
+                .set_number(ObjectRef::Id(1), PROP_TEXT_WIDTH, 200.0)
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_ALIGN, align)
+                .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(3, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+                .set_id(ObjectRef::Id(3), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+                .set_text(
+                    ObjectRef::Id(3),
+                    PROP_TEXT_RUN_TEXT,
+                    "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}",
+                );
+            scene_rtl.apply_command_buffer(&brtl.finish()).expect("apply");
+            scene_rtl.advance(0.0);
+
+            let rtl_ref = ObjectRef::Id(1);
+            let rtl_len = scene_rtl.text_reveal_displayed_len(rtl_ref).unwrap();
+            assert_eq!(rtl_len, 5);
+            let rtl_carets: Vec<Aabb> = (0..=rtl_len + 1)
+                .map(|k| scene_rtl.text_reveal_caret_bounds(rtl_ref, k).unwrap())
+                .collect();
+            assert!(
+                (rtl_carets[0].min_x - expect_start).abs() < 0.5,
+                "RTL align={align} step 0 must start at logical leading (visual right) edge ~{expect_start}, got {:?}",
+                rtl_carets[0]
+            );
+            for k in 1..=rtl_len {
+                assert!(
+                    rtl_carets[k].min_x < rtl_carets[k - 1].min_x,
+                    "RTL align={align} caret must advance strictly right-to-left at step {k}: {:?}",
+                    rtl_carets.iter().map(|r| r.min_x).collect::<Vec<_>>()
+                );
+            }
+            assert!(
+                (rtl_carets[rtl_len].min_x - expect_end).abs() < 0.5,
+                "RTL align={align} final caret must stop at visual left trailing edge ~{expect_end}, got {:?}",
+                rtl_carets[rtl_len]
+            );
+            assert_eq!(rtl_carets[rtl_len + 1].min_x, rtl_carets[rtl_len].min_x);
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
+    fn text_reveal_before_text_nowrap_center_and_right_aligned_does_not_jump() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_ALIGN, PROP_TEXT_DECORATION_LINE, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT,
+            PROP_TEXT_SIZING, PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_WIDTH, PROP_TEXT_WRAP,
+            TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE, TYPE_TEXT_STYLE_DECORATION,
+        };
+
+        // Finding 11: Centered (`align=2`) and right-aligned (`align=1`) no-wrap labels
+        // in a fixed-width box must shape `reveal_before_text` with the exact same alignment
+        // width as authored `layout_lines_for_width`, so setting `before == after` produces
+        // byte-for-byte identical output with zero horizontal jump!
+        for (label, align) in [("center_nowrap", 2u32), ("right_nowrap", 1u32)] {
+            let mut scene = Scene::with_size(260.0, 100.0);
+            scene.set_default_font(make_reveal_cluster_test_font());
+
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_TEXT, Some(ROOT), None)
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_SIZING, 1)
+                .set_number(ObjectRef::Id(1), PROP_TEXT_WIDTH, 200.0)
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_WRAP, 1) // NoWrap
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_ALIGN, align)
+                .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+                .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+                .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+                .create(5, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(2)), None)
+                .set_unsigned(ObjectRef::Id(5), PROP_TEXT_DECORATION_LINE, 1)
+                .create(6, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+                .set_id(ObjectRef::Id(6), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+                .set_text(ObjectRef::Id(6), PROP_TEXT_RUN_TEXT, "Hello");
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+
+            let text_ref = ObjectRef::Id(1);
+            let text_id = TextId(scene.tree.payload(scene.resolve_ref(text_ref).unwrap()));
+            let draw_all = |scene: &mut Scene| {
+                let mut factory = nux_render_api::RecordingFactory::new();
+                let mut renderer = factory.make_renderer();
+                scene.draw(&mut renderer, &mut factory);
+                let rec = factory.canonical_recording().stream().to_owned();
+                scene.texts.prepare_glyph_paint_data(text_id);
+                let glyph_xs: Vec<u32> = scene
+                    .texts
+                    .glyph_paint_items(text_id)
+                    .iter()
+                    .map(|g| g.raw_path.bounds().min_x.to_bits())
+                    .collect();
+                let deco_min_x = scene
+                    .texts
+                    .decoration_paths(text_id)
+                    .first()
+                    .map_or(0, |d| d.raw_path.bounds().min_x.to_bits());
+                (rec, glyph_xs, deco_min_x)
+            };
+
+            let (base_rec, base_glyph_xs, base_deco_x) = draw_all(&mut scene);
+            assert!(scene.set_text_reveal_before_text(text_ref, Some("Hello")));
+            let (before_rec, before_glyph_xs, before_deco_x) = draw_all(&mut scene);
+            assert_eq!(
+                before_rec, base_rec,
+                "{label}: setting reveal_before_text equal to current text jumped horizontally!"
+            );
+            assert_eq!(
+                before_glyph_xs, base_glyph_xs,
+                "{label}: ShaderPaint glyph positions jumped on no-wrap preview!"
+            );
+            assert_eq!(
+                before_deco_x, base_deco_x,
+                "{label}: decoration x position jumped on no-wrap preview!"
+            );
+        }
     }
 }
