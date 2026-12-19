@@ -2,7 +2,7 @@
 //! global ordinals into [`Plan::assets`]) and entry server-answer dependency
 //! classification.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::flow::{ArmRoute, EngineValue, Fill, On, Shows};
 use crate::ids::{
@@ -48,16 +48,28 @@ fn task_own_entry(t: &Tables, task: TaskId, row: &TaskRow) -> Option<EntryId> {
 }
 
 impl Plan {
-    /// Resolves a route name (in `routes` or `stack_routes`) to its [`ComponentId`].
+    /// Resolves a route name (in `routes` or `stack_routes`) to its first
+    /// matching [`ComponentId`].
     pub fn route_component(&self, route: &str) -> Option<ComponentId> {
+        self.route_components(route).into_iter().next()
+    }
+
+    /// Resolves a route name (in `routes` or `stack_routes`) to every matching
+    /// [`ComponentId`] (plans may declare multiple routes sharing the same name).
+    pub fn route_components(&self, route: &str) -> Vec<ComponentId> {
         let t = self.tables();
-        if let Some(row) = t.routes.iter().find(|r| t.string(r.name) == Some(route)) {
-            return Some(row.component);
+        let mut out = Vec::new();
+        for row in &t.routes {
+            if t.string(row.name) == Some(route) && !out.contains(&row.component) {
+                out.push(row.component);
+            }
         }
-        t.stack_routes
-            .iter()
-            .find(|r| t.string(r.name) == Some(route))
-            .map(|r| r.component)
+        for row in &t.stack_routes {
+            if t.string(row.name) == Some(route) && !out.contains(&row.component) {
+                out.push(row.component);
+            }
+        }
+        out
     }
 
     /// Returns the sorted, deduplicated **original global asset ordinals**
@@ -68,25 +80,40 @@ impl Plan {
     /// routes whose [`crate::Presentation::in_scene`] is `true` (`Fade`,
     /// `None`, `Custom`), because those transitions mount rows inside the same
     /// native player.
-    ///
-    /// Conservative & fail-closed:
-    /// - Out-of-range `component` falls back to every asset ordinal.
-    /// - Dynamic `ImageAsset` / `VideoAsset` bindings mark all pictures/videos.
-    /// - Any reachable `Script` marks all shaders and audio clips (since Luau
-    ///   scripts can address shaders/audio dynamically at runtime).
     pub fn scene_screen_assets(&self, component: ComponentId, include_in_scene_routes: bool) -> Vec<usize> {
+        self.scene_screen_assets_for_components(&[component], include_in_scene_routes)
+    }
+
+    /// Union of [`Plan::scene_screen_assets`] across all seed `components`.
+    ///
+    /// Conservative, fail-closed, and strictly linear-time:
+    /// - Empty or out-of-range `components`, or legacy `.riv` plans with no
+    ///   command-built element table, fall back to every asset ordinal.
+    /// - Duplicate asset-name buckets are consumed at most once (`remove`),
+    ///   and each `Face` table is expanded at most once (`visited_faces`).
+    /// - Dynamic `ImageAsset` / `VideoAsset` bindings mark all pictures/videos.
+    /// - Any reachable `Script` marks all shaders and audio clips.
+    pub fn scene_screen_assets_for_components(
+        &self,
+        components: &[ComponentId],
+        include_in_scene_routes: bool,
+    ) -> Vec<usize> {
         let t = self.tables();
         let assets = self.assets();
         if assets.is_empty() {
             return Vec::new();
         }
-        // Fail closed for out-of-range components or legacy `.riv` plans with no
+        // Fail closed for empty/out-of-range seeds or legacy `.riv` plans with no
         // command-built element table.
-        if component.index() >= t.components.len() || t.elements.is_empty() {
+        if components.is_empty()
+            || components.iter().any(|c| c.index() >= t.components.len())
+            || t.elements.is_empty()
+        {
             return (0..assets.len()).collect();
         }
 
-        // Index global asset ordinals by name once: O(A).
+        // Index global asset ordinals by name once; buckets are consumed via `.remove()`
+        // so duplicate asset names are marked in O(A) total even under N repeated refs.
         let mut ordinals_by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(assets.len());
         for (ordinal, asset) in assets.iter().enumerate() {
             ordinals_by_name.entry(asset_name(asset)).or_default().push(ordinal);
@@ -117,7 +144,9 @@ impl Plan {
             }
         };
 
-        enqueue(component, &mut visited, &mut queue);
+        for &comp in components {
+            enqueue(comp, &mut visited, &mut queue);
+        }
         if include_in_scene_routes {
             for route in &t.routes {
                 if route.presentation.in_scene() {
@@ -132,9 +161,9 @@ impl Plan {
         }
 
         let mut needed = vec![false; assets.len()];
-        let mark_by_name = |name: &str, needed: &mut [bool]| {
-            if let Some(ordinals) = ordinals_by_name.get(name) {
-                for &ordinal in ordinals {
+        let mut mark_by_name = |name: &str, needed: &mut [bool]| {
+            if let Some(ordinals) = ordinals_by_name.remove(name) {
+                for ordinal in ordinals {
                     if let Some(flag) = needed.get_mut(ordinal) {
                         *flag = true;
                     }
@@ -142,10 +171,10 @@ impl Plan {
             }
         };
 
-        let record_asset_str = |str_id: StrId,
-                                visited: &mut [bool],
-                                queue: &mut VecDeque<ComponentId>,
-                                needed: &mut [bool]| {
+        let mut record_asset_str = |str_id: StrId,
+                                    visited: &mut [bool],
+                                    queue: &mut VecDeque<ComponentId>,
+                                    needed: &mut [bool]| {
             let Some(name) = t.string(str_id) else {
                 return;
             };
@@ -240,7 +269,8 @@ impl Plan {
             }
         }
 
-        // Single linear pass over binding targets for all reachable components: O(B + BT + ST).
+        // Single linear pass over binding targets for all reachable components; each face
+        // table is expanded at most once across both target tables.
         let mut reachable_binding = vec![false; t.bindings.len()];
         for (comp_idx, &was_visited) in visited.iter().enumerate() {
             if !was_visited {
@@ -260,6 +290,7 @@ impl Plan {
             }
         }
 
+        let mut visited_faces = vec![false; t.faces.len()];
         let mut mark_all_pictures = false;
         let mut mark_all_videos = false;
         for target in &t.binding_targets {
@@ -269,6 +300,7 @@ impl Plan {
             apply_binding_kind(
                 target.kind,
                 t,
+                &mut visited_faces,
                 &mut mark_all_pictures,
                 &mut mark_all_videos,
                 &mut |name| mark_by_name(name, &mut needed),
@@ -281,6 +313,7 @@ impl Plan {
             apply_binding_kind(
                 target.kind,
                 t,
+                &mut visited_faces,
                 &mut mark_all_pictures,
                 &mut mark_all_videos,
                 &mut |name| mark_by_name(name, &mut needed),
@@ -312,34 +345,77 @@ impl Plan {
     }
 
     /// Returns `true` when starting `entry` may depend on server-evaluated
-    /// answers (facts, `assigned()` experiments, server resources, server
-    /// reads automatically asked by `Stepping::look`, server externs, entry
-    /// exit conditions, or entry-eligible tasks that read them).
+    /// answers (fact-triggered entries, facts, `assigned()` experiments,
+    /// eagerly evaluated derives, server resources, server reads automatically
+    /// asked by `Stepping::look`, server externs, client mutation `then`
+    /// continuations, entry exit conditions, or entry-eligible tasks).
     ///
-    /// Conservative, fail-closed, and strictly iterative (bounded O(N) time and
-    /// O(1) call-stack depth regardless of derive/read chain length).
+    /// Conservative, fail-closed, and strictly linear-time / O(1) stack depth:
+    /// every code body, derive, read, action, and route is scanned at most once.
     pub fn entry_requires_server_answers(&self, entry: EntryId) -> bool {
         let t = self.tables();
         let Some(row) = t.entries.get(entry.index()) else {
             return true;
         };
-        if row.starts == Place::Server {
+        if row.starts == Place::Server
+            || matches!(row.on, On::Becomes(_) | On::BecomesNot(_))
+        {
             return true;
         }
 
+        // Precompute which mutations have any server extern sender once: O(S).
+        let mut mutation_has_server_sender = vec![false; t.mutations.len()];
+        for &(ext, mutation) in self.sent_into_pairs() {
+            let is_server = t
+                .externs
+                .get(ext.index())
+                .is_none_or(|ext_row| ext_row.place != Place::Client);
+            if is_server && let Some(slot) = mutation_has_server_sender.get_mut(mutation.index()) {
+                *slot = true;
+            }
+        }
+
         let mut worklist: Vec<Code> = Vec::new();
+        let mut visited_codes: HashSet<(u32, u32)> = HashSet::new();
         let mut visited_derives = vec![false; t.derives.len()];
         let mut visited_reads = vec![false; t.reads.len()];
+        let mut visited_actions = vec![false; t.actions.len()];
         let mut visited_routes = vec![false; t.routes.len()];
         let mut visited_stack_props = false;
 
-        let enqueue_action = |action: ActionId, worklist: &mut Vec<Code>| -> bool {
+        let push_code = |code: Code, worklist: &mut Vec<Code>, visited_codes: &mut HashSet<(u32, u32)>| {
+            if visited_codes.insert((code.start, code.len)) {
+                worklist.push(code);
+            }
+        };
+
+        let enqueue_action = |action: ActionId,
+                              worklist: &mut Vec<Code>,
+                              visited_codes: &mut HashSet<(u32, u32)>,
+                              visited_actions: &mut [bool]|
+         -> bool {
+            let Some(slot) = visited_actions.get_mut(action.index()) else {
+                return false;
+            };
+            if *slot {
+                return true;
+            }
+            *slot = true;
             let Some(action_row) = t.actions.get(action.index()) else {
                 return false;
             };
-            worklist.push(action_row.body);
+            push_code(action_row.body, worklist, visited_codes);
             true
         };
+
+        // `Record::make` and `state::recompute_rows` eagerly evaluate every derive
+        // during startup, even if not referenced by the entry action directly.
+        for (derive_idx, derive_row) in t.derives.iter().enumerate() {
+            if let Some(slot) = visited_derives.get_mut(derive_idx) {
+                *slot = true;
+            }
+            push_code(derive_row.body, &mut worklist, &mut visited_codes);
+        }
 
         // `Stepping::look` evaluates every declared read's `when` and `arguments`
         // during the startup pass and automatically asks any pending server read.
@@ -357,25 +433,25 @@ impl Plan {
             {
                 *slot = true;
                 if let Some(when) = read_row.when {
-                    worklist.push(when);
+                    push_code(when, &mut worklist, &mut visited_codes);
                 }
-                worklist.push(read_row.arguments);
+                push_code(read_row.arguments, &mut worklist, &mut visited_codes);
             }
         }
 
         if let Some(cond) = row.if_ {
-            worklist.push(cond);
+            push_code(cond, &mut worklist, &mut visited_codes);
         }
-        if !enqueue_action(row.action, &mut worklist) {
+        if !enqueue_action(row.action, &mut worklist, &mut visited_codes, &mut visited_actions) {
             return true;
         }
         if let Some(else_action) = row.else_
-            && !enqueue_action(else_action, &mut worklist)
+            && !enqueue_action(else_action, &mut worklist, &mut visited_codes, &mut visited_actions)
         {
             return true;
         }
         for exit in rows_slice(row.exits, &t.exits) {
-            worklist.push(exit.condition);
+            push_code(exit.condition, &mut worklist, &mut visited_codes);
         }
 
         // Tasks settle in the same start step (`nux-machine/src/step.rs`), except
@@ -387,14 +463,14 @@ impl Plan {
             if task_own_entry(t, TaskId(task_u32), task).is_some_and(|owner| owner != entry) {
                 continue;
             }
-            worklist.push(task.when);
+            push_code(task.when, &mut worklist, &mut visited_codes);
             if let Some(key) = task.key {
-                worklist.push(key);
+                push_code(key, &mut worklist, &mut visited_codes);
             }
             if let Schedule::AfterMoment(moment_code) = task.schedule {
-                worklist.push(moment_code);
+                push_code(moment_code, &mut worklist, &mut visited_codes);
             }
-            if !enqueue_action(task.action, &mut worklist) {
+            if !enqueue_action(task.action, &mut worklist, &mut visited_codes, &mut visited_actions) {
                 return true;
             }
         }
@@ -415,7 +491,7 @@ impl Plan {
                             let Some(derive_row) = t.derives.get(derive.index()) else {
                                 return true;
                             };
-                            worklist.push(derive_row.body);
+                            push_code(derive_row.body, &mut worklist, &mut visited_codes);
                         }
                     }
                     Instr::Resource(res) | Instr::ResourceState { resource: res, .. } => {
@@ -440,16 +516,35 @@ impl Plan {
                             *slot = true;
                             if let Some(read_row) = t.read(read) {
                                 if let Some(when) = read_row.when {
-                                    worklist.push(when);
+                                    push_code(when, &mut worklist, &mut visited_codes);
                                 }
-                                worklist.push(read_row.arguments);
+                                push_code(read_row.arguments, &mut worklist, &mut visited_codes);
                             }
                         }
                     }
-                    Instr::Send(ext) | Instr::SendInto { ext, .. } => {
+                    Instr::Send(ext) => match t.externs.get(ext.index()) {
+                        Some(ext_row) if ext_row.place == Place::Client => {}
+                        _ => return true,
+                    },
+                    Instr::SendInto { ext, mutation } => {
                         match t.externs.get(ext.index()) {
                             Some(ext_row) if ext_row.place == Place::Client => {}
                             _ => return true,
+                        }
+                        // Client mutations run their `then` continuation action on reply
+                        // (`Stepping::reply`), which may read server facts before presenting.
+                        let Some(mut_row) = t.mutations.get(mutation.index()) else {
+                            return true;
+                        };
+                        if let Some(then_action) = mut_row.then
+                            && !enqueue_action(
+                                then_action,
+                                &mut worklist,
+                                &mut visited_codes,
+                                &mut visited_actions,
+                            )
+                        {
+                            return true;
                         }
                     }
                     Instr::Mutation(mutation)
@@ -457,13 +552,7 @@ impl Plan {
                     | Instr::MutationFailed(mutation)
                     | Instr::MutationFailure { mutation, .. }
                     | Instr::ClearMutation(mutation) => {
-                        let has_server_sender = t.externs.iter().enumerate().any(|(ext_idx, ext)| {
-                            ext.place == Place::Server
-                                && u32::try_from(ext_idx)
-                                    .ok()
-                                    .is_some_and(|id| self.sends_into(crate::ids::ExternId(id), mutation))
-                        });
-                        if has_server_sender {
+                        if mutation_has_server_sender.get(mutation.index()).copied().unwrap_or(true) {
                             return true;
                         }
                     }
@@ -476,7 +565,7 @@ impl Plan {
                             if let Some(route_row) = t.routes.get(route.index()) {
                                 for prop in rows_slice(route_row.props, &t.route_props) {
                                     if let Fill::Value(prop_code) = prop.fill {
-                                        worklist.push(prop_code);
+                                        push_code(prop_code, &mut worklist, &mut visited_codes);
                                     }
                                 }
                             }
@@ -488,7 +577,7 @@ impl Plan {
                         visited_stack_props = true;
                         for prop in &t.stack_props {
                             if let Fill::Value(prop_code) = prop.fill {
-                                worklist.push(prop_code);
+                                push_code(prop_code, &mut worklist, &mut visited_codes);
                             }
                         }
                     }
@@ -504,6 +593,7 @@ impl Plan {
 fn apply_binding_kind(
     kind: ValueKind,
     t: &Tables,
+    visited_faces: &mut [bool],
     mark_all_pictures: &mut bool,
     mark_all_videos: &mut bool,
     mark_name: &mut impl FnMut(&str),
@@ -511,11 +601,15 @@ fn apply_binding_kind(
     match kind {
         ValueKind::Face(face_idx) => {
             if let Ok(idx) = usize::try_from(face_idx)
-                && let Some(face) = t.faces.get(idx)
+                && let Some(seen) = visited_faces.get_mut(idx)
+                && !*seen
             {
-                for slot in rows_slice(face.slots, &t.face_slots) {
-                    if let Some(name) = t.string(slot.asset) {
-                        mark_name(name);
+                *seen = true;
+                if let Some(face) = t.faces.get(idx) {
+                    for slot in rows_slice(face.slots, &t.face_slots) {
+                        if let Some(name) = t.string(slot.asset) {
+                            mark_name(name);
+                        }
                     }
                 }
             }

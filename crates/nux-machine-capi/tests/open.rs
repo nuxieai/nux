@@ -1843,4 +1843,89 @@ component Home
     }
     assert!(found_go, "expected `go` start entry");
     free(opened_isolated.session);
+
+    // 4. An eagerly evaluated root derive reading a server fact (`count(...)`) must return true
+    //    even if the entry action never directly references that derive.
+    let eager_derive_pr = "\
+use count from \"nuxie/person\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  resource seen = count(\"go\")
+  derive many = seen > 2
+  on go
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    let built_derive = built(eager_derive_pr, "eager-derive");
+    let opened_derive = open(&built_derive.plan);
+    assert_eq!(opened_derive.status, NUX_MACHINE_OK, "{}", opened_derive.text);
+    let mut requires_derive = false;
+    unsafe {
+        assert_eq!(
+            nux_machine_start_entry_requires_server_answers(opened_derive.session, 0, &mut requires_derive),
+            NUX_MACHINE_OK
+        );
+    }
+    assert!(requires_derive, "eagerly evaluated derive over server fact must require server answers");
+    free(opened_derive.session);
+
+    // 5. A client mutation whose `then` continuation reads a server fact must return true.
+    let mutation_then_pr = "\
+use count from \"nuxie/person\"
+
+shape Reply
+  ok: boolean
+
+send client local_check(): Reply
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component Root
+  resource seen = count(\"go\")
+  mutation checked: Reply  then after_check
+  on go
+    begin
+  action begin
+    send checked = local_check()
+  action after_check
+    if seen > 0
+      nav = push(nav, path(\"home\"))
+    else
+      exit
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    let built_mut = built(mutation_then_pr, "mutation-then");
+    let opened_mut = open(&built_mut.plan);
+    assert_eq!(opened_mut.status, NUX_MACHINE_OK, "{}", opened_mut.text);
+    let mut requires_mut = false;
+    unsafe {
+        assert_eq!(
+            nux_machine_start_entry_requires_server_answers(opened_mut.session, 0, &mut requires_mut),
+            NUX_MACHINE_OK
+        );
+    }
+    assert!(requires_mut, "client mutation whose `then` continuation reads a server fact must require server answers");
+    free(opened_mut.session);
 }

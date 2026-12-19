@@ -295,6 +295,8 @@ pub enum Refused {
     /// cannot know its starting world (`Known::start`). The loader refuses
     /// such a plan, so a plan it admitted never meets this.
     NoStartingWorld,
+    /// An app-profile [`OpenedPlan::open_app`] handle cannot open a cloud-synced session.
+    AppProfileRequiresStandalone,
 }
 
 impl core::fmt::Display for Refused {
@@ -303,6 +305,7 @@ impl core::fmt::Display for Refused {
             Refused::Plan(error) => write!(f, "the plan's bytes were refused: {error}"),
             Refused::Load(error) => write!(f, "the plan was not loaded: {error}"),
             Refused::NoStartingWorld => write!(f, "the plan holds no starting value for one of its facts"),
+            Refused::AppProfileRequiresStandalone => write!(f, "app-profile plans require standalone mode"),
         }
     }
 }
@@ -381,26 +384,28 @@ pub enum SlotValue<'a> {
 #[derive(Clone, Debug)]
 pub struct OpenedPlan {
     plan: std::sync::Arc<Plan>,
+    app_profile: bool,
 }
 
 impl OpenedPlan {
     /// Decode and validate a client Experience plan once.
     pub fn open(plan: &[u8]) -> Result<Self, Refused> {
-        Self::open_with_limits(plan, PlanLimits::experience())
+        Self::open_with_limits(plan, PlanLimits::experience(), false)
     }
 
     /// Decode and validate an app-profile plan once using [`PlanLimits::app`].
     pub fn open_app(plan: &[u8]) -> Result<Self, Refused> {
-        Self::open_with_limits(plan, PlanLimits::app())
+        Self::open_with_limits(plan, PlanLimits::app(), true)
     }
 
-    fn open_with_limits(plan: &[u8], limits: PlanLimits) -> Result<Self, Refused> {
+    fn open_with_limits(plan: &[u8], limits: PlanLimits, app_profile: bool) -> Result<Self, Refused> {
         let tables = decode_plan(plan).map_err(Refused::Plan)?;
         let provides = Provides::nothing()
             .performing(tables.externs.iter().map(|row| (tables.string(row.name).unwrap_or_default().to_owned(), row.place)));
         let plan = load_plan_with_limits(tables, &provides, limits).map_err(Refused::Load)?;
         Ok(Self {
             plan: std::sync::Arc::new(plan),
+            app_profile,
         })
     }
 
@@ -1733,6 +1738,9 @@ impl Session {
 
     /// Open a cloud-synced session reusing an already-decoded [`OpenedPlan`].
     pub fn open_plan(plan: &OpenedPlan) -> Result<(Session, u64), Refused> {
+        if plan.app_profile {
+            return Err(Refused::AppProfileRequiresStandalone);
+        }
         Self::from_arc_plan(std::sync::Arc::clone(&plan.plan), false)
     }
 
@@ -1744,9 +1752,15 @@ impl Session {
     /// Returns the original global asset ordinals (`0..self.assets().len()`)
     /// required by `route` (including routes reachable via `Presentation::in_scene()`
     /// transitions), or `None` when `route` is not declared by this plan.
+    ///
+    /// When a plan declares multiple routes sharing the same name, unions the
+    /// asset dependencies of every matching route component conservatively.
     pub fn scene_screen_assets(&self, route: &str) -> Option<Vec<usize>> {
-        let component = self.plan.route_component(route)?;
-        Some(self.plan.scene_screen_assets(component, true))
+        let components = self.plan.route_components(route);
+        if components.is_empty() {
+            return None;
+        }
+        Some(self.plan.scene_screen_assets_for_components(&components, true))
     }
 
     /// Returns whether the `start_index`-th event start entry may depend on
@@ -1990,7 +2004,7 @@ impl Session {
     }
 
     fn open_with_mode(plan: &[u8], standalone: bool, limits: PlanLimits) -> Result<(Session, u64), Refused> {
-        let opened = OpenedPlan::open_with_limits(plan, limits)?;
+        let opened = OpenedPlan::open_with_limits(plan, limits, standalone)?;
         Self::from_arc_plan(opened.plan, standalone)
     }
 

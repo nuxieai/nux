@@ -358,6 +358,10 @@ impl Plan {
         self.marks.sent_into.binary_search(&(ext, mutation)).is_ok()
     }
 
+    pub(crate) fn sent_into_pairs(&self) -> &[(ExternId, MutationId)] {
+        &self.marks.sent_into
+    }
+
     pub fn name(&self) -> PlanName {
         self.name
     }
