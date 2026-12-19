@@ -27323,4 +27323,196 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
+    fn text_reveal_keeps_width_ellipsis_on_earlier_visible_lines() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_HEIGHT, PROP_TEXT_OVERFLOW, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT,
+            PROP_TEXT_SIZING, PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_WIDTH, PROP_TEXT_WRAP,
+            TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+
+        // Round-3 Finding 6: A 70px fixed-width `NoWrap`/`Ellipsis` box tall enough for 2 lines
+        // containing `"Wide WWWWWWWW\nb"` must STILL truncate line 0 horizontally to <= 70px
+        // (both with reveal inactive AND while reveal is active!), while rendering line 1 `"b"`.
+        let hb_font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+
+        let mut scene = Scene::with_size(70.0, 80.0);
+        scene.set_default_font(hb_font);
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_TEXT, Some(ROOT), None)
+            .set_unsigned(ObjectRef::Id(1), PROP_TEXT_SIZING, 2) // Fixed
+            .set_number(ObjectRef::Id(1), PROP_TEXT_WIDTH, 70.0)
+            .set_number(ObjectRef::Id(1), PROP_TEXT_HEIGHT, 80.0)
+            .set_unsigned(ObjectRef::Id(1), PROP_TEXT_WRAP, 1) // NoWrap
+            .set_unsigned(ObjectRef::Id(1), PROP_TEXT_OVERFLOW, 3) // Ellipsis
+            .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+            .create(5, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+            .set_id(ObjectRef::Id(5), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+            .set_text(ObjectRef::Id(5), PROP_TEXT_RUN_TEXT, "Wide WWWWWWWW\nb");
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let text_ref = ObjectRef::Id(1);
+        let text_id = TextId(scene.tree.payload(scene.resolve_ref(text_ref).unwrap()));
+        scene.texts.set_solved_size(text_id, 70.0, 80.0);
+
+        for reveal_limit in [None, Some(13usize), Some(15usize)] {
+            let _ = scene.set_text_reveal_chars(text_ref, reveal_limit);
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            scene.draw(&mut renderer, &mut factory);
+
+            let render_max_x = scene
+                .texts
+                .text(text_id)
+                .unwrap()
+                .render_styles
+                .iter()
+                .filter(|rs| rs.has_glyphs)
+                .map(|rs| rs.raw.bounds().max_x)
+                .fold(0.0f32, f32::max);
+            assert!(
+                render_max_x > 20.0 && render_max_x <= 70.5,
+                "reveal={reveal_limit:?}: earlier visible line 0 overflowed 70px width ellipsis (max_x={render_max_x})"
+            );
+
+            scene.texts.prepare_glyph_paint_data(text_id);
+            let items = scene.texts.glyph_paint_items(text_id);
+            let line0_max_x = items
+                .iter()
+                .filter(|it| it.meta.line_index == 0)
+                .map(|it| it.meta.glyph_box[0] + it.meta.glyph_box[2])
+                .fold(0.0f32, f32::max);
+            assert!(
+                line0_max_x > 20.0 && line0_max_x <= 70.5,
+                "reveal={reveal_limit:?}: ShaderPaint line 0 overflowed 70px (max_x={line0_max_x})"
+            );
+            let line1_count = items.iter().filter(|it| it.meta.line_index == 1).count();
+            if reveal_limit != Some(13) {
+                assert_eq!(line1_count, 1, "reveal={reveal_limit:?}: line 1 `b` must paint without ellipsis");
+            }
+        }
+        // Caret on line 0 (`k = 13`) must stop inside 70px (not ~191px)!
+        let _ = scene.set_text_reveal_chars(text_ref, None);
+        let line0_caret = scene.text_reveal_caret_bounds(text_ref, 13).unwrap();
+        assert!(
+            line0_caret.min_x <= 70.5,
+            "caret on earlier ellipsized line 0 overshot 70px: {line0_caret:?}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
+    fn text_reveal_before_text_aligns_nowrap_ellipsis_preview_inside_reserved_box() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_ALIGN, PROP_TEXT_HEIGHT, PROP_TEXT_OVERFLOW, PROP_TEXT_RUN_STYLE_ID,
+            PROP_TEXT_RUN_TEXT, PROP_TEXT_SIZING, PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_WIDTH,
+            PROP_TEXT_WRAP, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+
+        // Round-3 Finding 7: A 70px right-aligned (or centered) `NoWrap` + `Ellipsis` box
+        // containing `"Hi"` with `set_text_reveal_before_text(Some("Wide WWWWWWWW"))` must
+        // align the ellipsized preview against the 70px reserved box (keeping painted glyphs
+        // and reveal carets strictly inside `[0, 70]`, never shifted out to `x ≈ 126..191`!).
+        let hb_font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+
+        for (label, align) in [("right_ellipsis_nowrap", 1u32), ("center_ellipsis_nowrap", 2u32)] {
+            let mut scene = Scene::with_size(70.0, 60.0);
+            scene.set_default_font(hb_font.clone());
+
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_TEXT, Some(ROOT), None)
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_SIZING, 2) // Fixed
+                .set_number(ObjectRef::Id(1), PROP_TEXT_WIDTH, 70.0)
+                .set_number(ObjectRef::Id(1), PROP_TEXT_HEIGHT, 60.0)
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_WRAP, 1) // NoWrap
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_OVERFLOW, 3) // Ellipsis
+                .set_unsigned(ObjectRef::Id(1), PROP_TEXT_ALIGN, align)
+                .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+                .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+                .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+                .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+                .create(5, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+                .set_id(ObjectRef::Id(5), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+                .set_text(ObjectRef::Id(5), PROP_TEXT_RUN_TEXT, "Hi");
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+
+            let text_ref = ObjectRef::Id(1);
+            let text_id = TextId(scene.tree.payload(scene.resolve_ref(text_ref).unwrap()));
+            scene.texts.set_solved_size(text_id, 70.0, 60.0);
+            assert!(scene.set_text_reveal_before_text(text_ref, Some("Wide WWWWWWWW")));
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            scene.draw(&mut renderer, &mut factory);
+
+            let outline_bounds = scene
+                .texts
+                .text(text_id)
+                .unwrap()
+                .render_styles
+                .iter()
+                .find(|rs| rs.has_glyphs)
+                .expect("preview outline glyphs")
+                .raw
+                .bounds();
+            assert!(
+                outline_bounds.min_x >= -0.5 && outline_bounds.max_x <= 70.5,
+                "{label}: preview outline escaped [0, 70]: {outline_bounds:?}"
+            );
+
+            scene.texts.prepare_glyph_paint_data(text_id);
+            let items = scene.texts.glyph_paint_items(text_id);
+            assert!(!items.is_empty());
+            let min_x = items
+                .iter()
+                .map(|it| it.meta.glyph_box[0])
+                .fold(f32::INFINITY, f32::min);
+            let max_x = items
+                .iter()
+                .map(|it| it.meta.glyph_box[0] + it.meta.glyph_box[2])
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                min_x >= -0.5 && max_x <= 70.5,
+                "{label}: preview glyph paint items escaped [0, 70]: [{min_x}, {max_x}]"
+            );
+
+            let len = scene.text_reveal_displayed_len(text_ref).unwrap();
+            assert_eq!(len, "Wide WWWWWWWW".chars().count());
+            for k in 0..=len {
+                let caret = scene.text_reveal_caret_bounds(text_ref, k).unwrap();
+                assert!(
+                    caret.min_x >= -0.5 && caret.min_x <= 70.5,
+                    "{label}: preview caret at k={k} escaped [0, 70]: {caret:?}"
+                );
+            }
+        }
+    }
 }

@@ -9095,6 +9095,85 @@ pub fn region_target_arm(
     }
 }
 
+/// Evaluate a `RegionKind::For` region's list expression on `component` given
+/// migrated `slots` and `props` in `environment` at `place`, returning
+/// `(key, RowItem { item, index })` pairs sorted by key for O(log N) lookup
+/// via [`find_for_row`].
+///
+/// Returns `None` for non-`For` regions or if evaluation fails / produces
+/// non-exact or duplicate keys.
+pub fn for_region_rows(
+    plan: &Plan,
+    component: ComponentId,
+    slots: &[Value],
+    props: &[Value],
+    region_k: usize,
+    environment: &Environment,
+    place: Place,
+) -> Option<Vec<(Value, RowItem)>> {
+    let t = plan.tables();
+    let region = t.regions_of(component)?.get(region_k)?;
+    if region.kind != RegionKind::For {
+        return None;
+    }
+    let subject_code = region.subject?;
+    let key_code = region.key?;
+    let item_ty = region.item?;
+    let mut budget = Budget::with(MAX_VIEW_STEPS);
+    let reads = Reads {
+        own: slots,
+        props,
+        environment: Some((environment, &place)),
+        ..Reads::NOTHING
+    };
+    let mut out_value = evaluate(t, subject_code, &reads, None, &mut budget).ok()?.value;
+    let Value::List(items) = &mut out_value else {
+        return None;
+    };
+    if items.len() > MAX_ROWS as usize {
+        return None;
+    }
+    let items = core::mem::take(items);
+    let mut rows: Vec<(Value, RowItem)> = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let index = u32::try_from(idx).ok()?;
+        let measure = item.measure()?;
+        if !t.fits(&item, item_ty) {
+            return None;
+        }
+        let params = core::slice::from_ref(&item);
+        let measures = [measure];
+        let key_reads = Reads {
+            params,
+            param_measures: &measures,
+            ..Reads::NOTHING
+        };
+        let key_out = evaluate(t, key_code, &key_reads, None, &mut budget).ok()?;
+        if !exact(&key_out.value) {
+            return None;
+        }
+        rows.push((key_out.value, RowItem { item, index }));
+    }
+    rows.sort_by(|(a, _), (b, _)| key_order(a, b));
+    for pair in rows.windows(2) {
+        if let [(a, _), (b, _)] = pair
+            && key_order(a, b) == Ordering::Equal
+        {
+            return None;
+        }
+    }
+    Some(rows)
+}
+
+/// Binary-search a key-sorted slice produced by [`for_region_rows`] for `key`.
+pub fn find_for_row<'a>(sorted_rows: &'a [(Value, RowItem)], key: &Value) -> Option<&'a RowItem> {
+    sorted_rows
+        .binary_search_by(|(candidate, _)| key_order(candidate, key))
+        .ok()
+        .and_then(|pos| sorted_rows.get(pos))
+        .map(|(_, row)| row)
+}
+
 /// Settle and reactively follow a migrated [`ComponentView`] tree for any
 /// `component` over an unstarted record ([`Record::new`]) in `environment` at
 /// `place`, applying `props` via [`Filled::Given`] and allocating fresh command
