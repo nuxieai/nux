@@ -2225,6 +2225,9 @@ typedef struct NuxMachineIsland {
   uint64_t field_created_id;
   uint64_t placeholder_created_id;
   uint8_t control_kind;
+  bool autofocus;
+  uint8_t autocomplete;
+  uint8_t return_key;
 } NuxMachineIsland;
 
 // One engine-drawn `input` (`appearance="custom"`), excluded from `islands`.
@@ -2238,6 +2241,9 @@ typedef struct NuxMachineDrawnField {
   uint32_t kind;
   uint64_t field_created_id;
   uint64_t placeholder_created_id;
+  bool autofocus;
+  uint8_t autocomplete;
+  uint8_t return_key;
 } NuxMachineDrawnField;
 
 // Live evaluated state of the platform island at `index`

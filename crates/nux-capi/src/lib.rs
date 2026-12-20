@@ -5277,6 +5277,37 @@ pub unsafe extern "C" fn nux_player_set_drag_start_distance(
     })
 }
 
+/// Update the live soft keyboard inset height (in artboard points) for automatic
+/// `<scroll>` bottom inset & focused-input scroll-into-view. Pass
+/// `focused_created_id = 0` when using engine focus, or a non-zero command-created
+/// `<input>` box id when a native platform island holds focus.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_set_keyboard_inset_height(
+    player: *mut NuxPlayer,
+    height_points: f32,
+    focused_created_id: u64,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _call = enter_status_handle!(player, HandleKind::Player);
+        let player = unsafe { &*player };
+        if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            if !height_points.is_finite() || height_points < 0.0 {
+                return NuxStatus::InvalidArgument;
+            }
+            let Ok(mut engine) = engine_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let focused_target =
+                (focused_created_id != 0).then_some(nux::engine::ObjectRef::Id(focused_created_id));
+            engine
+                .player
+                .set_keyboard_inset_height_for(height_points, focused_target);
+            return NuxStatus::Ok;
+        }
+        NuxStatus::RuntimeError
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_player_step_result_pointer(
     result: *const NuxPlayerStepResult,

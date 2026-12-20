@@ -736,9 +736,9 @@ const INPUT_KINDS: [&str; 7] = {
 /// `type=` on an `input`: the keyboard it asks for.
 pub(crate) const TYPE_WORDS: Worded = Worded { name: TYPE, words: &INPUT_KINDS };
 
-/// The words an `input`'s `autocomplete=` takes, in [`primer_plan::field::InputAutocomplete`] order.
+/// The words an `input`'s `autocomplete=` takes, in [`primer_plan::field::InputAutocomplete::AUTHORED`] order.
 const INPUT_AUTOCOMPLETES: [&str; 11] = {
-    let all = primer_plan::field::InputAutocomplete::ALL;
+    let all = primer_plan::field::InputAutocomplete::AUTHORED;
     [
         all[0].as_str(),
         all[1].as_str(),

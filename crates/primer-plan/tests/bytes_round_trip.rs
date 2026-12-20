@@ -1136,8 +1136,11 @@ fn stage_a_dual_read_and_fail_closed_v33_encoding() {
         encode_for_version(&t_act, 33),
         Err(BytesError::RequiresNewerVersion { required: 34, target: 33 })
     );
-    let b34 = encode_plan(&t_act).expect("v34 encode");
-    assert_eq!(decode_plan(&b34), Ok(t_act));
+    let b34 = encode_for_version(&t_act, 34).expect("v34 encode");
+    assert_eq!(u16::from_le_bytes([b34[4], b34[5]]), 34);
+    assert_eq!(decode_plan(&b34), Ok(t_act.clone()));
+    let b35 = encode_plan(&t_act).expect("v35 encode");
+    assert_eq!(decode_plan(&b35), Ok(t_act));
 
     // 3. KeyFrameHaptic (60010) motion part fails closed on v33, round-trips on v34.
     let mut b_kf = Builder::new("app", "haptic_kf", 1);
@@ -1221,7 +1224,7 @@ fn stage_a_dual_read_and_fail_closed_v33_encoding() {
     let mut b_v35 = Builder::new("app", "v35_input", 1);
     let c = b_v35.component("C");
     let obj = b_v35.object(c, "code");
-    b_v35.island_input(c, obj, IslandRow::APPEARANCE_PLATFORM, 4, 6, true, 1, 1);
+    b_v35.island_input(c, obj, IslandRow::APPEARANCE_PLATFORM, 4, 6, true, 2, 1);
     let t_v35 = b_v35.finish();
     assert!(t_v35.uses_v35_input_or_keyboard_env());
     assert_eq!(
@@ -1229,4 +1232,24 @@ fn stage_a_dual_read_and_fail_closed_v33_encoding() {
         Err(BytesError::RequiresNewerVersion { required: 35, target: 34 })
     );
     assert_eq!(decode_plan(&encode_plan(&t_v35).unwrap()), Ok(t_v35));
+
+    // v34 header must reject v35 env fields on decode.
+    let mut b_env = Builder::new("app", "v35_env", 1);
+    let c_env = b_env.component("C");
+    let obj_env = b_env.object(c_env, "box");
+    b_env.bind(c_env, obj_env, "padding-bottom", |e| {
+        e.env(primer_plan::EnvField::BottomInset);
+    });
+    let t_env = b_env.finish();
+    assert!(t_env.uses_v35_input_or_keyboard_env());
+    assert_eq!(
+        encode_for_version(&t_env, 34),
+        Err(BytesError::RequiresNewerVersion { required: 35, target: 34 })
+    );
+    let mut forged_v34 = encode_plan(&t_env).expect("v35 encode");
+    forged_v34[4..6].copy_from_slice(&34u16.to_le_bytes());
+    assert_eq!(
+        decode_plan(&forged_v34),
+        Err(BytesError::UnknownTag { table: primer_plan::bytes::TagTable::EnvField, found: 35 })
+    );
 }

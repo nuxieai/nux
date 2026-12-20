@@ -1730,7 +1730,7 @@ fn emit_input_control(
         props.push("autofocus: true".to_owned());
     }
     if let Some(ac) = primer_plan::field::InputAutocomplete::from_number(island.autocomplete)
-        && ac != primer_plan::field::InputAutocomplete::Off
+        && ac != primer_plan::field::InputAutocomplete::Unspecified
     {
         props.push(format!("autocomplete: {}", js_string(ac.as_str())));
     }
@@ -2975,6 +2975,22 @@ fn collect_dynamic_style_entries_filtered(
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
                     "height: () => (typeof ({expr}) === \"number\" ? ({expr}) + \"px\" : String({expr}))"
+                ));
+            }
+            "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+                if !app_only =>
+            {
+                let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
+                style_entries.push(format!(
+                    "{}: () => (typeof ({expr}) === \"number\" ? ({expr}) + \"px\" : String({expr}))",
+                    js_string(key)
                 ));
             }
             "box-shadow" if app_profile && (!app_only || shadow_inset) => {

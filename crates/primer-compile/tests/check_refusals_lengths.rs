@@ -564,14 +564,28 @@ fn a_percent_inside_calc_is_refused_by_name() {
     refused(&looked("padding", "\"calc(env(safe-area-inset-top) + 10%) 24\"", false), "calc.percent", "10%");
 }
 
-/// `env()` takes one of the four insets, written bare; anything else is
-/// refused where the `env()` is written, with the four as its fix.
+/// `env()` takes one of the safe-area or keyboard insets (or width/height), written bare;
+/// anything else is refused where the `env()` is written.
 #[test]
 fn env_takes_one_of_the_four_insets() {
-    for value in ["\"env(safe-area-top)\"", "\"env(safe-area-inset-top, 8)\"", "\"env()\"", "env(\"safe-area-inset-top\")", "\"calc(env(keyboard-inset-height) + 8)\""] {
-        let needle = if value.starts_with("\"calc") { "env(keyboard" } else { "env(" };
+    for value in ["\"env(safe-area-top)\"", "\"env(safe-area-inset-top, 8)\"", "\"env()\"", "env(\"safe-area-inset-top\")", "\"calc(env(not-an-inset) + 8)\""] {
+        let needle = if value.starts_with("\"calc") { "env(not-an-inset)" } else { "env(" };
         for in_style in [false, true] {
             refused(&looked("padding-top", value, in_style), "env.name", needle);
+        }
+    }
+    // Keyboard insets check clean in both inline attributes and styles.
+    for value in [
+        "\"env(keyboard-inset-height)\"",
+        "\"calc(env(keyboard-inset-height) + 8)\"",
+        "\"env(bottom-inset)\"",
+        "\"calc(env(bottom-inset) + 16)\"",
+    ] {
+        for in_style in [false, true] {
+            assert!(
+                look_outcome("padding-bottom", value, in_style).is_ok(),
+                "expected {value} (in_style={in_style}) to check clean"
+            );
         }
     }
     // Whether the host places the platform's controls is the
