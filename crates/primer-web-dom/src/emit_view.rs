@@ -2988,7 +2988,7 @@ fn collect_dynamic_style_entries_filtered(
             {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
-                    "{}: () => (typeof ({expr}) === \"number\" ? ({expr}) + \"px\" : String({expr}))",
+                    "{}: () => {{ const _v = ({expr}); if (typeof _v === \"number\") return _v + \"px\"; const _s = String(_v); return /^-?\\d+(?:\\.\\d+)?$/.test(_s) ? _s + \"px\" : _s; }}",
                     js_string(key)
                 ));
             }
