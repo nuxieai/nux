@@ -159,12 +159,12 @@ mod id_twice;
 mod id_unknown;
 mod image_children;
 mod image_source;
+mod input_autocomplete;
+mod input_autofocus;
 mod input_change;
 mod input_decoration;
 mod input_holds;
 mod input_in_button;
-mod input_autocomplete;
-mod input_autofocus;
 mod input_look;
 mod input_return_key;
 mod input_text_overflow;
@@ -692,12 +692,12 @@ pub mod public {
     pub use super::id_unknown::ID_UNKNOWN;
     pub use super::image_children::IMAGE_CHILDREN;
     pub use super::image_source::IMAGE_SOURCE;
+    pub use super::input_autocomplete::INPUT_AUTOCOMPLETE;
+    pub use super::input_autofocus::INPUT_AUTOFOCUS;
     pub use super::input_change::INPUT_CHANGE;
     pub use super::input_decoration::INPUT_DECORATION;
     pub use super::input_holds::INPUT_HOLDS;
     pub use super::input_in_button::INPUT_IN_BUTTON;
-    pub use super::input_autocomplete::INPUT_AUTOCOMPLETE;
-    pub use super::input_autofocus::INPUT_AUTOFOCUS;
     pub use super::input_look::INPUT_LOOK;
     pub use super::input_return_key::INPUT_RETURN_KEY;
     pub use super::input_text_overflow::INPUT_TEXT_OVERFLOW;
@@ -1226,12 +1226,12 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(id_unknown::ORDER), id_unknown::ID_UNKNOWN),
     (Some(image_children::ORDER), image_children::IMAGE_CHILDREN),
     (Some(image_source::ORDER), image_source::IMAGE_SOURCE),
+    (Some(input_autocomplete::ORDER), input_autocomplete::INPUT_AUTOCOMPLETE),
+    (Some(input_autofocus::ORDER), input_autofocus::INPUT_AUTOFOCUS),
     (Some(input_change::ORDER), input_change::INPUT_CHANGE),
     (Some(input_decoration::ORDER), input_decoration::INPUT_DECORATION),
     (Some(input_holds::ORDER), input_holds::INPUT_HOLDS),
     (Some(input_in_button::ORDER), input_in_button::INPUT_IN_BUTTON),
-    (Some(input_autocomplete::ORDER), input_autocomplete::INPUT_AUTOCOMPLETE),
-    (Some(input_autofocus::ORDER), input_autofocus::INPUT_AUTOFOCUS),
     (Some(input_look::ORDER), input_look::INPUT_LOOK),
     (Some(input_return_key::ORDER), input_return_key::INPUT_RETURN_KEY),
     (Some(input_text_overflow::ORDER), input_text_overflow::INPUT_TEXT_OVERFLOW),
@@ -1845,12 +1845,12 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/id_unknown.rs", id_unknown::ID_UNKNOWN),
     ("src/refusals/kinds/image_children.rs", image_children::IMAGE_CHILDREN),
     ("src/refusals/kinds/image_source.rs", image_source::IMAGE_SOURCE),
+    ("src/refusals/kinds/input_autocomplete.rs", input_autocomplete::INPUT_AUTOCOMPLETE),
+    ("src/refusals/kinds/input_autofocus.rs", input_autofocus::INPUT_AUTOFOCUS),
     ("src/refusals/kinds/input_change.rs", input_change::INPUT_CHANGE),
     ("src/refusals/kinds/input_decoration.rs", input_decoration::INPUT_DECORATION),
     ("src/refusals/kinds/input_holds.rs", input_holds::INPUT_HOLDS),
     ("src/refusals/kinds/input_in_button.rs", input_in_button::INPUT_IN_BUTTON),
-    ("src/refusals/kinds/input_autocomplete.rs", input_autocomplete::INPUT_AUTOCOMPLETE),
-    ("src/refusals/kinds/input_autofocus.rs", input_autofocus::INPUT_AUTOFOCUS),
     ("src/refusals/kinds/input_look.rs", input_look::INPUT_LOOK),
     ("src/refusals/kinds/input_return_key.rs", input_return_key::INPUT_RETURN_KEY),
     ("src/refusals/kinds/input_text_overflow.rs", input_text_overflow::INPUT_TEXT_OVERFLOW),
@@ -2815,12 +2815,12 @@ const _: () = {
     let _: &[&str] = id_unknown::WRITTEN;
     let _: u32 = image_children::ORDER;
     let _: u32 = image_source::ORDER;
+    let _: u32 = input_autocomplete::ORDER;
+    let _: u32 = input_autofocus::ORDER;
     let _: u32 = input_change::ORDER;
     let _: u32 = input_decoration::ORDER;
     let _: u32 = input_holds::ORDER;
     let _: u32 = input_in_button::ORDER;
-    let _: u32 = input_autocomplete::ORDER;
-    let _: u32 = input_autofocus::ORDER;
     let _: u32 = input_look::ORDER;
     let _: u32 = input_return_key::ORDER;
     let _: u32 = input_text_overflow::ORDER;
