@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::{AnsweredBy, Plan, Tables};
+use crate::{AnsweredBy, Place, Plan, Tables};
 
 /// One native host capability referenced by an Experience's `nux/*` externs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -132,6 +132,9 @@ impl Tables {
     pub fn required_capabilities(&self) -> Vec<RequiredCapability> {
         let mut set = BTreeSet::new();
         for ext in &self.externs {
+            if ext.place != Place::Client {
+                continue;
+            }
             let AnsweredBy::Library(lib_id) = ext.by else {
                 continue;
             };
@@ -154,5 +157,40 @@ impl Plan {
     /// by the `nux/*` externs referenced in this plan.
     pub fn required_capabilities(&self) -> Vec<RequiredCapability> {
         self.tables().required_capabilities()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Builder, Provides};
+
+    #[test]
+    fn required_capabilities_excludes_server_externs() {
+        let mut server_b = Builder::new("sample", "sample", 1);
+        let flag = server_b.boolean();
+        let ty = server_b.shape(&[("can_prompt", flag)]);
+        let ext = server_b.declare_source("cameraStatus", &[], Place::Server, ty);
+        server_b.answered_by_library(ext, "nux/app");
+        server_b.read("camera", ext, 0, |_| {});
+        let server_plan = Plan::load(
+            server_b.finish(),
+            &Provides::nothing().performing([("cameraStatus", Place::Server)]),
+        )
+        .expect("server plan loads");
+        assert!(server_plan.required_capabilities().is_empty());
+
+        let mut client_b = Builder::new("sample", "sample", 1);
+        let flag = client_b.boolean();
+        let ty = client_b.shape(&[("can_prompt", flag)]);
+        let ext = client_b.declare_source("cameraStatus", &[], Place::Client, ty);
+        client_b.answered_by_library(ext, "nux/app");
+        client_b.read("camera", ext, 0, |_| {});
+        let client_plan = Plan::load(
+            client_b.finish(),
+            &Provides::nothing().performing([("cameraStatus", Place::Client)]),
+        )
+        .expect("client plan loads");
+        assert_eq!(client_plan.required_capabilities(), vec![RequiredCapability::Camera]);
     }
 }

@@ -711,6 +711,11 @@ impl Publication {
         let has_scripts = self.drawn.iter().any(|d| d.kind == DrawnKind::Script);
 
         let libraries_json: Vec<String> = libraries.into_iter().map(json_string).collect();
+        let required_capabilities_json: Vec<String> = tables
+            .required_capabilities()
+            .into_iter()
+            .map(|cap| json_string(cap.id()))
+            .collect();
 
         let mut required_resources: BTreeSet<(&str, &str)> = BTreeSet::new();
         for resource in &tables.resources {
@@ -738,8 +743,13 @@ impl Publication {
             .collect();
 
         let has_haptics_field = if built.has_haptics { "\"hasHaptics\":true," } else { "" };
+        let required_capabilities_field = if required_capabilities_json.is_empty() {
+            String::new()
+        } else {
+            format!("\"requiredCapabilities\":[{}],", required_capabilities_json.join(","))
+        };
         format!(
-            "{{\"clientExterns\":[{}],\"entryEvents\":[{}],{has_haptics_field}\"hasModel3d\":{has_model3d},\"hasNativeShaders\":{has_native_shaders},\"hasScripts\":{has_scripts},\"libraries\":[{}],\"requiredClientResources\":[{}]}}",
+            "{{\"clientExterns\":[{}],\"entryEvents\":[{}],{has_haptics_field}\"hasModel3d\":{has_model3d},\"hasNativeShaders\":{has_native_shaders},\"hasScripts\":{has_scripts},\"libraries\":[{}],{required_capabilities_field}\"requiredClientResources\":[{}]}}",
             externs_json.join(","),
             entries_json.join(","),
             libraries_json.join(","),
