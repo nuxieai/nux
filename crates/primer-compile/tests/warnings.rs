@@ -1437,4 +1437,40 @@ component Inner
     res.unwrap();
     let perm_count = dedup_w.warnings.iter().filter(|w| w.id == "system.fake_permission_alert").count();
     assert_eq!(perm_count, 1, "static callee fake alert must not duplicate per caller: {dedup_w:#?}");
+
+    // 9. iOS HealthKit wording rendered by Play ("Would Like to Access Your Health Data" + "Turn On All").
+    let hk_wording_src = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      text \"“Demo” Would Like to Access Your Health Data\"
+      text \"Turn On All\"
+      button press=close
+        text \"Don't Allow\"
+      button press=close
+        text \"Allow\"
+";
+    let hk_files = [("main.pr", hk_wording_src)];
+    let hk_prog = check_in(&hk_files, &[], &[], "main").unwrap();
+    let (res, hk_w) = emit_with_warnings(&hk_prog, &hk_files, &HEADER);
+    res.unwrap();
+    assert!(
+        hk_w.warnings.iter().any(|w| w.id == "system.fake_os_sheet"),
+        "HealthKit 'Would Like to Access Your Health Data' sheet must trigger system.fake_os_sheet: {hk_w:#?}"
+    );
 }
