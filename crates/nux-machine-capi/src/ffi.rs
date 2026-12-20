@@ -4326,6 +4326,7 @@ pub struct NuxMachineIsland {
     pub field_created_id: u64,
     pub placeholder_created_id: u64,
     pub control_kind: u8,
+    pub _reserved_control_pad: [u8; 7],
     pub autofocus: bool,
     pub autocomplete: u8,
     pub return_key: u8,
@@ -4503,6 +4504,7 @@ pub unsafe extern "C" fn nux_machine_scene_island(
                 field_created_id,
                 placeholder_created_id,
                 control_kind: island.control_kind,
+                _reserved_control_pad: [0; 7],
                 autofocus: island.autofocus,
                 autocomplete: island.autocomplete,
                 return_key: island.return_key,
@@ -5282,6 +5284,10 @@ mod tests {
         let full = size_of::<NuxMachineIsland>();
         assert!(created > min, "created-id fields extend NuxMachineIsland past MIN_SIZE");
         assert!(full >= NUX_MACHINE_ISLAND_CONTROL_SIZE);
+        assert!(
+            core::mem::offset_of!(NuxMachineIsland, autofocus) >= 112 && full > 112,
+            "v35 input metadata must sit past the prior 112-byte padded NuxMachineIsland size"
+        );
 
         // Loaded input islands still fit in the legacy MIN_SIZE header.
         assert_eq!(island_write_size(min - 1, SceneTarget::Loaded(1), SceneTarget::Loaded(2), None, NUX_MACHINE_ISLAND_CONTROL_INPUT), None);

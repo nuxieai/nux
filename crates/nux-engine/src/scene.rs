@@ -1555,9 +1555,12 @@ impl Scene {
                 &mut self.transforms,
             );
         }
-        let _ = self
+        let updated = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
+        if self.keyboard_inset_height > 0.0 && (layout.taffy_ran || updated > 0) {
+            self.keyboard_avoidance_dirty = true;
+        }
     }
 
     fn instantiate_pending_scene3d_with_layout(&mut self) -> usize {
@@ -2970,9 +2973,12 @@ impl Scene {
                 &mut self.transforms,
             );
         }
-        let _ = self
+        let updated = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
+        if self.keyboard_inset_height > 0.0 && (layout.taffy_ran || updated > 0) {
+            self.keyboard_avoidance_dirty = true;
+        }
         if !self.scene3d.is_empty() {
             let mut any_resized = false;
             for (sid, snode) in self.scene3d.alive_nodes() {

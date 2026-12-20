@@ -2225,6 +2225,7 @@ typedef struct NuxMachineIsland {
   uint64_t field_created_id;
   uint64_t placeholder_created_id;
   uint8_t control_kind;
+  uint8_t _reserved_control_pad[7];
   bool autofocus;
   uint8_t autocomplete;
   uint8_t return_key;

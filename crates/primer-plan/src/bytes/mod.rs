@@ -721,15 +721,16 @@ pub fn encode_for_version(tables: &Tables, version: u16) -> Result<Vec<u8>, Byte
             known: PLAN_FORMAT_VERSION,
         });
     }
-    if version < 34 && tables.uses_haptics() {
+    let required = if tables.uses_v35_input_or_keyboard_env() {
+        35
+    } else if tables.uses_haptics() {
+        34
+    } else {
+        33
+    };
+    if version < required {
         return Err(BytesError::RequiresNewerVersion {
-            required: 34,
-            target: version,
-        });
-    }
-    if version < 35 && tables.uses_v35_input_or_keyboard_env() {
-        return Err(BytesError::RequiresNewerVersion {
-            required: 35,
+            required,
             target: version,
         });
     }
