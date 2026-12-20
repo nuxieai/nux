@@ -2432,4 +2432,83 @@ component Promo
         assert!(!standalone_ready, "server-dependent entry on standalone session must stay false");
     }
     free(assigned_standalone);
+
+    // 5. Client entry that emits an awaited server mutation and presents a page:
+    //    false before server admission, true after live EMPTY_HELD_ANSWER (starting
+    //    presents 1 page and emits 1 pending server call), and false in standalone.
+    let startup_mut_pr = "\
+routes nav
+  home \"/\"
+
+shape Ack
+  ok: boolean
+
+event client opened()
+send server submit(v: string): Ack
+
+component Root
+  mutation m: Ack
+
+  on opened
+    open
+
+  action open
+    send m = submit(v=\"hi\")
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    let built_mut = built(startup_mut_pr, "startup-mut-capi");
+    let opened_mut = open(&built_mut.plan);
+    assert_eq!(opened_mut.status, NUX_MACHINE_OK, "{}", opened_mut.text);
+    let mut_s = opened_mut.session;
+    let mut mut_standalone: *mut NuxMachineSession = ptr::null_mut();
+    let mut mut_name = 0u64;
+    unsafe {
+        let mut r = true;
+        assert_eq!(nux_machine_start_entry_server_reads_ready(mut_s, 0, &mut r), NUX_MACHINE_OK);
+        assert!(!r, "startup server mutation must not be ready before server admission");
+
+        assert_eq!(
+            nux_machine_answer(mut_s, EMPTY_HELD_ANSWER.as_ptr(), EMPTY_HELD_ANSWER.len()),
+            NUX_MACHINE_OK
+        );
+        assert_eq!(nux_machine_start_entry_server_reads_ready(mut_s, 0, &mut r), NUX_MACHINE_OK);
+        assert!(r, "startup server mutation with 0 server reads must be ready after live server admission");
+
+        assert_eq!(nux_machine_online(mut_s, true, NINE), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_clear(mut_s, true, NINE), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_presence(mut_s, true, NINE), NUX_MACHINE_OK);
+        assert_eq!(start(mut_s, "opened", NINE), NUX_MACHINE_OK);
+        let mut presented = 0usize;
+        assert_eq!(nux_machine_presented_count(mut_s, &mut presented), NUX_MACHINE_OK);
+        assert_eq!(presented, 1, "admitted startup server mutation must present home");
+
+        assert_eq!(
+            nux_machine_session_open_standalone(
+                built_mut.plan.as_ptr(),
+                built_mut.plan.len(),
+                &mut mut_standalone,
+                &mut mut_name,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut()
+            ),
+            NUX_MACHINE_OK
+        );
+        let mut standalone_mut_ready = true;
+        assert_eq!(
+            nux_machine_start_entry_server_reads_ready(mut_standalone, 0, &mut standalone_mut_ready),
+            NUX_MACHINE_OK
+        );
+        assert!(!standalone_mut_ready, "startup server mutation must remain false on standalone session");
+    }
+    free(mut_s);
+    free(mut_standalone);
 }
