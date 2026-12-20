@@ -2116,3 +2116,209 @@ fn nested_canvas_haptics_host_clock_stop_coalescing_and_enclosing_fault_abort() 
         "enclosing callback fault must discard unpublished nested play and stop active nested owner"
     );
 }
+
+#[test]
+fn nested_canvas_preserves_play_order_independently_of_forwarded_stops() {
+    use nux::engine::{EngineHapticCommandKind, ObjectRef};
+
+    let child_a_bytes = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                ctx = nil,
+                substep = 0,
+                init = function(self, context)
+                    self.ctx = context
+                    context:haptic({ at = 0, duration = 500, intensity = 0.8 })
+                    return true
+                end,
+                advance = function(self, dt)
+                    if dt <= 0 then
+                        return true
+                    end
+                    self.substep += 1
+                    if self.substep == 1 then
+                        self.ctx:stopHaptics()
+                    elseif self.substep == 2 then
+                        self.ctx:haptic("heavy")
+                    end
+                    return true
+                end,
+                draw = function(self, renderer) end,
+            }
+        end
+        "#,
+    );
+    let child_b_bytes = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                ctx = nil,
+                init = function(self, context)
+                    self.ctx = context
+                    return true
+                end,
+                advance = function(self, dt)
+                    if dt <= 0 then
+                        return true
+                    end
+                    self.ctx:haptic("light")
+                    return true
+                end,
+                draw = function(self, renderer) end,
+            }
+        end
+        "#,
+    );
+    let outer_bytes = compile_luau_envelope(
+        br#"
+        return function()
+            local a = nil
+            local b = nil
+            local done = false
+            return {
+                card_a = late(),
+                card_b = late(),
+                init = function(self, context)
+                    a = self.card_a:instance()
+                    b = self.card_b:instance()
+                    return true
+                end,
+                advance = function(self, dt)
+                    if dt <= 0 or done then
+                        return true
+                    end
+                    done = true
+                    -- Order: A stops, then B plays "light", then A plays "heavy".
+                    -- Forwarded Stop for A must NOT cause A's "heavy" to sort before B's "light"!
+                    a:advance(0.008)
+                    b:advance(0.008)
+                    a:advance(0.008)
+                    return true
+                end,
+                draw = function(self, renderer) end,
+            }
+        end
+        "#,
+    );
+
+    let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    {
+        let mut f = factory.borrow_mut();
+        host.borrow_mut()
+            .register_script("ord_a.luau", &child_a_bytes, f.as_mut())
+            .expect("register a");
+        host.borrow_mut()
+            .register_script("ord_b.luau", &child_b_bytes, f.as_mut())
+            .expect("register b");
+        host.borrow_mut()
+            .register_script("ord_outer.luau", &outer_bytes, f.as_mut())
+            .expect("register outer");
+    }
+
+    let mut file = EngineFile::new_empty(200.0, 100.0).expect("file");
+    file.register_script("ord_a.luau", child_a_bytes);
+    file.register_script("ord_b.luau", child_b_bytes);
+    file.register_script("ord_outer.luau", outer_bytes);
+
+    for (ab_name, script_name) in [("OrdA", "ord_a.luau"), ("OrdB", "ord_b.luau")] {
+        let mut cb = NxcbBuilder::new();
+        cb.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_asset(
+                ObjectRef::Id(2),
+                PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                script_name,
+            );
+        let idx = file.add_empty_artboard(ab_name, 80.0, 40.0).expect("ab");
+        assert!(file.commit_artboard_batches(idx, vec![cb.finish()]));
+    }
+
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("instantiate");
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_asset(
+            ObjectRef::Id(2),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "ord_outer.luau",
+        )
+        .create(
+            3,
+            nux::engine::script::TYPE_SCRIPT_INPUT_ARTBOARD,
+            Some(ObjectRef::Id(2)),
+            None,
+        )
+        .set_text(ObjectRef::Id(3), PROP_COMPONENT_NAME, "card_a")
+        .set_asset(
+            ObjectRef::Id(3),
+            nux::engine::script::PROP_SCRIPT_INPUT_ARTBOARD_ID,
+            "OrdA",
+        )
+        .create(
+            4,
+            nux::engine::script::TYPE_SCRIPT_INPUT_ARTBOARD,
+            Some(ObjectRef::Id(2)),
+            None,
+        )
+        .set_text(ObjectRef::Id(4), PROP_COMPONENT_NAME, "card_b")
+        .set_asset(
+            ObjectRef::Id(4),
+            nux::engine::script::PROP_SCRIPT_INPUT_ARTBOARD_ID,
+            "OrdB",
+        );
+    player.apply_command_buffer(&b.finish()).expect("mount");
+
+    let r0 = player.step(&EngineStepInput::default()).expect("step 0");
+    assert_eq!(r0.haptic_commands.len(), 1);
+    let owner_a = match &r0.haptic_commands[0].kind {
+        EngineHapticCommandKind::Pulses { owner_id, .. } => *owner_id,
+        other => panic!("expected owner_a Pulses, got {other:?}"),
+    };
+
+    let r1 = player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("step 1");
+    assert_eq!(r1.haptic_commands.len(), 3, "{:?}", r1.haptic_commands);
+    assert_eq!(
+        r1.haptic_commands[0].kind,
+        EngineHapticCommandKind::Stop { owner_id: owner_a }
+    );
+    assert!(
+        matches!(
+            r1.haptic_commands[1].kind,
+            EngineHapticCommandKind::Preset {
+                owner_id,
+                preset: "light",
+                ..
+            } if owner_id != owner_a
+        ),
+        "B's light preset must precede A's heavy preset: {:?}",
+        r1.haptic_commands
+    );
+    assert!(
+        matches!(
+            r1.haptic_commands[2].kind,
+            EngineHapticCommandKind::Preset {
+                owner_id,
+                preset: "heavy",
+                ..
+            } if owner_id == owner_a
+        ),
+        "A's heavy preset must follow B's light preset: {:?}",
+        r1.haptic_commands
+    );
+}

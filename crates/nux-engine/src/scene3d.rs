@@ -19741,6 +19741,13 @@ end
         let mut hide = NxcbBuilder::new();
         hide.set_unsigned(ObjectRef::Id(h_css), css_keys::VISIBILITY, 1);
         scene.apply_command_buffer(&hide.finish()).expect("hide");
+        // Standalone `Scene::advance(dt)` must cancel the hidden unpublished
+        // script haptic immediately even before `step()` drains it.
+        let _ = scene.advance(0.016);
+        assert!(
+            !scene.haptics.has_any_live_owners(),
+            "standalone Scene::advance must drop hidden unpublished script haptic"
+        );
         let r1 = scene.step(0.016);
         assert!(
             r1.haptic_commands.is_empty(),

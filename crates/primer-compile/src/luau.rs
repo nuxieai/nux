@@ -3966,6 +3966,37 @@ fn node_return_table_field_fn_name<'a>(
     }
 }
 
+/// Returns the identifier of a plain named function definition
+/// (`local function f(...)`, `function f(...)`, `local f = function(...)`, or
+/// statement `f = function(...)`), excluding method definitions (`Pool:f`),
+/// dotted definitions (`Pool.f`), and table-literal fields (`{ f = function(...) }`).
+fn named_plain_fn_def<'a>(tokens: &'a [Tok], fn_idx: usize, is_method: bool) -> Option<&'a str> {
+    if is_method {
+        return None;
+    }
+    if let Some(Tok { kind: TokKind::Ident(name), .. }) = tokens.get(fn_idx.saturating_add(1))
+        && is_punct(tokens.get(fn_idx.saturating_add(2)), '(')
+    {
+        return Some(name.as_str());
+    }
+    let eq_idx = fn_idx.checked_sub(1)?;
+    let name_idx = eq_idx.checked_sub(1)?;
+    if !is_punct(tokens.get(eq_idx), '=') || is_member_name(tokens, name_idx) {
+        return None;
+    }
+    let is_table_field = name_idx
+        .checked_sub(1)
+        .and_then(|p| tokens.get(p))
+        .is_some_and(|prev| matches!(prev.kind, TokKind::Punct('{' | ',' | ';')));
+    if is_table_field {
+        return None;
+    }
+    match tokens.get(name_idx) {
+        Some(Tok { kind: TokKind::Ident(name), .. }) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
 fn scan_canvas_emits(
     source: &str,
     lines: &LineIndex,
@@ -3977,6 +4008,7 @@ fn scan_canvas_emits(
     let problems_before = out.problems.len();
     let mut promoted_ctx_locals: HashSet<(usize, String)> = HashSet::new();
     let mut promoted_self_ctx_fields: HashSet<String> = HashSet::new();
+    let mut promoted_node_callback_fns: HashMap<String, bool> = HashMap::new();
     let mut promoted = run_canvas_emit_scan_pass(
         source,
         lines,
@@ -3984,18 +4016,20 @@ fn scan_canvas_emits(
         factory_info.as_ref(),
         &mut promoted_ctx_locals,
         &mut promoted_self_ctx_fields,
+        &mut promoted_node_callback_fns,
         meter,
         Some(&mut *out),
     );
     if meter.out() {
         return;
     }
-    for _ in 0..2 {
+    for _ in 0..3 {
         if !promoted {
             break;
         }
-        // Re-scan so callbacks declared before `init` see outer locals or
-        // `self.<field>` bindings assigned from a known `Context` inside `init`.
+        // Re-scan so callbacks declared before `init` (including named helper
+        // callbacks bound in the returned node table like `advance = advance`)
+        // see outer locals and `self.<field>` bindings assigned from `Context`.
         out.emits.clear();
         out.has_haptics = false;
         out.problems.truncate(problems_before);
@@ -4006,6 +4040,7 @@ fn scan_canvas_emits(
             factory_info.as_ref(),
             &mut promoted_ctx_locals,
             &mut promoted_self_ctx_fields,
+            &mut promoted_node_callback_fns,
             meter,
             Some(&mut *out),
         );
@@ -4022,6 +4057,7 @@ fn run_canvas_emit_scan_pass(
     factory_info: Option<&(usize, Option<String>)>,
     promoted_ctx_locals: &mut HashSet<(usize, String)>,
     promoted_self_ctx_fields: &mut HashSet<String>,
+    promoted_node_callback_fns: &mut HashMap<String, bool>,
     meter: &Meter,
     mut out: Option<&mut ScriptAnalysis>,
 ) -> bool {
@@ -4089,8 +4125,14 @@ fn run_canvas_emit_scan_pass(
                         }
                         let node_field_fn =
                             node_return_table_field_fn_name(tokens, i, is_method, &scopes);
-                        let is_init = node_field_fn == Some("init");
-                        let is_node_callback = node_field_fn.is_some();
+                        let named_cb_init = if node_field_fn.is_none() {
+                            named_plain_fn_def(tokens, i, is_method)
+                                .and_then(|name| promoted_node_callback_fns.get(name).copied())
+                        } else {
+                            None
+                        };
+                        let is_init = node_field_fn == Some("init") || named_cb_init == Some(true);
+                        let is_node_callback = node_field_fn.is_some() || named_cb_init.is_some();
                         let parts = split_top_level_commas(tokens, open_p.saturating_add(1), close_p, meter);
                         if meter.out() {
                             return false;
@@ -4397,8 +4439,29 @@ fn run_canvas_emit_scan_pass(
             if meter.out() {
                 return false;
             }
-            if is_ctx_alias && promoted_self_ctx_fields.insert(field_name.clone()) {
-                promoted_any = true;
+            if is_ctx_alias {
+                if promoted_self_ctx_fields.insert(field_name.clone()) {
+                    promoted_any = true;
+                }
+            } else if let Some(Tok { kind: TokKind::Ident(rhs_ident), .. }) = tokens.get(rhs)
+                && !matches!(rhs_ident.as_str(), "nil" | "true" | "false" | "function")
+                && tokens
+                    .get(rhs.saturating_add(1))
+                    .is_some_and(|next| matches!(next.kind, TokKind::Punct(',' | '}' | ';')))
+            {
+                let is_init_field = field_name == "init";
+                match promoted_node_callback_fns.get_mut(rhs_ident.as_str()) {
+                    Some(prev_init) => {
+                        if is_init_field && !*prev_init {
+                            *prev_init = true;
+                            promoted_any = true;
+                        }
+                    }
+                    None => {
+                        promoted_node_callback_fns.insert(rhs_ident.clone(), is_init_field);
+                        promoted_any = true;
+                    }
+                }
             }
         }
 
@@ -6025,6 +6088,46 @@ end
         assert!(
             canvas_factory_table_field.has_haptics,
             "factory return table ctx = context + local alias from self.ctx must set has_haptics"
+        );
+
+        let canvas_named_callbacks = analyze(
+            r#"
+type Inputs = {}
+local Pool = {
+    on_advance = function(self, n)
+        self.ctx:emit(n)
+    end,
+}
+function Pool:update(n)
+    self.ctx:emit(n)
+end
+local function on_advance(self, _dt)
+    if self.ctx ~= nil then
+        self.ctx:haptic("medium")
+    end
+    return true
+end
+local function on_init(self, context)
+    self.ctx = context
+    return true
+end
+return function(): Node<Inputs>
+    return {
+        init = on_init,
+        advance = on_advance,
+        draw = function(self, _renderer) end,
+    }
+end
+"#,
+        );
+        assert!(
+            canvas_named_callbacks.has_haptics,
+            "named callbacks bound in returned node table must bind self as NodeSelf and detect self.ctx:haptic"
+        );
+        assert!(
+            canvas_named_callbacks.problems.is_empty(),
+            "named callback promotion must not leak onto Pool table/method helpers: {:?}",
+            canvas_named_callbacks.problems
         );
 
         let canvas_unrelated = analyze(
