@@ -166,7 +166,7 @@ mod tests {
     use crate::{Builder, Provides};
 
     #[test]
-    fn required_capabilities_excludes_server_externs() {
+    fn required_capabilities_excludes_server_externs() -> Result<(), crate::LoadError> {
         let mut server_b = Builder::new("sample", "sample", 1);
         let flag = server_b.boolean();
         let ty = server_b.shape(&[("can_prompt", flag)]);
@@ -176,8 +176,7 @@ mod tests {
         let server_plan = Plan::load(
             server_b.finish(),
             &Provides::nothing().performing([("cameraStatus", Place::Server)]),
-        )
-        .expect("server plan loads");
+        )?;
         assert!(server_plan.required_capabilities().is_empty());
 
         let mut client_b = Builder::new("sample", "sample", 1);
@@ -189,8 +188,8 @@ mod tests {
         let client_plan = Plan::load(
             client_b.finish(),
             &Provides::nothing().performing([("cameraStatus", Place::Client)]),
-        )
-        .expect("client plan loads");
+        )?;
         assert_eq!(client_plan.required_capabilities(), vec![RequiredCapability::Camera]);
+        Ok(())
     }
 }
