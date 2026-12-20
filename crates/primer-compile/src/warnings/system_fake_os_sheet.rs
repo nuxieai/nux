@@ -5,12 +5,11 @@ use std::borrow::Cow;
 
 use primer_plan::Tables;
 
-use super::system_ui_shared::{CollectedText, collect_visible_branches};
+use super::system_ui_shared::{Summary, TextPiece, TextSite, run_detector};
 use super::{Example, Kind, Warned};
 use crate::check::meter::Meter;
 use crate::checked::Checked;
 use crate::refusals::{File, Mark};
-use crate::syntax::Span;
 
 const WARNED: &str = concat!(
     "\
@@ -101,7 +100,7 @@ pub(crate) const KIND: Kind = Kind {
     quiet: &[File { path: "main.pr", text: QUIET }],
 };
 
-const STANDALONE_PURCHASE_LABELS: &[&str] = &[
+const EXACT_PURCHASE_LABELS: &[&str] = &[
     "double click to pay",
     "double-click to pay",
     "double click to subscribe",
@@ -109,86 +108,117 @@ const STANDALONE_PURCHASE_LABELS: &[&str] = &[
     "confirm with side button",
 ];
 
-pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Warned> {
-    let mut warned = Vec::new();
-    for component in meter.each(&program.components) {
-        if program.files.get(component.file.0).is_some_and(|file| file.shipped) {
-            continue;
-        }
-        let branches = collect_visible_branches(program, component, meter);
-        for branch in meter.each(&branches) {
-            if let Some((span, message)) = detect_fake_os_sheet(branch, meter) {
-                warned.push(Warned {
-                    file: component.file.0,
-                    at: span,
-                    kind: KIND,
-                    message: message.to_string(),
-                    fix: Cow::Borrowed(KIND.fix),
-                    write: None,
-                    also: Vec::new(),
-                });
-                break;
-            }
-        }
-    }
-    warned
+#[derive(Clone, Default, PartialEq, Eq)]
+struct SheetSummary {
+    health_access_site: Option<TextSite>,
+    health_brand_site: Option<TextSite>,
+    turn_on_all_site: Option<TextSite>,
+    has_sheet_action: bool,
+    google_play_site: Option<TextSite>,
+    has_play_buy_cta: bool,
 }
 
-fn detect_fake_os_sheet(texts: &[CollectedText], meter: &Meter) -> Option<(Span, &'static str)> {
-    let mut health_header_span: Option<Span> = None;
-    let mut has_turn_on_all = false;
-    let mut has_health_context = false;
-    let mut google_play_span: Option<Span> = None;
-    let mut has_play_buy_cta = false;
+impl Summary for SheetSummary {
+    type Hit = (TextSite, &'static str);
 
-    for item in meter.each(texts) {
-        let trimmed = item.lower.trim();
-        for &phrase in STANDALONE_PURCHASE_LABELS {
+    fn feed(&mut self, piece: &TextPiece, _meter: &Meter) -> Option<Self::Hit> {
+        let trimmed = piece.lower.trim();
+        let depunct = trimmed.trim_end_matches(['.', '!']);
+        for &phrase in EXACT_PURCHASE_LABELS {
             // unmetered: fixed compile-time phrase table
-            if trimmed == phrase
-                || (trimmed.starts_with(phrase) && trimmed.len() <= phrase.len().saturating_add(12))
-            {
-                return Some((item.span, "this view looks like a hand-drawn StoreKit/Apple Pay purchase sheet"));
+            if depunct == phrase {
+                return Some((piece.site, "this view looks like a hand-drawn StoreKit/Apple Pay purchase sheet"));
             }
         }
         if trimmed.contains("tap a star to rate it on the app store") {
-            return Some((item.span, "this view looks like a hand-drawn App Store review prompt"));
+            return Some((piece.site, "this view looks like a hand-drawn App Store review prompt"));
         }
-        if trimmed.contains("wants to use") && trimmed.contains("to sign in") {
-            return Some((item.span, "this view looks like a hand-drawn OAuth system alert"));
+        // iOS ASWebAuthenticationSession alert format: `"<App>" Wants to Use "<domain>" to Sign In`
+        if let Some(wants_idx) = trimmed.find("wants to use")
+            && let Some(signin_rel) = trimmed.get(wants_idx..).and_then(|s| s.find("to sign in"))
+        {
+            let before = trimmed.get(..wants_idx).unwrap_or("");
+            let between = trimmed
+                .get(wants_idx..wants_idx.saturating_add(signin_rel))
+                .unwrap_or("");
+            if before.contains('"') && between.contains('"') {
+                return Some((piece.site, "this view looks like a hand-drawn OAuth system alert"));
+            }
         }
         if (trimmed == "google play" || trimmed.starts_with("google play "))
-            && google_play_span.is_none()
+            && self.google_play_site.is_none()
         {
-            google_play_span = Some(item.span);
+            self.google_play_site = Some(piece.site);
         }
         if trimmed == "1-tap buy" || trimmed == "one-tap buy" || trimmed == "1-tap subscribe" {
-            has_play_buy_cta = true;
+            self.has_play_buy_cta = true;
         }
-        if trimmed == "turn on all" || trimmed == "allow all" {
-            has_turn_on_all = true;
-            if health_header_span.is_none() {
-                health_header_span = Some(item.span);
-            }
-        }
-        if trimmed.contains("health access")
-            || trimmed.contains("healthkit")
-            || trimmed.contains("health connect")
-            || trimmed.contains("apple health")
-            || trimmed == "health"
+        if (trimmed == "turn on all" || trimmed == "allow all")
+            && self.turn_on_all_site.is_none()
         {
-            has_health_context = true;
-            if trimmed == "health access" || trimmed == "apple health access" {
-                health_header_span = Some(item.span);
+            self.turn_on_all_site = Some(piece.site);
+        }
+        if trimmed == "allow" || trimmed == "don't allow" || trimmed == "dont allow" || trimmed == "cancel" {
+            self.has_sheet_action = true;
+        }
+        if trimmed == "health access" || trimmed == "apple health access" {
+            if self.health_access_site.is_none() {
+                self.health_access_site = Some(piece.site);
             }
+        } else if (trimmed.contains("healthkit")
+            || trimmed.contains("health connect")
+            || trimmed.contains("apple health"))
+            && self.health_brand_site.is_none()
+        {
+            self.health_brand_site = Some(piece.site);
+        }
+        None
+    }
+
+    fn combine(&self, other: &Self, _meter: &Meter) -> Self {
+        Self {
+            health_access_site: self.health_access_site.or(other.health_access_site),
+            health_brand_site: self.health_brand_site.or(other.health_brand_site),
+            turn_on_all_site: self.turn_on_all_site.or(other.turn_on_all_site),
+            has_sheet_action: self.has_sheet_action || other.has_sheet_action,
+            google_play_site: self.google_play_site.or(other.google_play_site),
+            has_play_buy_cta: self.has_play_buy_cta || other.has_play_buy_cta,
         }
     }
 
-    if has_turn_on_all && has_health_context && let Some(span) = health_header_span {
-        return Some((span, "this view looks like a hand-drawn HealthKit/Health Connect permissions sheet"));
+    fn finish(&self) -> Option<Self::Hit> {
+        if let (Some(access_site), Some(_)) = (self.health_access_site, self.turn_on_all_site) {
+            return Some((
+                access_site,
+                "this view looks like a hand-drawn HealthKit/Health Connect permissions sheet",
+            ));
+        }
+        if let (Some(brand_site), Some(_), true) =
+            (self.health_brand_site, self.turn_on_all_site, self.has_sheet_action)
+        {
+            return Some((
+                brand_site,
+                "this view looks like a hand-drawn HealthKit/Health Connect permissions sheet",
+            ));
+        }
+        if let (Some(play_site), true) = (self.google_play_site, self.has_play_buy_cta) {
+            return Some((play_site, "this view looks like a hand-drawn Google Play purchase sheet"));
+        }
+        None
     }
-    if let (Some(play_span), true) = (google_play_span, has_play_buy_cta) {
-        return Some((play_span, "this view looks like a hand-drawn Google Play purchase sheet"));
-    }
-    None
+}
+
+pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Warned> {
+    run_detector::<SheetSummary>(program, meter)
+        .into_iter()
+        .map(|(site, message)| Warned {
+            file: site.file,
+            at: site.span,
+            kind: KIND,
+            message: message.to_string(),
+            fix: Cow::Borrowed(KIND.fix),
+            write: None,
+            also: Vec::new(),
+        })
+        .collect()
 }

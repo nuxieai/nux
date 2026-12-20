@@ -1246,7 +1246,8 @@ fn fake_system_ui_warnings_catch_mock_os_surfaces_without_false_positives() {
 
     // 2. Fake OS sheets (HealthKit, StoreKit, Google Play, OAuth, Review).
     for (label, body) in [
-        ("healthkit", "      text \"Apple Health\"\n      button press=close\n        text \"Turn On All\""),
+        ("healthkit", "      text \"Apple Health\"\n      button press=close\n        text \"Turn On All\"\n      button press=close\n        text \"Allow\""),
+        ("healthkit_access", "      text \"Health Access\"\n      button press=close\n        text \"Turn On All\""),
         ("storekit", "      text \"Double Click to Pay\"\n      button press=close\n        text \"Close\""),
         ("google_play", "      text \"Google Play\"\n      button press=close\n        text \"1-tap buy\""),
         ("oauth", "      text \"\\\"Demo\\\" Wants to Use \\\"google.com\\\" to Sign In\"\n      button press=close\n        text \"Continue\""),
@@ -1278,6 +1279,10 @@ fn fake_system_ui_warnings_catch_mock_os_surfaces_without_false_positives() {
         ("health_explainer", "      text \"Sync with Apple Health\"\n      text \"Track your daily steps and sleep automatically.\"\n      button press=close\n        text \"Connect Health\""),
         ("notif_explainer", "      text \"Stay consistent with daily reminders\"\n      button press=close\n        text \"Turn on notifications\"\n      button press=close\n        text \"Maybe later\""),
         ("ready_to_record", "      text \"Ready to record audio?\"\n      button press=close\n        text \"Enable microphone\""),
+        ("ready_to_record_tap_allow", "      text \"Ready to record audio? Tap Allow.\"\n      button press=close\n        text \"Enable microphone\""),
+        ("we_would_like_notif", "      text \"We would like to send you notifications about your order.\"\n      button press=close\n        text \"Turn on notifications\""),
+        ("double_click_later", "      text \"Double-click to pay later.\"\n      button press=close\n        text \"Continue\""),
+        ("no_one_wants_password", "      text \"No one wants to use a password to sign in.\"\n      button press=close\n        text \"Continue\""),
         ("promotions_word_boundary", "      text \"Promotions\"\n      button press=close\n        text \"Don't Allow\"\n      button press=close\n        text \"Allow\""),
         ("from_messages_headline", "      text \"From Messages to Memories\"\n      button press=close\n        text \"Continue\""),
         ("pay_instructions", "      text \"On the next screen, double-click to pay with Apple Pay.\"\n      button press=close\n        text \"Continue\""),
@@ -1357,4 +1362,79 @@ component Title
         prop_w.warnings.iter().any(|w| w.id == "system.fake_permission_alert"),
         "prop-passed fake permission alert must be detected: {prop_w:#?}"
     );
+
+    // 7. Complementary sibling `if ok` / `if not ok` must not combine into a false positive.
+    let sibling_guards_src = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state ok = true
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action toggle
+    ok = not ok
+  view
+    for e in stack(nav) key=e.id
+      Home(ok=ok, toggle=toggle)
+component Home
+  props
+    ok: boolean
+    toggle: action
+  view
+    column
+      text \"Camera access\"
+      if ok
+        button press=toggle
+          text \"Allow\"
+      if not ok
+        button press=toggle
+          text \"Don't Allow\"
+";
+    let sg_files = [("main.pr", sibling_guards_src)];
+    let sg_prog = check_in(&sg_files, &[], &[], "main").unwrap();
+    let (res, sg_w) = emit_with_warnings(&sg_prog, &sg_files, &HEADER);
+    res.unwrap();
+    assert!(sg_w.is_empty(), "sibling `if ok` / `if not ok` must stay quiet: {sg_w:#?}");
+
+    // 8. Static callee warning is reported once (not duplicated per caller).
+    let dedup_src = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      Inner(who=\"Demo\", close=close)
+      Inner(who=\"Other\", close=close)
+component Inner
+  props
+    who: string
+    close: action
+  view
+    column
+      text who
+      button press=close
+        text \"Ask App Not to Track\"
+";
+    let dedup_files = [("main.pr", dedup_src)];
+    let dedup_prog = check_in(&dedup_files, &[], &[], "main").unwrap();
+    let (res, dedup_w) = emit_with_warnings(&dedup_prog, &dedup_files, &HEADER);
+    res.unwrap();
+    let perm_count = dedup_w.warnings.iter().filter(|w| w.id == "system.fake_permission_alert").count();
+    assert_eq!(perm_count, 1, "static callee fake alert must not duplicate per caller: {dedup_w:#?}");
 }
