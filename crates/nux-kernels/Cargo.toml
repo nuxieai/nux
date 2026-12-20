@@ -15,7 +15,7 @@ tools = []
 bytemuck = { version = "1.24", features = ["derive"] }
 harfrust = "0.12"
 nux-render-api = { path = "../nux-render-api" }
-skrifa = "0.45.1"
+skrifa = { version = "0.45.1", default-features = false, features = ["std"] }
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }
 unicode-bidi = "0.3.18"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }

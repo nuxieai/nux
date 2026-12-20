@@ -1213,7 +1213,7 @@ fn runtime_mixins_are_separate_interfaces_with_exact_consumer_lookup() {
     assert!(!generated.contains("DEF_2_RUNTIME_MIXINS"));
     assert!(!generated.contains("5004 => DEF_"));
     assert!(generated.contains("for mixin in runtime_mixins_for_type_key(type_key)"));
-    assert!(generated.contains("5001 => Some(CoreRegistryFieldKind::Uint)"));
+    assert!(generated.contains("(5001, 8),"));
     assert!(generated.contains("deserializes: false,\n        stores_field: false"));
     assert!(generated.contains("host_provided: true"));
 }
@@ -1271,8 +1271,130 @@ fn bitmask_passthrough_accepts_color_targets_and_unresolved_mixin_hosts() {
             String::from_utf8_lossy(&output.stderr)
         );
         let generated = std::fs::read_to_string(&out_path).unwrap();
-        let _ = std::fs::remove_dir_all(&defs_dir);
         assert!(generated.contains(&format!("host_provided: {host_provided}")));
+        if name != "color_target" {
+            // Mixin-only schemas have zero concrete ObjectKind variants and must
+            // omit `#[repr(u16)]` (E0084) and compile cleanly as Rust.
+            assert!(
+                !generated.contains("#[repr(u16)]"),
+                "{name}: zero-variant ObjectKind must not emit #[repr(u16)]"
+            );
+            assert!(
+                generated.contains("match self {}"),
+                "{name}: zero-variant ObjectKind::definition must diverge via `match self {{}}`"
+            );
+            let lib_rs = defs_dir.join("harness.rs");
+            std::fs::write(
+                &lib_rs,
+                r#"#![allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind { Bool, Bytes, Callback, Color, Double, Int, String, Uint }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreRegistryFieldKind { Uint, Int, StringOrBytes, Double, Color, Bool }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Key { pub int: u16, pub name: &'static str }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitmaskPassthrough {
+    pub target: &'static str,
+    pub bit: u8,
+    pub width: u8,
+    pub host_provided: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeMixin {
+    pub name: &'static str,
+    pub file: &'static str,
+    pub properties: &'static [Property],
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Property {
+    pub name: &'static str,
+    pub key: Key,
+    pub alternates: &'static [Key],
+    pub declared_type: &'static str,
+    pub runtime_type: FieldKind,
+    #[cfg(feature = "schema-metadata")]
+    pub description: Option<&'static str>,
+    pub initial_value: Option<&'static str>,
+    pub initial_value_runtime: Option<&'static str>,
+    #[cfg(feature = "schema-metadata")]
+    pub group: Option<&'static str>,
+    #[cfg(feature = "schema-metadata")]
+    pub sidecar: Option<&'static str>,
+    pub nullable: bool,
+    pub override_set: bool,
+    pub override_get: bool,
+    pub virtual_: bool,
+    pub editor_only: bool,
+    pub coop: bool,
+    pub with_rive_tools_only: bool,
+    pub stores_data: bool,
+    pub deserializes: bool,
+    pub stores_field: bool,
+    pub encoded: bool,
+    pub bindable: bool,
+    pub animates: bool,
+    pub computed: bool,
+    #[cfg(feature = "schema-metadata")]
+    pub journal: Option<bool>,
+    #[cfg(feature = "schema-metadata")]
+    pub parentable: Option<i64>,
+    #[cfg(feature = "schema-metadata")]
+    pub records: Option<bool>,
+    pub exports_to_runtime_conditionally: bool,
+    pub pure_virtual: bool,
+    pub passthrough: bool,
+    pub bitmask_passthrough: Option<BitmaskPassthrough>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Definition {
+    pub name: &'static str,
+    pub rust_variant: &'static str,
+    pub file: &'static str,
+    pub type_key: Key,
+    pub runtime_parent: Option<&'static str>,
+    pub raw_parent_file: Option<&'static str>,
+    pub mixins: &'static [&'static str],
+    pub generic: Option<&'static str>,
+    pub generic_pass_through: Option<&'static str>,
+    pub exports_with_context: bool,
+    pub abstract_: bool,
+    pub cloneable: bool,
+    pub properties: &'static [Property],
+    pub ancestors: &'static [&'static str],
+}
+pub mod generated {
+    include!("schema.rs");
+}
+"#,
+            )
+            .unwrap();
+            let rustc = std::env::var_os("RUSTC")
+                .or_else(|| {
+                    std::env::var_os("NUXIE_RUSTFMT")
+                        .and_then(|p| PathBuf::from(p).parent().map(|d| d.join("rustc").into_os_string()))
+                        .filter(|p| Path::new(p).is_file())
+                })
+                .unwrap_or_else(|| "rustc".into());
+            for extra_args in [&[][..], &["--cfg", "feature=\"schema-metadata\""][..]] {
+                let out_rlib = defs_dir.join("libharness.rlib");
+                let compile = Command::new(&rustc)
+                    .arg("--crate-type=lib")
+                    .arg("--edition=2024")
+                    .args(extra_args)
+                    .arg(&lib_rs)
+                    .arg("-o")
+                    .arg(&out_rlib)
+                    .output()
+                    .unwrap_or_else(|err| panic!("failed to run rustc for {name}: {err}"));
+                assert!(
+                    compile.status.success(),
+                    "mixin-only schema {name} failed to compile ({extra_args:?}):\n{}",
+                    String::from_utf8_lossy(&compile.stderr)
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&defs_dir);
     }
 }
 
@@ -1561,7 +1683,7 @@ fn augments_merge_into_their_upstream_definition_and_its_children() {
         generated.contains("static DEF_ANCESTOR_RANGES: &[(u16, u16)] = &[\n    (0, 0), (0, 1),\n];"),
         "Child ancestor range does not include Parent:\n{generated}"
     );
-    assert!(generated.contains("60023 => Some(CoreRegistryFieldKind::Bool)"));
+    assert!(generated.contains("(60023, 1),"));
     assert_eq!(generated.matches("name: \"isHeld\"").count(), 1);
     // The augmentation is not a definition of its own.
     assert!(!generated.contains("nuxie/"));
@@ -1670,14 +1792,14 @@ fn uint8_and_uint64_share_uint_registry_metadata_without_losing_declared_width()
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", out_path.display()));
     let _ = std::fs::remove_dir_all(&defs_dir);
 
-    assert!(generated.contains("5001 => Some(CoreRegistryFieldKind::Uint)"));
-    assert!(generated.contains("5002 => Some(CoreRegistryFieldKind::Uint)"));
+    assert!(generated.contains("(5001, 8),"));
+    assert!(generated.contains("(5002, 8),"));
     assert!(generated.contains("declared_type: \"uint8\",\n        runtime_type: FieldKind::Uint"));
     assert!(
         generated.contains("declared_type: \"uint64\",\n        runtime_type: FieldKind::Uint")
     );
-    assert!(generated.contains("5001 => Some(FieldKind::Uint)"));
-    assert!(generated.contains("5002 => Some(FieldKind::Uint)"));
+    assert!(generated.contains("core_registry_setter_field_kind_by_property_key"));
+    assert!(generated.contains("core_registry_getter_field_kind_by_property_key"));
 }
 
 fn first_mismatch(actual: &str, expected: &str) -> String {

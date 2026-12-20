@@ -711,7 +711,7 @@ checksum = "c03d949a14aa089bbb282f7dd76a498a7f684428e4257202efc119ec010376f9"
 dependencies = [
  "bitflags",
  "bytemuck",
- "read-fonts 0.41.0",
+ "read-fonts",
  "smallvec",
 ]
 
@@ -1218,6 +1218,7 @@ dependencies = [
  "nux-luau-compiler",
  "nux-luau-vm",
  "nux-model3d",
+ "nux-ore-metal",
  "nux-render-api",
  "nux-schema",
  "taffy",
@@ -1395,6 +1396,7 @@ dependencies = [
  "libc",
  "miniz_oxide",
  "nux-image-codec",
+ "nux-model3d",
  "nux-ore-metal",
  "nux-render-api",
  "nux-render-stream",
@@ -1837,17 +1839,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
 dependencies = [
  "bytemuck",
- "font-types",
- "once_cell",
-]
-
-[[package]]
-name = "read-fonts"
-version = "0.42.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c69341f5f744623061a258e9d06a0213783a89ec23b6efb88a1c0c4ed285559"
-dependencies = [
- "bytemuck",
  "core_maths",
  "font-types",
  "once_cell",
@@ -2142,7 +2133,7 @@ version = "0.45.1"
 dependencies = [
  "bytemuck",
  "core_maths",
- "read-fonts 0.42.1",
+ "read-fonts",
 ]
 
 [[package]]

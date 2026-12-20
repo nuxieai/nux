@@ -25,4 +25,4 @@ name = "skrifa"
 [dependencies]
 "bytemuck" = { "version" = "1.13.1" }
 "core_maths" = { "version" = "0.1", "optional" = true }
-"read-fonts" = { "version" = "0.42.1", "default-features" = false }
+"read-fonts" = { "version" = "0.41.0", "default-features" = false }

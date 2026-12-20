@@ -13,8 +13,11 @@ build = false
 path = "lib.rs"
 
 [features]
-"default" = ["scripting-luau"]
+"default" = ["builtin-shaders-spirv", "scripting-luau"]
 "scripting-luau" = ["dep:nux-luau-vm"]
+"builtin-shaders-all" = ["nux-model3d/builtin-shaders-all", "nux-render-api/builtin-shaders-all"]
+"builtin-shaders-wgsl" = ["nux-model3d/builtin-shaders-wgsl", "nux-render-api/builtin-shaders-wgsl"]
+"builtin-shaders-spirv" = ["nux-model3d/builtin-shaders-spirv", "nux-render-api/builtin-shaders-spirv"]
 
 [dependencies]
 "nux-kernels" = { "path" = "../nux-kernels" }

@@ -11,6 +11,12 @@ default = ["scripting-luau"]
 # Omit via `--no-default-features` for slim Tier 1 builds (declarative shaders
 # and `Model3d` without linking `nux-luau-vm`).
 scripting-luau = ["dep:nux-luau-vm"]
+# Retain all 4 built-in shader backends regardless of target OS.
+builtin-shaders-all = ["nux-model3d/builtin-shaders-all", "nux-render-api/builtin-shaders-all"]
+# Retain WGSL variants in built-in shaders on native mobile WebGPU builds.
+builtin-shaders-wgsl = ["nux-model3d/builtin-shaders-wgsl", "nux-render-api/builtin-shaders-wgsl"]
+# Retain SPIR-V variants in built-in shaders on iOS Vulkan builds.
+builtin-shaders-spirv = ["nux-model3d/builtin-shaders-spirv", "nux-render-api/builtin-shaders-spirv"]
 
 [dependencies]
 nux-kernels = { path = "../nux-kernels" }

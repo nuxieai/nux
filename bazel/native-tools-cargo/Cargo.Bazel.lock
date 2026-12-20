@@ -1,5 +1,5 @@
 {
-  "checksum": "5f1d65b988db959ea878baddeaeb253aaa36c31cde35caf876327b3bb5ff319d",
+  "checksum": "78fe558b530104ea26cb77cd96392acfc9d932decad23caa9459109bb0c64da2",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5153,6 +5153,7 @@
     "nux-engine 0.16.0": {
       "common_attrs": {
         "crate_features": [
+          "builtin-shaders-spirv",
           "default",
           "scripting-luau"
         ],
@@ -5443,6 +5444,30 @@
         ]
       },
       "common_attrs": {
+        "crate_features": {
+          "common": [
+            "builtin-shaders-spirv",
+            "default",
+            "raw-shader-fixtures"
+          ],
+          "selects": {
+            "aarch64-apple-ios": [
+              "builtin-shaders-wgsl"
+            ],
+            "aarch64-apple-ios-sim": [
+              "builtin-shaders-wgsl"
+            ],
+            "aarch64-linux-android": [
+              "builtin-shaders-wgsl"
+            ],
+            "x86_64-apple-ios": [
+              "builtin-shaders-wgsl"
+            ],
+            "x86_64-linux-android": [
+              "builtin-shaders-wgsl"
+            ]
+          }
+        },
         "deps": [
           {
             "id": "miniz_oxide 0.8.9",
@@ -5659,6 +5684,9 @@
       },
       "common_attrs": {
         "crate_features": [
+          "builtin-shaders-all",
+          "builtin-shaders-spirv",
+          "builtin-shaders-wgsl",
           "default",
           "tools"
         ],
@@ -7392,52 +7420,6 @@
       ],
       "version": "0.41.0"
     },
-    "read-fonts 0.42.1": {
-      "common_attrs": {
-        "crate_features": [
-          "std"
-        ],
-        "deps": [
-          {
-            "id": "bytemuck 1.25.0",
-            "target": "bytemuck"
-          },
-          {
-            "id": "font-types 0.12.2",
-            "target": "font_types"
-          },
-          {
-            "id": "once_cell 1.21.4",
-            "target": "once_cell"
-          }
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "read_fonts",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "read-fonts",
-      "package_url": "https://github.com/googlefonts/fontations",
-      "repository": {
-        "Http": {
-          "sha256": "2c69341f5f744623061a258e9d06a0213783a89ec23b6efb88a1c0c4ed285559",
-          "url": "https://static.crates.io/crates/read-fonts/0.42.1/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "read_fonts",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.42.1"
-    },
     "regex 1.13.1": {
       "common_attrs": {
         "crate_features": [
@@ -8761,8 +8743,6 @@
     "skrifa 0.45.1": {
       "common_attrs": {
         "crate_features": [
-          "__bazel_dependency_default",
-          "autohint_shaping",
           "default",
           "std"
         ],
@@ -8772,7 +8752,7 @@
             "target": "bytemuck"
           },
           {
-            "id": "read-fonts 0.42.1",
+            "id": "read-fonts 0.41.0",
             "target": "read_fonts"
           }
         ],
@@ -11695,7 +11675,7 @@
     "objc2-quartz-core 0.3.2",
     "png 0.18.1",
     "raw-window-handle 0.6.2",
-    "read-fonts 0.42.1",
+    "read-fonts 0.41.0",
     "regex 1.13.1",
     "roxmltree 0.21.3",
     "ryu-js 1.0.4",

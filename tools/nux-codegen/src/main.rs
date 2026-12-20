@@ -1126,23 +1126,29 @@ impl Schema {
             "use crate::{BitmaskPassthrough, CoreRegistryFieldKind, Definition, FieldKind, Key, Property, RuntimeMixin};\n\n",
         );
 
+        if !defs.is_empty() {
+            out.push_str("#[repr(u16)]\n");
+        }
         out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n");
         out.push_str("pub enum ObjectKind {\n");
-        for def in &defs {
-            out.push_str(&format!("    {},\n", def.variant));
+        for (index, def) in defs.iter().enumerate() {
+            out.push_str(&format!("    {} = {index},\n", def.variant));
         }
         out.push_str("}\n\n");
 
+        out.push_str("static OBJECT_KINDS: &[ObjectKind] = &[\n");
+        for def in &defs {
+            out.push_str(&format!("    ObjectKind::{},\n", def.variant));
+        }
+        out.push_str("];\n\n");
+
         out.push_str("impl ObjectKind {\n");
         out.push_str("    pub fn definition(self) -> &'static Definition {\n");
-        out.push_str("        match self {\n");
-        for (index, def) in defs.iter().enumerate() {
-            out.push_str(&format!(
-                "            Self::{} => &DEFINITIONS[{}],\n",
-                def.variant, index
-            ));
+        if defs.is_empty() {
+            out.push_str("        match self {}\n");
+        } else {
+            out.push_str("        &DEFINITIONS[usize::from(self as u16)]\n");
         }
-        out.push_str("        }\n");
         out.push_str("    }\n\n");
         out.push_str("    pub fn type_key(self) -> u16 {\n");
         out.push_str("        self.definition().type_key.int\n");
@@ -1254,15 +1260,7 @@ impl Schema {
         let mut out = String::new();
 
         out.push_str("pub fn object_kind_by_type_key(key: u16) -> Option<ObjectKind> {\n");
-        out.push_str("    match key {\n");
-        for def in defs {
-            out.push_str(&format!(
-                "        {} => Some(ObjectKind::{}),\n",
-                def.key, def.variant
-            ));
-        }
-        out.push_str("        _ => None,\n");
-        out.push_str("    }\n");
+        out.push_str("    definition_index_by_type_key(key).and_then(|index| OBJECT_KINDS.get(index).copied())\n");
         out.push_str("}\n\n");
 
         let dense_len = defs
@@ -1458,77 +1456,146 @@ impl Schema {
         for (key, property) in first_properties_by_key(mixins) {
             first_properties.entry(key).or_insert(property);
         }
-        let mut out = String::new();
 
-        out.push_str("pub fn is_id_property_key(key: u16) -> bool {\n    match key {\n");
-        for (key, property) in &first_properties {
+        const PROP_FLAG_ENCODED: u8 = 0x10;
+        const PROP_FLAG_IS_ID: u8 = 0x20;
+
+        let dense_len = first_properties
+            .keys()
+            .copied()
+            .filter(|&key| key <= 2048)
+            .map(|key| usize::from(key) + 1)
+            .max()
+            .unwrap_or(0);
+        let mut dense = vec![0u8; dense_len];
+        let mut sparse: Vec<(u16, u8)> = Vec::new();
+
+        for (&key, property) in &first_properties {
+            let field = field_kind_for_entry(*property)?;
+            let mut flags = match field {
+                FieldKind::Bool => 1u8,
+                FieldKind::Bytes => 2u8,
+                FieldKind::Callback => 3u8,
+                FieldKind::Color => 4u8,
+                FieldKind::Double => 5u8,
+                FieldKind::Int => 6u8,
+                FieldKind::String => 7u8,
+                FieldKind::Uint => 8u8,
+            };
+            if property.raw.encoded {
+                flags |= PROP_FLAG_ENCODED;
+            }
             if property.raw.declared_type.as_deref() == Some("Id")
                 && property.raw.runtime_type() == Some("uint")
             {
-                out.push_str(&format!("        {key} => true,\n"));
+                flags |= PROP_FLAG_IS_ID;
+            }
+            if usize::from(key) < dense_len {
+                dense[usize::from(key)] = flags;
+            } else {
+                sparse.push((key, flags));
             }
         }
-        out.push_str("        _ => false,\n    }\n}\n\n");
 
-        out.push_str(
-            "pub fn core_registry_field_kind_by_property_key(key: u16) -> Option<CoreRegistryFieldKind> {\n",
-        );
-        out.push_str("    match key {\n");
-        for (key, property) in &first_properties {
-            let Some(kind) = core_registry_field_kind_variant(*property)? else {
-                continue;
-            };
-            out.push_str(&format!(
-                "        {key} => Some(CoreRegistryFieldKind::{kind}),\n"
-            ));
+        let mut out = String::new();
+        out.push_str("const PROP_FLAG_KIND_MASK: u8 = 0x0f;\n");
+        out.push_str("const PROP_FLAG_ENCODED: u8 = 0x10;\n");
+        out.push_str("const PROP_FLAG_IS_ID: u8 = 0x20;\n\n");
+
+        out.push_str("static PROP_KEY_FLAGS_DENSE: &[u8] = &[\n");
+        for chunk in dense.chunks(16) {
+            out.push_str("    ");
+            for (i, &val) in chunk.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&format!("{val},"));
+            }
+            out.push('\n');
         }
+        out.push_str("];\n\n");
+
+        out.push_str("static PROP_KEY_FLAGS_SPARSE: &[(u16, u8)] = &[\n");
+        for chunk in sparse.chunks(8) {
+            out.push_str("    ");
+            for (i, &(k, flags)) in chunk.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&format!("({k}, {flags}),"));
+            }
+            out.push('\n');
+        }
+        out.push_str("];\n\n");
+
+        out.push_str("fn property_key_flags(key: u16) -> u8 {\n");
+        out.push_str("    if let Some(&flags) = PROP_KEY_FLAGS_DENSE.get(usize::from(key)) {\n");
+        out.push_str("        return flags;\n");
+        out.push_str("    }\n");
+        out.push_str("    PROP_KEY_FLAGS_SPARSE\n");
+        out.push_str("        .binary_search_by_key(&key, |&(k, _)| k)\n");
+        out.push_str("        .ok()\n");
+        out.push_str("        .and_then(|pos| PROP_KEY_FLAGS_SPARSE.get(pos))\n");
+        out.push_str("        .map_or(0, |&(_, flags)| flags)\n");
+        out.push_str("}\n\n");
+
+        out.push_str("fn decode_field_kind(code: u8) -> Option<FieldKind> {\n");
+        out.push_str("    match code {\n");
+        out.push_str("        1 => Some(FieldKind::Bool),\n");
+        out.push_str("        2 => Some(FieldKind::Bytes),\n");
+        out.push_str("        3 => Some(FieldKind::Callback),\n");
+        out.push_str("        4 => Some(FieldKind::Color),\n");
+        out.push_str("        5 => Some(FieldKind::Double),\n");
+        out.push_str("        6 => Some(FieldKind::Int),\n");
+        out.push_str("        7 => Some(FieldKind::String),\n");
+        out.push_str("        8 => Some(FieldKind::Uint),\n");
         out.push_str("        _ => None,\n");
         out.push_str("    }\n");
         out.push_str("}\n\n");
 
-        out.push_str("pub fn is_signed_int_property_key(key: u16) -> bool {\n    match key {\n");
-        for (key, property) in &first_properties {
-            if matches!(
-                core_registry_setter_field_kind(*property)?,
-                Some(FieldKind::Int)
-            ) {
-                out.push_str(&format!("        {key} => true,\n"));
-            }
-        }
-        out.push_str("        _ => false,\n    }\n}\n\n");
+        out.push_str("pub fn is_id_property_key(key: u16) -> bool {\n");
+        out.push_str("    (property_key_flags(key) & PROP_FLAG_IS_ID) != 0\n");
+        out.push_str("}\n\n");
+
+        out.push_str(
+            "pub fn core_registry_field_kind_by_property_key(key: u16) -> Option<CoreRegistryFieldKind> {\n",
+        );
+        out.push_str("    match property_key_flags(key) & PROP_FLAG_KIND_MASK {\n");
+        out.push_str("        1 => Some(CoreRegistryFieldKind::Bool),\n");
+        out.push_str("        2 | 7 => Some(CoreRegistryFieldKind::StringOrBytes),\n");
+        out.push_str("        4 => Some(CoreRegistryFieldKind::Color),\n");
+        out.push_str("        5 => Some(CoreRegistryFieldKind::Double),\n");
+        out.push_str("        6 => Some(CoreRegistryFieldKind::Int),\n");
+        out.push_str("        8 => Some(CoreRegistryFieldKind::Uint),\n");
+        out.push_str("        _ => None,\n");
+        out.push_str("    }\n");
+        out.push_str("}\n\n");
+
+        out.push_str("pub fn is_signed_int_property_key(key: u16) -> bool {\n");
+        out.push_str("    let flags = property_key_flags(key);\n");
+        out.push_str("    (flags & PROP_FLAG_ENCODED) == 0 && (flags & PROP_FLAG_KIND_MASK) == 6\n");
+        out.push_str("}\n\n");
 
         out.push_str(
             "pub fn core_registry_setter_field_kind_by_property_key(key: u16) -> Option<FieldKind> {\n",
         );
-        out.push_str("    match key {\n");
-        for (key, property) in &first_properties {
-            let Some(kind) = core_registry_setter_field_kind(*property)? else {
-                continue;
-            };
-            out.push_str(&format!(
-                "        {key} => Some(FieldKind::{}),\n",
-                kind.variant()
-            ));
-        }
-        out.push_str("        _ => None,\n");
+        out.push_str("    let flags = property_key_flags(key);\n");
+        out.push_str("    let kind = flags & PROP_FLAG_KIND_MASK;\n");
+        out.push_str("    if (flags & PROP_FLAG_ENCODED) != 0 || kind == 2 {\n");
+        out.push_str("        return None;\n");
         out.push_str("    }\n");
+        out.push_str("    decode_field_kind(kind)\n");
         out.push_str("}\n\n");
 
         out.push_str(
             "pub fn core_registry_getter_field_kind_by_property_key(key: u16) -> Option<FieldKind> {\n",
         );
-        out.push_str("    match key {\n");
-        for (key, property) in &first_properties {
-            let Some(kind) = core_registry_getter_field_kind(*property)? else {
-                continue;
-            };
-            out.push_str(&format!(
-                "        {key} => Some(FieldKind::{}),\n",
-                kind.variant()
-            ));
-        }
-        out.push_str("        _ => None,\n");
+        out.push_str("    let flags = property_key_flags(key);\n");
+        out.push_str("    let kind = flags & PROP_FLAG_KIND_MASK;\n");
+        out.push_str("    if (flags & PROP_FLAG_ENCODED) != 0 || kind == 2 || kind == 3 {\n");
+        out.push_str("        return None;\n");
         out.push_str("    }\n");
+        out.push_str("    decode_field_kind(kind)\n");
         out.push_str("}\n\n");
 
         Ok(out)
@@ -1679,77 +1746,17 @@ impl Schema {
 
     fn render_bitmask_passthrough_lookup_table(
         &self,
-        defs: &[RuntimeDefinition<'_>],
-        mixins: &[RuntimeDefinition<'_>],
+        _defs: &[RuntimeDefinition<'_>],
+        _mixins: &[RuntimeDefinition<'_>],
     ) -> Result<String> {
-        let mut index_by_name = BTreeMap::new();
-        for (index, def) in defs.iter().enumerate() {
-            index_by_name.insert(def.name.as_str(), index);
-        }
-
-        let properties_by_definition = defs
-            .iter()
-            .map(sorted_runtime_properties)
-            .collect::<Vec<_>>();
-        let mut entries = BTreeMap::<(u16, u16), RenderedBitmask<'_>>::new();
-
-        for def in defs {
-            let mut owner_indices = vec![
-                *index_by_name
-                    .get(def.name.as_str())
-                    .expect("definition index was inserted"),
-            ];
-            for ancestor in self.ancestor_names(&def.file)? {
-                let ancestor_index = *index_by_name
-                    .get(ancestor.as_str())
-                    .with_context(|| format!("ancestor {ancestor} missing from runtime defs"))?;
-                owner_indices.push(ancestor_index);
-            }
-
-            for owner_index in owner_indices {
-                for property in properties_by_definition[owner_index].iter().copied() {
-                    let Some(bitmask) = self.bitmask_passthrough(property, &defs[owner_index].file)
-                    else {
-                        continue;
-                    };
-                    for property_key in generated_property_keys(property) {
-                        entries.entry((def.key, property_key)).or_insert(bitmask);
-                    }
-                }
-            }
-            for mixin in mixins {
-                if !def.runtime_mixins.contains(&mixin.name) {
-                    continue;
-                }
-                for property in sorted_runtime_properties(mixin) {
-                    if let Some(bitmask) = self.bitmask_passthrough(property, &mixin.file) {
-                        for property_key in generated_property_keys(property) {
-                            entries.entry((def.key, property_key)).or_insert(bitmask);
-                        }
-                    }
-                }
-            }
-        }
-
         let mut out = String::new();
         out.push_str("pub fn bitmask_passthrough_by_key_in_hierarchy(\n");
         out.push_str("    type_key: u16,\n");
         out.push_str("    property_key: u16,\n");
         out.push_str(") -> Option<BitmaskPassthrough> {\n");
-        out.push_str("    match (type_key, property_key) {\n");
-        for ((type_key, property_key), bitmask) in entries {
-            out.push_str(&format!(
-                "        ({type_key}, {property_key}) => Some(BitmaskPassthrough {{ target: {}, bit: {}, width: {}, host_provided: {} }}),\n",
-                rust_string(bitmask.target),
-                bitmask.bit,
-                bitmask.width,
-                bitmask.host_provided,
-            ));
-        }
-        out.push_str("        _ => None,\n");
-        out.push_str("    }\n");
+        out.push_str("    property_by_key_in_hierarchy(type_key, property_key)\n");
+        out.push_str("        .and_then(|(_, property)| property.bitmask_passthrough)\n");
         out.push_str("}\n\n");
-
         Ok(out)
     }
 
@@ -2265,38 +2272,6 @@ fn field_kind_for_entry(property: RawPropertyEntry<'_>) -> Result<FieldKind> {
             property.raw.runtime_type()
         )
     })
-}
-
-fn core_registry_field_kind_variant(
-    property: RawPropertyEntry<'_>,
-) -> Result<Option<&'static str>> {
-    Ok(match field_kind_for_entry(property)? {
-        FieldKind::Uint => Some("Uint"),
-        FieldKind::Int => Some("Int"),
-        FieldKind::String | FieldKind::Bytes => Some("StringOrBytes"),
-        FieldKind::Double => Some("Double"),
-        FieldKind::Color => Some("Color"),
-        FieldKind::Bool => Some("Bool"),
-        FieldKind::Callback => None,
-    })
-}
-
-fn core_registry_setter_field_kind(property: RawPropertyEntry<'_>) -> Result<Option<FieldKind>> {
-    let field = field_kind_for_entry(property)?;
-    if property.raw.encoded || matches!(field, FieldKind::Bytes) {
-        Ok(None)
-    } else {
-        Ok(Some(field))
-    }
-}
-
-fn core_registry_getter_field_kind(property: RawPropertyEntry<'_>) -> Result<Option<FieldKind>> {
-    let field = field_kind_for_entry(property)?;
-    if property.raw.encoded || matches!(field, FieldKind::Bytes | FieldKind::Callback) {
-        Ok(None)
-    } else {
-        Ok(Some(field))
-    }
 }
 
 #[derive(Debug, Deserialize)]

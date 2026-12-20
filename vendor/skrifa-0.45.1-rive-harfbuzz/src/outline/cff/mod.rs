@@ -232,6 +232,135 @@ impl<'a> Outlines<'a> {
         })
     }
 
+    /// Creates an unhinted subfont without instantiating CFF hinting state.
+    pub(crate) fn subfont_unhinted(
+        &self,
+        index: u32,
+        size: Option<f32>,
+        coords: &[F2Dot14],
+    ) -> Result<UnhintedSubfont, Error> {
+        let font_dict = self.parse_font_dict(index)?;
+        let blend_state = self
+            .top_dict
+            .var_store
+            .clone()
+            .map(|store| BlendState::new(store, coords, 0))
+            .transpose()?;
+        let private_dict = UnhintedPrivateDict::new(
+            self.offset_data,
+            font_dict.private_dict_range,
+            blend_state,
+        )?;
+        let upem = self.units_per_em as i32;
+        let mut scale = match size {
+            Some(ppem) if upem > 0 => {
+                Some(Fixed::from_bits((ppem * 64.) as i32) / Fixed::from_bits(upem))
+            }
+            _ => None,
+        };
+        let font_matrix = if let Some(top_matrix) = self.top_dict.font_matrix {
+            if let Some(sub_matrix) = font_dict.font_matrix {
+                let scaling = if top_matrix.scale > 1 && sub_matrix.scale > 1 {
+                    top_matrix.scale.min(sub_matrix.scale)
+                } else {
+                    1
+                };
+                let matrix =
+                    transform::combine_scaled(&top_matrix.matrix, &sub_matrix.matrix, scaling);
+                let upem = Fixed::from_bits(sub_matrix.scale).mul_div(
+                    Fixed::from_bits(top_matrix.scale),
+                    Fixed::from_bits(scaling),
+                );
+                Some(
+                    ScaledFontMatrix {
+                        matrix,
+                        scale: upem.to_bits(),
+                    }
+                    .normalize(),
+                )
+            } else {
+                Some(top_matrix)
+            }
+        } else {
+            font_dict.font_matrix.map(|matrix| matrix.normalize())
+        };
+        let mut font_matrix = if let Some(matrix) = font_matrix {
+            if matrix.scale != upem {
+                let original_scale = scale.unwrap_or(Fixed::from_i32(64));
+                scale = Some(
+                    original_scale.mul_div(Fixed::from_bits(upem), Fixed::from_bits(matrix.scale)),
+                );
+            }
+            Some(matrix.matrix)
+        } else {
+            None
+        };
+        if font_matrix == Some(FontMatrix::IDENTITY) {
+            font_matrix = None;
+        }
+        Ok(UnhintedSubfont {
+            is_cff2: self.is_cff2(),
+            scale,
+            subrs_offset: private_dict.subrs_offset,
+            store_index: private_dict.store_index,
+            font_matrix,
+            default_width: private_dict.default_width,
+            nominal_width: private_dict.nominal_width,
+        })
+    }
+
+    /// Loads and scales an unhinted outline without linking CFF hinting sinks.
+    pub(crate) fn draw_unhinted(
+        &self,
+        subfont: &UnhintedSubfont,
+        glyph_id: GlyphId,
+        coords: &[F2Dot14],
+        pen: &mut impl OutlinePen,
+    ) -> Result<Option<f32>, Error> {
+        let cff_data = self.offset_data.as_bytes();
+        let charstrings = self.top_dict.charstrings.clone();
+        let charstring_data = charstrings.get(glyph_id.to_u32() as usize)?;
+        let subrs = subfont.subrs(self)?;
+        let blend_state = subfont.blend_state(self, coords)?;
+        let cs_eval = CharstringEvaluator {
+            cff_data,
+            charstrings,
+            global_subrs: self.global_subrs.clone(),
+            subrs,
+            blend_state,
+            charstring_data,
+        };
+        let mut pen_sink = PenSink::new(pen);
+        let mut simplifying_adapter = NopFilterSink::new(&mut pen_sink);
+        let mut transform = Transform {
+            matrix: FontMatrix::IDENTITY,
+            scale: subfont.scale,
+        };
+        let maybe_width = if let Some(matrix) = subfont.font_matrix {
+            transform.matrix = matrix;
+            let mut transform_sink =
+                TransformSink::from_matrix_scale(&mut simplifying_adapter, matrix, subfont.scale);
+            cs_eval.evaluate(&mut transform_sink)
+        } else {
+            let mut scaling_adapter = TransformSink::from_matrix_scale(
+                &mut simplifying_adapter,
+                FontMatrix::IDENTITY,
+                subfont.scale,
+            );
+            cs_eval.evaluate(&mut scaling_adapter)
+        }?;
+        Ok(maybe_width
+            .map(|w| w + subfont.nominal_width)
+            .or(subfont.default_width)
+            .or_else(|| {
+                Some(Fixed::from_i32(
+                    self.glyph_metrics.advance_width(glyph_id, coords),
+                ))
+            })
+            .map(|w| transform.transform_h_metric(w).to_f32())
+            .filter(|w| *w >= 0.0))
+    }
+
     /// Loads and scales an outline for the given subfont instance, glyph
     /// identifier and normalized variation coordinates.
     ///
@@ -419,6 +548,78 @@ impl Subfont {
         } else {
             Ok(None)
         }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct UnhintedSubfont {
+    is_cff2: bool,
+    scale: Option<Fixed>,
+    subrs_offset: Option<usize>,
+    store_index: u16,
+    font_matrix: Option<FontMatrix>,
+    default_width: Option<Fixed>,
+    nominal_width: Fixed,
+}
+
+impl UnhintedSubfont {
+    fn subrs<'a>(&self, scaler: &Outlines<'a>) -> Result<Option<Index<'a>>, Error> {
+        if let Some(subrs_offset) = self.subrs_offset {
+            let offset_data = scaler.offset_data.as_bytes();
+            let index_data = offset_data.get(subrs_offset..).unwrap_or_default();
+            Ok(Some(Index::new(index_data, self.is_cff2)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn blend_state<'a>(
+        &self,
+        scaler: &Outlines<'a>,
+        coords: &'a [F2Dot14],
+    ) -> Result<Option<BlendState<'a>>, Error> {
+        if let Some(var_store) = scaler.top_dict.var_store.clone() {
+            Ok(Some(BlendState::new(var_store, coords, self.store_index)?))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[derive(Default)]
+struct UnhintedPrivateDict {
+    subrs_offset: Option<usize>,
+    store_index: u16,
+    default_width: Option<Fixed>,
+    nominal_width: Fixed,
+}
+
+impl UnhintedPrivateDict {
+    fn new(
+        data: FontData,
+        range: Range<usize>,
+        blend_state: Option<BlendState<'_>>,
+    ) -> Result<Self, Error> {
+        let private_dict_data = data.read_array(range.clone())?;
+        let mut dict = Self::default();
+        for entry in dict::entries(private_dict_data, blend_state) {
+            use dict::Entry::*;
+            match entry? {
+                DefaultWidthX(width) => dict.default_width = Some(width.floor()),
+                NominalWidthX(width) => dict.nominal_width = width.floor(),
+                SubrsOffset(offset) => {
+                    dict.subrs_offset = Some(
+                        range
+                            .start
+                            .checked_add(offset)
+                            .ok_or(ReadError::OutOfBounds)?,
+                    )
+                }
+                VariationStoreIndex(index) => dict.store_index = index,
+                _ => {}
+            }
+        }
+        Ok(dict)
     }
 }
 

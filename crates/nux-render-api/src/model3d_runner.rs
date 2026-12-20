@@ -39,11 +39,21 @@ pub const MODEL3D_UBO_BYTE_SIZE: usize = 368;
 const ROW_ALIGNMENT: u32 = 256;
 
 /// SHA-256 of the exact repository-embedded, unsigned-enveloped
-/// `crates/nux-model3d/shaders/model3d_pbr.rstb` binary. Only bytes matching
-/// this exact digest are granted built-in native Metal/Vulkan provenance.
+/// `crates/nux-model3d/shaders/model3d_pbr.rstb` binary (4-backend `All`,
+/// iOS `AppleMetal`, and Android `AndroidVulkan` canonical slices). Only bytes
+/// matching one of these exact digests are granted built-in native Metal/Vulkan
+/// provenance.
 const BUILTIN_MODEL3D_PBR_SHA256: [u8; 32] = [
     0x73, 0x2e, 0x80, 0x59, 0x7d, 0xa0, 0x57, 0x43, 0x70, 0x20, 0x12, 0xc9, 0xc6, 0x10, 0xb1, 0x36,
     0x41, 0x7d, 0xde, 0x7b, 0xba, 0x11, 0xf9, 0x6b, 0x57, 0xdc, 0x7a, 0x2e, 0x6b, 0x69, 0x87, 0x2a,
+];
+const BUILTIN_MODEL3D_PBR_APPLE_METAL_SHA256: [u8; 32] = [
+    0x76, 0x0c, 0x75, 0xfb, 0x09, 0x4d, 0x44, 0xf1, 0x94, 0x06, 0x8d, 0x68, 0xc9, 0xf2, 0xa7, 0xe5,
+    0x60, 0x8d, 0x45, 0xcd, 0xe7, 0x6c, 0xaf, 0x3e, 0xee, 0x82, 0x41, 0xb4, 0xe2, 0x04, 0x38, 0xc9,
+];
+const BUILTIN_MODEL3D_PBR_ANDROID_VULKAN_SHA256: [u8; 32] = [
+    0xb7, 0xff, 0x63, 0xb3, 0x47, 0x10, 0xc0, 0x4c, 0x9b, 0x80, 0xa6, 0x7c, 0xa3, 0x0d, 0x3c, 0x7c,
+    0xd0, 0xb2, 0x37, 0xfd, 0xbf, 0xfe, 0xbe, 0x1d, 0x6c, 0x88, 0xa4, 0xcf, 0x9b, 0x15, 0x7f, 0x02,
 ];
 
 /// glTF texture address mode mapped to ORE `WrapMode`.
@@ -871,7 +881,10 @@ pub fn decode_builtin_pbr_artifact(
     profile: GpuCanvasShaderProfile,
 ) -> Result<GpuCanvasShaderArtifact, String> {
     let digest: [u8; 32] = Sha256::digest(rstb_bytes).into();
-    let provenance = if digest == BUILTIN_MODEL3D_PBR_SHA256 {
+    let provenance = if digest == BUILTIN_MODEL3D_PBR_SHA256
+        || digest == BUILTIN_MODEL3D_PBR_APPLE_METAL_SHA256
+        || digest == BUILTIN_MODEL3D_PBR_ANDROID_VULKAN_SHA256
+    {
         Some(GpuCanvasShaderProvenance {
             artifact_size: rstb_bytes.len() as u64,
             artifact_sha256: digest,
@@ -1407,6 +1420,15 @@ fn compile_pbr_pipelines(
 mod tests {
     use super::*;
 
+    fn make_enveloped_slice(
+        full: &[u8],
+        target: crate::shader_asset::RstbTargetProfile,
+    ) -> Vec<u8> {
+        let mut out = vec![0u8];
+        out.extend_from_slice(&crate::shader_asset::slice_rstb(&full[1..], target).unwrap());
+        out
+    }
+
     #[test]
     fn embedded_pbr_rstb_decodes_on_all_four_profiles() {
         for profile in [
@@ -1415,13 +1437,99 @@ mod tests {
             GpuCanvasShaderProfile::TrustedAppleMetal,
             GpuCanvasShaderProfile::TrustedVulkanSpirV,
         ] {
-            let decoded = decode_builtin_pbr_artifact(nux_model3d::pbr_shader_rstb(), profile);
+            let decoded = decode_builtin_pbr_artifact(nux_model3d::RAW_MODEL3D_PBR_RSTB, profile);
+            assert!(
+                decoded.is_ok(),
+                "full model3d_pbr.rstb failed to decode on {profile:?}: {:?}",
+                decoded.err()
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_pbr_rstb_matches_target_slice_and_decodes() {
+        let (expected_bytes, expected_profiles): (Vec<u8>, &[GpuCanvasShaderProfile]) =
+            match nux_model3d::EMBEDDED_SHADER_PROFILE {
+                "all" => (
+                    nux_model3d::RAW_MODEL3D_PBR_RSTB.to_vec(),
+                    &[
+                        GpuCanvasShaderProfile::WebGpu,
+                        GpuCanvasShaderProfile::WebGl2,
+                        GpuCanvasShaderProfile::TrustedAppleMetal,
+                        GpuCanvasShaderProfile::TrustedVulkanSpirV,
+                    ],
+                ),
+                "web" => (
+                    make_enveloped_slice(
+                        nux_model3d::RAW_MODEL3D_PBR_RSTB,
+                        crate::shader_asset::RstbTargetProfile::Web,
+                    ),
+                    &[
+                        GpuCanvasShaderProfile::WebGpu,
+                        GpuCanvasShaderProfile::WebGl2,
+                    ],
+                ),
+                "apple_metal" => (
+                    make_enveloped_slice(
+                        nux_model3d::RAW_MODEL3D_PBR_RSTB,
+                        crate::shader_asset::RstbTargetProfile::AppleMetal,
+                    ),
+                    &[GpuCanvasShaderProfile::TrustedAppleMetal],
+                ),
+                "android_vulkan" => (
+                    make_enveloped_slice(
+                        nux_model3d::RAW_MODEL3D_PBR_RSTB,
+                        crate::shader_asset::RstbTargetProfile::AndroidVulkan,
+                    ),
+                    &[GpuCanvasShaderProfile::TrustedVulkanSpirV],
+                ),
+                other => panic!("unexpected EMBEDDED_SHADER_PROFILE {other}"),
+            };
+        let embedded = nux_model3d::pbr_shader_rstb();
+        assert_eq!(embedded, expected_bytes.as_slice());
+        for &profile in expected_profiles {
+            let decoded = decode_builtin_pbr_artifact(embedded, profile);
             assert!(
                 decoded.is_ok(),
                 "embedded model3d_pbr.rstb failed to decode on {profile:?}: {:?}",
                 decoded.err()
             );
         }
+    }
+
+    #[test]
+    fn target_sliced_pbr_rstb_preserves_provenance_and_decodes() {
+        let full = nux_model3d::RAW_MODEL3D_PBR_RSTB;
+        let web = make_enveloped_slice(full, crate::shader_asset::RstbTargetProfile::Web);
+        assert!(decode_builtin_pbr_artifact(&web, GpuCanvasShaderProfile::WebGpu).is_ok());
+        assert!(decode_builtin_pbr_artifact(&web, GpuCanvasShaderProfile::WebGl2).is_ok());
+        assert!(
+            decode_builtin_pbr_artifact(&web, GpuCanvasShaderProfile::TrustedAppleMetal).is_err()
+        );
+        let apple = make_enveloped_slice(full, crate::shader_asset::RstbTargetProfile::AppleMetal);
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&apple)),
+            BUILTIN_MODEL3D_PBR_APPLE_METAL_SHA256
+        );
+        assert!(
+            decode_builtin_pbr_artifact(&apple, GpuCanvasShaderProfile::TrustedAppleMetal).is_ok()
+        );
+        let mut bad_apple = apple.clone();
+        bad_apple.push(0);
+        assert!(
+            decode_builtin_pbr_artifact(&bad_apple, GpuCanvasShaderProfile::TrustedAppleMetal)
+                .is_err()
+        );
+        let android =
+            make_enveloped_slice(full, crate::shader_asset::RstbTargetProfile::AndroidVulkan);
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&android)),
+            BUILTIN_MODEL3D_PBR_ANDROID_VULKAN_SHA256
+        );
+        assert!(
+            decode_builtin_pbr_artifact(&android, GpuCanvasShaderProfile::TrustedVulkanSpirV)
+                .is_ok()
+        );
     }
 
     #[test]

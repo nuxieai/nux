@@ -186,6 +186,7 @@ pub struct DrawSettings<'a> {
 impl<'a> DrawSettings<'a> {
     /// Creates settings for an unhinted draw operation with the given size and
     /// location in variation space.
+    #[inline(always)]
     pub fn unhinted(size: Size, location: impl Into<LocationRef<'a>>) -> Self {
         Self {
             instance: DrawInstance::Unhinted(size, location.into()),
@@ -229,6 +230,7 @@ impl<'a> DrawSettings<'a> {
     /// Builder method to control nuances of [`glyf`](https://learn.microsoft.com/en-us/typography/opentype/spec/glyf) pointstream interpretation.
     ///
     /// Meant for use when trying to match legacy code behavior in Rust.
+    #[inline(always)]
     pub fn with_path_style(mut self, path_style: PathStyle) -> Self {
         self.path_style = path_style;
         self
@@ -350,6 +352,7 @@ impl<'a> OutlineGlyph<'a> {
 
     /// Draws the outline glyph with the given settings and emits the resulting
     /// path commands to the specified pen.
+    #[inline(always)]
     pub fn draw<'s>(
         &self,
         settings: impl Into<DrawSettings<'a>>,
@@ -361,7 +364,7 @@ impl<'a> OutlineGlyph<'a> {
                 self.draw_unhinted(size, location, settings.memory, settings.path_style, pen)
             }
             (DrawInstance::Unhinted(size, location), PathStyle::HarfBuzz) => {
-                self.draw_unhinted(size, location, settings.memory, settings.path_style, pen)
+                self.draw_unhinted_harfbuzz_with_memory(size, location, settings.memory, pen)
             }
             (
                 DrawInstance::Hinted {
@@ -400,7 +403,47 @@ impl<'a> OutlineGlyph<'a> {
         }
     }
 
-    fn draw_unhinted(
+    pub(crate) fn draw_unhinted_harfbuzz_with_memory(
+        &self,
+        size: Size,
+        location: impl Into<LocationRef<'a>>,
+        user_memory: Option<&mut [u8]>,
+        pen: &mut impl OutlinePen,
+    ) -> Result<AdjustedMetrics, DrawError> {
+        let ppem = size.ppem();
+        let coords = location.into().effective_coords();
+        match &self.kind {
+            OutlineKind::Glyf(glyf, outline) => {
+                with_temporary_memory(self, Hinting::None, user_memory, |buf| {
+                    let scaled_outline = HarfBuzzScaler::unhinted(glyf, outline, buf, ppem, coords)?
+                        .scale(&outline.glyph, outline.glyph_id)?;
+                    scaled_outline.to_path(PathStyle::HarfBuzz, pen)?;
+                    Ok(AdjustedMetrics {
+                        has_overlaps: outline.has_overlaps,
+                        lsb: Some(scaled_outline.adjusted_lsb()),
+                        advance_width: Some(scaled_outline.adjusted_advance_width()),
+                    })
+                })
+            }
+            OutlineKind::Cff(cff, glyph_id, subfont_ix) => {
+                let subfont = cff.subfont_unhinted(*subfont_ix, ppem, coords)?;
+                let advance_width = cff.draw_unhinted(&subfont, *glyph_id, coords, pen)?;
+                Ok(AdjustedMetrics {
+                    has_overlaps: false,
+                    lsb: None,
+                    advance_width,
+                })
+            }
+            OutlineKind::Varc(varc, outline) => {
+                with_temporary_memory(self, Hinting::None, user_memory, |buf| {
+                    varc.draw_harfbuzz(outline, buf, size, coords, pen)?;
+                    Ok(AdjustedMetrics::default())
+                })
+            }
+        }
+    }
+
+    pub(crate) fn draw_unhinted(
         &self,
         size: Size,
         location: impl Into<LocationRef<'a>>,
@@ -416,7 +459,7 @@ impl<'a> OutlineGlyph<'a> {
                     let (lsb, advance_width) = match path_style {
                         PathStyle::FreeType => {
                             let scaled_outline =
-                                FreeTypeScaler::unhinted(glyf, outline, buf, ppem, coords)?
+                                FreeTypeScaler::<false>::unhinted(glyf, outline, buf, ppem, coords)?
                                     .scale(&outline.glyph, outline.glyph_id)?;
                             scaled_outline.to_path(path_style, pen)?;
                             (
@@ -444,8 +487,8 @@ impl<'a> OutlineGlyph<'a> {
                 })
             }
             OutlineKind::Cff(cff, glyph_id, subfont_ix) => {
-                let subfont = cff.subfont(*subfont_ix, ppem, coords)?;
-                let advance_width = cff.draw(&subfont, *glyph_id, coords, false, pen)?;
+                let subfont = cff.subfont_unhinted(*subfont_ix, ppem, coords)?;
+                let advance_width = cff.draw_unhinted(&subfont, *glyph_id, coords, pen)?;
                 Ok(AdjustedMetrics {
                     has_overlaps: false,
                     lsb: None,
@@ -475,8 +518,9 @@ impl<'a> OutlineGlyph<'a> {
         match &self.kind {
             OutlineKind::Glyf(glyf, outline) => {
                 with_temporary_memory(self, Hinting::None, user_memory, |buf| {
-                    let outline = FreeTypeScaler::unhinted(glyf, outline, buf, ppem, coords)?
-                        .scale(&outline.glyph, outline.glyph_id)?;
+                    let outline =
+                        FreeTypeScaler::<false>::unhinted(glyf, outline, buf, ppem, coords)?
+                            .scale(&outline.glyph, outline.glyph_id)?;
                     sink.try_reserve(outline.points.len())?;
                     let mut contour_start = 0;
                     for contour_end in outline.contours.iter().map(|contour| *contour as usize) {
@@ -532,8 +576,9 @@ impl<'a> OutlineGlyph<'a> {
         match &self.kind {
             OutlineKind::Glyf(glyf, outline) => {
                 with_temporary_memory(self, Hinting::None, user_memory, |buf| {
-                    let scaled = FreeTypeScaler::unhinted(glyf, outline, buf, ppem, coords)?
-                        .scale(&outline.glyph, outline.glyph_id)?;
+                    let scaled =
+                        FreeTypeScaler::<false>::unhinted(glyf, outline, buf, ppem, coords)?
+                            .scale(&outline.glyph, outline.glyph_id)?;
                     callback(&scaled)
                 })
             }

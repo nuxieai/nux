@@ -74,12 +74,66 @@ pub fn builtin_css_filter_rstb() -> &'static [u8] {
         .as_ref()
 }
 
-/// SHA-256 of the exact repository-embedded `shaders/css_filter.rstb` binary.
-/// Native Metal/Vulkan provenance is granted ONLY when bytes match this digest.
-pub const BUILTIN_CSS_FILTER_SHA256: [u8; 32] = [
+/// SHA-256 of the full 4-backend `shaders/css_filter.rstb` binary.
+const BUILTIN_CSS_FILTER_FULL_SHA256: [u8; 32] = [
     0x22, 0xce, 0xd7, 0xfe, 0x83, 0x75, 0xa3, 0x80, 0xb2, 0xaa, 0xe4, 0xb1, 0x50, 0x8b, 0xe9, 0x4a,
     0x29, 0x4e, 0x90, 0x3c, 0x4d, 0x83, 0xbe, 0x90, 0xa0, 0x5b, 0x94, 0x6b, 0x60, 0x0b, 0xdc, 0x2d,
 ];
+#[cfg(any(test, all(not(feature = "builtin-shaders-all"), target_arch = "wasm32")))]
+const BUILTIN_CSS_FILTER_WEB_SHA256: [u8; 32] = [
+    0xaa, 0xf9, 0x6f, 0x6f, 0xb6, 0x6f, 0xe6, 0x43, 0xd4, 0x55, 0x9f, 0xf4, 0xcf, 0xf8, 0xac, 0x4a,
+    0xb7, 0xee, 0x53, 0x98, 0xe3, 0x7a, 0xcc, 0x07, 0x1c, 0x8f, 0x91, 0x02, 0x83, 0x68, 0x96, 0x60,
+];
+const BUILTIN_CSS_FILTER_APPLE_METAL_SHA256: [u8; 32] = [
+    0x72, 0xfd, 0x34, 0x70, 0x18, 0xc7, 0x25, 0xc2, 0x4c, 0x90, 0xb2, 0x76, 0xbb, 0xbe, 0x82, 0xe3,
+    0x3c, 0x69, 0x3f, 0x89, 0xfd, 0xbd, 0x94, 0x2a, 0x26, 0x1f, 0xb8, 0x33, 0xd2, 0x5e, 0x87, 0xdd,
+];
+const BUILTIN_CSS_FILTER_ANDROID_VULKAN_SHA256: [u8; 32] = [
+    0x81, 0x22, 0x40, 0x8b, 0x5e, 0x02, 0x5b, 0xaa, 0x96, 0xa1, 0xb6, 0x9c, 0xab, 0x9a, 0x8c, 0x94,
+    0xc8, 0x3f, 0xc4, 0x49, 0x15, 0x0c, 0x25, 0xb0, 0x0b, 0xc1, 0xe8, 0x75, 0x0f, 0x54, 0x24, 0x82,
+];
+
+/// SHA-256 of the exact `builtin_css_filter_rstb()` binary embedded for the
+/// current target and feature configuration (`All`, `Web`, `AppleMetal`, or
+/// `AndroidVulkan` canonical slice).
+#[cfg(any(
+    feature = "builtin-shaders-all",
+    all(
+        not(target_arch = "wasm32"),
+        any(
+            feature = "builtin-shaders-wgsl",
+            all(target_os = "ios", feature = "builtin-shaders-spirv"),
+            all(not(target_os = "ios"), not(target_os = "android"))
+        )
+    )
+))]
+pub const BUILTIN_CSS_FILTER_SHA256: [u8; 32] = BUILTIN_CSS_FILTER_FULL_SHA256;
+
+/// SHA-256 of the exact `builtin_css_filter_rstb()` binary embedded for the
+/// current target and feature configuration (`Web` canonical slice).
+#[cfg(all(not(feature = "builtin-shaders-all"), target_arch = "wasm32"))]
+pub const BUILTIN_CSS_FILTER_SHA256: [u8; 32] = BUILTIN_CSS_FILTER_WEB_SHA256;
+
+/// SHA-256 of the exact `builtin_css_filter_rstb()` binary embedded for the
+/// current target and feature configuration (`AppleMetal` canonical slice).
+#[cfg(all(
+    not(feature = "builtin-shaders-all"),
+    not(feature = "builtin-shaders-wgsl"),
+    not(feature = "builtin-shaders-spirv"),
+    not(target_arch = "wasm32"),
+    target_os = "ios"
+))]
+pub const BUILTIN_CSS_FILTER_SHA256: [u8; 32] = BUILTIN_CSS_FILTER_APPLE_METAL_SHA256;
+
+/// SHA-256 of the exact `builtin_css_filter_rstb()` binary embedded for the
+/// current target and feature configuration (`AndroidVulkan` canonical slice).
+#[cfg(all(
+    not(feature = "builtin-shaders-all"),
+    not(feature = "builtin-shaders-wgsl"),
+    not(target_arch = "wasm32"),
+    target_os = "android"
+))]
+pub const BUILTIN_CSS_FILTER_SHA256: [u8; 32] = BUILTIN_CSS_FILTER_ANDROID_VULKAN_SHA256;
 
 /// Row-major `5x4` CSS RGBA color matrix applied in straight-alpha space:
 /// `out = clamp(M * [r, g, b, a] + offset, 0, 1)`.
@@ -436,7 +490,10 @@ pub fn decode_builtin_filter_artifact(
     profile: GpuCanvasShaderProfile,
 ) -> Result<GpuCanvasShaderArtifact, String> {
     let digest: [u8; 32] = Sha256::digest(rstb_bytes).into();
-    let provenance = if digest == BUILTIN_CSS_FILTER_SHA256 {
+    let provenance = if digest == BUILTIN_CSS_FILTER_FULL_SHA256
+        || digest == BUILTIN_CSS_FILTER_APPLE_METAL_SHA256
+        || digest == BUILTIN_CSS_FILTER_ANDROID_VULKAN_SHA256
+    {
         Some(GpuCanvasShaderProvenance {
             artifact_size: rstb_bytes.len() as u64,
             artifact_sha256: digest,
@@ -1547,12 +1604,204 @@ fn unpack_argb_straight(color: ColorInt) -> (f32, f32, f32, f32) {
 mod tests {
     use super::*;
 
+    const RAW_CSS_FILTER_RSTB: &[u8] = include_bytes!("../shaders/css_filter.rstb");
+
+    fn make_enveloped_slice(
+        full: &[u8],
+        target: crate::shader_asset::RstbTargetProfile,
+    ) -> Vec<u8> {
+        let mut out = vec![0u8];
+        out.extend_from_slice(&crate::shader_asset::slice_rstb(&full[1..], target).unwrap());
+        out
+    }
+
+    fn expected_embedded_slice_and_profiles() -> (Vec<u8>, &'static [GpuCanvasShaderProfile]) {
+        #[cfg(any(
+            feature = "builtin-shaders-all",
+            all(
+                not(target_arch = "wasm32"),
+                any(
+                    feature = "builtin-shaders-wgsl",
+                    all(target_os = "ios", feature = "builtin-shaders-spirv"),
+                    all(not(target_os = "ios"), not(target_os = "android"))
+                )
+            )
+        ))]
+        {
+            (
+                RAW_CSS_FILTER_RSTB.to_vec(),
+                &[
+                    GpuCanvasShaderProfile::WebGpu,
+                    GpuCanvasShaderProfile::WebGl2,
+                    GpuCanvasShaderProfile::TrustedAppleMetal,
+                    GpuCanvasShaderProfile::TrustedVulkanSpirV,
+                ],
+            )
+        }
+        #[cfg(all(not(feature = "builtin-shaders-all"), target_arch = "wasm32"))]
+        {
+            (
+                make_enveloped_slice(
+                    RAW_CSS_FILTER_RSTB,
+                    crate::shader_asset::RstbTargetProfile::Web,
+                ),
+                &[
+                    GpuCanvasShaderProfile::WebGpu,
+                    GpuCanvasShaderProfile::WebGl2,
+                ],
+            )
+        }
+        #[cfg(all(
+            not(feature = "builtin-shaders-all"),
+            not(feature = "builtin-shaders-wgsl"),
+            not(feature = "builtin-shaders-spirv"),
+            not(target_arch = "wasm32"),
+            target_os = "ios"
+        ))]
+        {
+            (
+                make_enveloped_slice(
+                    RAW_CSS_FILTER_RSTB,
+                    crate::shader_asset::RstbTargetProfile::AppleMetal,
+                ),
+                &[GpuCanvasShaderProfile::TrustedAppleMetal],
+            )
+        }
+        #[cfg(all(
+            not(feature = "builtin-shaders-all"),
+            not(feature = "builtin-shaders-wgsl"),
+            not(target_arch = "wasm32"),
+            target_os = "android"
+        ))]
+        {
+            (
+                make_enveloped_slice(
+                    RAW_CSS_FILTER_RSTB,
+                    crate::shader_asset::RstbTargetProfile::AndroidVulkan,
+                ),
+                &[GpuCanvasShaderProfile::TrustedVulkanSpirV],
+            )
+        }
+    }
+
     #[test]
     fn builtin_css_filter_rstb_inflates_losslessly() {
+        let (expected_bytes, expected_profiles) = expected_embedded_slice_and_profiles();
+        let embedded = builtin_css_filter_rstb();
+        assert_eq!(embedded, expected_bytes.as_slice());
         assert_eq!(
-            builtin_css_filter_rstb(),
-            include_bytes!("../shaders/css_filter.rstb")
+            <[u8; 32]>::from(Sha256::digest(embedded)),
+            BUILTIN_CSS_FILTER_SHA256
         );
+        for &profile in expected_profiles {
+            let artifact = decode_builtin_filter_artifact(embedded, profile)
+                .unwrap_or_else(|e| panic!("embedded profile {profile:?} decode failed: {e}"));
+            let entries: Vec<&str> = artifact
+                .entries()
+                .iter()
+                .map(|e| e.logical_entry_point.as_str())
+                .collect();
+            for expected in [
+                "vs_main",
+                "fs_downsample",
+                "fs_gaussian",
+                "fs_color_matrix",
+                "fs_drop_shadow",
+            ] {
+                assert!(
+                    entries.contains(&expected),
+                    "embedded profile {profile:?} missing entry {expected}; got {entries:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn target_sliced_css_filter_rstb_preserves_provenance_and_decodes() {
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(RAW_CSS_FILTER_RSTB)),
+            BUILTIN_CSS_FILTER_FULL_SHA256
+        );
+        let web = make_enveloped_slice(
+            RAW_CSS_FILTER_RSTB,
+            crate::shader_asset::RstbTargetProfile::Web,
+        );
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&web)),
+            BUILTIN_CSS_FILTER_WEB_SHA256
+        );
+        assert!(decode_builtin_filter_artifact(&web, GpuCanvasShaderProfile::WebGpu).is_ok());
+        assert!(decode_builtin_filter_artifact(&web, GpuCanvasShaderProfile::WebGl2).is_ok());
+        assert!(
+            decode_builtin_filter_artifact(&web, GpuCanvasShaderProfile::TrustedAppleMetal)
+                .is_err()
+        );
+        assert!(
+            decode_builtin_filter_artifact(&web, GpuCanvasShaderProfile::TrustedVulkanSpirV)
+                .is_err()
+        );
+        let apple = make_enveloped_slice(
+            RAW_CSS_FILTER_RSTB,
+            crate::shader_asset::RstbTargetProfile::AppleMetal,
+        );
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&apple)),
+            BUILTIN_CSS_FILTER_APPLE_METAL_SHA256
+        );
+        assert!(
+            decode_builtin_filter_artifact(&apple, GpuCanvasShaderProfile::TrustedAppleMetal)
+                .is_ok()
+        );
+        let android = make_enveloped_slice(
+            RAW_CSS_FILTER_RSTB,
+            crate::shader_asset::RstbTargetProfile::AndroidVulkan,
+        );
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&android)),
+            BUILTIN_CSS_FILTER_ANDROID_VULKAN_SHA256
+        );
+        assert!(
+            decode_builtin_filter_artifact(&android, GpuCanvasShaderProfile::TrustedVulkanSpirV)
+                .is_ok()
+        );
+
+        // Verify the build-time slicer produces byte-identical output to canonical
+        // `shader_asset::slice_rstb` across all 4 built-in shaders and all profiles.
+        for (name, raw) in [
+            ("css_filter.rstb", RAW_CSS_FILTER_RSTB),
+            ("model3d_pbr.rstb", nux_model3d::RAW_MODEL3D_PBR_RSTB),
+            ("scene3d_pbr.rstb", nux_model3d::RAW_SCENE3D_PBR_RSTB),
+            ("scene3d_shadow.rstb", nux_model3d::RAW_SCENE3D_SHADOW_RSTB),
+        ] {
+            assert_eq!(
+                crate::rstb_slice::slice_enveloped_rstb(
+                    raw,
+                    crate::rstb_slice::TargetProfile::All,
+                    name
+                ),
+                raw
+            );
+            for (build_profile, canonical_profile) in [
+                (
+                    crate::rstb_slice::TargetProfile::Web,
+                    crate::shader_asset::RstbTargetProfile::Web,
+                ),
+                (
+                    crate::rstb_slice::TargetProfile::AppleMetal,
+                    crate::shader_asset::RstbTargetProfile::AppleMetal,
+                ),
+                (
+                    crate::rstb_slice::TargetProfile::AndroidVulkan,
+                    crate::shader_asset::RstbTargetProfile::AndroidVulkan,
+                ),
+            ] {
+                assert_eq!(
+                    crate::rstb_slice::slice_enveloped_rstb(raw, build_profile, name),
+                    make_enveloped_slice(raw, canonical_profile),
+                    "{name}: build-time slicer diverged from canonical slice_rstb on {build_profile:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1563,7 +1812,7 @@ mod tests {
             GpuCanvasShaderProfile::TrustedAppleMetal,
             GpuCanvasShaderProfile::TrustedVulkanSpirV,
         ] {
-            let artifact = decode_builtin_filter_artifact(builtin_css_filter_rstb(), profile)
+            let artifact = decode_builtin_filter_artifact(RAW_CSS_FILTER_RSTB, profile)
                 .unwrap_or_else(|e| panic!("profile {profile:?} decode failed: {e}"));
             let entries: Vec<&str> = artifact
                 .entries()

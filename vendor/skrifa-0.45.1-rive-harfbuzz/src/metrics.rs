@@ -31,7 +31,7 @@ use read_fonts::{
 };
 
 use crate::{
-    outline::{pen::ControlBoundsPen, DrawSettings},
+    outline::pen::{ControlBoundsPen, PathStyle},
     MetadataProvider,
 };
 
@@ -383,9 +383,10 @@ impl GlyphMetrics<'_> {
 
     fn bounds_from_outline(&self, glyph_id: GlyphId) -> Option<BoundingBox> {
         if let Some(outline) = self.font.outline_glyphs().get(glyph_id) {
-            let settings = DrawSettings::unhinted(self.size, self.coords);
             let mut pen = ControlBoundsPen::default();
-            outline.draw(settings, &mut pen).ok()?;
+            outline
+                .draw_unhinted(self.size, self.coords, None, PathStyle::FreeType, &mut pen)
+                .ok()?;
             pen.bounding_box()
         } else {
             None

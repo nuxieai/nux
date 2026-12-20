@@ -19,12 +19,26 @@ renderer-metal = ["native-ore-metal-experimental", "rive-decoders"]
 # Exact native Metal renderer used by Apple product roots.
 native-metal-experimental = ["dep:miniz_oxide"]
 # Builds the exact pinned Vulkan campaign without selecting it for shipping.
-native-vulkan-experimental = ["dep:ash", "dep:miniz_oxide", "dep:vk-mem"]
+native-vulkan-experimental = [
+    "dep:ash",
+    "dep:miniz_oxide",
+    "dep:vk-mem",
+    "dep:nux-model3d",
+    "nux-model3d/builtin-shaders-spirv",
+    "nux-render-api/builtin-shaders-spirv",
+]
 # Mirrors --with_android_vulkan_atomics; non-Android Vulkan retains atomics.
 android-vulkan-atomics = []
 # Builds the exact pinned Dawn/Wagyu WebGPU campaign. In the browser,
 # wasm-bindgen lends JavaScript image sources to the host's external copy.
-native-webgpu-experimental = ["dep:libc", "dep:wasm-bindgen", "dep:web-time"]
+native-webgpu-experimental = [
+    "dep:libc",
+    "dep:wasm-bindgen",
+    "dep:web-time",
+    "dep:nux-model3d",
+    "nux-model3d/builtin-shaders-wgsl",
+    "nux-render-api/builtin-shaders-wgsl",
+]
 # Builds the exact pinned WebGL2 campaign for the browser.
 native-webgl2-experimental = [
     "ore-gl",
@@ -74,6 +88,17 @@ regex = "1"
 ash = { version = "=0.38.0", optional = true }
 vk-mem = { version = "=0.5.0", path = "../../vendor/vk-mem-0.5.0", optional = true }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+# Native mobile WebGPU (Dawn) and Vulkan (MoltenVK) builds on iOS need WGSL /
+# SPIR-V retained in `nux-model3d`'s embedded PBR/shadow RSTBs even when a
+# consumer enables `nux-renderer/renderer-{webgpu,vulkan}` directly.
+nux-model3d = { path = "../nux-model3d", optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Native Android WebGPU (Dawn) builds need WGSL retained in `nux-model3d`'s
+# embedded PBR/shadow RSTBs.
+nux-model3d = { path = "../nux-model3d", optional = true }
+
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6.4"
 
@@ -94,6 +119,7 @@ web-time = { version = "1.1.0", optional = true }
 web-sys = { version = "0.3", optional = true, features = ["Event", "EventTarget", "HtmlCanvasElement", "WebGl2RenderingContext"] }
 
 [dev-dependencies]
+nux-render-api = { path = "../nux-render-api", features = ["builtin-shaders-all"] }
 nux-render-stream = { path = "../nux-render-stream" }
 nux-runtime = { path = "../nux-runtime", default-features = false, features = ["tools"] }
 pixel-compare = { path = "../../tools/pixel-compare" }

@@ -80,16 +80,34 @@ pub const MAX_SCENE3D_SUBMITTED_INDICES_PER_PASS: u64 = 12_000_000;
 /// Hard per-frame aggregate submitted index budget across shadow + main passes.
 pub const MAX_SCENE3D_SUBMITTED_INDICES_PER_FRAME: u64 = 24_000_000;
 
-/// SHA-256 of repository-embedded `crates/nuxie-model3d/shaders/scene3d_pbr.rstb`.
+/// SHA-256 of repository-embedded `crates/nux-model3d/shaders/scene3d_pbr.rstb`
+/// (4-backend `All`, iOS `AppleMetal`, and Android `AndroidVulkan` canonical slices).
 const BUILTIN_SCENE3D_PBR_SHA256: [u8; 32] = [
     0x99, 0x99, 0x7a, 0x7a, 0x90, 0xb0, 0x6d, 0x49, 0x35, 0xdc, 0xe4, 0x6c, 0xf2, 0x2a, 0x91, 0x27,
     0x91, 0x66, 0xb4, 0xd8, 0xd6, 0x85, 0xd2, 0xe8, 0x91, 0xdf, 0xeb, 0x71, 0x79, 0xc1, 0x69, 0x20,
 ];
+const BUILTIN_SCENE3D_PBR_APPLE_METAL_SHA256: [u8; 32] = [
+    0xaf, 0x1b, 0x9e, 0xaf, 0x55, 0xbc, 0x24, 0xd8, 0x31, 0x06, 0x3d, 0x55, 0x62, 0x00, 0xe2, 0xd5,
+    0x84, 0x4e, 0x2c, 0x8f, 0xe2, 0x5b, 0xa5, 0x79, 0x77, 0xea, 0xce, 0xf1, 0x66, 0xef, 0xbb, 0x4b,
+];
+const BUILTIN_SCENE3D_PBR_ANDROID_VULKAN_SHA256: [u8; 32] = [
+    0x54, 0x44, 0x2f, 0x03, 0xb8, 0xd0, 0x19, 0x29, 0xee, 0xc7, 0x07, 0xb3, 0xfa, 0xf9, 0xda, 0x8f,
+    0x3b, 0x40, 0x2e, 0x3c, 0x96, 0x84, 0x9c, 0xab, 0xe4, 0x99, 0xa4, 0xbd, 0xbc, 0x9c, 0xbd, 0xb1,
+];
 
-/// SHA-256 of repository-embedded `crates/nuxie-model3d/shaders/scene3d_shadow.rstb`.
+/// SHA-256 of repository-embedded `crates/nux-model3d/shaders/scene3d_shadow.rstb`
+/// (4-backend `All`, iOS `AppleMetal`, and Android `AndroidVulkan` canonical slices).
 const BUILTIN_SCENE3D_SHADOW_SHA256: [u8; 32] = [
     0x43, 0x8c, 0xdd, 0x35, 0x23, 0xd4, 0x46, 0x3a, 0xae, 0x21, 0x74, 0x13, 0x3a, 0x57, 0x9a, 0x77,
     0x43, 0x76, 0x70, 0xa2, 0xc3, 0xcf, 0x4c, 0x9c, 0x5d, 0x8a, 0xd0, 0x53, 0xaa, 0xb9, 0xba, 0xbb,
+];
+const BUILTIN_SCENE3D_SHADOW_APPLE_METAL_SHA256: [u8; 32] = [
+    0x62, 0x42, 0x58, 0xb0, 0x84, 0x3b, 0xa6, 0x76, 0x7a, 0x45, 0x50, 0x73, 0x03, 0xeb, 0x66, 0x45,
+    0xf2, 0x25, 0x8e, 0xdd, 0xfb, 0x1e, 0x51, 0x2e, 0xc2, 0x6d, 0x4e, 0xd8, 0xbb, 0xfa, 0x57, 0x10,
+];
+const BUILTIN_SCENE3D_SHADOW_ANDROID_VULKAN_SHA256: [u8; 32] = [
+    0x19, 0xf6, 0x57, 0xf1, 0x75, 0x67, 0xb0, 0xaf, 0x6a, 0xbb, 0x1f, 0x4f, 0x70, 0x7f, 0x41, 0xe6,
+    0xd9, 0x3c, 0x50, 0x02, 0x8d, 0x40, 0xd2, 0x43, 0xc7, 0x69, 0x98, 0x5a, 0x7b, 0x84, 0x84, 0x61,
 ];
 
 /// Geometry source for one `<scene3d>` draw submission.
@@ -2477,7 +2495,10 @@ pub fn decode_builtin_scene3d_pbr_artifact(
     profile: GpuCanvasShaderProfile,
 ) -> Result<GpuCanvasShaderArtifact, String> {
     let digest: [u8; 32] = Sha256::digest(rstb_bytes).into();
-    let provenance = if digest == BUILTIN_SCENE3D_PBR_SHA256 {
+    let provenance = if digest == BUILTIN_SCENE3D_PBR_SHA256
+        || digest == BUILTIN_SCENE3D_PBR_APPLE_METAL_SHA256
+        || digest == BUILTIN_SCENE3D_PBR_ANDROID_VULKAN_SHA256
+    {
         Some(GpuCanvasShaderProvenance {
             artifact_size: rstb_bytes.len() as u64,
             artifact_sha256: digest,
@@ -2489,13 +2510,17 @@ pub fn decode_builtin_scene3d_pbr_artifact(
 }
 
 /// Decodes the built-in `scene3d_shadow.rstb` artifact. Native Metal/Vulkan
-/// provenance is granted ONLY when `rstb_bytes` matches `BUILTIN_SCENE3D_SHADOW_SHA256`.
+/// provenance is granted ONLY when `rstb_bytes` matches `BUILTIN_SCENE3D_SHADOW_SHA256`
+/// or a pinned platform slice digest.
 pub fn decode_builtin_scene3d_shadow_artifact(
     rstb_bytes: &[u8],
     profile: GpuCanvasShaderProfile,
 ) -> Result<GpuCanvasShaderArtifact, String> {
     let digest: [u8; 32] = Sha256::digest(rstb_bytes).into();
-    let provenance = if digest == BUILTIN_SCENE3D_SHADOW_SHA256 {
+    let provenance = if digest == BUILTIN_SCENE3D_SHADOW_SHA256
+        || digest == BUILTIN_SCENE3D_SHADOW_APPLE_METAL_SHA256
+        || digest == BUILTIN_SCENE3D_SHADOW_ANDROID_VULKAN_SHA256
+    {
         Some(GpuCanvasShaderProvenance {
             artifact_size: rstb_bytes.len() as u64,
             artifact_sha256: digest,
@@ -3195,6 +3220,15 @@ fn dedup_scene3d_instance_slots<'a>(
 mod tests {
     use super::*;
 
+    fn make_enveloped_slice(
+        full: &[u8],
+        target: crate::shader_asset::RstbTargetProfile,
+    ) -> Vec<u8> {
+        let mut out = vec![0u8];
+        out.extend_from_slice(&crate::shader_asset::slice_rstb(&full[1..], target).unwrap());
+        out
+    }
+
     #[test]
     fn embedded_scene3d_pbr_rstb_decodes_on_all_four_profiles() {
         for profile in [
@@ -3204,10 +3238,10 @@ mod tests {
             GpuCanvasShaderProfile::TrustedVulkanSpirV,
         ] {
             let decoded =
-                decode_builtin_scene3d_pbr_artifact(nux_model3d::scene3d_pbr_shader_rstb(), profile);
+                decode_builtin_scene3d_pbr_artifact(nux_model3d::RAW_SCENE3D_PBR_RSTB, profile);
             assert!(
                 decoded.is_ok(),
-                "embedded scene3d_pbr.rstb failed to decode on {profile:?}: {:?}",
+                "full scene3d_pbr.rstb failed to decode on {profile:?}: {:?}",
                 decoded.err()
             );
             let art = decoded.unwrap();
@@ -3244,12 +3278,12 @@ mod tests {
             GpuCanvasShaderProfile::TrustedVulkanSpirV,
         ] {
             let decoded = decode_builtin_scene3d_shadow_artifact(
-                nux_model3d::scene3d_shadow_shader_rstb(),
+                nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
                 profile,
             );
             assert!(
                 decoded.is_ok(),
-                "embedded scene3d_shadow.rstb failed to decode on {profile:?}: {:?}",
+                "full scene3d_shadow.rstb failed to decode on {profile:?}: {:?}",
                 decoded.err()
             );
             let art = decoded.unwrap();
@@ -3261,6 +3295,143 @@ mod tests {
                 "scene3d_shadow.rstb missing vs_main_instanced on {profile:?}"
             );
         }
+    }
+
+    #[test]
+    fn embedded_scene3d_builtins_match_target_slice_and_decode() {
+        let (slice_target, expected_profiles): (
+            Option<crate::shader_asset::RstbTargetProfile>,
+            &[GpuCanvasShaderProfile],
+        ) = match nux_model3d::EMBEDDED_SHADER_PROFILE {
+            "all" => (
+                None,
+                &[
+                    GpuCanvasShaderProfile::WebGpu,
+                    GpuCanvasShaderProfile::WebGl2,
+                    GpuCanvasShaderProfile::TrustedAppleMetal,
+                    GpuCanvasShaderProfile::TrustedVulkanSpirV,
+                ],
+            ),
+            "web" => (
+                Some(crate::shader_asset::RstbTargetProfile::Web),
+                &[
+                    GpuCanvasShaderProfile::WebGpu,
+                    GpuCanvasShaderProfile::WebGl2,
+                ],
+            ),
+            "apple_metal" => (
+                Some(crate::shader_asset::RstbTargetProfile::AppleMetal),
+                &[GpuCanvasShaderProfile::TrustedAppleMetal],
+            ),
+            "android_vulkan" => (
+                Some(crate::shader_asset::RstbTargetProfile::AndroidVulkan),
+                &[GpuCanvasShaderProfile::TrustedVulkanSpirV],
+            ),
+            other => panic!("unexpected EMBEDDED_SHADER_PROFILE {other}"),
+        };
+        let expected_pbr = match slice_target {
+            None => nux_model3d::RAW_SCENE3D_PBR_RSTB.to_vec(),
+            Some(target) => make_enveloped_slice(nux_model3d::RAW_SCENE3D_PBR_RSTB, target),
+        };
+        let expected_shadow = match slice_target {
+            None => nux_model3d::RAW_SCENE3D_SHADOW_RSTB.to_vec(),
+            Some(target) => make_enveloped_slice(nux_model3d::RAW_SCENE3D_SHADOW_RSTB, target),
+        };
+        let embedded_pbr = nux_model3d::scene3d_pbr_shader_rstb();
+        let embedded_shadow = nux_model3d::scene3d_shadow_shader_rstb();
+        assert_eq!(embedded_pbr, expected_pbr.as_slice());
+        assert_eq!(embedded_shadow, expected_shadow.as_slice());
+        for &profile in expected_profiles {
+            let pbr_art = decode_builtin_scene3d_pbr_artifact(embedded_pbr, profile)
+                .unwrap_or_else(|e| panic!("embedded scene3d_pbr failed on {profile:?}: {e}"));
+            assert!(
+                pbr_art
+                    .entries()
+                    .iter()
+                    .any(|e| e.stage == GpuCanvasShaderStage::Vertex
+                        && e.logical_entry_point == "vs_main_instanced")
+            );
+            let shadow_art = decode_builtin_scene3d_shadow_artifact(embedded_shadow, profile)
+                .unwrap_or_else(|e| panic!("embedded scene3d_shadow failed on {profile:?}: {e}"));
+            assert!(
+                shadow_art
+                    .entries()
+                    .iter()
+                    .any(|e| e.stage == GpuCanvasShaderStage::Vertex
+                        && e.logical_entry_point == "vs_main_instanced")
+            );
+        }
+    }
+
+    #[test]
+    fn target_sliced_scene3d_builtins_preserve_provenance_and_decode() {
+        let pbr = nux_model3d::RAW_SCENE3D_PBR_RSTB;
+        let pbr_web = make_enveloped_slice(pbr, crate::shader_asset::RstbTargetProfile::Web);
+        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_web, GpuCanvasShaderProfile::WebGpu).is_ok());
+        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_web, GpuCanvasShaderProfile::WebGl2).is_ok());
+        let pbr_apple =
+            make_enveloped_slice(pbr, crate::shader_asset::RstbTargetProfile::AppleMetal);
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&pbr_apple)),
+            BUILTIN_SCENE3D_PBR_APPLE_METAL_SHA256
+        );
+        assert!(
+            decode_builtin_scene3d_pbr_artifact(
+                &pbr_apple,
+                GpuCanvasShaderProfile::TrustedAppleMetal
+            )
+            .is_ok()
+        );
+        let pbr_android =
+            make_enveloped_slice(pbr, crate::shader_asset::RstbTargetProfile::AndroidVulkan);
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&pbr_android)),
+            BUILTIN_SCENE3D_PBR_ANDROID_VULKAN_SHA256
+        );
+        assert!(
+            decode_builtin_scene3d_pbr_artifact(
+                &pbr_android,
+                GpuCanvasShaderProfile::TrustedVulkanSpirV
+            )
+            .is_ok()
+        );
+
+        let shadow = nux_model3d::RAW_SCENE3D_SHADOW_RSTB;
+        let shadow_web = make_enveloped_slice(shadow, crate::shader_asset::RstbTargetProfile::Web);
+        assert!(
+            decode_builtin_scene3d_shadow_artifact(&shadow_web, GpuCanvasShaderProfile::WebGpu)
+                .is_ok()
+        );
+        assert!(
+            decode_builtin_scene3d_shadow_artifact(&shadow_web, GpuCanvasShaderProfile::WebGl2)
+                .is_ok()
+        );
+        let shadow_apple =
+            make_enveloped_slice(shadow, crate::shader_asset::RstbTargetProfile::AppleMetal);
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&shadow_apple)),
+            BUILTIN_SCENE3D_SHADOW_APPLE_METAL_SHA256
+        );
+        assert!(
+            decode_builtin_scene3d_shadow_artifact(
+                &shadow_apple,
+                GpuCanvasShaderProfile::TrustedAppleMetal
+            )
+            .is_ok()
+        );
+        let shadow_android =
+            make_enveloped_slice(shadow, crate::shader_asset::RstbTargetProfile::AndroidVulkan);
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&shadow_android)),
+            BUILTIN_SCENE3D_SHADOW_ANDROID_VULKAN_SHA256
+        );
+        assert!(
+            decode_builtin_scene3d_shadow_artifact(
+                &shadow_android,
+                GpuCanvasShaderProfile::TrustedVulkanSpirV
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -3723,7 +3894,7 @@ mod tests {
         // + instanced) must compile ZERO pipelines eagerly (previously 24).
         let mut pbr = compile_scene3d_pbr_pipelines(
             &ore,
-            nux_model3d::scene3d_pbr_shader_rstb(),
+            nux_model3d::RAW_SCENE3D_PBR_RSTB,
             GpuCanvasShaderProfile::WebGpu,
             TextureFormat::rgba8unorm,
             1,
@@ -3731,7 +3902,7 @@ mod tests {
         .expect("compile PBR shader metadata");
         let mut shadow = compile_scene3d_shadow_pipelines(
             &ore,
-            nux_model3d::scene3d_shadow_shader_rstb(),
+            nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
             GpuCanvasShaderProfile::WebGpu,
         )
         .expect("compile shadow shader metadata");
@@ -3920,7 +4091,7 @@ mod tests {
             compile_custom_material_pipelines(
                 &ore_fail_all,
                 1,
-                nux_model3d::scene3d_pbr_shader_rstb(),
+                nux_model3d::RAW_SCENE3D_PBR_RSTB,
                 None,
                 GpuCanvasShaderProfile::WebGpu,
                 TextureFormat::rgba8unorm,
@@ -3939,7 +4110,7 @@ mod tests {
         let mut compiled_no_inst = compile_custom_material_pipelines(
             &ore_fail_inst,
             2,
-            nux_model3d::scene3d_pbr_shader_rstb(),
+            nux_model3d::RAW_SCENE3D_PBR_RSTB,
             None,
             GpuCanvasShaderProfile::WebGpu,
             TextureFormat::rgba8unorm,
@@ -3990,7 +4161,7 @@ mod tests {
             compile_custom_material_pipelines(
                 &ore_blend_fail,
                 42,
-                nux_model3d::scene3d_pbr_shader_rstb(),
+                nux_model3d::RAW_SCENE3D_PBR_RSTB,
                 None,
                 GpuCanvasShaderProfile::WebGpu,
                 TextureFormat::rgba8unorm,
