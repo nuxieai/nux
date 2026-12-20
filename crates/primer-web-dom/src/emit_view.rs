@@ -114,7 +114,7 @@ pub(crate) fn validate_supported_view_handlers(tables: &Tables, app_profile: boo
         // Fail closed when any DOM haptic track (mount, exit, or presentation follow)
         // targets a canvas island element or a descendant rendered inside one, since
         // `canvasIsland(...)` does not wire DOM haptic track schedules.
-        validate_canvas_island_haptic_tracks(tables, comp_id)?;
+        validate_canvas_island_haptic_tracks(tables, comp_id, &comp_idx)?;
 
         for handler in &tables.handlers {
             if handler.component != comp_id {
@@ -183,9 +183,14 @@ pub(crate) fn validate_supported_view_handlers(tables: &Tables, app_profile: boo
     Ok(())
 }
 
-/// Returns `true` when `el_id` or any enclosing `ElementAt::Under` ancestor
-/// lowers to a lazy WASM `<canvas>` island (`emit_wasm_canvas_island`).
-fn element_is_under_canvas_island(tables: &Tables, el_id: ElementId) -> bool {
+/// Returns `true` when `el_id` or any enclosing ancestor (`ElementAt::Under`,
+/// `ElementAt::Arm` -> enclosing region's holder element, or `ElementAt::Instance`
+/// holder) lowers to a lazy WASM `<canvas>` island (`emit_wasm_canvas_island`).
+fn element_is_under_canvas_island(
+    tables: &Tables,
+    comp_idx: &ComponentIndex<'_>,
+    el_id: ElementId,
+) -> bool {
     let mut cursor = Some(el_id);
     let mut hops = 0usize;
     while let Some(id) = cursor {
@@ -201,7 +206,18 @@ fn element_is_under_canvas_island(tables: &Tables, el_id: ElementId) -> bool {
         }
         cursor = match el.at {
             ElementAt::Under { element, .. } => Some(element),
-            ElementAt::Arm(_) | ElementAt::Instance { .. } => None,
+            ElementAt::Arm(arm_id) => tables
+                .arms
+                .get(arm_id.index())
+                .and_then(|arm| tables.regions.get(arm.region.index()))
+                .and_then(|region| {
+                    (region.object != ObjectId(0))
+                        .then(|| comp_idx.obj_to_el.get(&region.object).copied())
+                        .flatten()
+                }),
+            ElementAt::Instance { holder, .. } => (holder != ObjectId(0))
+                .then(|| comp_idx.obj_to_el.get(&holder).copied())
+                .flatten(),
         };
     }
     false
@@ -210,7 +226,11 @@ fn element_is_under_canvas_island(tables: &Tables, el_id: ElementId) -> bool {
 /// Fails closed when a component's DOM haptic tracks (mount, exit, or
 /// `-primer-presentation` follow) target a canvas-island element or descendant
 /// where `emit_wasm_canvas_island` would otherwise silently drop them.
-fn validate_canvas_island_haptic_tracks(tables: &Tables, comp_id: ComponentId) -> Result<(), WebDomError> {
+fn validate_canvas_island_haptic_tracks(
+    tables: &Tables,
+    comp_id: ComponentId,
+    comp_idx: &ComponentIndex<'_>,
+) -> Result<(), WebDomError> {
     for exit in &tables.exit_animations {
         if !tables
             .elements
@@ -241,7 +261,7 @@ fn validate_canvas_island_haptic_tracks(tables: &Tables, comp_id: ComponentId) -
                 keys::TYPE_KEYFRAME_HAPTIC => {
                     if let Some(slot) = current_slot
                         && let Some(target) = targets.get(slot as usize)
-                        && element_is_under_canvas_island(tables, target.element)
+                        && element_is_under_canvas_island(tables, comp_idx, target.element)
                     {
                         return Err(WebDomError::Unsupported(
                             "exit animation haptic tracks on canvas island elements are not supported in AOT web DOM"
@@ -282,7 +302,7 @@ fn validate_canvas_island_haptic_tracks(tables: &Tables, comp_id: ComponentId) -
                     if let Some(slot) = current_slot
                         && let Some(target) = targets.get(slot as usize)
                         && let primer_plan::FollowRef::Made { element, .. } = target.target
-                        && element_is_under_canvas_island(tables, element)
+                        && element_is_under_canvas_island(tables, comp_idx, element)
                     {
                         return Err(WebDomError::Unsupported(
                             "presentation follow haptic tracks on canvas island elements are not supported in AOT web DOM"
@@ -323,7 +343,7 @@ fn validate_canvas_island_haptic_tracks(tables: &Tables, comp_id: ComponentId) -
                     if let Some(slot) = current_slot
                         && let Some(target) = targets.get(slot as usize)
                         && let primer_plan::MotionTarget::Made { element, .. } = target.target
-                        && element_is_under_canvas_island(tables, element)
+                        && element_is_under_canvas_island(tables, comp_idx, element)
                     {
                         return Err(WebDomError::Unsupported(
                             "haptic animation tracks on canvas island elements are not supported in AOT web DOM"

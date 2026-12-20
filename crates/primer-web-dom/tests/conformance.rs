@@ -2945,9 +2945,11 @@ component Home
         "exitHapticTracks must rebase 150ms into 50ms (25% of 200ms):\n{}",
         bundle.module_js
     );
-    // CSS @keyframes pr-kf-x0 must ALSO rebase 150ms to 25% (NOT 38%) and interpolate boundaries at 100ms & 300ms!
+    // CSS @keyframes pr-kf-x0 must ALSO rebase 150ms to 25% (NOT 38%) and interpolate boundaries
+    // at 100ms & 300ms using Primer's default `ease` cubic-bezier(0.25, 0.1, 0.25, 1.0)!
     let kf_start = bundle.styles_css.find("@keyframes pr-kf-x0").expect("pr-kf-x0 in styles_css");
-    let kf_block = &bundle.styles_css[kf_start..];
+    let kf_end = bundle.styles_css[kf_start..].find("\n}\n").expect("closing brace") + kf_start + 3;
+    let kf_block = &bundle.styles_css[kf_start..kf_end];
     assert!(
         kf_block.contains("25% { opacity: 0.5; }"),
         "trimmed exit CSS keyframe at 150ms must rebase to 25% (synchronized with atMs: 50):\n{kf_block}"
@@ -2956,9 +2958,87 @@ component Home
         !kf_block.contains("38%"),
         "trimmed exit CSS keyframe must not use un-rebased 38%:\n{kf_block}"
     );
+    // Extract 0% and 100% opacities and assert they follow `ease` (NOT linear 0.667 / 0.200!).
+    let parse_pct_opacity = |block: &str, pct: &str| -> f64 {
+        let marker = format!("  {pct}% {{ opacity: ");
+        let start = block.find(&marker).unwrap_or_else(|| panic!("missing {marker} in:\n{block}")) + marker.len();
+        let end = block[start..].find(';').expect("semicolon") + start;
+        block[start..end].parse::<f64>().expect("float opacity")
+    };
+    let op_start = parse_pct_opacity(kf_block, "0");
+    let op_end = parse_pct_opacity(kf_block, "100");
+    // For ease(0.25, 0.1, 0.25, 1.0): at t=2/3 (100/150) eased ~= 0.925 => opacity ~= 0.538 (linear would be 0.667).
     assert!(
-        !kf_block.contains("0% { opacity: 1; }") && !kf_block.contains("100% { opacity: 0; }"),
-        "trimmed exit CSS boundaries must sample workStart (100ms) and workEnd (300ms), not raw 0ms/400ms:\n{kf_block}"
+        (op_start - 0.538).abs() < 0.01,
+        "0% boundary must follow cubic ease (~0.538), not linear (0.667); got {op_start} in:\n{kf_block}"
+    );
+    // At t=0.6 (150/250) eased ~= 0.892 => opacity ~= 0.054 (linear would be 0.2).
+    assert!(
+        (op_end - 0.054).abs() < 0.015,
+        "100% boundary must follow cubic ease (~0.054), not linear (0.2); got {op_end} in:\n{kf_block}"
+    );
+
+    // Also verify Hold (`step-end`) boundary sampling keeps 1.0 across [0ms..200ms] when trimmed to [100ms..300ms].
+    let hold_pr = main_pr.replace(
+        "  0ms opacity=1\n  150ms opacity=0.5\n  400ms opacity=0",
+        "  0ms opacity=1 animation-timing-function=\"step-end\"\n  200ms opacity=0.25\n  400ms opacity=0",
+    );
+    let hold_plan = compile_source(&[("main.pr", hold_pr.as_str())], "main");
+    let hold_bundle = compile_plan(&hold_plan).expect("compile trimmed Hold exit");
+    let h_start = hold_bundle.styles_css.find("@keyframes pr-kf-x0").expect("hold pr-kf-x0");
+    let h_end = hold_bundle.styles_css[h_start..].find("\n}\n").expect("hold closing brace") + h_start + 3;
+    let h_block = &hold_bundle.styles_css[h_start..h_end];
+    assert!(
+        h_block.contains("0% { opacity: 1; }"),
+        "Hold (`step-end`) segment must stay at opacity: 1 at 100ms work-start boundary (not linear 0.625):\n{h_block}"
+    );
+}
+
+#[test]
+fn mount_animation_with_trailing_restoration_timeline_preserves_css_keyframe_percentages() {
+    // A 400ms one-shot mount animation with a 150ms interior key also emits a trailing 1ms
+    // restoration timeline (`puts_back`). `build_keyframes` must evaluate each `LinearAnimation`
+    // with its own duration so 150ms stays at 38% (NOT 100% from the trailing 1ms timeline!).
+    let main_pr = r#"
+keyframes pop_in
+  0ms opacity=0.25
+  150ms opacity=0.5
+  400ms opacity=0.75
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Home
+  props
+    close: action
+  view
+    column
+      box id="hero" animation="pop_in 400ms linear"
+        text "Hero"
+      button press=close
+        text "Close"
+"#;
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile mount animation with restoration timeline");
+    let kf_start = bundle.styles_css.find("@keyframes pr-kf-m0").expect("pr-kf-m0 in styles_css");
+    let kf_end = bundle.styles_css[kf_start..].find("\n}\n").expect("closing brace") + kf_start + 3;
+    let kf_block = &bundle.styles_css[kf_start..kf_end];
+    assert!(
+        kf_block.contains("38% { opacity: 0.5; }"),
+        "400ms mount animation with trailing 1ms restoration timeline must preserve 150ms -> 38%:\n{kf_block}"
     );
 }
 
@@ -3104,5 +3184,97 @@ component Home
     assert!(
         matches!(exit_err, primer_web_dom::WebDomError::Unsupported(_)),
         "expected WebDomError::Unsupported for canvas island exit haptics, got {exit_err:?}"
+    );
+
+    // 3. Conditional `if open` descendant (`ElementAt::Arm`) inside a `shader-paint` canvas island
+    //    carrying exit or presentation haptics must ALSO fail closed via arm->region->holder walk.
+    let island_arm_exit_pr = r#"use shader-paint from "nux/graphics"
+
+keyframes arm_exit_haptic
+  haptic
+    30ms duration=20ms intensity=0.75
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Home
+  props
+    close: action
+  state open = true
+  action hide
+    open = false
+  view
+    column
+      column id="island_holder" width=240 height=120
+        shader-paint "shaders/foil.wgsl" opacity=0.9 shimmer=0.8
+        if open
+          box id="cond_child" -primer-exit-animation="arm_exit_haptic"
+            text "ConditionalChild"
+      button press=hide
+        text "Hide"
+      button press=close
+        text "Close"
+"#;
+    let arm_exit_plan = compile_source(&[("main.pr", island_arm_exit_pr), ("shaders/foil.wgsl", foil_wgsl)], "main");
+    let arm_exit_err = compile_plan(&arm_exit_plan).expect_err("conditional child inside canvas island with exit haptics must fail closed");
+    assert!(
+        matches!(arm_exit_err, primer_web_dom::WebDomError::Unsupported(_)),
+        "expected WebDomError::Unsupported for conditional canvas-island descendant exit haptics, got {arm_exit_err:?}"
+    );
+
+    let island_arm_pres_pr = r#"use shader-paint from "nux/graphics"
+
+keyframes arm_pres_haptic
+  haptic
+    50% duration=20ms intensity=0.8
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close) presentation="custom"
+
+component Home
+  props
+    close: action
+  state open = true
+  view
+    column
+      column id="island_holder" width=240 height=120
+        shader-paint "shaders/foil.wgsl" opacity=0.9 shimmer=0.8
+        if open
+          box id="cond_pres" animation="arm_pres_haptic" animation-timeline="-primer-presentation"
+            text "ConditionalPres"
+      button press=close
+        text "Close"
+"#;
+    let arm_pres_plan = compile_source(&[("main.pr", island_arm_pres_pr), ("shaders/foil.wgsl", foil_wgsl)], "main");
+    let arm_pres_err = compile_plan(&arm_pres_plan).expect_err("conditional child inside canvas island with presentation haptics must fail closed");
+    assert!(
+        matches!(arm_pres_err, primer_web_dom::WebDomError::Unsupported(_)),
+        "expected WebDomError::Unsupported for conditional canvas-island descendant presentation haptics, got {arm_pres_err:?}"
     );
 }

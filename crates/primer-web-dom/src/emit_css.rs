@@ -1326,6 +1326,66 @@ enum KeyframeVal {
     Color(u32),
 }
 
+#[derive(Clone, Copy)]
+enum KfInterpSpec {
+    CubicEase { x1: f64, y1: f64, x2: f64, y2: f64 },
+    CubicValue { x1: f64, y1: f64, x2: f64, y2: f64 },
+}
+
+#[derive(Clone, Copy)]
+struct RawKf {
+    frame: f64,
+    val: KeyframeVal,
+    interp_type: u32,
+    interp_id: Option<u32>,
+}
+
+fn solve_cubic_bezier_u(x1: f64, x2: f64, x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    let ax = 3.0 * x1 - 3.0 * x2 + 1.0;
+    let bx = 3.0 * x2 - 6.0 * x1;
+    let cx = 3.0 * x1;
+    let sample_x = |u: f64| ((ax * u + bx) * u + cx) * u;
+    let slope_x = |u: f64| (3.0 * ax * u + 2.0 * bx) * u + cx;
+
+    let mut u = x;
+    for _ in 0..8 {
+        let err = sample_x(u) - x;
+        if err.abs() < 1e-7 {
+            return u.clamp(0.0, 1.0);
+        }
+        let d = slope_x(u);
+        if d.abs() < 1e-7 {
+            break;
+        }
+        u = (u - err / d).clamp(0.0, 1.0);
+    }
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    let mut mid = x;
+    for _ in 0..24 {
+        mid = 0.5 * (lo + hi);
+        let err = sample_x(mid) - x;
+        if err.abs() < 1e-7 {
+            break;
+        }
+        if err < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    mid
+}
+
+fn eval_cubic_1d(p0: f64, p1: f64, p2: f64, p3: f64, u: f64) -> f64 {
+    let inv = 1.0 - u;
+    inv * inv * inv * p0
+        + 3.0 * inv * inv * u * p1
+        + 3.0 * inv * u * u * p2
+        + u * u * u * p3
+}
+
 fn lerp_kf_val(a: KeyframeVal, b: KeyframeVal, t: f64) -> KeyframeVal {
     match (a, b) {
         (KeyframeVal::Double(v0), KeyframeVal::Double(v1)) => {
@@ -1343,44 +1403,87 @@ fn lerp_kf_val(a: KeyframeVal, b: KeyframeVal, t: f64) -> KeyframeVal {
     }
 }
 
-fn sample_kf_track(keys: &[(f64, KeyframeVal)], at: f64) -> Option<KeyframeVal> {
-    let &(first_f, first_v) = keys.first()?;
-    if at <= first_f + 1e-4 || keys.len() == 1 {
-        return Some(first_v);
-    }
-    for pair in keys.windows(2) {
-        let (&(f0, v0), &(f1, v1)) = (pair.first()?, pair.get(1)?);
-        if at <= f1 + 1e-4 {
-            if (at - f1).abs() <= 1e-4 {
-                return Some(v1);
+fn eval_kf_segment(k0: RawKf, k1: RawKf, interps: &BTreeMap<u32, KfInterpSpec>, t: f64) -> KeyframeVal {
+    match k0.interp_type {
+        // Hold
+        0 => k0.val,
+        // Cubic / custom interpolator
+        2 => {
+            let Some(spec) = k0.interp_id.and_then(|id| interps.get(&id).copied()) else {
+                return lerp_kf_val(k0.val, k1.val, t);
+            };
+            match spec {
+                KfInterpSpec::CubicEase { x1, y1, x2, y2 } => {
+                    let u = solve_cubic_bezier_u(x1, x2, t);
+                    let eased = eval_cubic_1d(0.0, y1, y2, 1.0, u);
+                    lerp_kf_val(k0.val, k1.val, eased)
+                }
+                KfInterpSpec::CubicValue { x1, y1, x2, y2 } => match (k0.val, k1.val) {
+                    (KeyframeVal::Double(a), KeyframeVal::Double(b)) => {
+                        let u = solve_cubic_bezier_u(x1, x2, t);
+                        let v = eval_cubic_1d(f64::from(a), y1, y2, f64::from(b), u);
+                        KeyframeVal::Double(v as f32)
+                    }
+                    _ => {
+                        let u = solve_cubic_bezier_u(x1, x2, t);
+                        let eased = eval_cubic_1d(0.0, y1, y2, 1.0, u);
+                        lerp_kf_val(k0.val, k1.val, eased)
+                    }
+                },
             }
-            let span = f1 - f0;
-            let t = if span > 1e-6 { ((at - f0) / span).clamp(0.0, 1.0) } else { 0.0 };
-            return Some(lerp_kf_val(v0, v1, t));
         }
+        // Linear (default)
+        _ => lerp_kf_val(k0.val, k1.val, t),
     }
-    keys.last().map(|&(_, v)| v)
 }
 
-fn trim_kf_track_to_work_area(keys: &[(f64, KeyframeVal)], ws: f64, we: f64) -> Vec<(f64, KeyframeVal)> {
+fn sample_kf_track(
+    keys: &[RawKf],
+    interps: &BTreeMap<u32, KfInterpSpec>,
+    at: f64,
+) -> Option<KeyframeVal> {
+    let &first = keys.first()?;
+    if at <= first.frame + 1e-4 || keys.len() == 1 {
+        return Some(first.val);
+    }
+    for pair in keys.windows(2) {
+        let (&k0, &k1) = (pair.first()?, pair.get(1)?);
+        if at <= k1.frame + 1e-4 {
+            if (at - k1.frame).abs() <= 1e-4 {
+                return Some(k1.val);
+            }
+            let span = k1.frame - k0.frame;
+            let t = if span > 1e-6 { ((at - k0.frame) / span).clamp(0.0, 1.0) } else { 0.0 };
+            return Some(eval_kf_segment(k0, k1, interps, t));
+        }
+    }
+    keys.last().map(|k| k.val)
+}
+
+fn trim_kf_track_to_work_area(
+    keys: &[RawKf],
+    interps: &BTreeMap<u32, KfInterpSpec>,
+    ws: f64,
+    we: f64,
+) -> Vec<(f64, KeyframeVal)> {
     if keys.is_empty() {
         return Vec::new();
     }
     if we <= ws {
-        return sample_kf_track(keys, ws)
+        return sample_kf_track(keys, interps, ws)
             .map(|v| vec![(ws, v)])
             .unwrap_or_default();
     }
     let mut out: Vec<(f64, KeyframeVal)> = Vec::new();
-    if let Some(v_start) = sample_kf_track(keys, ws) {
+    if let Some(v_start) = sample_kf_track(keys, interps, ws) {
         out.push((ws, v_start));
     }
-    for &(f, v) in keys {
-        if f > ws + 1e-4 && f < we - 1e-4 {
-            out.push((f, v));
+    for &k in keys {
+        if k.frame > ws + 1e-4 && k.frame < we - 1e-4 {
+            out.push((k.frame, k.val));
         }
     }
-    if let Some(v_end) = sample_kf_track(keys, we) {
+    if let Some(v_end) = sample_kf_track(keys, interps, we) {
         out.push((we, v_end));
     }
     out
@@ -1391,89 +1494,143 @@ fn build_keyframes<'a>(
     parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
 ) -> Option<String> {
     let collected: Vec<(u16, &'a [ConstantRow])> = parts.collect();
-    let mut duration_frames = 60.0f64;
-    let mut speed = 1.0f32;
-    let mut enable_work_area = false;
-    let mut work_start = 0u32;
-    let mut work_end: Option<u32> = None;
+
+    // Index interpolator objects by their 0-based position in `collected`.
+    let mut interps: BTreeMap<u32, KfInterpSpec> = BTreeMap::new();
+    for (pos, &(kind, consts)) in collected.iter().enumerate() {
+        let Some(pos_u32) = u32::try_from(pos).ok() else {
+            continue;
+        };
+        match kind {
+            keys::TYPE_CUBIC_EASE_INTERPOLATOR | keys::TYPE_CUBIC_INTERPOLATOR => {
+                let x1 = f64::from(find_number(consts, keys::PROP_CUBIC_X1).unwrap_or(0.42));
+                let y1 = f64::from(find_number(consts, keys::PROP_CUBIC_Y1).unwrap_or(0.0));
+                let x2 = f64::from(find_number(consts, keys::PROP_CUBIC_X2).unwrap_or(0.58));
+                let y2 = f64::from(find_number(consts, keys::PROP_CUBIC_Y2).unwrap_or(1.0));
+                interps.insert(pos_u32, KfInterpSpec::CubicEase { x1, y1, x2, y2 });
+            }
+            keys::TYPE_CUBIC_VALUE_INTERPOLATOR => {
+                let x1 = f64::from(find_number(consts, keys::PROP_CUBIC_X1).unwrap_or(0.42));
+                let y1 = f64::from(find_number(consts, keys::PROP_CUBIC_Y1).unwrap_or(0.0));
+                let x2 = f64::from(find_number(consts, keys::PROP_CUBIC_X2).unwrap_or(0.58));
+                let y2 = f64::from(find_number(consts, keys::PROP_CUBIC_Y2).unwrap_or(1.0));
+                interps.insert(pos_u32, KfInterpSpec::CubicValue { x1, y1, x2, y2 });
+            }
+            _ => {}
+        }
+    }
 
     struct RawPropTrack {
         prop: &'static str,
         prop_key: u16,
-        keys: Vec<(f64, KeyframeVal)>,
+        keys: Vec<RawKf>,
     }
 
-    let mut tracks: Vec<RawPropTrack> = Vec::new();
+    struct AnimTimingBlock {
+        duration_frames: f64,
+        speed: f32,
+        enable_work_area: bool,
+        work_start: u32,
+        work_end: Option<u32>,
+        tracks: Vec<RawPropTrack>,
+    }
+
+    let mut anim_blocks: Vec<AnimTimingBlock> = Vec::new();
 
     for &(kind, consts) in &collected {
         match kind {
             keys::TYPE_LINEAR_ANIMATION => {
-                if let Some(dur) = find_uint(consts, keys::PROP_ANIMATION_DURATION) {
-                    if dur > 0 {
-                        duration_frames = f64::from(dur);
-                    }
-                }
-                if let Some(sp) = find_number(consts, keys::PROP_ANIMATION_SPEED) {
-                    speed = sp;
-                }
-                enable_work_area =
+                let duration_frames = find_uint(consts, keys::PROP_ANIMATION_DURATION)
+                    .filter(|&dur| dur > 0)
+                    .map_or(60.0f64, f64::from);
+                let speed = find_number(consts, keys::PROP_ANIMATION_SPEED).unwrap_or(1.0);
+                let enable_work_area =
                     find_bool(consts, keys::PROP_ANIMATION_ENABLE_WORK_AREA).unwrap_or(false);
-                work_start = find_uint(consts, keys::PROP_ANIMATION_WORK_START).unwrap_or(0);
-                work_end = find_uint(consts, keys::PROP_ANIMATION_WORK_END);
+                let work_start = find_uint(consts, keys::PROP_ANIMATION_WORK_START).unwrap_or(0);
+                let work_end = find_uint(consts, keys::PROP_ANIMATION_WORK_END);
+                anim_blocks.push(AnimTimingBlock {
+                    duration_frames,
+                    speed,
+                    enable_work_area,
+                    work_start,
+                    work_end,
+                    tracks: Vec::new(),
+                });
             }
             keys::TYPE_KEYED_PROPERTY => {
-                let prop_key = find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY).map(|k| k as u16);
-                let prop = prop_key.and_then(keys::css_property_for_key);
-                if let (Some(prop), Some(prop_key)) = (prop, prop_key) {
-                    tracks.push(RawPropTrack {
-                        prop,
-                        prop_key,
-                        keys: Vec::new(),
+                if anim_blocks.is_empty() {
+                    anim_blocks.push(AnimTimingBlock {
+                        duration_frames: 60.0,
+                        speed: 1.0,
+                        enable_work_area: false,
+                        work_start: 0,
+                        work_end: None,
+                        tracks: Vec::new(),
                     });
-                } else {
-                    // Sentinel track with empty prop prevents subsequent non-CSS keyframes
-                    // (e.g. KeyFrameHaptic) from appending to the previous visual track.
-                    tracks.push(RawPropTrack {
-                        prop: "",
-                        prop_key: 0,
-                        keys: Vec::new(),
-                    });
+                }
+                if let Some(block) = anim_blocks.last_mut() {
+                    let prop_key = find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY).map(|k| k as u16);
+                    let prop = prop_key.and_then(keys::css_property_for_key);
+                    if let (Some(prop), Some(prop_key)) = (prop, prop_key) {
+                        block.tracks.push(RawPropTrack {
+                            prop,
+                            prop_key,
+                            keys: Vec::new(),
+                        });
+                    } else {
+                        // Sentinel track prevents subsequent non-CSS keyframes (e.g. KeyFrameHaptic)
+                        // from appending to the previous visual track.
+                        block.tracks.push(RawPropTrack {
+                            prop: "",
+                            prop_key: 0,
+                            keys: Vec::new(),
+                        });
+                    }
                 }
             }
             keys::TYPE_KEYFRAME_DOUBLE => {
-                if let Some(track) = tracks.last_mut()
+                if let Some(block) = anim_blocks.last_mut()
+                    && let Some(track) = block.tracks.last_mut()
                     && !track.prop.is_empty()
                     && let (Some(frame), Some(val)) = (
                         find_uint(consts, keys::PROP_KEYFRAME_FRAME),
                         find_number(consts, keys::PROP_KEYFRAME_DOUBLE_VALUE),
                     )
                 {
-                    track.keys.push((f64::from(frame), KeyframeVal::Double(val)));
+                    let interp_type = find_uint(consts, keys::PROP_KEYFRAME_INTERP_TYPE).unwrap_or(1);
+                    let interp_id = find_object_ref(consts, keys::PROP_KEYFRAME_INTERP_ID)
+                        .or_else(|| find_uint(consts, keys::PROP_KEYFRAME_INTERP_ID));
+                    track.keys.push(RawKf {
+                        frame: f64::from(frame),
+                        val: KeyframeVal::Double(val),
+                        interp_type,
+                        interp_id,
+                    });
                 }
             }
             keys::TYPE_KEYFRAME_COLOR => {
-                if let Some(track) = tracks.last_mut()
+                if let Some(block) = anim_blocks.last_mut()
+                    && let Some(track) = block.tracks.last_mut()
                     && !track.prop.is_empty()
                     && let (Some(frame), Some(col)) = (
                         find_uint(consts, keys::PROP_KEYFRAME_FRAME),
                         find_color(consts, keys::PROP_KEYFRAME_COLOR_VALUE),
                     )
                 {
-                    track.keys.push((f64::from(frame), KeyframeVal::Color(col)));
+                    let interp_type = find_uint(consts, keys::PROP_KEYFRAME_INTERP_TYPE).unwrap_or(1);
+                    let interp_id = find_object_ref(consts, keys::PROP_KEYFRAME_INTERP_ID)
+                        .or_else(|| find_uint(consts, keys::PROP_KEYFRAME_INTERP_ID));
+                    track.keys.push(RawKf {
+                        frame: f64::from(frame),
+                        val: KeyframeVal::Color(col),
+                        interp_type,
+                        interp_id,
+                    });
                 }
             }
             _ => {}
         }
     }
-
-    let ws = if enable_work_area { f64::from(work_start) } else { 0.0 };
-    let we = if enable_work_area {
-        work_end.map_or(duration_frames, f64::from).max(ws)
-    } else {
-        duration_frames
-    };
-    let span = (we - ws).max(0.0);
-    let reverse = speed.is_finite() && speed < 0.0;
 
     let mut frames: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut filter_frames: BTreeMap<u32, primer_plan::property::filter::ElementFilter<String>> = BTreeMap::new();
@@ -1486,70 +1643,85 @@ fn build_keyframes<'a>(
         color: String::new(),
     };
 
-    for mut track in tracks {
-        if track.prop.is_empty() || track.keys.is_empty() {
-            continue;
-        }
-        track.keys.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let resolved_keys = if enable_work_area {
-            trim_kf_track_to_work_area(&track.keys, ws, we)
+    for block in anim_blocks {
+        let ws = if block.enable_work_area {
+            f64::from(block.work_start)
         } else {
-            track.keys
+            0.0
         };
-        for (frame, val) in resolved_keys {
-            let raw_pct = if span > 1e-6 {
-                (((frame - ws) / span) * 100.0).clamp(0.0, 100.0).round() as u32
+        let we = if block.enable_work_area {
+            block.work_end.map_or(block.duration_frames, f64::from).max(ws)
+        } else {
+            block.duration_frames
+        };
+        let span = (we - ws).max(0.0);
+        let reverse = block.speed.is_finite() && block.speed < 0.0;
+
+        for mut track in block.tracks {
+            if track.prop.is_empty() || track.keys.is_empty() {
+                continue;
+            }
+            track.keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+            let resolved_keys: Vec<(f64, KeyframeVal)> = if block.enable_work_area {
+                trim_kf_track_to_work_area(&track.keys, &interps, ws, we)
             } else {
-                0
+                track.keys.into_iter().map(|k| (k.frame, k.val)).collect()
             };
-            let pct = if reverse { 100u32.saturating_sub(raw_pct) } else { raw_pct };
-            match val {
-                KeyframeVal::Double(val) => {
-                    let v = f32_to_clean_f64(val);
-                    match track.prop_key {
-                        keys::PROP_FILTER_BLUR => filter_frames.entry(pct).or_default().blur = v,
-                        keys::PROP_FILTER_BRIGHTNESS => filter_frames.entry(pct).or_default().brightness = v,
-                        keys::PROP_FILTER_CONTRAST => filter_frames.entry(pct).or_default().contrast = v,
-                        keys::PROP_FILTER_SATURATE => filter_frames.entry(pct).or_default().saturate = v,
-                        keys::PROP_FILTER_GRAYSCALE => filter_frames.entry(pct).or_default().grayscale = v,
-                        keys::PROP_FILTER_HUE_ROTATE => filter_frames.entry(pct).or_default().hue_rotate = v,
-                        keys::PROP_FILTER_SEPIA => filter_frames.entry(pct).or_default().sepia = v,
-                        keys::PROP_FILTER_INVERT => filter_frames.entry(pct).or_default().invert = v,
-                        keys::PROP_FILTER_DROP_SHADOW_OFFSET_X => {
-                            filter_frames.entry(pct).or_default().drop_shadow.get_or_insert_with(empty_drop_shadow).offset_x = v;
-                        }
-                        keys::PROP_FILTER_DROP_SHADOW_OFFSET_Y => {
-                            filter_frames.entry(pct).or_default().drop_shadow.get_or_insert_with(empty_drop_shadow).offset_y = v;
-                        }
-                        keys::PROP_FILTER_DROP_SHADOW_BLUR => {
-                            filter_frames.entry(pct).or_default().drop_shadow.get_or_insert_with(empty_drop_shadow).blur = v;
-                        }
-                        keys::PROP_BACKDROP_BLUR => backdrop_frames.entry(pct).or_default().blur = v,
-                        keys::PROP_BACKDROP_BRIGHTNESS => backdrop_frames.entry(pct).or_default().brightness = v,
-                        keys::PROP_BACKDROP_CONTRAST => backdrop_frames.entry(pct).or_default().contrast = v,
-                        keys::PROP_BACKDROP_SATURATE => backdrop_frames.entry(pct).or_default().saturate = v,
-                        _ => {
-                            let decl = if track.prop == "opacity" {
-                                format!("opacity: {};", js_number(f64::from(val)))
-                            } else if track.prop == "transform" {
-                                format!("transform: translateY({}px);", js_number(f64::from(val)))
-                            } else {
-                                format!("{}: {}px;", track.prop, js_number(f64::from(val)))
-                            };
-                            frames.entry(pct).or_default().push(decl);
+            for (frame, val) in resolved_keys {
+                let raw_pct = if span > 1e-6 {
+                    (((frame - ws) / span) * 100.0).clamp(0.0, 100.0).round() as u32
+                } else {
+                    0
+                };
+                let pct = if reverse { 100u32.saturating_sub(raw_pct) } else { raw_pct };
+                match val {
+                    KeyframeVal::Double(val) => {
+                        let v = f32_to_clean_f64(val);
+                        match track.prop_key {
+                            keys::PROP_FILTER_BLUR => filter_frames.entry(pct).or_default().blur = v,
+                            keys::PROP_FILTER_BRIGHTNESS => filter_frames.entry(pct).or_default().brightness = v,
+                            keys::PROP_FILTER_CONTRAST => filter_frames.entry(pct).or_default().contrast = v,
+                            keys::PROP_FILTER_SATURATE => filter_frames.entry(pct).or_default().saturate = v,
+                            keys::PROP_FILTER_GRAYSCALE => filter_frames.entry(pct).or_default().grayscale = v,
+                            keys::PROP_FILTER_HUE_ROTATE => filter_frames.entry(pct).or_default().hue_rotate = v,
+                            keys::PROP_FILTER_SEPIA => filter_frames.entry(pct).or_default().sepia = v,
+                            keys::PROP_FILTER_INVERT => filter_frames.entry(pct).or_default().invert = v,
+                            keys::PROP_FILTER_DROP_SHADOW_OFFSET_X => {
+                                filter_frames.entry(pct).or_default().drop_shadow.get_or_insert_with(empty_drop_shadow).offset_x = v;
+                            }
+                            keys::PROP_FILTER_DROP_SHADOW_OFFSET_Y => {
+                                filter_frames.entry(pct).or_default().drop_shadow.get_or_insert_with(empty_drop_shadow).offset_y = v;
+                            }
+                            keys::PROP_FILTER_DROP_SHADOW_BLUR => {
+                                filter_frames.entry(pct).or_default().drop_shadow.get_or_insert_with(empty_drop_shadow).blur = v;
+                            }
+                            keys::PROP_BACKDROP_BLUR => backdrop_frames.entry(pct).or_default().blur = v,
+                            keys::PROP_BACKDROP_BRIGHTNESS => backdrop_frames.entry(pct).or_default().brightness = v,
+                            keys::PROP_BACKDROP_CONTRAST => backdrop_frames.entry(pct).or_default().contrast = v,
+                            keys::PROP_BACKDROP_SATURATE => backdrop_frames.entry(pct).or_default().saturate = v,
+                            _ => {
+                                let decl = if track.prop == "opacity" {
+                                    format!("opacity: {};", js_number(f64::from(val)))
+                                } else if track.prop == "transform" {
+                                    format!("transform: translateY({}px);", js_number(f64::from(val)))
+                                } else {
+                                    format!("{}: {}px;", track.prop, js_number(f64::from(val)))
+                                };
+                                frames.entry(pct).or_default().push(decl);
+                            }
                         }
                     }
-                }
-                KeyframeVal::Color(col) => {
-                    if track.prop_key == keys::PROP_FILTER_DROP_SHADOW_COLOR {
-                        let entry = filter_frames.entry(pct).or_default();
-                        if (col >> 24) > 0 {
-                            entry.drop_shadow.get_or_insert_with(empty_drop_shadow).color = css_color(col);
-                        } else if let Some(ds) = entry.drop_shadow.as_mut() {
-                            ds.color.clear();
+                    KeyframeVal::Color(col) => {
+                        if track.prop_key == keys::PROP_FILTER_DROP_SHADOW_COLOR {
+                            let entry = filter_frames.entry(pct).or_default();
+                            if (col >> 24) > 0 {
+                                entry.drop_shadow.get_or_insert_with(empty_drop_shadow).color = css_color(col);
+                            } else if let Some(ds) = entry.drop_shadow.as_mut() {
+                                ds.color.clear();
+                            }
+                        } else {
+                            frames.entry(pct).or_default().push(format!("{}: {};", track.prop, css_color(col)));
                         }
-                    } else {
-                        frames.entry(pct).or_default().push(format!("{}: {};", track.prop, css_color(col)));
                     }
                 }
             }

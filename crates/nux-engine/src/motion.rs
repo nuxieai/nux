@@ -5824,23 +5824,28 @@ fn is_haptic_owner_visible(tree: &TreeTable, node: NodeIdx) -> bool {
     tree.is_idx_alive(node) && tree.node_is_awake_in_tree(node) && tree.node_is_css_visible(node)
 }
 
-/// Evaluate a single discrete/linear track at `frame_f` (used to evaluate keyed
-/// `css_keys::DISPLAY`, `css_keys::VISIBILITY`, and `PROP_DRAWABLE_FLAGS` at a
-/// haptic crossing timestamp before post-step visual writes are committed).
-fn eval_discrete_or_linear_track_at(anim: &AnimationDef, track: &TrackDef, frame_f: f32) -> Option<MotionValue> {
+/// Evaluate a single discrete/linear track at an exact integer `frame` (used to
+/// evaluate keyed `css_keys::DISPLAY`, `css_keys::VISIBILITY`, and
+/// `PROP_DRAWABLE_FLAGS` at a haptic crossing frame without `f32` `frame / fps * fps`
+/// round-trip drift).
+fn eval_discrete_or_linear_track_at_frame(
+    anim: &AnimationDef,
+    track: &TrackDef,
+    frame: u32,
+) -> Option<MotionValue> {
     let start = track.range.start as usize;
     let end = track.range.end as usize;
     if start >= end {
         return None;
     }
     let frames = &anim.kf_frames[start..end];
-    if frames.len() == 1 || frame_f <= frames[0] as f32 {
+    if frames.len() == 1 || frame <= frames[0] {
         return Some(read_kf_value(anim, track.kind, start));
     }
-    if frame_f >= frames[frames.len() - 1] as f32 {
+    if frame >= frames[frames.len() - 1] {
         return Some(read_kf_value(anim, track.kind, end - 1));
     }
-    let pos = frames.partition_point(|&f| (f as f32) <= frame_f);
+    let pos = frames.partition_point(|&f| f <= frame);
     let lo = pos.saturating_sub(1);
     let hi = (lo + 1).min(frames.len() - 1);
     let idx_lo = start + lo;
@@ -5849,10 +5854,10 @@ fn eval_discrete_or_linear_track_at(anim: &AnimationDef, track: &TrackDef, frame
     if interp_type == 0 || matches!(track.kind, TrackKind::Bool | TrackKind::Unsigned) {
         Some(read_kf_value(anim, track.kind, idx_lo))
     } else {
-        let f0 = frames[lo] as f32;
-        let f1 = frames[hi] as f32;
+        let f0 = f64::from(frames[lo]);
+        let f1 = f64::from(frames[hi]);
         let span = (f1 - f0).max(1e-6);
-        let raw = ((frame_f - f0) / span).clamp(0.0, 1.0);
+        let raw = ((f64::from(frame) - f0) / span).clamp(0.0, 1.0) as f32;
         Some(lerp_motion_value(
             read_kf_value(anim, track.kind, idx_lo),
             read_kf_value(anim, track.kind, idx_hi),
@@ -5861,26 +5866,20 @@ fn eval_discrete_or_linear_track_at(anim: &AnimationDef, track: &TrackDef, frame
     }
 }
 
-/// Evaluate whether `host_node` is visible at `time_sec`, overlaying any keyed
-/// `DISPLAY`, `VISIBILITY`, or `PROP_DRAWABLE_FLAGS` tracks in `anim` onto the
-/// current tree flags so multi-percent jumps suppress hidden pulses identically
-/// to finely-sampled scrubbing.
-fn is_haptic_owner_visible_at_time(
+/// Evaluate whether `host_node` is visible at exact integer `frame`, overlaying
+/// any keyed `DISPLAY`, `VISIBILITY`, or `PROP_DRAWABLE_FLAGS` tracks in `anim`
+/// onto the current tree flags so multi-percent jumps suppress hidden pulses
+/// identically to finely-sampled scrubbing without `f32` round-trip drift.
+fn is_haptic_owner_visible_at_frame(
     anim: &AnimationDef,
     targets: &[Option<NodeIdx>],
     tree: &TreeTable,
     host_node: NodeIdx,
-    time_sec: f32,
+    frame: u32,
 ) -> bool {
     if !anim.has_visibility_tracks {
         return is_haptic_owner_visible(tree, host_node);
     }
-    let fps = anim.fps.max(1) as f32;
-    let frame_f = if anim.quantize {
-        (time_sec * fps + 1e-5).floor()
-    } else {
-        time_sec * fps
-    };
 
     let mut cursor = host_node;
     let mut resolved_css_vis: Option<bool> = None;
@@ -5914,7 +5913,7 @@ fn is_haptic_owner_visible_at_time(
                 css_keys::DISPLAY
                     if tree.kind(target) == NodeKind::CssStyle && tree.parent(target) == cursor =>
                 {
-                    if let Some(val) = eval_discrete_or_linear_track_at(anim, track, frame_f) {
+                    if let Some(val) = eval_discrete_or_linear_track_at_frame(anim, track, frame) {
                         let is_none = match val {
                             MotionValue::Unsigned(v) => v == 3,
                             MotionValue::Number(v) => (v as u32) == 3,
@@ -5928,7 +5927,7 @@ fn is_haptic_owner_visible_at_time(
                         && tree.kind(target) == NodeKind::CssStyle
                         && tree.parent(target) == cursor =>
                 {
-                    if let Some(val) = eval_discrete_or_linear_track_at(anim, track, frame_f) {
+                    if let Some(val) = eval_discrete_or_linear_track_at_frame(anim, track, frame) {
                         let is_hidden = match val {
                             MotionValue::Unsigned(v) => v != 0,
                             MotionValue::Number(v) => v > 0.5,
@@ -5939,7 +5938,7 @@ fn is_haptic_owner_visible_at_time(
                     }
                 }
                 PROP_DRAWABLE_FLAGS if resolved_css_vis.is_none() && target == cursor => {
-                    if let Some(val) = eval_discrete_or_linear_track_at(anim, track, frame_f) {
+                    if let Some(val) = eval_discrete_or_linear_track_at_frame(anim, track, frame) {
                         let hidden = match val {
                             MotionValue::Unsigned(bits) => (bits & 1) != 0,
                             _ => false,
@@ -6704,7 +6703,7 @@ fn collect_segment_haptics(
                 continue;
             }
             if anim.has_visibility_tracks
-                && !is_haptic_owner_visible_at_time(anim, targets, tree, host_node, kf_sec)
+                && !is_haptic_owner_visible_at_frame(anim, targets, tree, host_node, anim.kf_frames[idx])
             {
                 continue;
             }
