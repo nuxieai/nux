@@ -1726,6 +1726,30 @@ fn emit_input_control(
     if island.maxlength > 0 && island.maxlength < 16383 {
         props.push(format!("maxlength: {}", island.maxlength));
     }
+    if island.autofocus {
+        props.push("autofocus: true".to_owned());
+    }
+    if let Some(ac) = primer_plan::field::InputAutocomplete::from_number(island.autocomplete)
+        && ac != primer_plan::field::InputAutocomplete::Off
+    {
+        props.push(format!("autocomplete: {}", js_string(ac.as_str())));
+    }
+    if let Some(rk) = primer_plan::field::InputReturnKey::from_number(island.return_key)
+        && rk != primer_plan::field::InputReturnKey::Default
+    {
+        let hint = match rk {
+            primer_plan::field::InputReturnKey::Default => "",
+            primer_plan::field::InputReturnKey::Done => "done",
+            primer_plan::field::InputReturnKey::Next => "next",
+            primer_plan::field::InputReturnKey::Go => "go",
+            primer_plan::field::InputReturnKey::Search => "search",
+            primer_plan::field::InputReturnKey::Send => "send",
+            primer_plan::field::InputReturnKey::Continue => "next",
+        };
+        if !hint.is_empty() {
+            props.push(format!("enterkeyhint: {}", js_string(hint)));
+        }
+    }
 
     if let Some(val_expr) = find_binding_expr(tables, bindings, &[words::VALUE, words::CONTROL_VALUE], ctx) {
         props.push(format!("value: () => ({val_expr})"));

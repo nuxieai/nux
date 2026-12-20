@@ -232,7 +232,8 @@ fn a_good_plan_with_any_byte_changed_never_panics() {
             bad[at] ^= change;
             if let Ok(tables) = decode_counted(&bad, "changed") {
                 decoded += 1;
-                assert_eq!(encode_plan(&tables).as_ref(), Ok(&bad), "at {at} ^ {change:#x}");
+                let ver = u16::from_le_bytes([bad[4], bad[5]]);
+                assert_eq!(primer_plan::encode_for_version(&tables, ver).as_ref(), Ok(&bad), "at {at} ^ {change:#x}");
             }
         }
     }
@@ -284,9 +285,9 @@ fn an_unknown_tag_is_refused_with_its_table() {
     let at = bytes.len() - 5;
     bytes[at] = 0;
     assert_eq!(decode_plan(&bytes), Err(BytesError::UnknownTag { table: TagTable::EnvField, found: 0 }));
-    // The first number past the last field (`EnvField::Platform` = 33).
-    bytes[at] = 34;
-    assert_eq!(decode_plan(&bytes), Err(BytesError::UnknownTag { table: TagTable::EnvField, found: 34 }));
+    // The first number past the last field (`EnvField::BottomInset` = 35).
+    bytes[at] = 36;
+    assert_eq!(decode_plan(&bytes), Err(BytesError::UnknownTag { table: TagTable::EnvField, found: 36 }));
     let mut bytes = with_pools(vec![Instr::Router(RouterOp::Push)], Vec::new());
     let at = bytes.len() - 5;
     bytes[at] = 0;

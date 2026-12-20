@@ -1116,6 +1116,8 @@ fn emit_env_field(field: EnvField) -> String {
         EnvField::PlatformControls => "env.platformControls()".to_owned(),
         EnvField::Locale => "env.locale()".to_owned(),
         EnvField::Platform => "env.platform()".to_owned(),
+        EnvField::KeyboardInsetHeight => "(env.keyboardInsetHeight ? env.keyboardInsetHeight() : 0)".to_owned(),
+        EnvField::BottomInset => "Math.max(env.insetBottom(), env.keyboardInsetHeight ? env.keyboardInsetHeight() : 0)".to_owned(),
     }
 }
 

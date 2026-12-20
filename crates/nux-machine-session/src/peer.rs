@@ -1901,6 +1901,7 @@ mod tests {
             inset_right: Number::ZERO,
             inset_bottom: Number::new(bottom).unwrap(),
             inset_left: Number::ZERO,
+            keyboard_inset_height: Number::ZERO,
             width: Number::new(width).unwrap(),
             height: Number::new(height).unwrap(),
             on_top: true,

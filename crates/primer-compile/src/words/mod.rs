@@ -235,7 +235,7 @@ const BUTTON_ATTRIBUTES: &[&str] = &[
 
 const INPUT_ATTRIBUTES: &[&str] = &[
     ID, SHARED_ELEMENT, CLASS, primer_plan::property::words::VALUE, primer_plan::property::words::CHANGE, primer_plan::property::words::SUBMIT,
-    PLACEHOLDER, MAXLENGTH, TYPE, LABEL, DISABLED, COLOR_SCHEME, ANIMATION, ENTER_ANIMATION, EXIT_ANIMATION,
+    PLACEHOLDER, MAXLENGTH, TYPE, AUTOFOCUS, AUTOCOMPLETE, RETURN_KEY, LABEL, DISABLED, COLOR_SCHEME, ANIMATION, ENTER_ANIMATION, EXIT_ANIMATION,
     ANIMATIONEND, ANIMATIONCUE, TRANSITIONEND, ANIMATION_TIMELINE, ANIMATION_RANGE,
 ];
 
@@ -736,6 +736,36 @@ const INPUT_KINDS: [&str; 7] = {
 /// `type=` on an `input`: the keyboard it asks for.
 pub(crate) const TYPE_WORDS: Worded = Worded { name: TYPE, words: &INPUT_KINDS };
 
+/// The words an `input`'s `autocomplete=` takes, in [`primer_plan::field::InputAutocomplete`] order.
+const INPUT_AUTOCOMPLETES: [&str; 11] = {
+    let all = primer_plan::field::InputAutocomplete::ALL;
+    [
+        all[0].as_str(),
+        all[1].as_str(),
+        all[2].as_str(),
+        all[3].as_str(),
+        all[4].as_str(),
+        all[5].as_str(),
+        all[6].as_str(),
+        all[7].as_str(),
+        all[8].as_str(),
+        all[9].as_str(),
+        all[10].as_str(),
+    ]
+};
+
+/// `autocomplete=` on an `input`: the autofill hint it asks the keyboard for.
+pub(crate) const AUTOCOMPLETE_WORDS: Worded = Worded { name: AUTOCOMPLETE, words: &INPUT_AUTOCOMPLETES };
+
+/// The words an `input`'s `return-key=` takes, in [`primer_plan::field::InputReturnKey`] order.
+const INPUT_RETURN_KEYS: [&str; 7] = {
+    let all = primer_plan::field::InputReturnKey::ALL;
+    [all[0].as_str(), all[1].as_str(), all[2].as_str(), all[3].as_str(), all[4].as_str(), all[5].as_str(), all[6].as_str()]
+};
+
+/// `return-key=` on an `input`: the action key it asks the keyboard for.
+pub(crate) const RETURN_KEY_WORDS: Worded = Worded { name: RETURN_KEY, words: &INPUT_RETURN_KEYS };
+
 /// The words `appearance=` takes, as [`primer_plan::field::Appearance`]
 /// names them, in order.
 const APPEARANCES: [&str; 2] = {
@@ -761,7 +791,18 @@ pub(crate) const FORMAT_WORDS: Worded = Worded { name: FORMAT, words: &[EMAIL, U
 
 /// Every attribute whose value is one of a few quoted words.
 #[cfg(test)]
-pub(crate) const WORDED: [Worded; 8] = [ROLE_WORDS, PRESENTATION_WORDS, DETENT_WORDS, FIT_WORDS, COLOR_SCHEME_WORDS, TYPE_WORDS, APPEARANCE_WORDS, FORMAT_WORDS];
+pub(crate) const WORDED: [Worded; 10] = [
+    ROLE_WORDS,
+    PRESENTATION_WORDS,
+    DETENT_WORDS,
+    FIT_WORDS,
+    COLOR_SCHEME_WORDS,
+    TYPE_WORDS,
+    AUTOCOMPLETE_WORDS,
+    RETURN_KEY_WORDS,
+    APPEARANCE_WORDS,
+    FORMAT_WORDS,
+];
 
 /// Where a word is written. A word written in two places has a row for
 /// each, saying what it does in that place.

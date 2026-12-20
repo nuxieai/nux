@@ -6278,3 +6278,38 @@ component Page
     let bf_bound = bound.iter().find(|(k, _)| k == "backdrop-filter").expect("reactive backdrop-filter binding");
     assert_eq!(bf_bound.1.len(), 4);
 }
+
+#[test]
+fn input_keyboard_attributes_and_keyboard_env_insets_compile_into_plan() {
+    let page = "\
+component Page
+  props
+    close: action
+
+  state code = \"\"
+
+  action edit(text: string)
+    code = text
+
+  view
+    column width=\"100%\" height=\"100%\" padding-bottom=\"calc(env(bottom-inset) + 16)\" margin-bottom=\"env(keyboard-inset-height)\"
+      input id=\"otp\" value=code change=edit label=\"Code\" type=\"tel\" autofocus=true autocomplete=\"one-time-code\" return-key=\"done\" maxlength=6
+";
+    let (plan, names, scene) = compiled(page);
+    let component = scene.addresses.components()[0].component;
+    let otp = names.object(component, "otp").unwrap();
+    let island = plan.tables().islands.iter().find(|r| r.object == otp).expect("otp island");
+    assert_eq!(island.input_kind, primer_plan::field::InputKind::Tel.number());
+    assert_eq!(island.maxlength, 6);
+    assert!(island.autofocus);
+    assert_eq!(island.autocomplete, primer_plan::field::InputAutocomplete::OneTimeCode.number());
+    assert_eq!(island.return_key, primer_plan::field::InputReturnKey::Done.number());
+    assert!(
+        plan.tables().code.contains(&primer_plan::Instr::Env(primer_plan::EnvField::BottomInset)),
+        "expected EnvField::BottomInset in compiled bytecode"
+    );
+    assert!(
+        plan.tables().code.contains(&primer_plan::Instr::Env(primer_plan::EnvField::KeyboardInsetHeight)),
+        "expected EnvField::KeyboardInsetHeight in compiled bytecode"
+    );
+}

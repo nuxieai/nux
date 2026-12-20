@@ -274,6 +274,11 @@ pub enum EnvField {
     Locale,
     /// The client platform (`"ios"`, `"android"`, or `"web"`): text.
     Platform,
+    /// The live height of the visible soft keyboard from the screen's bottom
+    /// edge, in points (`0` when dismissed).
+    KeyboardInsetHeight,
+    /// `max(safe-area-inset-bottom, keyboard-inset-height)`, in points.
+    BottomInset,
 }
 
 /// How many fields come before the text styles' in [`EnvField::ALL`].
@@ -283,8 +288,8 @@ impl EnvField {
     /// Every field, in order: the plain fields, then each text style's
     /// size, then each one's weight, the styles in [`TextStyle::ALL`]'s
     /// order, then whether the host places the platform's controls, then
-    /// the locale and platform strings.
-    pub const ALL: [EnvField; 33] = [
+    /// the locale and platform strings, then the keyboard insets.
+    pub const ALL: [EnvField; 35] = [
         EnvField::Dark,
         EnvField::TextSize,
         EnvField::InsetTop,
@@ -318,6 +323,8 @@ impl EnvField {
         EnvField::PlatformControls,
         EnvField::Locale,
         EnvField::Platform,
+        EnvField::KeyboardInsetHeight,
+        EnvField::BottomInset,
     ];
 
     /// The field's position in [`EnvField::ALL`].
@@ -338,6 +345,8 @@ impl EnvField {
             EnvField::PlatformControls => after_styles,
             EnvField::Locale => after_styles.saturating_add(1),
             EnvField::Platform => after_styles.saturating_add(2),
+            EnvField::KeyboardInsetHeight => after_styles.saturating_add(3),
+            EnvField::BottomInset => after_styles.saturating_add(4),
         }
     }
 
@@ -369,6 +378,8 @@ impl core::fmt::Display for EnvField {
             EnvField::PlatformControls => "platform-controls",
             EnvField::Locale => "locale",
             EnvField::Platform => "platform",
+            EnvField::KeyboardInsetHeight => "keyboard-inset-height",
+            EnvField::BottomInset => "bottom-inset",
             EnvField::StyleSize(style) => return write!(f, "{}-size", style.name()),
             EnvField::StyleWeight(style) => return write!(f, "{}-weight", style.name()),
         };

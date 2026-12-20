@@ -1473,6 +1473,12 @@ impl EnginePlayer {
         self.scene.set_scroll_platform(platform);
     }
 
+    /// Update the live soft keyboard inset height (in artboard points) for
+    /// automatic `<scroll>` bottom inset & scroll-into-view avoidance.
+    pub fn set_keyboard_inset_height(&mut self, height: f32) -> bool {
+        self.scene.set_keyboard_inset_height(height)
+    }
+
     /// Synchronize the active display pixel ratio (artboard-to-surface scale)
     /// into `<scene3d>` controllers and offscreen render targets. Returns `true`
     /// when the effective pixel ratio changed.

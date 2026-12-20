@@ -43,7 +43,9 @@ pub mod public {
     pub use super::top::CALC;
     pub use super::top::COLOR_SCHEME;
     pub use super::top::ENV;
+    pub use super::top::ENV_BOTTOM_INSET;
     pub use super::top::ENV_HEIGHT;
+    pub use super::top::ENV_KEYBOARD_INSET_HEIGHT;
     pub use super::top::ENV_LOCALE;
     pub use super::top::ENV_PLATFORM;
     pub use super::top::ENV_WIDTH;
@@ -57,6 +59,8 @@ pub(crate) mod internal {
     pub(crate) use super::attributes::APPEARANCE;
     pub(crate) use super::attributes::AUDIO;
     pub(crate) use super::attributes::AUDIO_POLICIES;
+    pub(crate) use super::attributes::AUTOCOMPLETE;
+    pub(crate) use super::attributes::AUTOFOCUS;
     pub(crate) use super::attributes::AUTOPLAY;
     pub(crate) use super::attributes::CHECKED;
     pub(crate) use super::attributes::CLASS;
@@ -83,6 +87,7 @@ pub(crate) mod internal {
     pub(crate) use super::attributes::POSTER;
     pub(crate) use super::attributes::PRESS;
     pub(crate) use super::attributes::RADIO;
+    pub(crate) use super::attributes::RETURN_KEY;
     pub(crate) use super::attributes::ROLE;
     pub(crate) use super::attributes::ROOT_OBJECT;
     pub(crate) use super::attributes::RUN_TAKES;

@@ -543,6 +543,10 @@ const PLATFORM_CONTROLS: u8 = 31;
 const LOCALE: u8 = 32;
 /// The number of the client platform string, after `locale`.
 const PLATFORM: u8 = 33;
+/// The number of the live soft keyboard inset height, after `platform`.
+const KEYBOARD_INSET_HEIGHT: u8 = 34;
+/// The number of `max(safe-area-inset-bottom, keyboard-inset-height)`, after `keyboard-inset-height`.
+const BOTTOM_INSET: u8 = 35;
 
 /// A field of the environment's number.
 fn env_field(field: EnvField) -> u8 {
@@ -561,6 +565,8 @@ fn env_field(field: EnvField) -> u8 {
         EnvField::PlatformControls => PLATFORM_CONTROLS,
         EnvField::Locale => LOCALE,
         EnvField::Platform => PLATFORM,
+        EnvField::KeyboardInsetHeight => KEYBOARD_INSET_HEIGHT,
+        EnvField::BottomInset => BOTTOM_INSET,
     }
 }
 
@@ -580,6 +586,8 @@ fn env_field_of(number: u8) -> Result<EnvField, BytesError> {
         PLATFORM_CONTROLS => Some(EnvField::PlatformControls),
         LOCALE => Some(EnvField::Locale),
         PLATFORM => Some(EnvField::Platform),
+        KEYBOARD_INSET_HEIGHT => Some(EnvField::KeyboardInsetHeight),
+        BOTTOM_INSET => Some(EnvField::BottomInset),
         _ => None,
     };
     field.ok_or_else(|| codes::unknown(TagTable::EnvField, number))

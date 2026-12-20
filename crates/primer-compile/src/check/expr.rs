@@ -2370,7 +2370,11 @@ impl<'a> Checker<'a> {
         };
         if let Some(name) = named {
             self.meter.charge(name.len());
-            if name == words::ENV_WIDTH || name == words::ENV_HEIGHT {
+            if name == words::ENV_WIDTH
+                || name == words::ENV_HEIGHT
+                || name == words::ENV_KEYBOARD_INSET_HEIGHT
+                || name == words::ENV_BOTTOM_INSET
+            {
                 if cx.in_derive {
                     let message = format!(
                         "`{}({name})` depends on where a component is shown, so a `derive` cannot read it",
@@ -2387,8 +2391,12 @@ impl<'a> Checker<'a> {
                 }
                 let field = if name == words::ENV_WIDTH {
                     primer_plan::EnvField::Width
-                } else {
+                } else if name == words::ENV_HEIGHT {
                     primer_plan::EnvField::Height
+                } else if name == words::ENV_KEYBOARD_INSET_HEIGHT {
+                    primer_plan::EnvField::KeyboardInsetHeight
+                } else {
+                    primer_plan::EnvField::BottomInset
                 };
                 return Expr { span, ty: Ty::Number, kind: ExprKind::Call(Call::Env(field)) };
             }

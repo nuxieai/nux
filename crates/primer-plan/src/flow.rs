@@ -1021,6 +1021,15 @@ pub struct IslandRow {
     /// when none is written: the most UTF-16 code units the machine keeps
     /// from any report. Must be 0 for other controls.
     pub maxlength: u32,
+    /// For `input` (`control_kind == 0`), whether `autofocus=true` requests
+    /// automatic focus when the view presents. Must be `false` for other controls.
+    pub autofocus: bool,
+    /// For `input` (`control_kind == 0`), its `autocomplete` in
+    /// `InputAutocomplete`'s order (0 = `off`). Must be 0 for other controls.
+    pub autocomplete: u8,
+    /// For `input` (`control_kind == 0`), its `return-key` in
+    /// `InputReturnKey`'s order (0 = `default`). Must be 0 for other controls.
+    pub return_key: u8,
 }
 
 impl IslandRow {

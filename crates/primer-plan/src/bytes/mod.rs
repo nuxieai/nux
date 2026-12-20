@@ -164,7 +164,7 @@
 //! | `stack_props` | `route`, a stack route row; `fill`, a case of [fill](#fill) |
 //! | `swipe_controls` | `component`, a component row; `id`, a string; `object`, an object; `handler`, a handler row; `sides`, rows; `disabled`, a case of [swipe disabled](#swipe-disabled) |
 //! | `swipe_sides` | `control`, a swipe control row; `region`, a region row; `arm`, a `u32` |
-//! | `islands` | `component`, a component row; `object`, an object; `control_kind`, a `u8` (0 input, 1 button, 2 toggle, 3 slider, 4 select); `appearance`, a `u8` (0 platform, 1 custom); `input_kind`, a `u8` (0 text, 1 email, 2 password, 3 search, 4 tel, 5 url, 6 number for input; 0 otherwise); `maxlength`, a `u32` (>= 1 for input; 0 otherwise) |
+//! | `islands` | `component`, a component row; `object`, an object; `control_kind`, a `u8` (0 input, 1 button, 2 toggle, 3 slider, 4 select); `appearance`, a `u8` (0 platform, 1 custom); `input_kind`, a `u8` (0 text, 1 email, 2 password, 3 search, 4 tel, 5 url, 6 number for input; 0 otherwise); `maxlength`, a `u32` (>= 1 for input; 0 otherwise); `autofocus`, a yes or no (format version 35+); `autocomplete`, a `u8` (0..=10 for input, 0 otherwise; format version 35+); `return_key`, a `u8` (0..=6 for input, 0 otherwise; format version 35+) |
 //! | `handlers` | `component`, a component row; `object`, an object; `event`, a string; `values`, a type row; `does`, a case of [does](#does); `arguments`, rows |
 //! | `arguments` | `handler`, a handler row; `body`, code |
 //! | `entries` | `starts`, a case of [place](#place); `on`, a case of [on](#on); `if_`, optional code; `frequency`, a case of [frequency](#frequency); `action`, an action row; `exits`, rows; `within`, an optional `i64` of milliseconds; `else_`, an optional action row; `answers`, an optional of: `send`, a string, then `answer`, an optional type row; `wait_reads`, rows of `entry_wait_reads`; `entry_surface`, a case of [entry surface](#entry-surface) |
@@ -435,7 +435,8 @@
 //! the size of each of the phone's text styles, and 20 to 30 its weight,
 //! each range in the styles' order: `large-title`, `title1`, `title2`,
 //! `title3`, `headline`, `body`, `callout`, `subheadline`, `footnote`,
-//! `caption1`, `caption2`; 31 platform controls.
+//! `caption1`, `caption2`; 31 platform controls; 32 locale; 33 platform;
+//! 34 keyboard inset height; 35 bottom inset.
 //!
 //! # Bounds
 //!
@@ -524,8 +525,10 @@ pub use write::Writer;
 /// `PresentationTiming` on `ComponentTransition`, and the `shared_elements`
 /// table for dynamic `shared-element=` keys; version 34 adds `Instr::Haptic`
 /// (tag 78), `KeyFrameHaptic` (`60010`) motion parts, `LayoutCssStyle.hapticPrepare`
-/// (`61114`), and the 4-field `Device` shape (`supportsHaptics`).
-pub const PLAN_FORMAT_VERSION: u16 = 34;
+/// (`61114`), and the 4-field `Device` shape (`supportsHaptics`); version 35
+/// adds `EnvField::KeyboardInsetHeight` (34), `EnvField::BottomInset` (35),
+/// and `IslandRow.{autofocus, autocomplete, return_key}` for `<input>`.
+pub const PLAN_FORMAT_VERSION: u16 = 35;
 
 /// Oldest plan format version accepted on decode during Stage A dual-read rollout.
 pub const MIN_READ_PLAN_FORMAT_VERSION: u16 = 33;
@@ -718,9 +721,15 @@ pub fn encode_for_version(tables: &Tables, version: u16) -> Result<Vec<u8>, Byte
             known: PLAN_FORMAT_VERSION,
         });
     }
-    if version < PLAN_FORMAT_VERSION && tables.uses_haptics() {
+    if version < 34 && tables.uses_haptics() {
         return Err(BytesError::RequiresNewerVersion {
-            required: PLAN_FORMAT_VERSION,
+            required: 34,
+            target: version,
+        });
+    }
+    if version < 35 && tables.uses_v35_input_or_keyboard_env() {
+        return Err(BytesError::RequiresNewerVersion {
+            required: 35,
             target: version,
         });
     }

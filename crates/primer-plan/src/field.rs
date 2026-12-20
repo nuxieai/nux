@@ -168,6 +168,170 @@ impl InputKind {
     }
 }
 
+/// `autocomplete="one-time-code"`: the autofill / suggestion hint an `input`
+/// asks the platform keyboard for. With no `autocomplete` it is [`Self::Off`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputAutocomplete {
+    #[default]
+    Off,
+    OneTimeCode,
+    Tel,
+    Email,
+    Name,
+    GivenName,
+    FamilyName,
+    Username,
+    NewPassword,
+    CurrentPassword,
+    PostalCode,
+}
+
+impl InputAutocomplete {
+    /// Every autocomplete hint, in wire order.
+    pub const ALL: [InputAutocomplete; 11] = [
+        InputAutocomplete::Off,
+        InputAutocomplete::OneTimeCode,
+        InputAutocomplete::Tel,
+        InputAutocomplete::Email,
+        InputAutocomplete::Name,
+        InputAutocomplete::GivenName,
+        InputAutocomplete::FamilyName,
+        InputAutocomplete::Username,
+        InputAutocomplete::NewPassword,
+        InputAutocomplete::CurrentPassword,
+        InputAutocomplete::PostalCode,
+    ];
+
+    /// The word `autocomplete=` takes for it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            InputAutocomplete::Off => "off",
+            InputAutocomplete::OneTimeCode => "one-time-code",
+            InputAutocomplete::Tel => "tel",
+            InputAutocomplete::Email => "email",
+            InputAutocomplete::Name => "name",
+            InputAutocomplete::GivenName => "given-name",
+            InputAutocomplete::FamilyName => "family-name",
+            InputAutocomplete::Username => "username",
+            InputAutocomplete::NewPassword => "new-password",
+            InputAutocomplete::CurrentPassword => "current-password",
+            InputAutocomplete::PostalCode => "postal-code",
+        }
+    }
+
+    /// The hint `word` names, if it names one.
+    pub fn from_word(word: &str) -> Option<InputAutocomplete> {
+        InputAutocomplete::ALL.into_iter().find(|hint| hint.as_str() == word)
+    }
+
+    /// Its number in an island row (`crate::IslandRow::autocomplete`).
+    pub const fn number(self) -> u8 {
+        match self {
+            InputAutocomplete::Off => 0,
+            InputAutocomplete::OneTimeCode => 1,
+            InputAutocomplete::Tel => 2,
+            InputAutocomplete::Email => 3,
+            InputAutocomplete::Name => 4,
+            InputAutocomplete::GivenName => 5,
+            InputAutocomplete::FamilyName => 6,
+            InputAutocomplete::Username => 7,
+            InputAutocomplete::NewPassword => 8,
+            InputAutocomplete::CurrentPassword => 9,
+            InputAutocomplete::PostalCode => 10,
+        }
+    }
+
+    /// The hint numbered `number`, if valid.
+    pub const fn from_number(number: u8) -> Option<InputAutocomplete> {
+        match number {
+            0 => Some(InputAutocomplete::Off),
+            1 => Some(InputAutocomplete::OneTimeCode),
+            2 => Some(InputAutocomplete::Tel),
+            3 => Some(InputAutocomplete::Email),
+            4 => Some(InputAutocomplete::Name),
+            5 => Some(InputAutocomplete::GivenName),
+            6 => Some(InputAutocomplete::FamilyName),
+            7 => Some(InputAutocomplete::Username),
+            8 => Some(InputAutocomplete::NewPassword),
+            9 => Some(InputAutocomplete::CurrentPassword),
+            10 => Some(InputAutocomplete::PostalCode),
+            _ => None,
+        }
+    }
+}
+
+/// `return-key="done"`: the action key label / glyph an `input` asks the
+/// platform keyboard to show. With no `return-key` it is [`Self::Default`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputReturnKey {
+    #[default]
+    Default,
+    Done,
+    Next,
+    Go,
+    Search,
+    Send,
+    Continue,
+}
+
+impl InputReturnKey {
+    /// Every return-key hint, in wire order.
+    pub const ALL: [InputReturnKey; 7] = [
+        InputReturnKey::Default,
+        InputReturnKey::Done,
+        InputReturnKey::Next,
+        InputReturnKey::Go,
+        InputReturnKey::Search,
+        InputReturnKey::Send,
+        InputReturnKey::Continue,
+    ];
+
+    /// The word `return-key=` takes for it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            InputReturnKey::Default => "default",
+            InputReturnKey::Done => "done",
+            InputReturnKey::Next => "next",
+            InputReturnKey::Go => "go",
+            InputReturnKey::Search => "search",
+            InputReturnKey::Send => "send",
+            InputReturnKey::Continue => "continue",
+        }
+    }
+
+    /// The return key `word` names, if it names one.
+    pub fn from_word(word: &str) -> Option<InputReturnKey> {
+        InputReturnKey::ALL.into_iter().find(|key| key.as_str() == word)
+    }
+
+    /// Its number in an island row (`crate::IslandRow::return_key`).
+    pub const fn number(self) -> u8 {
+        match self {
+            InputReturnKey::Default => 0,
+            InputReturnKey::Done => 1,
+            InputReturnKey::Next => 2,
+            InputReturnKey::Go => 3,
+            InputReturnKey::Search => 4,
+            InputReturnKey::Send => 5,
+            InputReturnKey::Continue => 6,
+        }
+    }
+
+    /// The return key numbered `number`, if valid.
+    pub const fn from_number(number: u8) -> Option<InputReturnKey> {
+        match number {
+            0 => Some(InputReturnKey::Default),
+            1 => Some(InputReturnKey::Done),
+            2 => Some(InputReturnKey::Next),
+            3 => Some(InputReturnKey::Go),
+            4 => Some(InputReturnKey::Search),
+            5 => Some(InputReturnKey::Send),
+            6 => Some(InputReturnKey::Continue),
+            _ => None,
+        }
+    }
+}
+
 /// `text` typed into a field of one line: each run of `\n` and `\r` one
 /// space, as the engine's `TextInput::stripped_line_breaks` makes it.
 pub fn one_line(text: &str) -> String {

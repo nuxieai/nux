@@ -50,6 +50,15 @@ pub(crate) const COLOR_PROPERTY: &str = "color";
 /// `maxlength=20`: the most UTF-16 code units an `input` takes.
 pub(crate) const MAXLENGTH: &str = "maxlength";
 
+/// `autofocus=true`: asks the host to focus this `input` when its view presents.
+pub(crate) const AUTOFOCUS: &str = "autofocus";
+
+/// `autocomplete="one-time-code"`: autofill / suggestion hint for an `input`.
+pub(crate) const AUTOCOMPLETE: &str = "autocomplete";
+
+/// `return-key="done"`: keyboard action key label / glyph for an `input`.
+pub(crate) const RETURN_KEY: &str = "return-key";
+
 /// The most UTF-16 code units an `input` takes when no `maxlength` is written,
 /// and the most a `maxlength` may give.
 pub(crate) const MAXLENGTH_MOST: u32 = 16383;
@@ -208,7 +217,7 @@ pub(crate) const SURFACE: &str = "surface";
 /// The attributes of a tag that are not style properties, which go
 /// on the tag and never in a style.
 pub(crate) const TAG_ATTRIBUTES: &[&str] = &[
-    ID, SHARED_ELEMENT, CLASS, PRESS, SWIPERIGHT, SWIPELEFT, SWIPEUP, SWIPEDOWN, DRAG_TIMELINE, SCROLL_AXIS, SCROLL_TIMELINE, ANIMATION_TIMELINE, ANIMATION_RANGE, LABEL, ROLE, DISABLED, CHECKED, COLOR_SCHEME, "lines", FIT, POSTER, AUTOPLAY, PAUSED, MUTED, LOOP, VOLUME, AUDIO, PLAYBACK_RATE, CURRENT_TIME, APPEARANCE, VALUE, "type", PLACEHOLDER, MAXLENGTH, MIN, MAX,
+    ID, SHARED_ELEMENT, CLASS, PRESS, SWIPERIGHT, SWIPELEFT, SWIPEUP, SWIPEDOWN, DRAG_TIMELINE, SCROLL_AXIS, SCROLL_TIMELINE, ANIMATION_TIMELINE, ANIMATION_RANGE, LABEL, ROLE, DISABLED, CHECKED, COLOR_SCHEME, "lines", FIT, POSTER, AUTOPLAY, PAUSED, MUTED, LOOP, VOLUME, AUDIO, PLAYBACK_RATE, CURRENT_TIME, APPEARANCE, VALUE, "type", PLACEHOLDER, MAXLENGTH, AUTOFOCUS, AUTOCOMPLETE, RETURN_KEY, MIN, MAX,
     STEP, "script", "test_id",
 ];
 

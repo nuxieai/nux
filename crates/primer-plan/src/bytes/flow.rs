@@ -1317,26 +1317,36 @@ pub(super) fn read_swipe_side(r: &mut R<'_>) -> Result<SwipeSideRow, BytesError>
     Ok(SwipeSideRow { control, region, arm })
 }
 
-pub(super) fn write_island(w: &mut W, row: &IslandRow) -> Result<(), BytesError> {
+pub(super) fn write_island(w: &mut W, row: &IslandRow, format_version: u16) -> Result<(), BytesError> {
     // A new field? Write it here and in the reader below, then see README.md in this folder.
-    let IslandRow { component, object, control_kind, appearance, input_kind, maxlength } = row;
+    let IslandRow { component, object, control_kind, appearance, input_kind, maxlength, autofocus, autocomplete, return_key } = row;
     write_id(w, *component);
     write_id(w, *object);
     w.u8(*control_kind);
     w.u8(*appearance);
     w.u8(*input_kind);
     w.u32(*maxlength);
+    if format_version >= 35 {
+        w.flag(*autofocus);
+        w.u8(*autocomplete);
+        w.u8(*return_key);
+    }
     Ok(())
 }
 
-pub(super) fn read_island(r: &mut R<'_>) -> Result<IslandRow, BytesError> {
+pub(super) fn read_island(r: &mut R<'_>, format_version: u16) -> Result<IslandRow, BytesError> {
     let component = read_id(r)?;
     let object = read_id(r)?;
     let control_kind = r.u8()?;
     let appearance = r.u8()?;
     let input_kind = r.u8()?;
     let maxlength = r.u32()?;
-    Ok(IslandRow { component, object, control_kind, appearance, input_kind, maxlength })
+    let (autofocus, autocomplete, return_key) = if format_version >= 35 {
+        (r.flag()?, r.u8()?, r.u8()?)
+    } else {
+        (false, 0, 0)
+    };
+    Ok(IslandRow { component, object, control_kind, appearance, input_kind, maxlength, autofocus, autocomplete, return_key })
 }
 
 pub(super) fn write_handler(w: &mut W, row: &HandlerRow) -> Result<(), BytesError> {

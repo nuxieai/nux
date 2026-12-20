@@ -4819,7 +4819,7 @@ fn covered_element(element: &ElementDecl) {
     // A field (`scene::input_field`): its value and placeholder bound
     // (`view::worked`), its edits and Return handlers (`view::handler`),
     // its most UTF-16 code units in its record.
-    if let Some(InputDecl { value, change, submit, placeholder, maxlength: _, kind: _, appearance: _ }) = input {
+    if let Some(InputDecl { value, change, submit, placeholder, maxlength: _, kind: _, autofocus: _, autocomplete: _, return_key: _, appearance: _ }) = input {
         let (Content::Fixed(_) | Content::Bound(_)) = value;
         for press in [change, submit].into_iter().flatten() { // unmetered: two
             let (Press::Action { span: _, action: _, arguments: _ } | Press::Prop { span: _, prop: _, arguments: _ }) = press;
@@ -5197,7 +5197,7 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                     return true;
                 }
             }
-            if let Some(crate::checked::InputDecl { value, change, submit, placeholder, maxlength: _, kind: _, appearance: _ }) = input
+            if let Some(crate::checked::InputDecl { value, change, submit, placeholder, maxlength: _, kind: _, autofocus: _, autocomplete: _, return_key: _, appearance: _ }) = input
                 && (content_uses_device_supports_haptics(value, device_shape, meter)
                     || placeholder.as_ref().is_some_and(|c| content_uses_device_supports_haptics(c, device_shape, meter))
                     || change.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))

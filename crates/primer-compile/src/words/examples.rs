@@ -2398,7 +2398,7 @@ component Pick
   view
     column
       text \"Pick a username\" id=\"title\"
-      input id=\"name\" value=name change=rename submit=done label=\"Username\" placeholder=\"Your username\" maxlength=20
+      input id=\"name\" value=name change=rename submit=done label=\"Username\" placeholder=\"Your username\" maxlength=20 autofocus=true autocomplete=\"username\" return-key=\"done\"
         ::placeholder
           color=#8e8e93
       if checking

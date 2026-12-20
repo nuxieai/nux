@@ -1833,6 +1833,23 @@ impl Tables {
                 })
         })
     }
+
+    /// Whether this plan uses any PRMP v35 construct:
+    /// - `EnvField::KeyboardInsetHeight` or `EnvField::BottomInset` in `code`, or
+    /// - non-default `IslandRow.{autofocus, autocomplete, return_key}`.
+    pub fn uses_v35_input_or_keyboard_env(&self) -> bool {
+        if self.code.iter().any(|instr| {
+            matches!(
+                instr,
+                Instr::Env(crate::instr::EnvField::KeyboardInsetHeight | crate::instr::EnvField::BottomInset)
+            )
+        }) {
+            return true;
+        }
+        self.islands
+            .iter()
+            .any(|row| row.autofocus || row.autocomplete != 0 || row.return_key != 0)
+    }
 }
 
 /// A number that is a whole count no larger than `MAX_ENTRY_ID`, as an id

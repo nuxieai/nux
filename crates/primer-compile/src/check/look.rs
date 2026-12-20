@@ -1611,7 +1611,13 @@ impl<'a> Checker<'a> {
         Some(match calc {
             Calc::Points(points) => (0.0, *points),
             Calc::Rem(rems) => (*rems, 0.0),
-            Calc::Inset(_) | Calc::Width | Calc::Height | Calc::StyleSize(_) | Calc::StyleWeight(_) => return None,
+            Calc::Inset(_)
+            | Calc::Width
+            | Calc::Height
+            | Calc::KeyboardInsetHeight
+            | Calc::BottomInset
+            | Calc::StyleSize(_)
+            | Calc::StyleWeight(_) => return None,
             Calc::Add(left, right) => {
                 let ((left_rems, left_points), (right_rems, right_points)) = (self.rems_and_points(left)?, self.rems_and_points(right)?);
                 (left_rems + right_rems, left_points + right_points)
@@ -1724,6 +1730,12 @@ impl<'a> Checker<'a> {
             }
             if name == words::ENV_HEIGHT {
                 return Some(Calc::Height);
+            }
+            if name == words::ENV_KEYBOARD_INSET_HEIGHT {
+                return Some(Calc::KeyboardInsetHeight);
+            }
+            if name == words::ENV_BOTTOM_INSET {
+                return Some(Calc::BottomInset);
             }
         }
         let message = match named {
