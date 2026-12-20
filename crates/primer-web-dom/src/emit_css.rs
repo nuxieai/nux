@@ -191,6 +191,7 @@ impl CssEmitter {
                 continue;
             };
             if let Some(kf) = build_keyframes(
+                tables,
                 &format!("pr-kf-m{idx}"),
                 parts.iter().map(|p| (p.kind, slice_constants(&tables.motion_constants, p.constants))),
             ) {
@@ -204,6 +205,7 @@ impl CssEmitter {
                 continue;
             };
             if let Some(kf) = build_keyframes(
+                tables,
                 &format!("pr-kf-x{idx}"),
                 objs.iter().map(|o| (o.kind, slice_constants(&tables.exit_constants, o.constants))),
             ) {
@@ -220,6 +222,7 @@ impl CssEmitter {
                 continue;
             };
             if let Some(kf) = build_keyframes(
+                tables,
                 &format!("pr-kf-f{idx}"),
                 parts.iter().map(|p| (p.kind, slice_constants(&tables.follow_constants, p.constants))),
             ) {
@@ -1330,6 +1333,86 @@ enum KeyframeVal {
 enum KfInterpSpec {
     CubicEase { x1: f64, y1: f64, x2: f64, y2: f64 },
     CubicValue { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Spring { bounce: f64, stiffness: f64, damping: f64, mass: f64 },
+}
+
+const SPRING_REST_TOLERANCE: f64 = 1e-3;
+const SPRING_CRITICAL_REST: f64 = 9.233_413_476_451_586;
+
+fn spring_oscillator_rest(w: f64, z: f64) -> f64 {
+    if !(w > 0.0 && z > 0.0) || !w.is_finite() || !z.is_finite() {
+        return f64::INFINITY;
+    }
+    let below = 1.0 - z * z;
+    if z < 1.0 && below > 0.0 {
+        let reach = 1.0 / below.sqrt();
+        SPRING_CRITICAL_REST.min((reach / SPRING_REST_TOLERANCE).ln()) / (z * w)
+    } else if z > 1.0 && -below > 0.0 {
+        let s = (-below).sqrt();
+        let a = w / (z + s);
+        let gap = 2.0 * w * s;
+        let reach = (a + gap) / gap;
+        let mut t = SPRING_CRITICAL_REST.min((reach / SPRING_REST_TOLERANCE).ln()) / a;
+        for _ in 0..64 {
+            let slope = a * (a + gap) / gap * (-a * t).exp() * (-gap * t).exp_m1();
+            if !(slope < 0.0) {
+                break;
+            }
+            let remaining = -eval_spring_state(w, z, t).0;
+            let step = (remaining - SPRING_REST_TOLERANCE) / slope;
+            t -= step;
+            if step.abs() <= t * 1e-15 {
+                break;
+            }
+        }
+        t
+    } else {
+        SPRING_CRITICAL_REST / w
+    }
+}
+
+/// Evaluates Nuxie's `SpringInterpolator` (matching `nux-engine::motion::spring_evaluate`)
+/// in either duration-and-bounce (`stiffness <= 0`) or physics (`stiffness > 0`) form.
+fn eval_spring_progress(
+    bounce: f64,
+    stiffness: f64,
+    damping: f64,
+    mass: f64,
+    factor: f64,
+    duration_sec: f64,
+) -> f64 {
+    if factor <= 0.0 {
+        return 0.0;
+    }
+    if stiffness > 0.0 {
+        let m = mass.max(1e-6);
+        let c = damping.max(0.0);
+        let w = (stiffness / m).sqrt();
+        let z = c / (2.0 * (stiffness * m).sqrt());
+        let t = factor * duration_sec.max(0.0);
+        if t >= spring_oscillator_rest(w, z) {
+            return 1.0;
+        }
+        1.0 + eval_spring_state(w, z, t).0
+    } else {
+        if factor >= 1.0 {
+            return 1.0;
+        }
+        let b = bounce.clamp(-0.999, 0.999);
+        let z = if b >= 0.0 {
+            (1.0 - b).clamp(1e-3, 1e3)
+        } else {
+            (1.0 / (1.0 + b)).clamp(1e-3, 1e3)
+        };
+        let rest = spring_oscillator_rest(1.0, z);
+        let end_val = 1.0 + eval_spring_state(1.0, z, rest).0;
+        let val = 1.0 + eval_spring_state(1.0, z, factor * rest).0;
+        if end_val.abs() > 1e-12 {
+            val / end_val
+        } else {
+            factor
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1403,11 +1486,17 @@ fn lerp_kf_val(a: KeyframeVal, b: KeyframeVal, t: f64) -> KeyframeVal {
     }
 }
 
-fn eval_kf_segment(k0: RawKf, k1: RawKf, interps: &BTreeMap<u32, KfInterpSpec>, t: f64) -> KeyframeVal {
+fn eval_kf_segment(
+    k0: RawKf,
+    k1: RawKf,
+    interps: &BTreeMap<u32, KfInterpSpec>,
+    t: f64,
+    duration_sec: f64,
+) -> KeyframeVal {
     match k0.interp_type {
         // Hold
         0 => k0.val,
-        // Cubic / custom interpolator
+        // Cubic / Spring interpolator
         2 => {
             let Some(spec) = k0.interp_id.and_then(|id| interps.get(&id).copied()) else {
                 return lerp_kf_val(k0.val, k1.val, t);
@@ -1430,6 +1519,10 @@ fn eval_kf_segment(k0: RawKf, k1: RawKf, interps: &BTreeMap<u32, KfInterpSpec>, 
                         lerp_kf_val(k0.val, k1.val, eased)
                     }
                 },
+                KfInterpSpec::Spring { bounce, stiffness, damping, mass } => {
+                    let eased = eval_spring_progress(bounce, stiffness, damping, mass, t, duration_sec);
+                    lerp_kf_val(k0.val, k1.val, eased)
+                }
             }
         }
         // Linear (default)
@@ -1440,6 +1533,7 @@ fn eval_kf_segment(k0: RawKf, k1: RawKf, interps: &BTreeMap<u32, KfInterpSpec>, 
 fn sample_kf_track(
     keys: &[RawKf],
     interps: &BTreeMap<u32, KfInterpSpec>,
+    fps: f64,
     at: f64,
 ) -> Option<KeyframeVal> {
     let &first = keys.first()?;
@@ -1454,7 +1548,8 @@ fn sample_kf_track(
             }
             let span = k1.frame - k0.frame;
             let t = if span > 1e-6 { ((at - k0.frame) / span).clamp(0.0, 1.0) } else { 0.0 };
-            return Some(eval_kf_segment(k0, k1, interps, t));
+            let duration_sec = span.max(0.0) / fps.max(1.0);
+            return Some(eval_kf_segment(k0, k1, interps, t, duration_sec));
         }
     }
     keys.last().map(|k| k.val)
@@ -1463,6 +1558,7 @@ fn sample_kf_track(
 fn trim_kf_track_to_work_area(
     keys: &[RawKf],
     interps: &BTreeMap<u32, KfInterpSpec>,
+    fps: f64,
     ws: f64,
     we: f64,
 ) -> Vec<(f64, KeyframeVal)> {
@@ -1470,12 +1566,12 @@ fn trim_kf_track_to_work_area(
         return Vec::new();
     }
     if we <= ws {
-        return sample_kf_track(keys, interps, ws)
+        return sample_kf_track(keys, interps, fps, ws)
             .map(|v| vec![(ws, v)])
             .unwrap_or_default();
     }
     let mut out: Vec<(f64, KeyframeVal)> = Vec::new();
-    if let Some(v_start) = sample_kf_track(keys, interps, ws) {
+    if let Some(v_start) = sample_kf_track(keys, interps, fps, ws) {
         out.push((ws, v_start));
     }
     for &k in keys {
@@ -1483,13 +1579,14 @@ fn trim_kf_track_to_work_area(
             out.push((k.frame, k.val));
         }
     }
-    if let Some(v_end) = sample_kf_track(keys, interps, we) {
+    if let Some(v_end) = sample_kf_track(keys, interps, fps, we) {
         out.push((we, v_end));
     }
     out
 }
 
 fn build_keyframes<'a>(
+    tables: &Tables,
     name: &str,
     parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
 ) -> Option<String> {
@@ -1516,6 +1613,13 @@ fn build_keyframes<'a>(
                 let y2 = f64::from(find_number(consts, keys::PROP_CUBIC_Y2).unwrap_or(1.0));
                 interps.insert(pos_u32, KfInterpSpec::CubicValue { x1, y1, x2, y2 });
             }
+            keys::TYPE_SPRING_INTERPOLATOR => {
+                let bounce = f64::from(find_number(consts, keys::PROP_SPRING_BOUNCE).unwrap_or(0.0));
+                let stiffness = f64::from(find_number(consts, keys::PROP_SPRING_STIFFNESS).unwrap_or(0.0));
+                let damping = f64::from(find_number(consts, keys::PROP_SPRING_DAMPING).unwrap_or(0.0));
+                let mass = f64::from(find_number(consts, keys::PROP_SPRING_MASS).unwrap_or(1.0));
+                interps.insert(pos_u32, KfInterpSpec::Spring { bounce, stiffness, damping, mass });
+            }
             _ => {}
         }
     }
@@ -1527,11 +1631,13 @@ fn build_keyframes<'a>(
     }
 
     struct AnimTimingBlock {
+        fps: f64,
         duration_frames: f64,
         speed: f32,
         enable_work_area: bool,
         work_start: u32,
         work_end: Option<u32>,
+        is_aux: bool,
         tracks: Vec<RawPropTrack>,
     }
 
@@ -1540,6 +1646,11 @@ fn build_keyframes<'a>(
     for &(kind, consts) in &collected {
         match kind {
             keys::TYPE_LINEAR_ANIMATION => {
+                let anim_name = find_text(tables, consts, keys::PROP_ANIMATION_NAME).unwrap_or("");
+                let is_aux = anim_name == "motion.still"
+                    || anim_name.ends_with(".wait")
+                    || anim_name.ends_with(".rest");
+                let fps = f64::from(find_uint(consts, keys::PROP_ANIMATION_FPS).unwrap_or(60).max(1));
                 let duration_frames = find_uint(consts, keys::PROP_ANIMATION_DURATION)
                     .filter(|&dur| dur > 0)
                     .map_or(60.0f64, f64::from);
@@ -1549,22 +1660,26 @@ fn build_keyframes<'a>(
                 let work_start = find_uint(consts, keys::PROP_ANIMATION_WORK_START).unwrap_or(0);
                 let work_end = find_uint(consts, keys::PROP_ANIMATION_WORK_END);
                 anim_blocks.push(AnimTimingBlock {
+                    fps,
                     duration_frames,
                     speed,
                     enable_work_area,
                     work_start,
                     work_end,
+                    is_aux,
                     tracks: Vec::new(),
                 });
             }
             keys::TYPE_KEYED_PROPERTY => {
                 if anim_blocks.is_empty() {
                     anim_blocks.push(AnimTimingBlock {
+                        fps: 60.0,
                         duration_frames: 60.0,
                         speed: 1.0,
                         enable_work_area: false,
                         work_start: 0,
                         work_end: None,
+                        is_aux: false,
                         tracks: Vec::new(),
                     });
                 }
@@ -1644,6 +1759,9 @@ fn build_keyframes<'a>(
     };
 
     for block in anim_blocks {
+        if block.is_aux {
+            continue;
+        }
         let ws = if block.enable_work_area {
             f64::from(block.work_start)
         } else {
@@ -1663,7 +1781,7 @@ fn build_keyframes<'a>(
             }
             track.keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
             let resolved_keys: Vec<(f64, KeyframeVal)> = if block.enable_work_area {
-                trim_kf_track_to_work_area(&track.keys, &interps, ws, we)
+                trim_kf_track_to_work_area(&track.keys, &interps, block.fps, ws, we)
             } else {
                 track.keys.into_iter().map(|k| (k.frame, k.val)).collect()
             };
