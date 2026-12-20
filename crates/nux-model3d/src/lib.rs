@@ -26,6 +26,8 @@ pub mod orbit;
 pub mod pose;
 pub mod primitive;
 pub mod quat;
+#[cfg(test)]
+mod rstb_slice;
 mod schema;
 pub mod spatial;
 
@@ -56,6 +58,62 @@ const SCENE3D_PBR_SHADER_RSTB_DEFLATE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/scene3d_pbr.rstb.deflate"));
 const SCENE3D_SHADOW_SHADER_RSTB_DEFLATE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/scene3d_shadow.rstb.deflate"));
+
+#[cfg(any(test, feature = "raw-shader-fixtures"))]
+#[doc(hidden)]
+pub const RAW_MODEL3D_PBR_RSTB: &[u8] = include_bytes!("../shaders/model3d_pbr.rstb");
+#[cfg(any(test, feature = "raw-shader-fixtures"))]
+#[doc(hidden)]
+pub const RAW_SCENE3D_PBR_RSTB: &[u8] = include_bytes!("../shaders/scene3d_pbr.rstb");
+#[cfg(any(test, feature = "raw-shader-fixtures"))]
+#[doc(hidden)]
+pub const RAW_SCENE3D_SHADOW_RSTB: &[u8] = include_bytes!("../shaders/scene3d_shadow.rstb");
+
+#[cfg(all(
+    any(test, feature = "raw-shader-fixtures"),
+    any(
+        feature = "builtin-shaders-all",
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "builtin-shaders-wgsl",
+                all(target_os = "ios", feature = "builtin-shaders-spirv"),
+                all(not(target_os = "ios"), not(target_os = "android"))
+            )
+        )
+    )
+))]
+#[doc(hidden)]
+pub const EMBEDDED_SHADER_PROFILE: &str = "all";
+
+#[cfg(all(
+    any(test, feature = "raw-shader-fixtures"),
+    not(feature = "builtin-shaders-all"),
+    target_arch = "wasm32"
+))]
+#[doc(hidden)]
+pub const EMBEDDED_SHADER_PROFILE: &str = "web";
+
+#[cfg(all(
+    any(test, feature = "raw-shader-fixtures"),
+    not(feature = "builtin-shaders-all"),
+    not(feature = "builtin-shaders-wgsl"),
+    not(feature = "builtin-shaders-spirv"),
+    not(target_arch = "wasm32"),
+    target_os = "ios"
+))]
+#[doc(hidden)]
+pub const EMBEDDED_SHADER_PROFILE: &str = "apple_metal";
+
+#[cfg(all(
+    any(test, feature = "raw-shader-fixtures"),
+    not(feature = "builtin-shaders-all"),
+    not(feature = "builtin-shaders-wgsl"),
+    not(target_arch = "wasm32"),
+    target_os = "android"
+))]
+#[doc(hidden)]
+pub const EMBEDDED_SHADER_PROFILE: &str = "android_vulkan";
 
 fn inflate_builtin_rstb(cache: &'static std::sync::OnceLock<Box<[u8]>>, compressed: &[u8]) -> &'static [u8] {
     cache
@@ -138,15 +196,60 @@ mod tests {
 
     #[test]
     fn builtin_rstb_bundles_inflate_losslessly() {
-        assert_eq!(pbr_shader_rstb(), include_bytes!("../shaders/model3d_pbr.rstb"));
-        assert_eq!(
-            scene3d_pbr_shader_rstb(),
-            include_bytes!("../shaders/scene3d_pbr.rstb")
-        );
-        assert_eq!(
-            scene3d_shadow_shader_rstb(),
-            include_bytes!("../shaders/scene3d_shadow.rstb")
-        );
+        let bundles = [
+            ("model3d_pbr.rstb", pbr_shader_rstb(), RAW_MODEL3D_PBR_RSTB),
+            (
+                "scene3d_pbr.rstb",
+                scene3d_pbr_shader_rstb(),
+                RAW_SCENE3D_PBR_RSTB,
+            ),
+            (
+                "scene3d_shadow.rstb",
+                scene3d_shadow_shader_rstb(),
+                RAW_SCENE3D_SHADOW_RSTB,
+            ),
+        ];
+        for (name, embedded, raw) in bundles {
+            if EMBEDDED_SHADER_PROFILE == "all" {
+                assert_eq!(embedded, raw, "{name} should inflate identically to raw RSTB");
+            } else {
+                let profile = match EMBEDDED_SHADER_PROFILE {
+                    "web" => rstb_slice::TargetProfile::Web,
+                    "apple_metal" => rstb_slice::TargetProfile::AppleMetal,
+                    "android_vulkan" => rstb_slice::TargetProfile::AndroidVulkan,
+                    other => panic!("unexpected EMBEDDED_SHADER_PROFILE {other}"),
+                };
+                assert_eq!(
+                    embedded,
+                    rstb_slice::slice_enveloped_rstb(raw, profile, name).as_slice(),
+                    "{name} should match build-time target slice"
+                );
+            }
+            // Exercise build-time slicing across all profiles on every host.
+            assert_eq!(
+                rstb_slice::slice_enveloped_rstb(raw, rstb_slice::TargetProfile::All, name),
+                raw
+            );
+            for (profile, expected_targets) in [
+                (
+                    rstb_slice::TargetProfile::Web,
+                    &[0u8, 16, 1, 11, 14, 15][..],
+                ),
+                (rstb_slice::TargetProfile::AppleMetal, &[2u8, 10][..]),
+                (rstb_slice::TargetProfile::AndroidVulkan, &[5u8, 13][..]),
+            ] {
+                let sliced = rstb_slice::slice_enveloped_rstb(raw, profile, name);
+                assert!(sliced.len() >= 9 && sliced.len() < raw.len());
+                assert_eq!(sliced[0], 0);
+                let vcnt = usize::from(sliced[7]);
+                let targets: Vec<u8> = (0..vcnt).map(|i| sliced[9 + i * 9]).collect();
+                assert_eq!(
+                    targets.as_slice(),
+                    expected_targets,
+                    "{name} {profile:?} targets mismatch"
+                );
+            }
+        }
     }
 
     fn build_minimal_triangle_glb() -> Vec<u8> {

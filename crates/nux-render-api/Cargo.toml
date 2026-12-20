@@ -12,6 +12,20 @@ text-dict-lao = []
 text-dict-khmer = []
 text-dict-burmese = []
 text-dict-compressed = []
+# Retain all 4 shader backends (WebGPU WGSL, WebGL2 GLSL, Apple Metal MSL,
+# Android Vulkan SPIR-V) in embedded built-in RSTBs regardless of target OS.
+builtin-shaders-all = []
+# Ensure WGSL variants are retained in embedded built-in RSTBs. On `wasm32`,
+# the Web slice already includes WGSL + WebGL2; on native mobile targets
+# (iOS/Android using native Dawn WebGPU), this retains the canonical full
+# 4-backend bundle so both WGSL and pinned native Metal/Vulkan provenance
+# digests stay intact.
+builtin-shaders-wgsl = []
+# Ensure Vulkan SPIR-V variants are retained in embedded built-in RSTBs. On
+# `android`, the AndroidVulkan slice already includes SPIR-V; on `ios`
+# (MoltenVK / native Vulkan), this retains the canonical full 4-backend bundle
+# so both SPIR-V and pinned native Metal/Vulkan provenance digests stay intact.
+builtin-shaders-spirv = []
 
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
@@ -25,7 +39,7 @@ sha2 = "0.10"
 flate2 = "1"
 
 [dev-dependencies]
-nux-model3d = { path = "../nux-model3d" }
+nux-model3d = { path = "../nux-model3d", features = ["raw-shader-fixtures"] }
 
 [lints]
 workspace = true

@@ -5,6 +5,25 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Retain all 4 shader backends (WebGPU WGSL, WebGL2 GLSL, Apple Metal MSL,
+# Android Vulkan SPIR-V) in embedded built-in RSTBs regardless of target OS.
+builtin-shaders-all = []
+# Ensure WGSL variants are retained in embedded built-in RSTBs. On `wasm32`,
+# the Web slice already includes WGSL + WebGL2; on native mobile targets
+# (iOS/Android using native Dawn WebGPU), this retains the canonical full
+# 4-backend bundle so both WGSL and pinned native Metal/Vulkan provenance
+# digests stay intact.
+builtin-shaders-wgsl = []
+# Ensure Vulkan SPIR-V variants are retained in embedded built-in RSTBs. On
+# `android`, the AndroidVulkan slice already includes SPIR-V; on `ios`
+# (MoltenVK / native Vulkan), this retains the canonical full 4-backend bundle
+# so both SPIR-V and pinned native Metal/Vulkan provenance digests stay intact.
+builtin-shaders-spirv = []
+# Test-only access to raw checked-in 4-backend shader fixtures for cross-profile
+# verification without affecting the target-sliced runtime bundles.
+raw-shader-fixtures = []
+
 [dependencies]
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 nux-image-codec = { path = "../nux-image-codec" }

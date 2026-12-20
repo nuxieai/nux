@@ -162,7 +162,7 @@ rust_library(
     compile_data = _compile_data,
     edition = "2024",
     version = "0.16.0",
-    crate_features = ["scripting-luau"],
+    crate_features = ["builtin-shaders-spirv", "scripting-luau"],
     deps = ["//crates/nux-kernels:nux-kernels__android", "//crates/nux-luau-vm:nux-luau-vm__android", "//crates/nux-model3d:nux-model3d__android", "//crates/nux-render-api:nux-render-api__android", "//crates/nux-schema:nux-schema__android", "//vendor/taffy-0.15.0-nuxie-css:taffy__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/nux-engine"),
     rustc_env = dict({"CARGO_PKG_NAME": "nux-engine"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),

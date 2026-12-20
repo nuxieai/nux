@@ -430,7 +430,7 @@ impl HintingInstance {
                     return Err(DrawError::HarfBuzzHintingUnsupported);
                 }
                 super::with_temporary_memory(glyph, Hinting::Embedded, memory, |buf| {
-                    let scaled_outline = FreeTypeScaler::hinted(
+                    let scaled_outline = FreeTypeScaler::<true>::hinted(
                         glyf,
                         outline,
                         buf,

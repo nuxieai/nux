@@ -10,8 +10,8 @@ publish = false
 default = ["js-host-seed", "scripting-luau"]
 js-host-seed = ["nux-runtime/js-host-seed", "nux-scripting?/js-host-seed"]
 renderer-metal = ["dep:nux-renderer", "nux-renderer/renderer-metal"]
-renderer-vulkan = ["dep:nux-renderer", "nux-renderer/renderer-vulkan"]
-renderer-webgpu = ["dep:nux-renderer", "nux-renderer/renderer-webgpu"]
+renderer-vulkan = ["dep:nux-renderer", "nux-renderer/renderer-vulkan", "nux-engine/builtin-shaders-spirv", "nux-render-api/builtin-shaders-spirv"]
+renderer-webgpu = ["dep:nux-renderer", "nux-renderer/renderer-webgpu", "nux-engine/builtin-shaders-wgsl", "nux-render-api/builtin-shaders-wgsl"]
 renderer-webgl2 = ["dep:nux-renderer", "nux-renderer/renderer-webgl2"]
 ore-metal-authored-msl = [
     "scripting",
@@ -59,6 +59,7 @@ objc2-metal = { version = "0.3.2", optional = true, default-features = false, fe
 
 [dev-dependencies]
 nux-ore-metal = { path = "../nux-ore-metal", default-features = false }
+nux-render-api = { path = "../nux-render-api", features = ["builtin-shaders-all"] }
 nux-renderer = { path = "../nux-renderer", default-features = false }
 nux-luau-common = { path = "../nux-luau-common" }
 nux-luau-compiler = { path = "../nux-luau-compiler" }

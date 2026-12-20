@@ -45,3 +45,21 @@ outline of the standalone glyph `x`. Rust emitted identical closed contour
 geometry with the first quadratic segment cyclically moved to the end. After
 applying the pinned HarfBuzz off-curve contour rotation, all three requested
 samples compare exactly with the pinned C++ runner.
+
+## Binary-size alignment (`read-fonts` & unhinted outline entry point)
+
+- Align `read-fonts` to `0.41.0` so `skrifa` shares the exact same `read-fonts`
+  crate version as `harfrust 0.12.0` (eliminating duplicate font table parsing
+  from the link closure), while keeping the `read-fonts 0.42.1` zero-point
+  simple-glyph guard (`if point_count > 0`) before `SimpleGlyph::read_points_fast`.
+- Inline `DrawSettings::unhinted`, `DrawSettings::with_path_style`, and
+  `OutlineGlyph::draw` and route `(DrawInstance::Unhinted, PathStyle::HarfBuzz)`
+  directly to `draw_unhinted_harfbuzz_with_memory` (backed by `HarfBuzzScaler`,
+  `cff::Outlines::draw_unhinted`, and `varc::Outlines::draw_harfbuzz`), route
+  `GlyphMetrics::bounds_from_outline` directly to `OutlineGlyph::draw_unhinted`
+  (using `cff::Outlines::draw_unhinted`), and parameterize
+  `FreeTypeScaler<const HINTED: bool>` so unhinted callers using the standard
+  public `OutlineGlyph::draw(DrawSettings::unhinted(...).with_path_style(PathStyle::HarfBuzz), ...)`
+  API never pull `HintingInstance`, TrueType bytecode hinting
+  (`glyf::hint::engine`), `autohint`, or CFF `HintingSink` into release
+  WASM/mobile link closures, without requiring fork-only public methods.

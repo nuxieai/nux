@@ -21,7 +21,7 @@ path = "lib.rs"
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
 "harfrust" = { "version" = "0.12" }
 "nux-render-api" = { "path" = "../nux-render-api" }
-"skrifa" = { "version" = "0.45.1", "path" = "../skrifa", "default-features" = false, "features" = ["__bazel_dependency_default"] }
+"skrifa" = { "version" = "0.45.1", "default-features" = false, "features" = ["std"], "path" = "../skrifa" }
 "taffy" = { "version" = "=0.15.0", "default-features" = false, "features" = ["block_layout", "content_size", "detailed_layout_info", "flexbox", "grid", "std", "taffy_tree"], "path" = "../taffy" }
 "unicode-bidi" = { "version" = "0.3.18" }
 "unicode-properties" = { "version" = "0.1.4", "default-features" = false, "features" = ["general-category"] }

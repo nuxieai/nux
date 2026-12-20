@@ -19,7 +19,10 @@ path = "lib.rs"
 "text-dict-khmer" = []
 "text-dict-burmese" = []
 "text-dict-compressed" = []
-"default" = ["tools"]
+"builtin-shaders-all" = []
+"builtin-shaders-wgsl" = []
+"builtin-shaders-spirv" = []
+"default" = ["builtin-shaders-all", "builtin-shaders-spirv", "builtin-shaders-wgsl", "tools"]
 
 [dependencies]
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
@@ -30,7 +33,7 @@ path = "lib.rs"
 "sha2" = { "version" = "0.10" }
 
 [dev-dependencies]
-"nux-model3d" = { "path" = "../nux-model3d" }
+"nux-model3d" = { "path" = "../nux-model3d", "features" = ["raw-shader-fixtures"] }
 
 [build-dependencies]
 "flate2" = { "version" = "1" }

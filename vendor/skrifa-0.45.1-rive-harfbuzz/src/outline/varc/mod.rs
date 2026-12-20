@@ -260,6 +260,29 @@ impl<'a> Outlines<'a> {
         path_style: PathStyle,
         pen: &mut impl OutlinePen,
     ) -> Result<(), DrawError> {
+        self.draw_inner::<false>(outline, buf, size, coords, path_style, pen)
+    }
+
+    pub fn draw_harfbuzz(
+        &self,
+        outline: &Outline,
+        buf: &mut [u8],
+        size: Size,
+        coords: &[F2Dot14],
+        pen: &mut impl OutlinePen,
+    ) -> Result<(), DrawError> {
+        self.draw_inner::<true>(outline, buf, size, coords, PathStyle::HarfBuzz, pen)
+    }
+
+    fn draw_inner<const HARFBUZZ_ONLY: bool>(
+        &self,
+        outline: &Outline,
+        buf: &mut [u8],
+        size: Size,
+        coords: &[F2Dot14],
+        path_style: PathStyle,
+        pen: &mut impl OutlinePen,
+    ) -> Result<(), DrawError> {
         let mut font_coords = CoordVec::new();
         expand_coords(&mut font_coords, self.axis_count, coords);
         let mut stack = GlyphStack::new();
@@ -276,7 +299,7 @@ impl<'a> Outlines<'a> {
             var_store: self.var_store.as_ref(),
             store_regions: self.var_store.as_ref().zip(self.regions.as_ref()),
         };
-        self.draw_glyph(
+        self.draw_glyph::<HARFBUZZ_ONLY>(
             outline.glyph_id,
             outline.coverage_index,
             &font_coords,
@@ -303,7 +326,7 @@ impl<'a> Outlines<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_glyph(
+    fn draw_glyph<const HARFBUZZ_ONLY: bool>(
         &self,
         glyph_id: GlyphId,
         coverage_index: u16,
@@ -373,7 +396,7 @@ impl<'a> Outlines<'a> {
                     if !stack.contains(&component_gid) {
                         // Optimization: if coordinates haven't changed, we can reuse the scalar cache.
                         if coords_the_same {
-                            self.draw_glyph(
+                            self.draw_glyph::<HARFBUZZ_ONLY>(
                                 component_gid,
                                 coverage_index,
                                 current_coords,
@@ -391,7 +414,7 @@ impl<'a> Outlines<'a> {
                             } else {
                                 child_scalar_cache = self.scalar_cache_from_store(ctx.var_store)?;
                             }
-                            self.draw_glyph(
+                            self.draw_glyph::<HARFBUZZ_ONLY>(
                                 component_gid,
                                 coverage_index,
                                 component_coords,
@@ -409,7 +432,7 @@ impl<'a> Outlines<'a> {
                 }
             }
             let mut transform_pen = TransformPen::new(pen, matrix);
-            self.draw_base_glyph(
+            self.draw_base_glyph::<HARFBUZZ_ONLY>(
                 component_gid,
                 component_coords,
                 ctx.size,
@@ -422,7 +445,7 @@ impl<'a> Outlines<'a> {
         Ok(())
     }
 
-    fn draw_base_glyph(
+    fn draw_base_glyph<const HARFBUZZ_ONLY: bool>(
         &self,
         glyph_id: GlyphId,
         coords: &[F2Dot14],
@@ -434,11 +457,23 @@ impl<'a> Outlines<'a> {
         let Some(kind) = self.base.base_outline_kind(glyph_id) else {
             return Err(DrawError::GlyphNotFound(glyph_id));
         };
-        let settings =
-            crate::outline::DrawSettings::unhinted(size, crate::instance::LocationRef::new(coords))
-                .with_path_style(path_style)
-                .with_memory(Some(buf));
-        crate::outline::OutlineGlyph { kind }.draw(settings, pen)?;
+        let outline = crate::outline::OutlineGlyph { kind };
+        if HARFBUZZ_ONLY {
+            outline.draw_unhinted_harfbuzz_with_memory(
+                size,
+                crate::instance::LocationRef::new(coords),
+                Some(buf),
+                pen,
+            )?;
+        } else {
+            outline.draw_unhinted(
+                size,
+                crate::instance::LocationRef::new(coords),
+                Some(buf),
+                path_style,
+                pen,
+            )?;
+        }
         Ok(())
     }
 

@@ -7,7 +7,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-nux-schema = { path = "../nux-schema" }
+nux-schema = { path = "../nux-schema", default-features = false }
 nuxie-scene-compiler = { path = "../nuxie-scene-compiler" }
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }

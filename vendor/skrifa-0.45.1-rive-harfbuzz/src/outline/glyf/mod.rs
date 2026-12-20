@@ -426,7 +426,7 @@ impl Scale26Dot6 {
 }
 
 /// F26Dot6 coords, Fixed deltas, and a penchant for rounding
-pub(crate) struct FreeTypeScaler<'a> {
+pub(crate) struct FreeTypeScaler<'a, const HINTED: bool> {
     outlines: &'a Outlines<'a>,
     memory: FreeTypeOutlineMemory<'a>,
     coords: &'a [F2Dot14],
@@ -446,7 +446,7 @@ pub(crate) struct FreeTypeScaler<'a> {
     hinter: Option<&'a HintInstance>,
 }
 
-impl<'a> FreeTypeScaler<'a> {
+impl<'a> FreeTypeScaler<'a, false> {
     pub(crate) fn unhinted(
         outlines: &'a Outlines<'a>,
         outline: &'a Outline,
@@ -473,7 +473,9 @@ impl<'a> FreeTypeScaler<'a> {
             hinter: None,
         })
     }
+}
 
+impl<'a> FreeTypeScaler<'a, true> {
     pub(crate) fn hinted(
         outlines: &'a Outlines<'a>,
         outline: &'a Outline,
@@ -503,7 +505,9 @@ impl<'a> FreeTypeScaler<'a> {
             hinter: Some(hinter),
         })
     }
+}
 
+impl<'a, const HINTED: bool> FreeTypeScaler<'a, HINTED> {
     pub(crate) fn scale(
         mut self,
         glyph: &Option<Glyph>,
@@ -513,7 +517,8 @@ impl<'a> FreeTypeScaler<'a> {
         // Use hdmx if hinting is requested and backward compatibility mode
         // is not enabled.
         // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/truetype/ttgload.c#L2559>
-        let hdmx_width = if self.is_hinted
+        let hdmx_width = if HINTED
+            && self.is_hinted
             && self
                 .hinter
                 .as_ref()
@@ -534,7 +539,7 @@ impl<'a> FreeTypeScaler<'a> {
     }
 }
 
-impl Scaler for FreeTypeScaler<'_> {
+impl<const HINTED: bool> Scaler for FreeTypeScaler<'_, HINTED> {
     fn setup_phantom_points(
         &mut self,
         bounds: [i16; 4],
@@ -618,8 +623,11 @@ impl Scaler for FreeTypeScaler<'_> {
             .get_mut(..other_points_end)
             .ok_or(InsufficientMemory)?;
         // Read our unscaled points and flags (up to point_count which does not
-        // include phantom points).
-        glyph.read_points_fast(&mut unscaled[..point_count], &mut flags[..point_count])?;
+        // include phantom points). Guard empty glyphs so read-fonts 0.41.0
+        // matches 0.42.1 on zero-point simple glyphs with trailing pad bytes.
+        if point_count > 0 {
+            glyph.read_points_fast(&mut unscaled[..point_count], &mut flags[..point_count])?;
+        }
         // Compute the range for our contour end point buffer and slice it.
         let contours_start = self.contour_count;
         let contour_end_pts = glyph.end_pts_of_contours();
@@ -731,52 +739,54 @@ impl Scaler for FreeTypeScaler<'_> {
         }
         // Commit our potentially modified phantom points.
         self.phantom.copy_from_slice(&scaled[phantom_start..]);
-        if let (Some(hinter), true) = (self.hinter.as_ref(), is_hinted) {
-            if !ins.is_empty() {
-                // Create a copy of our scaled points in original_scaled.
-                let original_scaled = self
-                    .memory
-                    .original_scaled
-                    .get_mut(..other_points_end)
-                    .ok_or(InsufficientMemory)?;
-                original_scaled.copy_from_slice(scaled);
-                // When hinting, round the phantom points.
-                for point in &mut scaled[phantom_start..] {
-                    point.x = point.x.round();
-                    point.y = point.y.round();
-                }
-                let mut input = HintOutline {
-                    glyph_id,
-                    unscaled,
-                    scaled,
-                    original_scaled,
-                    flags,
-                    contours,
-                    bytecode: ins,
-                    phantom: &mut self.phantom,
-                    stack: self.memory.stack,
-                    cvt: self.memory.cvt,
-                    storage: self.memory.storage,
-                    twilight_scaled: self.memory.twilight_scaled,
-                    twilight_original_scaled: self.memory.twilight_original_scaled,
-                    twilight_flags: self.memory.twilight_flags,
-                    is_composite: false,
-                    coords: self.coords,
-                };
-                let hint_res = hinter.hint(self.outlines, &mut input, self.pedantic_hinting);
-                if let (Err(e), true) = (hint_res, self.pedantic_hinting) {
-                    return Err(e)?;
-                }
-            } else if !hinter.backward_compatibility() {
-                // Even when missing instructions, FreeType uses rounded
-                // phantom points when hinting is requested and backward
-                // compatibility mode is disabled.
-                // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttgload.c#L823>
-                // Notably, FreeType never calls TT_Hint_Glyph for composite
-                // glyphs when instructions are missing so this only applies
-                // to simple glyphs.
-                for (scaled, phantom) in scaled[phantom_start..].iter().zip(&mut self.phantom) {
-                    *phantom = scaled.map(|x| x.round());
+        if HINTED {
+            if let (Some(hinter), true) = (self.hinter.as_ref(), is_hinted) {
+                if !ins.is_empty() {
+                    // Create a copy of our scaled points in original_scaled.
+                    let original_scaled = self
+                        .memory
+                        .original_scaled
+                        .get_mut(..other_points_end)
+                        .ok_or(InsufficientMemory)?;
+                    original_scaled.copy_from_slice(scaled);
+                    // When hinting, round the phantom points.
+                    for point in &mut scaled[phantom_start..] {
+                        point.x = point.x.round();
+                        point.y = point.y.round();
+                    }
+                    let mut input = HintOutline {
+                        glyph_id,
+                        unscaled,
+                        scaled,
+                        original_scaled,
+                        flags,
+                        contours,
+                        bytecode: ins,
+                        phantom: &mut self.phantom,
+                        stack: self.memory.stack,
+                        cvt: self.memory.cvt,
+                        storage: self.memory.storage,
+                        twilight_scaled: self.memory.twilight_scaled,
+                        twilight_original_scaled: self.memory.twilight_original_scaled,
+                        twilight_flags: self.memory.twilight_flags,
+                        is_composite: false,
+                        coords: self.coords,
+                    };
+                    let hint_res = hinter.hint(self.outlines, &mut input, self.pedantic_hinting);
+                    if let (Err(e), true) = (hint_res, self.pedantic_hinting) {
+                        return Err(e)?;
+                    }
+                } else if !hinter.backward_compatibility() {
+                    // Even when missing instructions, FreeType uses rounded
+                    // phantom points when hinting is requested and backward
+                    // compatibility mode is disabled.
+                    // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttgload.c#L823>
+                    // Notably, FreeType never calls TT_Hint_Glyph for composite
+                    // glyphs when instructions are missing so this only applies
+                    // to simple glyphs.
+                    for (scaled, phantom) in scaled[phantom_start..].iter().zip(&mut self.phantom) {
+                        *phantom = scaled.map(|x| x.round());
+                    }
                 }
             }
         }
@@ -966,90 +976,92 @@ impl Scaler for FreeTypeScaler<'_> {
         if have_deltas {
             self.component_delta_count = delta_base;
         }
-        if let (Some(hinter), true) = (self.hinter.as_ref(), self.is_hinted) {
-            let ins = glyph.instructions().unwrap_or_default();
-            if !ins.is_empty() {
-                // For composite glyphs, the unscaled and original points are
-                // simply copies of the current point set.
-                let start_point = point_base;
-                let end_point = self.point_count + PHANTOM_POINT_COUNT;
-                let point_range = start_point..end_point;
-                let phantom_start = point_range.len() - PHANTOM_POINT_COUNT;
-                let scaled = &mut self.memory.scaled[point_range.clone()];
-                let flags = self
-                    .memory
-                    .flags
-                    .get_mut(point_range.clone())
-                    .ok_or(InsufficientMemory)?;
-                // Append the current phantom points to the outline.
-                for (i, phantom) in self.phantom.iter().enumerate() {
-                    scaled[phantom_start + i] = *phantom;
-                    flags[phantom_start + i] = Default::default();
-                }
-                let other_points_end = point_range.len();
-                let unscaled = self
-                    .memory
-                    .unscaled
-                    .get_mut(..other_points_end)
-                    .ok_or(InsufficientMemory)?;
-                for (scaled, unscaled) in scaled.iter().zip(unscaled.iter_mut()) {
-                    *unscaled = scaled.map(|x| x.to_bits());
-                }
-                let original_scaled = self
-                    .memory
-                    .original_scaled
-                    .get_mut(..other_points_end)
-                    .ok_or(InsufficientMemory)?;
-                original_scaled.copy_from_slice(scaled);
-                let contours = self
-                    .memory
-                    .contours
-                    .get_mut(contour_base..self.contour_count)
-                    .ok_or(InsufficientMemory)?;
-                // Round the phantom points.
-                for p in &mut scaled[phantom_start..] {
-                    p.x = p.x.round();
-                    p.y = p.y.round();
-                }
-                // Clear the "touched" flags that are used during IUP processing.
-                for flag in flags.iter_mut() {
-                    flag.clear_marker(PointMarker::TOUCHED);
-                }
-                // Make sure our contour end points accurately reflect the
-                // outline slices.
-                if point_base != 0 {
-                    let delta = point_base as u16;
-                    for contour in contours.iter_mut() {
-                        *contour -= delta;
+        if HINTED {
+            if let (Some(hinter), true) = (self.hinter.as_ref(), self.is_hinted) {
+                let ins = glyph.instructions().unwrap_or_default();
+                if !ins.is_empty() {
+                    // For composite glyphs, the unscaled and original points are
+                    // simply copies of the current point set.
+                    let start_point = point_base;
+                    let end_point = self.point_count + PHANTOM_POINT_COUNT;
+                    let point_range = start_point..end_point;
+                    let phantom_start = point_range.len() - PHANTOM_POINT_COUNT;
+                    let scaled = &mut self.memory.scaled[point_range.clone()];
+                    let flags = self
+                        .memory
+                        .flags
+                        .get_mut(point_range.clone())
+                        .ok_or(InsufficientMemory)?;
+                    // Append the current phantom points to the outline.
+                    for (i, phantom) in self.phantom.iter().enumerate() {
+                        scaled[phantom_start + i] = *phantom;
+                        flags[phantom_start + i] = Default::default();
                     }
-                }
-                let mut input = HintOutline {
-                    glyph_id,
-                    unscaled,
-                    scaled,
-                    original_scaled,
-                    flags,
-                    contours,
-                    bytecode: ins,
-                    phantom: &mut self.phantom,
-                    stack: self.memory.stack,
-                    cvt: self.memory.cvt,
-                    storage: self.memory.storage,
-                    twilight_scaled: self.memory.twilight_scaled,
-                    twilight_original_scaled: self.memory.twilight_original_scaled,
-                    twilight_flags: self.memory.twilight_flags,
-                    is_composite: true,
-                    coords: self.coords,
-                };
-                let hint_res = hinter.hint(self.outlines, &mut input, self.pedantic_hinting);
-                if let (Err(e), true) = (hint_res, self.pedantic_hinting) {
-                    return Err(e)?;
-                }
-                // Undo the contour shifts if we applied them above.
-                if point_base != 0 {
-                    let delta = point_base as u16;
-                    for contour in contours.iter_mut() {
-                        *contour += delta;
+                    let other_points_end = point_range.len();
+                    let unscaled = self
+                        .memory
+                        .unscaled
+                        .get_mut(..other_points_end)
+                        .ok_or(InsufficientMemory)?;
+                    for (scaled, unscaled) in scaled.iter().zip(unscaled.iter_mut()) {
+                        *unscaled = scaled.map(|x| x.to_bits());
+                    }
+                    let original_scaled = self
+                        .memory
+                        .original_scaled
+                        .get_mut(..other_points_end)
+                        .ok_or(InsufficientMemory)?;
+                    original_scaled.copy_from_slice(scaled);
+                    let contours = self
+                        .memory
+                        .contours
+                        .get_mut(contour_base..self.contour_count)
+                        .ok_or(InsufficientMemory)?;
+                    // Round the phantom points.
+                    for p in &mut scaled[phantom_start..] {
+                        p.x = p.x.round();
+                        p.y = p.y.round();
+                    }
+                    // Clear the "touched" flags that are used during IUP processing.
+                    for flag in flags.iter_mut() {
+                        flag.clear_marker(PointMarker::TOUCHED);
+                    }
+                    // Make sure our contour end points accurately reflect the
+                    // outline slices.
+                    if point_base != 0 {
+                        let delta = point_base as u16;
+                        for contour in contours.iter_mut() {
+                            *contour -= delta;
+                        }
+                    }
+                    let mut input = HintOutline {
+                        glyph_id,
+                        unscaled,
+                        scaled,
+                        original_scaled,
+                        flags,
+                        contours,
+                        bytecode: ins,
+                        phantom: &mut self.phantom,
+                        stack: self.memory.stack,
+                        cvt: self.memory.cvt,
+                        storage: self.memory.storage,
+                        twilight_scaled: self.memory.twilight_scaled,
+                        twilight_original_scaled: self.memory.twilight_original_scaled,
+                        twilight_flags: self.memory.twilight_flags,
+                        is_composite: true,
+                        coords: self.coords,
+                    };
+                    let hint_res = hinter.hint(self.outlines, &mut input, self.pedantic_hinting);
+                    if let (Err(e), true) = (hint_res, self.pedantic_hinting) {
+                        return Err(e)?;
+                    }
+                    // Undo the contour shifts if we applied them above.
+                    if point_base != 0 {
+                        let delta = point_base as u16;
+                        for contour in contours.iter_mut() {
+                            *contour += delta;
+                        }
                     }
                 }
             }
@@ -1128,7 +1140,9 @@ impl Scaler for HarfBuzzScaler<'_> {
             .flags
             .get_mut(point_range)
             .ok_or(InsufficientMemory)?;
-        glyph.read_points_fast(&mut points[..point_count], &mut flags[..point_count])?;
+        if point_count > 0 {
+            glyph.read_points_fast(&mut points[..point_count], &mut flags[..point_count])?;
+        }
         // Compute the range for our contour end point buffer and slice it.
         let contours_start = self.contour_count;
         let contour_end_pts = glyph.end_pts_of_contours();
@@ -1397,7 +1411,8 @@ mod tests {
         assert!(outline.glyph.is_none());
         let mut buf = [0u8; 128];
         let scaler =
-            FreeTypeScaler::unhinted(&outlines, &outline, &mut buf, ppem, &coords).unwrap();
+            FreeTypeScaler::<false>::unhinted(&outlines, &outline, &mut buf, ppem, &coords)
+                .unwrap();
         let scaled = scaler.scale(&outline.glyph, gid).unwrap();
         let advance = scaled.adjusted_advance_width();
         assert!(advance != F26Dot6::ZERO);

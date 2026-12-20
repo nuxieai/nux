@@ -12,6 +12,13 @@ build = "build.rs"
 [lib]
 path = "lib.rs"
 
+[features]
+"builtin-shaders-all" = []
+"builtin-shaders-wgsl" = []
+"builtin-shaders-spirv" = []
+"raw-shader-fixtures" = []
+"default" = ["builtin-shaders-spirv", "raw-shader-fixtures"]
+
 [dependencies]
 "miniz_oxide" = { "version" = "0.8", "default-features" = false, "features" = ["with-alloc"] }
 "nux-image-codec" = { "path" = "../nux-image-codec" }

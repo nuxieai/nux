@@ -37,6 +37,8 @@ pub mod model3d_runner;
 pub mod nxif;
 pub mod paint_outset;
 mod routing;
+#[cfg(test)]
+pub(crate) mod rstb_slice;
 pub mod scene3d_runner;
 pub mod serialize_ops;
 pub mod serialized_replay;
