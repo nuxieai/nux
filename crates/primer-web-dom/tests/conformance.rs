@@ -2651,3 +2651,174 @@ component Home
         zero_bundle.module_js
     );
 }
+
+#[test]
+fn exit_haptic_tracks_work_area_exit_ms_haptic_only_and_grouped_exits() {
+    // 1. Mixed exit with work area (`work-start=100ms work-end=300ms` -> 200ms span)
+    //    and out-of-window pulse filtered out, plus haptic-only exit and grouped exit.
+    let main_pr = r#"
+keyframes trimmed_exit work-start=100ms work-end=300ms
+  0ms opacity=1
+  400ms opacity=0
+  haptic
+    50ms duration=15ms intensity=0.4
+    200ms duration=30ms intensity=0.85
+
+keyframes haptic_only_exit
+  haptic
+    40ms duration=25ms intensity=0.7
+
+keyframes group_parent_exit
+  0ms opacity=1
+  200ms opacity=0
+
+keyframes group_child_exit
+  haptic
+    50ms duration=20ms intensity=0.9
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Home
+  props
+    close: action
+  state open = true
+  action hide
+    open = false
+  view
+    column
+      if open
+        box id="trimmed" -primer-exit-animation="trimmed_exit"
+          text "Trimmed"
+      if open
+        box id="haptic_only" -primer-exit-animation="haptic_only_exit"
+          text "HapticOnly"
+      if open
+        column id="group_root" -primer-exit-animation="group_parent_exit"
+          box id="group_child" -primer-exit-animation="group_child_exit 200ms 50ms"
+            text "GroupedChild"
+      button press=hide
+        text "Hide"
+      button press=close
+        text "Close"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile DOM exits with haptics");
+    assert!(!bundle.manifest.has_canvas_islands);
+
+    // Trimmed exit: work area [100ms, 300ms] => data-pr-exit-ms = "200" (not 400!),
+    // pulse at 200ms rebases to atMs: 100, and pulse at 50ms outside work area is omitted.
+    assert!(
+        bundle.module_js.contains("\"data-pr-exit-ms\": \"200\""),
+        "trimmed exit must compute data-pr-exit-ms from work area (200ms):\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("exitHapticTracks: [{ id: \"x0\", delayMs: 0, durationMs: 200, loop: \"once\", pulses: [{ atMs: 100, durationMs: 30, intensity: 0.85 }] }]"),
+        "trimmed exit must emit rebased exitHapticTracks without out-of-window 50ms pulse:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        !bundle.module_js.contains("durationMs: 15"),
+        "out-of-work-area pulse (50ms) must not appear in exitHapticTracks:\n{}",
+        bundle.module_js
+    );
+
+    // Haptic-only exit: emits both data-pr-exit-ms and exitHapticTracks.
+    assert!(
+        bundle.module_js.contains("exitHapticTracks: [{ id: \"x1\", delayMs: 0, durationMs: 65, loop: \"once\", pulses: [{ atMs: 40, durationMs: 25, intensity: 0.7 }] }]"),
+        "haptic-only exit must emit exitHapticTracks:\n{}",
+        bundle.module_js
+    );
+
+    // Grouped exit: leaving root gets data-pr-exit-ms="250" (max(200ms, 50ms+200ms)),
+    // and descendant child gets exitHapticTracks with id "x2".
+    assert!(
+        bundle.module_js.contains("\"data-pr-exit-ms\": \"250\""),
+        "grouped exit leaving root must have merged 250ms exit duration:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("exitHapticTracks: [{ id: \"x2\", delayMs: 0, durationMs: 250, loop: \"once\", pulses: [{ atMs: 193, durationMs: 20, intensity: 0.9 }] }]"),
+        "grouped exit descendant must emit exitHapticTracks referencing x2:\n{}",
+        bundle.module_js
+    );
+}
+
+#[test]
+fn presentation_haptic_tracks_emit_for_mixed_work_area_and_haptic_only_presentation_follows() {
+    let main_pr = r#"
+keyframes pres_trimmed work-start=200ms work-end=800ms
+  0ms opacity=0.2
+  1000ms opacity=1
+  haptic
+    100ms duration=15ms intensity=0.4
+    500ms duration=30ms intensity=0.8
+    900ms duration=20ms intensity=0.6
+
+keyframes pres_haptic_only
+  haptic
+    25% duration=20ms intensity=0.75
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close) presentation="custom"
+
+component Home
+  props
+    close: action
+  view
+    column
+      box id="mixed" animation="pres_trimmed" animation-timeline="-primer-presentation" animation-range="20% 80%"
+        text "Mixed"
+      box id="haptic_only" animation="pres_haptic_only" animation-timeline="-primer-presentation"
+        text "HapticOnly"
+      button press=close
+        text "Close"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile DOM presentation follows with haptics");
+    assert!(!bundle.manifest.has_canvas_islands);
+    assert!(
+        bundle.module_js.contains("presentationHapticTracks: [{ id: \"f0\", rangeStart: 0.2, rangeEnd: 0.8, startSec: 0.2, durationSec: 0.6, pulses: [{ atSec: 0.5, durationMs: 30, intensity: 0.8 }] }]"),
+        "mixed presentation follow must emit rangeStart/rangeEnd/startSec/durationSec with pulses filtered to work area:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        !bundle.module_js.contains("durationMs: 15") && !bundle.module_js.contains("atSec: 0.9"),
+        "pulses outside [startSec, endSec] must be filtered out:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("presentationHapticTracks: [{ id: \"f1\", rangeStart: 0, rangeEnd: 1, startSec: 0, durationSec: 1, pulses: [{ atSec: 0.25, durationMs: 20, intensity: 0.75 }] }]"),
+        "haptic-only presentation follow must emit presentationHapticTracks:\n{}",
+        bundle.module_js
+    );
+}

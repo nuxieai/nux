@@ -1778,7 +1778,7 @@ component Home
     );
     let _ = fs::remove_dir_all(&dir3);
 
-    // 4. `nux explain` covers `haptic` word and all 11 `haptic.*` refusal kinds.
+    // 4. `nux explain` covers `haptic` word and all 10 `haptic.*` refusal kinds.
     for topic in [
         "haptic",
         "haptic.preset",
@@ -1791,7 +1791,6 @@ component Home
         "haptic.attr",
         "haptic.order",
         "haptic.overlap",
-        "haptic.unsupported_mode",
     ] {
         let mut exp_out = Vec::new();
         let exp_code = run(&os(&["explain", topic, "--json"]), &mut exp_out);

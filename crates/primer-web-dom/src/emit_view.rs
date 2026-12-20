@@ -2524,9 +2524,26 @@ fn push_presentation_motion_props(
             let c_end = anim.constants.end().unwrap_or(anim.constants.start) as usize;
             if let Some(consts) = tables.exit_constants.get(c_start..c_end) {
                 let fps = find_uint(consts, keys::PROP_ANIMATION_FPS).unwrap_or(60).max(1);
-                let frames = find_uint(consts, keys::PROP_ANIMATION_DURATION).unwrap_or(15);
-                let ms = u64::from(frames).saturating_mul(1000) / u64::from(fps);
-                duration_ms = ms.min(u64::from(u32::MAX)) as u32;
+                let duration = find_uint(consts, keys::PROP_ANIMATION_DURATION).unwrap_or(15);
+                let speed = find_number(consts, keys::PROP_ANIMATION_SPEED).unwrap_or(1.0);
+                let enable_work_area =
+                    find_bool(consts, keys::PROP_ANIMATION_ENABLE_WORK_AREA).unwrap_or(false);
+                let work_start = find_uint(consts, keys::PROP_ANIMATION_WORK_START).unwrap_or(0);
+                let work_end =
+                    find_uint(consts, keys::PROP_ANIMATION_WORK_END).unwrap_or(duration);
+                let span_frames = if enable_work_area {
+                    work_end.saturating_sub(work_start)
+                } else {
+                    duration
+                };
+                duration_ms = if speed.is_finite() && speed.abs() > 1e-6 {
+                    ((f64::from(span_frames) / f64::from(fps)) * 1000.0
+                        / f64::from(speed.abs()))
+                        .round()
+                        .clamp(0.0, f64::from(u32::MAX)) as u32
+                } else {
+                    0
+                };
             }
         }
         props.push(format!("\"data-pr-exit-kf\": {}", js_string(&format!("pr-kf-x{exit_idx}"))));
@@ -2770,6 +2787,265 @@ fn push_haptic_track_props(tables: &Tables, el_id: ElementId, props: &mut Vec<St
 
     if !tracks_js.is_empty() {
         props.push(format!("hapticTracks: [{}]", tracks_js.join(", ")));
+    }
+    push_exit_haptic_track_props(tables, el_id, props);
+    push_presentation_haptic_track_props(tables, el_id, props);
+}
+
+/// Extracts DOM-admitted exit `KeyFrameHaptic` tracks owned by `el_id` from
+/// `Tables::exit_animations` (matching either a leaving root `row.element == el_id`
+/// or a descendant `ExitTargetRow` inside a grouped exit).
+fn push_exit_haptic_track_props(tables: &Tables, el_id: ElementId, props: &mut Vec<String>) {
+    let mut tracks_js: Vec<String> = Vec::new();
+    for (exit_idx, exit) in tables.exit_animations.iter().enumerate() {
+        let t_start = exit.targets.start as usize;
+        let t_end = exit.targets.end().unwrap_or(exit.targets.start) as usize;
+        let Some(targets) = tables.exit_targets.get(t_start..t_end) else {
+            continue;
+        };
+        if !targets.iter().any(|t| t.element == el_id) {
+            continue;
+        }
+        let o_start = exit.objects.start as usize;
+        let o_end = exit.objects.end().unwrap_or(exit.objects.start) as usize;
+        let Some(objs) = tables.exit_objects.get(o_start..o_end) else {
+            continue;
+        };
+        let Some(anim_obj) = objs.get(exit.definition as usize) else {
+            continue;
+        };
+        let a_start = anim_obj.constants.start as usize;
+        let a_end = anim_obj.constants.end().unwrap_or(anim_obj.constants.start) as usize;
+        let anim_consts = tables.exit_constants.get(a_start..a_end).unwrap_or(&[]);
+        let fps = find_uint(anim_consts, keys::PROP_ANIMATION_FPS).unwrap_or(60).max(1);
+        let duration = find_uint(anim_consts, keys::PROP_ANIMATION_DURATION).unwrap_or(0);
+        let speed = find_number(anim_consts, keys::PROP_ANIMATION_SPEED).unwrap_or(1.0);
+        let enable_work_area =
+            find_bool(anim_consts, keys::PROP_ANIMATION_ENABLE_WORK_AREA).unwrap_or(false);
+        let work_start = find_uint(anim_consts, keys::PROP_ANIMATION_WORK_START).unwrap_or(0);
+        let work_end = find_uint(anim_consts, keys::PROP_ANIMATION_WORK_END).unwrap_or(duration);
+
+        let mut pulses: Vec<(f64, u32, f64)> = Vec::new();
+        let mut current_target_matches = false;
+        for obj in objs {
+            let c_start = obj.constants.start as usize;
+            let c_end = obj.constants.end().unwrap_or(obj.constants.start) as usize;
+            let consts = tables.exit_constants.get(c_start..c_end).unwrap_or(&[]);
+            match obj.kind {
+                keys::TYPE_KEYED_OBJECT => {
+                    let slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
+                    current_target_matches = slot
+                        .and_then(|s| targets.get(s as usize))
+                        .is_some_and(|t| t.element == el_id);
+                }
+                keys::TYPE_KEYFRAME_HAPTIC if current_target_matches => {
+                    let frame = find_uint(consts, keys::PROP_KEYFRAME_FRAME)
+                        .map(f64::from)
+                        .or_else(|| find_number(consts, keys::PROP_KEYFRAME_FRAME).map(f64::from))
+                        .unwrap_or(0.0);
+                    let duration_ms =
+                        find_uint(consts, keys::PROP_KEYFRAME_HAPTIC_DURATION_MS).unwrap_or(30);
+                    let intensity = f32_to_clean_f64(
+                        find_number(consts, keys::PROP_KEYFRAME_HAPTIC_INTENSITY)
+                            .unwrap_or(0.5)
+                            .clamp(0.0, 1.0),
+                    );
+                    pulses.push((frame, duration_ms, intensity));
+                }
+                _ => {}
+            }
+        }
+        if pulses.is_empty() {
+            continue;
+        }
+        let start_frame = if enable_work_area { work_start } else { 0 };
+        let end_frame = if enable_work_area { work_end } else { duration };
+        let start_f = f64::from(start_frame);
+        let end_f = f64::from(end_frame);
+        let fps_f = f64::from(fps.max(1));
+        let (duration_ms, mut resolved): (f64, Vec<(f64, u32, f64)>) =
+            if !speed.is_finite() || speed.abs() <= 1e-6 {
+                let at_start = pulses
+                    .into_iter()
+                    .filter(|(frame, _, _)| (*frame - start_f).abs() <= 1e-4)
+                    .map(|(_, dur, intensity)| (0.0, dur, intensity))
+                    .collect();
+                (0.0, at_start)
+            } else {
+                let abs_speed = f64::from(speed.abs());
+                let reverse = speed < 0.0;
+                let dur_ms = ((end_f - start_f).max(0.0) / fps_f) * 1000.0 / abs_speed;
+                let mapped = pulses
+                    .into_iter()
+                    .filter(|(frame, _, _)| *frame >= start_f - 1e-4 && *frame <= end_f + 1e-4)
+                    .map(|(frame, dur, intensity)| {
+                        let delta_frames = if reverse {
+                            (end_f - frame).max(0.0)
+                        } else {
+                            (frame - start_f).max(0.0)
+                        };
+                        let at_ms = (delta_frames / fps_f) * 1000.0 / abs_speed;
+                        (at_ms, dur, intensity)
+                    })
+                    .collect();
+                (dur_ms, mapped)
+            };
+        if resolved.is_empty() {
+            continue;
+        }
+        resolved.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let pulses_js: Vec<String> = resolved
+            .into_iter()
+            .map(|(at_ms, dur, intensity)| {
+                format!(
+                    "{{ atMs: {}, durationMs: {dur}, intensity: {} }}",
+                    js_number(at_ms),
+                    js_number(intensity),
+                )
+            })
+            .collect();
+        tracks_js.push(format!(
+            "{{ id: {}, delayMs: 0, durationMs: {}, loop: \"once\", pulses: [{}] }}",
+            js_string(&format!("x{exit_idx}")),
+            js_number(duration_ms),
+            pulses_js.join(", "),
+        ));
+    }
+
+    if !tracks_js.is_empty() {
+        props.push(format!("exitHapticTracks: [{}]", tracks_js.join(", ")));
+    }
+}
+
+/// Extracts DOM-admitted `-primer-presentation` follow `KeyFrameHaptic` tracks
+/// owned by `el_id` from `Tables::follows`.
+fn push_presentation_haptic_track_props(tables: &Tables, el_id: ElementId, props: &mut Vec<String>) {
+    let mut tracks_js: Vec<String> = Vec::new();
+    for (follow_idx, follow) in tables.follows.iter().enumerate() {
+        if !matches!(follow.source, primer_plan::FollowRef::Presentation) {
+            continue;
+        }
+        let t_start = follow.targets.start as usize;
+        let t_end = follow.targets.end().unwrap_or(follow.targets.start) as usize;
+        let Some(targets) = tables.follow_targets.get(t_start..t_end) else {
+            continue;
+        };
+        let has_el_target = targets.iter().any(|t| {
+            matches!(t.target, primer_plan::FollowRef::Made { element, .. } if element == el_id)
+        });
+        if !has_el_target {
+            continue;
+        }
+        let p_start = follow.parts.start as usize;
+        let p_end = follow.parts.end().unwrap_or(follow.parts.start) as usize;
+        let Some(parts) = tables.follow_parts.get(p_start..p_end) else {
+            continue;
+        };
+
+        let mut fps = 60u32;
+        let mut duration = 0u32;
+        let mut enable_work_area = false;
+        let mut work_start = 0u32;
+        let mut work_end: Option<u32> = None;
+        let mut range_start = 0.0f32;
+        let mut range_end = 1.0f32;
+        let mut pulses: Vec<(f64, u32, f64)> = Vec::new();
+        let mut current_target_matches = false;
+
+        for part in parts {
+            let c_start = part.constants.start as usize;
+            let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
+            let consts = tables.follow_constants.get(c_start..c_end).unwrap_or(&[]);
+            match part.kind {
+                keys::TYPE_LINEAR_ANIMATION => {
+                    fps = find_uint(consts, keys::PROP_ANIMATION_FPS).unwrap_or(60).max(1);
+                    duration = find_uint(consts, keys::PROP_ANIMATION_DURATION).unwrap_or(0);
+                    enable_work_area =
+                        find_bool(consts, keys::PROP_ANIMATION_ENABLE_WORK_AREA).unwrap_or(false);
+                    work_start = find_uint(consts, keys::PROP_ANIMATION_WORK_START).unwrap_or(0);
+                    work_end = find_uint(consts, keys::PROP_ANIMATION_WORK_END);
+                    current_target_matches = false;
+                }
+                keys::TYPE_ANIMATION_FOLLOW => {
+                    if let Some(s) = find_number(consts, keys::PROP_FOLLOW_RANGE_START) {
+                        range_start = s;
+                    }
+                    if let Some(e) = find_number(consts, keys::PROP_FOLLOW_RANGE_END) {
+                        range_end = e;
+                    }
+                }
+                keys::TYPE_KEYED_OBJECT => {
+                    let slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
+                    current_target_matches = slot
+                        .and_then(|s| targets.get(s as usize))
+                        .is_some_and(|t| {
+                            matches!(t.target, primer_plan::FollowRef::Made { element, .. } if element == el_id)
+                        });
+                }
+                keys::TYPE_KEYFRAME_HAPTIC if current_target_matches => {
+                    let frame = find_uint(consts, keys::PROP_KEYFRAME_FRAME)
+                        .map(f64::from)
+                        .or_else(|| find_number(consts, keys::PROP_KEYFRAME_FRAME).map(f64::from))
+                        .unwrap_or(0.0);
+                    let duration_ms =
+                        find_uint(consts, keys::PROP_KEYFRAME_HAPTIC_DURATION_MS).unwrap_or(30);
+                    let intensity = f32_to_clean_f64(
+                        find_number(consts, keys::PROP_KEYFRAME_HAPTIC_INTENSITY)
+                            .unwrap_or(0.5)
+                            .clamp(0.0, 1.0),
+                    );
+                    pulses.push((frame, duration_ms, intensity));
+                }
+                _ => {}
+            }
+        }
+
+        if pulses.is_empty() {
+            continue;
+        }
+        let fps_f = f64::from(fps.max(1));
+        let start_frame = if enable_work_area { work_start } else { 0 };
+        let end_frame = if enable_work_area {
+            work_end.unwrap_or(duration).max(start_frame)
+        } else {
+            duration
+        };
+        let start_sec = f64::from(start_frame) / fps_f;
+        let end_sec = f64::from(end_frame) / fps_f;
+        let duration_sec = f64::from(end_frame.saturating_sub(start_frame)) / fps_f;
+
+        let mut resolved: Vec<(f64, u32, f64)> = pulses
+            .into_iter()
+            .map(|(frame, dur, intensity)| (frame / fps_f, dur, intensity))
+            .filter(|(at_sec, _, _)| *at_sec >= start_sec - 1e-4 && *at_sec <= end_sec + 1e-4)
+            .collect();
+        if resolved.is_empty() {
+            continue;
+        }
+        resolved.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let pulses_js: Vec<String> = resolved
+            .into_iter()
+            .map(|(at_sec, dur, intensity)| {
+                format!(
+                    "{{ atSec: {}, durationMs: {dur}, intensity: {} }}",
+                    js_number(at_sec),
+                    js_number(intensity),
+                )
+            })
+            .collect();
+        tracks_js.push(format!(
+            "{{ id: {}, rangeStart: {}, rangeEnd: {}, startSec: {}, durationSec: {}, pulses: [{}] }}",
+            js_string(&format!("f{follow_idx}")),
+            js_number(f32_to_clean_f64(range_start)),
+            js_number(f32_to_clean_f64(range_end)),
+            js_number(start_sec),
+            js_number(duration_sec),
+            pulses_js.join(", "),
+        ));
+    }
+
+    if !tracks_js.is_empty() {
+        props.push(format!("presentationHapticTracks: [{}]", tracks_js.join(", ")));
     }
 }
 

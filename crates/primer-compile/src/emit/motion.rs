@@ -200,7 +200,7 @@ const PROP_SM_LAYER_MIX_INPUT_ID: u16 = 60054;
 
 /// One compiled haptic pulse on a motion's timeline.
 #[derive(Debug, Clone, Copy)]
-struct HapticBeat {
+pub(super) struct HapticBeat {
     frame: f32,
     duration_ms: u32,
     intensity: f32,
@@ -2679,6 +2679,7 @@ impl<'p> Emit<'p> {
         follow: &FollowLink,
         source: PendingFollowRef,
         tracks: &[(PendingFollowRef, u16, &[(f32, V, KeyFrameInterpolation)])],
+        haptic: Option<(PendingFollowRef, &[HapticBeat])>,
     ) -> Result<PendingFollow, Stop> {
         let mut targets: Vec<PendingFollowRef> = Vec::new();
         let mut played: Vec<(u32, Vec<KeyedProperty>)> = Vec::new();
@@ -2710,6 +2711,26 @@ impl<'p> Emit<'p> {
                 KeyedPropertyMixBehavior::Interpolate
             };
             let keyed = KeyedProperty { id, property_key: *prop_key, value_type, mix_behavior, key_frames };
+            self.meter.charge(played.len().saturating_add(1));
+            match played.iter_mut().find(|(existing, _)| *existing == slot) { // unmetered: charged above
+                Some((_, properties)) => properties.push(keyed),
+                None => played.push((slot, vec![keyed])),
+            }
+        }
+        if let Some((owner_ref, beats)) = haptic
+            && !beats.is_empty()
+        {
+            self.meter.charge(targets.len().saturating_add(1));
+            let slot = match targets.iter().position(|existing| *existing == owner_ref) { // unmetered: charged above
+                Some(idx) => u32::try_from(idx).unwrap_or(u32::MAX),
+                None => {
+                    let idx = u32::try_from(targets.len()).unwrap_or(u32::MAX);
+                    targets.push(owner_ref);
+                    idx
+                }
+            };
+            object_ids.insert(format!("s{slot}"), slot);
+            let keyed = haptic_keyed_property(name, beats);
             self.meter.charge(played.len().saturating_add(1));
             match played.iter_mut().find(|(existing, _)| *existing == slot) { // unmetered: charged above
                 Some((_, properties)) => properties.push(keyed),
@@ -3792,11 +3813,40 @@ impl<'p> Emit<'p> {
                         None => by_arm.push((track_arm, vec![(target, track.key, &track.keys)])),
                     }
                 }
+                let resolved_haptic: Option<(Option<ArmId>, PendingFollowRef)> = if !motion.haptics.is_empty()
+                    && let Some(owner) = motion.haptic_owner
+                {
+                    let (owner_ref, owner_arm) = match owner {
+                        Aimed::Made { made, position } => {
+                            let owner_arm = board.made.get(made).and_then(|one| self.made_arm(board, one.at));
+                            (PendingFollowRef::Made { made, position }, owner_arm)
+                        }
+                        Aimed::Record(local_id) => (PendingFollowRef::File(self.file_object_for(board, component, local_id)), None),
+                        Aimed::StyleOf(at) => {
+                            let Some(&local_id) = styles.get(&at) else {
+                                return Err(self.fault("an animation that keys the layout style of no box"));
+                            };
+                            (PendingFollowRef::File(self.file_object_for(board, component, local_id)), None)
+                        }
+                    };
+                    Some((owner_arm, owner_ref))
+                } else {
+                    None
+                };
+                if let Some((owner_arm, _)) = resolved_haptic {
+                    self.meter.charge(by_arm.len().saturating_add(1));
+                    if !by_arm.iter().any(|(existing, _)| *existing == owner_arm) { // unmetered: charged above
+                        by_arm.push((owner_arm, Vec::new()));
+                    }
+                }
                 if by_arm.is_empty() {
                     by_arm.push((motion.made_arm, Vec::new()));
                 }
                 for (nth, (arm, resolved_tracks)) in self.m().each(by_arm.into_iter().enumerate()) {
                     let follow_name = if nth == 0 { name.clone() } else { format!("{name}.a{nth}") };
+                    let haptic = resolved_haptic.and_then(|(owner_arm, owner_ref)| {
+                        (owner_arm == arm).then_some((owner_ref, motion.haptics.as_slice()))
+                    });
                     let pending = self.build_command_follow(
                         keys,
                         component,
@@ -3808,6 +3858,7 @@ impl<'p> Emit<'p> {
                         follow,
                         source,
                         &resolved_tracks,
+                        haptic,
                     )?;
                     board.made_follows.push(pending);
                 }
@@ -4490,6 +4541,8 @@ pub(super) struct MadeExitMotion {
     pub(super) speed: f32,
     pub(super) quantize: bool,
     pub(super) tracks: Vec<MadeExitTrack>,
+    pub(super) haptics: Vec<HapticBeat>,
+    pub(super) haptic_owner_position: Option<u32>,
 }
 
 impl<'p> Emit<'p> {
@@ -4521,6 +4574,8 @@ impl<'p> Emit<'p> {
                 self.veil_keyed(board, viewed, element, animation, drawn, inherits, true)?;
                 let frames = animation.frames(block);
                 let tracks = self.made_exit_tracks(keys, viewed, element, animation, drawn, description, base, parted, current, inherits, worked)?;
+                let haptics = haptic_beats(animation, block);
+                let haptic_owner_position = (!haptics.is_empty()).then(|| drawn.at.checked_sub(base)).flatten();
                 Some(MadeExitMotion {
                     clock: animation.clock,
                     duration: frames.duration,
@@ -4530,6 +4585,8 @@ impl<'p> Emit<'p> {
                     speed: frames.speed,
                     quantize: block.quantize,
                     tracks,
+                    haptics,
+                    haptic_owner_position,
                 })
             }
             None => None,
@@ -4841,20 +4898,21 @@ impl<'p> Emit<'p> {
     /// `fps`, `speed`, `work`, and `quantize`; multiple independent exit motions
     /// in the same arm are merged onto one 1000-fps millisecond timeline whose
     /// duration covers the longest exit so every child finishes before drop.
+    #[allow(clippy::type_complexity)]
     pub(super) fn emit_made_exits(
         &mut self,
         keys: &Keys,
         root_element: primer_plan::ElementId,
-        group: &[(&MadeExitMotion, Vec<(primer_plan::ElementId, &MadeExitTrack)>)],
+        group: &[(primer_plan::ElementId, &MadeExitMotion, Vec<(primer_plan::ElementId, &MadeExitTrack)>)],
     ) -> Gen {
         use primer_plan::{EngineValue as E, ExitObject, ExitTargetRow};
         if group.is_empty() {
             return Ok(());
         }
 
-        let (fps, duration, speed, work, quantize, resolved) = resolve_exit_group(self.m(), group);
+        let (fps, duration, speed, work, quantize, resolved, resolved_haptics) = resolve_exit_group(self.m(), group);
 
-        if resolved.is_empty() || self.meter.out() {
+        if (resolved.is_empty() && resolved_haptics.is_empty()) || self.meter.out() {
             return Ok(());
         }
 
@@ -4904,9 +4962,10 @@ impl<'p> Emit<'p> {
             }
         }
 
-        // 2. Group tracks by target `(element, position)` so each target gets one slot.
+        // 2. Group visual and haptic tracks by target `(element, position)` so each target gets one slot.
         let mut targets: Vec<ExitTargetRow> = Vec::new();
         let mut grouped: Vec<Vec<&ResolvedTrack>> = Vec::new();
+        let mut grouped_haptics: Vec<Vec<&ResolvedHapticTrack>> = Vec::new();
         for track in self.m().each(&resolved) {
             self.meter.charge(targets.len().saturating_add(1));
             let row = ExitTargetRow { element: track.element, position: track.position };
@@ -4921,6 +4980,23 @@ impl<'p> Emit<'p> {
                 None => {
                     targets.push(row);
                     grouped.push(vec![track]);
+                    grouped_haptics.push(Vec::new());
+                }
+            }
+        }
+        for htrack in self.m().each(&resolved_haptics) {
+            self.meter.charge(targets.len().saturating_add(1));
+            let row = ExitTargetRow { element: htrack.element, position: htrack.position };
+            match targets.iter().position(|existing| *existing == row) { // unmetered: charged above
+                Some(slot) => {
+                    if let Some(list) = grouped_haptics.get_mut(slot) {
+                        list.push(htrack);
+                    }
+                }
+                None => {
+                    targets.push(row);
+                    grouped.push(Vec::new());
+                    grouped_haptics.push(vec![htrack]);
                 }
             }
         }
@@ -5038,7 +5114,7 @@ impl<'p> Emit<'p> {
             Ok(())
         };
 
-        for (slot, slot_tracks) in self.m().each(grouped.into_iter().enumerate()) {
+        for (slot, (slot_tracks, slot_haptics)) in self.m().each(grouped.into_iter().zip(grouped_haptics).enumerate()) {
             let slot_u32 = u32::try_from(slot).unwrap_or(u32::MAX);
             objects_constants.push((ko_type, vec![(ko_id_k, E::Unsigned(slot_u32))]));
             for track in self.m().each(slot_tracks) {
@@ -5047,6 +5123,19 @@ impl<'p> Emit<'p> {
                     if push_kf(&mut objects_constants, *frame, value, interp, &interps).is_err() {
                         return Err(self.fault("an exit animation that keys a property that is no number, color or word"));
                     }
+                }
+            }
+            for htrack in self.m().each(slot_haptics) {
+                objects_constants.push((kp_type, vec![(kp_key_k, E::Unsigned(0))]));
+                for beat in self.m().each(&htrack.beats) {
+                    objects_constants.push((
+                        primer_plan::KEYFRAME_HAPTIC_TYPE_KEY,
+                        vec![
+                            (kf_frame_k, E::Unsigned(beat.frame)),
+                            (primer_plan::KEYFRAME_HAPTIC_DURATION_MS_KEY, E::Unsigned(beat.duration_ms)),
+                            (primer_plan::KEYFRAME_HAPTIC_INTENSITY_KEY, E::Number(beat.intensity)),
+                        ],
+                    ));
                 }
             }
         }
@@ -5130,6 +5219,18 @@ struct ResolvedTrack {
     frames: Vec<(u32, V, KeyFrameInterpolation)>,
 }
 
+struct ResolvedHapticBeat {
+    frame: u32,
+    duration_ms: u32,
+    intensity: f32,
+}
+
+struct ResolvedHapticTrack {
+    element: primer_plan::ElementId,
+    position: u32,
+    beats: Vec<ResolvedHapticBeat>,
+}
+
 fn is_whole_frame(v: f64) -> bool {
     v.is_finite() && (v - v.round()).abs() < 1e-6
 }
@@ -5157,13 +5258,14 @@ fn push_quantized_frame(
 /// fractional split times (such as `slice_color_cubic` crossings on a low-FPS
 /// exit), fractional work areas, or multiple exit motions in the same arm lower
 /// onto 1000 fps, trimming work areas and baking `quantize=true` steps.
+#[allow(clippy::type_complexity)]
 fn resolve_exit_group(
     meter: &Meter,
-    group: &[(&MadeExitMotion, Vec<(primer_plan::ElementId, &MadeExitTrack)>)],
-) -> (u32, u32, f32, Option<(u32, u32)>, bool, Vec<ResolvedTrack>) {
+    group: &[(primer_plan::ElementId, &MadeExitMotion, Vec<(primer_plan::ElementId, &MadeExitTrack)>)],
+) -> (u32, u32, f32, Option<(u32, u32)>, bool, Vec<ResolvedTrack>, Vec<ResolvedHapticTrack>) {
     let mut pre_trimmed: Option<Vec<Vec<(f32, V, KeyFrameInterpolation)>>> = None;
 
-    if let [(motion, tracks)] = group {
+    if let [(owner_el, motion, tracks)] = group {
         let native_delay: Option<u32> = if motion.delay <= 0.0 {
             Some(0)
         } else {
@@ -5203,7 +5305,7 @@ fn resolve_exit_group(
                 for &(_, track) in meter.each(tracks) {
                     let trimmed = trim_track(meter, &track.keys, ws, we);
                     if meter.out() {
-                        return (fps, duration, motion.speed, work, motion.quantize, Vec::new());
+                        return (fps, duration, motion.speed, work, motion.quantize, Vec::new(), Vec::new());
                     }
                     if all_whole && !already_ms {
                         for (at, _, _) in meter.each(&trimmed) {
@@ -5214,6 +5316,15 @@ fn resolve_exit_group(
                         }
                     }
                     trimmed_list.push(trimmed);
+                }
+                if all_whole && !already_ms {
+                    for beat in meter.each(&motion.haptics) {
+                        let f = f64::from(beat.frame);
+                        if f >= ws - 1e-4 && f <= we + 1e-4 && !is_whole_frame(f - ws) {
+                            all_whole = false;
+                            break;
+                        }
+                    }
                 }
                 pre_trimmed = Some(trimmed_list);
                 all_whole
@@ -5231,6 +5342,14 @@ fn resolve_exit_group(
                             }
                         }
                         if !all_whole {
+                            break;
+                        }
+                    }
+                }
+                if all_whole {
+                    for beat in meter.each(&motion.haptics) {
+                        if !is_whole_frame(f64::from(beat.frame)) {
+                            all_whole = false;
                             break;
                         }
                     }
@@ -5275,15 +5394,47 @@ fn resolve_exit_group(
                         }
                     }
                 }
-                return (fps, duration, motion.speed, work, motion.quantize, resolved);
+                let mut resolved_haptics = Vec::new();
+                if !motion.haptics.is_empty()
+                    && let Some(position) = motion.haptic_owner_position
+                {
+                    let mut beats: Vec<ResolvedHapticBeat> = Vec::new();
+                    if let Some((ws, we)) = trim_window {
+                        for beat in meter.each(&motion.haptics) {
+                            let f = f64::from(beat.frame);
+                            if f >= ws - 1e-4 && f <= we + 1e-4 {
+                                let frame = ((f - ws).max(0.0).round().clamp(0.0, f64::from(u32::MAX / 2)) as u32).saturating_add(delay_frames);
+                                beats.push(ResolvedHapticBeat {
+                                    frame,
+                                    duration_ms: beat.duration_ms,
+                                    intensity: beat.intensity,
+                                });
+                            }
+                        }
+                    } else {
+                        for beat in meter.each(&motion.haptics) {
+                            let frame = (f64::from(beat.frame).round().clamp(0.0, f64::from(u32::MAX / 2)) as u32).saturating_add(delay_frames);
+                            beats.push(ResolvedHapticBeat {
+                                frame,
+                                duration_ms: beat.duration_ms,
+                                intensity: beat.intensity,
+                            });
+                        }
+                    }
+                    if !beats.is_empty() {
+                        resolved_haptics.push(ResolvedHapticTrack { element: *owner_el, position, beats });
+                    }
+                }
+                return (fps, duration, motion.speed, work, motion.quantize, resolved, resolved_haptics);
             }
         }
     }
 
     let mut max_end_ms: f64 = 1.0;
     let mut resolved = Vec::new();
+    let mut resolved_haptics = Vec::new();
     let mut reused = pre_trimmed.take().map(Vec::into_iter);
-    for (motion, tracks) in meter.each(group) {
+    for (owner_el, motion, tracks) in meter.each(group) {
         let m_fps = f64::from(motion.fps.max(1.0));
         let m_speed = if motion.speed.is_finite() && motion.speed > 0.0 { f64::from(motion.speed) } else { 1.0 };
         let scale_ms = 1000.0 / m_fps / m_speed;
@@ -5316,7 +5467,7 @@ fn resolve_exit_group(
                 shifted
             };
             if meter.out() {
-                return (1000, 1, 1.0, None, false, Vec::new());
+                return (1000, 1, 1.0, None, false, Vec::new(), Vec::new());
             }
             if delay_ms_u32 > 0
                 && let Some(hold_val) = track.resting.as_ref()
@@ -5328,9 +5479,31 @@ fn resolve_exit_group(
                 resolved.push(ResolvedTrack { element, position: track.position, key: track.key, frames });
             }
         }
+        if !motion.haptics.is_empty()
+            && let Some(position) = motion.haptic_owner_position
+        {
+            let mut beats: Vec<ResolvedHapticBeat> = Vec::new();
+            for beat in meter.each(&motion.haptics) {
+                let f = f64::from(beat.frame);
+                if f >= ws - 1e-4 && f <= we + 1e-4 {
+                    let frame = (delay_ms + (f - ws).max(0.0) * scale_ms).round().clamp(0.0, f64::from(u32::MAX / 2)) as u32;
+                    beats.push(ResolvedHapticBeat {
+                        frame,
+                        duration_ms: beat.duration_ms,
+                        intensity: beat.intensity,
+                    });
+                }
+            }
+            if meter.out() {
+                return (1000, 1, 1.0, None, false, Vec::new(), Vec::new());
+            }
+            if !beats.is_empty() {
+                resolved_haptics.push(ResolvedHapticTrack { element: *owner_el, position, beats });
+            }
+        }
     }
     let duration = max_end_ms.round().clamp(1.0, f64::from(u32::MAX / 2)) as u32;
-    (1000, duration, 1.0, None, false, resolved)
+    (1000, duration, 1.0, None, false, resolved, resolved_haptics)
 }
 
 /// Evaluate one keyframe segment `(t0, v0, interp) -> (t1, v1)` at frame `t`.
@@ -5849,9 +6022,11 @@ mod tests {
             speed: 1.0,
             quantize: false,
             tracks: Vec::new(),
+            haptics: Vec::new(),
+            haptic_owner_position: None,
         };
-        let group = vec![(&motion, vec![(primer_plan::ElementId(0), &track)])];
-        let (fps, duration, speed, work, quantize, resolved) = resolve_exit_group(&meter, &group);
+        let group = vec![(primer_plan::ElementId(0), &motion, vec![(primer_plan::ElementId(0), &track)])];
+        let (fps, duration, speed, work, quantize, resolved, _) = resolve_exit_group(&meter, &group);
         assert!(!meter.out());
         assert_eq!(fps, 1000, "fractional trimmed split must lower onto 1000-fps ms timeline");
         assert_eq!(duration, 200, "100ms delay + 100ms work window = 200ms");
@@ -5902,6 +6077,8 @@ mod tests {
             speed: 10.0,
             quantize: false,
             tracks: Vec::new(),
+            haptics: Vec::new(),
+            haptic_owner_position: None,
         };
         let sibling_track = MadeExitTrack {
             position: 1,
@@ -5910,10 +6087,10 @@ mod tests {
             resting: None,
         };
         let merged = vec![
-            (&fast_motion, vec![(primer_plan::ElementId(0), &fast_track)]),
-            (&fast_motion, vec![(primer_plan::ElementId(1), &sibling_track)]),
+            (primer_plan::ElementId(0), &fast_motion, vec![(primer_plan::ElementId(0), &fast_track)]),
+            (primer_plan::ElementId(1), &fast_motion, vec![(primer_plan::ElementId(1), &sibling_track)]),
         ];
-        let (m_fps, m_dur, _, _, _, m_resolved) = resolve_exit_group(&meter, &merged);
+        let (m_fps, m_dur, _, _, _, m_resolved, _) = resolve_exit_group(&meter, &merged);
         assert_eq!(m_fps, 1000);
         assert_eq!(m_dur, 100);
         let fast_frames = &m_resolved[0].frames;
@@ -5937,9 +6114,69 @@ mod tests {
             ],
             resting: Some(V::Double(0.0)),
         };
-        let native_group = vec![(&motion, vec![(primer_plan::ElementId(0), &linear_track)])];
-        let (n_fps, n_dur, _, _, _, _) = resolve_exit_group(&meter, &native_group);
+        let native_group = vec![(primer_plan::ElementId(0), &motion, vec![(primer_plan::ElementId(0), &linear_track)])];
+        let (n_fps, n_dur, _, _, _, _, _) = resolve_exit_group(&meter, &native_group);
         assert_eq!(n_fps, 10, "whole-frame single exit stays on native authored FPS");
         assert_eq!(n_dur, 2);
+    }
+
+    #[test]
+    fn resolve_exit_group_haptics_native_wholeness_trim_delay_and_1000fps_fallback() {
+        let meter = Meter::new(50_000);
+        // 1. Native 10-fps delayed exit with work area [1, 3], delay 100ms (1 frame),
+        //    beat at frame 0 (outside work area) and beat at frame 2 (inside work area):
+        //    stays native 10fps, filters out frame 0, rebases frame 2 -> (2 - 1) + 1 = 2, no frame-0 Hold.
+        let native_motion = MadeExitMotion {
+            clock: 0,
+            duration: 4.0,
+            delay: 100.0,
+            work: Some((1.0, 3.0)),
+            fps: 10.0,
+            speed: 1.0,
+            quantize: false,
+            tracks: Vec::new(),
+            haptics: vec![
+                HapticBeat { frame: 0.0, duration_ms: 15, intensity: 0.4 },
+                HapticBeat { frame: 2.0, duration_ms: 30, intensity: 0.85 },
+            ],
+            haptic_owner_position: Some(0),
+        };
+        let group = vec![(primer_plan::ElementId(3), &native_motion, Vec::new())];
+        let (fps, dur, speed, work, quantize, resolved, resolved_haptics) = resolve_exit_group(&meter, &group);
+        assert_eq!(fps, 10);
+        assert_eq!(dur, 3);
+        assert_eq!(speed, 1.0);
+        assert_eq!(work, None);
+        assert!(!quantize);
+        assert!(resolved.is_empty());
+        assert_eq!(resolved_haptics.len(), 1);
+        assert_eq!(resolved_haptics[0].element, primer_plan::ElementId(3));
+        assert_eq!(resolved_haptics[0].position, 0);
+        assert_eq!(resolved_haptics[0].beats.len(), 1);
+        assert_eq!(resolved_haptics[0].beats[0].frame, 2);
+        assert_eq!(resolved_haptics[0].beats[0].duration_ms, 30);
+        assert!((resolved_haptics[0].beats[0].intensity - 0.85).abs() < 1e-6);
+
+        // 2. Fractional haptic frame (0.5 on 10fps = 50ms) fails native wholeness check
+        //    and lowers cleanly to 1000-fps millisecond timeline (frame 50 + delay 100 = 150ms).
+        let frac_motion = MadeExitMotion {
+            clock: 1,
+            duration: 2.0,
+            delay: 100.0,
+            work: None,
+            fps: 10.0,
+            speed: 1.0,
+            quantize: false,
+            tracks: Vec::new(),
+            haptics: vec![HapticBeat { frame: 0.5, duration_ms: 25, intensity: 0.7 }],
+            haptic_owner_position: Some(0),
+        };
+        let frac_group = vec![(primer_plan::ElementId(4), &frac_motion, Vec::new())];
+        let (f_fps, f_dur, _, _, _, _, f_haptics) = resolve_exit_group(&meter, &frac_group);
+        assert_eq!(f_fps, 1000, "fractional haptic frame must lower to 1000-fps");
+        assert_eq!(f_dur, 300);
+        assert_eq!(f_haptics.len(), 1);
+        assert_eq!(f_haptics[0].beats.len(), 1);
+        assert_eq!(f_haptics[0].beats[0].frame, 150);
     }
 }
