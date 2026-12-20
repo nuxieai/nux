@@ -325,37 +325,8 @@ pub(crate) fn past_skipped(text: &str) -> &str {
     text.trim_start_matches(skipped)
 }
 
-/// Whether a name starts with this character: a letter or `_`.
-pub(crate) fn starts_name(c: char) -> bool {
-    c.is_alphabetic() || c == '_'
-}
-
-/// Whether a name carries on with this character, and a number, unit or
-/// color is run into by it: a letter, a digit or `_`.
-pub(crate) fn in_name(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// How many characters of `chars` the name they start with takes: none
-/// when they do not start one. Letters, digits and `_`, and a hyphen
-/// between two of them, so `else-reset` is one name and `else;` starts
-/// with the name `else`. The one rule for where a name ends: the tokens
-/// read names by it, and every other place that asks what a line's first
-/// word is, or whether a word is written, asks it. Bounded by the name.
-pub(crate) fn name_length(chars: &[char]) -> usize {
-    if !chars.first().copied().is_some_and(starts_name) {
-        return 0;
-    }
-    let mut length = 0usize;
-    loop {
-        length = length.saturating_add(chars.get(length..).unwrap_or_default().iter().take_while(|c| in_name(**c)).count());
-        let next = |ahead: usize| chars.get(length.saturating_add(ahead)).copied();
-        if next(0) != Some(words::NAME_JOIN) || !next(1).is_some_and(char::is_alphanumeric) {
-            return length;
-        }
-        length = length.saturating_add(1);
-    }
-}
+/// Name character predicates and length scanner shared with [`primer_map::span`].
+pub(crate) use primer_map::span::{in_name, name_length, starts_name};
 
 /// The name `text` starts with, by [`name_length`]; empty when it starts
 /// with none.

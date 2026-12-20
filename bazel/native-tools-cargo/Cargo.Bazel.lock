@@ -1,5 +1,5 @@
 {
-  "checksum": "78fe558b530104ea26cb77cd96392acfc9d932decad23caa9459109bb0c64da2",
+  "checksum": "ff1814d40595088794dbbbe111d78def6f518f5b2f9c069c7510d97ec4359f14",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -7095,6 +7095,23 @@
       ],
       "version": "0.16.0"
     },
+    "primer-map 0.16.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "primer_map",
+      "name": "primer-map",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "primer_map",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.16.0"
+    },
     "primer-plan 0.16.0": {
       "common_attrs": {
         "edition": "2024"
@@ -11748,6 +11765,7 @@
     "pixel-compare 0.16.0": "bazel/native-tools-cargo/pixel-compare",
     "primer-compile 0.16.0": "bazel/native-tools-cargo/primer-compile",
     "primer-folder 0.16.0": "bazel/native-tools-cargo/primer-folder",
+    "primer-map 0.16.0": "bazel/native-tools-cargo/primer-map",
     "primer-plan 0.16.0": "bazel/native-tools-cargo/primer-plan",
     "primer-web-dom 0.16.0": "bazel/native-tools-cargo/primer-web-dom",
     "renderer-replay 0.16.0": "bazel/native-tools-cargo/renderer-replay",

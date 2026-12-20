@@ -19,7 +19,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use primer_plan::{ComponentId, ElementId, ObjectId, Plan};
+use primer_plan::{ComponentId, ElementId, Plan};
+
+pub use primer_map::lowering::{
+    ConstantRow, ElementLowering, ElementObjectRow, EngineValue, LoweredElementRows,
+    LoweredInsertPlan, PrecomputedLowering,
+};
 
 use crate::checked::{self, AttributeDecl, Checked, ComponentDecl, Content, ElementDecl, Expr, ExprKind, Shown, Ty, ViewNode};
 use crate::emit::{self, ForHost, Header};
@@ -32,110 +37,6 @@ use crate::{Asset, AssetKind, byte_range, check_in, is_attribute_name, quoted_te
 /// [`Lowering::new_element`] so their [`Span`]s never collide with existing
 /// spans in the target component's `view_made` map.
 const NEW_ELEMENT_LINE_OFFSET: u32 = 1_000_000;
-
-/// One resolved engine property value on a lowered [`ElementObjectRow`].
-///
-/// Mirrors [`primer_plan::EngineValue`], with strings and asset names carried
-/// inline as [`String`] rather than [`primer_plan::StrId`] indices so callers can
-/// inspect, diff, or emit engine commands without mutating a compiled
-/// [`Plan`]'s string table.
-#[derive(Debug, Clone, PartialEq)]
-pub enum EngineValue {
-    Number(f32),
-    Unsigned(u32),
-    Bool(bool),
-    /// `0xAARRGGBB`.
-    Color(u32),
-    Text(String),
-    Bytes(Vec<u8>),
-    /// An object of the same element, by position.
-    Object(u32),
-    /// An asset of the scene file, by name.
-    Asset(String),
-}
-
-/// One constant property on a lowered [`ElementObjectRow`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConstantRow {
-    /// The engine's property key.
-    pub property: u16,
-    pub value: EngineValue,
-}
-
-/// A newly lowered element subtree together with the in-memory compiled
-/// [`Plan`] needed to evaluate runtime bindings (`rem`, `light-dark`, props,
-/// state, `:disabled`, expressions) against each live board's current state.
-pub struct LoweredInsertPlan {
-    /// Static object rows for each inserted element in view preorder.
-    pub rows: Vec<Vec<ElementObjectRow>>,
-    /// Compiled plan containing the spliced element subtree.
-    pub plan: Plan,
-    /// The target component's [`ComponentId`] inside [`Self::plan`].
-    pub target_component: ComponentId,
-    /// Exact [`ElementId`]s inside `plan.tables().elements` for the inserted
-    /// subtree, in 1-to-1 preorder matching [`Self::rows`].
-    pub inserted_elements: Vec<ElementId>,
-    /// Mapping from original [`Lowering`] [`ComponentId`] to its
-    /// [`ComponentId`] inside [`Self::plan`], matched by `(file, name)`.
-    pub component_map: BTreeMap<ComponentId, ComponentId>,
-}
-
-/// One lowered engine object of an element, in tree order (parents first),
-/// carrying its resolved constants directly.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ElementObjectRow {
-    /// The engine's type key.
-    pub kind: u16,
-    /// Its parent, by position among the element's objects before it. `None`
-    /// for the first object (whose parent is the element's place) or for an
-    /// unnamed parentless definition object (such as a transition interpolator).
-    pub parent: Option<u32>,
-    /// The constants this object is made with.
-    pub constants: Vec<ConstantRow>,
-    /// The plan's object this is, when the plan names it.
-    pub object: Option<ObjectId>,
-}
-
-impl ElementObjectRow {
-    /// Reads the lowered [`ElementObjectRow`]s for `element` from a compiled
-    /// [`Plan`], resolving every [`primer_plan::ConstantRow`] and
-    /// [`primer_plan::StrId`] inline.
-    pub fn from_plan(plan: &Plan, element: ElementKey) -> Option<Vec<ElementObjectRow>> {
-        let tables = plan.tables();
-        let elements = tables.elements_of(element.component)?;
-        let row = elements.get(usize::try_from(element.element).ok()?)?;
-        let obj_start = usize::try_from(row.objects.start).ok()?;
-        let obj_end = usize::try_from(row.objects.end()?).ok()?;
-        let objects = tables.element_objects.get(obj_start..obj_end)?;
-        let mut out = Vec::with_capacity(objects.len());
-        for obj in objects {
-            let const_start = usize::try_from(obj.constants.start).ok()?;
-            let const_end = usize::try_from(obj.constants.end()?).ok()?;
-            let raw_consts = tables.constants.get(const_start..const_end)?;
-            let mut constants = Vec::with_capacity(raw_consts.len());
-            for c in raw_consts {
-                let value = match &c.value {
-                    primer_plan::EngineValue::Number(v) => EngineValue::Number(*v),
-                    primer_plan::EngineValue::Unsigned(v) => EngineValue::Unsigned(*v),
-                    primer_plan::EngineValue::Bool(v) => EngineValue::Bool(*v),
-                    primer_plan::EngineValue::Color(v) => EngineValue::Color(*v),
-                    primer_plan::EngineValue::Text(id) => EngineValue::Text(tables.string(*id).unwrap_or_default().to_owned()),
-                    primer_plan::EngineValue::Bytes(bytes) => EngineValue::Bytes(bytes.clone()),
-                    primer_plan::EngineValue::Object(pos) => EngineValue::Object(*pos),
-                    primer_plan::EngineValue::Asset(id) => EngineValue::Asset(tables.string(*id).unwrap_or_default().to_owned()),
-                };
-                constants.push(ConstantRow { property: c.property, value });
-            }
-            out.push(ElementObjectRow {
-                kind: obj.kind,
-                parent: obj.parent,
-                constants,
-                object: obj.object,
-            });
-        }
-        Some(out)
-    }
-}
 
 /// Checked build snapshot carried by [`ForHost`] for [`Lowering`].
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +81,52 @@ pub struct Lowering {
     snapshot: Option<Arc<Snapshot>>,
     parsed: Arc<OnceLock<Vec<ParsedSource>>>,
     baseline: BTreeMap<ComponentId, Vec<Vec<ElementObjectRow>>>,
+}
+
+impl ElementLowering for Lowering {
+    fn with_look(
+        &self,
+        element: ElementKey,
+        property: &str,
+        value: &str,
+    ) -> Result<Vec<(ElementKey, Vec<ElementObjectRow>)>, String> {
+        Lowering::with_look(self, element, property, value).map_err(|refused| format!("{refused:?}"))
+    }
+
+    fn without_look(
+        &self,
+        element: ElementKey,
+        property: &str,
+    ) -> Result<Vec<(ElementKey, Vec<ElementObjectRow>)>, String> {
+        Lowering::without_look(self, element, property).map_err(|refused| format!("{refused:?}"))
+    }
+
+    fn with_words(
+        &self,
+        element: ElementKey,
+        words: &str,
+    ) -> Result<Vec<(ElementKey, Vec<ElementObjectRow>)>, String> {
+        Lowering::with_words(self, element, words).map_err(|refused| format!("{refused:?}"))
+    }
+
+    fn new_element(
+        &self,
+        component: ComponentId,
+        parent: Option<u32>,
+        source: &str,
+    ) -> Result<Vec<Vec<ElementObjectRow>>, String> {
+        Lowering::new_element(self, component, parent, source).map_err(|refused| format!("{refused:?}"))
+    }
+
+    fn new_element_plan(
+        &self,
+        component: ComponentId,
+        parent: Option<u32>,
+        source: &str,
+    ) -> Result<LoweredInsertPlan, String> {
+        Lowering::new_element_plan(self, component, parent, source)
+            .map_err(|refused| format!("{refused:?}"))
+    }
 }
 
 impl Lowering {

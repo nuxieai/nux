@@ -151,8 +151,7 @@ pub fn quoted_text(text: &str) -> Option<String> {
 /// (`background-color`). How a tool checks a name it writes in the
 /// author's place.
 pub fn is_name(text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    !chars.is_empty() && tokens::name_length(&chars) == chars.len()
+    primer_map::is_name(text)
 }
 
 /// Whether `text` reads as an attribute's name, whole: a name
@@ -160,7 +159,7 @@ pub fn is_name(text: &str) -> bool {
 /// reader reads `name=value` and `-name=value` on an element's line. How a
 /// tool checks an attribute's name it writes in the author's place.
 pub fn is_attribute_name(text: &str) -> bool {
-    is_name(text.strip_prefix(words::MINUS).unwrap_or(text))
+    primer_map::is_attribute_name(text)
 }
 
 /// Each line of code of `source` as the reader joins it, in file order:

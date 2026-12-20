@@ -7,6 +7,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+primer-map = { path = "../primer-map" }
 primer-plan = { path = "../primer-plan" }
 # Judges whether a task is standing: its waiting condition at the start.
 nux-machine = { path = "../nux-machine" }

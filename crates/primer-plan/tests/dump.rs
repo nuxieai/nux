@@ -572,3 +572,132 @@ fn a_facts_line_names_the_call_it_answers() {
     let plan = Plan::load(tables, &Provides::nothing()).unwrap();
     assert_eq!(plan.tables().data[2..], [Value::text("opened"), Value::None]);
 }
+
+#[test]
+fn dump_and_name_cover_v35_haptics_web_surface_transitions_shared_elements_and_filters() {
+    use primer_plan::{
+        ActionId, BindingId, BindingTargetRow, ComponentId, ComponentTransition, ElementId, EntrySurface,
+        FlightSizeMode, FollowRef, FollowRow, IslandRow, ObjectId, PresentationTiming, RouteSurface, Rows,
+        SharedElementKey, SharedElementRow, SharedElementTarget, StrId, Swipe, SwipeMode, TimingCurve, TimingHalf,
+    };
+    use primer_plan::property::{FilterPart, ValueKind};
+
+    let mut tables = build_router();
+    // FollowRef::Presentation
+    tables.follows.push(FollowRow {
+        component: ComponentId(0),
+        arm: None,
+        parts: Rows::empty(),
+        animation: 0,
+        targets: Rows::empty(),
+        source: FollowRef::Presentation,
+    });
+    // StackRouteRow v35 fields: SwipeMode::EdgeLeft, presentationend, timing, surface=web
+    tables.stack_routes[1].swipe = Swipe::Control { id: StrId(0), mode: SwipeMode::EdgeLeft };
+    tables.stack_routes[1].presentationend = Some(ActionId(0));
+    tables.stack_routes[1].timing = Some(PresentationTiming {
+        enter: TimingHalf { duration_ms: 300, curve: TimingCurve::CubicBezier([0.2, 0.0, 0.0, 1.0]) },
+        exit: TimingHalf { duration_ms: 250, curve: TimingCurve::SpringBounce { duration_ms: 250, bounce: 0.25 } },
+    });
+    tables.stack_routes[1].surface = RouteSurface::Web;
+    // IslandRow autofocus, autocomplete, return_key
+    tables.islands.push(IslandRow {
+        component: ComponentId(0),
+        object: ObjectId(0),
+        control_kind: 0,
+        appearance: 0,
+        input_kind: 1,
+        maxlength: 256,
+        autofocus: true,
+        autocomplete: 2,
+        return_key: 3,
+    });
+    // EntrySurface::Web
+    tables.entries.push(primer_plan::EntryRow {
+        starts: Place::Client,
+        on: primer_plan::On::Api,
+        if_: None,
+        frequency: primer_plan::Frequency::Always,
+        action: ActionId(0),
+        exits: Rows::empty(),
+        within: None,
+        else_: None,
+        answers: None,
+        wait_reads: Rows::empty(),
+        entry_surface: EntrySurface::Web,
+    });
+    // ComponentTransition with SpringPhysics + SharedElementRow
+    tables.transitions.push(ComponentTransition {
+        component: ComponentId(0),
+        timing: PresentationTiming {
+            enter: TimingHalf {
+                duration_ms: 420,
+                curve: TimingCurve::SpringPhysics { stiffness: 300.0, damping: 25.0, mass: 1.0 },
+            },
+            exit: TimingHalf { duration_ms: 200, curve: TimingCurve::CubicBezier([0.4, 0.0, 1.0, 1.0]) },
+        },
+    });
+    tables.shared_elements.push(SharedElementRow {
+        component: ComponentId(0),
+        target: SharedElementTarget::Element(ElementId(1)),
+        key: SharedElementKey::Static(StrId(0)),
+        size_mode: FlightSizeMode::Layout,
+        solid: true,
+        plain_corners: Some([4.0, 8.0, 8.0, 4.0]),
+        rest_pose: Some([[1.0, 2.0], [0.0, 0.0], [1.0, 1.0]]),
+        transferable: Some(ComponentId(1)),
+    });
+    tables.shared_elements.push(SharedElementRow {
+        component: ComponentId(1),
+        target: SharedElementTarget::Use(primer_plan::ArmId(2)),
+        key: SharedElementKey::Binding(BindingId(3)),
+        size_mode: FlightSizeMode::Scale,
+        solid: false,
+        plain_corners: None,
+        rest_pose: None,
+        transferable: None,
+    });
+    // Haptic instructions + Filter/FlightKey ValueKinds
+    tables.code.push(Instr::Haptic { has_intensity: false });
+    tables.code.push(Instr::Haptic { has_intensity: true });
+    tables.binding_targets.push(BindingTargetRow {
+        binding: BindingId(0),
+        element: ElementId(0),
+        position: 0,
+        property: 10,
+        kind: ValueKind::Filter(FilterPart::BackdropBlur),
+    });
+    tables.binding_targets.push(BindingTargetRow {
+        binding: BindingId(0),
+        element: ElementId(0),
+        position: 1,
+        property: 11,
+        kind: ValueKind::FlightKey,
+    });
+
+    let dump = tables.dump();
+    for expected in [
+        "follow 0 component=c0 arm=none parts=0+0 animation=0 targets=0+0 source=presentation",
+        "swipe=s0:edge-left",
+        "presentationend=a0 timing=300ms:cubic(0.2,0,0,1)/250ms:spring(0.25) surface=web",
+        "island 0 component=c0 object=o0 control_kind=0 appearance=0 input_kind=1 maxlength=256 autofocus=true autocomplete=2 return_key=3",
+        "entry 0 starts=client on=api if=none frequency=always action=a0 exits=0+0 within=none else=none surface=web",
+        "transition 0 component=c0 timing=420ms:spring(300,25,1)/200ms:cubic(0.4,0,1,1)",
+        "shared_element 0 component=c0 target=e1 key=s0 size=layout solid=true corners=(4.0#4010000000000000,8.0#4020000000000000,8.0#4020000000000000,4.0#4010000000000000) pose=(1.0#3ff0000000000000,2.0#4000000000000000,0.0#0000000000000000,0.0#0000000000000000,1.0#3ff0000000000000,1.0#3ff0000000000000) transferable=c1",
+        "shared_element 1 component=c1 target=a2 key=b3 size=scale solid=false",
+        " haptic\n",
+        " haptic intensity\n",
+        "binding_target 0 binding=b0 element=e0 position=0 property=10 kind=filter backdrop_blur",
+        "binding_target 1 binding=b0 element=e0 position=1 property=11 kind=flight_key",
+    ] {
+        assert!(dump.contains(expected), "missing {expected:?} in:\n{dump}");
+    }
+
+    // Streamed FNV-1a PlanName must match hashing the dump bytes directly.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in dump.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    assert_eq!(tables.name().0, hash);
+}
