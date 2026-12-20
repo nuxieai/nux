@@ -744,6 +744,7 @@ pub struct Scene {
     revision: u64,
     presentation_tick: u64,
     reduce_motion: bool,
+    keyboard_inset_height: f32,
     next_internal_motion_id: CommandId,
     /// Optional manual follow-source overrides `(pos_x, travel_x, pos_y, travel_y)` keyed by source `NodeIdx`.
     follow_sources: FastMap<NodeIdx, (f32, f32, f32, f32)>,
@@ -895,6 +896,7 @@ impl Scene {
             revision: 0,
             presentation_tick: 1,
             reduce_motion: false,
+            keyboard_inset_height: 0.0,
             next_internal_motion_id: 1u64 << 62,
             follow_sources: FastMap::default(),
             presentation_progress: FastMap::default(),
@@ -1141,6 +1143,49 @@ impl Scene {
     /// Select the scroll physics platform (`Ios` or `Android`).
     pub fn set_scroll_platform(&mut self, platform: crate::scroll::ScrollPlatform) {
         self.scrolls.set_platform(platform);
+    }
+
+    /// Update the live soft keyboard inset height (in artboard points) for
+    /// automatic `<scroll>` bottom inset and focused-input scroll-into-view.
+    pub fn set_keyboard_inset_height(&mut self, height: f32) -> bool {
+        let clamped = if height.is_finite() {
+            height.max(0.0)
+        } else {
+            0.0
+        };
+        let height_changed = (self.keyboard_inset_height - clamped).abs() > 1e-4;
+        self.keyboard_inset_height = clamped;
+        let scroll_changed = self.update_keyboard_scroll_avoidance();
+        if height_changed || scroll_changed {
+            self.revision = self.revision.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn update_keyboard_scroll_avoidance(&mut self) -> bool {
+        let artboard_height = self
+            .transforms
+            .height
+            .get(NodeIdx::ROOT.as_usize())
+            .copied()
+            .unwrap_or(0.0);
+        if self.scrolls.apply_keyboard_avoidance(
+            self.input.focused_node(),
+            self.keyboard_inset_height,
+            artboard_height,
+            16.0,
+            &self.tree,
+            &self.transforms,
+            &self.layout,
+            self.reduce_motion,
+        ) {
+            self.tree.mark_dirty(NodeIdx::ROOT, DirtyBits::TRANSFORM_MASK);
+            true
+        } else {
+            false
+        }
     }
 
     /// Update the active display pixel ratio (artboard-to-surface scale) for
@@ -3613,6 +3658,7 @@ impl Scene {
         }
         if outcome.focused_node != prev_focus {
             self.pending_focus_changed = true;
+            self.update_keyboard_scroll_avoidance();
             self.revision = self.revision.saturating_add(1);
         }
         self.flush_blur_committed_text_inputs();
@@ -4279,6 +4325,7 @@ impl Scene {
         let next = self.input.set_focus(&self.tree, idx);
         if next != prev {
             self.pending_focus_changed = true;
+            self.update_keyboard_scroll_avoidance();
             self.revision = self.revision.saturating_add(1);
         }
         self.flush_blur_committed_text_inputs();
@@ -4293,6 +4340,7 @@ impl Scene {
             .advance_focus(&self.tree, &self.semantics, reverse);
         if next != prev {
             self.pending_focus_changed = true;
+            self.update_keyboard_scroll_avoidance();
             self.revision = self.revision.saturating_add(1);
         }
         self.flush_blur_committed_text_inputs();
@@ -28403,5 +28451,76 @@ mod tests {
             c.kind,
             EngineHapticCommandKind::Stop { owner_id: id } if id == owner_102
         )));
+    }
+
+    #[test]
+    fn keyboard_inset_adds_temporary_scroll_range_and_scrolls_focused_input_into_view() {
+        let mut scene = Scene::with_size(390.0, 800.0);
+        scene.set_reduce_motion(true);
+
+        // Build a full-screen vertical ScrollConstraint viewport (390x800) with a spacer (560px)
+        // followed by a 48px input box containing a TextInput (y=560..608, obscured by a 320px keyboard
+        // whose top is at y=480). Total content height is 608 (< 800), so without keyboard it cannot scroll.
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2) // column
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 800.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+            .create(3, crate::scroll::TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), crate::scroll::PROP_DRAG_DIRECTION, 1);
+
+        // Top spacer box (id 10, height 560)
+        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 560.0)
+            .set_number(ObjectRef::Id(11), css_keys::FLEX_SHRINK, 0.0);
+
+        // Input box (id 20, height 48) + TextInput (id 22)
+        b.create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), Some(ObjectRef::Id(10)))
+            .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 48.0)
+            .set_number(ObjectRef::Id(21), css_keys::FLEX_SHRINK, 0.0)
+            .create(22, 569, Some(ObjectRef::Id(20)), None); // TextInput
+
+        scene.apply_command_buffer(&b.finish()).expect("build scroll+input");
+        scene.step(0.0);
+
+        let scroll_node = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let sid = scene.scrolls.scroll_for_node(scroll_node).unwrap();
+        let input_box_node = scene.resolve_ref(ObjectRef::Id(20)).unwrap();
+        let box_h_before = scene.layout.solved_rect(BoxId(scene.tree.payload(input_box_node))).height;
+        assert_eq!(box_h_before, 48.0);
+        assert_eq!(scene.scrolls.scroll(sid).unwrap().max_scroll_y(), 0.0);
+
+        // Focus the TextInput and raise a 320pt keyboard (keyboard top = 480, visible bottom = 464).
+        scene.set_focus(Some(ObjectRef::Id(22)));
+        assert!(scene.set_keyboard_inset_height(320.0));
+        scene.step(0.0);
+
+        let s = scene.scrolls.scroll(sid).unwrap();
+        assert!((s.keyboard_bottom_inset - 320.0).abs() < 0.5, "inset={}", s.keyboard_bottom_inset);
+        // Input bottom was 608; visible bottom is 480 - 16 = 464 -> needed scroll = 144 (clamped to max_scroll_y = 608 + 320 - 800 = 128).
+        assert!((s.offset_y - 128.0).abs() < 1.0, "offset_y={}", s.offset_y);
+        // Child layout height must be untouched (zero squishing).
+        let box_h_after = scene.layout.solved_rect(BoxId(scene.tree.payload(input_box_node))).height;
+        assert_eq!(box_h_after, 48.0);
+
+        // Dismiss keyboard -> keyboard_bottom_inset resets to 0 and scroll restores cleanly to 0.
+        assert!(scene.set_keyboard_inset_height(0.0));
+        scene.step(0.0);
+        let s_restored = scene.scrolls.scroll(sid).unwrap();
+        assert_eq!(s_restored.keyboard_bottom_inset, 0.0);
+        assert_eq!(s_restored.max_scroll_y(), 0.0);
+        assert_eq!(s_restored.offset_y, 0.0);
     }
 }

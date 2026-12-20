@@ -1629,6 +1629,9 @@ pub struct HeldIsland {
     pub placeholder: Option<SceneTarget>,
     pub kind: u8,
     pub control_kind: u8,
+    pub autofocus: bool,
+    pub autocomplete: u8,
+    pub return_key: u8,
     pub state: IslandState,
 }
 
@@ -1655,6 +1658,9 @@ impl HeldIsland {
             placeholder: island.placeholder,
             kind: island.kind,
             control_kind: island.control_kind,
+            autofocus: island.autofocus,
+            autocomplete: island.autocomplete,
+            return_key: island.return_key,
             state: located.state,
         })
     }
@@ -1690,6 +1696,9 @@ pub struct HeldDrawnField {
     pub field: SceneTarget,
     pub placeholder: Option<SceneTarget>,
     pub kind: u8,
+    pub autofocus: bool,
+    pub autocomplete: u8,
+    pub return_key: u8,
 }
 
 impl HeldDrawnField {
@@ -1711,6 +1720,9 @@ impl HeldDrawnField {
             field: drawn.field,
             placeholder: drawn.placeholder,
             kind: drawn.kind,
+            autofocus: drawn.autofocus,
+            autocomplete: drawn.autocomplete,
+            return_key: drawn.return_key,
         })
     }
 

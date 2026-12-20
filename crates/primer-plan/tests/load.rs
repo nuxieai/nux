@@ -3468,8 +3468,8 @@ mod islands {
         assert_eq!(
             t.islands,
             [
-                IslandRow { component: page, object: name, control_kind: 0, appearance: 0, input_kind: 0, maxlength: 5 },
-                IslandRow { component: page, object: secret, control_kind: 0, appearance: 0, input_kind: 2, maxlength: 16383 },
+                IslandRow { component: page, object: name, control_kind: 0, appearance: 0, input_kind: 0, maxlength: 5, autofocus: false, autocomplete: 0, return_key: 0 },
+                IslandRow { component: page, object: secret, control_kind: 0, appearance: 0, input_kind: 2, maxlength: 16383, autofocus: false, autocomplete: 0, return_key: 0 },
             ]
         );
         let plan = Plan::load(t, &Provides::nothing()).unwrap();

@@ -83,6 +83,24 @@ pub(crate) const WORDS: &[Word] = &[
         FIELD,
     ),
     word(
+        AUTOFOCUS,
+        Place::Attribute,
+        "On an `input`, `true` focuses the field automatically when its view presents.",
+        FIELD,
+    ),
+    word(
+        AUTOCOMPLETE,
+        Place::Attribute,
+        "On an `input`, the autofill hint (`\"off\"`, `\"one-time-code\"`, `\"tel\"`, `\"email\"`, `\"name\"`, `\"username\"`, `\"postal-code\"`, etc.).",
+        FIELD,
+    ),
+    word(
+        RETURN_KEY,
+        Place::Attribute,
+        "On an `input`, the keyboard action key (`\"default\"`, `\"done\"`, `\"next\"`, `\"go\"`, `\"search\"`, `\"send\"` or `\"continue\"`).",
+        FIELD,
+    ),
+    word(
         PRESENTATION,
         Place::Attribute,
         "How a stack row shows: `\"push\"`, `\"sheet\"`, `\"cover\"`, `\"fade\"`, `\"none\"` or `\"custom\"`. Unwritten is a push; the first arrives as a cover.",

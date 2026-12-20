@@ -83,6 +83,10 @@ pub const ENV_HEIGHT: &str = "height";
 pub const ENV_LOCALE: &str = "locale";
 /// `env(platform)`: the client platform (`"ios"`, `"android"`, `"web"`).
 pub const ENV_PLATFORM: &str = "platform";
+/// `env(keyboard-inset-height)`: the height of the visible soft keyboard from the screen's bottom edge, in points.
+pub const ENV_KEYBOARD_INSET_HEIGHT: &str = "keyboard-inset-height";
+/// `env(bottom-inset)`: `max(safe-area-inset-bottom, keyboard-inset-height)`, in points.
+pub const ENV_BOTTOM_INSET: &str = "bottom-inset";
 
 /// The words `color-scheme` takes.
 pub(crate) const LIGHT: &str = "light";

@@ -152,7 +152,7 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables, format_version: u16) -> Res
     w.list("stack_props", stack_props, MOST_ROWS, flow::write_stack_prop)?;
     w.list("swipe_controls", swipe_controls, MOST_ROWS, flow::write_swipe_control)?;
     w.list("swipe_sides", swipe_sides, MOST_ROWS, flow::write_swipe_side)?;
-    w.list("islands", islands, MOST_ROWS, flow::write_island)?;
+    w.list("islands", islands, MOST_ROWS, |w, row| flow::write_island(w, row, format_version))?;
     w.list("handlers", handlers, MOST_ROWS, flow::write_handler)?;
     w.list("arguments", arguments, MOST_ROWS, flow::write_argument)?;
     w.list("entries", entries, MOST_ROWS, flow::write_entry)?;
@@ -236,7 +236,7 @@ pub(super) fn read_plan(r: &mut R<'_>) -> Result<Tables, BytesError> {
     let stack_props = r.list("stack_props", MOST_ROWS, ROW_BYTES, flow::read_stack_prop)?;
     let swipe_controls = r.list("swipe_controls", MOST_ROWS, ROW_BYTES, flow::read_swipe_control)?;
     let swipe_sides = r.list("swipe_sides", MOST_ROWS, ROW_BYTES, flow::read_swipe_side)?;
-    let islands = r.list("islands", MOST_ROWS, ROW_BYTES, flow::read_island)?;
+    let islands = r.list("islands", MOST_ROWS, ROW_BYTES, |r| flow::read_island(r, format_version))?;
     let handlers = r.list("handlers", MOST_ROWS, ROW_BYTES, flow::read_handler)?;
     let arguments = r.list("arguments", MOST_ROWS, ROW_BYTES, flow::read_argument)?;
     let entries = r.list("entries", MOST_ROWS, ROW_BYTES, flow::read_entry)?;

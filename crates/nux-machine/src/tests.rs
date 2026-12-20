@@ -940,11 +940,46 @@ fn placing_the_platforms_controls_changes_one_field() {
     let placed = Environment { platform_controls: true, ..Environment::default() };
     let changed = placed.changed(&Environment::default());
     let at = EnvField::ALL.iter().position(|field| *field == EnvField::PlatformControls).unwrap();
-    assert_eq!(at, EnvField::ALL.len() - 3);
+    assert_eq!(at, EnvField::ALL.len() - 5);
     for (index, changed) in changed.iter().enumerate() {
         assert_eq!(*changed, index == at, "field {index}");
     }
     assert!(Shown::default().changed(&Shown::default()).iter().all(|changed| !changed));
+}
+
+#[test]
+fn keyboard_inset_updates_keyboard_and_bottom_inset_fields() {
+    use crate::view::{Environment, Place as Shown};
+    use primer_plan::Number;
+    let env = Environment::default();
+    let resting = Shown {
+        inset_bottom: Number::new(34.0).unwrap(),
+        keyboard_inset_height: Number::ZERO,
+        ..Shown::default()
+    };
+    assert_eq!(env.read(&resting, EnvField::KeyboardInsetHeight), Value::Number(Number::ZERO));
+    assert_eq!(env.read(&resting, EnvField::BottomInset), Value::Number(Number::new(34.0).unwrap()));
+
+    // Keyboard smaller than safe-area keeps bottom-inset at safe-area-inset-bottom.
+    let partial = Shown {
+        keyboard_inset_height: Number::new(20.0).unwrap(),
+        ..resting
+    };
+    assert_eq!(env.read(&partial, EnvField::KeyboardInsetHeight), Value::Number(Number::new(20.0).unwrap()));
+    assert_eq!(env.read(&partial, EnvField::BottomInset), Value::Number(Number::new(34.0).unwrap()));
+
+    // Keyboard taller than safe-area overrides bottom-inset without double-counting.
+    let raised = Shown {
+        keyboard_inset_height: Number::new(336.0).unwrap(),
+        ..resting
+    };
+    assert_eq!(env.read(&raised, EnvField::KeyboardInsetHeight), Value::Number(Number::new(336.0).unwrap()));
+    assert_eq!(env.read(&raised, EnvField::BottomInset), Value::Number(Number::new(336.0).unwrap()));
+
+    let diff = raised.changed(&resting);
+    assert!(diff[EnvField::KeyboardInsetHeight.index()]);
+    assert!(diff[EnvField::BottomInset.index()]);
+    assert!(!diff[EnvField::InsetBottom.index()]);
 }
 
 /// A place that differs only in whether its presented instance is the top

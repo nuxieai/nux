@@ -182,7 +182,10 @@ fn holds_same(one: &Calc, other: &Calc) -> bool {
     match (one, other) {
         (Calc::Points(one), Calc::Points(other)) => one == other,
         (Calc::Inset(one), Calc::Inset(other)) => one == other,
-        (Calc::Width, Calc::Width) | (Calc::Height, Calc::Height) => true,
+        (Calc::Width, Calc::Width)
+        | (Calc::Height, Calc::Height)
+        | (Calc::KeyboardInsetHeight, Calc::KeyboardInsetHeight)
+        | (Calc::BottomInset, Calc::BottomInset) => true,
         (Calc::Rem(one), Calc::Rem(other)) => one == other,
         (Calc::StyleSize(one), Calc::StyleSize(other)) | (Calc::StyleWeight(one), Calc::StyleWeight(other)) => one == other,
         (Calc::Add(left, right), Calc::Add(other_left, other_right)) | (Calc::Subtract(left, right), Calc::Subtract(other_left, other_right)) => {
@@ -221,6 +224,10 @@ pub enum Calc {
     Width,
     /// The presented surface's height, in points (`env(height)`).
     Height,
+    /// The live height of the visible soft keyboard from the screen's bottom edge (`env(keyboard-inset-height)`).
+    KeyboardInsetHeight,
+    /// `max(safe-area-inset-bottom, keyboard-inset-height)` (`env(bottom-inset)`).
+    BottomInset,
     /// A number of the person's text size, as the client says it: `1rem`
     /// is their body text size.
     Rem(f64),
@@ -245,7 +252,14 @@ impl Calc {
     pub fn folded(&self) -> Option<f64> {
         Some(match self {
             Calc::Points(points) => *points,
-            Calc::Inset(_) | Calc::Width | Calc::Height | Calc::Rem(_) | Calc::StyleSize(_) | Calc::StyleWeight(_) => return None,
+            Calc::Inset(_)
+            | Calc::Width
+            | Calc::Height
+            | Calc::KeyboardInsetHeight
+            | Calc::BottomInset
+            | Calc::Rem(_)
+            | Calc::StyleSize(_)
+            | Calc::StyleWeight(_) => return None,
             Calc::Add(left, right) => left.folded()? + right.folded()?,
             Calc::Subtract(left, right) => left.folded()? - right.folded()?,
             Calc::Multiply(length, number) => length.folded()? * *number,

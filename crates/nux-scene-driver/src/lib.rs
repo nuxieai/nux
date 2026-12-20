@@ -4687,6 +4687,9 @@ pub struct Island {
     pub placeholder: Option<SceneTarget>,
     pub kind: u8,
     pub control_kind: u8,
+    pub autofocus: bool,
+    pub autocomplete: u8,
+    pub return_key: u8,
 }
 
 /// One `input` with `appearance="custom"` drawn by the engine (excluded from
@@ -4698,6 +4701,9 @@ pub struct DrawnField {
     pub field: SceneTarget,
     pub placeholder: Option<SceneTarget>,
     pub kind: u8,
+    pub autofocus: bool,
+    pub autocomplete: u8,
+    pub return_key: u8,
 }
 
 /// One live `option` of a `select` control.
@@ -5431,6 +5437,9 @@ fn collect_platform_control_islands(
                     placeholder: None,
                     kind: 0,
                     control_kind: row.control_kind,
+                    autofocus: false,
+                    autocomplete: 0,
+                    return_key: 0,
                 },
                 component,
                 machine_path: machine_path.to_vec(),
@@ -5914,6 +5923,9 @@ impl Fields {
                     placeholder: live.ids.placeholder.map(SceneTarget::Created),
                     kind: row.input_kind,
                     control_kind: row.control_kind,
+                    autofocus: row.autofocus,
+                    autocomplete: row.autocomplete,
+                    return_key: row.return_key,
                 },
                 component: live.component,
                 machine_path: field.at.clone(),
@@ -5962,6 +5974,9 @@ impl Fields {
                 field: SceneTarget::Created(live.ids.field),
                 placeholder: live.ids.placeholder.map(SceneTarget::Created),
                 kind: row.input_kind,
+                autofocus: row.autofocus,
+                autocomplete: row.autocomplete,
+                return_key: row.return_key,
             });
         }
         Ok(fields)

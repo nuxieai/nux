@@ -576,11 +576,21 @@ fn write_dump(out: &mut impl Write, t: &Tables) -> fmt::Result {
         writeln!(out, "stack_prop {i} route=w{} fill={fill}", r.route.0)?;
     }
     for (i, island) in t.islands.iter().enumerate() {
-        writeln!(
+        write!(
             out,
             "island {i} component=c{} object=o{} control_kind={} appearance={} input_kind={} maxlength={}",
             island.component.0, island.object.0, island.control_kind, island.appearance, island.input_kind, island.maxlength
         )?;
+        if island.autofocus {
+            write!(out, " autofocus=true")?;
+        }
+        if island.autocomplete != 0 {
+            write!(out, " autocomplete={}", island.autocomplete)?;
+        }
+        if island.return_key != 0 {
+            write!(out, " return_key={}", island.return_key)?;
+        }
+        writeln!(out)?;
     }
     for (i, c) in t.swipe_controls.iter().enumerate() {
         let disabled = match c.disabled {

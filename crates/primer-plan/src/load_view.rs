@@ -285,9 +285,16 @@ const ISLAND_APPEARANCES: u8 = 2;
 /// The input kinds an `input` island's `input_kind` numbers.
 const ISLAND_INPUT_KINDS: u8 = 7;
 
+/// The autocomplete hints an `input` island's `autocomplete` numbers.
+const ISLAND_INPUT_AUTOCOMPLETES: u8 = 11;
+
+/// The return-key hints an `input` island's `return_key` numbers.
+const ISLAND_INPUT_RETURN_KEYS: u8 = 7;
+
 /// Each island names a component, an object of it, a valid control kind and
-/// appearance, and for `input` one of the seven input kinds and a `maxlength`
-/// of at least one (0 and 0 for other controls); no two name the same object
+/// appearance, and for `input` one of the seven input kinds, a `maxlength`
+/// of at least one, valid `autocomplete` and `return_key` hints, and optional
+/// `autofocus` (0/false for other controls); no two name the same object
 /// of one component. Charged one unit per row, and the rows again for the pairs.
 fn check_islands(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
     for (row, island) in t.islands.iter().enumerate() {
@@ -311,12 +318,27 @@ fn check_islands(t: &Tables, meter: &mut Meter) -> Result<(), Malformed> {
             if island.maxlength == 0 {
                 return Err(malformed(Table::Islands, row, "maxlength", Problem::OutOfRange));
             }
+            if island.autocomplete >= ISLAND_INPUT_AUTOCOMPLETES {
+                return Err(malformed(Table::Islands, row, "autocomplete", Problem::OutOfRange));
+            }
+            if island.return_key >= ISLAND_INPUT_RETURN_KEYS {
+                return Err(malformed(Table::Islands, row, "return_key", Problem::OutOfRange));
+            }
         } else {
             if island.input_kind != 0 {
                 return Err(malformed(Table::Islands, row, "input_kind", Problem::OutOfRange));
             }
             if island.maxlength != 0 {
                 return Err(malformed(Table::Islands, row, "maxlength", Problem::OutOfRange));
+            }
+            if island.autofocus {
+                return Err(malformed(Table::Islands, row, "autofocus", Problem::OutOfRange));
+            }
+            if island.autocomplete != 0 {
+                return Err(malformed(Table::Islands, row, "autocomplete", Problem::OutOfRange));
+            }
+            if island.return_key != 0 {
+                return Err(malformed(Table::Islands, row, "return_key", Problem::OutOfRange));
             }
         }
     }

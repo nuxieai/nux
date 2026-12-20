@@ -2016,6 +2016,7 @@ impl<'a> Checker<'a> {
         let mut video_durationchange: Option<Press> = None;
         // Control attributes (`input`, `button`, `toggle`, `slider`, `select`, `option`).
         let (mut value_at, mut change, mut submit, mut placeholder, mut maxlength, mut kind) = (None, None, None, None, None, None);
+        let (mut autofocus, mut autocomplete, mut return_key) = (false, None, None);
         let (mut appearance_val, mut min_at, mut max_at, mut step_at) = (None, None, None, None);
         // Read once what the element is to a screen reader is known.
         let (mut disabled_at, mut role_at, mut checked_at) = (None, None, None);
@@ -2178,6 +2179,14 @@ impl<'a> Checker<'a> {
                 maxlength = self.maxlength(file, &attribute.value);
             } else if name == words::TYPE && input {
                 kind = self.input_kind(component, file, &attribute.value);
+            } else if name == words::AUTOFOCUS && input {
+                if let Some(flag) = self.input_autofocus(file, &attribute.value) {
+                    autofocus = flag;
+                }
+            } else if name == words::AUTOCOMPLETE && input {
+                autocomplete = self.input_autocomplete(component, file, &attribute.value);
+            } else if name == words::RETURN_KEY && input {
+                return_key = self.input_return_key(component, file, &attribute.value);
             } else if name == words::APPEARANCE && takes_appearance {
                 appearance_val = self.appearance(file, &attribute.value);
             } else if name == words::APPEARANCE {
@@ -2825,6 +2834,9 @@ impl<'a> Checker<'a> {
                     placeholder: placeholder.take(),
                     maxlength: maxlength.unwrap_or(words::MAXLENGTH_MOST),
                     kind: kind.unwrap_or_default(),
+                    autofocus,
+                    autocomplete: autocomplete.unwrap_or_default(),
+                    return_key: return_key.unwrap_or_default(),
                     appearance: resolved_appearance.unwrap_or(Appearance::Platform),
                 })
         } else {
@@ -7255,6 +7267,62 @@ impl<'a> Checker<'a> {
                     words::TYPE_WORDS.listed("or")
                 );
                 self.refuse(file, value.span, ids::INPUT_TYPE, message, ids::INPUT_TYPE.remedy());
+                None
+            }
+        }
+    }
+
+    /// `autofocus=true` or `autofocus=false` on an `input`: literal boolean only (`input.autofocus`).
+    fn input_autofocus(&mut self, file: usize, value: &'a syn::Expr) -> Option<bool> {
+        match &value.kind {
+            syn::ExprKind::Boolean(flag) => Some(*flag),
+            _ => {
+                let message = format!(
+                    "`{}` on an `{}` is fixed when the plan is made: write `{}` or `{}`",
+                    words::AUTOFOCUS,
+                    words::INPUT,
+                    words::TRUE,
+                    words::FALSE
+                );
+                self.refuse(file, value.span, ids::INPUT_AUTOFOCUS, message, ids::INPUT_AUTOFOCUS.remedy());
+                None
+            }
+        }
+    }
+
+    /// `autocomplete="one-time-code"` on an `input`: one of [`primer_plan::field::InputAutocomplete::ALL`].
+    fn input_autocomplete(&mut self, component: usize, file: usize, value: &'a syn::Expr) -> Option<primer_plan::field::InputAutocomplete> {
+        let mut cx = self.cx(Site::Component(component));
+        match self.attribute_word(file, Some(&mut cx), words::AUTOCOMPLETE_WORDS, value) {
+            Ok(word) => primer_plan::field::InputAutocomplete::from_word(word),
+            Err(NoWord::Refused) => None,
+            Err(NoWord::WorkedOut) => {
+                let message = format!(
+                    "`{}` on an `{}` is fixed when the plan is made: it takes {}, written out in quotes",
+                    words::AUTOCOMPLETE,
+                    words::INPUT,
+                    words::AUTOCOMPLETE_WORDS.listed("or")
+                );
+                self.refuse(file, value.span, ids::INPUT_AUTOCOMPLETE, message, ids::INPUT_AUTOCOMPLETE.remedy());
+                None
+            }
+        }
+    }
+
+    /// `return-key="done"` on an `input`: one of [`primer_plan::field::InputReturnKey::ALL`].
+    fn input_return_key(&mut self, component: usize, file: usize, value: &'a syn::Expr) -> Option<primer_plan::field::InputReturnKey> {
+        let mut cx = self.cx(Site::Component(component));
+        match self.attribute_word(file, Some(&mut cx), words::RETURN_KEY_WORDS, value) {
+            Ok(word) => primer_plan::field::InputReturnKey::from_word(word),
+            Err(NoWord::Refused) => None,
+            Err(NoWord::WorkedOut) => {
+                let message = format!(
+                    "`{}` on an `{}` is fixed when the plan is made: it takes {}, written out in quotes",
+                    words::RETURN_KEY,
+                    words::INPUT,
+                    words::RETURN_KEY_WORDS.listed("or")
+                );
+                self.refuse(file, value.span, ids::INPUT_RETURN_KEY, message, ids::INPUT_RETURN_KEY.remedy());
                 None
             }
         }

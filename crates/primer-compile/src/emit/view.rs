@@ -2442,13 +2442,15 @@ impl<'p> Emit<'p> {
             let object = self.b.object(id, name);
             self.view_objects.insert((id, element.span), object);
             if let Some(input) = &element.input {
-                self.b.island_control(
+                self.b.island_input(
                     id,
                     object,
-                    primer_plan::IslandRow::CONTROL_INPUT,
                     input.appearance.number(),
                     input.kind.number(),
                     input.maxlength,
+                    input.autofocus,
+                    input.autocomplete.number(),
+                    input.return_key.number(),
                 );
             } else if element.tag.text == words::BUTTON && element.is_platform_island() {
                 self.b.island_control(
@@ -3471,6 +3473,8 @@ impl<'p> Emit<'p> {
             })),
             Calc::Width => code.i(Instr::Env(EnvField::Width)),
             Calc::Height => code.i(Instr::Env(EnvField::Height)),
+            Calc::KeyboardInsetHeight => code.i(Instr::Env(EnvField::KeyboardInsetHeight)),
+            Calc::BottomInset => code.i(Instr::Env(EnvField::BottomInset)),
             // A number of the person's text size: the size times it.
             Calc::Rem(rems) => {
                 code.i(Instr::Env(EnvField::TextSize));

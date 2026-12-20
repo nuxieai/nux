@@ -9,8 +9,8 @@ pub(crate) const ORDER: u32 = 210;
 pub const ENV_NAME: Kind = Kind {
     id: "env.name",
     unit: Unit::Place,
-    rule: "`env()` reads one of the four insets of the safe area, the room an edge of the screen keeps clear of the status bar, the home indicator and the sides: `safe-area-inset-top`, `safe-area-inset-right`, `safe-area-inset-bottom` or `safe-area-inset-left`, named inside the parentheses with no quotes of its own.",
-    fix: "`env()` takes `safe-area-inset-top`, `safe-area-inset-right`, `safe-area-inset-bottom` or `safe-area-inset-left`.",
+    rule: "`env()` reads one of the safe-area or keyboard insets (`safe-area-inset-top`, `safe-area-inset-right`, `safe-area-inset-bottom`, `safe-area-inset-left`, `keyboard-inset-height`, `bottom-inset`) or surface dimensions (`width`, `height`), named inside the parentheses with no quotes of its own.",
+    fix: "`env()` takes `safe-area-inset-top`, `safe-area-inset-right`, `safe-area-inset-bottom`, `safe-area-inset-left`, `keyboard-inset-height`, `bottom-inset`, `width`, or `height`.",
     wrong: wrong(main!("\
 routes nav
   home \"/\"

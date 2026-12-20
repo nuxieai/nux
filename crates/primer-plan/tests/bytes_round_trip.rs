@@ -473,8 +473,28 @@ fn every_case() -> Tables {
         .collect();
     t.swipe_sides = vec![SwipeSideRow { control: primer_plan::SwipeControlId(0), region: RegionId(0), arm: 1 }];
     t.islands = vec![
-        IslandRow { component: ComponentId(0), object: ObjectId(2), control_kind: IslandRow::CONTROL_INPUT, appearance: IslandRow::APPEARANCE_PLATFORM, input_kind: 6, maxlength: 16383 },
-        IslandRow { component: ComponentId(0), object: ObjectId(3), control_kind: IslandRow::CONTROL_TOGGLE, appearance: IslandRow::APPEARANCE_CUSTOM, input_kind: 0, maxlength: 0 },
+        IslandRow {
+            component: ComponentId(0),
+            object: ObjectId(2),
+            control_kind: IslandRow::CONTROL_INPUT,
+            appearance: IslandRow::APPEARANCE_PLATFORM,
+            input_kind: 6,
+            maxlength: 16383,
+            autofocus: true,
+            autocomplete: 1,
+            return_key: 1,
+        },
+        IslandRow {
+            component: ComponentId(0),
+            object: ObjectId(3),
+            control_kind: IslandRow::CONTROL_TOGGLE,
+            appearance: IslandRow::APPEARANCE_CUSTOM,
+            input_kind: 0,
+            maxlength: 0,
+            autofocus: false,
+            autocomplete: 0,
+            return_key: 0,
+        },
     ];
     t.handlers = vec![HandlerRow {
         component: ComponentId(0),
@@ -1190,10 +1210,23 @@ fn stage_a_dual_read_and_fail_closed_v33_encoding() {
     // 6. Out-of-window versions fail with UnknownVersion.
     assert_eq!(
         encode_for_version(&smallest(), 32),
-        Err(BytesError::UnknownVersion { found: 32, known: 34 })
+        Err(BytesError::UnknownVersion { found: 32, known: PLAN_FORMAT_VERSION })
     );
     assert_eq!(
-        encode_for_version(&smallest(), 35),
-        Err(BytesError::UnknownVersion { found: 35, known: 34 })
+        encode_for_version(&smallest(), PLAN_FORMAT_VERSION + 1),
+        Err(BytesError::UnknownVersion { found: PLAN_FORMAT_VERSION + 1, known: PLAN_FORMAT_VERSION })
     );
+
+    // 7. v35 input metadata and keyboard env fields fail closed on v34, round-trip on v35.
+    let mut b_v35 = Builder::new("app", "v35_input", 1);
+    let c = b_v35.component("C");
+    let obj = b_v35.object(c, "code");
+    b_v35.island_input(c, obj, IslandRow::APPEARANCE_PLATFORM, 4, 6, true, 1, 1);
+    let t_v35 = b_v35.finish();
+    assert!(t_v35.uses_v35_input_or_keyboard_env());
+    assert_eq!(
+        encode_for_version(&t_v35, 34),
+        Err(BytesError::RequiresNewerVersion { required: 35, target: 34 })
+    );
+    assert_eq!(decode_plan(&encode_plan(&t_v35).unwrap()), Ok(t_v35));
 }

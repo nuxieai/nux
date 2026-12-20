@@ -620,6 +620,12 @@ pub struct InputDecl {
     /// `type="email"`: the keyboard it asks for, [`primer_plan::field::InputKind::Text`]
     /// when none is written.
     pub kind: primer_plan::field::InputKind,
+    /// `autofocus=true`: focuses the field automatically when presented.
+    pub autofocus: bool,
+    /// `autocomplete="one-time-code"`: autofill / suggestion hint for the keyboard.
+    pub autocomplete: primer_plan::field::InputAutocomplete,
+    /// `return-key="done"`: keyboard action key label / glyph.
+    pub return_key: primer_plan::field::InputReturnKey,
     /// `appearance="platform"` (default) or `appearance="custom"`.
     pub appearance: primer_plan::field::Appearance,
 }

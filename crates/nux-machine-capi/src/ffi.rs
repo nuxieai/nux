@@ -567,6 +567,19 @@ pub struct NuxMachineEnvironment {
     pub supports_haptics: bool,
 }
 
+/// Base `NuxMachinePlace` layout (before `keyboard_inset_height`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct NuxMachinePlaceBase {
+    pub struct_size: u32,
+    pub inset_top: f64,
+    pub inset_right: f64,
+    pub inset_bottom: f64,
+    pub inset_left: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 /// Where one presented instance is shown: the machine's fields, behind the
 /// size the caller says it has.
 #[repr(C)]
@@ -579,6 +592,7 @@ pub struct NuxMachinePlace {
     pub inset_left: f64,
     pub width: f64,
     pub height: f64,
+    pub keyboard_inset_height: f64,
 }
 
 /// A caller-sized struct that starts with its size: read when the size it
@@ -672,16 +686,33 @@ impl NuxMachinePlace {
     /// # Safety
     /// A non-NULL `given` must be readable for the size it says it has.
     unsafe fn read(given: *const NuxMachinePlace) -> Result<nux_machine::Place, u32> {
-        // SAFETY: the caller's promise, passed on.
-        let given = unsafe { read_sized(given, NUX_MACHINE_PLACE_DOES_NOT_FIT) }?;
+        if given.is_null() {
+            return Err(NUX_MACHINE_NULL_ARGUMENT);
+        }
+        // SAFETY: such a struct starts with its size, readable.
+        let size = usize::try_from(unsafe { given.cast::<u32>().read() }).unwrap_or(0);
+        let base_size = size_of::<NuxMachinePlaceBase>();
+        let full_size = size_of::<NuxMachinePlace>();
+        if size < base_size || (size > base_size && size < full_size) {
+            return Err(NUX_MACHINE_PLACE_DOES_NOT_FIT);
+        }
+        // SAFETY: `size >= base_size`, readable.
+        let base = unsafe { given.cast::<NuxMachinePlaceBase>().read() };
+        let keyboard_inset_height = if size >= full_size {
+            // SAFETY: `size >= full_size`, readable.
+            unsafe { given.read() }.keyboard_inset_height
+        } else {
+            0.0
+        };
         let number = |value: f64| Number::new(value).ok_or(NUX_MACHINE_PLACE_DOES_NOT_FIT);
         Ok(nux_machine::Place {
-            inset_top: number(given.inset_top)?,
-            inset_right: number(given.inset_right)?,
-            inset_bottom: number(given.inset_bottom)?,
-            inset_left: number(given.inset_left)?,
-            width: number(given.width)?,
-            height: number(given.height)?,
+            inset_top: number(base.inset_top)?,
+            inset_right: number(base.inset_right)?,
+            inset_bottom: number(base.inset_bottom)?,
+            inset_left: number(base.inset_left)?,
+            keyboard_inset_height: number(keyboard_inset_height)?,
+            width: number(base.width)?,
+            height: number(base.height)?,
             on_top: true,
         })
     }

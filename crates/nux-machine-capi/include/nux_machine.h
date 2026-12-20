@@ -643,6 +643,7 @@ typedef struct NuxMachinePlace {
   double inset_left;
   double width;
   double height;
+  double keyboard_inset_height;
 } NuxMachinePlace;
 
 // Statuses.

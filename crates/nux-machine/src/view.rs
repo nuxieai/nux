@@ -303,6 +303,14 @@ impl Environment {
             EnvField::PlatformControls => Value::Bool(self.platform_controls && place.on_top),
             EnvField::Locale => Value::Text(self.locale.clone()),
             EnvField::Platform => Value::Text(self.platform.clone()),
+            EnvField::KeyboardInsetHeight => Value::Number(place.keyboard_inset_height),
+            EnvField::BottomInset => Value::Number(
+                if place.keyboard_inset_height.get() > place.inset_bottom.get() {
+                    place.keyboard_inset_height
+                } else {
+                    place.inset_bottom
+                },
+            ),
         }
     }
 
@@ -326,6 +334,8 @@ pub struct Place {
     pub inset_right: Number,
     pub inset_bottom: Number,
     pub inset_left: Number,
+    /// Height of the visible soft keyboard from the screen's bottom edge, in points (`0` when dismissed).
+    pub keyboard_inset_height: Number,
     pub width: Number,
     pub height: Number,
     /// Whether this presented instance is the top of its native page, the
@@ -344,6 +354,7 @@ impl Default for Place {
             inset_right: Number::ZERO,
             inset_bottom: Number::ZERO,
             inset_left: Number::ZERO,
+            keyboard_inset_height: Number::ZERO,
             width: Number::ZERO,
             height: Number::ZERO,
             on_top: true,

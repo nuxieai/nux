@@ -1827,7 +1827,46 @@ impl Builder {
         input_kind: u8,
         maxlength: u32,
     ) -> &mut Builder {
-        self.t.islands.push(IslandRow { component, object, control_kind, appearance, input_kind, maxlength });
+        self.t.islands.push(IslandRow {
+            component,
+            object,
+            control_kind,
+            appearance,
+            input_kind,
+            maxlength,
+            autofocus: false,
+            autocomplete: 0,
+            return_key: 0,
+        });
+        self
+    }
+
+    /// An `input` control row of `component` on `object` with full keyboard
+    /// metadata (`appearance`, `input_kind`, `maxlength`, `autofocus`,
+    /// `autocomplete`, `return_key`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn island_input(
+        &mut self,
+        component: ComponentId,
+        object: ObjectId,
+        appearance: u8,
+        input_kind: u8,
+        maxlength: u32,
+        autofocus: bool,
+        autocomplete: u8,
+        return_key: u8,
+    ) -> &mut Builder {
+        self.t.islands.push(IslandRow {
+            component,
+            object,
+            control_kind: IslandRow::CONTROL_INPUT,
+            appearance,
+            input_kind,
+            maxlength,
+            autofocus,
+            autocomplete,
+            return_key,
+        });
         self
     }
 
