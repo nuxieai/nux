@@ -2204,17 +2204,7 @@ impl<'a> Checker<'a> {
         };
         let block = self.keyframes.get(index).and_then(|info| info.checked.as_ref())?;
         let length = block.length();
-        let (block_name, timed, has_haptics) = (block.name.text.clone(), block.timed, block.has_haptics());
-        if has_haptics && (exit || followed || follow.is_some()) {
-            let message = format!(
-                "`{block_name}` contains a `{}` track, which is not supported on `{}=` or scroll/drag/presentation `{}=`",
-                words::HAPTIC,
-                words::EXIT_ANIMATION,
-                words::ANIMATION_TIMELINE
-            );
-            self.refuse(file, value.span, ids::HAPTIC_UNSUPPORTED_MODE, message, ids::HAPTIC_UNSUPPORTED_MODE.remedy());
-            return None;
-        }
+        let (block_name, timed) = (block.name.text.clone(), block.timed);
         if refused {
             return None;
         }

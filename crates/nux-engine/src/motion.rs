@@ -653,6 +653,12 @@ enum SmInputValue {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct ActiveHapticOwner {
+    owner_id: u64,
+    owner_node: NodeIdx,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct TrailingHapticOwner {
     owner_id: u64,
     owner_node: NodeIdx,
@@ -672,8 +678,7 @@ struct SmLayerRuntime {
     mix_interp_type: u8,
     mix_interp_id: u32,
     owes_pose: bool,
-    haptic_owner_id: u64,
-    haptic_owner_node: Option<NodeIdx>,
+    haptic_owners: Vec<ActiveHapticOwner>,
 }
 
 enum PlayingKind {
@@ -684,13 +689,14 @@ enum PlayingKind {
         started: bool,
         finished: bool,
         exit_element: Option<NodeIdx>,
-        haptic_owner_id: u64,
-        haptic_owner_node: Option<NodeIdx>,
+        haptic_owners: Vec<ActiveHapticOwner>,
     },
     Follow {
         def_idx: usize,
         source: Option<NodeIdx>,
         needs_reset: bool,
+        last_time: Option<f32>,
+        haptic_owners: Vec<ActiveHapticOwner>,
     },
     StateMachine {
         def_idx: usize,
@@ -3082,8 +3088,7 @@ impl MotionTable {
                     started: false,
                     finished: false,
                     exit_element,
-                    haptic_owner_id: 0,
-                    haptic_owner_node: None,
+                    haptic_owners: Vec::new(),
                 }
             }
             DefHandle::StateMachine(def_idx) => {
@@ -3121,8 +3126,7 @@ impl MotionTable {
                             mix_interp_type: 1,
                             mix_interp_id: u32::MAX,
                             owes_pose: false,
-                            haptic_owner_id: 0,
-                            haptic_owner_node: None,
+                            haptic_owners: Vec::new(),
                         }
                     })
                     .collect();
@@ -3180,13 +3184,20 @@ impl MotionTable {
                 def_idx,
                 source,
                 needs_reset: source.is_none(),
+                last_time: None,
+                haptic_owners: Vec::new(),
             },
         });
         self.motion_map.insert(motion_id, slot);
         true
     }
 
-    pub fn bind_source(&mut self, motion_id: CommandId, source: Option<NodeIdx>) -> bool {
+    pub fn bind_source(
+        &mut self,
+        motion_id: CommandId,
+        source: Option<NodeIdx>,
+        haptics: &mut HapticQueue,
+    ) -> bool {
         let Some(&slot) = self.motion_map.get(&motion_id) else {
             return false;
         };
@@ -3195,9 +3206,20 @@ impl MotionTable {
             && let PlayingKind::Follow {
                 source: s,
                 needs_reset,
+                last_time,
+                haptic_owners,
                 ..
             } = &mut m.kind
         {
+            if *s != source {
+                for entry in haptic_owners.drain(..) {
+                    haptics.stop_owner(entry.owner_id);
+                }
+                for entry in m.trailing_haptic_owners.drain(..) {
+                    haptics.stop_owner(entry.owner_id);
+                }
+                *last_time = None;
+            }
             *s = source;
             if source.is_none() {
                 *needs_reset = true;
@@ -3209,7 +3231,11 @@ impl MotionTable {
 
     /// Unbind any `Follow` motion whose source node was dropped from `tree` and
     /// schedule a one-shot reset back to progress `0.0`.
-    pub fn unbind_dead_follow_sources(&mut self, tree: &crate::tree::TreeTable) {
+    pub fn unbind_dead_follow_sources(
+        &mut self,
+        tree: &crate::tree::TreeTable,
+        haptics: &mut HapticQueue,
+    ) {
         for m in &mut self.playing {
             if !m.alive {
                 continue;
@@ -3217,6 +3243,8 @@ impl MotionTable {
             if let PlayingKind::Follow {
                 source,
                 needs_reset,
+                last_time,
+                haptic_owners,
                 ..
             } = &mut m.kind
                 && let Some(src) = *source
@@ -3224,6 +3252,13 @@ impl MotionTable {
             {
                 *source = None;
                 *needs_reset = true;
+                *last_time = None;
+                for entry in haptic_owners.drain(..) {
+                    haptics.stop_owner(entry.owner_id);
+                }
+                for entry in m.trailing_haptic_owners.drain(..) {
+                    haptics.stop_owner(entry.owner_id);
+                }
             }
         }
     }
@@ -3266,8 +3301,16 @@ impl MotionTable {
     /// Stop any active or unexpired trailing haptic owners bound to `node` when
     /// `node` is dropped from the scene tree, and clear `node` from motion
     /// `targets` so recycled `NodeIdx` slots cannot inherit a dropped binding.
+    ///
+    /// If `node` is the leaving root of an in-flight exit animation (`alive == true`),
+    /// stop all haptics owned by that exit motion and terminate it cleanly.
     pub fn stop_haptics_for_retired_node(&mut self, node: NodeIdx, haptics: &mut HapticQueue) {
-        for m in &mut self.playing {
+        let Self {
+            playing,
+            motion_map,
+            ..
+        } = self;
+        for m in playing {
             if !m.alive {
                 continue;
             }
@@ -3275,6 +3318,19 @@ impl MotionTable {
                 if *target_slot == Some(node) {
                     *target_slot = None;
                 }
+            }
+            let is_aborted_exit = matches!(
+                m.kind,
+                PlayingKind::Animation {
+                    exit_element: Some(exit_node),
+                    ..
+                } if exit_node == node
+            );
+            if is_aborted_exit {
+                stop_motion_haptics(m, haptics);
+                m.alive = false;
+                motion_map.remove(&m.motion_id);
+                continue;
             }
             m.trailing_haptic_owners.retain(|entry| {
                 if entry.owner_node == node {
@@ -3285,27 +3341,56 @@ impl MotionTable {
                 }
             });
             match &mut m.kind {
-                PlayingKind::Animation {
-                    haptic_owner_id,
-                    haptic_owner_node,
-                    ..
-                } => {
-                    if *haptic_owner_id != 0 && *haptic_owner_node == Some(node) {
-                        haptics.stop_owner(*haptic_owner_id);
-                        *haptic_owner_id = 0;
-                        *haptic_owner_node = None;
-                    }
+                PlayingKind::Animation { haptic_owners, .. } => {
+                    haptic_owners.retain(|entry| {
+                        if entry.owner_node == node {
+                            haptics.stop_owner(entry.owner_id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
                 PlayingKind::StateMachine { layers, .. } => {
                     for layer in layers {
-                        if layer.haptic_owner_id != 0 && layer.haptic_owner_node == Some(node) {
-                            haptics.stop_owner(layer.haptic_owner_id);
-                            layer.haptic_owner_id = 0;
-                            layer.haptic_owner_node = None;
-                        }
+                        layer.haptic_owners.retain(|entry| {
+                            if entry.owner_node == node {
+                                haptics.stop_owner(entry.owner_id);
+                                false
+                            } else {
+                                true
+                            }
+                        });
                     }
                 }
-                PlayingKind::Follow { .. } => {}
+                PlayingKind::Follow {
+                    source,
+                    needs_reset,
+                    last_time,
+                    haptic_owners,
+                    ..
+                } => {
+                    if *source == Some(node) {
+                        *source = None;
+                        *needs_reset = true;
+                        *last_time = None;
+                        for entry in haptic_owners.drain(..) {
+                            haptics.stop_owner(entry.owner_id);
+                        }
+                        for entry in m.trailing_haptic_owners.drain(..) {
+                            haptics.stop_owner(entry.owner_id);
+                        }
+                    } else {
+                        haptic_owners.retain(|entry| {
+                            if entry.owner_node == node {
+                                haptics.stop_owner(entry.owner_id);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                }
             }
         }
     }
@@ -3673,33 +3758,34 @@ impl MotionTable {
     /// any clocks, state machines, or timed transitions (used after synchronous
     /// keyboard avoidance updates scroll offsets or ranges at the end of a step).
     pub fn resample_scroll_follows<F>(
-        &self,
+        &mut self,
         mut sample_follow_source: F,
         out_writes: &mut Vec<PropertyWrite>,
     ) where
         F: FnMut(NodeIdx, u8) -> Option<(f32, f32)>,
     {
         out_writes.clear();
-        for inst in &self.playing {
+        for inst in &mut self.playing {
             if !inst.alive || inst.asleep {
                 continue;
             }
             let PlayingKind::Follow {
                 def_idx,
                 source: Some(src_node),
+                last_time,
                 ..
-            } = inst.kind
+            } = &mut inst.kind
             else {
                 continue;
             };
-            let Some(anim) = self.animations.get(def_idx) else {
+            let Some(anim) = self.animations.get(*def_idx) else {
                 continue;
             };
             let follow = anim.follow.unwrap_or_default();
             if follow.axis == FOLLOW_AXIS_PRESENTATION {
                 continue;
             }
-            let Some((position, travel)) = sample_follow_source(src_node, follow.axis) else {
+            let Some((position, travel)) = sample_follow_source(*src_node, follow.axis) else {
                 continue;
             };
             let sample = if follow.range_unit == 1 {
@@ -3716,6 +3802,7 @@ impl MotionTable {
                 0.0
             };
             let eval_time = anim.start_seconds() + progress * anim.duration_seconds();
+            *last_time = Some(eval_time);
             eval_animation_tracks(
                 anim,
                 &self.interpolators,
@@ -3766,33 +3853,29 @@ impl MotionTable {
                 }
             });
             match &mut m.kind {
-                PlayingKind::Animation {
-                    haptic_owner_id,
-                    haptic_owner_node,
-                    ..
-                } => {
-                    if *haptic_owner_id != 0
-                        && haptic_owner_node.is_none_or(|n| !is_haptic_owner_visible(tree, n))
-                    {
-                        haptics.stop_owner(*haptic_owner_id);
-                        *haptic_owner_id = 0;
-                        *haptic_owner_node = None;
-                    }
+                PlayingKind::Animation { haptic_owners, .. }
+                | PlayingKind::Follow { haptic_owners, .. } => {
+                    haptic_owners.retain(|entry| {
+                        if !is_haptic_owner_visible(tree, entry.owner_node) {
+                            haptics.stop_owner(entry.owner_id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
                 PlayingKind::StateMachine { layers, .. } => {
                     for layer in layers {
-                        if layer.haptic_owner_id != 0
-                            && layer
-                                .haptic_owner_node
-                                .is_none_or(|n| !is_haptic_owner_visible(tree, n))
-                        {
-                            haptics.stop_owner(layer.haptic_owner_id);
-                            layer.haptic_owner_id = 0;
-                            layer.haptic_owner_node = None;
-                        }
+                        layer.haptic_owners.retain(|entry| {
+                            if !is_haptic_owner_visible(tree, entry.owner_node) {
+                                haptics.stop_owner(entry.owner_id);
+                                false
+                            } else {
+                                true
+                            }
+                        });
                     }
                 }
-                PlayingKind::Follow { .. } => {}
             }
         }
 
@@ -3855,8 +3938,7 @@ impl MotionTable {
                             started,
                             finished,
                             exit_element,
-                            haptic_owner_id,
-                            haptic_owner_node,
+                            haptic_owners,
                         } = kind
                         else {
                             continue;
@@ -3883,8 +3965,7 @@ impl MotionTable {
                                     targets,
                                     tree,
                                     haptics,
-                                    haptic_owner_id,
-                                    haptic_owner_node,
+                                    haptic_owners,
                                     prev_time,
                                     prev_dir < 0.0,
                                     anim.speed.abs(),
@@ -3902,8 +3983,7 @@ impl MotionTable {
                                         targets,
                                         tree,
                                         haptics,
-                                        haptic_owner_id,
-                                        haptic_owner_node,
+                                        haptic_owners,
                                         prev_time,
                                         prev_dir,
                                         anim.speed.abs(),
@@ -3978,19 +4058,18 @@ impl MotionTable {
                                 }
                             }
 
-                            if *finished && *haptic_owner_id != 0 {
-                                if let Some(expires_at_sec) =
-                                    haptics.owner_expires_at(*haptic_owner_id)
-                                    && let Some(owner_node) = *haptic_owner_node
-                                {
-                                    trailing_haptic_owners.push(TrailingHapticOwner {
-                                        owner_id: *haptic_owner_id,
-                                        owner_node,
-                                        expires_at_sec,
-                                    });
+                            if *finished {
+                                for entry in haptic_owners.drain(..) {
+                                    if let Some(expires_at_sec) =
+                                        haptics.owner_expires_at(entry.owner_id)
+                                    {
+                                        trailing_haptic_owners.push(TrailingHapticOwner {
+                                            owner_id: entry.owner_id,
+                                            owner_node: entry.owner_node,
+                                            expires_at_sec,
+                                        });
+                                    }
                                 }
-                                *haptic_owner_id = 0;
-                                *haptic_owner_node = None;
                             }
 
                             let exit = if *finished { exit_element.take() } else { None };
@@ -4022,6 +4101,7 @@ impl MotionTable {
                             def_idx,
                             source,
                             needs_reset,
+                            ..
                         } => {
                             let r = *needs_reset;
                             if source.is_none() {
@@ -4035,7 +4115,7 @@ impl MotionTable {
                         continue;
                     };
                     let follow = anim.follow.unwrap_or_default();
-                    let eval_time = if let Some(src_node) = source {
+                    let (eval_time, from_live_source) = if let Some(src_node) = source {
                         let Some((position, travel)) = sample_follow_source(src_node, follow.axis)
                         else {
                             continue;
@@ -4053,12 +4133,58 @@ impl MotionTable {
                         } else {
                             0.0
                         };
-                        anim.start_seconds() + progress * anim.duration_seconds()
+                        (
+                            anim.start_seconds() + progress * anim.duration_seconds(),
+                            true,
+                        )
                     } else if reset_now {
-                        anim.start_seconds()
+                        (anim.start_seconds(), false)
                     } else {
                         continue;
                     };
+                    if from_live_source {
+                        let PlayingMotion { targets, kind, .. } = &mut self.playing[mi];
+                        if let PlayingKind::Follow {
+                            last_time,
+                            haptic_owners,
+                            ..
+                        } = kind
+                        {
+                            match *last_time {
+                                None => {
+                                    *last_time = Some(eval_time);
+                                }
+                                Some(prev_time) => {
+                                    if anim.has_haptic_tracks
+                                        && (eval_time - prev_time).abs() > 1e-7
+                                    {
+                                        let reverse = eval_time < prev_time;
+                                        let scrub_speed = if dt > 1e-7 {
+                                            (eval_time - prev_time).abs() / dt
+                                        } else {
+                                            0.0
+                                        };
+                                        collect_segment_haptics(
+                                            anim,
+                                            targets,
+                                            tree,
+                                            haptics,
+                                            haptic_owners,
+                                            prev_time,
+                                            eval_time,
+                                            reverse,
+                                            false,
+                                            true,
+                                            scrub_speed,
+                                            0.0,
+                                            dt.max(0.0) * 1000.0,
+                                        );
+                                    }
+                                    *last_time = Some(eval_time);
+                                }
+                            }
+                        }
+                    }
                     eval_animation_tracks(
                         anim,
                         &self.interpolators,
@@ -4348,8 +4474,7 @@ impl MotionTable {
                                     targets,
                                     tree,
                                     haptics,
-                                    &mut layer.haptic_owner_id,
-                                    &mut layer.haptic_owner_node,
+                                    &mut layer.haptic_owners,
                                     prev_time,
                                     eff_speed < 0.0,
                                     eff_speed.abs(),
@@ -4369,8 +4494,7 @@ impl MotionTable {
                                         targets,
                                         tree,
                                         haptics,
-                                        &mut layer.haptic_owner_id,
-                                        &mut layer.haptic_owner_node,
+                                        &mut layer.haptic_owners,
                                         prev_time,
                                         dir,
                                         eff_speed.abs(),
@@ -4759,8 +4883,7 @@ impl MotionTable {
                                 targets,
                                 tree,
                                 haptics,
-                                &mut layer.haptic_owner_id,
-                                &mut layer.haptic_owner_node,
+                                &mut layer.haptic_owners,
                                 dest_start,
                                 dest_eff_speed < 0.0,
                                 dest_eff_speed.abs(),
@@ -4780,8 +4903,7 @@ impl MotionTable {
                                     targets,
                                     tree,
                                     haptics,
-                                    &mut layer.haptic_owner_id,
-                                    &mut layer.haptic_owner_node,
+                                    &mut layer.haptic_owners,
                                     dest_start,
                                     dir,
                                     dest_eff_speed.abs(),
@@ -5647,27 +5769,28 @@ fn stop_motion_haptics(m: &mut PlayingMotion, haptics: &mut HapticQueue) {
         haptics.stop_owner(entry.owner_id);
     }
     match &mut m.kind {
-        PlayingKind::Animation {
-            haptic_owner_id,
-            haptic_owner_node,
-            ..
-        } => {
-            if *haptic_owner_id != 0 {
-                haptics.stop_owner(*haptic_owner_id);
-                *haptic_owner_id = 0;
-                *haptic_owner_node = None;
+        PlayingKind::Animation { haptic_owners, .. } => {
+            for entry in haptic_owners.drain(..) {
+                haptics.stop_owner(entry.owner_id);
             }
         }
         PlayingKind::StateMachine { layers, .. } => {
             for layer in layers {
-                if layer.haptic_owner_id != 0 {
-                    haptics.stop_owner(layer.haptic_owner_id);
-                    layer.haptic_owner_id = 0;
-                    layer.haptic_owner_node = None;
+                for entry in layer.haptic_owners.drain(..) {
+                    haptics.stop_owner(entry.owner_id);
                 }
             }
         }
-        PlayingKind::Follow { .. } => {}
+        PlayingKind::Follow {
+            last_time,
+            haptic_owners,
+            ..
+        } => {
+            for entry in haptic_owners.drain(..) {
+                haptics.stop_owner(entry.owner_id);
+            }
+            *last_time = None;
+        }
     }
 }
 
@@ -5744,8 +5867,7 @@ fn step_loop_cursor_and_haptics(
     targets: &[Option<NodeIdx>],
     tree: &TreeTable,
     haptics: &mut HapticQueue,
-    owner_id: &mut u64,
-    owner_node: &mut Option<NodeIdx>,
+    haptic_owners: &mut Vec<ActiveHapticOwner>,
     prev_time: f32,
     reverse: bool,
     abs_speed: f32,
@@ -5769,8 +5891,7 @@ fn step_loop_cursor_and_haptics(
                 targets,
                 tree,
                 haptics,
-                owner_id,
-                owner_node,
+                haptic_owners,
                 start,
                 start,
                 reverse,
@@ -5793,8 +5914,7 @@ fn step_loop_cursor_and_haptics(
                 targets,
                 tree,
                 haptics,
-                owner_id,
-                owner_node,
+                haptic_owners,
                 prev_time,
                 prev_time,
                 reverse,
@@ -5824,8 +5944,7 @@ fn step_loop_cursor_and_haptics(
                         targets,
                         tree,
                         haptics,
-                        owner_id,
-                        owner_node,
+                        haptic_owners,
                         cur as f32,
                         next as f32,
                         false,
@@ -5845,8 +5964,7 @@ fn step_loop_cursor_and_haptics(
                     targets,
                     tree,
                     haptics,
-                    owner_id,
-                    owner_node,
+                    haptic_owners,
                     cur as f32,
                     end,
                     false,
@@ -5871,8 +5989,7 @@ fn step_loop_cursor_and_haptics(
                         targets,
                         tree,
                         haptics,
-                        owner_id,
-                        owner_node,
+                        haptic_owners,
                         start,
                         start,
                         false,
@@ -5895,8 +6012,7 @@ fn step_loop_cursor_and_haptics(
                         targets,
                         tree,
                         haptics,
-                        owner_id,
-                        owner_node,
+                        haptic_owners,
                         cur as f32,
                         next as f32,
                         true,
@@ -5916,8 +6032,7 @@ fn step_loop_cursor_and_haptics(
                     targets,
                     tree,
                     haptics,
-                    owner_id,
-                    owner_node,
+                    haptic_owners,
                     cur as f32,
                     start,
                     true,
@@ -5942,8 +6057,7 @@ fn step_loop_cursor_and_haptics(
                         targets,
                         tree,
                         haptics,
-                        owner_id,
-                        owner_node,
+                        haptic_owners,
                         end,
                         end,
                         true,
@@ -6048,24 +6162,22 @@ fn transition_layer_haptic_owner(
     animations: &[AnimationDef],
     haptics: &mut HapticQueue,
 ) {
-    let departed = layer.haptic_owner_id;
-    let departed_node = layer.haptic_owner_node.take();
-    layer.haptic_owner_id = 0;
-    if departed == 0 {
+    if layer.haptic_owners.is_empty() {
         return;
     }
-    if is_natural_completion(prev, tr, at_time, sm_states, animations) {
-        if let Some(expires_at_sec) = haptics.owner_expires_at(departed)
-            && let Some(owner_node) = departed_node
-        {
-            trailing_haptic_owners.push(TrailingHapticOwner {
-                owner_id: departed,
-                owner_node,
-                expires_at_sec,
-            });
+    let natural = is_natural_completion(prev, tr, at_time, sm_states, animations);
+    for entry in layer.haptic_owners.drain(..) {
+        if natural {
+            if let Some(expires_at_sec) = haptics.owner_expires_at(entry.owner_id) {
+                trailing_haptic_owners.push(TrailingHapticOwner {
+                    owner_id: entry.owner_id,
+                    owner_node: entry.owner_node,
+                    expires_at_sec,
+                });
+            }
+        } else {
+            haptics.stop_owner(entry.owner_id);
         }
-    } else {
-        haptics.stop_owner(departed);
     }
 }
 
@@ -6078,8 +6190,7 @@ fn sweep_animation_haptics(
     targets: &[Option<NodeIdx>],
     tree: &TreeTable,
     haptics: &mut HapticQueue,
-    owner_id: &mut u64,
-    owner_node: &mut Option<NodeIdx>,
+    haptic_owners: &mut Vec<ActiveHapticOwner>,
     prev_time: f32,
     initial_dir: f32,
     abs_speed: f32,
@@ -6107,8 +6218,7 @@ fn sweep_animation_haptics(
                 targets,
                 tree,
                 haptics,
-                owner_id,
-                owner_node,
+                haptic_owners,
                 at_time,
                 at_time,
                 reverse,
@@ -6135,8 +6245,7 @@ fn sweep_animation_haptics(
                 targets,
                 tree,
                 haptics,
-                owner_id,
-                owner_node,
+                haptic_owners,
                 prev_time,
                 raw_end,
                 reverse,
@@ -6153,8 +6262,7 @@ fn sweep_animation_haptics(
                 targets,
                 tree,
                 haptics,
-                owner_id,
-                owner_node,
+                haptic_owners,
                 prev_time,
                 initial_dir < 0.0,
                 abs_speed,
@@ -6174,8 +6282,7 @@ fn sweep_animation_haptics(
                         targets,
                         tree,
                         haptics,
-                        owner_id,
-                        owner_node,
+                        haptic_owners,
                         start,
                         start,
                         initial_dir < 0.0,
@@ -6207,8 +6314,7 @@ fn sweep_animation_haptics(
                             targets,
                             tree,
                             haptics,
-                            owner_id,
-                            owner_node,
+                            haptic_owners,
                             cur_time,
                             (cur_time + step_dist).min(end),
                             false,
@@ -6226,8 +6332,7 @@ fn sweep_animation_haptics(
                         targets,
                         tree,
                         haptics,
-                        owner_id,
-                        owner_node,
+                        haptic_owners,
                         cur_time,
                         end,
                         false,
@@ -6254,8 +6359,7 @@ fn sweep_animation_haptics(
                             targets,
                             tree,
                             haptics,
-                            owner_id,
-                            owner_node,
+                            haptic_owners,
                             cur_time,
                             (cur_time - step_dist).max(start),
                             true,
@@ -6273,8 +6377,7 @@ fn sweep_animation_haptics(
                         targets,
                         tree,
                         haptics,
-                        owner_id,
-                        owner_node,
+                        haptic_owners,
                         cur_time,
                         start,
                         true,
@@ -6328,8 +6431,7 @@ fn collect_segment_haptics(
     targets: &[Option<NodeIdx>],
     tree: &TreeTable,
     haptics: &mut HapticQueue,
-    owner_id: &mut u64,
-    owner_node: &mut Option<NodeIdx>,
+    haptic_owners: &mut Vec<ActiveHapticOwner>,
     seg_start: f32,
     seg_end: f32,
     reverse: bool,
@@ -6393,10 +6495,19 @@ fn collect_segment_haptics(
             if !intensity.is_finite() || intensity <= 0.0 {
                 continue;
             }
-            if *owner_id == 0 {
-                *owner_id = haptics.alloc_owner();
-            }
-            *owner_node = Some(host_node);
+            let owner_id = if let Some(existing) = haptic_owners
+                .iter()
+                .find(|entry| entry.owner_node == host_node)
+            {
+                existing.owner_id
+            } else {
+                let id = haptics.alloc_owner();
+                haptic_owners.push(ActiveHapticOwner {
+                    owner_id: id,
+                    owner_node: host_node,
+                });
+                id
+            };
             let rel_sec = if abs_speed > 1e-6 {
                 (kf_sec - seg_start).abs() / abs_speed
             } else {
@@ -6404,7 +6515,7 @@ fn collect_segment_haptics(
             };
             let eval_offset_ms = (step_elapsed_ms + rel_sec * 1000.0).clamp(0.0, clamp_max);
             haptics.queue_pulse(
-                *owner_id,
+                owner_id,
                 eval_offset_ms,
                 anim.kf_haptic_duration_ms[idx],
                 intensity,
@@ -8491,6 +8602,299 @@ mod tests {
                     if pulses.len() == 1 && pulses[0].duration_ms == 25
             )),
             "leaving held state A into unheld state B must emit B's 0ms pulse: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn haptic_grouped_exit_per_owner_visibility_isolates_hidden_child() {
+        use crate::haptic::EngineHapticCommandKind;
+        use crate::tree::{NodeFlags, NodeKind};
+
+        let mut table = MotionTable::new();
+        let mut tree = TreeTable::new(1);
+        let mut haptics = HapticQueue::new();
+        let mut writes = Vec::new();
+        let mut exits = Vec::new();
+
+        let parent_id = tree.create_node(
+            NodeIdx::ROOT,
+            None,
+            NodeKind::Box,
+            409,
+            10,
+            crate::id::StackingCtxId::ROOT,
+        );
+        let child_id = tree.create_node(
+            parent_id.idx,
+            None,
+            NodeKind::Box,
+            409,
+            11,
+            crate::id::StackingCtxId::ROOT,
+        );
+        let parent_idx = parent_id.idx;
+        let child_idx = child_id.idx;
+
+        // Build one grouped exit animation with 2 haptic owners:
+        // slot 0 (parent_idx): pulses at 0ms (500ms dur, 0.6) and 50ms (20ms dur, 0.7)
+        // slot 1 (child_idx): pulses at 0ms (500ms dur, 0.8) and 50ms (25ms dur, 0.9)
+        assert!(table.create_part(1, MotionPart::Animation, None));
+        assert!(table.set_part_property(1, PROP_ANIM_FPS, BorrowedValue::Unsigned(1000)));
+        assert!(table.set_part_property(1, PROP_ANIM_DURATION, BorrowedValue::Unsigned(100)));
+        assert!(table.set_part_property(1, PROP_ANIM_LOOP, BorrowedValue::Unsigned(0)));
+        // Slot 0
+        assert!(table.create_part(2, MotionPart::KeyedObject, Some(1)));
+        assert!(table.set_part_property(2, PROP_KEYED_OBJECT_ID, BorrowedValue::Unsigned(0)));
+        assert!(table.create_part(3, MotionPart::KeyedProperty, Some(2)));
+        assert!(table.set_part_property(3, PROP_KEYED_PROPERTY_KEY, BorrowedValue::Unsigned(0)));
+        assert!(table.create_part(4, MotionPart::KeyFrameHaptic, Some(3)));
+        assert!(table.set_part_property(4, PROP_KEYFRAME_FRAME, BorrowedValue::Unsigned(0)));
+        assert!(table.set_part_property(4, PROP_KEYFRAME_HAPTIC_DURATION_MS, BorrowedValue::Unsigned(500)));
+        assert!(table.set_part_property(4, PROP_KEYFRAME_HAPTIC_INTENSITY, BorrowedValue::Number(0.6)));
+        assert!(table.create_part(5, MotionPart::KeyFrameHaptic, Some(3)));
+        assert!(table.set_part_property(5, PROP_KEYFRAME_FRAME, BorrowedValue::Unsigned(50)));
+        assert!(table.set_part_property(5, PROP_KEYFRAME_HAPTIC_DURATION_MS, BorrowedValue::Unsigned(20)));
+        assert!(table.set_part_property(5, PROP_KEYFRAME_HAPTIC_INTENSITY, BorrowedValue::Number(0.7)));
+        // Slot 1
+        assert!(table.create_part(6, MotionPart::KeyedObject, Some(1)));
+        assert!(table.set_part_property(6, PROP_KEYED_OBJECT_ID, BorrowedValue::Unsigned(1)));
+        assert!(table.create_part(7, MotionPart::KeyedProperty, Some(6)));
+        assert!(table.set_part_property(7, PROP_KEYED_PROPERTY_KEY, BorrowedValue::Unsigned(0)));
+        assert!(table.create_part(8, MotionPart::KeyFrameHaptic, Some(7)));
+        assert!(table.set_part_property(8, PROP_KEYFRAME_FRAME, BorrowedValue::Unsigned(0)));
+        assert!(table.set_part_property(8, PROP_KEYFRAME_HAPTIC_DURATION_MS, BorrowedValue::Unsigned(500)));
+        assert!(table.set_part_property(8, PROP_KEYFRAME_HAPTIC_INTENSITY, BorrowedValue::Number(0.8)));
+        assert!(table.create_part(9, MotionPart::KeyFrameHaptic, Some(7)));
+        assert!(table.set_part_property(9, PROP_KEYFRAME_FRAME, BorrowedValue::Unsigned(50)));
+        assert!(table.set_part_property(9, PROP_KEYFRAME_HAPTIC_DURATION_MS, BorrowedValue::Unsigned(25)));
+        assert!(table.set_part_property(9, PROP_KEYFRAME_HAPTIC_INTENSITY, BorrowedValue::Number(0.9)));
+
+        assert!(table.play(100, 1, vec![Some(parent_idx), Some(child_idx)], Some(parent_idx)));
+
+        // Step 0: both owners fire at 0ms under distinct owner_ids.
+        let _ = table.advance(0.0, &tree, &mut haptics, |_, _| None, &mut writes, &mut exits);
+        let cmds0 = haptics.take_pending();
+        assert_eq!(cmds0.len(), 2, "both grouped exit owners must fire: {cmds0:?}");
+        let owner_parent = match cmds0[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, .. } => owner_id,
+            ref other => panic!("expected Pulses for parent, got {other:?}"),
+        };
+        let owner_child = match cmds0[1].kind {
+            EngineHapticCommandKind::Pulses { owner_id, .. } => owner_id,
+            ref other => panic!("expected Pulses for child, got {other:?}"),
+        };
+        assert_ne!(owner_parent, owner_child);
+
+        // Hide child_idx via CSS visibility: hidden -> ONLY child's owner stops;
+        // parent's 50ms pulse still fires while child's 50ms pulse is suppressed.
+        tree.flags[child_idx.as_usize()].insert(NodeFlags::HIDDEN_IN_PLACE);
+        haptics.advance_clock(0.060);
+        let _ = table.advance(0.060, &tree, &mut haptics, |_, _| None, &mut writes, &mut exits);
+        let cmds1 = haptics.take_pending();
+        assert!(
+            cmds1.iter().any(|c| matches!(c.kind, EngineHapticCommandKind::Stop { owner_id } if owner_id == owner_child)),
+            "hiding child must stop child's haptic owner: {cmds1:?}"
+        );
+        assert!(
+            !cmds1.iter().any(|c| matches!(c.kind, EngineHapticCommandKind::Stop { owner_id } if owner_id == owner_parent)),
+            "hiding child must NOT stop parent's haptic owner: {cmds1:?}"
+        );
+        assert!(
+            cmds1.iter().any(|c| matches!(&c.kind, EngineHapticCommandKind::Pulses { owner_id, pulses } if *owner_id == owner_parent && pulses.len() == 1 && pulses[0].duration_ms == 20)),
+            "parent's 50ms pulse must still fire: {cmds1:?}"
+        );
+        assert!(
+            !cmds1.iter().any(|c| matches!(&c.kind, EngineHapticCommandKind::Pulses { owner_id, .. } if *owner_id == owner_child)),
+            "hidden child's 50ms pulse must be suppressed: {cmds1:?}"
+        );
+    }
+
+    #[test]
+    fn haptic_follow_forward_reverse_rest_overshoot_jitter_and_teardown_resets() {
+        use crate::haptic::EngineHapticCommandKind;
+        use crate::tree::NodeKind;
+
+        let mut table = MotionTable::new();
+        let mut tree = TreeTable::new(1);
+        let mut haptics = HapticQueue::new();
+        let mut writes = Vec::new();
+        let mut exits = Vec::new();
+
+        let src_id = tree.create_node(
+            NodeIdx::ROOT,
+            None,
+            NodeKind::Box,
+            409,
+            1,
+            crate::id::StackingCtxId::ROOT,
+        );
+        let host_id = tree.create_node(
+            NodeIdx::ROOT,
+            None,
+            NodeKind::Box,
+            409,
+            2,
+            crate::id::StackingCtxId::ROOT,
+        );
+        let src_idx = src_id.idx;
+        let host_idx = host_id.idx;
+
+        // Follow animation: fps=1000, duration=1000, range=[0, 100], pulses at 0ms, 500ms, 1000ms.
+        let anim_id = add_haptic_anim(
+            &mut table,
+            10,
+            1000,
+            1000,
+            0,
+            1.0,
+            0,
+            &[(0, 20, 0.5), (500, 30, 0.8), (1000, 500, 0.9)],
+        );
+        assert!(table.create_part(30, MotionPart::Follow, Some(anim_id)));
+        assert!(table.set_part_property(30, PROP_FOLLOW_AXIS, BorrowedValue::Unsigned(0)));
+        assert!(table.set_part_property(30, PROP_FOLLOW_RANGE_UNIT, BorrowedValue::Unsigned(0)));
+        assert!(table.set_part_property(30, PROP_FOLLOW_RANGE_START, BorrowedValue::Number(0.0)));
+        assert!(table.set_part_property(30, PROP_FOLLOW_RANGE_END, BorrowedValue::Number(100.0)));
+
+        assert!(table.play_follow(200, anim_id, vec![Some(host_idx)], Some(src_idx)));
+
+        let mut pos = 0.0f32;
+        // 1. Mount / first sample at pos=0 (pulse sits at 0ms): ZERO haptics.
+        let _ = table.advance(0.0, &tree, &mut haptics, |_, _| Some((pos, 100.0)), &mut writes, &mut exits);
+        assert!(haptics.take_pending().is_empty(), "mount at 0ms must not emit pulse");
+
+        // 2. Rest at pos=0 and negative overscroll: ZERO haptics.
+        for sample_pos in [0.0, -25.0, -50.0, 0.0] {
+            pos = sample_pos;
+            haptics.advance_clock(0.016);
+            let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((pos, 100.0)), &mut writes, &mut exits);
+            assert!(haptics.take_pending().is_empty(), "rest/overscroll at {sample_pos} must be silent");
+        }
+
+        // 3. Forward scrub 0 -> 50 over 16ms: crosses 500ms pulse once at eval_offset_ms == 16.0.
+        pos = 50.0;
+        haptics.advance_clock(0.016);
+        let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((pos, 100.0)), &mut writes, &mut exits);
+        let fwd1 = haptics.take_pending();
+        assert_eq!(fwd1.len(), 1);
+        match &fwd1[0].kind {
+            EngineHapticCommandKind::Pulses { pulses, .. } => {
+                assert_eq!(pulses.len(), 1);
+                assert_eq!(pulses[0].duration_ms, 30);
+                assert!((pulses[0].eval_offset_ms - 16.0).abs() < 1e-3);
+            }
+            other => panic!("expected Pulses at 500ms, got {other:?}"),
+        }
+
+        // 4. Micro-jitter around 50 (< EPS = 1e-5 in timeline seconds => < 1e-3 in [0..100]): silent!
+        for jitter in [50.0001, 50.0, 49.9999, 50.0] {
+            pos = jitter;
+            haptics.advance_clock(0.016);
+            let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((pos, 100.0)), &mut writes, &mut exits);
+            assert!(haptics.take_pending().is_empty(), "sub-EPS jitter at {jitter} must be silent");
+        }
+
+        // 5. Continue forward 50 -> 100: fires ONLY 1000ms pulse (not 500ms again).
+        pos = 100.0;
+        haptics.advance_clock(0.016);
+        let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((pos, 100.0)), &mut writes, &mut exits);
+        let fwd2 = haptics.take_pending();
+        assert_eq!(fwd2.len(), 1);
+        let owner_id = match &fwd2[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+                assert_eq!(pulses.len(), 1);
+                assert_eq!(pulses[0].duration_ms, 500);
+                *owner_id
+            }
+            other => panic!("expected Pulses at 1000ms, got {other:?}"),
+        };
+
+        // 6. Positive overshoot past rangeEnd (100 -> 140 -> 180 -> 100): clamped at 1.0 -> silent!
+        for over in [140.0, 180.0, 100.0] {
+            pos = over;
+            haptics.advance_clock(0.016);
+            let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((pos, 100.0)), &mut writes, &mut exits);
+            assert!(haptics.take_pending().is_empty(), "overshoot at {over} must be silent");
+        }
+
+        // 7. Reverse scrub 100 -> 0 in 80ms: fires 500ms (40ms, 30ms dur) then 0ms (80ms, 20ms dur), never re-firing 1000ms.
+        pos = 0.0;
+        haptics.advance_clock(0.080);
+        let _ = table.advance(0.080, &tree, &mut haptics, |_, _| Some((pos, 100.0)), &mut writes, &mut exits);
+        let rev = haptics.take_pending();
+        assert_eq!(rev.len(), 1);
+        match &rev[0].kind {
+            EngineHapticCommandKind::Pulses { pulses, .. } => {
+                assert_eq!(pulses.len(), 2, "expected 500ms then 0ms on reverse scrub: {pulses:?}");
+                assert_eq!(pulses[0].duration_ms, 30);
+                assert!((pulses[0].eval_offset_ms - 40.0).abs() < 1e-3);
+                assert_eq!(pulses[1].duration_ms, 20);
+                assert!((pulses[1].eval_offset_ms - 80.0).abs() < 1e-3);
+            }
+            other => panic!("expected reverse Pulses, got {other:?}"),
+        }
+
+        // 8. Trigger long 500ms pulse at 100, then BindSource(None) -> stops active owner & resets last_time.
+        pos = 100.0;
+        haptics.advance_clock(0.016);
+        let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((pos, 100.0)), &mut writes, &mut exits);
+        let _ = haptics.take_pending();
+        assert!(table.bind_source(200, None, &mut haptics));
+        let stop_unbind = haptics.take_pending();
+        assert!(
+            stop_unbind.iter().any(|c| matches!(c.kind, EngineHapticCommandKind::Stop { owner_id: id } if id == owner_id)),
+            "BindSource(None) must stop active follow haptic owner: {stop_unbind:?}"
+        );
+        // Re-bind at pos=100: first sample silently anchors last_time (zero pulses!).
+        assert!(table.bind_source(200, Some(src_idx), &mut haptics));
+        haptics.advance_clock(0.016);
+        let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((100.0, 100.0)), &mut writes, &mut exits);
+        assert!(haptics.take_pending().is_empty(), "first sample after re-bind must be silent");
+
+        // 9. Sleep while active pulse is playing -> stops owner and resets last_time.
+        haptics.advance_clock(0.016);
+        let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((0.0, 100.0)), &mut writes, &mut exits);
+        let _ = haptics.take_pending();
+        haptics.advance_clock(0.016);
+        let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((100.0, 100.0)), &mut writes, &mut exits);
+        let sleep_owner_id = match &haptics.take_pending()[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, .. } => *owner_id,
+            other => panic!("expected Pulses before Sleep, got {other:?}"),
+        };
+        assert!(table.set_motion_sleep(200, true, &mut haptics));
+        let stop_sleep = haptics.take_pending();
+        assert!(
+            stop_sleep.iter().any(|c| matches!(c.kind, EngineHapticCommandKind::Stop { owner_id: id } if id == sleep_owner_id)),
+            "Sleep must stop active follow haptic owner: {stop_sleep:?}"
+        );
+        assert!(table.set_motion_sleep(200, false, &mut haptics));
+        // Wake at pos=0 (jumped from 100 while asleep): must NOT fire phantom pulses!
+        haptics.advance_clock(0.016);
+        let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((0.0, 100.0)), &mut writes, &mut exits);
+        assert!(haptics.take_pending().is_empty(), "wake after sleep must silently anchor last_time");
+
+        // 10. Keyboard-avoidance `resample_scroll_follows` snapping 0 -> 80 across 50ms pulse:
+        //     silently resyncs last_time = Some(0.8) so neither resample nor next advance fires!
+        table.resample_scroll_follows(|_, _| Some((80.0, 100.0)), &mut writes);
+        assert!(haptics.take_pending().is_empty());
+        haptics.advance_clock(0.016);
+        let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((80.0, 100.0)), &mut writes, &mut exits);
+        assert!(haptics.take_pending().is_empty(), "advance after resample_scroll_follows must emit zero phantom haptics");
+
+        // 11. Dead source teardown via `unbind_dead_follow_sources` stops active owner & resets last_time.
+        haptics.advance_clock(0.016);
+        let _ = table.advance(0.016, &tree, &mut haptics, |_, _| Some((100.0, 100.0)), &mut writes, &mut exits);
+        let dead_owner_id = match &haptics.take_pending()[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, .. } => *owner_id,
+            other => panic!("expected Pulses before dead source teardown, got {other:?}"),
+        };
+        let mut retired = Vec::new();
+        tree.drop_subtree(src_idx, &mut retired);
+        table.unbind_dead_follow_sources(&tree, &mut haptics);
+        let stop_dead = haptics.take_pending();
+        assert!(
+            stop_dead.iter().any(|c| matches!(c.kind, EngineHapticCommandKind::Stop { owner_id: id } if id == dead_owner_id)),
+            "unbind_dead_follow_sources must stop active follow haptic owner: {stop_dead:?}"
         );
     }
 }

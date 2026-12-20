@@ -8090,7 +8090,7 @@ impl<'p> Emit<'p> {
                     continue;
                 }
                 let Some(root_el) = elements.get(root_idx).copied() else { continue };
-                let mut group: Vec<(&motion::MadeExitMotion, Vec<(primer_plan::ElementId, &motion::MadeExitTrack)>)> = Vec::new();
+                let mut group: Vec<(primer_plan::ElementId, &motion::MadeExitMotion, Vec<(primer_plan::ElementId, &motion::MadeExitTrack)>)> = Vec::new();
                 for (owner_idx, owner) in self.m().each(board.iter().enumerate()) {
                     if roots.get(owner_idx).copied() != Some(root_idx) {
                         continue;
@@ -8110,8 +8110,8 @@ impl<'p> Emit<'p> {
                             }
                         }
                     }
-                    if !motion_tracks.is_empty() {
-                        group.push((motion, motion_tracks));
+                    if !motion_tracks.is_empty() || !motion.haptics.is_empty() {
+                        group.push((owner_el, motion, motion_tracks));
                     }
                 }
                 if !group.is_empty() {

@@ -6427,7 +6427,8 @@ impl Scene {
         }
         self.videos.flush_script_video_commands();
 
-        self.motions.unbind_dead_follow_sources(&self.tree);
+        self.motions
+            .unbind_dead_follow_sources(&self.tree, &mut self.haptics);
         self.haptics.advance_clock(dt);
         let follow_sources = &self.follow_sources;
         let presentation_progress = &self.presentation_progress;
@@ -8390,7 +8391,7 @@ impl Scene {
                 }
                 CommandRecord::BindSource { motion, source } => {
                     let src_idx = source.and_then(|s| self.resolve_ref(s));
-                    self.motions.bind_source(motion, src_idx);
+                    self.motions.bind_source(motion, src_idx, &mut self.haptics);
                     receipt.written = receipt.written.saturating_add(1);
                 }
                 CommandRecord::End { motion } => {
@@ -28708,5 +28709,267 @@ mod tests {
         scene.apply_command_buffer(&drop_b.finish()).expect("drop input");
         scene.step(0.0);
         assert_eq!(scene.scrolls.scroll(sid).unwrap().keyboard_bottom_inset, 0.0);
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn haptic_exit_natural_completion_survives_vs_interrupted_drop_cancels() {
+        use crate::haptic::EngineHapticCommandKind;
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_FRAME, PROP_KEYFRAME_HAPTIC_DURATION_MS,
+            PROP_KEYFRAME_HAPTIC_INTENSITY, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY,
+            TYPE_KEYFRAME_HAPTIC, TYPE_LINEAR_ANIMATION,
+        };
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+
+        // 1. Natural exit completion: 100ms exit with terminal pulse at 90ms (duration 500ms).
+        //    When exit finishes and `drop_node_subtree(exit_node)` runs, the terminal pulse MUST survive (zero Stop!).
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 1000)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 100)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_PROPERTY_KEY, 0)
+            .create(13, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 90)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_DURATION_MS, 500)
+            .set_number(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.85);
+        scene.apply_command_buffer(&b.finish()).expect("create box 1 + exit def");
+        let _ = scene.step(0.0);
+
+        let mut b_exit = NxcbBuilder::new();
+        b_exit.drop_with_exit(ObjectRef::Id(1), ObjectRef::Id(10), &[Some(ObjectRef::Id(1))]);
+        scene.apply_command_buffer(&b_exit.finish()).expect("start exit 1");
+
+        let rep_mid = scene.step(0.050);
+        assert!(rep_mid.haptic_commands.is_empty(), "50ms before 90ms pulse: {:?}", rep_mid.haptic_commands);
+        assert!(scene.resolve_ref(ObjectRef::Id(1)).is_some(), "box 1 still leaving at 50ms");
+
+        let rep_end = scene.step(0.060);
+        assert!(scene.resolve_ref(ObjectRef::Id(1)).is_none(), "box 1 dropped on natural exit completion");
+        assert!(
+            rep_end.haptic_commands.iter().any(|c| matches!(
+                &c.kind,
+                EngineHapticCommandKind::Pulses { pulses, .. } if pulses.len() == 1 && pulses[0].duration_ms == 500
+            )),
+            "terminal exit pulse must fire on natural completion: {:?}",
+            rep_end.haptic_commands
+        );
+        assert!(
+            !rep_end.haptic_commands.iter().any(|c| matches!(c.kind, EngineHapticCommandKind::Stop { .. })),
+            "natural exit completion must NOT cancel its terminal pulse: {:?}",
+            rep_end.haptic_commands
+        );
+
+        // 2. Interrupted early exit: 100ms exit with 0ms pulse (500ms dur) + 80ms pulse,
+        //    interrupted at 20ms by force-dropping the leaving box -> must emit Stop and suppress 80ms pulse!
+        let mut b2 = NxcbBuilder::new();
+        b2.create(20, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(21, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(21), PROP_ANIM_FPS, 1000)
+            .set_unsigned(ObjectRef::Id(21), PROP_ANIM_DURATION, 100)
+            .set_unsigned(ObjectRef::Id(21), PROP_ANIM_LOOP, 0)
+            .create(22, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(21)), None)
+            .set_unsigned(ObjectRef::Id(22), PROP_KEYED_OBJECT_ID, 0)
+            .create(23, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(23), PROP_KEYED_PROPERTY_KEY, 0)
+            .create(24, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(23)), None)
+            .set_unsigned(ObjectRef::Id(24), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(24), PROP_KEYFRAME_HAPTIC_DURATION_MS, 500)
+            .set_number(ObjectRef::Id(24), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.7)
+            .create(25, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(23)), None)
+            .set_unsigned(ObjectRef::Id(25), PROP_KEYFRAME_FRAME, 80)
+            .set_unsigned(ObjectRef::Id(25), PROP_KEYFRAME_HAPTIC_DURATION_MS, 40)
+            .set_number(ObjectRef::Id(25), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.9);
+        scene.apply_command_buffer(&b2.finish()).expect("create box 2 + exit def 2");
+        let _ = scene.step(0.0);
+
+        let mut b_exit2 = NxcbBuilder::new();
+        b_exit2.drop_with_exit(ObjectRef::Id(20), ObjectRef::Id(21), &[Some(ObjectRef::Id(20))]);
+        scene.apply_command_buffer(&b_exit2.finish()).expect("start exit 2");
+        let rep_start = scene.step(0.0);
+        let owner_2 = match &rep_start.haptic_commands[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, .. } => *owner_id,
+            other => panic!("expected opening exit pulse, got {other:?}"),
+        };
+
+        // Force-drop leaving box 2 early at t=20ms.
+        let mut b_abort = NxcbBuilder::new();
+        b_abort.drop_element(ObjectRef::Id(20));
+        scene.apply_command_buffer(&b_abort.finish()).expect("abort exit 2");
+        let rep_abort = scene.step(0.020);
+        assert!(
+            rep_abort.haptic_commands.iter().any(|c| matches!(
+                c.kind,
+                EngineHapticCommandKind::Stop { owner_id } if owner_id == owner_2
+            )),
+            "interrupted exit drop must emit Stop for active exit haptic owner: {:?}",
+            rep_abort.haptic_commands
+        );
+        // Stepping past 80ms must NOT fire the aborted exit's later pulse.
+        let rep_later = scene.step(0.100);
+        assert!(
+            rep_later.haptic_commands.is_empty(),
+            "aborted exit motion must be dead and emit zero later pulses: {:?}",
+            rep_later.haptic_commands
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn haptic_presentation_progress_scrubbing_and_keyboard_avoidance_silence() {
+        use crate::haptic::EngineHapticCommandKind;
+        use crate::motion::{
+            FOLLOW_AXIS_PRESENTATION, PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP,
+            PROP_FOLLOW_AXIS, PROP_FOLLOW_RANGE_END, PROP_FOLLOW_RANGE_START,
+            PROP_FOLLOW_RANGE_UNIT, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_FRAME, PROP_KEYFRAME_HAPTIC_DURATION_MS, PROP_KEYFRAME_HAPTIC_INTENSITY,
+            PROP_PRESENTATION_PROGRESS, TYPE_ANIMATION_FOLLOW, TYPE_KEYED_OBJECT,
+            TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_HAPTIC, TYPE_LINEAR_ANIMATION,
+        };
+
+        let mut scene = Scene::with_size(390.0, 800.0);
+        scene.set_reduce_motion(true);
+
+        // 1. Presentation-progress Follow with pulses at 500ms (0.5) and 1000ms (1.0).
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 1.0)
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 1000)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 1000)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_PROPERTY_KEY, 0)
+            .create(13, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 500)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_DURATION_MS, 25)
+            .set_number(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.7)
+            .create(14, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 1000)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_HAPTIC_DURATION_MS, 35)
+            .set_number(ObjectRef::Id(14), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.9)
+            .create(15, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_FOLLOW_AXIS, u32::from(FOLLOW_AXIS_PRESENTATION))
+            .set_unsigned(ObjectRef::Id(15), PROP_FOLLOW_RANGE_UNIT, 0)
+            .set_number(ObjectRef::Id(15), PROP_FOLLOW_RANGE_START, 0.0)
+            .set_number(ObjectRef::Id(15), PROP_FOLLOW_RANGE_END, 1.0)
+            .play_follow(
+                100,
+                Some(ObjectRef::Id(1)),
+                ObjectRef::Id(10),
+                &[Some(ObjectRef::Id(1))],
+            );
+        scene.apply_command_buffer(&b.finish()).expect("setup presentation follow");
+
+        // Mount at progress=1.0: ZERO haptics.
+        let rep0 = scene.step(0.0);
+        assert!(rep0.haptic_commands.is_empty(), "mount at progress=1.0 must be silent: {:?}", rep0.haptic_commands);
+
+        // Swipe-back reverse scrub 1.0 -> 0.4: crosses 0.5 -> fires 25ms pulse.
+        let mut b_rev = NxcbBuilder::new();
+        b_rev.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.4);
+        scene.apply_command_buffer(&b_rev.finish()).expect("scrub reverse");
+        let rep_rev = scene.step(0.016);
+        assert!(
+            rep_rev.haptic_commands.iter().any(|c| matches!(
+                &c.kind,
+                EngineHapticCommandKind::Pulses { pulses, .. } if pulses.len() == 1 && pulses[0].duration_ms == 25
+            )),
+            "reverse presentation_progress 1.0->0.4 must fire 50% pulse: {:?}",
+            rep_rev.haptic_commands
+        );
+
+        // Cancel swipe-back 0.4 -> 1.0 over 60ms: crosses 0.5 (10ms) then 1.0 (60ms) -> fires both non-overlapping pulses.
+        let mut b_fwd = NxcbBuilder::new();
+        b_fwd.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 1.0);
+        scene.apply_command_buffer(&b_fwd.finish()).expect("scrub forward");
+        let rep_fwd = scene.step(0.060);
+        assert!(
+            rep_fwd.haptic_commands.iter().any(|c| matches!(
+                &c.kind,
+                EngineHapticCommandKind::Pulses { pulses, .. }
+                    if pulses.len() == 2 && pulses[0].duration_ms == 25 && pulses[1].duration_ms == 35
+            )),
+            "forward presentation_progress 0.4->1.0 must fire 50% and 100% pulses: {:?}",
+            rep_fwd.haptic_commands
+        );
+
+        // 2. Scroll follow under keyboard-avoidance snap: must emit ZERO phantom haptics.
+        let mut b_kb = NxcbBuilder::new();
+        b_kb.create(110, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(111, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(110)), None)
+            .set_unsigned(ObjectRef::Id(111), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(111), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(111), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(111), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(111), css_keys::HEIGHT_KIND + 1, 800.0)
+            .set_unsigned(ObjectRef::Id(111), css_keys::OVERFLOW_Y, 3)
+            .create(112, crate::scroll::TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(110)), None)
+            .set_unsigned(ObjectRef::Id(112), crate::scroll::PROP_DRAG_DIRECTION, 1)
+            .create(113, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(110)), None)
+            .create(114, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(113)), None)
+            .set_unsigned(ObjectRef::Id(114), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(114), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(114), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(114), css_keys::HEIGHT_KIND + 1, 560.0)
+            .set_number(ObjectRef::Id(114), css_keys::FLEX_SHRINK, 0.0)
+            .create(115, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(110)), Some(ObjectRef::Id(113)))
+            .create(116, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(115)), None)
+            .set_unsigned(ObjectRef::Id(116), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(116), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(116), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(116), css_keys::HEIGHT_KIND + 1, 48.0)
+            .set_number(ObjectRef::Id(116), css_keys::FLEX_SHRINK, 0.0)
+            .create(117, 569, Some(ObjectRef::Id(115)), None)
+            // Scroll follow with pulse at y=64 (midway through the 0->128 keyboard avoidance snap)
+            .create(120, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(120), PROP_ANIM_FPS, 1000)
+            .set_unsigned(ObjectRef::Id(120), PROP_ANIM_DURATION, 1000)
+            .set_unsigned(ObjectRef::Id(120), PROP_ANIM_LOOP, 0)
+            .create(121, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(120)), None)
+            .set_unsigned(ObjectRef::Id(121), PROP_KEYED_OBJECT_ID, 0)
+            .create(122, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(121)), None)
+            .set_unsigned(ObjectRef::Id(122), PROP_KEYED_PROPERTY_KEY, 0)
+            .create(123, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(122)), None)
+            .set_unsigned(ObjectRef::Id(123), PROP_KEYFRAME_FRAME, 500)
+            .set_unsigned(ObjectRef::Id(123), PROP_KEYFRAME_HAPTIC_DURATION_MS, 20)
+            .set_number(ObjectRef::Id(123), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.8)
+            .create(124, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(120)), None)
+            .set_unsigned(ObjectRef::Id(124), PROP_FOLLOW_AXIS, 0)
+            .set_unsigned(ObjectRef::Id(124), PROP_FOLLOW_RANGE_UNIT, 0)
+            .set_number(ObjectRef::Id(124), PROP_FOLLOW_RANGE_START, 0.0)
+            .set_number(ObjectRef::Id(124), PROP_FOLLOW_RANGE_END, 128.0)
+            .play_follow(
+                200,
+                Some(ObjectRef::Id(110)),
+                ObjectRef::Id(120),
+                &[Some(ObjectRef::Id(110))],
+            );
+        scene.apply_command_buffer(&b_kb.finish()).expect("setup scroll follow for kb avoidance");
+        let _ = scene.step(0.0);
+
+        scene.set_focus(Some(ObjectRef::Id(117)));
+        assert!(scene.set_keyboard_inset_height(320.0));
+        let rep_kb = scene.step(0.0);
+        assert!(
+            rep_kb.haptic_commands.is_empty(),
+            "keyboard avoidance snap must not emit phantom haptics: {:?}",
+            rep_kb.haptic_commands
+        );
+        let rep_kb_next = scene.step(0.016);
+        assert!(
+            rep_kb_next.haptic_commands.is_empty(),
+            "step after keyboard avoidance snap must not emit phantom haptics: {:?}",
+            rep_kb_next.haptic_commands
+        );
     }
 }

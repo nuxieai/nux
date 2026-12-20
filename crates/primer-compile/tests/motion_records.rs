@@ -4656,7 +4656,100 @@ component Page
 }
 
 #[test]
-fn haptic_unsupported_mode_refuses_scroll_drag_presentation_and_exit_timelines() {
+fn haptic_tracks_compile_for_exit_scroll_drag_presentation_grouped_exit_arm_split_and_haptic_only() {
+    let extract_follow_haptics = |plan: &primer_plan::Plan| -> Vec<(usize, Option<primer_plan::ArmId>, Vec<(u32, u32, f32)>)> {
+        let t = plan.tables();
+        let mut out = Vec::new();
+        for (idx, follow) in t.follows.iter().enumerate() {
+            let p_start = follow.parts.start as usize;
+            let p_end = follow.parts.end().unwrap_or(follow.parts.start) as usize;
+            let mut pulses = Vec::new();
+            for part in &t.follow_parts[p_start..p_end] {
+                if part.kind != primer_plan::KEYFRAME_HAPTIC_TYPE_KEY {
+                    continue;
+                }
+                let c_start = part.constants.start as usize;
+                let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
+                let consts = &t.follow_constants[c_start..c_end];
+                let frame = consts.iter().find_map(|c| match (c.property, &c.value) {
+                    (67, primer_plan::EngineValue::Unsigned(f)) => Some(*f),
+                    _ => None,
+                });
+                let dur = consts.iter().find_map(|c| match (c.property, &c.value) {
+                    (p, primer_plan::EngineValue::Unsigned(d)) if p == primer_plan::KEYFRAME_HAPTIC_DURATION_MS_KEY => Some(*d),
+                    _ => None,
+                });
+                let intensity = consts.iter().find_map(|c| match (c.property, &c.value) {
+                    (p, primer_plan::EngineValue::Number(i)) if p == primer_plan::KEYFRAME_HAPTIC_INTENSITY_KEY => Some(*i),
+                    _ => None,
+                });
+                pulses.push((
+                    frame.expect("KeyFrameHaptic frame"),
+                    dur.expect("KeyFrameHaptic durationMs"),
+                    intensity.expect("KeyFrameHaptic intensity"),
+                ));
+            }
+            out.push((idx, follow.arm, pulses));
+        }
+        out
+    };
+
+    let extract_exit_haptics = |plan: &primer_plan::Plan| -> Vec<(usize, usize, Vec<(u32, u32, f32)>)> {
+        let t = plan.tables();
+        let mut out = Vec::new();
+        for (idx, exit) in t.exit_animations.iter().enumerate() {
+            let o_start = exit.objects.start as usize;
+            let o_end = exit.objects.end().unwrap_or(exit.objects.start) as usize;
+            let mut pulses = Vec::new();
+            for obj in &t.exit_objects[o_start..o_end] {
+                if obj.kind != primer_plan::KEYFRAME_HAPTIC_TYPE_KEY {
+                    continue;
+                }
+                let c_start = obj.constants.start as usize;
+                let c_end = obj.constants.end().unwrap_or(obj.constants.start) as usize;
+                let consts = &t.exit_constants[c_start..c_end];
+                let frame = consts.iter().find_map(|c| match (c.property, &c.value) {
+                    (67, primer_plan::EngineValue::Unsigned(f)) => Some(*f),
+                    _ => None,
+                });
+                let dur = consts.iter().find_map(|c| match (c.property, &c.value) {
+                    (p, primer_plan::EngineValue::Unsigned(d)) if p == primer_plan::KEYFRAME_HAPTIC_DURATION_MS_KEY => Some(*d),
+                    _ => None,
+                });
+                let intensity = consts.iter().find_map(|c| match (c.property, &c.value) {
+                    (p, primer_plan::EngineValue::Number(i)) if p == primer_plan::KEYFRAME_HAPTIC_INTENSITY_KEY => Some(*i),
+                    _ => None,
+                });
+                pulses.push((
+                    frame.expect("Exit KeyFrameHaptic frame"),
+                    dur.expect("Exit KeyFrameHaptic durationMs"),
+                    intensity.expect("Exit KeyFrameHaptic intensity"),
+                ));
+            }
+            out.push((idx, exit.targets.len as usize, pulses));
+        }
+        out
+    };
+
+    let compile_ok_with = |label: &str, main_src: &str, page_src: &str| -> primer_plan::Plan {
+        let files = [("main.pr", main_src), ("page.pr", page_src)];
+        let (plan, _, _) = primer_compile::compile_with_scene(&files, "main", &HEADER)
+            .unwrap_or_else(|refused| panic!("{label} must compile cleanly:\n{}", refused.text(&files)));
+        // Prove PRMP v35 wire round-trip and full loader checks pass.
+        let bytes = primer_plan::encode_plan(plan.tables())
+            .unwrap_or_else(|err| panic!("{label} failed PRMP encode: {err:?}"));
+        let decoded = primer_plan::decode_plan(&bytes)
+            .unwrap_or_else(|err| panic!("{label} failed PRMP decode: {err:?}"));
+        let reloaded = primer_plan::Plan::load(decoded, &primer_plan::Provides::nothing())
+            .unwrap_or_else(|err| panic!("{label} failed PRMP reload: {err:?}"));
+        assert!(reloaded.tables().uses_haptics(), "{label} must set uses_haptics()");
+        reloaded
+    };
+    let compile_ok = |label: &str, page_src: &str| -> primer_plan::Plan {
+        compile_ok_with(label, MAIN, page_src)
+    };
+
+    // 1. Scroll-timeline follow with visual + haptic track.
     let scroll_page = r#"keyframes rumble
   0% opacity=0.5
   100% opacity=1
@@ -4676,39 +4769,44 @@ component Page
           button press=close
             text "Close"
 "#;
-    let got_scroll = refusals(scroll_page);
-    assert!(
-        got_scroll.iter().any(|(id, _)| *id == "haptic.unsupported_mode"),
-        "expected haptic.unsupported_mode for scroll-timeline: {got_scroll:?}"
-    );
+    let scroll_plan = compile_ok("scroll follow", scroll_page);
+    let scroll_follows = extract_follow_haptics(&scroll_plan);
+    assert_eq!(scroll_follows.len(), 1);
+    assert_eq!(scroll_follows[0].2, vec![(500, 20, 0.8)]);
 
+    // 2. Drag-timeline follow with visual + haptic track.
     let drag_page = r#"keyframes rumble
   0% opacity=0.5
   100% opacity=1
   haptic
-    50% duration=20ms intensity=0.8
+    50% duration=25ms intensity=0.75
 
 component Page
   props
     close: action
   view
     column
-      box -primer-drag-timeline="--pull y 200" animation="rumble" animation-timeline="--pull"
+      box swipedown=close -primer-drag-timeline="--pull y" animation="rumble" animation-timeline="--pull"
         text "Drag"
       button press=close
         text "Close"
 "#;
-    let got_drag = refusals(drag_page);
-    assert!(
-        got_drag.iter().any(|(id, _)| *id == "haptic.unsupported_mode"),
-        "expected haptic.unsupported_mode for -primer-drag-timeline: {got_drag:?}"
-    );
+    let drag_plan = compile_ok("drag follow", drag_page);
+    let drag_follows = extract_follow_haptics(&drag_plan);
+    assert_eq!(drag_follows.len(), 1);
+    assert_eq!(drag_follows[0].2, vec![(500, 25, 0.75)]);
 
+    // 3. Presentation-timeline follow (mixed + haptic-only).
     let pres_page = r#"keyframes rumble
   0% opacity=0.5
   100% opacity=1
   haptic
     50% duration=20ms intensity=0.8
+
+keyframes buzz_only
+  haptic
+    25% duration=15ms intensity=0.6
+    75% duration=30ms intensity=0.9
 
 component Page
   props
@@ -4717,20 +4815,29 @@ component Page
     column
       box animation="rumble" animation-timeline="-primer-presentation"
         text "Card"
+      box animation="buzz_only" animation-timeline="-primer-presentation"
+        text "HapticOnly"
       button press=close
         text "Close"
 "#;
-    let got_pres = refusals(pres_page);
-    assert!(
-        got_pres.iter().any(|(id, _)| *id == "haptic.unsupported_mode"),
-        "expected haptic.unsupported_mode for animation-timeline=-primer-presentation: {got_pres:?}"
-    );
+    let main_custom = MAIN.replace("presentation=\"cover\"", "presentation=\"custom\"");
+    let pres_plan = compile_ok_with("presentation follow", &main_custom, pres_page);
+    assert_eq!(pres_plan.tables().follows.len(), 2);
+    assert!(pres_plan.tables().follows.iter().all(|f| matches!(f.source, primer_plan::FollowRef::Presentation)));
+    let pres_follows = extract_follow_haptics(&pres_plan);
+    assert_eq!(pres_follows[0].2, vec![(500, 20, 0.8)]);
+    assert_eq!(pres_follows[1].2, vec![(250, 15, 0.6), (750, 30, 0.9)]);
 
+    // 4. Exit animation (mixed visual + haptic deduplicated to 1 slot, plus haptic-only exit).
     let exit_page = r#"keyframes fade_out
   0ms opacity=1
   200ms opacity=0
   haptic
     0ms duration=20ms intensity=0.6
+
+keyframes haptic_bye
+  haptic
+    50ms duration=30ms intensity=0.85
 
 component Page
   props
@@ -4741,14 +4848,113 @@ component Page
       if open
         box -primer-exit-animation="fade_out"
           text "Bye"
+      if open
+        box -primer-exit-animation="haptic_bye"
+          text "BuzzBye"
       button press=close
         text "Close"
 "#;
-    let got_exit = refusals(exit_page);
-    assert!(
-        got_exit.iter().any(|(id, _)| *id == "haptic.unsupported_mode"),
-        "expected haptic.unsupported_mode for -primer-exit-animation: {got_exit:?}"
-    );
+    let exit_plan = compile_ok("mixed + haptic-only exit", exit_page);
+    let exits = extract_exit_haptics(&exit_plan);
+    assert_eq!(exits.len(), 2);
+    assert_eq!(exits[0].1, 1, "mixed exit visual + haptic on same box must share 1 ExitTargetRow slot");
+    assert_eq!(exits[0].2, vec![(0, 20, 0.6)]);
+    assert_eq!(exits[1].1, 1, "haptic-only exit must emit 1 ExitTargetRow slot for its owner");
+    assert_eq!(exits[1].2, vec![(50, 30, 0.85)]);
+
+    // 5. Grouped exit (parent + child both carry exit haptics, child delayed).
+    let grouped_exit_page = r#"keyframes parent_out
+  0ms opacity=1
+  200ms opacity=0
+  haptic
+    0ms duration=20ms intensity=0.5
+
+keyframes child_out
+  haptic
+    100ms duration=30ms intensity=0.9
+
+component Page
+  props
+    close: action
+  state open = true
+  view
+    column
+      if open
+        column -primer-exit-animation="parent_out"
+          box -primer-exit-animation="child_out 200ms 50ms"
+            text "Child"
+      button press=close
+        text "Close"
+"#;
+    let grouped_plan = compile_ok("grouped exit", grouped_exit_page);
+    let grouped_exits = extract_exit_haptics(&grouped_plan);
+    assert_eq!(grouped_exits.len(), 1, "grouped exit lowers into one leaving-root ExitAnimationRow");
+    assert_eq!(grouped_exits[0].1, 2, "parent and child each get their own ExitTargetRow slot");
+    // Child haptic at 100ms (out of 130ms natural length) stretched to 200ms => ~153.85ms, plus 50ms delay => ~204ms.
+    assert_eq!(grouped_exits[0].2.len(), 2);
+    assert_eq!(grouped_exits[0].2[0], (0, 20, 0.5));
+    assert_eq!(grouped_exits[0].2[1].1, 30);
+    assert!((grouped_exits[0].2[1].2 - 0.9).abs() < 1e-4);
+    assert!(grouped_exits[0].2[1].0 >= 200 && grouped_exits[0].2[1].0 <= 210, "delayed child beat: {:?}", grouped_exits[0].2[1]);
+
+    // 6. Arm-split follow: player at root (`arm=None`) drives heading inside `if show` (`arm=Some`),
+    //    must attach haptic track ONLY to owner's arm (`None`) with zero duplicate pulses.
+    let arm_split_page = r#"keyframes split_scroll
+  "child"
+    0% opacity=0.2
+    100% opacity=1
+  haptic
+    50% duration=25ms intensity=0.7
+
+component Page
+  props
+    close: action
+  state show = true
+  view
+    column height="100%" animation="split_scroll" animation-timeline="--list"
+      if show
+        box id="child"
+          text "Conditional"
+      scroll flex=1 scroll-timeline="--list y"
+        column
+          text "Row"
+          button press=close
+            text "Close"
+"#;
+    let split_plan = compile_ok("arm-split follow", arm_split_page);
+    let split_follows = extract_follow_haptics(&split_plan);
+    assert_eq!(split_follows.len(), 2, "cross-arm follow must split into 2 FollowRows: {split_follows:?}");
+    let with_haptics: Vec<_> = split_follows.iter().filter(|(_, _, p)| !p.is_empty()).collect();
+    let without_haptics: Vec<_> = split_follows.iter().filter(|(_, _, p)| p.is_empty()).collect();
+    assert_eq!(with_haptics.len(), 1, "haptic track must attach only to owner_arm (no duplicate pulses): {split_follows:?}");
+    assert_eq!(with_haptics[0].1, None, "owner_arm at root is None");
+    assert_eq!(with_haptics[0].2, vec![(500, 25, 0.7)]);
+    assert_eq!(without_haptics.len(), 1);
+    assert!(without_haptics[0].1.is_some(), "visual heading inside `if` sits in created arm");
+
+    // 7. Haptic-only scroll follow (zero visual tracks).
+    let haptic_only_scroll = r#"keyframes ticks
+  haptic
+    20% duration=15ms intensity=0.5
+    80% duration=20ms intensity=0.9
+
+component Page
+  props
+    close: action
+  view
+    column height="100%"
+      box animation="ticks" animation-timeline="--list"
+        text "Detents"
+      scroll flex=1 scroll-timeline="--list y"
+        column
+          text "Item"
+          button press=close
+            text "Close"
+"#;
+    let haptic_scroll_plan = compile_ok("haptic-only scroll follow", haptic_only_scroll);
+    let haptic_scroll_follows = extract_follow_haptics(&haptic_scroll_plan);
+    assert_eq!(haptic_scroll_follows.len(), 1);
+    assert_eq!(haptic_scroll_follows[0].2, vec![(200, 15, 0.5), (800, 20, 0.9)]);
 }
 
 #[test]

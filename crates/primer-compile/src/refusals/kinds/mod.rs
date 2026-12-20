@@ -152,7 +152,6 @@ mod haptic_intensity;
 mod haptic_order;
 mod haptic_overlap;
 mod haptic_preset;
-mod haptic_unsupported_mode;
 mod host_one_name;
 mod id_not_text;
 mod id_twice;
@@ -685,7 +684,6 @@ pub mod public {
     pub use super::haptic_order::HAPTIC_ORDER;
     pub use super::haptic_overlap::HAPTIC_OVERLAP;
     pub use super::haptic_preset::HAPTIC_PRESET;
-    pub use super::haptic_unsupported_mode::HAPTIC_UNSUPPORTED_MODE;
     pub use super::host_one_name::HOST_ONE_NAME;
     pub use super::id_not_text::ID_NOT_TEXT;
     pub use super::id_twice::ID_TWICE;
@@ -1219,7 +1217,6 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(haptic_order::ORDER), haptic_order::HAPTIC_ORDER),
     (Some(haptic_overlap::ORDER), haptic_overlap::HAPTIC_OVERLAP),
     (Some(haptic_preset::ORDER), haptic_preset::HAPTIC_PRESET),
-    (Some(haptic_unsupported_mode::ORDER), haptic_unsupported_mode::HAPTIC_UNSUPPORTED_MODE),
     (Some(host_one_name::ORDER), host_one_name::HOST_ONE_NAME),
     (Some(id_not_text::ORDER), id_not_text::ID_NOT_TEXT),
     (Some(id_twice::ORDER), id_twice::ID_TWICE),
@@ -1838,7 +1835,6 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/haptic_order.rs", haptic_order::HAPTIC_ORDER),
     ("src/refusals/kinds/haptic_overlap.rs", haptic_overlap::HAPTIC_OVERLAP),
     ("src/refusals/kinds/haptic_preset.rs", haptic_preset::HAPTIC_PRESET),
-    ("src/refusals/kinds/haptic_unsupported_mode.rs", haptic_unsupported_mode::HAPTIC_UNSUPPORTED_MODE),
     ("src/refusals/kinds/host_one_name.rs", host_one_name::HOST_ONE_NAME),
     ("src/refusals/kinds/id_not_text.rs", id_not_text::ID_NOT_TEXT),
     ("src/refusals/kinds/id_twice.rs", id_twice::ID_TWICE),
@@ -2807,7 +2803,6 @@ const _: () = {
     let _: u32 = haptic_order::ORDER;
     let _: u32 = haptic_overlap::ORDER;
     let _: u32 = haptic_preset::ORDER;
-    let _: u32 = haptic_unsupported_mode::ORDER;
     let _: u32 = host_one_name::ORDER;
     let _: u32 = id_not_text::ORDER;
     let _: u32 = id_twice::ORDER;
