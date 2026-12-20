@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "nux-binary"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "nux-schema",
  "nux-script-signature",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "nux-engine"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "nux-kernels",
  "nux-luau-vm",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "nux-fuzz"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "libfuzzer-sys",
  "nux-binary",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "nux-image-codec"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "image-webp",
  "jpeg-decoder",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "nux-kernels"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytemuck",
  "harfrust",
@@ -342,21 +342,21 @@ dependencies = [
 
 [[package]]
 name = "nux-luau-ast"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "nux-luau-common",
 ]
 
 [[package]]
 name = "nux-luau-bytecode"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "nux-luau-common",
 ]
 
 [[package]]
 name = "nux-luau-common"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "libc",
  "smallvec",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "nux-luau-compiler"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "nux-luau-ast",
  "nux-luau-bytecode",
@@ -374,11 +374,11 @@ dependencies = [
 
 [[package]]
 name = "nux-luau-vm"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "nux-model3d"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "flate2",
  "miniz_oxide",
@@ -389,11 +389,11 @@ dependencies = [
 
 [[package]]
 name = "nux-ore-metal"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "nux-render-api"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "nux-riv-convert"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "nux-binary",
  "nux-engine",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "nux-runtime"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytemuck",
  "harfrust",
@@ -441,15 +441,15 @@ dependencies = [
 
 [[package]]
 name = "nux-schema"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "nux-script-signature"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "nux-scripting"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "nux-image-codec",
  "nux-luau-ast",
