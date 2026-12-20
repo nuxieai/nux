@@ -83,7 +83,7 @@ use nux_scene_driver::{
 use crate::adopt::{AdoptRefused, ElementKey, IdRemap};
 use crate::engine_path::{NuxMachineBytes, NuxMachineScenePathSegment, NuxMachineSceneObject, NuxMachineSceneRowKey};
 use crate::rows::{Held, Row, carry};
-use crate::world::{Clock, World, decode_persisted_state_json, decode_resource_json, is_host_settable_resource, keep_this_launch, time_of_day};
+use crate::world::{Clock, World, decode_persisted_state_json, decode_reply_json, decode_resource_json, is_host_settable_resource, keep_this_launch, time_of_day};
 
 /// The number of the first record a session makes. Each record after one
 /// that has ended takes the next number, as the harness does.
@@ -9295,6 +9295,71 @@ impl Delivery<'_> {
                     value_of(t, *ty, value)?;
                 }
             }
+            s.device.disk.call_arrivals.remove(index);
+            Ok(())
+        })
+        .0
+    }
+
+    /// Replies to an outgoing send or source read `call` with a UTF-8 JSON
+    /// payload decoded strictly against the call's declared answer type.
+    /// Supports list-valued fields, optionals, and nested shapes (such as
+    /// `HealthAccessResult` and `MediaPickResult`) that flat `NuxMachineValue`
+    /// field arrays cannot represent.
+    pub fn reply_json(self, call: CallId, json: &str, now: i64) -> Result<(), Status> {
+        self.run(|s| {
+            let t = s.plan.tables();
+            if let Some(record) = s.device.alive.copy.as_ref() {
+                let sent = record.mutations().iter().enumerate().find_map(|(m, held)| {
+                    held.out
+                        .iter()
+                        .any(|out| out.id == call)
+                        .then(|| t.mutations.get(m).map(|row| (row.ty, false)))
+                        .flatten()
+                });
+                let asked = || {
+                    let read = primer_plan::ReadId(
+                        u32::try_from(record.reads().iter().position(|held| held.out == Some(call))?).ok()?,
+                    );
+                    Some((t.read_answer(read)?, t.read(read)?.answer.is_some()))
+                };
+                if let Some((answer, stated)) = sent.or_else(asked) {
+                    let reply = match decode_reply_json(t, answer, json) {
+                        Some(values) => Reply::Value(values),
+                        None if stated => Reply::Failure(Failure::shape()),
+                        None => return Err(Status::ReplyDoesNotFit),
+                    };
+                    s.deliver(EventKind::Reply { call, reply }, Moment(now))?;
+                    if !s.has_out(call) {
+                        s.device.disk.call_arrivals.retain(|one| one.call != call);
+                        s.device.alive.read_arrivals.retain(|one| one.call != call);
+                    }
+                    return Ok(());
+                }
+            }
+            if s.device.alive.copy.is_none() && s.device.disk.call_arrivals.is_empty() {
+                return Err(Status::NoRecord);
+            }
+            if s.device.alive.sent.contains(&call) {
+                return Err(Status::UnknownCall);
+            }
+            let Some(index) = s.device.disk.call_arrivals.iter().position(|one| one.call == call) else {
+                return Err(Status::UnknownCall);
+            };
+            let send = s.device.disk.call_arrivals.get(index).ok_or(Status::UnknownCall)?.send;
+            let answer = t
+                .externs
+                .get(send.index())
+                .and_then(|row| row.answer)
+                .or_else(|| {
+                    t.reads
+                        .iter()
+                        .enumerate()
+                        .find(|(_, r)| r.source == send)
+                        .and_then(|(idx, _)| u32::try_from(idx).ok().and_then(|i| t.read_answer(primer_plan::ReadId(i))))
+                })
+                .ok_or(Status::UnknownCall)?;
+            decode_reply_json(t, answer, json).ok_or(Status::ReplyDoesNotFit)?;
             s.device.disk.call_arrivals.remove(index);
             Ok(())
         })

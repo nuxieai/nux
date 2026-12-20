@@ -1055,6 +1055,40 @@ pub(crate) fn decode_resource_json(t: &Tables, ty: TypeId, json: &str) -> Option
     t.fits(&value, ty).then_some(value)
 }
 
+/// Decodes a host-supplied UTF-8 JSON reply payload strictly against `answer`
+/// in `t`, returning the positional answer values expected by `Reply::Value`
+/// (the shape's fields in declaration order when `answer` is a shape, or a
+/// single-element vector otherwise). Supports lists, optionals, and nested
+/// shapes while rejecting duplicate keys, trailing bytes, unknown fields, and
+/// values exceeding `primer-plan`'s `admitted_inside_some` limits.
+pub(crate) fn decode_reply_json(t: &Tables, answer: TypeId, json: &str) -> Option<Vec<Value>> {
+    if json.len() > MAX_RESOURCE_JSON_BYTES {
+        return None;
+    }
+    let mut parser = JsonParser::new(json);
+    let parsed = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return None;
+    }
+    let parts = t.answer_parts(answer)?;
+    let mut remaining_size = MAX_VALUE_SIZE.saturating_sub(1);
+    let value = decode_json_value(t, answer, &parsed, 1, &mut remaining_size)?;
+    value.measure().filter(|m| m.admitted_inside_some())?;
+    if !t.fits(&value, answer) {
+        return None;
+    }
+    match t.type_kind(answer)? {
+        TypeKind::Shape { .. } => {
+            let Value::Record(ref fields) = value else {
+                return None;
+            };
+            (fields.len() == parts.types().len()).then(|| fields.clone())
+        }
+        _ => Some(vec![value]),
+    }
+}
+
 /// Decodes a UTF-8 JSON object mapping author-marked `persist` root slot names
 /// to their typed Primer values (used when resuming from a hosted web surface).
 /// An empty or whitespace-only payload returns an empty list.

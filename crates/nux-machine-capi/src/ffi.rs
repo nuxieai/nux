@@ -1890,6 +1890,28 @@ pub unsafe extern "C" fn nux_machine_reply(
 }
 
 /// # Safety
+/// `session` must be NULL or a live session; `json` must be readable for
+/// `json.len` UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_reply_json(
+    session: *mut NuxMachineSession,
+    call: NuxMachineCallId,
+    json: NuxMachineStr,
+    now: i64,
+) -> u32 {
+    ffi_guard(|| {
+        delivering(session, |delivery| {
+            // SAFETY: the caller promises `json` is readable for its length.
+            let json = match unsafe { json.read() } {
+                Ok(json) => json,
+                Err(status) => return status,
+            };
+            code(delivery.reply_json(call.id(), json, now))
+        })
+    })
+}
+
+/// # Safety
 /// `session` must be NULL or a live session.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_machine_wake(session: *mut NuxMachineSession, now: i64) -> u32 {
