@@ -578,3 +578,96 @@ component Home
     let (code, out) = call(&["check", deep_s]);
     assert_eq!(code, REFUSED, "9-level deep tree must still be refused under profile=experience:\n{out}");
 }
+
+#[test]
+fn init_nuxie_scaffolds_cloud_experience_and_check_accepts_targets_and_strict_media() {
+    let tmp = TempDir::new("nuxie-init-targets-media");
+    let exp_dir = tmp.path.join("paywall");
+    let exp_s = exp_dir.to_str().unwrap();
+
+    // 1. `nux init --nuxie` emits `platform = "nuxie"` with omitted targets.
+    let (code, out) = call(&["init", exp_s, "--nuxie", "--json"]);
+    assert_eq!(code, CLEAN, "nux init --nuxie failed:\n{out}");
+    let init_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(init_json["platform"].as_str(), Some("nuxie"));
+    let toml_text = fs::read_to_string(exp_dir.join("nux.toml")).unwrap();
+    assert!(toml_text.contains("platform = \"nuxie\""), "{toml_text}");
+
+    // Combining `--nuxie` and `--platform` is rejected.
+    let (code, _) = call(&["init", exp_s, "--nuxie", "--platform", "standalone", "--force"]);
+    assert_eq!(code, WRONG);
+
+    // 2. `nux check` passes with omitted targets and with explicit `[experience].targets`.
+    let (code, out) = call(&["check", exp_s]);
+    assert_eq!(code, CLEAN, "{out}");
+    fs::write(
+        exp_dir.join("nux.toml"),
+        "[experience]\nroot = \"main\"\nplatform = \"nuxie\"\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n",
+    )
+    .unwrap();
+    let (code, out) = call(&["check", exp_s]);
+    assert_eq!(code, CLEAN, "nux check with valid targets failed:\n{out}");
+
+    // Invalid target pair in `nux.toml` fails `nux check` cleanly.
+    fs::write(
+        exp_dir.join("nux.toml"),
+        "[experience]\nroot = \"main\"\nplatform = \"nuxie\"\ntargets = [\"ios:google_play\"]\n",
+    )
+    .unwrap();
+    let (code, out) = call(&["check", exp_s]);
+    assert_eq!(code, WRONG, "invalid target pair must fail nux check:\n{out}");
+
+    // 3. `nux check` passes by default with unresolved `nuxie/media`, while
+    //    `nux check --strict-media` fails with exit 1 and reports `missing_media`.
+    let media_dir = TempDir::new("strict-media-check");
+    media_dir.write("nux.toml", "[experience]\nplatform = \"nuxie\"\n");
+    media_dir.write(
+        "main.pr",
+        r#"use picture from "nuxie/media"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource hero = picture(model="nano-banana-2", prompt="a calm mountain lake at sunrise")
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home art=hero.address
+
+component Home
+  props
+    art: string
+
+  view
+    column
+      image art width=300 height=200
+"#,
+    );
+    let media_s = media_dir.path.to_str().unwrap();
+
+    let (code, out) = call(&["check", media_s]);
+    assert_eq!(code, CLEAN, "default nux check must pass with unresolved cloud media:\n{out}");
+
+    let (code, out_strict_text) = call(&["check", media_s, "--strict-media"]);
+    assert_eq!(code, REFUSED, "--strict-media must fail when media is unresolved:\n{out_strict_text}");
+    assert!(out_strict_text.contains("missing media:"), "{out_strict_text}");
+    assert!(out_strict_text.contains("main.pr"), "{out_strict_text}");
+
+    let (code, out_strict_json) = call(&["check", media_s, "--strict-media", "--json"]);
+    assert_eq!(code, REFUSED, "--strict-media --json must fail:\n{out_strict_json}");
+    let parsed: serde_json::Value = serde_json::from_str(&out_strict_json).unwrap();
+    let missing = parsed["missing_media"].as_array().expect("missing_media array");
+    assert_eq!(missing.len(), 1, "{out_strict_json}");
+    assert_eq!(missing[0]["key"].as_str(), Some("hero"));
+    assert_eq!(missing[0]["file"].as_str(), Some("main.pr"));
+    assert_eq!(missing[0]["kind"].as_str(), Some("picture"));
+}

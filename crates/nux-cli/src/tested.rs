@@ -37,7 +37,16 @@ pub(crate) fn failures(tested: &[Tested]) -> impl Iterator<Item = &Written> {
     tested.iter().filter_map(|test| test.failure.as_ref()).map(|failure| &failure.at)
 }
 
-/// Controls test filtering and per-test listing in [`text`] and [`json`].
+/// Unresolved `nuxie/media` step surfaced under `--strict-media`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissingMedia {
+    pub(crate) key: String,
+    pub(crate) file: String,
+    pub(crate) line: u32,
+    pub(crate) kind: &'static str,
+}
+
+/// Controls test filtering, per-test listing, and strict media gating in [`text`] and [`json`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ReportOptions {
     /// Active `--filter <pattern>` substring filter, if any.
@@ -46,6 +55,10 @@ pub(crate) struct ReportOptions {
     pub(crate) total_tests: usize,
     /// When `true` (`nux test`), prints per-test status lines (`ok` / `FAIL`).
     pub(crate) list_tests: bool,
+    /// When `true` (`--strict-media`), missing generated media fails `nux check`.
+    pub(crate) strict_media: bool,
+    /// Unresolved `nuxie/media` steps observed during the resolved-media compile.
+    pub(crate) missing_media: Vec<MissingMedia>,
 }
 
 fn test_label(test: &Tested) -> String {
@@ -131,6 +144,15 @@ pub(crate) fn text(
     out.push_str(&warnings.explain().unwrap_or_default());
     if !media.is_empty() {
         out.push_str(&format_media_summary(media));
+    }
+    if options.strict_media && !options.missing_media.is_empty() {
+        for item in &options.missing_media {
+            let _ = writeln!(
+                out,
+                "missing media: `{}` ({}:{}) has no resolved {} in `.nuxie/media/`.",
+                item.key, item.file, item.line, item.kind
+            );
+        }
     }
     out
 }
@@ -254,8 +276,26 @@ pub(crate) fn json(
         }
         None => String::new(),
     };
+    let missing_media_field = if options.strict_media {
+        let items: Vec<String> = options
+            .missing_media
+            .iter()
+            .map(|item| {
+                format!(
+                    "{{\"key\":{},\"file\":{},\"line\":{},\"kind\":{}}}",
+                    json_string(&item.key),
+                    json_string(&item.file),
+                    item.line,
+                    json_string(item.kind),
+                )
+            })
+            .collect();
+        format!(",\"missing_media\":[{}]", items.join(","))
+    } else {
+        String::new()
+    };
     format!(
-        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}{filter_fields}}}\n",
+        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}{missing_media_field}{filter_fields}}}\n",
         json_string(warnings::FIELD),
         warnings.json(),
         json_string(warnings::MORE_FIELD),
@@ -311,7 +351,7 @@ mod tests {
                 properties: Vec::new(),
             },
         ];
-        let options = ReportOptions { filter: None, total_tests: 2, list_tests: false };
+        let options = ReportOptions { filter: None, total_tests: 2, list_tests: false, ..ReportOptions::default() };
         let out = text(&[("main.pr", "")], &tested, &Warnings::default(), &[], &options);
         assert_eq!(
             out,

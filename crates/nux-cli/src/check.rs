@@ -59,7 +59,7 @@ use crate::{CLEAN, JSON, REFUSED, asks_help, json_asked, lossy, usage};
 
 pub(crate) const USAGE: &str = concat!(
     "  nux check <folder> [--json] [--root <name>] [--filter <pattern>] [--lib <pkg>=<dir>]...
-            [--standalone | --platform <standalone|nuxie>]
+            [--standalone | --platform <standalone|nuxie>] [--strict-media]
       Compiles every .pr file under the folder, in the folders under it
       too, runs its tests, and prints what the compiler and the tests say:
       as text, or with --json as one JSON value. Tests are written in test
@@ -67,11 +67,13 @@ pub(crate) const USAGE: &str = concat!(
       <pattern> to run only tests or takes whose name matches the substring
       (case-insensitive). Every other file under the folder is handed in
       beside them, for an image to show, and media.lock resolves any chosen
-      generated media present under .nuxie/media/. Symbolic links are not
-      followed. The root is the file --root names, by its path in the
-      folder without .pr, or main. External pure-Primer declaration
-      libraries configured in nux.toml `[libraries]` or passed via repeatable
-      `--lib <pkg>=<dir>` resolve `<pkg>/<module>` imports.
+      generated media present under .nuxie/media/. Pass --strict-media to
+      fail when any nuxie/media step lacks resolved local media under
+      .nuxie/media/. Symbolic links are not followed. The root is the file
+      --root names, by its path in the folder without .pr, or main. External
+      pure-Primer declaration libraries configured in nux.toml `[libraries]`
+      or passed via repeatable `--lib <pkg>=<dir>` resolve `<pkg>/<module>`
+      imports.
       With --standalone or --platform standalone (or `platform = \"standalone\"`
       in nux.toml), enforces the standalone compile-time gate (refusing `nuxie/*`
       cloud libraries, `server` declarations, `goal`, and away tasks).
@@ -81,8 +83,8 @@ pub(crate) const USAGE: &str = concat!(
       printed with its fix, and the exit code is the same with it or
       without.
       Exits 0 when the program compiles and its tests pass, 1 when it is
-      refused, a test fails, or --filter matches no test, and 2 when the
-      command itself is wrong.
+      refused, a test fails, --strict-media finds unresolved media, or
+      --filter matches no test, and 2 when the command itself is wrong.
 "
 );
 
@@ -114,6 +116,8 @@ pub(crate) const LIB_FLAG: &str = "--lib";
 pub(crate) const STANDALONE_FLAG: &str = "--standalone";
 /// Explicit target platform flag (`standalone` or `nuxie`).
 pub(crate) const PLATFORM_FLAG: &str = "--platform";
+/// Fails `nux check` when any `nuxie/media` step lacks resolved media under `.nuxie/media/`.
+pub(crate) const STRICT_MEDIA_FLAG: &str = "--strict-media";
 
 /// Parses a `--platform <value>` argument into [`TargetPlatform`].
 pub(crate) fn parse_platform_arg(raw: &str) -> Result<TargetPlatform, Said> {
@@ -357,6 +361,7 @@ struct Asked {
     filter: Option<String>,
     libs: Vec<(String, PathBuf)>,
     platform: Option<TargetPlatform>,
+    strict_media: bool,
 }
 
 pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
@@ -441,6 +446,7 @@ fn run_command_with_runner(
         asked.json,
         asked.filter.as_deref(),
         list_tests,
+        asked.strict_media,
         runner,
     );
     let (written, code) = said_of(&checked, asked.json);
@@ -484,12 +490,15 @@ pub(crate) struct Pointed {
 }
 
 impl Checked {
-    /// Whether the program compiles and every selected test passes.
+    /// Whether the program compiles, every selected test passes, and (under
+    /// `--strict-media`) every `nuxie/media` step resolves locally.
     pub(crate) fn passed(&self) -> bool {
         match &self.outcome {
             Outcome::Refused(_) => false,
             Outcome::Tested(tested, _, _, options) => {
                 if options.filter.is_some() && tested.is_empty() {
+                    false
+                } else if options.strict_media && !options.missing_media.is_empty() {
                     false
                 } else {
                     primer_folder::passed(tested)
@@ -524,7 +533,17 @@ impl Checked {
                 let faults = refused.faults.iter().filter_map(|fault| fault.place.as_ref()).map(|spot| self.pointed_at(&spot.file, spot.at.start.line));
                 refusals.chain(faults).collect()
             }
-            Outcome::Tested(tested, _, _, _) => tested::failures(tested).map(|at| Pointed { file: at.file.clone(), line: at.line }).collect(),
+            Outcome::Tested(tested, _, _, options) => {
+                let mut items: Vec<Pointed> = tested::failures(tested)
+                    .map(|at| Pointed { file: at.file.clone(), line: at.line })
+                    .collect();
+                if options.strict_media {
+                    for missing in &options.missing_media {
+                        items.push(Pointed { file: missing.file.clone(), line: missing.line });
+                    }
+                }
+                items
+            }
         };
         let mut pointed: Vec<Pointed> = Vec::new();
         for one in found {
@@ -619,6 +638,7 @@ pub(crate) fn compiled_with_libraries(
         host_modules,
         collect_properties,
         None,
+        false,
         false,
         &nux_standalone_harness::StandaloneTestRunner,
     )
@@ -851,6 +871,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
     collect_properties: bool,
     filter: Option<&str>,
     list_tests: bool,
+    strict_media: bool,
     runner: &dyn TestRunner,
 ) -> Checked {
     let Loaded { files, assets } = loaded;
@@ -878,6 +899,35 @@ pub(crate) fn compiled_with_libraries_and_runner(
             if let Some(refused) = validate_model3d_assets(folder, &built) {
                 Outcome::Refused(refused)
             } else {
+                // Capture unresolved `nuxie/media` steps from the resolved-media compile
+                // before re-compiling the stand-in build used for deterministic `.test.pr` runs.
+                let missing_media: Vec<tested::MissingMedia> = if strict_media {
+                    built
+                        .media_steps
+                        .iter()
+                        .filter(|step| step.chosen.is_none())
+                        .map(|step| {
+                            let with_ext = format!("{}{SOURCE}", step.file);
+                            let file = if files.iter().any(|(path, _)| path == &with_ext) {
+                                with_ext
+                            } else {
+                                step.file.clone()
+                            };
+                            let kind = match step.kind {
+                                primer_compile::MediaKind::Picture => "picture",
+                                primer_compile::MediaKind::Video => "video",
+                            };
+                            tested::MissingMedia {
+                                key: step.key.clone(),
+                                file,
+                                line: step.line,
+                                kind,
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 // Keep `.test.pr` execution deterministic and identical to hosted
                 // publication checks (`nuxie-experience-authority/src/repo/nux.rs`):
                 // validate resolved `media.lock` assets above, then run tests on the
@@ -917,6 +967,8 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             filter: filter.map(str::to_owned),
                             total_tests,
                             list_tests,
+                            strict_media,
+                            missing_media,
                         };
                         Outcome::Tested(tested, built.warnings, built.media_summary, report)
                     }
@@ -996,6 +1048,7 @@ fn asked(args: &[OsString], command_name: &str) -> Result<Asked, Said> {
     let mut libs: Vec<(String, PathBuf)> = Vec::new();
     let mut standalone_flag = false;
     let mut platform_flag: Option<TargetPlatform> = None;
+    let mut strict_media = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         if arg == JSON {
@@ -1003,6 +1056,11 @@ fn asked(args: &[OsString], command_name: &str) -> Result<Asked, Said> {
                 return Err(twice(JSON));
             }
             json = true;
+        } else if arg == STRICT_MEDIA_FLAG {
+            if strict_media {
+                return Err(twice(STRICT_MEDIA_FLAG));
+            }
+            strict_media = true;
         } else if arg == STANDALONE_FLAG {
             if standalone_flag {
                 return Err(twice(STANDALONE_FLAG));
@@ -1082,7 +1140,7 @@ fn asked(args: &[OsString], command_name: &str) -> Result<Asked, Said> {
     let Some(folder) = folder else {
         return Err(Said::about_line(&said::NO_FOLDER, "no folder is named".to_string()));
     };
-    Ok(Asked { folder, json, root, filter, libs, platform })
+    Ok(Asked { folder, json, root, filter, libs, platform, strict_media })
 }
 
 /// Whether an argument is written as a flag: it starts with `-` and is
@@ -1331,7 +1389,7 @@ mod tests {
                 vec![saves],
                 warnings,
                 Vec::new(),
-                tested::ReportOptions { filter: None, total_tests: 1, list_tests: false },
+                tested::ReportOptions { filter: None, total_tests: 1, list_tests: false, ..tested::ReportOptions::default() },
             ),
         }
     }

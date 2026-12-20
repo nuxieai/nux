@@ -132,7 +132,17 @@ pub fn media_video_poster_hash(path: &str) -> Option<&str> {
 /// in Nux: it holds the root's file, `main.pr`, at its top. Each path is
 /// a file's path inside the folder, with `/` between its parts.
 pub fn is_nux_folder<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
-    paths.into_iter().any(|path| path.strip_suffix(SOURCE) == Some(ROOT))
+    is_nux_folder_with_config(paths, None)
+}
+
+/// Whether the folder whose files are at `paths` holds the configured Primer
+/// root `.pr` file (`[experience].root` in `nux.toml`, defaulting to `main.pr`).
+pub fn is_nux_folder_with_config<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    config: Option<&project_config::ProjectConfig>,
+) -> bool {
+    let root_source = project_config::folder_root_source(config);
+    paths.into_iter().any(|path| path == root_source)
 }
 
 /// The names a picture's file ends in, a font's, a video's, and a shader's, in lower case.

@@ -186,6 +186,7 @@ pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &d
         false,
         None,
         false,
+        false,
         runner,
     );
     if let Err(error) = file.write_all(note(&asked.given, &checked).as_bytes()) {

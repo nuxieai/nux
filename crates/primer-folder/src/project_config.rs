@@ -8,6 +8,7 @@
 //! root = "main"
 //! bundle_id = "com.acme.onboarding"
 //! platform = "standalone" # or "nuxie"
+//! targets = ["ios:apple_app_store", "android:google_play"]
 //! version = 1
 //!
 //! [libraries]
@@ -24,6 +25,68 @@ use primer_compile::library::{
     is_reserved_host_module_tag, is_reserved_package_prefix, is_valid_host_module_tag,
     is_valid_package_prefix,
 };
+
+/// Canonical supported `<runtime>:<distribution>` target pairs in registry order
+/// (mirroring `APP_PLATFORM_PAIR_REGISTRY` in `packages/models`).
+pub const SUPPORTED_TARGET_PAIRS: &[(&str, &str)] = &[
+    ("ios:apple_app_store", "iOS from the App Store"),
+    ("ios:direct", "iOS distributed directly"),
+    ("android:google_play", "Android from Google Play"),
+    ("android:amazon_appstore", "Android from the Amazon Appstore"),
+    ("android:direct", "Android distributed directly"),
+    ("macos:apple_app_store", "macOS from the App Store"),
+    ("macos:direct", "macOS distributed directly"),
+    ("web:web", "Web"),
+];
+
+/// Returns `true` when `pair` is a supported canonical `<runtime>:<distribution>` target.
+pub fn is_supported_target_pair(pair: &str) -> bool {
+    SUPPORTED_TARGET_PAIRS.iter().any(|(key, _)| *key == pair)
+}
+
+/// Validates target pairs against [`SUPPORTED_TARGET_PAIRS`], rejecting unknown
+/// pairs and duplicates, and returns them ordered in canonical registry order.
+pub fn validate_and_order_targets(pairs: &[String]) -> Result<Vec<&'static str>, String> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for pair in pairs {
+        let Some((_, label)) = SUPPORTED_TARGET_PAIRS
+            .iter()
+            .find(|(key, _)| *key == pair.as_str())
+        else {
+            return Err(format!(
+                "'{pair}' is not a supported platform; use a runtime and store, such as ios:apple_app_store for iOS from the App Store"
+            ));
+        };
+        if !seen.insert(pair.as_str()) {
+            return Err(format!("{label} is targeted twice; keep it once"));
+        }
+    }
+    Ok(SUPPORTED_TARGET_PAIRS
+        .iter()
+        .filter(|(pair, _)| seen.contains(*pair))
+        .map(|(pair, _)| *pair)
+        .collect())
+}
+
+/// Why a surgical edit to `[experience].targets` in `nux.toml` lands nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetsEditError {
+    /// The file's current `targets` no longer match what the caller read.
+    Changed,
+    /// One or more requested target pairs are unknown or duplicated.
+    Invalid(String),
+    /// Existing `nux.toml` could not be parsed or safely rewritten.
+    Unwritable(String),
+}
+
+/// Returns the relative `.pr` entry source path for an Experience folder based
+/// on its optional `nux.toml` configuration (defaults to `"main.pr"`).
+pub fn folder_root_source(config: Option<&ProjectConfig>) -> String {
+    let root = config
+        .and_then(|cfg| cfg.root.as_deref())
+        .unwrap_or(crate::ROOT);
+    format!("{root}{}", crate::SOURCE)
+}
 
 /// Name of the optional manifest file at the root of an Experience folder.
 pub const MANIFEST_FILE_NAME: &str = "nux.toml";
@@ -68,6 +131,7 @@ pub struct ProjectConfig {
     pub bundle_id: Option<String>,
     pub platform: Option<TargetPlatform>,
     pub profile: CompileProfile,
+    pub targets: Option<Vec<String>>,
     pub version: Option<u64>,
     pub libraries: BTreeMap<String, String>,
     pub modules: BTreeMap<String, HostModuleConfig>,
@@ -120,7 +184,8 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
     let mut seen_keys: BTreeSet<(Section, String)> = BTreeSet::new();
     let mut saw_modules_section = false;
 
-    for (idx, raw_line) in text.lines().enumerate() {
+    let mut lines = text.lines().enumerate().peekable();
+    while let Some((idx, raw_line)) = lines.next() {
         let line_no = idx.saturating_add(1);
         let line = strip_comment(raw_line, line_no)?.trim();
         if line.is_empty() {
@@ -157,7 +222,35 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
             continue;
         }
 
-        let (key_parts, raw_val) = split_key_value(line, line_no)?;
+        let (key_parts, raw_val_head) = split_key_value(line, line_no)?;
+        let owned_val: String;
+        let raw_val: &str = if raw_val_head.starts_with('[') {
+            let mut balance = array_bracket_balance(raw_val_head, line_no)?;
+            if balance == 0 {
+                raw_val_head
+            } else {
+                let mut acc = raw_val_head.to_owned();
+                while balance > 0 {
+                    let Some((next_idx, next_raw)) = lines.next() else {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: unterminated array literal"
+                        ));
+                    };
+                    let next_line_no = next_idx.saturating_add(1);
+                    let next_trimmed = strip_comment(next_raw, next_line_no)?.trim();
+                    if next_trimmed.is_empty() {
+                        continue;
+                    }
+                    acc.push(' ');
+                    acc.push_str(next_trimmed);
+                    balance = array_bracket_balance(&acc, next_line_no)?;
+                }
+                owned_val = acc;
+                owned_val.as_str()
+            }
+        } else {
+            raw_val_head
+        };
         if current.is_none()
             && key_parts.len() == 1
             && raw_val.starts_with('{')
@@ -334,6 +427,13 @@ fn apply_section_entry(
                     }
                 };
             }
+            "targets" => {
+                let targets = parse_toml_string_array(raw_val, line_no)?;
+                validate_and_order_targets(&targets).map_err(|msg| {
+                    format!("`nux.toml` line {line_no}: invalid `experience.targets`: {msg}")
+                })?;
+                cfg.targets = Some(targets);
+            }
             "version" => {
                 let v = parse_toml_positive_int(raw_val, line_no)?;
                 cfg.version = Some(v);
@@ -465,8 +565,8 @@ fn parse_host_module_config(
 }
 
 /// Splits comma-separated `key = value` entries inside a TOML inline table,
-/// respecting quoted strings and nested `{ ... }` tables while rejecting
-/// empty/trailing-comma items per TOML 1.0.
+/// respecting quoted strings, nested `{ ... }` tables, and `[ ... ]` arrays
+/// while rejecting empty/trailing-comma items per TOML 1.0.
 fn split_inline_table_entries(inner: &str, line_no: usize) -> Result<Vec<&str>, String> {
     let mut entries = Vec::new();
     let mut start = 0usize;
@@ -474,6 +574,7 @@ fn split_inline_table_entries(inner: &str, line_no: usize) -> Result<Vec<&str>, 
     let mut in_single = false;
     let mut escaped = false;
     let mut brace_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
     for (idx, ch) in inner.char_indices() {
         if in_double {
             if escaped {
@@ -500,7 +601,16 @@ fn split_inline_table_entries(inner: &str, line_no: usize) -> Result<Vec<&str>, 
                     }
                     brace_depth = brace_depth.saturating_sub(1);
                 }
-                ',' if brace_depth == 0 => {
+                '[' => bracket_depth = bracket_depth.saturating_add(1),
+                ']' => {
+                    if bracket_depth == 0 {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: unexpected `]` in inline table"
+                        ));
+                    }
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                }
+                ',' if brace_depth == 0 && bracket_depth == 0 => {
                     let part = inner.get(start..idx).unwrap_or("").trim();
                     if part.is_empty() {
                         return Err(format!(
@@ -519,6 +629,11 @@ fn split_inline_table_entries(inner: &str, line_no: usize) -> Result<Vec<&str>, 
             "`nux.toml` line {line_no}: unterminated nested inline table"
         ));
     }
+    if bracket_depth != 0 {
+        return Err(format!(
+            "`nux.toml` line {line_no}: unterminated array in inline table"
+        ));
+    }
     let tail = inner.get(start..).unwrap_or("").trim();
     if tail.is_empty() {
         return Err(format!(
@@ -527,6 +642,542 @@ fn split_inline_table_entries(inner: &str, line_no: usize) -> Result<Vec<&str>, 
     }
     entries.push(tail);
     Ok(entries)
+}
+
+/// Counts open `[` minus `]` outside quoted strings in `raw`, rejecting
+/// unexpected closing brackets or trailing tokens after the closing `]`.
+fn array_bracket_balance(raw: &str, line_no: usize) -> Result<usize, String> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut depth: usize = 0;
+    let mut closed = false;
+    for ch in raw.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            if closed && !ch.is_whitespace() {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: unexpected token after closing `]` in array"
+                ));
+            }
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '[' => depth = depth.saturating_add(1),
+                ']' => {
+                    if depth == 0 {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: unexpected `]` in array"
+                        ));
+                    }
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        closed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(depth)
+}
+
+/// Parses a TOML 1.0 flat array of strings (supporting single- or multi-line
+/// formatting and an optional trailing comma).
+fn parse_toml_string_array(raw: &str, line_no: usize) -> Result<Vec<String>, String> {
+    let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Err(format!(
+            "`nux.toml` line {line_no}: expected string array `[...]`, found `{raw}`"
+        ));
+    };
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in trimmed.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ',' => {
+                    let part = trimmed.get(start..idx).unwrap_or("").trim();
+                    if part.is_empty() {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: empty item in array"
+                        ));
+                    }
+                    out.push(parse_toml_string(part, line_no)?);
+                    start = idx.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    let tail = trimmed.get(start..).unwrap_or("").trim();
+    if !tail.is_empty() {
+        out.push(parse_toml_string(tail, line_no)?);
+    }
+    Ok(out)
+}
+
+fn render_targets_array(ordered: &[&str]) -> String {
+    if ordered.is_empty() {
+        return "[]".to_owned();
+    }
+    let items: Vec<String> = ordered.iter().map(|pair| format!("\"{pair}\"")).collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// Surgically edits `[experience].targets` in `nux.toml` while keeping
+/// comments, formatting, and all other keys and sections byte-for-byte.
+///
+/// Returns `Ok(None)` when the file already declares the exact canonical
+/// `next` targets (idempotent retry). Returns `Err(TargetsEditError::Changed)`
+/// when the current `targets` in `text` no longer match `read`.
+pub fn edit_project_config_targets(
+    text: Option<&str>,
+    read: Option<&[String]>,
+    next: &[String],
+) -> Result<Option<String>, TargetsEditError> {
+    let ordered = validate_and_order_targets(next).map_err(TargetsEditError::Invalid)?;
+    let rendered = render_targets_array(&ordered);
+    let wanted: Vec<String> = ordered.iter().map(|pair| (*pair).to_owned()).collect();
+
+    let Some(raw) = text else {
+        if read.is_some() {
+            return Err(TargetsEditError::Changed);
+        }
+        return Ok(Some(format!("[experience]\ntargets = {rendered}\n")));
+    };
+
+    let cfg = parse_project_config(raw).map_err(TargetsEditError::Unwritable)?;
+    if cfg.targets.as_ref() == Some(&wanted) {
+        return Ok(None);
+    }
+    if cfg.targets.as_deref() != read {
+        return Err(TargetsEditError::Changed);
+    }
+
+    let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let rewritten = rewrite_targets_in_toml(raw, &rendered, nl)?;
+    let verified = parse_project_config(&rewritten).map_err(TargetsEditError::Unwritable)?;
+    if verified.targets.as_ref() != Some(&wanted) {
+        return Err(TargetsEditError::Unwritable(
+            "failed to verify rewritten `nux.toml` targets".to_owned(),
+        ));
+    }
+    Ok(Some(rewritten))
+}
+
+struct RawLineSpan<'a> {
+    line_no: usize,
+    start: usize,
+    full_end: usize,
+    content: &'a str,
+}
+
+fn raw_line_spans(text: &str) -> Vec<RawLineSpan<'_>> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut line_no = 1usize;
+    while pos < bytes.len() {
+        let start = pos;
+        while pos < bytes.len() && bytes.get(pos) != Some(&b'\n') {
+            pos = pos.saturating_add(1);
+        }
+        let mut content_end = pos;
+        if content_end > start && bytes.get(content_end.saturating_sub(1)) == Some(&b'\r') {
+            content_end = content_end.saturating_sub(1);
+        }
+        let full_end = if pos < bytes.len() {
+            pos = pos.saturating_add(1);
+            pos
+        } else {
+            pos
+        };
+        out.push(RawLineSpan {
+            line_no,
+            start,
+            full_end,
+            content: text.get(start..content_end).unwrap_or(""),
+        });
+        line_no = line_no.saturating_add(1);
+    }
+    out
+}
+
+/// Finds the byte offset of the first `=` outside quotes in `line`.
+fn find_eq_outside_quotes(line: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '=' => return Some(idx),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Finds the byte offset (within `slice`) of the matching `]` closing an array
+/// starting at byte 0 (`[`), skipping strings and `#` comments.
+fn find_array_close_offset(slice: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    let mut depth: usize = 0;
+    for (idx, ch) in slice.char_indices() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '#' => in_comment = true,
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '[' => depth = depth.saturating_add(1),
+                ']' => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(idx.saturating_add(1));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_targets_in_toml(
+    raw: &str,
+    rendered: &str,
+    nl: &str,
+) -> Result<String, TargetsEditError> {
+    let spans = raw_line_spans(raw);
+    let mut current: Option<Section> = None;
+    let mut exp_header_end: Option<usize> = None;
+    let mut exp_last_entry_end: Option<usize> = None;
+    let mut dotted_exp_last_end: Option<usize> = None;
+    let mut exp_inline_span: Option<(usize, usize)> = None;
+    let mut targets_val_span: Option<(usize, usize)> = None;
+
+    let mut idx = 0usize;
+    while let Some(span) = spans.get(idx) {
+        let code = strip_comment(span.content, span.line_no)
+            .map_err(TargetsEditError::Unwritable)?;
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if let Some(inner) = trimmed.strip_prefix('[') {
+            if let Some(header) = inner.strip_suffix(']') {
+                let parts = parse_dotted_key(header.trim(), span.line_no)
+                    .map_err(TargetsEditError::Unwritable)?;
+                if let Some(name) = parts.first() {
+                    let sec = parse_section_name(name, span.line_no)
+                        .map_err(TargetsEditError::Unwritable)?;
+                    current = Some(sec);
+                    if sec == Section::Experience {
+                        exp_header_end = Some(span.full_end);
+                    }
+                }
+            }
+            idx = idx.saturating_add(1);
+            continue;
+        }
+
+        let (key_parts, raw_val_head) =
+            split_key_value(trimmed, span.line_no).map_err(TargetsEditError::Unwritable)?;
+        let mut entry_end_idx = idx;
+        if raw_val_head.starts_with('[') {
+            let mut acc = raw_val_head.to_owned();
+            let mut balance = array_bracket_balance(&acc, span.line_no)
+                .map_err(TargetsEditError::Unwritable)?;
+            while balance > 0 {
+                entry_end_idx = entry_end_idx.saturating_add(1);
+                let Some(next_span) = spans.get(entry_end_idx) else {
+                    return Err(TargetsEditError::Unwritable(
+                        "unterminated array in `nux.toml`".to_owned(),
+                    ));
+                };
+                let next_code = strip_comment(next_span.content, next_span.line_no)
+                    .map_err(TargetsEditError::Unwritable)?
+                    .trim();
+                if !next_code.is_empty() {
+                    acc.push(' ');
+                    acc.push_str(next_code);
+                    balance = array_bracket_balance(&acc, next_span.line_no)
+                        .map_err(TargetsEditError::Unwritable)?;
+                }
+            }
+        }
+        let entry_full_end = spans
+            .get(entry_end_idx)
+            .map_or(span.full_end, |s| s.full_end);
+
+        if current.is_none()
+            && key_parts.as_slice() == ["experience"]
+            && raw_val_head.starts_with('{')
+            && raw_val_head.ends_with('}')
+        {
+            if let Some(eq_rel) = find_eq_outside_quotes(code) {
+                let after_eq = code.get(eq_rel.saturating_add(1)..).unwrap_or("");
+                let ws_len = after_eq.len().saturating_sub(after_eq.trim_start().len());
+                let open_abs = span
+                    .start
+                    .saturating_add(eq_rel)
+                    .saturating_add(1)
+                    .saturating_add(ws_len);
+                let close_abs = open_abs.saturating_add(raw_val_head.len());
+                exp_inline_span = Some((open_abs, close_abs));
+            }
+            idx = entry_end_idx.saturating_add(1);
+            continue;
+        }
+
+        let is_exp_targets = matches!(
+            (current, key_parts.as_slice()),
+            (Some(Section::Experience), [k]) if k == "targets"
+        ) || matches!(
+            (current, key_parts.as_slice()),
+            (None, [sec, k]) if sec == "experience" && k == "targets"
+        );
+
+        if is_exp_targets && let Some(eq_rel) = find_eq_outside_quotes(code) {
+            let after_eq = code.get(eq_rel.saturating_add(1)..).unwrap_or("");
+            let ws_len = after_eq.len().saturating_sub(after_eq.trim_start().len());
+            let val_start = span
+                .start
+                .saturating_add(eq_rel)
+                .saturating_add(1)
+                .saturating_add(ws_len);
+            let tail = raw.get(val_start..).unwrap_or("");
+            if let Some(close_rel) = find_array_close_offset(tail) {
+                targets_val_span = Some((val_start, val_start.saturating_add(close_rel)));
+            }
+        }
+
+        if current == Some(Section::Experience) {
+            exp_last_entry_end = Some(entry_full_end);
+        } else if current.is_none() && key_parts.first().map(String::as_str) == Some("experience") {
+            dotted_exp_last_end = Some(entry_full_end);
+        }
+
+        idx = entry_end_idx.saturating_add(1);
+    }
+
+    if let Some((start, end)) = targets_val_span {
+        let mut out = String::with_capacity(raw.len().saturating_add(rendered.len()));
+        out.push_str(raw.get(..start).unwrap_or(""));
+        out.push_str(rendered);
+        out.push_str(raw.get(end..).unwrap_or(""));
+        return Ok(out);
+    }
+
+    if let Some((open_abs, close_abs)) = exp_inline_span {
+        let table = raw.get(open_abs..close_abs).unwrap_or("{}");
+        let rewritten_table = rewrite_inline_experience_targets(table, rendered)?;
+        let mut out = String::with_capacity(raw.len().saturating_add(rendered.len()).saturating_add(16));
+        out.push_str(raw.get(..open_abs).unwrap_or(""));
+        out.push_str(&rewritten_table);
+        out.push_str(raw.get(close_abs..).unwrap_or(""));
+        return Ok(out);
+    }
+
+    if let Some(insert_at) = exp_last_entry_end.or(exp_header_end) {
+        let prefix = raw.get(..insert_at).unwrap_or("");
+        let suffix = raw.get(insert_at..).unwrap_or("");
+        let needs_leading_nl = !prefix.is_empty() && !prefix.ends_with('\n');
+        let mut out = String::with_capacity(raw.len().saturating_add(rendered.len()).saturating_add(24));
+        out.push_str(prefix);
+        if needs_leading_nl {
+            out.push_str(nl);
+        }
+        out.push_str("targets = ");
+        out.push_str(rendered);
+        out.push_str(nl);
+        out.push_str(suffix);
+        return Ok(out);
+    }
+
+    if let Some(insert_at) = dotted_exp_last_end {
+        let prefix = raw.get(..insert_at).unwrap_or("");
+        let suffix = raw.get(insert_at..).unwrap_or("");
+        let needs_leading_nl = !prefix.is_empty() && !prefix.ends_with('\n');
+        let mut out = String::with_capacity(raw.len().saturating_add(rendered.len()).saturating_add(36));
+        out.push_str(prefix);
+        if needs_leading_nl {
+            out.push_str(nl);
+        }
+        out.push_str("experience.targets = ");
+        out.push_str(rendered);
+        out.push_str(nl);
+        out.push_str(suffix);
+        return Ok(out);
+    }
+
+    let mut out = String::with_capacity(raw.len().saturating_add(rendered.len()).saturating_add(36));
+    out.push_str(raw);
+    if !raw.is_empty() && !raw.ends_with('\n') {
+        out.push_str(nl);
+    }
+    if !raw.trim().is_empty() && !out.ends_with("\n\n") && !out.ends_with("\r\n\r\n") {
+        out.push_str(nl);
+    }
+    out.push_str("[experience]");
+    out.push_str(nl);
+    out.push_str("targets = ");
+    out.push_str(rendered);
+    out.push_str(nl);
+    Ok(out)
+}
+
+fn rewrite_inline_experience_targets(
+    table: &str,
+    rendered: &str,
+) -> Result<String, TargetsEditError> {
+    let Some(inner_raw) = table.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return Err(TargetsEditError::Unwritable(
+            "malformed inline `experience` table".to_owned(),
+        ));
+    };
+    let inner_trimmed = inner_raw.trim();
+    if inner_trimmed.is_empty() {
+        return Ok(format!("{{ targets = {rendered} }}"));
+    }
+    // Locate any existing `targets` entry inside `{ ... }` with exact offsets.
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut brace_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    for (idx, ch) in inner_raw.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '{' => brace_depth = brace_depth.saturating_add(1),
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                '[' => bracket_depth = bracket_depth.saturating_add(1),
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                ',' if brace_depth == 0 && bracket_depth == 0 => {
+                    segments.push((start, idx));
+                    start = idx.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    segments.push((start, inner_raw.len()));
+
+    for (seg_start, seg_end) in &segments {
+        let seg = inner_raw.get(*seg_start..*seg_end).unwrap_or("");
+        let (parts, _) = split_key_value(seg.trim(), 1).map_err(TargetsEditError::Unwritable)?;
+        if parts.as_slice() == ["targets"] && let Some(eq_rel) = find_eq_outside_quotes(seg) {
+            let after_eq = seg.get(eq_rel.saturating_add(1)..).unwrap_or("");
+            let ws_lead = after_eq.len().saturating_sub(after_eq.trim_start().len());
+            let val_start = seg_start
+                .saturating_add(eq_rel)
+                .saturating_add(1)
+                .saturating_add(ws_lead);
+            let tail = inner_raw.get(val_start..*seg_end).unwrap_or("");
+            if let Some(close_rel) = find_array_close_offset(tail) {
+                let val_end = val_start.saturating_add(close_rel);
+                let mut out = String::with_capacity(table.len().saturating_add(rendered.len()));
+                out.push('{');
+                out.push_str(inner_raw.get(..val_start).unwrap_or(""));
+                out.push_str(rendered);
+                out.push_str(inner_raw.get(val_end..).unwrap_or(""));
+                out.push('}');
+                return Ok(out);
+            }
+        }
+    }
+
+    let trimmed_end = inner_raw.trim_end();
+    let trailing_ws = inner_raw.get(trimmed_end.len()..).unwrap_or("");
+    Ok(format!("{{{trimmed_end}, targets = {rendered}{trailing_ws}}}"))
 }
 
 fn is_valid_env_var_name(name: &str) -> bool {
@@ -990,5 +1641,184 @@ profile = "app"
         assert!(parse_project_config("[experience]\nprofile = \"app\"\n[modules]\n\"nuxie-canvas\" = { web = \"a\", web = \"b\" }\n").is_err());
         assert!(parse_project_config("[experience]\nprofile = \"app\"\n[modules]\n\"nuxie-canvas\" = \"\"\n").is_err());
         assert!(parse_project_config("[experience]\nprofile = \"app\"\n[modules]\n\"nuxie-canvas\" = { web = \"  \" }\n").is_err());
+    }
+
+    #[test]
+    fn parses_experience_targets_single_multiline_inline_and_dotted() {
+        let single = "[experience]\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n";
+        let cfg = parse_project_config(single).expect("single-line targets");
+        assert_eq!(
+            cfg.targets,
+            Some(vec!["ios:apple_app_store".to_owned(), "web:web".to_owned()])
+        );
+
+        let multi = r#"
+[experience]
+root = "entry"
+targets = [
+  # iOS App Store
+  "ios:apple_app_store",
+  "android:google_play",
+]
+"#;
+        let cfg2 = parse_project_config(multi).expect("multiline targets");
+        assert_eq!(
+            cfg2.targets,
+            Some(vec![
+                "ios:apple_app_store".to_owned(),
+                "android:google_play".to_owned(),
+            ])
+        );
+        assert_eq!(folder_root_source(Some(&cfg2)), "entry.pr");
+        assert_eq!(folder_root_source(None), "main.pr");
+
+        let empty = "[experience]\ntargets = []\n";
+        let cfg3 = parse_project_config(empty).expect("explicit empty targets");
+        assert_eq!(cfg3.targets, Some(Vec::new()));
+
+        let inline = "experience = { root = \"main\", targets = [\"ios:apple_app_store\", \"web:web\"] }\n";
+        let cfg4 = parse_project_config(inline).expect("inline targets");
+        assert_eq!(
+            cfg4.targets,
+            Some(vec!["ios:apple_app_store".to_owned(), "web:web".to_owned()])
+        );
+
+        let dotted = "experience.targets = [\"web:web\"]\n";
+        let cfg5 = parse_project_config(dotted).expect("dotted targets");
+        assert_eq!(cfg5.targets, Some(vec!["web:web".to_owned()]));
+    }
+
+    #[test]
+    fn rejects_invalid_or_duplicate_targets() {
+        assert!(parse_project_config("[experience]\ntargets = [\"ios:google_play\"]\n").is_err());
+        assert!(
+            parse_project_config(
+                "[experience]\ntargets = [\"ios:apple_app_store\", \"ios:apple_app_store\"]\n"
+            )
+            .is_err()
+        );
+        assert!(parse_project_config("[experience]\ntargets = \"ios:apple_app_store\"\n").is_err());
+        assert!(parse_project_config("[experience]\ntargets = [\"ios:apple_app_store\"\n").is_err());
+        assert!(parse_project_config("[experience]\ntargets = [, \"web:web\"]\n").is_err());
+    }
+
+    #[test]
+    fn surgical_targets_editor_preserves_comments_and_sections_and_enforces_cas() {
+        let pairs = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
+        let ios = "ios:apple_app_store";
+        let android = "android:google_play";
+        let web = "web:web";
+
+        // Missing file -> creates minimal [experience] block.
+        let created = edit_project_config_targets(None, None, &pairs(&[android, ios]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            created,
+            "[experience]\ntargets = [\"ios:apple_app_store\", \"android:google_play\"]\n"
+        );
+        assert_eq!(
+            edit_project_config_targets(None, Some(&pairs(&[ios])), &pairs(&[ios])),
+            Err(TargetsEditError::Changed)
+        );
+
+        // Inserts into existing [experience] preserving comments and [libraries].
+        let existing = "# Top comment\n[experience]\nroot = \"main\" # keep\nplatform = \"nuxie\"\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n";
+        let added = edit_project_config_targets(Some(existing), None, &pairs(&[web, ios]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            added,
+            "# Top comment\n[experience]\nroot = \"main\" # keep\nplatform = \"nuxie\"\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n"
+        );
+
+        // Idempotent retry returns Ok(None).
+        assert_eq!(
+            edit_project_config_targets(Some(&added), None, &pairs(&[ios, web])),
+            Ok(None)
+        );
+
+        // Stale read fails with Changed.
+        assert_eq!(
+            edit_project_config_targets(Some(&added), Some(&pairs(&[ios])), &pairs(&[android])),
+            Err(TargetsEditError::Changed)
+        );
+
+        // Replaces multiline array in place while preserving trailing comment and other sections.
+        let multiline = "[experience]\nroot = \"main\"\ntargets = [\n  \"ios:apple_app_store\",\n] # pinned\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n";
+        let replaced = edit_project_config_targets(
+            Some(multiline),
+            Some(&pairs(&[ios])),
+            &pairs(&[android, ios]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            replaced,
+            "[experience]\nroot = \"main\"\ntargets = [\"ios:apple_app_store\", \"android:google_play\"] # pinned\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n"
+        );
+
+        // Explicit empty list stays explicit.
+        let emptied = edit_project_config_targets(
+            Some(&replaced),
+            Some(&pairs(&[ios, android])),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parse_project_config(&emptied).unwrap().targets,
+            Some(Vec::new())
+        );
+
+        // Inline table rewrite and dotted key insertion both stay valid TOML.
+        let inline = "experience = { root = \"main\", platform = \"nuxie\" }\n";
+        let inline_out = edit_project_config_targets(Some(inline), None, &pairs(&[ios]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parse_project_config(&inline_out).unwrap().targets,
+            Some(pairs(&[ios]))
+        );
+        let inline_updated = edit_project_config_targets(
+            Some(&inline_out),
+            Some(&pairs(&[ios])),
+            &pairs(&[web]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parse_project_config(&inline_updated).unwrap().targets,
+            Some(pairs(&[web]))
+        );
+
+        let dotted = "experience.root = \"main\"\n";
+        let dotted_out = edit_project_config_targets(Some(dotted), None, &pairs(&[ios]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dotted_out,
+            "experience.root = \"main\"\nexperience.targets = [\"ios:apple_app_store\"]\n"
+        );
+        assert_eq!(
+            parse_project_config(&dotted_out).unwrap().targets,
+            Some(pairs(&[ios]))
+        );
+
+        // File with only [libraries] appends [experience] cleanly.
+        let libs_only = "[libraries]\n\"acme\" = \"./libs/acme\"\n";
+        let libs_out = edit_project_config_targets(Some(libs_only), None, &pairs(&[web]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            libs_out,
+            "[libraries]\n\"acme\" = \"./libs/acme\"\n\n[experience]\ntargets = [\"web:web\"]\n"
+        );
+
+        // Unknown pair rejected before reading file.
+        assert!(matches!(
+            edit_project_config_targets(Some("[invalid"), None, &pairs(&["ios:google_play"])),
+            Err(TargetsEditError::Invalid(_))
+        ));
     }
 }
