@@ -1700,9 +1700,14 @@ end
     assert!(!manifest_plain.contains("\"hasHaptics\""), "{manifest_plain}");
     assert_all_json_object_keys_sorted(&manifest_plain);
 
-    // 4. Stored `self.ctx = context` in init + `self.ctx:haptic("medium")` in advance sets Built.has_haptics = true.
+    // 4. Stored `self.ctx = context` in init + `self.ctx:haptic("medium")` in advance sets Built.has_haptics = true,
+    //    AND an unrelated helper class `function Pool:update(n) self.ctx:emit(n) end` compiles cleanly with zero false refusal.
     let canvas_stored_ctx_script = r#"
 type Inputs = {}
+local Pool = {}
+function Pool:update(n)
+  self.ctx:emit(n)
+end
 return function(): Node<Inputs>
   return {
     init = function(self, context)

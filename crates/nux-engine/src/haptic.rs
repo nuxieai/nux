@@ -515,6 +515,11 @@ pub struct HapticQueue {
     active_owners: BTreeMap<u64, ActiveOwnerWindow>,
     /// Uncapped deduplicated stops for previously published active owners.
     pending_stops: BTreeSet<u64>,
+    /// When `true` (used by nested `Input<Component>` sub-scenes whose commands
+    /// are forwarded into an enclosing player's `HapticQueue`), forward every
+    /// explicit/preemption `Stop` unfiltered so the enclosing player's real-time
+    /// clock authoritatively filters stops against published `active_owners`.
+    forward_all_stops: bool,
 }
 
 impl Default for HapticQueue {
@@ -533,7 +538,13 @@ impl HapticQueue {
             pending_plays: BTreeMap::new(),
             active_owners: BTreeMap::new(),
             pending_stops: BTreeSet::new(),
+            forward_all_stops: false,
         }
+    }
+
+    /// Enable or disable unfiltered stop forwarding for nested sub-scenes.
+    pub fn set_forward_all_stops(&mut self, enabled: bool) {
+        self.forward_all_stops = enabled;
     }
 
     /// Allocate a monotonic engine-local `owner_id >= 1` (`0` is reserved for
@@ -797,9 +808,11 @@ impl HapticQueue {
         if self.pending_plays.remove(&owner_id).is_some() {
             self.pending_order.retain(|&id| id != owner_id);
         }
-        if let Some(window) = self.active_owners.remove(&owner_id)
-            && window.expires_at_sec > self.clock_sec
-        {
+        let active_unexpired = self
+            .active_owners
+            .remove(&owner_id)
+            .is_some_and(|window| window.expires_at_sec > self.clock_sec);
+        if self.forward_all_stops || active_unexpired {
             self.pending_stops.insert(owner_id);
         }
     }
@@ -925,7 +938,10 @@ impl HapticQueue {
         // following Phase 1's `Pulses` chaining rule cancel the prior pattern
         // immediately instead of letting it run past the new owner expiry.
         for (_, _, owner_id, dur_sec, _, preempts_prior, _) in &emitted_plays {
-            if *preempts_prior && *dur_sec > 0.0 && self.active_owners.contains_key(owner_id) {
+            if *preempts_prior
+                && *dur_sec > 0.0
+                && (self.forward_all_stops || self.active_owners.contains_key(owner_id))
+            {
                 stops.insert(*owner_id);
             }
         }

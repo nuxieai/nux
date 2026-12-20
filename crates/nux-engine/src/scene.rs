@@ -4620,7 +4620,9 @@ impl Scene {
         use crate::scene3d::{
             MAX_PENDING_SCENE3D_EVENTS, MAX_SCENE3D_PENDING_EVENT_BYTES, script_event_bytes,
         };
-        self.flush_script_haptics();
+        // Only flush pending/stopped script haptics here so per-input writes do
+        // not sweep every unrelated Canvas/Scene3D node for visibility changes.
+        self.flush_pending_script_haptics();
         if let Some((owner_node, cursor_opt)) = self.scripts.take_cursor_override() {
             match cursor_opt {
                 Some(c) => {
@@ -4737,6 +4739,7 @@ impl Scene {
         self.drain_motion_reports_ordered(false);
         self.drain_flight_reports_ordered(false);
         self.drain_scene3d_events_ordered();
+        self.stop_invisible_script_haptics();
         let focus_changed = self.pending_focus_changed;
         self.pending_focus_changed = false;
         let ordered_reports = std::mem::take(&mut self.pending_ordered_reports);
