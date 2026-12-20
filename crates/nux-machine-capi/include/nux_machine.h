@@ -2597,15 +2597,17 @@ uint32_t nux_machine_start_entry_requires_server_answers(const NuxMachineSession
 // that the loaded `Held` answers are well-formed for this plan first (even for
 // client-only entries). Returns `true` when the entry requires no server
 // answers and `Held` is well-formed; returns `false` when the entry requires
-// server facts or server-side start and no live server answer has been
-// delivered via `nux_machine_answer`, when any active startup server read (such
-// as an unassigned `assigned()` experiment read omitted from an `emptyHeld`
-// answer) fails to land current from `Held` at record creation, has arguments
-// mutated during startup, or may be refreshed by a startup action/task (unless
-// provably skipped). Conditional server reads proven inactive at startup
-// (including non-read server facts used solely in their arguments) are
-// excluded. Returns NUX_MACHINE_OUT_OF_RANGE when `start_index` is not below
-// the start count.
+// server facts, server mutations/externs, or server-side start and no live
+// server answer has been delivered via `nux_machine_answer` (or on standalone
+// sessions), when any active startup server read (such as an unassigned
+// `assigned()` experiment read omitted from an `emptyHeld` answer) fails to
+// land current from `Held` at record creation, has arguments mutated during
+// startup, or may be refreshed by a startup action/task (unless provably
+// skipped). Once admitted by a live server answer in cloud mode, outgoing
+// server mutations initiated by startup do not block readiness. Conditional
+// server reads proven inactive at startup (including non-read server facts used
+// solely in their arguments) are excluded. Returns NUX_MACHINE_OUT_OF_RANGE
+// when `start_index` is not below the start count.
 uint32_t nux_machine_start_entry_server_reads_ready(const NuxMachineSession *session,
                                                     size_t start_index,
                                                     bool *out_ready);

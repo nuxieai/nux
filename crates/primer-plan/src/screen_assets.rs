@@ -406,24 +406,25 @@ pub struct EntryServerDependencies {
     /// server `Resource`, or server `Extern` send/mutation).
     pub has_non_read_server_dependency: bool,
     /// `true` when starting `entry` can reach an awaited server mutation
-    /// (`Instr::SendInto` targeting a `Place::Server` extern), so readiness must
-    /// run the startup probe even when the plan declares zero server reads.
+    /// (`Instr::SendInto` targeting a `Place::Server` extern), so pre-admission
+    /// and standalone checks remain fail-closed even when the plan declares
+    /// zero server reads.
     pub has_server_mutation: bool,
     /// `true` when a clock-dependent synchronous startup action, exit, or task
     /// guard (`Now`/`Since`/`SinceFact` or non-overridden `next HH:MM` clock
     /// resource, directly or via derives/reads) can affect a server read,
-    /// conditional server-fact read, or awaited server mutation.
+    /// conditional server-fact read, or clock-dependent fault.
     pub has_clock_dependent_startup_action: bool,
     /// Reads relevant to server dependencies whose `arguments` (but NOT `when`)
     /// depend on the clock (directly or via clock-tainted startup writes). They
     /// only block readiness when the read is actually active at startup.
     pub clock_arg_reads: Vec<ReadId>,
     /// Per-task mask (`tables.tasks.len()`): `true` iff firing the task can
-    /// directly or transitively activate/invalidate/refresh a server read or
-    /// conditional server-fact read, issue a server mutation/extern, or reach
-    /// another server-affecting task.
+    /// directly or transitively activate, invalidate, or refresh a server read
+    /// or conditional server-fact read, or reach another such task (including
+    /// via mutating a `MutationId` read by one).
     pub server_affecting_tasks: Vec<bool>,
-    /// Server-affecting `Schedule::AfterMoment` tasks whose moment is NOT
+    /// Server-read-affecting `Schedule::AfterMoment` tasks whose moment is NOT
     /// guaranteed strictly future by a non-overridden `next HH:MM` clock
     /// resource. Observed during fresh-start dry-runs so arming/firing before
     /// disarming fails closed without rejecting `when false` schedules.
@@ -1275,7 +1276,8 @@ impl Plan {
         // ALL schedules, including deferred timers for restored checkpoints) and
         // which reads/slots/mutations/derives can affect server dependencies.
         let mut relevant_slot = vec![false; t.slots.len()];
-        let mut relevant_mutation = vec![false; t.mutations.len()];
+        let mut relevant_mutation_status = vec![false; t.mutations.len()];
+        let mut relevant_mutation_value = vec![false; t.mutations.len()];
         let mut relevant_read = vec![false; t.reads.len()];
         let mut relevant_derive = vec![false; t.derives.len()];
         let mut scanned_read = vec![false; t.reads.len()];
@@ -1286,6 +1288,7 @@ impl Plan {
         let mut scanned_entry_actions = [false; 2];
         let entry_actions = [Some(row.action), row.else_];
         let mut scanned_exits = false;
+        let mut scanned_exit_tasks = false;
 
         for (idx, &is_srv) in server_read_mask.iter().enumerate() {
             if is_srv && let Some(slot) = relevant_read.get_mut(idx) {
@@ -1298,7 +1301,7 @@ impl Plan {
             }
         }
 
-        let action_directly_affects_server = |action: ActionId, malformed: &mut bool| -> bool {
+        let action_directly_affects_server_reads = |action: ActionId, malformed: &mut bool| -> bool {
             let Some(action_row) = t.actions.get(action.index()) else {
                 *malformed = true;
                 return true;
@@ -1308,9 +1311,6 @@ impl Plan {
                 return true;
             };
             instrs.iter().any(|&instr| match instr {
-                Instr::Send(ext) | Instr::SendInto { ext, .. } => {
-                    t.externs.get(ext.index()).is_none_or(|e| e.place != Place::Client)
-                }
                 Instr::Refresh(r) => t.read_source(r).is_none_or(|s| s.place != Place::Client),
                 _ => false,
             })
@@ -1318,7 +1318,8 @@ impl Plan {
 
         let action_touches_relevant = |action: ActionId,
                                        rel_slots: &[bool],
-                                       rel_muts: &[bool],
+                                       rel_mut_status: &[bool],
+                                       rel_mut_value: &[bool],
                                        rel_reads: &[bool]|
          -> bool {
             let Some(action_row) = t.actions.get(action.index()) else {
@@ -1335,8 +1336,13 @@ impl Plan {
             };
             instrs.iter().any(|&instr| match instr {
                 Instr::StoreSlot(s) => rel_slots.get(s.index()).copied().unwrap_or(true),
-                Instr::SendInto { mutation: m, .. } | Instr::ClearMutation(m) => {
-                    rel_muts.get(m.index()).copied().unwrap_or(true)
+                // `MutationRecord::send` updates pending/failure state but never
+                // mutates the mutation's reply value (`Instr::Mutation`); only
+                // `ClearMutation` clears both reply value and status.
+                Instr::SendInto { mutation: m, .. } => rel_mut_status.get(m.index()).copied().unwrap_or(true),
+                Instr::ClearMutation(m) => {
+                    rel_mut_status.get(m.index()).copied().unwrap_or(true)
+                        || rel_mut_value.get(m.index()).copied().unwrap_or(true)
                 }
                 Instr::Refresh(r) => rel_reads.get(r.index()).copied().unwrap_or(true),
                 _ => false,
@@ -1345,7 +1351,7 @@ impl Plan {
 
         for (slot_idx, opt_action) in entry_actions.iter().enumerate() {
             if let Some(action) = *opt_action
-                && action_directly_affects_server(action, &mut malformed)
+                && action_directly_affects_server_reads(action, &mut malformed)
                 && let Some(flag) = entry_actions_relevant.get_mut(slot_idx)
             {
                 *flag = true;
@@ -1353,7 +1359,7 @@ impl Plan {
         }
         for &task_id in &eligible_tasks {
             if let Some(task_row) = t.tasks.get(task_id.index()) {
-                if action_directly_affects_server(task_row.action, &mut malformed)
+                if action_directly_affects_server_reads(task_row.action, &mut malformed)
                     && let Some(flag) = server_affecting_tasks.get_mut(task_id.index())
                 {
                     *flag = true;
@@ -1365,7 +1371,8 @@ impl Plan {
 
         let mark_code_inputs = |code: Code,
                                 rel_slots: &mut [bool],
-                                rel_muts: &mut [bool],
+                                rel_mut_status: &mut [bool],
+                                rel_mut_value: &mut [bool],
                                 rel_reads: &mut [bool],
                                 rel_derives: &mut [bool],
                                 malformed: &mut bool|
@@ -1385,11 +1392,18 @@ impl Plan {
                             added = true;
                         }
                     }
-                    Instr::Mutation(m)
-                    | Instr::MutationPending(m)
+                    Instr::Mutation(m) => {
+                        if let Some(flag) = rel_mut_value.get_mut(m.index())
+                            && !*flag
+                        {
+                            *flag = true;
+                            added = true;
+                        }
+                    }
+                    Instr::MutationPending(m)
                     | Instr::MutationFailed(m)
                     | Instr::MutationFailure { mutation: m, .. } => {
-                        if let Some(flag) = rel_muts.get_mut(m.index())
+                        if let Some(flag) = rel_mut_status.get_mut(m.index())
                             && !*flag
                         {
                             *flag = true;
@@ -1438,7 +1452,8 @@ impl Plan {
                     changed |= mark_code_inputs(
                         derive_row.body,
                         &mut relevant_slot,
-                        &mut relevant_mutation,
+                        &mut relevant_mutation_status,
+                        &mut relevant_mutation_value,
                         &mut relevant_read,
                         &mut relevant_derive,
                         &mut malformed,
@@ -1463,7 +1478,8 @@ impl Plan {
                             changed |= mark_code_inputs(
                                 w,
                                 &mut relevant_slot,
-                                &mut relevant_mutation,
+                                &mut relevant_mutation_status,
+                                &mut relevant_mutation_value,
                                 &mut relevant_read,
                                 &mut relevant_derive,
                                 &mut malformed,
@@ -1472,7 +1488,8 @@ impl Plan {
                         changed |= mark_code_inputs(
                             read_row.arguments,
                             &mut relevant_slot,
-                            &mut relevant_mutation,
+                            &mut relevant_mutation_status,
+                            &mut relevant_mutation_value,
                             &mut relevant_read,
                             &mut relevant_derive,
                             &mut malformed,
@@ -1485,7 +1502,13 @@ impl Plan {
             for (slot_idx, opt_action) in entry_actions.iter().enumerate() {
                 if let Some(action) = *opt_action {
                     if !entry_actions_relevant.get(slot_idx).copied().unwrap_or(false)
-                        && action_touches_relevant(action, &relevant_slot, &relevant_mutation, &relevant_read)
+                        && action_touches_relevant(
+                            action,
+                            &relevant_slot,
+                            &relevant_mutation_status,
+                            &relevant_mutation_value,
+                            &relevant_read,
+                        )
                         && let Some(flag) = entry_actions_relevant.get_mut(slot_idx)
                     {
                         *flag = true;
@@ -1501,7 +1524,8 @@ impl Plan {
                                 changed |= mark_code_inputs(
                                     action_row.body,
                                     &mut relevant_slot,
-                                    &mut relevant_mutation,
+                                    &mut relevant_mutation_status,
+                                    &mut relevant_mutation_value,
                                     &mut relevant_read,
                                     &mut relevant_derive,
                                     &mut malformed,
@@ -1517,7 +1541,13 @@ impl Plan {
                     continue;
                 };
                 if !server_affecting_tasks.get(idx).copied().unwrap_or(false)
-                    && action_touches_relevant(task_row.action, &relevant_slot, &relevant_mutation, &relevant_read)
+                    && action_touches_relevant(
+                        task_row.action,
+                        &relevant_slot,
+                        &relevant_mutation_status,
+                        &relevant_mutation_value,
+                        &relevant_read,
+                    )
                     && let Some(flag) = server_affecting_tasks.get_mut(idx)
                 {
                     *flag = true;
@@ -1532,7 +1562,8 @@ impl Plan {
                         changed |= mark_code_inputs(
                             task_row.when,
                             &mut relevant_slot,
-                            &mut relevant_mutation,
+                            &mut relevant_mutation_status,
+                            &mut relevant_mutation_value,
                             &mut relevant_read,
                             &mut relevant_derive,
                             &mut malformed,
@@ -1541,7 +1572,8 @@ impl Plan {
                             changed |= mark_code_inputs(
                                 k,
                                 &mut relevant_slot,
-                                &mut relevant_mutation,
+                                &mut relevant_mutation_status,
+                                &mut relevant_mutation_value,
                                 &mut relevant_read,
                                 &mut relevant_derive,
                                 &mut malformed,
@@ -1551,7 +1583,8 @@ impl Plan {
                             changed |= mark_code_inputs(
                                 m,
                                 &mut relevant_slot,
-                                &mut relevant_mutation,
+                                &mut relevant_mutation_status,
+                                &mut relevant_mutation_value,
                                 &mut relevant_read,
                                 &mut relevant_derive,
                                 &mut malformed,
@@ -1561,7 +1594,8 @@ impl Plan {
                             changed |= mark_code_inputs(
                                 action_row.body,
                                 &mut relevant_slot,
-                                &mut relevant_mutation,
+                                &mut relevant_mutation_status,
+                                &mut relevant_mutation_value,
                                 &mut relevant_read,
                                 &mut relevant_derive,
                                 &mut malformed,
@@ -1576,11 +1610,35 @@ impl Plan {
                     changed |= mark_code_inputs(
                         exit.condition,
                         &mut relevant_slot,
-                        &mut relevant_mutation,
+                        &mut relevant_mutation_status,
+                        &mut relevant_mutation_value,
                         &mut relevant_read,
                         &mut relevant_derive,
                         &mut malformed,
                     );
+                }
+            }
+            let any_sync_server_task = sync_startup_sources.iter().any(|&(task_opt, _, _)| {
+                task_opt.is_some_and(|id| server_affecting_tasks.get(id.index()).copied().unwrap_or(false))
+            });
+            if any_sync_server_task && !scanned_exit_tasks {
+                scanned_exit_tasks = true;
+                for &(task_opt, action, _) in &sync_startup_sources {
+                    let Some(task_id) = task_opt else {
+                        continue;
+                    };
+                    let idx = task_id.index();
+                    if server_affecting_tasks.get(idx).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let has_exit = t.actions.get(action.index()).is_none_or(|ar| {
+                        t.body(ar.body)
+                            .is_none_or(|instrs| instrs.iter().any(|instr| matches!(instr, Instr::Exit)))
+                    });
+                    if has_exit && let Some(flag) = server_affecting_tasks.get_mut(idx) {
+                        *flag = true;
+                        changed = true;
+                    }
                 }
             }
             if !changed {
@@ -1791,7 +1849,7 @@ impl Plan {
             let mut changed = false;
             for (src_idx, &(task_opt, action, is_after_moment)) in sync_startup_sources.iter().enumerate() {
                 // Non-future `AfterMoment` tasks are checked dynamically via
-                // `watch_armed_tasks` (and directly on `t.tasks` for
+                // `watch_after_moment_tasks` (and directly on `t.tasks` for
                 // parameterized starts) so `when false` schedules never block
                 // readiness; still analyze their guard/body if their guard
                 // itself is clock-tainted or `clock_exit_reached`.
@@ -1822,9 +1880,6 @@ impl Plan {
                         initial_ctrl = true;
                     }
                 }
-                // Skip non-future `AfterMoment` body tainting unless already
-                // triggered by a clock-dependent guard/exit; `watch_armed_tasks`
-                // handles `AfterMoment` arming dynamically.
                 if is_after_moment && !initial_ctrl {
                     continue;
                 }
@@ -1848,7 +1903,7 @@ impl Plan {
                 if out.malformed {
                     malformed = true;
                 }
-                if out.server_send || out.server_refresh || out.clock_fault {
+                if out.server_refresh || out.clock_fault {
                     has_clock_dependent_startup_action = true;
                     break;
                 }
@@ -1947,6 +2002,22 @@ impl Plan {
                     }
                 }
             }
+            if !clock_exit_reached
+                && rows_slice(row.exits, &t.exits).iter().any(|exit| {
+                    body_reads_clock_or_tainted(
+                        exit.condition,
+                        &clock_written_slots,
+                        &clock_mutated_mutations,
+                        &clock_refreshed_reads,
+                        &derive_tainted,
+                        &read_when_tainted,
+                        &mut malformed,
+                    )
+                })
+            {
+                clock_exit_reached = true;
+                changed = true;
+            }
             if !changed {
                 break;
             }
@@ -2019,7 +2090,6 @@ struct ActionTaintOut {
     written_slots: Vec<SlotId>,
     mutated_mutations: Vec<MutationId>,
     refreshed_reads: Vec<ReadId>,
-    server_send: bool,
     server_refresh: bool,
     clock_exit: bool,
     clock_fault: bool,
@@ -2062,16 +2132,8 @@ fn conservative_whole_action_taint(t: &Tables, action: ActionId) -> ActionTaintO
     for &instr in instrs {
         match instr {
             Instr::StoreSlot(s) => out.written_slots.push(s),
-            Instr::Send(ext) => {
-                if t.externs.get(ext.index()).is_none_or(|e| e.place != Place::Client) {
-                    out.server_send = true;
-                }
-            }
-            Instr::SendInto { ext, mutation } => {
+            Instr::SendInto { mutation, .. } => {
                 out.mutated_mutations.push(mutation);
-                if t.externs.get(ext.index()).is_none_or(|e| e.place != Place::Client) {
-                    out.server_send = true;
-                }
             }
             Instr::ClearMutation(m) => out.mutated_mutations.push(m),
             Instr::Refresh(r) => {
@@ -2081,6 +2143,7 @@ fn conservative_whole_action_taint(t: &Tables, action: ActionId) -> ActionTaintO
                 }
             }
             Instr::Exit => out.clock_exit = true,
+            Instr::Unwrap => out.clock_fault = true,
             _ => {}
         }
     }
@@ -2298,19 +2361,13 @@ fn analyze_action_clock_taint(
                     out.written_slots.push(s);
                 }
             }
-            Instr::Send(ext) => {
-                let val = stack.pop().unwrap_or(true) || ctrl;
-                if val && t.externs.get(ext.index()).is_none_or(|e| e.place != Place::Client) {
-                    out.server_send = true;
-                }
+            Instr::Send(_) => {
+                let _ = stack.pop();
             }
-            Instr::SendInto { ext, mutation } => {
+            Instr::SendInto { mutation, .. } => {
                 let val = stack.pop().unwrap_or(true) || ctrl;
                 if val {
                     out.mutated_mutations.push(mutation);
-                    if t.externs.get(ext.index()).is_none_or(|e| e.place != Place::Client) {
-                        out.server_send = true;
-                    }
                 }
             }
             Instr::ClearMutation(m) => {
@@ -2333,18 +2390,10 @@ fn analyze_action_clock_taint(
             }
             Instr::Unwrap => {
                 let val = stack.pop().unwrap_or(true);
-                if val {
+                if val || ctrl {
                     out.clock_fault = true;
                 }
                 stack.push(val || ctrl);
-            }
-            Instr::Divide | Instr::Remainder => {
-                let rhs = stack.pop().unwrap_or(true);
-                let lhs = stack.pop().unwrap_or(true);
-                if rhs {
-                    out.clock_fault = true;
-                }
-                stack.push(lhs || rhs || ctrl);
             }
             Instr::Since => {
                 let _ = stack.pop();

@@ -1858,8 +1858,12 @@ impl Session {
     ///   return `Some(true)`.
     /// - Entries with malformed metadata or non-read server dependencies
     ///   (such as `Place::Server` starts, `count(...)` facts, server resources,
-    ///   or server externs) require a live [`Delivery::answer`] for the current
-    ///   plan (`server_answer_received`).
+    ///   or server externs/mutations) require a live [`Delivery::answer`] for
+    ///   the current plan (`server_answer_received`, unavailable in standalone
+    ///   mode). Once admitted in cloud mode (`!standalone && server_answer_received`),
+    ///   outgoing server mutations initiated by startup do not block readiness
+    ///   (their replies can only arrive after `start()` runs), while unsatisfied
+    ///   or refreshed prerequisite server reads still return `Some(false)`.
     /// - For zero-parameter entries, dry-runs `nux-machine`'s real startup path
     ///   (`Record::make` + `step`, or `step_local_restore` when joining an open
     ///   restored standalone checkpoint) against a throwaway copy so genuine
@@ -1899,7 +1903,8 @@ impl Session {
         if deps.malformed {
             return Some(false);
         }
-        if deps.has_non_read_server_dependency && !self.server_answer_received {
+        let server_admitted = !self.standalone && self.server_answer_received;
+        if deps.has_non_read_server_dependency && !server_admitted {
             return Some(false);
         }
         if deps.server_reads.is_empty()
@@ -1931,7 +1936,7 @@ impl Session {
             })
         };
         let mut watch_active_reads: Vec<ReadId> = deps.clock_arg_reads.clone();
-        if !self.server_answer_received {
+        if !server_admitted {
             for &read_id in &deps.conditional_reads_with_non_read_deps {
                 if !watch_active_reads.contains(&read_id) {
                     watch_active_reads.push(read_id);
@@ -2103,7 +2108,7 @@ impl Session {
         // invalidation (separating guard vs argument invalidation so provably
         // inactive conditional reads are not rejected for unrelated argument writes).
         if !params.is_empty() {
-            if deps.has_server_mutation || !deps.watch_after_moment_tasks.is_empty() {
+            if (!server_admitted && deps.has_server_mutation) || !deps.watch_after_moment_tasks.is_empty() {
                 return Some(false);
             }
             if self.standalone && deps.has_non_read_server_dependency {
@@ -2182,14 +2187,21 @@ impl Session {
             &deps.watch_after_moment_tasks,
         );
 
+        let has_server_read_call = res.record.reads().iter().enumerate().any(|(idx, held)| {
+            held.out.is_some()
+                && t.reads.get(idx).is_some_and(|row| {
+                    t.externs
+                        .get(row.source.index())
+                        .is_none_or(|e| e.place != primer_plan::Place::Client)
+                })
+        });
         if saw_non_current
-            || has_pending_server_mutation(&res.record)
+            || has_server_read_call
+            || (!server_admitted && has_pending_server_mutation(&res.record))
             || res.effects.iter().any(|effect| {
-                matches!(
-                    effect,
-                    Effect::End { reason: Ending::Fault(_), .. }
-                        | Effect::Call { place: primer_plan::Place::Server, .. }
-                )
+                matches!(effect, Effect::End { reason: Ending::Fault(_), .. })
+                    || (!server_admitted
+                        && matches!(effect, Effect::Call { place: primer_plan::Place::Server, .. }))
             })
         {
             return Some(false);
@@ -21302,16 +21314,21 @@ component Home
             "initially active server read with missing Held must report ready = false even if startup disables its guard"
         );
 
-        // 17. Entry with an awaited server mutation and ZERO declared server reads must
-        //     report ready = false even after `emptyHeld` (consistent with plans that also
-        //     declare an unrelated inactive read).
+        // 17. Cloud-mode zero-parameter client entry emitting an awaited server mutation
+        //     and presenting a page (0 declared server reads, and with an unrelated
+        //     inactive conditional server read exercising the dry-run):
+        //     `false` before server admission, `true` after valid `emptyHeld` answer
+        //     (starting produces 1 presented page and 1 pending server call), and
+        //     `false` in standalone mode.
         let mut b_srv_mut = Builder::new("app", "srv-mutation-only", 1);
         let str_sm = b_srv_mut.text();
         let ans_sm = b_srv_mut.shape(&[("ok", str_sm)]);
         let ext_sm = b_srv_mut.declare_answered("submit", &[("v", str_sm)], Place::Server, ans_sm);
         let mut_sm = b_srv_mut.mutation("sub", ans_sm, primer_plan::Mode::Newest, None);
+        let c_sm = b_srv_mut.component("Home");
+        let rt_sm = b_srv_mut.route("home", c_sm, primer_plan::Presentation::Push);
         let send_sm = b_srv_mut.action("do_send", &[], &[], |e| {
-            e.text("hi").send_into(ext_sm, mut_sm, 1);
+            e.text("hi").send_into(ext_sm, mut_sm, 1).go(rt_sm, false);
         });
         let e_sm = b_srv_mut.entry(send_sm, &[]);
         b_srv_mut.entry_on_event(e_sm, Place::Client, "go");
@@ -21322,12 +21339,76 @@ component Home
         .expect("srv-mutation-only loads");
         let srv_mut_bytes = encode_plan(srv_mut_plan.tables()).expect("encode srv-mutation-only");
         let (mut s_sm, _) = Session::open(&srv_mut_bytes).expect("open srv-mutation-only");
-        s_sm.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
         assert_eq!(
             s_sm.start_entry_server_reads_ready(0),
             Some(false),
-            "entry emitting an awaited server mutation on start must report ready = false"
+            "entry emitting an awaited server mutation must report ready = false before server admission"
         );
+        s_sm.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_sm.start_entry_server_reads_ready(0),
+            Some(true),
+            "admitted cloud entry emitting an awaited server mutation with zero server reads must report ready = true"
+        );
+        s_sm.delivery().unwrap().start("go", 100).expect("admitted startup server mutation starts cleanly");
+        assert_eq!(s_sm.presented_count(), 1);
+        assert_eq!(
+            s_sm.rows().iter().filter(|r| matches!(r, Row::Call { place: Place::Server, awaited: true, .. })).count(),
+            1,
+            "starting admitted startup mutation produces 1 page and 1 pending server call"
+        );
+        let (s_sm_standalone, _) = Session::open_standalone(&srv_mut_bytes).expect("open standalone srv-mutation-only");
+        assert_eq!(
+            s_sm_standalone.start_entry_server_reads_ready(0),
+            Some(false),
+            "standalone startup server mutation must remain ready = false"
+        );
+
+        // Same startup server mutation paired with an unrelated inactive conditional
+        // server read (exercises the zero-parameter dry-run path directly).
+        let mut b_srv_mut_inact = Builder::new("app", "srv-mutation-with-inactive-read", 1);
+        let str_smi = b_srv_mut_inact.text();
+        let ans_smi = b_srv_mut_inact.shape(&[("ok", str_smi)]);
+        let ext_smi = b_srv_mut_inact.declare_answered("submit", &[("v", str_smi)], Place::Server, ans_smi);
+        let mut_smi = b_srv_mut_inact.mutation("sub", ans_smi, primer_plan::Mode::Newest, None);
+        let src_smi = b_srv_mut_inact.declare_source("fetch", &[("k", str_smi)], Place::Server, str_smi);
+        let r_smi = b_srv_mut_inact.read("inactive_r", src_smi, 1, |e| {
+            e.text("k");
+        });
+        b_srv_mut_inact.read_when(r_smi, |e| {
+            e.boolean(false);
+        });
+        let c_smi = b_srv_mut_inact.component("Home");
+        let rt_smi = b_srv_mut_inact.route("home", c_smi, primer_plan::Presentation::Push);
+        let send_smi = b_srv_mut_inact.action("do_send", &[], &[], |e| {
+            e.text("hi").send_into(ext_smi, mut_smi, 1).go(rt_smi, false);
+        });
+        let e_smi = b_srv_mut_inact.entry(send_smi, &[]);
+        b_srv_mut_inact.entry_on_event(e_smi, Place::Client, "go");
+        let srv_mut_inact_plan = Plan::load(
+            b_srv_mut_inact.finish(),
+            &Provides::nothing().performing([("submit", Place::Server), ("fetch", Place::Server)]),
+        )
+        .expect("srv-mutation-with-inactive-read loads");
+        let srv_mut_inact_bytes =
+            encode_plan(srv_mut_inact_plan.tables()).expect("encode srv-mutation-with-inactive-read");
+        let (mut s_smi, _) = Session::open(&srv_mut_inact_bytes).expect("open srv-mutation-with-inactive-read");
+        assert_eq!(s_smi.start_entry_server_reads_ready(0), Some(false));
+        s_smi.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_smi.start_entry_server_reads_ready(0),
+            Some(true),
+            "admitted cloud dry-run with startup server mutation and inactive server read must report ready = true"
+        );
+        s_smi.delivery().unwrap().start("go", 100).expect("admitted dry-run startup mutation starts cleanly");
+        assert_eq!(s_smi.presented_count(), 1);
+        assert_eq!(
+            s_smi.rows().iter().filter(|r| matches!(r, Row::Call { place: Place::Server, awaited: true, .. })).count(),
+            1
+        );
+        let (s_smi_standalone, _) =
+            Session::open_standalone(&srv_mut_inact_bytes).expect("open standalone srv-mutation-with-inactive-read");
+        assert_eq!(s_smi_standalone.start_entry_server_reads_ready(0), Some(false));
 
         // 18. Parameterized entries:
         //     (a) `since(true_derive) != none` transitions during step 1 stamping -> ready = false;
@@ -21402,7 +21483,9 @@ component Home
             "parameterized entry writing argument slot of a provably inactive read must report ready = true"
         );
 
-        // 19. Queued server mutation behind a client send in `Mode::Queue` must report ready = false.
+        // 19. Queued server mutation behind a client send in `Mode::Queue` must report
+        //     `false` pre-admission and in standalone mode, and `true` after valid
+        //     cloud server admission when no prerequisite server reads are missing.
         let mut b_qmut = Builder::new("app", "queued-server-mut", 1);
         let str_q = b_qmut.text();
         let ans_q = b_qmut.shape(&[("ok", str_q)]);
@@ -21421,11 +21504,22 @@ component Home
         .expect("queued-server-mut loads");
         let qmut_bytes = encode_plan(qmut_plan.tables()).expect("encode queued-server-mut");
         let (mut s_q, _) = Session::open(&qmut_bytes).expect("open queued-server-mut");
-        s_q.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
         assert_eq!(
             s_q.start_entry_server_reads_ready(0),
             Some(false),
-            "queued server mutation behind client send in Mode::Queue must report ready = false"
+            "queued server mutation must report ready = false before server admission"
+        );
+        s_q.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_q.start_entry_server_reads_ready(0),
+            Some(true),
+            "admitted cloud entry with queued server mutation and zero server reads must report ready = true"
+        );
+        let (s_q_standalone, _) = Session::open_standalone(&qmut_bytes).expect("open standalone queued-server-mut");
+        assert_eq!(
+            s_q_standalone.start_entry_server_reads_ready(0),
+            Some(false),
+            "standalone queued server mutation must report ready = false"
         );
 
         // 20. Clock-dependent entry exit (`now < 100`) gating a startup refresh must report ready = false;
@@ -22088,5 +22182,771 @@ component Home
             "restored standalone checkpoint with unrelated UI timer and inactive server read must report ready = true"
         );
         s_rut2.delivery().unwrap().start("go", 10_000).expect("start after UI timer deadline succeeds");
+
+        // 32. Cloud mode zero-parameter entry emitting a queued (`Mode::Queue`) server
+        //     mutation AND reading an `assigned()` server read:
+        //     `false` pre-admission, `false` when `assigned()` is unready (`emptyHeld`),
+        //     `true` once `assigned()` is held (`sleep_wire`), and `false` in standalone.
+        let mut b_q_read = Builder::new("app", "queued-mut-with-assigned", 1);
+        let str_qr = b_q_read.text();
+        let ans_qr = b_q_read.shape(&[("ok", str_qr)]);
+        let src_qr = b_q_read.declare_source("assigned", &[("name", str_qr)], Place::Server, str_qr);
+        let _r_qr = b_q_read.read("headline", src_qr, 1, |e| {
+            e.text("headline");
+        });
+        let ext_cli_qr = b_q_read.declare_answered("cli_step", &[("v", str_qr)], Place::Client, ans_qr);
+        let ext_srv_qr = b_q_read.declare_answered("srv_step", &[("v", str_qr)], Place::Server, ans_qr);
+        let mut_qr = b_q_read.mutation("q", ans_qr, primer_plan::Mode::Queue, None);
+        let c_qr = b_q_read.component("Home");
+        let rt_qr = b_q_read.route("home", c_qr, primer_plan::Presentation::Push);
+        let act_qr = b_q_read.action("open_and_queue", &[], &[], |e| {
+            e.text("a")
+                .send_into(ext_cli_qr, mut_qr, 1)
+                .text("b")
+                .send_into(ext_srv_qr, mut_qr, 1)
+                .go(rt_qr, false);
+        });
+        let e_qr = b_q_read.entry(act_qr, &[]);
+        b_q_read.entry_on_event(e_qr, Place::Client, "go");
+        let q_read_plan = Plan::load(
+            b_q_read.finish(),
+            &Provides::nothing().performing([
+                ("assigned", Place::Server),
+                ("cli_step", Place::Client),
+                ("srv_step", Place::Server),
+            ]),
+        )
+        .expect("queued-mut-with-assigned loads");
+        let q_read_bytes = encode_plan(q_read_plan.tables()).expect("encode queued-mut-with-assigned");
+        let (mut s_qr, _) = Session::open(&q_read_bytes).expect("open queued-mut-with-assigned");
+        assert_eq!(s_qr.start_entry_server_reads_ready(0), Some(false));
+        s_qr.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_qr.start_entry_server_reads_ready(0),
+            Some(false),
+            "queued server mutation with unready assigned() read must report ready = false"
+        );
+        s_qr.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_qr.start_entry_server_reads_ready(0),
+            Some(true),
+            "queued server mutation with ready assigned() read must report ready = true after admission"
+        );
+        s_qr.delivery().unwrap().start("go", 100).expect("queued-mut-with-assigned starts cleanly");
+        assert_eq!(s_qr.presented_count(), 1);
+        assert!(
+            !s_qr.rows().iter().any(|r| matches!(r, Row::Call { place: Place::Server, .. })),
+            "assigned() read is served from Held and queued server mutation waits behind client call"
+        );
+        let (s_qr_standalone, _) =
+            Session::open_standalone(&q_read_bytes).expect("open standalone queued-mut-with-assigned");
+        assert_eq!(s_qr_standalone.start_entry_server_reads_ready(0), Some(false));
+
+        // 33. Parameterized client entries emitting a startup server mutation:
+        //     (a) 0 server reads: false pre-answer, true after emptyHeld, false standalone;
+        //     (b) with assigned() read: false pre-answer, false on emptyHeld, true after sleep_wire, false standalone;
+        //     (c) contrast (zero-param and parameterized): startup server mutation `m`
+        //         activating a conditional server read `when pending(m)` MUST stay false!
+        let mut b_pm = Builder::new("app", "param-srv-mut", 1);
+        let str_pm = b_pm.text();
+        let ans_pm = b_pm.shape(&[("ok", str_pm)]);
+        let ext_pm = b_pm.declare_answered("submit", &[("v", str_pm)], Place::Server, ans_pm);
+        let mut_pm = b_pm.mutation("sub", ans_pm, primer_plan::Mode::Newest, None);
+        let c_pm = b_pm.component("Home");
+        let rt_pm = b_pm.route("home", c_pm, primer_plan::Presentation::Push);
+        let act_pm = b_pm.action("open", &[("tag", str_pm)], &[], |e| {
+            e.param(0).send_into(ext_pm, mut_pm, 1).go(rt_pm, false);
+        });
+        let e_pm = b_pm.entry(act_pm, &[]);
+        b_pm.entry_on_event(e_pm, Place::Client, "go");
+        let pm_plan = Plan::load(
+            b_pm.finish(),
+            &Provides::nothing().performing([("submit", Place::Server)]),
+        )
+        .expect("param-srv-mut loads");
+        let pm_bytes = encode_plan(pm_plan.tables()).expect("encode param-srv-mut");
+        let (mut s_pm, _) = Session::open(&pm_bytes).expect("open param-srv-mut");
+        assert_eq!(s_pm.start_entry_server_reads_ready(0), Some(false));
+        s_pm.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_pm.start_entry_server_reads_ready(0),
+            Some(true),
+            "admitted parameterized entry with startup server mutation and 0 reads must report ready = true"
+        );
+        let (s_pm_standalone, _) = Session::open_standalone(&pm_bytes).expect("open standalone param-srv-mut");
+        assert_eq!(s_pm_standalone.start_entry_server_reads_ready(0), Some(false));
+
+        let mut b_pmr = Builder::new("app", "param-srv-mut-read", 1);
+        let str_pmr = b_pmr.text();
+        let ans_pmr = b_pmr.shape(&[("ok", str_pmr)]);
+        let src_pmr = b_pmr.declare_source("assigned", &[("name", str_pmr)], Place::Server, str_pmr);
+        let _r_pmr = b_pmr.read("headline", src_pmr, 1, |e| {
+            e.text("headline");
+        });
+        let ext_pmr = b_pmr.declare_answered("submit", &[("v", str_pmr)], Place::Server, ans_pmr);
+        let mut_pmr = b_pmr.mutation("sub", ans_pmr, primer_plan::Mode::Newest, None);
+        let c_pmr = b_pmr.component("Home");
+        let rt_pmr = b_pmr.route("home", c_pmr, primer_plan::Presentation::Push);
+        let act_pmr = b_pmr.action("open", &[("tag", str_pmr)], &[], |e| {
+            e.param(0).send_into(ext_pmr, mut_pmr, 1).go(rt_pmr, false);
+        });
+        let e_pmr = b_pmr.entry(act_pmr, &[]);
+        b_pmr.entry_on_event(e_pmr, Place::Client, "go");
+        let pmr_plan = Plan::load(
+            b_pmr.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server), ("submit", Place::Server)]),
+        )
+        .expect("param-srv-mut-read loads");
+        let pmr_bytes = encode_plan(pmr_plan.tables()).expect("encode param-srv-mut-read");
+        let (mut s_pmr, _) = Session::open(&pmr_bytes).expect("open param-srv-mut-read");
+        assert_eq!(s_pmr.start_entry_server_reads_ready(0), Some(false));
+        s_pmr.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_pmr.start_entry_server_reads_ready(0),
+            Some(false),
+            "parameterized entry with server mutation and unready assigned() read must report ready = false"
+        );
+        s_pmr.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_pmr.start_entry_server_reads_ready(0),
+            Some(true),
+            "admitted parameterized entry with server mutation and held assigned() read must report ready = true"
+        );
+        let (s_pmr_standalone, _) = Session::open_standalone(&pmr_bytes).expect("open standalone param-srv-mut-read");
+        assert_eq!(s_pmr_standalone.start_entry_server_reads_ready(0), Some(false));
+
+        // Contrast: startup server mutation `m` activating conditional server read `when pending(m)`
+        // MUST report `false` even after server admission (both zero-param and parameterized)!
+        for parameterized in [false, true] {
+            let mut b_mdep = Builder::new("app", if parameterized { "param-mut-activates-read" } else { "mut-activates-read" }, 1);
+            let str_md = b_mdep.text();
+            let ans_md = b_mdep.shape(&[("ok", str_md)]);
+            let ext_md = b_mdep.declare_answered("submit", &[("v", str_md)], Place::Server, ans_md);
+            let mut_md = b_mdep.mutation("sub", ans_md, primer_plan::Mode::Newest, None);
+            let src_md = b_mdep.declare_source("fetch", &[("k", str_md)], Place::Server, str_md);
+            let r_md = b_mdep.read("check", src_md, 1, |e| {
+                e.text("k");
+            });
+            b_mdep.read_when(r_md, |e| {
+                e.mutation_pending(mut_md);
+            });
+            let c_md = b_mdep.component("Home");
+            let rt_md = b_mdep.route("home", c_md, primer_plan::Presentation::Push);
+            let act_md = if parameterized {
+                b_mdep.action("open", &[("tag", str_md)], &[], |e| {
+                    e.param(0).send_into(ext_md, mut_md, 1).go(rt_md, false);
+                })
+            } else {
+                b_mdep.action("open", &[], &[], |e| {
+                    e.text("hi").send_into(ext_md, mut_md, 1).go(rt_md, false);
+                })
+            };
+            let e_md = b_mdep.entry(act_md, &[]);
+            b_mdep.entry_on_event(e_md, Place::Client, "go");
+            let mdep_plan = Plan::load(
+                b_mdep.finish(),
+                &Provides::nothing().performing([("submit", Place::Server), ("fetch", Place::Server)]),
+            )
+            .expect("mut-activates-read loads");
+            let mdep_bytes = encode_plan(mdep_plan.tables()).expect("encode mut-activates-read");
+            let (mut s_md, _) = Session::open(&mdep_bytes).expect("open mut-activates-read");
+            s_md.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+            assert_eq!(
+                s_md.start_entry_server_reads_ready(0),
+                Some(false),
+                "startup server mutation activating conditional server read `when pending(m)` must report ready = false (parameterized={parameterized})"
+            );
+        }
+
+        // 34. Admitted cloud entry with held `assigned()` read, a startup server mutation
+        //     taking `now`, and a non-future `AfterMoment(100)` task whose action only
+        //     sends an outgoing server mutation (touching no server reads) must report
+        //     `true` once `assigned()` is held — whereas if a conditional server read
+        //     depends on `when pending(m)`, both clock-gated `if now > 100` and
+        //     `AfterMoment(100)` server mutations must report `false`!
+        let mut b_clk_sm = Builder::new("app", "clock-and-after-moment-srv-mut", 1);
+        let str_csm = b_clk_sm.text();
+        let mom_csm = b_clk_sm.moment();
+        let ans_csm = b_clk_sm.shape(&[("ok", str_csm)]);
+        let src_csm = b_clk_sm.declare_source("assigned", &[("name", str_csm)], Place::Server, str_csm);
+        let _r_csm = b_clk_sm.read("headline", src_csm, 1, |e| {
+            e.text("headline");
+        });
+        let ext_csm = b_clk_sm.declare_answered("track_at", &[("at", mom_csm)], Place::Server, ans_csm);
+        let mut_csm = b_clk_sm.mutation("track_m", ans_csm, primer_plan::Mode::Newest, None);
+        let c_csm = b_clk_sm.component("Home");
+        let rt_csm = b_clk_sm.route("home", c_csm, primer_plan::Presentation::Push);
+        let act_csm = b_clk_sm.action("open", &[], &[], |e| {
+            e.now().send_into(ext_csm, mut_csm, 1).go(rt_csm, false);
+        });
+        let act_task_csm = b_clk_sm.action("ping_again", &[], &[], |e| {
+            e.moment(100).send_into(ext_csm, mut_csm, 1);
+        });
+        b_clk_sm.task(
+            "later_ping",
+            |e| {
+                e.boolean(true);
+            },
+            primer_plan::TaskSchedule::AfterMoment(&|e| {
+                e.moment(100).some();
+            }),
+            act_task_csm,
+        );
+        let e_csm = b_clk_sm.entry(act_csm, &[]);
+        b_clk_sm.entry_on_event(e_csm, Place::Client, "go");
+        let csm_plan = Plan::load(
+            b_clk_sm.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server), ("track_at", Place::Server)]),
+        )
+        .expect("clock-and-after-moment-srv-mut loads");
+        let csm_bytes = encode_plan(csm_plan.tables()).expect("encode clock-and-after-moment-srv-mut");
+        let (mut s_csm, _) = Session::open(&csm_bytes).expect("open clock-and-after-moment-srv-mut");
+        assert_eq!(s_csm.start_entry_server_reads_ready(0), Some(false));
+        s_csm.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(s_csm.start_entry_server_reads_ready(0), Some(false));
+        s_csm.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_csm.start_entry_server_reads_ready(0),
+            Some(true),
+            "clock-arg and AfterMoment pure server mutation must not block admitted readiness once assigned() is held"
+        );
+        let (s_csm_standalone, _) =
+            Session::open_standalone(&csm_bytes).expect("open standalone clock-and-after-moment-srv-mut");
+        assert_eq!(s_csm_standalone.start_entry_server_reads_ready(0), Some(false));
+
+        // Contrast A: clock-gated `if now > 100 { send m = ... }` where a conditional server
+        // read watches `when pending(m)` must stay ready = false even after `sleep_wire`.
+        let mut b_clk_mdep = Builder::new("app", "clock-mut-activates-read", 1);
+        let str_cmd = b_clk_mdep.text();
+        let ans_cmd = b_clk_mdep.shape(&[("ok", str_cmd)]);
+        let src_cmd = b_clk_mdep.declare_source("assigned", &[("name", str_cmd)], Place::Server, str_cmd);
+        let _r_cmd0 = b_clk_mdep.read("headline", src_cmd, 1, |e| {
+            e.text("headline");
+        });
+        let ext_cmd = b_clk_mdep.declare_answered("submit", &[("v", str_cmd)], Place::Server, ans_cmd);
+        let mut_cmd = b_clk_mdep.mutation("sub", ans_cmd, primer_plan::Mode::Newest, None);
+        let src_cmd2 = b_clk_mdep.declare_source("fetch", &[("k", str_cmd)], Place::Server, str_cmd);
+        let r_cmd1 = b_clk_mdep.read("check", src_cmd2, 1, |e| {
+            e.text("k");
+        });
+        b_clk_mdep.read_when(r_cmd1, |e| {
+            e.mutation_pending(mut_cmd);
+        });
+        let c_cmd = b_clk_mdep.component("Home");
+        let rt_cmd = b_clk_mdep.route("home", c_cmd, primer_plan::Presentation::Push);
+        let act_cmd = b_clk_mdep.action("open", &[], &[], |e| {
+            let l_after = e.label();
+            e.now().moment(100).greater().jump_if_false(l_after);
+            e.text("hi").send_into(ext_cmd, mut_cmd, 1);
+            e.place(l_after).go(rt_cmd, false);
+        });
+        let e_cmd = b_clk_mdep.entry(act_cmd, &[]);
+        b_clk_mdep.entry_on_event(e_cmd, Place::Client, "go");
+        let cmd_plan = Plan::load(
+            b_clk_mdep.finish(),
+            &Provides::nothing().performing([
+                ("assigned", Place::Server),
+                ("submit", Place::Server),
+                ("fetch", Place::Server),
+            ]),
+        )
+        .expect("clock-mut-activates-read loads");
+        let cmd_bytes = encode_plan(cmd_plan.tables()).expect("encode clock-mut-activates-read");
+        let (mut s_cmd, _) = Session::open(&cmd_bytes).expect("open clock-mut-activates-read");
+        s_cmd.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_cmd.start_entry_server_reads_ready(0),
+            Some(false),
+            "clock-gated server mutation activating conditional server read `when pending(m)` must report ready = false"
+        );
+
+        // Contrast B: `AfterMoment(100)` task sending server mutation `m` where a conditional
+        // server read watches `when pending(m)` must stay ready = false even after `sleep_wire`.
+        let mut b_am_mdep = Builder::new("app", "after-moment-mut-activates-read", 1);
+        let str_amd = b_am_mdep.text();
+        let ans_amd = b_am_mdep.shape(&[("ok", str_amd)]);
+        let src_amd = b_am_mdep.declare_source("assigned", &[("name", str_amd)], Place::Server, str_amd);
+        let _r_amd0 = b_am_mdep.read("headline", src_amd, 1, |e| {
+            e.text("headline");
+        });
+        let ext_amd = b_am_mdep.declare_answered("submit", &[("v", str_amd)], Place::Server, ans_amd);
+        let mut_amd = b_am_mdep.mutation("sub", ans_amd, primer_plan::Mode::Newest, None);
+        let src_amd2 = b_am_mdep.declare_source("fetch", &[("k", str_amd)], Place::Server, str_amd);
+        let r_amd1 = b_am_mdep.read("check", src_amd2, 1, |e| {
+            e.text("k");
+        });
+        b_am_mdep.read_when(r_amd1, |e| {
+            e.mutation_pending(mut_amd);
+        });
+        let c_amd = b_am_mdep.component("Home");
+        let rt_amd = b_am_mdep.route("home", c_amd, primer_plan::Presentation::Push);
+        let act_amd = b_am_mdep.action("open", &[], &[], |e| {
+            e.go(rt_amd, false);
+        });
+        let act_send_amd = b_am_mdep.action("do_send", &[], &[], |e| {
+            e.text("hi").send_into(ext_amd, mut_amd, 1);
+        });
+        b_am_mdep.task(
+            "later_send",
+            |e| {
+                e.boolean(true);
+            },
+            primer_plan::TaskSchedule::AfterMoment(&|e| {
+                e.moment(100).some();
+            }),
+            act_send_amd,
+        );
+        let e_amd = b_am_mdep.entry(act_amd, &[]);
+        b_am_mdep.entry_on_event(e_amd, Place::Client, "go");
+        let amd_plan = Plan::load(
+            b_am_mdep.finish(),
+            &Provides::nothing().performing([
+                ("assigned", Place::Server),
+                ("submit", Place::Server),
+                ("fetch", Place::Server),
+            ]),
+        )
+        .expect("after-moment-mut-activates-read loads");
+        let amd_bytes = encode_plan(amd_plan.tables()).expect("encode after-moment-mut-activates-read");
+        let (mut s_amd, _) = Session::open(&amd_bytes).expect("open after-moment-mut-activates-read");
+        s_amd.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_amd.start_entry_server_reads_ready(0),
+            Some(false),
+            "AfterMoment server mutation activating conditional server read `when pending(m)` must report ready = false"
+        );
+
+        // 35. Clock-dependent startup mutation flowing through an entry exit condition
+        //     (`if now < 100 { send m = submit(...) }`, `exit when pending(m)`, and an
+        //     unconditional `Change` task refreshing `assigned()`):
+        //     at probe time 0 the entry exits before the task runs, but starting at 200
+        //     does not exit and triggers the refresh -> must report ready = false!
+        let mut b_mut_exit = Builder::new("app", "clock-mut-entry-exit", 1);
+        let str_me = b_mut_exit.text();
+        let ans_me = b_mut_exit.shape(&[("ok", str_me)]);
+        let src_me = b_mut_exit.declare_source("assigned", &[("name", str_me)], Place::Server, str_me);
+        let r_me = b_mut_exit.read("headline", src_me, 1, |e| {
+            e.text("headline");
+        });
+        let ext_me = b_mut_exit.declare_answered("submit", &[("v", str_me)], Place::Server, ans_me);
+        let mut_me = b_mut_exit.mutation("sub", ans_me, primer_plan::Mode::Newest, None);
+        let act_me = b_mut_exit.action("open", &[], &[], |e| {
+            let l_after = e.label();
+            e.now().moment(100).less().jump_if_false(l_after);
+            e.text("hi").send_into(ext_me, mut_me, 1);
+            e.place(l_after);
+        });
+        let act_ref_me = b_mut_exit.action("refetch", &[], &[], |e| {
+            e.refresh(r_me);
+        });
+        b_mut_exit.task(
+            "always_refetch",
+            |e| {
+                e.boolean(true);
+            },
+            primer_plan::TaskSchedule::Change,
+            act_ref_me,
+        );
+        let e_me = b_mut_exit.entry(act_me, &[&|e| {
+            e.mutation_pending(mut_me);
+        }]);
+        b_mut_exit.entry_on_event(e_me, Place::Client, "go");
+        let me_plan = Plan::load(
+            b_mut_exit.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server), ("submit", Place::Server)]),
+        )
+        .expect("clock-mut-entry-exit loads");
+        let me_bytes = encode_plan(me_plan.tables()).expect("encode clock-mut-entry-exit");
+        let (mut s_me, _) = Session::open(&me_bytes).expect("open clock-mut-entry-exit");
+        s_me.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_me.start_entry_server_reads_ready(0),
+            Some(false),
+            "clock-dependent startup mutation gating an entry exit before a server-read refresh task must report ready = false"
+        );
+
+        // 36. Mutation-only entry with a genuine startup fault (concatenating two 40 KB
+        //     strings for its server mutation argument -> > MAX_VALUE_SIZE -> Fault(ActionCheck))
+        //     must remain on the probe path and report ready = false even after `emptyHeld`!
+        let mut b_mut_fault = Builder::new("app", "srv-mut-startup-fault", 1);
+        let str_mf = b_mut_fault.text();
+        let ans_mf = b_mut_fault.shape(&[("ok", str_mf)]);
+        let ext_mf = b_mut_fault.declare_answered("submit", &[("v", str_mf)], Place::Server, ans_mf);
+        let mut_mf = b_mut_fault.mutation("sub", ans_mf, primer_plan::Mode::Newest, None);
+        let c_mf = b_mut_fault.component("Home");
+        let rt_mf = b_mut_fault.route("home", c_mf, primer_plan::Presentation::Push);
+        let chunk_40k = "a".repeat(40_000);
+        let act_mf = b_mut_fault.action("fault_send", &[], &[], |e| {
+            e.text(&chunk_40k)
+                .text(&chunk_40k)
+                .concat()
+                .send_into(ext_mf, mut_mf, 1)
+                .go(rt_mf, false);
+        });
+        let e_mf = b_mut_fault.entry(act_mf, &[]);
+        b_mut_fault.entry_on_event(e_mf, Place::Client, "go");
+        let mf_plan = Plan::load(
+            b_mut_fault.finish(),
+            &Provides::nothing().performing([("submit", Place::Server)]),
+        )
+        .expect("srv-mut-startup-fault loads");
+        let mf_bytes = encode_plan(mf_plan.tables()).expect("encode srv-mut-startup-fault");
+        let (mut s_mf, _) = Session::open(&mf_bytes).expect("open srv-mut-startup-fault");
+        s_mf.delivery().unwrap().answer(&empty_wire).expect("deliver emptyHeld");
+        assert_eq!(
+            s_mf.start_entry_server_reads_ready(0),
+            Some(false),
+            "mutation-only entry faulting during startup action must report ready = false"
+        );
+
+        // 37. Scheduled `AfterMoment` server mutation tasks:
+        //     (a) `AfterMoment(0)` sending `m` when `now < 100` -> `Change` task exiting
+        //         when `pending(m)` -> unconditional `Change` task refreshing `assigned()`
+        //         MUST report `false` when active (and `true` when `when false`);
+        //     (b) harmless admitted `AfterMoment(100)` mutation alongside a `Change` task
+        //         displaying `m!` (`when m != none`) OR guarded by a stable unwrapped held
+        //         `assigned()` value (`when headline! == "sleep"`) MUST report `true`;
+        //     (c) safe numeric division (`arith.rs` defines `/ 0 == 0`) in a clock-guarded
+        //         `Change` task or `AfterMoment(100)` server mutation MUST report `true`!
+        for guard_val in [true, false] {
+            let mut b_am_exit = Builder::new(
+                "app",
+                if guard_val { "after-moment-exit-chain-true" } else { "after-moment-exit-chain-false" },
+                1,
+            );
+            let str_ae2 = b_am_exit.text();
+            let ans_ae2 = b_am_exit.shape(&[("ok", str_ae2)]);
+            let src_ae2 = b_am_exit.declare_source("assigned", &[("name", str_ae2)], Place::Server, str_ae2);
+            let r_ae2 = b_am_exit.read("headline", src_ae2, 1, |e| {
+                e.text("headline");
+            });
+            let ext_ae2 = b_am_exit.declare_answered("submit", &[("v", str_ae2)], Place::Server, ans_ae2);
+            let mut_ae2 = b_am_exit.mutation("sub", ans_ae2, primer_plan::Mode::Newest, None);
+            let c_ae2 = b_am_exit.component("Home");
+            let rt_ae2 = b_am_exit.route("home", c_ae2, primer_plan::Presentation::Push);
+            let act_open_ae2 = b_am_exit.action("open", &[], &[], |e| {
+                e.go(rt_ae2, false);
+            });
+            let act_send_ae2 = b_am_exit.action("maybe_send", &[], &[], |e| {
+                let l_done = e.label();
+                e.now().moment(100).less().jump_if_false(l_done);
+                e.text("hi").send_into(ext_ae2, mut_ae2, 1);
+                e.place(l_done);
+            });
+            let act_exit_ae2 = b_am_exit.action("do_exit", &[], &[], |e| {
+                e.exit();
+            });
+            let act_ref_ae2 = b_am_exit.action("refetch", &[], &[], |e| {
+                e.refresh(r_ae2);
+            });
+            b_am_exit.task(
+                "sched_send",
+                |e| {
+                    e.boolean(guard_val);
+                },
+                primer_plan::TaskSchedule::AfterMoment(&|e| {
+                    e.moment(0).some();
+                }),
+                act_send_ae2,
+            );
+            b_am_exit.task(
+                "exit_on_pending",
+                |e| {
+                    e.mutation_pending(mut_ae2);
+                },
+                primer_plan::TaskSchedule::Change,
+                act_exit_ae2,
+            );
+            b_am_exit.task(
+                "always_refetch",
+                |e| {
+                    e.boolean(guard_val);
+                },
+                primer_plan::TaskSchedule::Change,
+                act_ref_ae2,
+            );
+            let e_ae2 = b_am_exit.entry(act_open_ae2, &[]);
+            b_am_exit.entry_on_event(e_ae2, Place::Client, "go");
+            let ae2_plan = Plan::load(
+                b_am_exit.finish(),
+                &Provides::nothing().performing([("assigned", Place::Server), ("submit", Place::Server)]),
+            )
+            .expect("after-moment-exit-chain loads");
+            let ae2_bytes = encode_plan(ae2_plan.tables()).expect("encode after-moment-exit-chain");
+            let (mut s_ae2, _) = Session::open(&ae2_bytes).expect("open after-moment-exit-chain");
+            s_ae2.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+            assert_eq!(
+                s_ae2.start_entry_server_reads_ready(0),
+                Some(!guard_val),
+                "AfterMoment(0) mutation driving an Exit task before a server-read refresh must report ready = {} when guard is {guard_val}",
+                !guard_val
+            );
+        }
+
+        // Harmless admitted AfterMoment(100) mutation paired with (1) a Change task unwrapping
+        // `m!` once `m != none`, AND (2) guarded by an unwrapped held `assigned()` answer:
+        // neither blocks readiness once `assigned()` is held!
+        let mut b_am_harmless = Builder::new("app", "after-moment-harmless-unwraps", 1);
+        let str_ah = b_am_harmless.text();
+        let opt_str_ah = b_am_harmless.optional(str_ah);
+        let ans_ah = b_am_harmless.shape(&[("ok", str_ah)]);
+        let shown_ah = b_am_harmless.slot("shown", str_ah, |e| {
+            e.text("");
+        });
+        let src_ah = b_am_harmless.declare_source("assigned", &[("name", str_ah)], Place::Server, opt_str_ah);
+        let r_ah = b_am_harmless.read("headline", src_ah, 1, |e| {
+            e.text("headline");
+        });
+        let ext_ah = b_am_harmless.declare_answered("submit", &[("v", str_ah)], Place::Server, ans_ah);
+        let mut_ah = b_am_harmless.mutation("sub", ans_ah, primer_plan::Mode::Newest, None);
+        let c_ah = b_am_harmless.component("Home");
+        let rt_ah = b_am_harmless.route("home", c_ah, primer_plan::Presentation::Push);
+        let act_open_ah = b_am_harmless.action("open", &[], &[], |e| {
+            e.go(rt_ah, false);
+        });
+        let act_send_ah = b_am_harmless.action("send_m", &[], &[], |e| {
+            e.text("hi").send_into(ext_ah, mut_ah, 1);
+        });
+        let act_show_ah = b_am_harmless.action("show_reply", &[], &[shown_ah], |e| {
+            e.mutation_value(mut_ah).unwrap().field(0).store(shown_ah);
+        });
+        b_am_harmless.task(
+            "later_send_on_sleep",
+            |e| {
+                let l_false = e.label();
+                let l_done = e.label();
+                e.read_value(r_ah).none().equal().jump_if_false(l_false);
+                e.boolean(false).jump(l_done);
+                e.place(l_false).read_value(r_ah).unwrap().text("sleep").equal();
+                e.place(l_done);
+            },
+            primer_plan::TaskSchedule::AfterMoment(&|e| {
+                e.moment(100).some();
+            }),
+            act_send_ah,
+        );
+        b_am_harmless.task(
+            "display_reply",
+            |e| {
+                e.mutation_value(mut_ah).none().not_equal();
+            },
+            primer_plan::TaskSchedule::Change,
+            act_show_ah,
+        );
+        let e_ah = b_am_harmless.entry(act_open_ah, &[]);
+        b_am_harmless.entry_on_event(e_ah, Place::Client, "go");
+        let ah_plan = Plan::load(
+            b_am_harmless.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server), ("submit", Place::Server)]),
+        )
+        .expect("after-moment-harmless-unwraps loads");
+        let ah_bytes = encode_plan(ah_plan.tables()).expect("encode after-moment-harmless-unwraps");
+        let (mut s_ah, _) = Session::open(&ah_bytes).expect("open after-moment-harmless-unwraps");
+        let opt_sleep_wire = encode_held(vec![HeldAnswer {
+            read: ReadId(0),
+            value: Value::Some(Box::new(Value::text("sleep"))),
+        }]);
+        s_ah.delivery().unwrap().answer(&opt_sleep_wire).expect("deliver opt sleep");
+        assert_eq!(
+            s_ah.start_entry_server_reads_ready(0),
+            Some(true),
+            "harmless AfterMoment mutation guarded by held unwrap and paired with `when m != none {{ m! }}` must report ready = true"
+        );
+
+        // Safe numeric division (`arith.rs`: `/ 0 == 0`) in a clock-guarded Change task and
+        // an `AfterMoment(100)` server mutation must NOT block readiness once reads are held.
+        let mut b_safe_div = Builder::new("app", "safe-div-tasks", 1);
+        let str_sd = b_safe_div.text();
+        let num_sd = b_safe_div.number();
+        let ans_sd = b_safe_div.shape(&[("ok", str_sd)]);
+        let n_slot = b_safe_div.slot("n", num_sd, |e| {
+            e.number(10.0);
+        });
+        let src_sd = b_safe_div.declare_source("assigned", &[("name", str_sd)], Place::Server, str_sd);
+        let _r_sd = b_safe_div.read("headline", src_sd, 1, |e| {
+            e.text("headline");
+        });
+        let ext_sd = b_safe_div.declare_answered("report", &[("v", num_sd)], Place::Server, ans_sd);
+        let mut_sd = b_safe_div.mutation("rep", ans_sd, primer_plan::Mode::Newest, None);
+        let c_sd = b_safe_div.component("Home");
+        let rt_sd = b_safe_div.route("home", c_sd, primer_plan::Presentation::Push);
+        let act_open_sd = b_safe_div.action("open", &[], &[], |e| {
+            e.go(rt_sd, false);
+        });
+        let act_halve_sd = b_safe_div.action("halve", &[], &[n_slot], |e| {
+            e.slot(n_slot).number(2.0).divide().store(n_slot);
+        });
+        let act_send_sd = b_safe_div.action("send_half", &[], &[], |e| {
+            e.slot(n_slot).number(2.0).divide().send_into(ext_sd, mut_sd, 1);
+        });
+        b_safe_div.task(
+            "clock_halve",
+            |e| {
+                e.now().moment(100).greater();
+            },
+            primer_plan::TaskSchedule::Change,
+            act_halve_sd,
+        );
+        b_safe_div.task(
+            "later_report",
+            |e| {
+                e.boolean(true);
+            },
+            primer_plan::TaskSchedule::AfterMoment(&|e| {
+                e.moment(100).some();
+            }),
+            act_send_sd,
+        );
+        let e_sd = b_safe_div.entry(act_open_sd, &[]);
+        b_safe_div.entry_on_event(e_sd, Place::Client, "go");
+        let sd_plan = Plan::load(
+            b_safe_div.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server), ("report", Place::Server)]),
+        )
+        .expect("safe-div-tasks loads");
+        let sd_bytes = encode_plan(sd_plan.tables()).expect("encode safe-div-tasks");
+        let (mut s_sd, _) = Session::open(&sd_bytes).expect("open safe-div-tasks");
+        s_sd.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_sd.start_entry_server_reads_ready(0),
+            Some(true),
+            "safe numeric division in clock-guarded Change task and AfterMoment server mutation must report ready = true"
+        );
+
+        // 38. Startup exit tracking precision:
+        //     (a) deferred `After(5000)` refresh alongside `AfterMoment(100)` send +
+        //         `Change` `when pending(m) { exit }` must NOT block readiness;
+        //     (b) reply-only exit guard (`when m != none { exit }`) alongside `AfterMoment(100)`
+        //         send + `Change` `when pending(headline) { refresh headline }` must NOT block
+        //         readiness when `headline` is held (`MutationRecord::send` never sets reply value).
+        let mut b_def_exit = Builder::new("app", "deferred-refresh-with-exit", 1);
+        let str_de = b_def_exit.text();
+        let ans_de = b_def_exit.shape(&[("ok", str_de)]);
+        let src_de = b_def_exit.declare_source("assigned", &[("name", str_de)], Place::Server, str_de);
+        let r_de = b_def_exit.read("headline", src_de, 1, |e| {
+            e.text("headline");
+        });
+        let ext_de = b_def_exit.declare_answered("submit", &[("v", str_de)], Place::Server, ans_de);
+        let mut_de = b_def_exit.mutation("sub", ans_de, primer_plan::Mode::Newest, None);
+        let c_de = b_def_exit.component("Home");
+        let rt_de = b_def_exit.route("home", c_de, primer_plan::Presentation::Push);
+        let act_open_de = b_def_exit.action("open", &[], &[], |e| {
+            e.go(rt_de, false);
+        });
+        let act_send_de = b_def_exit.action("send_m", &[], &[], |e| {
+            e.text("hi").send_into(ext_de, mut_de, 1);
+        });
+        let act_exit_de = b_def_exit.action("do_exit", &[], &[], |e| {
+            e.exit();
+        });
+        let act_ref_de = b_def_exit.action("refetch", &[], &[], |e| {
+            e.refresh(r_de);
+        });
+        b_def_exit.task(
+            "later_send",
+            |e| {
+                e.boolean(true);
+            },
+            primer_plan::TaskSchedule::AfterMoment(&|e| {
+                e.moment(100).some();
+            }),
+            act_send_de,
+        );
+        b_def_exit.task(
+            "exit_on_pending",
+            |e| {
+                e.mutation_pending(mut_de);
+            },
+            primer_plan::TaskSchedule::Change,
+            act_exit_de,
+        );
+        b_def_exit.task(
+            "delayed_refetch",
+            |e| {
+                e.boolean(true);
+            },
+            primer_plan::TaskSchedule::After(5000),
+            act_ref_de,
+        );
+        let e_de = b_def_exit.entry(act_open_de, &[]);
+        b_def_exit.entry_on_event(e_de, Place::Client, "go");
+        let de_plan = Plan::load(
+            b_def_exit.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server), ("submit", Place::Server)]),
+        )
+        .expect("deferred-refresh-with-exit loads");
+        let de_bytes = encode_plan(de_plan.tables()).expect("encode deferred-refresh-with-exit");
+        let (mut s_de, _) = Session::open(&de_bytes).expect("open deferred-refresh-with-exit");
+        s_de.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_de.start_entry_server_reads_ready(0),
+            Some(true),
+            "deferred After(5000) refresh must not trigger startup Exit watching on AfterMoment(100) mutation"
+        );
+
+        let mut b_reply_exit = Builder::new("app", "reply-only-exit-guard", 1);
+        let str_re = b_reply_exit.text();
+        let ans_re = b_reply_exit.shape(&[("ok", str_re)]);
+        let src_re = b_reply_exit.declare_source("assigned", &[("name", str_re)], Place::Server, str_re);
+        let r_re = b_reply_exit.read("headline", src_re, 1, |e| {
+            e.text("headline");
+        });
+        let ext_re = b_reply_exit.declare_answered("submit", &[("v", str_re)], Place::Server, ans_re);
+        let mut_re = b_reply_exit.mutation("sub", ans_re, primer_plan::Mode::Newest, None);
+        let c_re = b_reply_exit.component("Home");
+        let rt_re = b_reply_exit.route("home", c_re, primer_plan::Presentation::Push);
+        let act_open_re = b_reply_exit.action("open", &[], &[], |e| {
+            e.go(rt_re, false);
+        });
+        let act_send_re = b_reply_exit.action("send_m", &[], &[], |e| {
+            e.text("hi").send_into(ext_re, mut_re, 1);
+        });
+        let act_exit_re = b_reply_exit.action("do_exit", &[], &[], |e| {
+            e.exit();
+        });
+        let act_ref_re = b_reply_exit.action("refetch", &[], &[], |e| {
+            e.refresh(r_re);
+        });
+        b_reply_exit.task(
+            "later_send",
+            |e| {
+                e.boolean(true);
+            },
+            primer_plan::TaskSchedule::AfterMoment(&|e| {
+                e.moment(100).some();
+            }),
+            act_send_re,
+        );
+        b_reply_exit.task(
+            "exit_on_reply",
+            |e| {
+                e.mutation_value(mut_re).none().not_equal();
+            },
+            primer_plan::TaskSchedule::Change,
+            act_exit_re,
+        );
+        b_reply_exit.task(
+            "refetch_when_pending",
+            |e| {
+                e.read_pending(r_re);
+            },
+            primer_plan::TaskSchedule::Change,
+            act_ref_re,
+        );
+        let e_re = b_reply_exit.entry(act_open_re, &[]);
+        b_reply_exit.entry_on_event(e_re, Place::Client, "go");
+        let re_plan = Plan::load(
+            b_reply_exit.finish(),
+            &Provides::nothing().performing([("assigned", Place::Server), ("submit", Place::Server)]),
+        )
+        .expect("reply-only-exit-guard loads");
+        let re_bytes = encode_plan(re_plan.tables()).expect("encode reply-only-exit-guard");
+        let (mut s_re, _) = Session::open(&re_bytes).expect("open reply-only-exit-guard");
+        s_re.delivery().unwrap().answer(&sleep_wire).expect("deliver sleep");
+        assert_eq!(
+            s_re.start_entry_server_reads_ready(0),
+            Some(true),
+            "reply-only exit guard (`when m != none`) must not mark AfterMoment(100) send as server-read-affecting"
+        );
     }
 }
