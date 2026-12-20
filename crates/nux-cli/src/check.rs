@@ -899,10 +899,11 @@ pub(crate) fn compiled_with_libraries_and_runner(
             if let Some(refused) = validate_model3d_assets(folder, &built) {
                 Outcome::Refused(refused)
             } else {
-                // Capture unresolved `nuxie/media` steps from the resolved-media compile
-                // before re-compiling the stand-in build used for deterministic `.test.pr` runs.
+                // Capture unresolved `nuxie/media` steps AND missing drawn video posters
+                // from the resolved-media compile before re-compiling the stand-in build
+                // used for deterministic `.test.pr` runs.
                 let missing_media: Vec<tested::MissingMedia> = if strict_media {
-                    built
+                    let mut missing: Vec<tested::MissingMedia> = built
                         .media_steps
                         .iter()
                         .filter(|step| step.chosen.is_none())
@@ -924,7 +925,36 @@ pub(crate) fn compiled_with_libraries_and_runner(
                                 kind,
                             }
                         })
-                        .collect()
+                        .collect();
+                    for drawn in built.drawn_files() {
+                        let Some(video_hash) = media_video_poster_hash(drawn) else {
+                            continue;
+                        };
+                        let chosen_digest = format!("sha256:{video_hash}");
+                        let (key, file, line) = match built
+                            .media_steps
+                            .iter()
+                            .find(|step| step.chosen.as_deref() == Some(chosen_digest.as_str()))
+                        {
+                            Some(step) => {
+                                let with_ext = format!("{}{SOURCE}", step.file);
+                                let file = if files.iter().any(|(path, _)| path == &with_ext) {
+                                    with_ext
+                                } else {
+                                    step.file.clone()
+                                };
+                                (step.key.clone(), file, step.line)
+                            }
+                            None => (drawn.to_owned(), MEDIA_LOCK_PATH.to_owned(), 1),
+                        };
+                        missing.push(tested::MissingMedia {
+                            key,
+                            file,
+                            line,
+                            kind: "video poster",
+                        });
+                    }
+                    missing
                 } else {
                     Vec::new()
                 };

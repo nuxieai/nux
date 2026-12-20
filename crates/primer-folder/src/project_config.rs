@@ -224,8 +224,8 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
 
         let (key_parts, raw_val_head) = split_key_value(line, line_no)?;
         let owned_val: String;
-        let raw_val: &str = if raw_val_head.starts_with('[') {
-            let mut balance = array_bracket_balance(raw_val_head, line_no)?;
+        let raw_val: &str = if raw_val_head.starts_with('[') || raw_val_head.starts_with('{') {
+            let mut balance = delimiter_balance(raw_val_head, line_no)?;
             if balance == 0 {
                 raw_val_head
             } else {
@@ -233,7 +233,7 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
                 while balance > 0 {
                     let Some((next_idx, next_raw)) = lines.next() else {
                         return Err(format!(
-                            "`nux.toml` line {line_no}: unterminated array literal"
+                            "`nux.toml` line {line_no}: unterminated array or inline table"
                         ));
                     };
                     let next_line_no = next_idx.saturating_add(1);
@@ -243,7 +243,7 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
                     }
                     acc.push(' ');
                     acc.push_str(next_trimmed);
-                    balance = array_bracket_balance(&acc, next_line_no)?;
+                    balance = delimiter_balance(&acc, next_line_no)?;
                 }
                 owned_val = acc;
                 owned_val.as_str()
@@ -644,13 +644,13 @@ fn split_inline_table_entries(inner: &str, line_no: usize) -> Result<Vec<&str>, 
     Ok(entries)
 }
 
-/// Counts open `[` minus `]` outside quoted strings in `raw`, rejecting
-/// unexpected closing brackets or trailing tokens after the closing `]`.
-fn array_bracket_balance(raw: &str, line_no: usize) -> Result<usize, String> {
+/// Tracks nested `[...]` and `{...}` balance outside quoted strings in `raw`,
+/// rejecting mismatched closing delimiters or trailing tokens after closing.
+fn delimiter_balance(raw: &str, line_no: usize) -> Result<usize, String> {
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
-    let mut depth: usize = 0;
+    let mut stack: Vec<char> = Vec::new();
     let mut closed = false;
     for ch in raw.chars() {
         if in_double {
@@ -668,21 +668,21 @@ fn array_bracket_balance(raw: &str, line_no: usize) -> Result<usize, String> {
         } else {
             if closed && !ch.is_whitespace() {
                 return Err(format!(
-                    "`nux.toml` line {line_no}: unexpected token after closing `]` in array"
+                    "`nux.toml` line {line_no}: unexpected token after closing delimiter"
                 ));
             }
             match ch {
                 '"' => in_double = true,
                 '\'' => in_single = true,
-                '[' => depth = depth.saturating_add(1),
-                ']' => {
-                    if depth == 0 {
+                '[' => stack.push(']'),
+                '{' => stack.push('}'),
+                ']' | '}' => {
+                    if stack.pop() != Some(ch) {
                         return Err(format!(
-                            "`nux.toml` line {line_no}: unexpected `]` in array"
+                            "`nux.toml` line {line_no}: unexpected `{ch}`"
                         ));
                     }
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
+                    if stack.is_empty() {
                         closed = true;
                     }
                 }
@@ -690,7 +690,7 @@ fn array_bracket_balance(raw: &str, line_no: usize) -> Result<usize, String> {
             }
         }
     }
-    Ok(depth)
+    Ok(stack.len())
 }
 
 /// Parses a TOML 1.0 flat array of strings (supporting single- or multi-line
@@ -779,6 +779,17 @@ pub fn edit_project_config_targets(
     };
 
     let cfg = parse_project_config(raw).map_err(TargetsEditError::Unwritable)?;
+    let same_target_set = |actual: Option<&[String]>| -> bool {
+        let Some(actual) = actual else {
+            return false;
+        };
+        if actual.len() != wanted.len() {
+            return false;
+        }
+        let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+        let wanted_set: BTreeSet<&str> = wanted.iter().map(String::as_str).collect();
+        actual_set == wanted_set
+    };
     if cfg.targets.as_ref() == Some(&wanted) {
         return Ok(None);
     }
@@ -787,9 +798,12 @@ pub fn edit_project_config_targets(
     }
 
     let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let rewritten = rewrite_targets_in_toml(raw, &rendered, nl)?;
+    let rewritten = rewrite_targets_in_toml(raw, &ordered, &rendered, nl)?;
+    if rewritten == raw {
+        return Ok(None);
+    }
     let verified = parse_project_config(&rewritten).map_err(TargetsEditError::Unwritable)?;
-    if verified.targets.as_ref() != Some(&wanted) {
+    if !same_target_set(verified.targets.as_deref()) {
         return Err(TargetsEditError::Unwritable(
             "failed to verify rewritten `nux.toml` targets".to_owned(),
         ));
@@ -865,9 +879,9 @@ fn find_eq_outside_quotes(line: &str) -> Option<usize> {
     None
 }
 
-/// Finds the byte offset (within `slice`) of the matching `]` closing an array
-/// starting at byte 0 (`[`), skipping strings and `#` comments.
-fn find_array_close_offset(slice: &str) -> Option<usize> {
+/// Finds the byte offset (within `slice`) of the matching closing delimiter
+/// (`]` for `[` or `}` for `{`) starting at byte 0, skipping strings and `#` comments.
+fn find_delimiter_close_offset(slice: &str, open: char, close: char) -> Option<usize> {
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
@@ -892,30 +906,157 @@ fn find_array_close_offset(slice: &str) -> Option<usize> {
             if ch == '\'' {
                 in_single = false;
             }
-        } else {
-            match ch {
-                '#' => in_comment = true,
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '[' => depth = depth.saturating_add(1),
-                ']' => {
-                    if depth == 0 {
-                        return None;
-                    }
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(idx.saturating_add(1));
-                    }
-                }
-                _ => {}
+        } else if ch == '#' {
+            in_comment = true;
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == open {
+            depth = depth.saturating_add(1);
+        } else if ch == close {
+            if depth == 0 {
+                return None;
+            }
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx.saturating_add(1));
             }
         }
     }
     None
 }
 
+/// Returns `true` when `slice` contains a `#` comment outside quoted strings.
+fn contains_comment_outside_quotes(slice: &str) -> bool {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in slice.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Rewrites an existing `targets` array literal `[...]`, preserving standalone
+/// and retained-item `#` comments when the original array contains comments.
+fn rewrite_array_literal_preserving_comments(
+    old_array: &str,
+    ordered: &[&str],
+    rendered: &str,
+    nl: &str,
+) -> Result<String, TargetsEditError> {
+    if !contains_comment_outside_quotes(old_array) || !old_array.contains('\n') {
+        return Ok(rendered.to_owned());
+    }
+    let Some(inner) = old_array.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Ok(rendered.to_owned());
+    };
+    let wanted_set: BTreeSet<&str> = ordered.iter().copied().collect();
+    let mut retained: BTreeSet<String> = BTreeSet::new();
+    let lines: Vec<&str> = inner.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len().saturating_add(ordered.len()));
+    let mut item_indent: Option<String> = None;
+    let mut closing_indent = String::new();
+
+    for (line_idx, raw_line) in lines.iter().enumerate() {
+        let is_first = line_idx == 0;
+        let is_last = line_idx.saturating_add(1) == lines.len();
+        if is_last && raw_line.trim().is_empty() {
+            closing_indent = (*raw_line).to_owned();
+            continue;
+        }
+        let code = strip_comment(raw_line, line_idx.saturating_add(1))
+            .map_err(TargetsEditError::Unwritable)?;
+        let trimmed_code = code.trim();
+        if trimmed_code.is_empty() {
+            if !is_first || !raw_line.trim().is_empty() {
+                out_lines.push((*raw_line).to_owned());
+            }
+            continue;
+        }
+        let item_raw = trimmed_code.trim_end_matches(',').trim();
+        let Ok(parsed_item) = parse_toml_string(item_raw, line_idx.saturating_add(1)) else {
+            // Multiple items on one line or non-standard layout: fall back to clean replacement.
+            return Ok(rendered.to_owned());
+        };
+        if item_indent.is_none() {
+            let ws_len = raw_line.len().saturating_sub(raw_line.trim_start().len());
+            item_indent = Some(raw_line.get(..ws_len).unwrap_or("  ").to_owned());
+        }
+        if wanted_set.contains(parsed_item.as_str()) {
+            retained.insert(parsed_item);
+            // Ensure retained item lines end with a comma before any trailing comment so
+            // newly appended entries below remain valid TOML.
+            if trimmed_code.ends_with(',') {
+                out_lines.push((*raw_line).to_owned());
+            } else {
+                let code_trimmed_end = code.trim_end();
+                let comment_tail = raw_line.get(code_trimmed_end.len()..).unwrap_or("");
+                out_lines.push(format!("{code_trimmed_end},{comment_tail}"));
+            }
+        }
+    }
+
+    let indent = item_indent.unwrap_or_else(|| "  ".to_owned());
+    for pair in ordered {
+        if !retained.contains(*pair) {
+            out_lines.push(format!("{indent}\"{pair}\","));
+        }
+    }
+
+    let mut out = String::from("[");
+    if let Some(first) = lines.first()
+        && !first.trim().is_empty()
+        && strip_comment(first, 1).is_ok_and(|c| c.trim().is_empty())
+    {
+        // Keep an inline comment right after `[` on the opening line.
+        if let Some(first_kept) = out_lines.first()
+            && first_kept == first
+        {
+            out.push_str(first_kept);
+            out.push_str(nl);
+            for line in out_lines.iter().skip(1) {
+                out.push_str(line);
+                out.push_str(nl);
+            }
+            out.push_str(&closing_indent);
+            out.push(']');
+            return Ok(out);
+        }
+    }
+    out.push_str(nl);
+    for line in &out_lines {
+        out.push_str(line);
+        out.push_str(nl);
+    }
+    out.push_str(&closing_indent);
+    out.push(']');
+    Ok(out)
+}
+
 fn rewrite_targets_in_toml(
     raw: &str,
+    ordered: &[&str],
     rendered: &str,
     nl: &str,
 ) -> Result<String, TargetsEditError> {
@@ -956,15 +1097,15 @@ fn rewrite_targets_in_toml(
         let (key_parts, raw_val_head) =
             split_key_value(trimmed, span.line_no).map_err(TargetsEditError::Unwritable)?;
         let mut entry_end_idx = idx;
-        if raw_val_head.starts_with('[') {
+        if raw_val_head.starts_with('[') || raw_val_head.starts_with('{') {
             let mut acc = raw_val_head.to_owned();
-            let mut balance = array_bracket_balance(&acc, span.line_no)
+            let mut balance = delimiter_balance(&acc, span.line_no)
                 .map_err(TargetsEditError::Unwritable)?;
             while balance > 0 {
                 entry_end_idx = entry_end_idx.saturating_add(1);
                 let Some(next_span) = spans.get(entry_end_idx) else {
                     return Err(TargetsEditError::Unwritable(
-                        "unterminated array in `nux.toml`".to_owned(),
+                        "unterminated array or inline table in `nux.toml`".to_owned(),
                     ));
                 };
                 let next_code = strip_comment(next_span.content, next_span.line_no)
@@ -973,7 +1114,7 @@ fn rewrite_targets_in_toml(
                 if !next_code.is_empty() {
                     acc.push(' ');
                     acc.push_str(next_code);
-                    balance = array_bracket_balance(&acc, next_span.line_no)
+                    balance = delimiter_balance(&acc, next_span.line_no)
                         .map_err(TargetsEditError::Unwritable)?;
                 }
             }
@@ -985,7 +1126,6 @@ fn rewrite_targets_in_toml(
         if current.is_none()
             && key_parts.as_slice() == ["experience"]
             && raw_val_head.starts_with('{')
-            && raw_val_head.ends_with('}')
         {
             if let Some(eq_rel) = find_eq_outside_quotes(code) {
                 let after_eq = code.get(eq_rel.saturating_add(1)..).unwrap_or("");
@@ -995,8 +1135,10 @@ fn rewrite_targets_in_toml(
                     .saturating_add(eq_rel)
                     .saturating_add(1)
                     .saturating_add(ws_len);
-                let close_abs = open_abs.saturating_add(raw_val_head.len());
-                exp_inline_span = Some((open_abs, close_abs));
+                let tail = raw.get(open_abs..).unwrap_or("");
+                if let Some(close_rel) = find_delimiter_close_offset(tail, '{', '}') {
+                    exp_inline_span = Some((open_abs, open_abs.saturating_add(close_rel)));
+                }
             }
             idx = entry_end_idx.saturating_add(1);
             continue;
@@ -1019,7 +1161,7 @@ fn rewrite_targets_in_toml(
                 .saturating_add(1)
                 .saturating_add(ws_len);
             let tail = raw.get(val_start..).unwrap_or("");
-            if let Some(close_rel) = find_array_close_offset(tail) {
+            if let Some(close_rel) = find_delimiter_close_offset(tail, '[', ']') {
                 targets_val_span = Some((val_start, val_start.saturating_add(close_rel)));
             }
         }
@@ -1034,17 +1176,20 @@ fn rewrite_targets_in_toml(
     }
 
     if let Some((start, end)) = targets_val_span {
-        let mut out = String::with_capacity(raw.len().saturating_add(rendered.len()));
+        let old_array = raw.get(start..end).unwrap_or("[]");
+        let replacement =
+            rewrite_array_literal_preserving_comments(old_array, ordered, rendered, nl)?;
+        let mut out = String::with_capacity(raw.len().saturating_add(replacement.len()));
         out.push_str(raw.get(..start).unwrap_or(""));
-        out.push_str(rendered);
+        out.push_str(&replacement);
         out.push_str(raw.get(end..).unwrap_or(""));
         return Ok(out);
     }
 
     if let Some((open_abs, close_abs)) = exp_inline_span {
         let table = raw.get(open_abs..close_abs).unwrap_or("{}");
-        let rewritten_table = rewrite_inline_experience_targets(table, rendered)?;
-        let mut out = String::with_capacity(raw.len().saturating_add(rendered.len()).saturating_add(16));
+        let rewritten_table = rewrite_inline_experience_targets(table, ordered, rendered, nl)?;
+        let mut out = String::with_capacity(raw.len().saturating_add(rewritten_table.len()).saturating_add(16));
         out.push_str(raw.get(..open_abs).unwrap_or(""));
         out.push_str(&rewritten_table);
         out.push_str(raw.get(close_abs..).unwrap_or(""));
@@ -1101,7 +1246,9 @@ fn rewrite_targets_in_toml(
 
 fn rewrite_inline_experience_targets(
     table: &str,
+    ordered: &[&str],
     rendered: &str,
+    nl: &str,
 ) -> Result<String, TargetsEditError> {
     let Some(inner_raw) = table.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
         return Err(TargetsEditError::Unwritable(
@@ -1117,10 +1264,17 @@ fn rewrite_inline_experience_targets(
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
+    let mut in_comment = false;
     let mut brace_depth: usize = 0;
     let mut bracket_depth: usize = 0;
     let mut segments: Vec<(usize, usize)> = Vec::new();
     for (idx, ch) in inner_raw.char_indices() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
         if in_double {
             if escaped {
                 escaped = false;
@@ -1135,6 +1289,7 @@ fn rewrite_inline_experience_targets(
             }
         } else {
             match ch {
+                '#' => in_comment = true,
                 '"' => in_double = true,
                 '\'' => in_single = true,
                 '{' => brace_depth = brace_depth.saturating_add(1),
@@ -1153,7 +1308,14 @@ fn rewrite_inline_experience_targets(
 
     for (seg_start, seg_end) in &segments {
         let seg = inner_raw.get(*seg_start..*seg_end).unwrap_or("");
-        let (parts, _) = split_key_value(seg.trim(), 1).map_err(TargetsEditError::Unwritable)?;
+        let first_code_line = seg
+            .lines()
+            .filter_map(|line| strip_comment(line, 1).ok())
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let (parts, _) =
+            split_key_value(first_code_line, 1).map_err(TargetsEditError::Unwritable)?;
         if parts.as_slice() == ["targets"] && let Some(eq_rel) = find_eq_outside_quotes(seg) {
             let after_eq = seg.get(eq_rel.saturating_add(1)..).unwrap_or("");
             let ws_lead = after_eq.len().saturating_sub(after_eq.trim_start().len());
@@ -1162,12 +1324,15 @@ fn rewrite_inline_experience_targets(
                 .saturating_add(1)
                 .saturating_add(ws_lead);
             let tail = inner_raw.get(val_start..*seg_end).unwrap_or("");
-            if let Some(close_rel) = find_array_close_offset(tail) {
+            if let Some(close_rel) = find_delimiter_close_offset(tail, '[', ']') {
                 let val_end = val_start.saturating_add(close_rel);
-                let mut out = String::with_capacity(table.len().saturating_add(rendered.len()));
+                let old_array = inner_raw.get(val_start..val_end).unwrap_or("[]");
+                let replacement =
+                    rewrite_array_literal_preserving_comments(old_array, ordered, rendered, nl)?;
+                let mut out = String::with_capacity(table.len().saturating_add(replacement.len()));
                 out.push('{');
                 out.push_str(inner_raw.get(..val_start).unwrap_or(""));
-                out.push_str(rendered);
+                out.push_str(&replacement);
                 out.push_str(inner_raw.get(val_end..).unwrap_or(""));
                 out.push('}');
                 return Ok(out);
@@ -1686,6 +1851,50 @@ targets = [
         let dotted = "experience.targets = [\"web:web\"]\n";
         let cfg5 = parse_project_config(dotted).expect("dotted targets");
         assert_eq!(cfg5.targets, Some(vec!["web:web".to_owned()]));
+
+        let inline_multiline = "experience = { targets = [\n  # web only initially\n  \"web:web\",\n] }\n";
+        let cfg6 = parse_project_config(inline_multiline).expect("multiline array in inline table");
+        assert_eq!(cfg6.targets, Some(vec!["web:web".to_owned()]));
+    }
+
+    #[test]
+    fn preserves_embedded_comments_in_multiline_targets_and_edits_inline_multiline() {
+        let pairs = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
+        let ios = "ios:apple_app_store";
+        let android = "android:google_play";
+        let web = "web:web";
+
+        let with_comments = "[experience]\nroot = \"main\"\ntargets = [\n  # Primary mobile store\n  \"ios:apple_app_store\", # App Store release\n  \"web:web\", # temporary web beta\n]\n\n[libraries]\n\"acme\" = \"./libs/acme\"\n";
+        let edited = edit_project_config_targets(
+            Some(with_comments),
+            Some(&pairs(&[ios, web])),
+            &pairs(&[ios, android]),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(edited.contains("# Primary mobile store"), "{edited}");
+        assert!(edited.contains("\"ios:apple_app_store\", # App Store release"), "{edited}");
+        assert!(edited.contains("\"android:google_play\","), "{edited}");
+        assert!(!edited.contains("\"web:web\""), "{edited}");
+        assert!(edited.contains("[libraries]\n\"acme\" = \"./libs/acme\"\n"), "{edited}");
+        assert_eq!(
+            parse_project_config(&edited).unwrap().targets,
+            Some(pairs(&[ios, android]))
+        );
+
+        let inline_multiline = "experience = { targets = [\n  # keep web comment\n  \"web:web\",\n] }\n";
+        let inline_edited = edit_project_config_targets(
+            Some(inline_multiline),
+            Some(&pairs(&[web])),
+            &pairs(&[ios, web]),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(inline_edited.contains("# keep web comment"), "{inline_edited}");
+        let parsed = parse_project_config(&inline_edited).unwrap();
+        assert_eq!(parsed.targets.as_ref().map(Vec::len), Some(2));
+        assert!(parsed.targets.as_ref().unwrap().contains(&ios.to_owned()));
+        assert!(parsed.targets.as_ref().unwrap().contains(&web.to_owned()));
     }
 
     #[test]
