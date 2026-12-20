@@ -15,6 +15,15 @@ shape Product
 shape Purchase
   status: enum<"completed", "canceled", "failed", "pending">
 
+shape ReviewOutcome
+  status: enum<"completed", "not_shown">
+
+shape StoreSheetOutcome
+  status: enum<"completed", "canceled", "unavailable">
+
 source client product(ios: option<string>, android: option<string>, web: option<string>): Product
 send client purchase(product: Product): Purchase
 send client restore(): Purchase
+send client requestReview(): ReviewOutcome
+send client manageSubscriptions(product_id: option<string>): StoreSheetOutcome
+send client redeemOfferCode(): StoreSheetOutcome

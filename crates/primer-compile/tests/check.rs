@@ -679,3 +679,93 @@ component App
     }
     assert_eq!(action(root, "ask_now").1.home, Home::Client);
 }
+
+#[test]
+fn exhaustive_permissions_settings_and_store_review_check_and_emit_required_capabilities() {
+    use primer_compile::Header;
+    use primer_plan::RequiredCapability;
+
+    let source = r#"use PermissionStatus, LimitedPermissionStatus, LocationPermissionStatus, AppSettingsOutcome from "nux/app"
+use notificationStatus, requestNotificationPermission, cameraStatus, requestCameraPermission from "nux/app"
+use photosStatus, requestPhotosPermission, locationStatus, requestLocationPermission, requestBackgroundLocationPermission from "nux/app"
+use contactsStatus, requestContactsPermission, calendarStatus, requestCalendarPermission from "nux/app"
+use screenTimeStatus, requestScreenTimePermission, exactAlarmStatus, requestExactAlarmPermission, openAppSettings from "nux/app"
+use ReviewOutcome, StoreSheetOutcome, requestReview, manageSubscriptions, redeemOfferCode from "nux/store"
+
+event client opened()
+
+component App
+  resource notif = notificationStatus()
+  resource cam = cameraStatus()
+  resource photos = photosStatus()
+  resource loc = locationStatus()
+  resource contacts = contactsStatus()
+  resource cal = calendarStatus(access="full")
+  resource screen_time = screenTimeStatus()
+  resource alarms = exactAlarmStatus()
+  mutation m_notif: PermissionStatus
+  mutation m_cam: PermissionStatus
+  mutation m_photos: LimitedPermissionStatus
+  mutation m_loc: LocationPermissionStatus
+  mutation m_bg_loc: LocationPermissionStatus
+  mutation m_contacts: LimitedPermissionStatus
+  mutation m_cal: PermissionStatus
+  mutation m_screen_time: PermissionStatus
+  mutation m_alarms: PermissionStatus
+  mutation m_settings: AppSettingsOutcome
+  mutation m_review: ReviewOutcome
+  mutation m_manage: StoreSheetOutcome
+  mutation m_redeem: StoreSheetOutcome
+
+  derive needs_settings = notif.state == "denied" and (not notif.can_prompt)
+  derive has_precise_location = loc.state == "when_in_use" and loc.accuracy == "precise"
+  derive has_limited_photos = photos.state == "limited"
+
+  on opened
+    run_all
+
+  action run_all
+    send m_notif = requestNotificationPermission(provisional=true)
+    send m_cam = requestCameraPermission()
+    send m_photos = requestPhotosPermission()
+    send m_loc = requestLocationPermission(accuracy="precise")
+    send m_bg_loc = requestBackgroundLocationPermission()
+    send m_contacts = requestContactsPermission()
+    send m_cal = requestCalendarPermission(access="write_only")
+    send m_screen_time = requestScreenTimePermission()
+    send m_alarms = requestExactAlarmPermission()
+    send m_settings = openAppSettings(section="notifications")
+    send m_review = requestReview()
+    send m_manage = manageSubscriptions()
+    send m_redeem = redeemOfferCode()
+"#;
+    let checked = support::clean(&[("main.pr", source)], "main");
+    let plan = primer_compile::emit(
+        &checked,
+        &Header { app: "test.app", experience: "perms", version: 1 },
+    )
+    .expect("emits plan");
+    let caps = plan.required_capabilities();
+    assert_eq!(
+        caps,
+        vec![
+            RequiredCapability::Notifications,
+            RequiredCapability::Camera,
+            RequiredCapability::Photos,
+            RequiredCapability::Location,
+            RequiredCapability::BackgroundLocation,
+            RequiredCapability::Contacts,
+            RequiredCapability::Calendar,
+            RequiredCapability::ScreenTime,
+            RequiredCapability::ExactAlarm,
+            RequiredCapability::AppSettings,
+            RequiredCapability::StoreReview,
+            RequiredCapability::StoreManageSubscriptions,
+            RequiredCapability::StoreRedeemOfferCode,
+        ]
+    );
+    // Capabilities NOT referenced by the Experience must never be included.
+    assert!(!caps.contains(&RequiredCapability::Bluetooth));
+    assert!(!caps.contains(&RequiredCapability::Microphone));
+    assert!(!caps.contains(&RequiredCapability::StorePurchase));
+}

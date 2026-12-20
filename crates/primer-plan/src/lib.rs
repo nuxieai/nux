@@ -26,6 +26,7 @@
 
 mod builder;
 pub mod bytes;
+pub mod capabilities;
 mod dump;
 pub mod field;
 mod flow;
@@ -55,6 +56,7 @@ mod value;
 pub use bytes::{
     BytesError, MIN_READ_PLAN_FORMAT_VERSION, PLAN_FORMAT_VERSION, decode_plan, encode_for_version, encode_plan,
 };
+pub use capabilities::RequiredCapability;
 pub use builder::{Arm, ArmFill, Builder, Emitter, ExitObject, FaceSlot, Label, MadeFollowPart, MadeMotionPart, MadeObject, MadeTarget, PressDisabled, SceneNames, SiteTarget, TaskSchedule, save_what_conditions_read, slots_read};
 pub use dump::{PlanName, write_text, write_value};
 pub use flow::{

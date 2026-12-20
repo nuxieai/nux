@@ -1,0 +1,158 @@
+//! Static native capability manifest derived from compiled `tables.externs`.
+//!
+//! Native iOS and Android SDKs isolate sensitive OS frameworks (Photos,
+//! Contacts, EventKit, CoreLocation, CoreBluetooth, HealthKit, FamilyControls,
+//! Health Connect, etc.) behind optional artifacts. Computing required
+//! capabilities purely from the externs a plan actually references ensures an
+//! Experience never asks a host app for unused App Store / Play Store
+//! entitlements or manifest permissions, without bumping the PRMP wire format.
+
+use std::collections::BTreeSet;
+
+use crate::{AnsweredBy, Plan, Tables};
+
+/// One native host capability referenced by an Experience's `nux/*` externs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RequiredCapability {
+    Notifications,
+    Tracking,
+    Camera,
+    Microphone,
+    Photos,
+    PhotosAddOnly,
+    Location,
+    BackgroundLocation,
+    Contacts,
+    Calendar,
+    Reminders,
+    Bluetooth,
+    Motion,
+    LocalNetwork,
+    SpeechRecognition,
+    ScreenTime,
+    ExactAlarm,
+    BatteryOptimization,
+    UsageAccess,
+    Overlay,
+    AppSettings,
+    StorePurchase,
+    StoreReview,
+    StoreManageSubscriptions,
+    StoreRedeemOfferCode,
+}
+
+impl RequiredCapability {
+    /// Stable dot-delimited identifier used in build manifests and SDK checks.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Notifications => "nux/app.notifications",
+            Self::Tracking => "nux/app.tracking",
+            Self::Camera => "nux/app.camera",
+            Self::Microphone => "nux/app.microphone",
+            Self::Photos => "nux/app.photos",
+            Self::PhotosAddOnly => "nux/app.photos_add_only",
+            Self::Location => "nux/app.location",
+            Self::BackgroundLocation => "nux/app.background_location",
+            Self::Contacts => "nux/app.contacts",
+            Self::Calendar => "nux/app.calendar",
+            Self::Reminders => "nux/app.reminders",
+            Self::Bluetooth => "nux/app.bluetooth",
+            Self::Motion => "nux/app.motion",
+            Self::LocalNetwork => "nux/app.local_network",
+            Self::SpeechRecognition => "nux/app.speech_recognition",
+            Self::ScreenTime => "nux/app.screen_time",
+            Self::ExactAlarm => "nux/app.exact_alarm",
+            Self::BatteryOptimization => "nux/app.battery_optimization",
+            Self::UsageAccess => "nux/app.usage_access",
+            Self::Overlay => "nux/app.overlay",
+            Self::AppSettings => "nux/app.settings",
+            Self::StorePurchase => "nux/store.purchase",
+            Self::StoreReview => "nux/store.review",
+            Self::StoreManageSubscriptions => "nux/store.manage_subscriptions",
+            Self::StoreRedeemOfferCode => "nux/store.redeem_offer_code",
+        }
+    }
+
+    /// Maps a shipped `nux/*` extern `(library, name)` to the native capability
+    /// it requires, if any.
+    pub fn from_extern(library: &str, name: &str) -> Option<Self> {
+        match (library, name) {
+            ("nux/app", "notificationStatus" | "requestNotificationPermission") => {
+                Some(Self::Notifications)
+            }
+            ("nux/app", "trackingStatus" | "requestTrackingPermission") => Some(Self::Tracking),
+            ("nux/app", "cameraStatus" | "requestCameraPermission") => Some(Self::Camera),
+            ("nux/app", "microphoneStatus" | "requestMicrophonePermission") => {
+                Some(Self::Microphone)
+            }
+            ("nux/app", "photosStatus" | "requestPhotosPermission") => Some(Self::Photos),
+            ("nux/app", "photosAddOnlyStatus" | "requestPhotosAddOnlyPermission") => {
+                Some(Self::PhotosAddOnly)
+            }
+            ("nux/app", "locationStatus" | "requestLocationPermission") => Some(Self::Location),
+            ("nux/app", "requestBackgroundLocationPermission") => Some(Self::BackgroundLocation),
+            ("nux/app", "contactsStatus" | "requestContactsPermission") => Some(Self::Contacts),
+            ("nux/app", "calendarStatus" | "requestCalendarPermission") => Some(Self::Calendar),
+            ("nux/app", "remindersStatus" | "requestRemindersPermission") => Some(Self::Reminders),
+            ("nux/app", "bluetoothStatus" | "requestBluetoothPermission") => Some(Self::Bluetooth),
+            ("nux/app", "motionStatus" | "requestMotionPermission") => Some(Self::Motion),
+            ("nux/app", "localNetworkStatus" | "requestLocalNetworkPermission") => {
+                Some(Self::LocalNetwork)
+            }
+            ("nux/app", "speechRecognitionStatus" | "requestSpeechRecognitionPermission") => {
+                Some(Self::SpeechRecognition)
+            }
+            ("nux/app", "screenTimeStatus" | "requestScreenTimePermission") => {
+                Some(Self::ScreenTime)
+            }
+            ("nux/app", "exactAlarmStatus" | "requestExactAlarmPermission") => {
+                Some(Self::ExactAlarm)
+            }
+            (
+                "nux/app",
+                "batteryOptimizationStatus" | "requestIgnoreBatteryOptimizations",
+            ) => Some(Self::BatteryOptimization),
+            ("nux/app", "usageAccessStatus" | "requestUsageAccessPermission") => {
+                Some(Self::UsageAccess)
+            }
+            ("nux/app", "overlayStatus" | "requestOverlayPermission") => Some(Self::Overlay),
+            ("nux/app", "openAppSettings") => Some(Self::AppSettings),
+            ("nux/store", "product" | "purchase" | "restore") => Some(Self::StorePurchase),
+            ("nux/store", "requestReview") => Some(Self::StoreReview),
+            ("nux/store", "manageSubscriptions") => Some(Self::StoreManageSubscriptions),
+            ("nux/store", "redeemOfferCode") => Some(Self::StoreRedeemOfferCode),
+            _ => None,
+        }
+    }
+}
+
+impl Tables {
+    /// Deterministic, deduplicated, sorted list of native capabilities required
+    /// by the `nux/*` externs referenced in this plan's tables.
+    pub fn required_capabilities(&self) -> Vec<RequiredCapability> {
+        let mut set = BTreeSet::new();
+        for ext in &self.externs {
+            let AnsweredBy::Library(lib_id) = ext.by else {
+                continue;
+            };
+            let Some(lib) = self.string(lib_id) else {
+                continue;
+            };
+            let Some(name) = self.string(ext.name) else {
+                continue;
+            };
+            if let Some(cap) = RequiredCapability::from_extern(lib, name) {
+                set.insert(cap);
+            }
+        }
+        set.into_iter().collect()
+    }
+}
+
+impl Plan {
+    /// Deterministic, deduplicated, sorted list of native capabilities required
+    /// by the `nux/*` externs referenced in this plan.
+    pub fn required_capabilities(&self) -> Vec<RequiredCapability> {
+        self.tables().required_capabilities()
+    }
+}

@@ -202,16 +202,62 @@ pub const OPEN_LINK: (&str, &str) = ("nux/app", "open_link");
 /// entry, and a test hands it an address with the step `navigate`.
 pub const NAVIGATE: (&str, &str) = ("nux/app", "navigate");
 
-/// The shape `nux/app`'s permission calls answer, and its one field's
-/// name (`PermissionStatus.state`).
+/// The shapes `nux/app`'s permission calls answer, and their common field names.
 pub const PERMISSION_STATUS_SHAPE: &str = "PermissionStatus";
+pub const LIMITED_PERMISSION_STATUS_SHAPE: &str = "LimitedPermissionStatus";
+pub const LOCATION_PERMISSION_STATUS_SHAPE: &str = "LocationPermissionStatus";
+pub const APP_SETTINGS_OUTCOME_SHAPE: &str = "AppSettingsOutcome";
 pub const PERMISSION_STATUS_FIELD: &str = "state";
+pub const PERMISSION_CAN_PROMPT_FIELD: &str = "can_prompt";
 
-/// `nux/app`'s permission reads and asks: each library path and name.
+/// `nux/app`'s permission reads, asks, and system settings sends.
 pub const NOTIFICATION_STATUS: (&str, &str) = ("nux/app", "notificationStatus");
 pub const REQUEST_NOTIFICATION_PERMISSION: (&str, &str) = ("nux/app", "requestNotificationPermission");
 pub const TRACKING_STATUS: (&str, &str) = ("nux/app", "trackingStatus");
 pub const REQUEST_TRACKING_PERMISSION: (&str, &str) = ("nux/app", "requestTrackingPermission");
+pub const CAMERA_STATUS: (&str, &str) = ("nux/app", "cameraStatus");
+pub const REQUEST_CAMERA_PERMISSION: (&str, &str) = ("nux/app", "requestCameraPermission");
+pub const MICROPHONE_STATUS: (&str, &str) = ("nux/app", "microphoneStatus");
+pub const REQUEST_MICROPHONE_PERMISSION: (&str, &str) = ("nux/app", "requestMicrophonePermission");
+pub const PHOTOS_STATUS: (&str, &str) = ("nux/app", "photosStatus");
+pub const REQUEST_PHOTOS_PERMISSION: (&str, &str) = ("nux/app", "requestPhotosPermission");
+pub const PHOTOS_ADD_ONLY_STATUS: (&str, &str) = ("nux/app", "photosAddOnlyStatus");
+pub const REQUEST_PHOTOS_ADD_ONLY_PERMISSION: (&str, &str) = ("nux/app", "requestPhotosAddOnlyPermission");
+pub const LOCATION_STATUS: (&str, &str) = ("nux/app", "locationStatus");
+pub const REQUEST_LOCATION_PERMISSION: (&str, &str) = ("nux/app", "requestLocationPermission");
+pub const REQUEST_BACKGROUND_LOCATION_PERMISSION: (&str, &str) = ("nux/app", "requestBackgroundLocationPermission");
+pub const CONTACTS_STATUS: (&str, &str) = ("nux/app", "contactsStatus");
+pub const REQUEST_CONTACTS_PERMISSION: (&str, &str) = ("nux/app", "requestContactsPermission");
+pub const CALENDAR_STATUS: (&str, &str) = ("nux/app", "calendarStatus");
+pub const REQUEST_CALENDAR_PERMISSION: (&str, &str) = ("nux/app", "requestCalendarPermission");
+pub const REMINDERS_STATUS: (&str, &str) = ("nux/app", "remindersStatus");
+pub const REQUEST_REMINDERS_PERMISSION: (&str, &str) = ("nux/app", "requestRemindersPermission");
+pub const BLUETOOTH_STATUS: (&str, &str) = ("nux/app", "bluetoothStatus");
+pub const REQUEST_BLUETOOTH_PERMISSION: (&str, &str) = ("nux/app", "requestBluetoothPermission");
+pub const MOTION_STATUS: (&str, &str) = ("nux/app", "motionStatus");
+pub const REQUEST_MOTION_PERMISSION: (&str, &str) = ("nux/app", "requestMotionPermission");
+pub const LOCAL_NETWORK_STATUS: (&str, &str) = ("nux/app", "localNetworkStatus");
+pub const REQUEST_LOCAL_NETWORK_PERMISSION: (&str, &str) = ("nux/app", "requestLocalNetworkPermission");
+pub const SPEECH_RECOGNITION_STATUS: (&str, &str) = ("nux/app", "speechRecognitionStatus");
+pub const REQUEST_SPEECH_RECOGNITION_PERMISSION: (&str, &str) = ("nux/app", "requestSpeechRecognitionPermission");
+pub const SCREEN_TIME_STATUS: (&str, &str) = ("nux/app", "screenTimeStatus");
+pub const REQUEST_SCREEN_TIME_PERMISSION: (&str, &str) = ("nux/app", "requestScreenTimePermission");
+pub const EXACT_ALARM_STATUS: (&str, &str) = ("nux/app", "exactAlarmStatus");
+pub const REQUEST_EXACT_ALARM_PERMISSION: (&str, &str) = ("nux/app", "requestExactAlarmPermission");
+pub const BATTERY_OPTIMIZATION_STATUS: (&str, &str) = ("nux/app", "batteryOptimizationStatus");
+pub const REQUEST_IGNORE_BATTERY_OPTIMIZATIONS: (&str, &str) = ("nux/app", "requestIgnoreBatteryOptimizations");
+pub const USAGE_ACCESS_STATUS: (&str, &str) = ("nux/app", "usageAccessStatus");
+pub const REQUEST_USAGE_ACCESS_PERMISSION: (&str, &str) = ("nux/app", "requestUsageAccessPermission");
+pub const OVERLAY_STATUS: (&str, &str) = ("nux/app", "overlayStatus");
+pub const REQUEST_OVERLAY_PERMISSION: (&str, &str) = ("nux/app", "requestOverlayPermission");
+pub const OPEN_APP_SETTINGS: (&str, &str) = ("nux/app", "openAppSettings");
+
+/// `nux/store`'s review and subscription management shapes & sends.
+pub const REVIEW_OUTCOME_SHAPE: &str = "ReviewOutcome";
+pub const STORE_SHEET_OUTCOME_SHAPE: &str = "StoreSheetOutcome";
+pub const REQUEST_REVIEW: (&str, &str) = ("nux/store", "requestReview");
+pub const MANAGE_SUBSCRIPTIONS: (&str, &str) = ("nux/store", "manageSubscriptions");
+pub const REDEEM_OFFER_CODE: (&str, &str) = ("nux/store", "redeemOfferCode");
 
 /// The resource that says when the server last heard from an app of the
 /// person's: the path of the library that declares it, and its name. Each

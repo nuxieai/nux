@@ -6,6 +6,19 @@ shape Device
 
 shape PermissionStatus
   state: enum<"unknown", "prompt", "granted", "denied">
+  can_prompt: boolean
+
+shape LimitedPermissionStatus
+  state: enum<"unknown", "prompt", "granted", "limited", "denied">
+  can_prompt: boolean
+
+shape LocationPermissionStatus
+  state: enum<"unknown", "prompt", "when_in_use", "always", "once", "denied">
+  accuracy: enum<"unknown", "precise", "approximate">
+  can_prompt: boolean
+
+shape AppSettingsOutcome
+  opened: boolean
 
 resource client device: Device
 event client app_opened()
@@ -14,7 +27,43 @@ event client app_updated()
 event client app_backgrounded()
 event client navigate(to: Location)
 source client notificationStatus(): PermissionStatus
-send client requestNotificationPermission(): PermissionStatus
+send client requestNotificationPermission(provisional: option<boolean>): PermissionStatus
 source client trackingStatus(): PermissionStatus
 send client requestTrackingPermission(): PermissionStatus
+source client cameraStatus(): PermissionStatus
+send client requestCameraPermission(): PermissionStatus
+source client microphoneStatus(): PermissionStatus
+send client requestMicrophonePermission(): PermissionStatus
+source client photosStatus(): LimitedPermissionStatus
+send client requestPhotosPermission(): LimitedPermissionStatus
+source client photosAddOnlyStatus(): PermissionStatus
+send client requestPhotosAddOnlyPermission(): PermissionStatus
+source client locationStatus(): LocationPermissionStatus
+send client requestLocationPermission(accuracy: option<enum<"precise", "approximate">>): LocationPermissionStatus
+send client requestBackgroundLocationPermission(): LocationPermissionStatus
+source client contactsStatus(): LimitedPermissionStatus
+send client requestContactsPermission(): LimitedPermissionStatus
+source client calendarStatus(access: option<enum<"full", "write_only">>): PermissionStatus
+send client requestCalendarPermission(access: option<enum<"full", "write_only">>): PermissionStatus
+source client remindersStatus(): PermissionStatus
+send client requestRemindersPermission(): PermissionStatus
+source client bluetoothStatus(): PermissionStatus
+send client requestBluetoothPermission(): PermissionStatus
+source client motionStatus(): PermissionStatus
+send client requestMotionPermission(): PermissionStatus
+source client localNetworkStatus(): PermissionStatus
+send client requestLocalNetworkPermission(): PermissionStatus
+source client speechRecognitionStatus(): PermissionStatus
+send client requestSpeechRecognitionPermission(): PermissionStatus
+source client screenTimeStatus(): PermissionStatus
+send client requestScreenTimePermission(): PermissionStatus
+source client exactAlarmStatus(): PermissionStatus
+send client requestExactAlarmPermission(): PermissionStatus
+source client batteryOptimizationStatus(): PermissionStatus
+send client requestIgnoreBatteryOptimizations(): PermissionStatus
+source client usageAccessStatus(): PermissionStatus
+send client requestUsageAccessPermission(): PermissionStatus
+source client overlayStatus(): PermissionStatus
+send client requestOverlayPermission(): PermissionStatus
 send client open_link(url: string)
+send client openAppSettings(section: option<enum<"app", "notifications", "location", "alarms", "battery", "usage", "overlay">>): AppSettingsOutcome

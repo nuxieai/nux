@@ -278,11 +278,33 @@ fn stillwater_components_carry_the_ids_of_the_hand_built_objects() {
 #[test]
 fn the_library_texts_read_into_their_declarations() {
     let store = clean(shipped("nux/store"));
-    assert_eq!(names(&store), ["Product", "Purchase", "product", "purchase", "restore"]);
-    for index in [3, 4] {
+    assert_eq!(
+        names(&store),
+        [
+            "Product",
+            "Purchase",
+            primer_compile::library::REVIEW_OUTCOME_SHAPE,
+            primer_compile::library::STORE_SHEET_OUTCOME_SHAPE,
+            "product",
+            "purchase",
+            "restore",
+            primer_compile::library::REQUEST_REVIEW.1,
+            primer_compile::library::MANAGE_SUBSCRIPTIONS.1,
+            primer_compile::library::REDEEM_OFFER_CODE.1,
+        ]
+    );
+    for index in [5, 6] {
         let Some(Declaration::Send(send)) = store.declarations.get(index) else { panic!() };
         assert_eq!(send.place.as_ref().map(|place| place.side), Some(Side::Client));
         assert!(matches!(send.answer.as_ref().map(|answer| &answer.kind), Some(TypeKind::Named(name)) if name == "Purchase"));
+    }
+    let Some(Declaration::Send(review)) = store.declarations.get(7) else { panic!() };
+    assert_eq!(review.place.as_ref().map(|place| place.side), Some(Side::Client));
+    assert!(matches!(review.answer.as_ref().map(|answer| &answer.kind), Some(TypeKind::Named(name)) if name == primer_compile::library::REVIEW_OUTCOME_SHAPE));
+    for index in [8, 9] {
+        let Some(Declaration::Send(sheet)) = store.declarations.get(index) else { panic!() };
+        assert_eq!(sheet.place.as_ref().map(|place| place.side), Some(Side::Client));
+        assert!(matches!(sheet.answer.as_ref().map(|answer| &answer.kind), Some(TypeKind::Named(name)) if name == primer_compile::library::STORE_SHEET_OUTCOME_SHAPE));
     }
 
     let person = clean(shipped("nuxie/person"));
@@ -311,6 +333,9 @@ fn the_library_texts_read_into_their_declarations() {
         [
             "Device",
             primer_compile::library::PERMISSION_STATUS_SHAPE,
+            primer_compile::library::LIMITED_PERMISSION_STATUS_SHAPE,
+            primer_compile::library::LOCATION_PERMISSION_STATUS_SHAPE,
+            primer_compile::library::APP_SETTINGS_OUTCOME_SHAPE,
             "device",
             "app_opened",
             "app_installed",
@@ -321,12 +346,48 @@ fn the_library_texts_read_into_their_declarations() {
             primer_compile::library::REQUEST_NOTIFICATION_PERMISSION.1,
             primer_compile::library::TRACKING_STATUS.1,
             primer_compile::library::REQUEST_TRACKING_PERMISSION.1,
+            primer_compile::library::CAMERA_STATUS.1,
+            primer_compile::library::REQUEST_CAMERA_PERMISSION.1,
+            primer_compile::library::MICROPHONE_STATUS.1,
+            primer_compile::library::REQUEST_MICROPHONE_PERMISSION.1,
+            primer_compile::library::PHOTOS_STATUS.1,
+            primer_compile::library::REQUEST_PHOTOS_PERMISSION.1,
+            primer_compile::library::PHOTOS_ADD_ONLY_STATUS.1,
+            primer_compile::library::REQUEST_PHOTOS_ADD_ONLY_PERMISSION.1,
+            primer_compile::library::LOCATION_STATUS.1,
+            primer_compile::library::REQUEST_LOCATION_PERMISSION.1,
+            primer_compile::library::REQUEST_BACKGROUND_LOCATION_PERMISSION.1,
+            primer_compile::library::CONTACTS_STATUS.1,
+            primer_compile::library::REQUEST_CONTACTS_PERMISSION.1,
+            primer_compile::library::CALENDAR_STATUS.1,
+            primer_compile::library::REQUEST_CALENDAR_PERMISSION.1,
+            primer_compile::library::REMINDERS_STATUS.1,
+            primer_compile::library::REQUEST_REMINDERS_PERMISSION.1,
+            primer_compile::library::BLUETOOTH_STATUS.1,
+            primer_compile::library::REQUEST_BLUETOOTH_PERMISSION.1,
+            primer_compile::library::MOTION_STATUS.1,
+            primer_compile::library::REQUEST_MOTION_PERMISSION.1,
+            primer_compile::library::LOCAL_NETWORK_STATUS.1,
+            primer_compile::library::REQUEST_LOCAL_NETWORK_PERMISSION.1,
+            primer_compile::library::SPEECH_RECOGNITION_STATUS.1,
+            primer_compile::library::REQUEST_SPEECH_RECOGNITION_PERMISSION.1,
+            primer_compile::library::SCREEN_TIME_STATUS.1,
+            primer_compile::library::REQUEST_SCREEN_TIME_PERMISSION.1,
+            primer_compile::library::EXACT_ALARM_STATUS.1,
+            primer_compile::library::REQUEST_EXACT_ALARM_PERMISSION.1,
+            primer_compile::library::BATTERY_OPTIMIZATION_STATUS.1,
+            primer_compile::library::REQUEST_IGNORE_BATTERY_OPTIMIZATIONS.1,
+            primer_compile::library::USAGE_ACCESS_STATUS.1,
+            primer_compile::library::REQUEST_USAGE_ACCESS_PERMISSION.1,
+            primer_compile::library::OVERLAY_STATUS.1,
+            primer_compile::library::REQUEST_OVERLAY_PERMISSION.1,
             primer_compile::library::OPEN_LINK.1,
+            primer_compile::library::OPEN_APP_SETTINGS.1,
         ]
     );
-    let Some(Declaration::Resource(device)) = app.declarations.get(2) else { panic!() };
+    let Some(Declaration::Resource(device)) = app.declarations.get(5) else { panic!() };
     assert_eq!(device.place.as_ref().map(|place| place.side), Some(Side::Client));
-    for (index, is_source) in [(8, true), (9, false), (10, true), (11, false)] {
+    for (index, is_source) in [(11, true), (12, false), (13, true), (14, false)] {
         let Some(Declaration::Send(call)) = app.declarations.get(index) else { panic!() };
         assert_eq!(call.source, is_source);
         assert_eq!(call.place.as_ref().map(|place| place.side), Some(Side::Client));
