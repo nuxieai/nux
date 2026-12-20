@@ -15,8 +15,8 @@ SPEC.loader.exec_module(CHECK)
 class NativeMetalProductDependencyTests(unittest.TestCase):
     def test_accepts_native_only_normal_and_build_tree(self) -> None:
         lines = [
-            "renderer-replay v0.15.0 (/repo/tools/renderer-replay)",
-            "nux-renderer v0.15.0 (/repo/crates/nux-renderer)",
+            "renderer-replay v0.16.0 (/repo/tools/renderer-replay)",
+            "nux-renderer v0.16.0 (/repo/crates/nux-renderer)",
             "objc2-metal v0.3.2",
         ]
         self.assertEqual(CHECK.forbidden_packages(lines), [])
@@ -43,7 +43,7 @@ class NativeMetalProductDependencyTests(unittest.TestCase):
 
     def test_ignores_cargo_tree_annotations_and_non_package_text(self) -> None:
         lines = [
-            "nux-renderer v0.15.0 (*)",
+            "nux-renderer v0.16.0 (*)",
             "warning: a string mentions wgpu without being a package row",
             "overflow-gpu v1.0.0",
         ]
