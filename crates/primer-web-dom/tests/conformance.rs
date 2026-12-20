@@ -2992,6 +2992,25 @@ component Home
         h_block.contains("0% { opacity: 1; }"),
         "Hold (`step-end`) segment must stay at opacity: 1 at 100ms work-start boundary (not linear 0.625):\n{h_block}"
     );
+
+    // Also verify `-primer-spring(0.3)` boundary sampling uses the damped harmonic spring curve
+    // (undershooting/overshooting past linear 0.667 at t=2/3 of 0ms..150ms).
+    let spring_pr = main_pr.replace(
+        "-primer-exit-animation=\"synced_exit\"",
+        "-primer-exit-animation=\"synced_exit -primer-spring(0.3)\"",
+    );
+    let spring_plan = compile_source(&[("main.pr", spring_pr.as_str())], "main");
+    let spring_bundle = compile_plan(&spring_plan).expect("compile trimmed spring exit");
+    let s_start = spring_bundle.styles_css.find("@keyframes pr-kf-x0").expect("spring pr-kf-x0");
+    let s_end = spring_bundle.styles_css[s_start..].find("\n}\n").expect("spring closing brace") + s_start + 3;
+    let s_block = &spring_bundle.styles_css[s_start..s_end];
+    let sp_start = parse_pct_opacity(s_block, "0");
+    // For bounce=0.3 (zeta=0.7), at factor=2/3 the spring overshoots slightly past 1.0 (~1.015),
+    // driving opacity(100ms) slightly below 0.5 (~0.492), very distinct from linear (0.667)!
+    assert!(
+        (sp_start - 0.5).abs() < 0.03 && sp_start < 0.52,
+        "0% work-start boundary under -primer-spring(0.3) must follow spring curve (~0.49), not linear (0.667); got {sp_start} in:\n{s_block}"
+    );
 }
 
 #[test]
@@ -3036,6 +3055,10 @@ component Home
     let kf_start = bundle.styles_css.find("@keyframes pr-kf-m0").expect("pr-kf-m0 in styles_css");
     let kf_end = bundle.styles_css[kf_start..].find("\n}\n").expect("closing brace") + kf_start + 3;
     let kf_block = &bundle.styles_css[kf_start..kf_end];
+    assert!(
+        kf_block.contains("0% { opacity: 0.25; }") && !kf_block.contains("opacity: 1;"),
+        "auxiliary 1ms restoration timeline must not append duplicate `opacity: 1` overriding `0% {{ opacity: 0.25; }}`:\n{kf_block}"
+    );
     assert!(
         kf_block.contains("38% { opacity: 0.5; }"),
         "400ms mount animation with trailing 1ms restoration timeline must preserve 150ms -> 38%:\n{kf_block}"
