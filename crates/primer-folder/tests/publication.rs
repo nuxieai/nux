@@ -1266,3 +1266,69 @@ component Home
     assert!(!manifest_legacy.contains("\"hasHaptics\""), "{manifest_legacy}");
     assert_all_json_object_keys_sorted(&manifest_legacy);
 }
+
+#[test]
+fn bundle_manifest_v2_publishes_required_capabilities_and_omits_unused_ones() {
+    let source = r#"use PermissionStatus, LocationPermissionStatus, AppSettingsOutcome from "nux/app"
+use notificationStatus, requestNotificationPermission, locationStatus, requestLocationPermission, openAppSettings from "nux/app"
+use ReviewOutcome, requestReview from "nux/store"
+
+event client opened()
+
+component App
+  resource notif = notificationStatus()
+  resource loc = locationStatus()
+  mutation m_notif: PermissionStatus
+  mutation m_loc: LocationPermissionStatus
+  mutation m_settings: AppSettingsOutcome
+  mutation m_review: ReviewOutcome
+
+  on opened
+    ask_all
+
+  action ask_all
+    send m_notif = requestNotificationPermission()
+    send m_loc = requestLocationPermission(accuracy="precise")
+    send m_settings = openAppSettings(section="notifications")
+    send m_review = requestReview()
+"#;
+    let files = [("main.pr", source)];
+    let built = match compile(&Folder {
+        root: "main",
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("{}", r.text(&files)),
+    };
+    let stored = publication(&built, |_| Ok(Vec::new())).expect("publication");
+    let manifest = stored.bundle_manifest_v2(
+        &built,
+        |role, file| match role {
+            Role::Plan => "plan.bin".to_owned(),
+            Role::Drawn => format!("sha256/{}", file.sha256),
+        },
+        &primer_folder::BundleManifestOptions {
+            bundle_id: Some("com.acme.perms"),
+            version: Some(1),
+            mode: "standalone",
+            created_at: "2026-12-20T00:00:00Z",
+            expires_at: None,
+            compiler_version: "0.14.0",
+            compiler_commit: None,
+            web_dom: &[],
+        },
+    );
+    assert!(
+        manifest.contains(
+            "\"requiredCapabilities\":[\"nux/app.notifications\",\"nux/app.location\",\"nux/app.settings\",\"nux/store.review\"]"
+        ),
+        "expected exact requiredCapabilities in manifest: {manifest}"
+    );
+    assert!(!manifest.contains("nux/app.camera"), "{manifest}");
+    assert!(!manifest.contains("nux/app.bluetooth"), "{manifest}");
+    assert!(!manifest.contains("nux/store.purchase"), "{manifest}");
+    assert_all_json_object_keys_sorted(&manifest);
+}
