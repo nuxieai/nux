@@ -493,16 +493,26 @@ impl Animation {
     /// The frame `block`'s frame at `at`, its time or its percent, falls
     /// on in one play.
     pub fn key(&self, block: &KeyframesDecl, at: f64) -> f32 {
+        self.key_with_length(block, block.length(), at)
+    }
+
+    /// Like [`Self::key`], reusing a precomputed `length = block.length()` so
+    /// converting many keys in a timed block stays O(N) instead of O(N²).
+    pub fn key_with_length(&self, block: &KeyframesDecl, length: Option<f64>, at: f64) -> f32 {
         let mark = if block.timed { Mark::Time(at) } else { Mark::Percent(at) };
-        self.marked(block, mark)
+        self.marked_with_length(block, length, mark)
     }
 
     /// The frame `mark` of `block`, a frame's or a heading's `from=` or
     /// `to=`, falls on in one play.
     pub fn marked(&self, block: &KeyframesDecl, mark: Mark) -> f32 {
+        self.marked_with_length(block, block.length(), mark)
+    }
+
+    fn marked_with_length(&self, block: &KeyframesDecl, length: Option<f64>, mark: Mark) -> f32 {
         match self.rate(block) {
-            Some(fps) => frame(KeyframesDecl::frames_in(fps, Self::within(block.length().unwrap_or(self.duration), mark))),
-            None => frame(self.played(block.length(), mark)),
+            Some(fps) => frame(KeyframesDecl::frames_in(fps, Self::within(length.unwrap_or(self.duration), mark))),
+            None => frame(self.played(length, mark)),
         }
     }
 

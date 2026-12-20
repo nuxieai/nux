@@ -207,29 +207,55 @@ pub(super) struct HapticBeat {
 }
 
 /// Convert a `keyframes` block's optional `haptic` track into timeline-frame beats.
-fn haptic_beats(animation: &Animation, block: &KeyframesDecl) -> Vec<HapticBeat> {
+///
+/// Computes `block.length()` once (O(N)) and coalesces coincident quantized frames
+/// (newest wins, matching [`landed`]) so low-FPS or densely timed pulses never
+/// produce duplicate integer frame keys downstream.
+fn haptic_beats(meter: &Meter, animation: &Animation, block: &KeyframesDecl) -> Vec<HapticBeat> {
     let Some(track) = &block.haptic else {
         return Vec::new();
     };
-    track
-        .pulses
-        .iter() // unmetered: bounded by authored pulses in block
-        .map(|pulse| HapticBeat {
-            frame: animation.key(block, pulse.at),
+    if track.pulses.is_empty() {
+        return Vec::new();
+    }
+    if block.timed {
+        meter.charge(block.headings.len().saturating_add(track.pulses.len()));
+    }
+    let length = block.length();
+    let mut beats: Vec<HapticBeat> = Vec::new();
+    for pulse in meter.each(&track.pulses) {
+        let beat = HapticBeat {
+            frame: animation.key_with_length(block, length, pulse.at),
             duration_ms: pulse.duration_ms,
             intensity: pulse.intensity,
-        })
-        .collect()
+        };
+        match beats.last_mut() {
+            Some(last) if last.frame == beat.frame => *last = beat,
+            _ => beats.push(beat),
+        }
+    }
+    beats
 }
 
 /// Build the `KeyedProperty` for a timeline's `KeyFrameHaptic` track (`property_key = 0`).
-fn haptic_keyed_property(id_prefix: &str, beats: &[HapticBeat]) -> KeyedProperty {
+///
+/// Coalesces any coincident rounded integer frames (newest wins) so the emitted
+/// `KeyFrameHaptic` list always satisfies `rive-compiler-core`'s unique-frame invariant.
+fn haptic_keyed_property(meter: &Meter, id_prefix: &str, beats: &[HapticBeat]) -> KeyedProperty {
     let id = format!("{id_prefix}.haptic");
-    let key_frames = beats
-        .iter() // unmetered: bounded by authored pulses in block
-        .enumerate()
-        .map(|(nth, beat)| KeyFrame::haptic(format!("{id}.{nth}"), beat.frame, beat.duration_ms, beat.intensity))
-        .collect();
+    let mut resolved: Vec<(u32, f32, u32, f32)> = Vec::new();
+    for beat in meter.each(beats) {
+        let frame_f = f64::from(beat.frame).round().clamp(0.0, 4_294_967_040.0) as f32;
+        let frame_u32 = frame_f as u32;
+        match resolved.last_mut() {
+            Some(last) if last.0 == frame_u32 => *last = (frame_u32, frame_f, beat.duration_ms, beat.intensity),
+            _ => resolved.push((frame_u32, frame_f, beat.duration_ms, beat.intensity)),
+        }
+    }
+    let mut key_frames = Vec::with_capacity(resolved.len());
+    for (nth, (_, frame_f, duration_ms, intensity)) in meter.each(resolved.into_iter().enumerate()) {
+        key_frames.push(KeyFrame::haptic(format!("{id}.{nth}"), frame_f, duration_ms, intensity));
+    }
     KeyedProperty {
         id,
         property_key: 0,
@@ -1178,7 +1204,7 @@ impl<'p> Emit<'p> {
             range_end: follow.range_end,
             record: None,
         });
-        let haptics = if !joined { haptic_beats(animation, block) } else { Vec::new() };
+        let haptics = if !joined { haptic_beats(self.m(), animation, block) } else { Vec::new() };
         let haptic_owner = (!haptics.is_empty()).then_some(Aimed::Record(drawn.at));
         board.motions.push(Motion {
             clock: animation.clock,
@@ -1309,7 +1335,7 @@ impl<'p> Emit<'p> {
             range_end: follow.range_end,
             record: None,
         });
-        let haptics = if !joined { haptic_beats(animation, block) } else { Vec::new() };
+        let haptics = if !joined { haptic_beats(self.m(), animation, block) } else { Vec::new() };
         let haptic_owner = (!haptics.is_empty())
             .then(|| position_of(Aimed::Record(drawn.at)).and_then(|pos| u32::try_from(pos).ok()).map(|position| Aimed::Made { made, position }))
             .flatten();
@@ -2124,7 +2150,7 @@ impl<'p> Emit<'p> {
             Some((_, arm, _)) => ((!joined).then_some(arm).flatten(), !joined),
             None => (None, false),
         };
-        let haptics = if !joined && part.is_some() { haptic_beats(animation, block) } else { Vec::new() };
+        let haptics = if !joined && part.is_some() { haptic_beats(self.m(), animation, block) } else { Vec::new() };
         let haptic_owner = if !haptics.is_empty() {
             part.and_then(|(_, node)| match made {
                 Some((made_idx, _, base)) => node.checked_sub(base).map(|position| Aimed::Made { made: made_idx, position }),
@@ -2730,7 +2756,7 @@ impl<'p> Emit<'p> {
                 }
             };
             object_ids.insert(format!("s{slot}"), slot);
-            let keyed = haptic_keyed_property(name, beats);
+            let keyed = haptic_keyed_property(self.m(), name, beats);
             self.meter.charge(played.len().saturating_add(1));
             match played.iter_mut().find(|(existing, _)| *existing == slot) { // unmetered: charged above
                 Some((_, properties)) => properties.push(keyed),
@@ -3189,7 +3215,7 @@ impl<'p> Emit<'p> {
             && let Some(owner) = motion.haptic_owner
         {
             let slot = self.command_target_slot(board, component, styles, owner, &mut targets, &mut object_ids)?;
-            let keyed = haptic_keyed_property(name, &motion.haptics);
+            let keyed = haptic_keyed_property(self.m(), name, &motion.haptics);
             self.meter.charge(played.len().saturating_add(1));
             match played.iter_mut().find(|(existing, _)| *existing == slot) { // unmetered: charged above
                 Some((_, properties)) => properties.push(keyed),
@@ -3615,7 +3641,7 @@ impl<'p> Emit<'p> {
                 None => keyed_by_slot.push((slot, vec![keyed])),
             }
         }
-        let beats = haptic_beats(animation, block);
+        let beats = haptic_beats(self.m(), animation, block);
         if !beats.is_empty() {
             // Component root owner gates animator state haptics by component mount & visibility.
             // Placed components (`board.is_made`) forbid `MotionTarget::File` in `primer-plan`,
@@ -3637,7 +3663,7 @@ impl<'p> Emit<'p> {
                 .or_else(|| (!board.is_made).then_some(Aimed::Record(0)));
             if let Some(owner) = owner {
                 let slot = self.command_target_slot(board, component, styles, owner, targets, object_ids)?;
-                let keyed = haptic_keyed_property(id, &beats);
+                let keyed = haptic_keyed_property(self.m(), id, &beats);
                 self.meter.charge(keyed_by_slot.len().saturating_add(1));
                 match keyed_by_slot.iter_mut().find(|(existing, _)| *existing == slot) { // unmetered: charged above
                     Some((_, properties)) => properties.push(keyed),
@@ -3989,7 +4015,7 @@ impl<'p> Emit<'p> {
                 };
                 if let Some(local_id) = local_id {
                     object_ids.insert(format!("o{local_id}"), local_id);
-                    let keyed = haptic_keyed_property(&name, &motion.haptics);
+                    let keyed = haptic_keyed_property(self.m(), &name, &motion.haptics);
                     self.meter.charge(played.len().saturating_add(1));
                     match played.iter_mut().find(|(object, _)| *object == local_id) { // unmetered: charged above
                         Some((_, properties)) => properties.push(keyed),
@@ -4487,14 +4513,14 @@ impl<'p> Emit<'p> {
         styles: &BTreeMap<u32, u32>,
         object_ids: &mut HashMap<String, u32>,
     ) {
-        let beats = haptic_beats(animation, block);
+        let beats = haptic_beats(self.m(), animation, block);
         if beats.is_empty() {
             return;
         }
         let owner = styles.keys().next().copied().unwrap_or(0);
         let key = format!("o{owner}");
         object_ids.insert(key.clone(), owner);
-        let prop = haptic_keyed_property(id, &beats);
+        let prop = haptic_keyed_property(self.m(), id, &beats);
         if let Some(existing) = keyed_objects.iter_mut().find(|ko| ko.object_key == key) { // unmetered: bounded by keyed objects
             existing.keyed_properties.push(prop);
         } else {
@@ -4574,7 +4600,7 @@ impl<'p> Emit<'p> {
                 self.veil_keyed(board, viewed, element, animation, drawn, inherits, true)?;
                 let frames = animation.frames(block);
                 let tracks = self.made_exit_tracks(keys, viewed, element, animation, drawn, description, base, parted, current, inherits, worked)?;
-                let haptics = haptic_beats(animation, block);
+                let haptics = haptic_beats(self.m(), animation, block);
                 let haptic_owner_position = (!haptics.is_empty()).then(|| drawn.at.checked_sub(base)).flatten();
                 Some(MadeExitMotion {
                     clock: animation.clock,
@@ -5250,6 +5276,19 @@ fn push_quantized_frame(
     }
 }
 
+fn push_quantized_haptic_beat(
+    beats: &mut Vec<ResolvedHapticBeat>,
+    frame: u32,
+    duration_ms: u32,
+    intensity: f32,
+) {
+    let next = ResolvedHapticBeat { frame, duration_ms, intensity };
+    match beats.last_mut() {
+        Some(last) if last.frame == frame => *last = next,
+        _ => beats.push(next),
+    }
+}
+
 /// Resolve one or more exit motions onto either the single motion's authored
 /// `(fps, speed, quantize)` timeline or a unified 1000-fps millisecond
 /// timeline. A single motion stays on its native FPS only when its delay,
@@ -5404,21 +5443,13 @@ fn resolve_exit_group(
                             let f = f64::from(beat.frame);
                             if f >= ws - 1e-4 && f <= we + 1e-4 {
                                 let frame = ((f - ws).max(0.0).round().clamp(0.0, f64::from(u32::MAX / 2)) as u32).saturating_add(delay_frames);
-                                beats.push(ResolvedHapticBeat {
-                                    frame,
-                                    duration_ms: beat.duration_ms,
-                                    intensity: beat.intensity,
-                                });
+                                push_quantized_haptic_beat(&mut beats, frame, beat.duration_ms, beat.intensity);
                             }
                         }
                     } else {
                         for beat in meter.each(&motion.haptics) {
                             let frame = (f64::from(beat.frame).round().clamp(0.0, f64::from(u32::MAX / 2)) as u32).saturating_add(delay_frames);
-                            beats.push(ResolvedHapticBeat {
-                                frame,
-                                duration_ms: beat.duration_ms,
-                                intensity: beat.intensity,
-                            });
+                            push_quantized_haptic_beat(&mut beats, frame, beat.duration_ms, beat.intensity);
                         }
                     }
                     if !beats.is_empty() {
@@ -5487,11 +5518,7 @@ fn resolve_exit_group(
                 let f = f64::from(beat.frame);
                 if f >= ws - 1e-4 && f <= we + 1e-4 {
                     let frame = (delay_ms + (f - ws).max(0.0) * scale_ms).round().clamp(0.0, f64::from(u32::MAX / 2)) as u32;
-                    beats.push(ResolvedHapticBeat {
-                        frame,
-                        duration_ms: beat.duration_ms,
-                        intensity: beat.intensity,
-                    });
+                    push_quantized_haptic_beat(&mut beats, frame, beat.duration_ms, beat.intensity);
                 }
             }
             if meter.out() {
@@ -6178,5 +6205,96 @@ mod tests {
         assert_eq!(f_haptics.len(), 1);
         assert_eq!(f_haptics[0].beats.len(), 1);
         assert_eq!(f_haptics[0].beats[0].frame, 150);
+
+        // 3. Coincident quantized exit haptic beats coalesce (newest wins) in both native & 1000fps paths.
+        let dup_motion = MadeExitMotion {
+            clock: 2,
+            duration: 10.0,
+            delay: 0.0,
+            work: None,
+            fps: 1000.0,
+            speed: 1.0,
+            quantize: false,
+            tracks: Vec::new(),
+            haptics: vec![
+                HapticBeat { frame: 5.0, duration_ms: 10, intensity: 0.3 },
+                HapticBeat { frame: 5.0, duration_ms: 25, intensity: 0.9 },
+            ],
+            haptic_owner_position: Some(0),
+        };
+        let dup_group = vec![(primer_plan::ElementId(5), &dup_motion, Vec::new())];
+        let (_, _, _, _, _, _, d_haptics) = resolve_exit_group(&meter, &dup_group);
+        assert_eq!(d_haptics.len(), 1);
+        assert_eq!(d_haptics[0].beats.len(), 1, "coincident exit frames must coalesce");
+        assert_eq!(d_haptics[0].beats[0].frame, 5);
+        assert_eq!(d_haptics[0].beats[0].duration_ms, 25);
+        assert!((d_haptics[0].beats[0].intensity - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn haptic_beats_charges_meter_linearly_for_large_timed_block() {
+        use crate::checked::{Curve, FileId, HapticPulseDecl, HapticTrackDecl, KeyframesDecl};
+        use crate::syntax::{Name, Pos, Span};
+
+        let span = Span::new(Pos::new(1, 1), Pos::new(1, 2));
+        let pulse_count = 300usize;
+        let pulses: Vec<HapticPulseDecl> = (0..pulse_count)
+            .map(|i| HapticPulseDecl {
+                span,
+                head: span,
+                at: (i as f64) * 10.0,
+                duration_ms: 5,
+                duration_span: span,
+                intensity: 0.7,
+                intensity_span: None,
+            })
+            .collect();
+        let block = KeyframesDecl {
+            file: FileId(0),
+            span,
+            name: Name { span, text: "many_pulses".to_owned() },
+            timed: true,
+            frames: Vec::new(),
+            headings: Vec::new(),
+            haptic: Some(HapticTrackDecl { span, word: span, pulses }),
+            work_start: None,
+            work_end: None,
+            fps: None,
+            quantize: false,
+            off_frame: Vec::new(),
+            quantize_alone: None,
+            cue: None,
+        };
+        let anim = Animation {
+            span,
+            keyframes: 0,
+            duration: 3000.0,
+            stretched: false,
+            curve: Curve::Linear,
+            curve_written: None,
+            delay: 0.0,
+            delay_written: false,
+            infinite: false,
+            alternate: false,
+            direction_written: false,
+            fill_written: false,
+            clock: 0,
+            heading: None,
+            state: None,
+            follow: None,
+            exit: true,
+        };
+
+        // O(N) budget (1000 << 300^2 = 90_000) succeeds with all 300 beats converted.
+        let linear_meter = Meter::new(1_000);
+        let beats = haptic_beats(&linear_meter, &anim, &block);
+        assert!(!linear_meter.out(), "O(N) haptic_beats must not exhaust linear meter");
+        assert_eq!(beats.len(), pulse_count);
+
+        // Tight budget below pulse_count is actually charged and runs out cleanly.
+        let tiny_meter = Meter::new(10);
+        let partial = haptic_beats(&tiny_meter, &anim, &block);
+        assert!(tiny_meter.out(), "haptic_beats must charge the meter");
+        assert!(partial.len() < pulse_count);
     }
 }

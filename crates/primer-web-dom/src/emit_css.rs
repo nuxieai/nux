@@ -1320,14 +1320,161 @@ pub fn sample_spring_linear_css(bounce: f64, stiffness: f64, damping: f64, mass:
     (format!("linear({})", stops.join(", ")), duration_ms)
 }
 
+#[derive(Clone, Copy)]
+enum KeyframeVal {
+    Double(f32),
+    Color(u32),
+}
+
+fn lerp_kf_val(a: KeyframeVal, b: KeyframeVal, t: f64) -> KeyframeVal {
+    match (a, b) {
+        (KeyframeVal::Double(v0), KeyframeVal::Double(v1)) => {
+            KeyframeVal::Double((f64::from(v0) + (f64::from(v1) - f64::from(v0)) * t) as f32)
+        }
+        (KeyframeVal::Color(c0), KeyframeVal::Color(c1)) => {
+            let chan = |shift: u32| -> u32 {
+                let b0 = f64::from((c0 >> shift) & 0xff);
+                let b1 = f64::from((c1 >> shift) & 0xff);
+                (b0 + (b1 - b0) * t).round().clamp(0.0, 255.0) as u32
+            };
+            KeyframeVal::Color((chan(24) << 24) | (chan(16) << 16) | (chan(8) << 8) | chan(0))
+        }
+        _ => a,
+    }
+}
+
+fn sample_kf_track(keys: &[(f64, KeyframeVal)], at: f64) -> Option<KeyframeVal> {
+    let &(first_f, first_v) = keys.first()?;
+    if at <= first_f + 1e-4 || keys.len() == 1 {
+        return Some(first_v);
+    }
+    for pair in keys.windows(2) {
+        let (&(f0, v0), &(f1, v1)) = (pair.first()?, pair.get(1)?);
+        if at <= f1 + 1e-4 {
+            if (at - f1).abs() <= 1e-4 {
+                return Some(v1);
+            }
+            let span = f1 - f0;
+            let t = if span > 1e-6 { ((at - f0) / span).clamp(0.0, 1.0) } else { 0.0 };
+            return Some(lerp_kf_val(v0, v1, t));
+        }
+    }
+    keys.last().map(|&(_, v)| v)
+}
+
+fn trim_kf_track_to_work_area(keys: &[(f64, KeyframeVal)], ws: f64, we: f64) -> Vec<(f64, KeyframeVal)> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    if we <= ws {
+        return sample_kf_track(keys, ws)
+            .map(|v| vec![(ws, v)])
+            .unwrap_or_default();
+    }
+    let mut out: Vec<(f64, KeyframeVal)> = Vec::new();
+    if let Some(v_start) = sample_kf_track(keys, ws) {
+        out.push((ws, v_start));
+    }
+    for &(f, v) in keys {
+        if f > ws + 1e-4 && f < we - 1e-4 {
+            out.push((f, v));
+        }
+    }
+    if let Some(v_end) = sample_kf_track(keys, we) {
+        out.push((we, v_end));
+    }
+    out
+}
+
 fn build_keyframes<'a>(
     name: &str,
     parts: impl Iterator<Item = (u16, &'a [ConstantRow])>,
 ) -> Option<String> {
     let collected: Vec<(u16, &'a [ConstantRow])> = parts.collect();
     let mut duration_frames = 60.0f64;
-    let mut current_prop: Option<&'static str> = None;
-    let mut current_prop_key: Option<u16> = None;
+    let mut speed = 1.0f32;
+    let mut enable_work_area = false;
+    let mut work_start = 0u32;
+    let mut work_end: Option<u32> = None;
+
+    struct RawPropTrack {
+        prop: &'static str,
+        prop_key: u16,
+        keys: Vec<(f64, KeyframeVal)>,
+    }
+
+    let mut tracks: Vec<RawPropTrack> = Vec::new();
+
+    for &(kind, consts) in &collected {
+        match kind {
+            keys::TYPE_LINEAR_ANIMATION => {
+                if let Some(dur) = find_uint(consts, keys::PROP_ANIMATION_DURATION) {
+                    if dur > 0 {
+                        duration_frames = f64::from(dur);
+                    }
+                }
+                if let Some(sp) = find_number(consts, keys::PROP_ANIMATION_SPEED) {
+                    speed = sp;
+                }
+                enable_work_area =
+                    find_bool(consts, keys::PROP_ANIMATION_ENABLE_WORK_AREA).unwrap_or(false);
+                work_start = find_uint(consts, keys::PROP_ANIMATION_WORK_START).unwrap_or(0);
+                work_end = find_uint(consts, keys::PROP_ANIMATION_WORK_END);
+            }
+            keys::TYPE_KEYED_PROPERTY => {
+                let prop_key = find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY).map(|k| k as u16);
+                let prop = prop_key.and_then(keys::css_property_for_key);
+                if let (Some(prop), Some(prop_key)) = (prop, prop_key) {
+                    tracks.push(RawPropTrack {
+                        prop,
+                        prop_key,
+                        keys: Vec::new(),
+                    });
+                } else {
+                    // Sentinel track with empty prop prevents subsequent non-CSS keyframes
+                    // (e.g. KeyFrameHaptic) from appending to the previous visual track.
+                    tracks.push(RawPropTrack {
+                        prop: "",
+                        prop_key: 0,
+                        keys: Vec::new(),
+                    });
+                }
+            }
+            keys::TYPE_KEYFRAME_DOUBLE => {
+                if let Some(track) = tracks.last_mut()
+                    && !track.prop.is_empty()
+                    && let (Some(frame), Some(val)) = (
+                        find_uint(consts, keys::PROP_KEYFRAME_FRAME),
+                        find_number(consts, keys::PROP_KEYFRAME_DOUBLE_VALUE),
+                    )
+                {
+                    track.keys.push((f64::from(frame), KeyframeVal::Double(val)));
+                }
+            }
+            keys::TYPE_KEYFRAME_COLOR => {
+                if let Some(track) = tracks.last_mut()
+                    && !track.prop.is_empty()
+                    && let (Some(frame), Some(col)) = (
+                        find_uint(consts, keys::PROP_KEYFRAME_FRAME),
+                        find_color(consts, keys::PROP_KEYFRAME_COLOR_VALUE),
+                    )
+                {
+                    track.keys.push((f64::from(frame), KeyframeVal::Color(col)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let ws = if enable_work_area { f64::from(work_start) } else { 0.0 };
+    let we = if enable_work_area {
+        work_end.map_or(duration_frames, f64::from).max(ws)
+    } else {
+        duration_frames
+    };
+    let span = (we - ws).max(0.0);
+    let reverse = speed.is_finite() && speed < 0.0;
+
     let mut frames: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut filter_frames: BTreeMap<u32, primer_plan::property::filter::ElementFilter<String>> = BTreeMap::new();
     let mut backdrop_frames: BTreeMap<u32, primer_plan::property::filter::BackdropFilter> = BTreeMap::new();
@@ -1339,31 +1486,27 @@ fn build_keyframes<'a>(
         color: String::new(),
     };
 
-    for &(kind, consts) in &collected {
-        match kind {
-            keys::TYPE_LINEAR_ANIMATION => {
-                if let Some(dur) = find_uint(consts, keys::PROP_ANIMATION_DURATION) {
-                    if dur > 0 {
-                        duration_frames = f64::from(dur);
-                    }
-                }
-            }
-            keys::TYPE_KEYED_PROPERTY => {
-                current_prop_key = find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY).map(|k| k as u16);
-                current_prop = current_prop_key.and_then(keys::css_property_for_key);
-            }
-            keys::TYPE_KEYFRAME_DOUBLE => {
-                if let (Some(prop), Some(prop_key), Some(frame), Some(val)) = (
-                    current_prop,
-                    current_prop_key,
-                    find_uint(consts, keys::PROP_KEYFRAME_FRAME),
-                    find_number(consts, keys::PROP_KEYFRAME_DOUBLE_VALUE),
-                ) {
-                    let pct = ((f64::from(frame) / duration_frames) * 100.0)
-                        .clamp(0.0, 100.0)
-                        .round() as u32;
+    for mut track in tracks {
+        if track.prop.is_empty() || track.keys.is_empty() {
+            continue;
+        }
+        track.keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let resolved_keys = if enable_work_area {
+            trim_kf_track_to_work_area(&track.keys, ws, we)
+        } else {
+            track.keys
+        };
+        for (frame, val) in resolved_keys {
+            let raw_pct = if span > 1e-6 {
+                (((frame - ws) / span) * 100.0).clamp(0.0, 100.0).round() as u32
+            } else {
+                0
+            };
+            let pct = if reverse { 100u32.saturating_sub(raw_pct) } else { raw_pct };
+            match val {
+                KeyframeVal::Double(val) => {
                     let v = f32_to_clean_f64(val);
-                    match prop_key {
+                    match track.prop_key {
                         keys::PROP_FILTER_BLUR => filter_frames.entry(pct).or_default().blur = v,
                         keys::PROP_FILTER_BRIGHTNESS => filter_frames.entry(pct).or_default().brightness = v,
                         keys::PROP_FILTER_CONTRAST => filter_frames.entry(pct).or_default().contrast = v,
@@ -1386,29 +1529,19 @@ fn build_keyframes<'a>(
                         keys::PROP_BACKDROP_CONTRAST => backdrop_frames.entry(pct).or_default().contrast = v,
                         keys::PROP_BACKDROP_SATURATE => backdrop_frames.entry(pct).or_default().saturate = v,
                         _ => {
-                            let decl = if prop == "opacity" {
+                            let decl = if track.prop == "opacity" {
                                 format!("opacity: {};", js_number(f64::from(val)))
-                            } else if prop == "transform" {
+                            } else if track.prop == "transform" {
                                 format!("transform: translateY({}px);", js_number(f64::from(val)))
                             } else {
-                                format!("{prop}: {}px;", js_number(f64::from(val)))
+                                format!("{}: {}px;", track.prop, js_number(f64::from(val)))
                             };
                             frames.entry(pct).or_default().push(decl);
                         }
                     }
                 }
-            }
-            keys::TYPE_KEYFRAME_COLOR => {
-                if let (Some(prop), Some(prop_key), Some(frame), Some(col)) = (
-                    current_prop,
-                    current_prop_key,
-                    find_uint(consts, keys::PROP_KEYFRAME_FRAME),
-                    find_color(consts, keys::PROP_KEYFRAME_COLOR_VALUE),
-                ) {
-                    let pct = ((f64::from(frame) / duration_frames) * 100.0)
-                        .clamp(0.0, 100.0)
-                        .round() as u32;
-                    if prop_key == keys::PROP_FILTER_DROP_SHADOW_COLOR {
+                KeyframeVal::Color(col) => {
+                    if track.prop_key == keys::PROP_FILTER_DROP_SHADOW_COLOR {
                         let entry = filter_frames.entry(pct).or_default();
                         if (col >> 24) > 0 {
                             entry.drop_shadow.get_or_insert_with(empty_drop_shadow).color = css_color(col);
@@ -1416,11 +1549,10 @@ fn build_keyframes<'a>(
                             ds.color.clear();
                         }
                     } else {
-                        frames.entry(pct).or_default().push(format!("{prop}: {};", css_color(col)));
+                        frames.entry(pct).or_default().push(format!("{}: {};", track.prop, css_color(col)));
                     }
                 }
             }
-            _ => {}
         }
     }
 

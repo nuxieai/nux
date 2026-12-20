@@ -2821,4 +2821,288 @@ component Home
         "haptic-only presentation follow must emit presentationHapticTracks:\n{}",
         bundle.module_js
     );
+    // Haptic-only presentation follow must NOT emit a dangling data-pr-pres-kf.
+    assert!(
+        !bundle.module_js.contains("\"data-pr-pres-kf\": \"pr-kf-f1\""),
+        "haptic-only presentation follow must not emit data-pr-pres-kf:\n{}",
+        bundle.module_js
+    );
+}
+
+#[test]
+fn presentation_follow_haptic_only_parent_does_not_receive_child_visual_pres_kf() {
+    let main_pr = r#"
+keyframes split_pres
+  "child"
+    0% opacity=0.2
+    100% opacity=1
+  haptic
+    50% duration=25ms intensity=0.8
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close) presentation="custom"
+
+component Home
+  props
+    close: action
+  view
+    column id="parent" animation="split_pres" animation-timeline="-primer-presentation"
+      box id="child"
+        text "Child"
+      button press=close
+        text "Close"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile split presentation follow");
+    // Locate the parent vs child element prop bags in Comp_0.
+    let parent_idx = bundle.module_js.find("id: \"parent\"").expect("parent element");
+    let child_idx = bundle.module_js.find("id: \"child\"").expect("child element");
+    let parent_slice = &bundle.module_js[parent_idx..child_idx];
+    let child_slice = &bundle.module_js[child_idx..];
+
+    assert!(
+        parent_slice.contains("presentationHapticTracks: [{ id: \"f0\""),
+        "haptic-owning parent must receive presentationHapticTracks:\n{parent_slice}"
+    );
+    assert!(
+        !parent_slice.contains("data-pr-pres-kf"),
+        "haptic-only parent must NOT receive child's visual data-pr-pres-kf:\n{parent_slice}"
+    );
+    assert!(
+        child_slice.contains("\"data-pr-pres-kf\": \"pr-kf-f0\""),
+        "visually-keyed child must receive data-pr-pres-kf:\n{child_slice}"
+    );
+    assert!(
+        !child_slice.contains("presentationHapticTracks"),
+        "visually-keyed child must NOT receive parent's presentationHapticTracks:\n{child_slice}"
+    );
+}
+
+#[test]
+fn exit_css_keyframes_trim_and_rebase_to_work_area_matching_haptics() {
+    let main_pr = r#"
+keyframes synced_exit work-start=100ms work-end=300ms
+  0ms opacity=1
+  150ms opacity=0.5
+  400ms opacity=0
+  haptic
+    150ms duration=20ms intensity=0.8
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Home
+  props
+    close: action
+  state open = true
+  action hide
+    open = false
+  view
+    column
+      if open
+        box id="synced" -primer-exit-animation="synced_exit"
+          text "Synced"
+      button press=hide
+        text "Hide"
+      button press=close
+        text "Close"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile trimmed exit with synchronized CSS + haptics");
+
+    // 400ms timeline trimmed to [100ms, 300ms] => 200ms duration; 150ms pulse rebases to 50ms (25%).
+    assert!(bundle.module_js.contains("\"data-pr-exit-ms\": \"200\""));
+    assert!(
+        bundle.module_js.contains("exitHapticTracks: [{ id: \"x0\", delayMs: 0, durationMs: 200, loop: \"once\", pulses: [{ atMs: 50, durationMs: 20, intensity: 0.8 }] }]"),
+        "exitHapticTracks must rebase 150ms into 50ms (25% of 200ms):\n{}",
+        bundle.module_js
+    );
+    // CSS @keyframes pr-kf-x0 must ALSO rebase 150ms to 25% (NOT 38%) and interpolate boundaries at 100ms & 300ms!
+    let kf_start = bundle.styles_css.find("@keyframes pr-kf-x0").expect("pr-kf-x0 in styles_css");
+    let kf_block = &bundle.styles_css[kf_start..];
+    assert!(
+        kf_block.contains("25% { opacity: 0.5; }"),
+        "trimmed exit CSS keyframe at 150ms must rebase to 25% (synchronized with atMs: 50):\n{kf_block}"
+    );
+    assert!(
+        !kf_block.contains("38%"),
+        "trimmed exit CSS keyframe must not use un-rebased 38%:\n{kf_block}"
+    );
+    assert!(
+        !kf_block.contains("0% { opacity: 1; }") && !kf_block.contains("100% { opacity: 0; }"),
+        "trimmed exit CSS boundaries must sample workStart (100ms) and workEnd (300ms), not raw 0ms/400ms:\n{kf_block}"
+    );
+}
+
+#[test]
+fn specialized_web_elements_emit_host_module_haptics_and_fail_closed_on_canvas_island_haptics() {
+    // 1. App-profile host module (`nuxie-canvas`) with haptic-only exit AND presentation follow
+    //    must emit exitHapticTracks, data-pr-exit-ms, and presentationHapticTracks in hostModule attrs.
+    let app_src = r#"
+keyframes mod_exit
+  haptic
+    40ms duration=25ms intensity=0.8
+
+keyframes mod_pres
+  haptic
+    50% duration=20ms intensity=0.7
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Screen() presentation="custom"
+
+component Screen
+  state open = true
+  action hide
+    open = false
+  view
+    column
+      if open
+        nuxie-canvas id="mod_exit_el" -primer-exit-animation="mod_exit"
+      nuxie-canvas id="mod_pres_el" animation="mod_pres" animation-timeline="-primer-presentation"
+      button press=hide
+        text "Hide"
+"#;
+    let app_bundle = compile_app_source(app_src, &["nuxie-canvas"]);
+    assert!(
+        app_bundle.module_js.contains("hostModule(\"nuxie-canvas\"")
+            && app_bundle.module_js.contains("exitHapticTracks: [{ id: \"x0\", delayMs: 0, durationMs: 65, loop: \"once\", pulses: [{ atMs: 40, durationMs: 25, intensity: 0.8 }] }]")
+            && app_bundle.module_js.contains("\"data-pr-exit-ms\": \"65\"")
+            && app_bundle.module_js.contains("presentationHapticTracks: [{ id: \"f0\", rangeStart: 0, rangeEnd: 1, startSec: 0, durationSec: 1, pulses: [{ atSec: 0.5, durationMs: 20, intensity: 0.7 }] }]"),
+        "hostModule must emit exitHapticTracks, data-pr-exit-ms, and presentationHapticTracks:\n{}",
+        app_bundle.module_js
+    );
+
+    // 2. Canvas island element (`shader-paint`) carrying presentation follow or exit haptic tracks
+    //    must fail closed with WebDomError::Unsupported rather than silently dropping them.
+    let foil_wgsl = r#"struct Inputs {
+    shimmer: f32,
+}
+@group(1) @binding(0) var<uniform> input: Inputs;
+fn paint(p: NuxPaint) -> vec4<f32> {
+    return vec4<f32>(input.shimmer, 0.7, 1.0, 1.0);
+}
+"#;
+    let island_pres_pr = r#"use shader-paint from "nux/graphics"
+
+keyframes island_pres_haptic
+  haptic
+    50% duration=25ms intensity=0.8
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close) presentation="custom"
+
+component Home
+  props
+    close: action
+  view
+    column id="island_col" width=240 height=120 animation="island_pres_haptic" animation-timeline="-primer-presentation"
+      shader-paint "shaders/foil.wgsl" opacity=0.9 shimmer=0.8
+      text "Shader"
+      button press=close
+        text "Close"
+"#;
+    let pres_plan = compile_source(&[("main.pr", island_pres_pr), ("shaders/foil.wgsl", foil_wgsl)], "main");
+    let pres_err = compile_plan(&pres_plan).expect_err("canvas island with presentation follow haptics must fail closed");
+    assert!(
+        matches!(pres_err, primer_web_dom::WebDomError::Unsupported(_)),
+        "expected WebDomError::Unsupported for canvas island presentation haptics, got {pres_err:?}"
+    );
+
+    let island_exit_pr = r#"use shader-paint from "nux/graphics"
+
+keyframes island_exit_haptic
+  haptic
+    30ms duration=20ms intensity=0.75
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Home
+  props
+    close: action
+  state open = true
+  action hide
+    open = false
+  view
+    column
+      if open
+        column id="island_exit" width=240 height=120 -primer-exit-animation="island_exit_haptic"
+          shader-paint "shaders/foil.wgsl" opacity=0.9 shimmer=0.8
+          text "Bye"
+      button press=hide
+        text "Hide"
+      button press=close
+        text "Close"
+"#;
+    let exit_plan = compile_source(&[("main.pr", island_exit_pr), ("shaders/foil.wgsl", foil_wgsl)], "main");
+    let exit_err = compile_plan(&exit_plan).expect_err("canvas island with exit haptics must fail closed");
+    assert!(
+        matches!(exit_err, primer_web_dom::WebDomError::Unsupported(_)),
+        "expected WebDomError::Unsupported for canvas island exit haptics, got {exit_err:?}"
+    );
 }

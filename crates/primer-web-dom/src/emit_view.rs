@@ -70,8 +70,52 @@ pub(crate) fn validate_supported_view_handlers(tables: &Tables, app_profile: boo
         }
 
         if is_complex_animator {
+            let has_exit_haptics = tables.exit_animations.iter().any(|exit| {
+                tables
+                    .elements
+                    .get(exit.element.index())
+                    .is_some_and(|el| el.component == comp_id)
+                    && {
+                    let o_start = exit.objects.start as usize;
+                    let o_end = exit.objects.end().unwrap_or(exit.objects.start) as usize;
+                    tables
+                        .exit_objects
+                        .get(o_start..o_end)
+                        .is_some_and(|objs| objs.iter().any(|o| o.kind == keys::TYPE_KEYFRAME_HAPTIC))
+                }
+            });
+            if has_exit_haptics {
+                return Err(WebDomError::Unsupported(
+                    "exit animation haptic tracks inside an animator WASM island are not supported in AOT web DOM"
+                        .to_owned(),
+                ));
+            }
+            let has_pres_follow_haptics = tables.follows.iter().any(|follow| {
+                follow.component == comp_id
+                    && matches!(follow.source, primer_plan::FollowRef::Presentation)
+                    && {
+                        let p_start = follow.parts.start as usize;
+                        let p_end = follow.parts.end().unwrap_or(follow.parts.start) as usize;
+                        tables
+                            .follow_parts
+                            .get(p_start..p_end)
+                            .is_some_and(|parts| parts.iter().any(|p| p.kind == keys::TYPE_KEYFRAME_HAPTIC))
+                    }
+            });
+            if has_pres_follow_haptics {
+                return Err(WebDomError::Unsupported(
+                    "presentation follow haptic tracks inside an animator WASM island are not supported in AOT web DOM"
+                        .to_owned(),
+                ));
+            }
             continue;
         }
+
+        // Fail closed when any DOM haptic track (mount, exit, or presentation follow)
+        // targets a canvas island element or a descendant rendered inside one, since
+        // `canvasIsland(...)` does not wire DOM haptic track schedules.
+        validate_canvas_island_haptic_tracks(tables, comp_id)?;
+
         for handler in &tables.handlers {
             if handler.component != comp_id {
                 continue;
@@ -136,6 +180,162 @@ pub(crate) fn validate_supported_view_handlers(tables: &Tables, app_profile: boo
             }
         }
     }
+    Ok(())
+}
+
+/// Returns `true` when `el_id` or any enclosing `ElementAt::Under` ancestor
+/// lowers to a lazy WASM `<canvas>` island (`emit_wasm_canvas_island`).
+fn element_is_under_canvas_island(tables: &Tables, el_id: ElementId) -> bool {
+    let mut cursor = Some(el_id);
+    let mut hops = 0usize;
+    while let Some(id) = cursor {
+        if hops >= tables.elements.len() {
+            break;
+        }
+        hops = hops.saturating_add(1);
+        let Some(el) = tables.elements.get(id.index()) else {
+            break;
+        };
+        if detect_canvas_island_object(element_objects(tables, el)).is_some() {
+            return true;
+        }
+        cursor = match el.at {
+            ElementAt::Under { element, .. } => Some(element),
+            ElementAt::Arm(_) | ElementAt::Instance { .. } => None,
+        };
+    }
+    false
+}
+
+/// Fails closed when a component's DOM haptic tracks (mount, exit, or
+/// `-primer-presentation` follow) target a canvas-island element or descendant
+/// where `emit_wasm_canvas_island` would otherwise silently drop them.
+fn validate_canvas_island_haptic_tracks(tables: &Tables, comp_id: ComponentId) -> Result<(), WebDomError> {
+    for exit in &tables.exit_animations {
+        if !tables
+            .elements
+            .get(exit.element.index())
+            .is_some_and(|el| el.component == comp_id)
+        {
+            continue;
+        }
+        let t_start = exit.targets.start as usize;
+        let t_end = exit.targets.end().unwrap_or(exit.targets.start) as usize;
+        let o_start = exit.objects.start as usize;
+        let o_end = exit.objects.end().unwrap_or(exit.objects.start) as usize;
+        let (Some(targets), Some(objs)) = (
+            tables.exit_targets.get(t_start..t_end),
+            tables.exit_objects.get(o_start..o_end),
+        ) else {
+            continue;
+        };
+        let mut current_slot: Option<u32> = None;
+        for obj in objs {
+            let c_start = obj.constants.start as usize;
+            let c_end = obj.constants.end().unwrap_or(obj.constants.start) as usize;
+            let consts = tables.exit_constants.get(c_start..c_end).unwrap_or(&[]);
+            match obj.kind {
+                keys::TYPE_KEYED_OBJECT => {
+                    current_slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
+                }
+                keys::TYPE_KEYFRAME_HAPTIC => {
+                    if let Some(slot) = current_slot
+                        && let Some(target) = targets.get(slot as usize)
+                        && element_is_under_canvas_island(tables, target.element)
+                    {
+                        return Err(WebDomError::Unsupported(
+                            "exit animation haptic tracks on canvas island elements are not supported in AOT web DOM"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for follow in &tables.follows {
+        if follow.component != comp_id || !matches!(follow.source, primer_plan::FollowRef::Presentation) {
+            continue;
+        }
+        let t_start = follow.targets.start as usize;
+        let t_end = follow.targets.end().unwrap_or(follow.targets.start) as usize;
+        let p_start = follow.parts.start as usize;
+        let p_end = follow.parts.end().unwrap_or(follow.parts.start) as usize;
+        let (Some(targets), Some(parts)) = (
+            tables.follow_targets.get(t_start..t_end),
+            tables.follow_parts.get(p_start..p_end),
+        ) else {
+            continue;
+        };
+        let mut current_slot: Option<u32> = None;
+        for part in parts {
+            let c_start = part.constants.start as usize;
+            let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
+            let consts = tables.follow_constants.get(c_start..c_end).unwrap_or(&[]);
+            match part.kind {
+                keys::TYPE_LINEAR_ANIMATION => current_slot = None,
+                keys::TYPE_KEYED_OBJECT => {
+                    current_slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
+                }
+                keys::TYPE_KEYFRAME_HAPTIC => {
+                    if let Some(slot) = current_slot
+                        && let Some(target) = targets.get(slot as usize)
+                        && let primer_plan::FollowRef::Made { element, .. } = target.target
+                        && element_is_under_canvas_island(tables, element)
+                    {
+                        return Err(WebDomError::Unsupported(
+                            "presentation follow haptic tracks on canvas island elements are not supported in AOT web DOM"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for motion in &tables.motions {
+        if motion.component != comp_id || is_complex_state_machine_motion(tables, motion) {
+            continue;
+        }
+        let t_start = motion.targets.start as usize;
+        let t_end = motion.targets.end().unwrap_or(motion.targets.start) as usize;
+        let p_start = motion.parts.start as usize;
+        let p_end = motion.parts.end().unwrap_or(motion.parts.start) as usize;
+        let (Some(targets), Some(parts)) = (
+            tables.motion_targets.get(t_start..t_end),
+            tables.motion_parts.get(p_start..p_end),
+        ) else {
+            continue;
+        };
+        let mut current_slot: Option<u32> = None;
+        for part in parts {
+            let c_start = part.constants.start as usize;
+            let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
+            let consts = tables.motion_constants.get(c_start..c_end).unwrap_or(&[]);
+            match part.kind {
+                keys::TYPE_LINEAR_ANIMATION => current_slot = None,
+                keys::TYPE_KEYED_OBJECT => {
+                    current_slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
+                }
+                keys::TYPE_KEYFRAME_HAPTIC => {
+                    if let Some(slot) = current_slot
+                        && let Some(target) = targets.get(slot as usize)
+                        && let primer_plan::MotionTarget::Made { element, .. } = target.target
+                        && element_is_under_canvas_island(tables, element)
+                    {
+                        return Err(WebDomError::Unsupported(
+                            "haptic animation tracks on canvas island elements are not supported in AOT web DOM"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2469,11 +2669,9 @@ fn build_common_props_vec(
         props.push(format!("onClick: (e) => ({tap_cb})(e)"));
     }
 
-    // App-profile overlays, `data-*` attributes, hatch marker, and desktop events.
+    // App-profile overlays, `data-*` attributes, hatch marker, desktop events,
+    // haptic tracks, and presentation/exit motion attributes.
     push_app_element_props(tables, idx, el_id, objects, handlers, &mut props, ctx);
-    // Presentation & motion attributes (`data-shared-element`, `-primer-exit-animation`,
-    // `animation-timeline="-primer-presentation"`).
-    push_presentation_motion_props(tables, el_id, &mut props, ctx);
 
     props
 }
@@ -2556,14 +2754,51 @@ fn push_presentation_motion_props(
         }
         let t_start = row.targets.start as usize;
         let t_end = row.targets.end().unwrap_or(row.targets.start) as usize;
-        tables
-            .follow_targets
-            .get(t_start..t_end)
-            .is_some_and(|targets| {
-                targets.iter().any(|t| {
-                    matches!(t.target, primer_plan::FollowRef::Made { element, .. } if element == el_id)
-                })
-            })
+        let p_start = row.parts.start as usize;
+        let p_end = row.parts.end().unwrap_or(row.parts.start) as usize;
+        let (Some(targets), Some(parts)) = (
+            tables.follow_targets.get(t_start..t_end),
+            tables.follow_parts.get(p_start..p_end),
+        ) else {
+            return false;
+        };
+        // Only attach `data-pr-pres-kf` to target slots that carry actual visual
+        // CSS keyframes (never to haptic-only owners of a multi-target block).
+        let mut current_target_matches = false;
+        let mut current_prop_is_css = false;
+        for part in parts {
+            let c_start = part.constants.start as usize;
+            let c_end = part.constants.end().unwrap_or(part.constants.start) as usize;
+            let consts = tables.follow_constants.get(c_start..c_end).unwrap_or(&[]);
+            match part.kind {
+                keys::TYPE_LINEAR_ANIMATION => {
+                    current_target_matches = false;
+                    current_prop_is_css = false;
+                }
+                keys::TYPE_KEYED_OBJECT => {
+                    let slot = find_uint(consts, keys::PROP_KEYED_OBJECT_ID);
+                    current_target_matches = slot
+                        .and_then(|s| targets.get(s as usize))
+                        .is_some_and(|t| {
+                            matches!(t.target, primer_plan::FollowRef::Made { element, .. } if element == el_id)
+                        });
+                    current_prop_is_css = false;
+                }
+                keys::TYPE_KEYED_PROPERTY => {
+                    current_prop_is_css = current_target_matches
+                        && find_uint(consts, keys::PROP_KEYED_PROPERTY_KEY)
+                            .and_then(|k| keys::css_property_for_key(k as u16))
+                            .is_some();
+                }
+                keys::TYPE_KEYFRAME_DOUBLE | keys::TYPE_KEYFRAME_COLOR
+                    if current_target_matches && current_prop_is_css =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
     }) {
         props.push(format!(
             "\"data-pr-pres-kf\": {}",
@@ -3386,45 +3621,45 @@ fn push_app_element_props_inner(
     ctx: &mut EmitCtx,
 ) {
     push_haptic_track_props(tables, el_id, props);
-    if !idx.app_profile {
-        return;
-    }
-    let css_consts = layout_css_consts(tables, objects);
-    if let Some(mode) = find_text(tables, css_consts, keys::PROP_POPOVER_MODE) {
-        props.push(format!("popover: {}", js_string(mode)));
-    }
-    let popover_target = find_text(tables, css_consts, keys::PROP_POPOVER_TARGET);
-    let command_for = find_text(tables, css_consts, keys::PROP_COMMAND_FOR);
-    let command_name = find_text(tables, css_consts, keys::PROP_COMMAND_NAME);
-    if let Some(target) = popover_target {
-        props.push(format!("popovertarget: {}", emit_id_expr(idx, target)));
-        if command_for == Some(target) {
-            if let Some(action) = match command_name {
-                Some("show-popover") => Some("show"),
-                Some("hide-popover") => Some("hide"),
-                _ => None,
-            } {
-                props.push(format!("popovertargetaction: {}", js_string(action)));
+    if idx.app_profile {
+        let css_consts = layout_css_consts(tables, objects);
+        if let Some(mode) = find_text(tables, css_consts, keys::PROP_POPOVER_MODE) {
+            props.push(format!("popover: {}", js_string(mode)));
+        }
+        let popover_target = find_text(tables, css_consts, keys::PROP_POPOVER_TARGET);
+        let command_for = find_text(tables, css_consts, keys::PROP_COMMAND_FOR);
+        let command_name = find_text(tables, css_consts, keys::PROP_COMMAND_NAME);
+        if let Some(target) = popover_target {
+            props.push(format!("popovertarget: {}", emit_id_expr(idx, target)));
+            if command_for == Some(target) {
+                if let Some(action) = match command_name {
+                    Some("show-popover") => Some("show"),
+                    Some("hide-popover") => Some("hide"),
+                    _ => None,
+                } {
+                    props.push(format!("popovertargetaction: {}", js_string(action)));
+                }
             }
         }
-    }
-    if let Some(target) = command_for {
-        props.push(format!("commandfor: {}", emit_id_expr(idx, target)));
-    }
-    if let Some(cmd) = command_name {
-        props.push(format!("command: {}", js_string(cmd)));
-    }
-    if let Some(hatch_name) = find_text(tables, css_consts, keys::PROP_HATCH_NAME) {
-        props.push(format!("\"data-pr-hatch\": {}", js_string(hatch_name)));
-    }
-
-    for entry in collect_data_attrs(tables, idx, el_id, objects, ctx) {
-        if entry.name.starts_with("data-") {
-            props.push(format!("{}: {}", js_string(entry.name), entry.html_val_js));
+        if let Some(target) = command_for {
+            props.push(format!("commandfor: {}", emit_id_expr(idx, target)));
         }
-    }
+        if let Some(cmd) = command_name {
+            props.push(format!("command: {}", js_string(cmd)));
+        }
+        if let Some(hatch_name) = find_text(tables, css_consts, keys::PROP_HATCH_NAME) {
+            props.push(format!("\"data-pr-hatch\": {}", js_string(hatch_name)));
+        }
 
-    push_app_desktop_event_props(tables, handlers, skip_keydown, props, ctx);
+        for entry in collect_data_attrs(tables, idx, el_id, objects, ctx) {
+            if entry.name.starts_with("data-") {
+                props.push(format!("{}: {}", js_string(entry.name), entry.html_val_js));
+            }
+        }
+
+        push_app_desktop_event_props(tables, handlers, skip_keydown, props, ctx);
+    }
+    push_presentation_motion_props(tables, el_id, props, ctx);
 }
 
 fn push_app_desktop_event_props(
@@ -3541,6 +3776,8 @@ fn emit_host_module_element(
         dom_attrs.push(format!("onClick: (e) => ({tap_cb})(e)"));
     }
     push_app_desktop_event_props(tables, handlers, false, &mut dom_attrs, ctx);
+    push_haptic_track_props(tables, el_id, &mut dom_attrs);
+    push_presentation_motion_props(tables, el_id, &mut dom_attrs, ctx);
     if !dom_attrs.is_empty() {
         opts.push(format!("attrs: {{ {} }}", dom_attrs.join(", ")));
     }
