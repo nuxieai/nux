@@ -26898,9 +26898,11 @@ mod tests {
             );
 
             // Paint FIRST before setting any reveal mask (proving `dirty_texts` enqueue works
-            // post-initial-paint with zero `advance()` calls!).
-            let draw_snapshot = |scene: &mut Scene| {
-                let mut factory = nux_render_api::RecordingFactory::new();
+            // post-initial-paint with zero `advance()` calls!). Keep one `RecordingFactory`
+            // per `Scene` so cached and per-draw `RenderPath` IDs stay in one ID space.
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut draw_snapshot = |scene: &mut Scene| {
+                factory.clear();
                 let mut renderer = factory.make_renderer();
                 let stats = scene.draw(&mut renderer, &mut factory);
                 let rec = factory.canonical_recording().stream().to_owned();
@@ -27192,8 +27194,9 @@ mod tests {
             let right_sib_slot = scene.resolve_ref(ObjectRef::Id(25)).unwrap().0;
             let below_sib_slot = scene.resolve_ref(ObjectRef::Id(45)).unwrap().0;
 
-            let draw_snapshot = |scene: &mut Scene| {
-                let mut factory = nux_render_api::RecordingFactory::new();
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut draw_snapshot = |scene: &mut Scene| {
+                factory.clear();
                 let mut renderer = factory.make_renderer();
                 let stats = scene.draw(&mut renderer, &mut factory);
                 let rec = factory.canonical_recording().stream().to_owned();
@@ -29711,5 +29714,1178 @@ mod tests {
             "live scrub after wake must resume normal crossings: {:?}",
             rep_live.haptic_commands
         );
+    }
+
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
+    mod per_draw_render_path_immutability {
+        use super::*;
+        use nux_render_api::{
+            BlendMode, ColorInt, Factory, FillRule, GpuCanvasError, GpuCanvasPipelineShaders,
+            GpuCanvasPlan, GpuCanvasShader, GpuCanvasShaderArtifact, GpuCanvasShaderLoad,
+            GpuCanvasShaderProfile, ImageDecodeError, ImageSampler, Mat2D as RenderMat2D,
+            OreContextHandle, PathVerb as ApiVerb, RawPath as ApiRawPath, RawPathRef,
+            RecordingFactory, RenderBuffer, RenderBufferFlags, RenderBufferType, RenderCanvas,
+            RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode, RenderGpuCanvasShader,
+            RenderImage, RenderImageSizeState, RenderPaint, RenderPath, RenderShader, Renderer,
+        };
+        use std::any::Any;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        #[derive(Clone, Debug)]
+        struct PathSnapshot {
+            id: usize,
+            fill_rule: FillRule,
+            verbs: Vec<ApiVerb>,
+            points: Vec<(f32, f32)>,
+        }
+
+        impl PathSnapshot {
+            fn has_curves(&self) -> bool {
+                self.verbs
+                    .iter()
+                    .any(|v| matches!(v, ApiVerb::Cubic | ApiVerb::Quad))
+            }
+
+            fn bounds(&self) -> Option<(f32, f32, f32, f32)> {
+                let mut iter = self.points.iter().copied();
+                let (first_x, first_y) = iter.next()?;
+                let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                    (first_x, first_y, first_x, first_y);
+                for (x, y) in iter {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+                Some((min_x, min_y, max_x, max_y))
+            }
+        }
+
+        struct StrictPath {
+            id: usize,
+            locked: Cell<bool>,
+            data: RefCell<PathSnapshot>,
+        }
+
+        impl StrictPath {
+            fn assert_unlocked(&self, op: &str) {
+                assert!(
+                    !self.locked.get(),
+                    "RenderPath {} mutated via `{op}` after same-frame clip_path/draw_path submission",
+                    self.id
+                );
+            }
+        }
+
+        impl RenderPath for StrictPath {
+            fn rewind(&mut self) {
+                self.assert_unlocked("rewind");
+                let mut d = self.data.borrow_mut();
+                d.verbs.clear();
+                d.points.clear();
+            }
+            fn fill_rule(&mut self, value: FillRule) {
+                self.assert_unlocked("fill_rule");
+                self.data.borrow_mut().fill_rule = value;
+            }
+            fn add_raw_path(&mut self, path: RawPathRef<'_>) {
+                self.assert_unlocked("add_raw_path");
+                let mut d = self.data.borrow_mut();
+                d.verbs.extend_from_slice(path.verbs());
+                d.points.extend(path.points().iter().map(|p| (p.x, p.y)));
+            }
+            fn add_render_path(&mut self, _path: &dyn RenderPath, _transform: RenderMat2D) {
+                self.assert_unlocked("add_render_path");
+            }
+            fn add_render_path_backwards(
+                &mut self,
+                _path: &dyn RenderPath,
+                _transform: RenderMat2D,
+            ) {
+                self.assert_unlocked("add_render_path_backwards");
+            }
+            fn add_render_path_self(&mut self, _transform: RenderMat2D) {
+                self.assert_unlocked("add_render_path_self");
+            }
+            fn move_to(&mut self, x: f32, y: f32) {
+                self.assert_unlocked("move_to");
+                let mut d = self.data.borrow_mut();
+                d.verbs.push(ApiVerb::Move);
+                d.points.push((x, y));
+            }
+            fn line_to(&mut self, x: f32, y: f32) {
+                self.assert_unlocked("line_to");
+                let mut d = self.data.borrow_mut();
+                d.verbs.push(ApiVerb::Line);
+                d.points.push((x, y));
+            }
+            fn cubic_to(&mut self, ox: f32, oy: f32, ix: f32, iy: f32, x: f32, y: f32) {
+                self.assert_unlocked("cubic_to");
+                let mut d = self.data.borrow_mut();
+                d.verbs.push(ApiVerb::Cubic);
+                d.points.push((ox, oy));
+                d.points.push((ix, iy));
+                d.points.push((x, y));
+            }
+            fn close(&mut self) {
+                self.assert_unlocked("close");
+                self.data.borrow_mut().verbs.push(ApiVerb::Close);
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        struct StubCanvas {
+            w: u32,
+            h: u32,
+            image: Rc<dyn RenderImage>,
+        }
+
+        impl RenderCanvas for StubCanvas {
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.image)
+            }
+            fn begin_frame(
+                &mut self,
+                _clear_color: ColorInt,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _clear_color: ColorInt,
+                _mode: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+
+        struct StubRenderPass;
+
+        #[allow(non_snake_case)]
+        impl nux_ore_metal::render_pass::RenderPassApi for StubRenderPass {
+            fn asAny(&self) -> &dyn Any {
+                self
+            }
+            fn asAnyMut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn intoAny(self: Box<Self>) -> Box<dyn Any> {
+                self
+            }
+            fn activeToken(
+                &self,
+            ) -> std::rc::Weak<dyn nux_ore_metal::context::ActiveRenderPass> {
+                std::rc::Weak::<StubActivePass>::new()
+            }
+            fn setPipeline(
+                &mut self,
+                _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+            ) {
+            }
+            fn setVertexBuffer(
+                &mut self,
+                _: u32,
+                _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+                _: u32,
+            ) {
+            }
+            fn setIndexBuffer(
+                &mut self,
+                _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+                _: nux_ore_metal::types::IndexFormat,
+                _: u32,
+            ) {
+            }
+            fn setBindGroup(
+                &mut self,
+                _: u32,
+                _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+                _: Option<&[u32]>,
+                _: u32,
+            ) {
+            }
+            fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+            fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn setStencilReference(&mut self, _: u32) {}
+            fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+            fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {}
+            fn finish(&mut self) {}
+            fn validate(&self) {}
+        }
+
+        struct StubActivePass;
+        #[allow(non_snake_case)]
+        impl nux_ore_metal::context::ActiveRenderPass for StubActivePass {
+            fn isFinished(&self) -> bool {
+                false
+            }
+            fn finish(&self) {}
+        }
+
+        struct StubOreContext {
+            base: nux_ore_metal::context::Context,
+            next_handle: u32,
+        }
+
+        impl StubOreContext {
+            fn new() -> Self {
+                Self {
+                    base: nux_ore_metal::new_context_backend_base(
+                        nux_ore_metal::types::Features::default(),
+                        None,
+                    ),
+                    next_handle: 1,
+                }
+            }
+
+            fn alloc_handle(&mut self) -> u32 {
+                let h = self.next_handle;
+                self.next_handle += 1;
+                h
+            }
+        }
+
+        #[allow(non_snake_case)]
+        impl nux_ore_metal::context::ContextApi for StubOreContext {
+            fn contextBase(&self) -> &nux_ore_metal::context::Context {
+                &self.base
+            }
+            fn features(&self) -> nux_ore_metal::types::Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, message: &str) {
+                self.base.setLastError(message);
+            }
+            fn makeBuffer(
+                &mut self,
+                desc: &nux_ore_metal::types::BufferDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc_handle();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new_buffer(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBuffer::new(
+                            h,
+                            1,
+                            None,
+                            None,
+                            desc.size,
+                            desc.usage,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTexture(
+                &mut self,
+                desc: &nux_ore_metal::types::TextureDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc_handle();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new_texture(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredTexture::new(
+                            h, 1, None, None, desc,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &nux_ore_metal::types::TextureViewDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc_handle();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredTextureView::new(
+                            h,
+                            1,
+                            None,
+                            None,
+                            desc.texture.cloned(),
+                            desc,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeSampler(
+                &mut self,
+                _desc: &nux_ore_metal::types::SamplerDesc,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc_handle();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredSampler::new(
+                            h, 1, None, None,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeShaderModule(
+                &mut self,
+                desc: &nux_ore_metal::types::ShaderModuleDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc_handle();
+                let mut module =
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredShaderModule::new(
+                        h, 1, None, None,
+                    );
+                module.base.applyBindingMapFromDesc(desc);
+                Some(nux_ore_metal::gpu_resource::ResourceHandle::new(None, module).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &nux_ore_metal::types::BindGroupLayoutDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc_handle();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBindGroupLayout::new(
+                            h, 1, None, None, desc,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &nux_ore_metal::types::PipelineDesc<'_>,
+                _err: Option<&mut String>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc_handle();
+                let pipe = nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredPipeline::new(
+                    h, 1, None, None, desc,
+                )?;
+                Some(nux_ore_metal::gpu_resource::ResourceHandle::new(None, pipe).erase())
+            }
+            fn makeBindGroup(
+                &mut self,
+                desc: &nux_ore_metal::types::BindGroupDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc_handle();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBindGroup::new(
+                            h, 1, None, None, desc,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn beginRenderPass(
+                &mut self,
+                _desc: &nux_ore_metal::types::RenderPassDesc<'_>,
+                _err: Option<&mut String>,
+            ) -> Option<Box<dyn nux_ore_metal::render_pass::RenderPassApi>> {
+                Some(Box::new(StubRenderPass))
+            }
+            fn beginFrame(&mut self, _: &nux_ore_metal::context::FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(
+                &mut self,
+                _: *mut std::ffi::c_void,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let tex = self.makeTexture(&nux_ore_metal::types::TextureDesc {
+                    width: 64,
+                    height: 64,
+                    depthOrArrayLayers: 1,
+                    format: nux_ore_metal::types::TextureFormat::rgba8unorm,
+                    renderTarget: true,
+                    numMipmaps: 1,
+                    sampleCount: 1,
+                    ..nux_ore_metal::types::TextureDesc::default()
+                })?;
+                let view_desc = nux_ore_metal::types::TextureViewDesc {
+                    texture: Some(&tex),
+                    dimension: nux_ore_metal::types::TextureViewDimension::texture2D,
+                    aspect: nux_ore_metal::types::TextureAspect::all,
+                    baseMipLevel: 0,
+                    mipCount: 1,
+                    baseLayer: 0,
+                    layerCount: 1,
+                };
+                self.makeTextureViewImpl(&view_desc)
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut std::ffi::c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> nux_ore_metal::context::ShaderTarget {
+                nux_ore_metal::context::ShaderTarget::wgsl
+            }
+        }
+
+        struct StrictFactory {
+            inner: RecordingFactory,
+            next_id: usize,
+            ore: Option<OreContextHandle>,
+        }
+
+        impl StrictFactory {
+            fn new() -> Self {
+                Self {
+                    inner: RecordingFactory::new(),
+                    next_id: 1,
+                    ore: None,
+                }
+            }
+
+            fn with_stub_ore() -> Self {
+                Self {
+                    inner: RecordingFactory::new(),
+                    next_id: 1,
+                    ore: Some(Rc::new(RefCell::new(StubOreContext::new()))),
+                }
+            }
+        }
+
+        impl Factory for StrictFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(&mut self, p: ApiRawPath, fr: FillRule) -> Box<dyn RenderPath> {
+                let id = self.next_id;
+                self.next_id += 1;
+                let mut rp = StrictPath {
+                    id,
+                    locked: Cell::new(false),
+                    data: RefCell::new(PathSnapshot {
+                        id,
+                        fill_rule: fr,
+                        verbs: Vec::new(),
+                        points: Vec::new(),
+                    }),
+                };
+                rp.add_raw_path(p.as_ref());
+                Box::new(rp)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                let id = self.next_id;
+                self.next_id += 1;
+                Box::new(StrictPath {
+                    id,
+                    locked: Cell::new(false),
+                    data: RefCell::new(PathSnapshot {
+                        id,
+                        fill_rule: FillRule::NonZero,
+                        verbs: Vec::new(),
+                        points: Vec::new(),
+                    }),
+                })
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(&mut self, d: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(d)
+            }
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                self.ore.clone()
+            }
+            fn make_render_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                if self.ore.is_none() {
+                    return Err(RenderCanvasError::unsupported());
+                }
+                Ok(Box::new(StubCanvas {
+                    w: width,
+                    h: height,
+                    image: Rc::new(DummyImage {
+                        w: width,
+                        h: height,
+                        size_state: RenderImageSizeState::default(),
+                        identity: Rc::new(()),
+                    }),
+                }))
+            }
+            fn gpu_canvas_shader_profile(&self) -> GpuCanvasShaderProfile {
+                if self.ore.is_some() {
+                    GpuCanvasShaderProfile::WebGpu
+                } else {
+                    self.inner.gpu_canvas_shader_profile()
+                }
+            }
+            fn make_gpu_canvas_shader(
+                &mut self,
+                shader: &GpuCanvasShader,
+            ) -> Result<Arc<dyn RenderGpuCanvasShader>, GpuCanvasError> {
+                self.inner.make_gpu_canvas_shader(shader)
+            }
+            fn load_gpu_canvas_shader(&mut self, shader: &GpuCanvasShader) -> GpuCanvasShaderLoad {
+                self.inner.load_gpu_canvas_shader(shader)
+            }
+            fn make_gpu_canvas_shader_artifact(
+                &mut self,
+                shader: &GpuCanvasShaderArtifact,
+            ) -> Result<Arc<dyn RenderGpuCanvasShader>, GpuCanvasError> {
+                self.inner.make_gpu_canvas_shader_artifact(shader)
+            }
+            fn load_gpu_canvas_shader_artifact(
+                &mut self,
+                shader: &GpuCanvasShaderArtifact,
+            ) -> GpuCanvasShaderLoad {
+                self.inner.load_gpu_canvas_shader_artifact(shader)
+            }
+            fn make_gpu_canvas_shader_occurrence(
+                &mut self,
+                prepared: &Arc<dyn RenderGpuCanvasShader>,
+            ) -> Result<Arc<dyn RenderGpuCanvasShader>, GpuCanvasError> {
+                self.inner.make_gpu_canvas_shader_occurrence(prepared)
+            }
+            fn make_gpu_canvas_image_view(
+                &mut self,
+                image: Rc<dyn RenderImage>,
+            ) -> Result<Rc<dyn RenderImage>, GpuCanvasError> {
+                self.inner.make_gpu_canvas_image_view(image)
+            }
+            fn make_gpu_canvas_image(
+                &mut self,
+                vertex_shader: &Arc<dyn RenderGpuCanvasShader>,
+                fragment_shader: &Arc<dyn RenderGpuCanvasShader>,
+                plan: &GpuCanvasPlan,
+            ) -> Result<Box<dyn RenderImage>, GpuCanvasError> {
+                self.inner
+                    .make_gpu_canvas_image(vertex_shader, fragment_shader, plan)
+            }
+            fn make_gpu_canvas_image_with_pipelines(
+                &mut self,
+                pipelines: &[GpuCanvasPipelineShaders],
+                plan: &GpuCanvasPlan,
+            ) -> Result<Box<dyn RenderImage>, GpuCanvasError> {
+                self.inner
+                    .make_gpu_canvas_image_with_pipelines(pipelines, plan)
+            }
+        }
+
+        #[derive(Default)]
+        struct StrictRenderer {
+            clipped: Vec<PathSnapshot>,
+            drawn: Vec<PathSnapshot>,
+            images_drawn: usize,
+        }
+
+        impl Renderer for StrictRenderer {
+            fn save(&mut self) {}
+            fn restore(&mut self) {}
+            fn transform(&mut self, _t: RenderMat2D) {}
+            fn draw_path(&mut self, path: &dyn RenderPath, _paint: &dyn RenderPaint) {
+                if let Some(sp) = path.as_any().downcast_ref::<StrictPath>() {
+                    sp.locked.set(true);
+                    self.drawn.push(sp.data.borrow().clone());
+                }
+            }
+            fn clip_path(&mut self, path: &dyn RenderPath) {
+                if let Some(sp) = path.as_any().downcast_ref::<StrictPath>() {
+                    sp.locked.set(true);
+                    self.clipped.push(sp.data.borrow().clone());
+                }
+            }
+            fn modulate_opacity(&mut self, _o: f32) {}
+            fn draw_image(
+                &mut self,
+                _i: Option<&dyn RenderImage>,
+                _s: ImageSampler,
+                _bm: BlendMode,
+                _o: f32,
+            ) {
+                self.images_drawn += 1;
+            }
+            fn draw_image_mesh(
+                &mut self,
+                _i: Option<&dyn RenderImage>,
+                _s: ImageSampler,
+                _v: Option<&dyn RenderBuffer>,
+                _u: Option<&dyn RenderBuffer>,
+                _idx: Option<&dyn RenderBuffer>,
+                _vc: u32,
+                _ic: u32,
+                _bm: BlendMode,
+                _o: f32,
+            ) {
+            }
+            fn draw_image_mesh_instanced(
+                &mut self,
+                _i: Option<&dyn RenderImage>,
+                _s: ImageSampler,
+                _v: Option<&dyn RenderBuffer>,
+                _u: Option<&dyn RenderBuffer>,
+                _idx: Option<&dyn RenderBuffer>,
+                _vc: u32,
+                _ic: u32,
+                _inst: Option<&nux_render_api::ImageMeshInstancesHandle>,
+            ) {
+            }
+        }
+
+        #[derive(Clone)]
+        struct DummyImage {
+            w: u32,
+            h: u32,
+            size_state: RenderImageSizeState,
+            identity: Rc<()>,
+        }
+
+        impl RenderImage for DummyImage {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size_state
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(self.clone())
+            }
+            fn image_identity(&self) -> usize {
+                Rc::as_ptr(&self.identity) as usize
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+        }
+
+        #[test]
+        fn nested_rounded_overflow_box_and_child_image_keep_distinct_clip_paths() {
+            use crate::media::{PROP_IMAGE_ASSET_ID, TYPE_IMAGE};
+
+            let mut scene = Scene::with_size(402.0, 874.0);
+            scene.register_image_placeholder_sized(7, "plate.png", 1024.0, 1024.0);
+            scene.register_image(
+                7,
+                Rc::new(DummyImage {
+                    w: 1024,
+                    h: 1024,
+                    size_state: RenderImageSizeState::default(),
+                    identity: Rc::new(()),
+                }),
+            );
+
+            // Outer rounded stack (`106x150`, 3px border, overflow=hidden) containing an
+            // oversized absolute child image box (`340x340`, overflow=clip).
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 1) // relative
+                .set_unsigned(ObjectRef::Id(2), css_keys::BOX_SIZING, 1) // border-box
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2) // hidden
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2) // hidden
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 106.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 150.0)
+                .set_number(ObjectRef::Id(2), css_keys::BORDER_TOP, 3.0)
+                .set_number(ObjectRef::Id(2), css_keys::BORDER_TOP + 1, 3.0)
+                .set_number(ObjectRef::Id(2), css_keys::BORDER_TOP + 2, 3.0)
+                .set_number(ObjectRef::Id(2), css_keys::BORDER_TOP + 3, 3.0)
+                .set_number(ObjectRef::Id(2), css_keys::RADIUS_TOP_LEFT_PERCENT, 20.0)
+                .set_number(ObjectRef::Id(2), css_keys::RADIUS_TOP_LEFT_PERCENT + 1, 20.0)
+                .set_number(ObjectRef::Id(2), css_keys::RADIUS_TOP_LEFT_PERCENT + 2, 20.0)
+                .set_number(ObjectRef::Id(2), css_keys::RADIUS_TOP_LEFT_PERCENT + 3, 20.0)
+                // Child image container box (overflow=clip, positioned at left=-49, top=-7)
+                .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+                .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2) // absolute
+                .set_unsigned(ObjectRef::Id(4), css_keys::OVERFLOW_X, 1) // clip
+                .set_unsigned(ObjectRef::Id(4), css_keys::OVERFLOW_Y, 1) // clip
+                .set_unsigned(ObjectRef::Id(4), css_keys::INSET_TOP_KIND, 1)
+                .set_number(ObjectRef::Id(4), css_keys::INSET_TOP_KIND + 1, -7.0)
+                .set_unsigned(ObjectRef::Id(4), css_keys::INSET_TOP_KIND + 9, 1) // left kind
+                .set_number(ObjectRef::Id(4), css_keys::INSET_TOP_KIND + 10, -49.0)
+                .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 340.0)
+                .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 340.0)
+                .create(5, TYPE_IMAGE, Some(ObjectRef::Id(3)), None)
+                .set_unsigned(ObjectRef::Id(5), PROP_IMAGE_ASSET_ID, 7);
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+
+            let mut factory = StrictFactory::new();
+            let mut renderer = StrictRenderer::default();
+            let stats = scene.draw(&mut renderer, &mut factory);
+
+            assert_eq!(stats.draw.images_drawn, 1);
+            assert_eq!(renderer.images_drawn, 1);
+            assert_eq!(renderer.clipped.len(), 2);
+            assert_ne!(
+                renderer.clipped[0].id, renderer.clipped[1].id,
+                "outer rounded stack clip and inner image clip must use distinct RenderPaths"
+            );
+            assert!(
+                renderer.clipped[0].has_curves(),
+                "outer clip must preserve rounded-rect curves"
+            );
+            assert_eq!(
+                renderer.clipped[0].bounds(),
+                Some((3.0, 3.0, 103.0, 147.0)),
+                "outer clip must match padding box inset by 3px border"
+            );
+            assert!(
+                !renderer.clipped[1].has_curves(),
+                "child image clip must remain rectangular"
+            );
+            assert_eq!(renderer.clipped[0].fill_rule, FillRule::NonZero);
+            assert_eq!(renderer.clipped[1].fill_rule, FillRule::NonZero);
+            assert_eq!(renderer.clipped[1].bounds(), Some((0.0, 0.0, 340.0, 340.0)));
+        }
+
+        #[test]
+        fn rounded_button_clip_and_child_svg_shape_keep_distinct_clip_paths() {
+            use crate::shape::{
+                PROP_PATH_IS_CLOSED, PROP_SOLID_COLOR_VALUE, PROP_STROKE_THICKNESS, PROP_VERTEX_X,
+                PROP_VERTEX_Y, TYPE_POINTS_PATH, TYPE_SHAPE, TYPE_SOLID_COLOR,
+                TYPE_STRAIGHT_VERTEX, TYPE_STROKE,
+            };
+
+            let mut scene = Scene::with_size(402.0, 874.0);
+            let mut b = NxcbBuilder::new();
+            // Outer 44x44 circle button (overflow=hidden) containing 22x22 SVG box (overflow=clip)
+            // containing a stroked chevron path (`M15 6 L9 12 L15 18`).
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2) // hidden
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2) // hidden
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 44.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 44.0)
+                .set_number(ObjectRef::Id(2), css_keys::RADIUS_TOP_LEFT_PERCENT, 50.0)
+                .set_number(ObjectRef::Id(2), css_keys::RADIUS_TOP_LEFT_PERCENT + 1, 50.0)
+                .set_number(ObjectRef::Id(2), css_keys::RADIUS_TOP_LEFT_PERCENT + 2, 50.0)
+                .set_number(ObjectRef::Id(2), css_keys::RADIUS_TOP_LEFT_PERCENT + 3, 50.0)
+                .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+                .set_unsigned(ObjectRef::Id(4), css_keys::OVERFLOW_X, 1) // clip
+                .set_unsigned(ObjectRef::Id(4), css_keys::OVERFLOW_Y, 1) // clip
+                .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 22.0)
+                .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 22.0)
+                .create(5, TYPE_SHAPE, Some(ObjectRef::Id(3)), None)
+                .create(6, TYPE_POINTS_PATH, Some(ObjectRef::Id(5)), None)
+                .set_bool(ObjectRef::Id(6), PROP_PATH_IS_CLOSED, false)
+                .create(7, TYPE_STRAIGHT_VERTEX, Some(ObjectRef::Id(6)), None)
+                .set_number(ObjectRef::Id(7), PROP_VERTEX_X, 15.0)
+                .set_number(ObjectRef::Id(7), PROP_VERTEX_Y, 6.0)
+                .create(8, TYPE_STRAIGHT_VERTEX, Some(ObjectRef::Id(6)), None)
+                .set_number(ObjectRef::Id(8), PROP_VERTEX_X, 9.0)
+                .set_number(ObjectRef::Id(8), PROP_VERTEX_Y, 12.0)
+                .create(9, TYPE_STRAIGHT_VERTEX, Some(ObjectRef::Id(6)), None)
+                .set_number(ObjectRef::Id(9), PROP_VERTEX_X, 15.0)
+                .set_number(ObjectRef::Id(9), PROP_VERTEX_Y, 18.0)
+                .create(10, TYPE_STROKE, Some(ObjectRef::Id(5)), None)
+                .set_number(ObjectRef::Id(10), PROP_STROKE_THICKNESS, 2.0)
+                .create(11, TYPE_SOLID_COLOR, Some(ObjectRef::Id(10)), None)
+                .set_color(ObjectRef::Id(11), PROP_SOLID_COLOR_VALUE, 0xFF2A_2019);
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+
+            let mut factory = StrictFactory::new();
+            let mut renderer = StrictRenderer::default();
+            let stats = scene.draw(&mut renderer, &mut factory);
+
+            assert_eq!(stats.draw.shapes_drawn, 1);
+            assert_eq!(renderer.clipped.len(), 2);
+            assert_ne!(
+                renderer.clipped[0].id, renderer.clipped[1].id,
+                "button circle clip and child svg clip must use distinct RenderPaths"
+            );
+            assert!(renderer.clipped[0].has_curves());
+            assert_eq!(renderer.clipped[0].bounds(), Some((0.0, 0.0, 44.0, 44.0)));
+            assert!(!renderer.clipped[1].has_curves());
+            assert_eq!(renderer.clipped[1].bounds(), Some((0.0, 0.0, 22.0, 22.0)));
+            assert_eq!(renderer.drawn.len(), 1);
+            assert_eq!(renderer.drawn[0].bounds(), Some((9.0, 6.0, 15.0, 18.0)));
+        }
+
+        #[test]
+        fn multiple_box_shadow_spreads_in_one_frame_keep_distinct_paths() {
+            use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+                .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+                .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 100.0)
+                .create(5, TYPE_FILL, Some(ObjectRef::Id(3)), None)
+                .create(6, TYPE_SOLID_COLOR, Some(ObjectRef::Id(5)), None)
+                .set_color(ObjectRef::Id(6), PROP_SOLID_COLOR_VALUE, 0x8000_0000)
+                .create(7, css_keys::BOX_SHADOW, Some(ObjectRef::Id(5)), None)
+                .set_number(ObjectRef::Id(7), css_keys::SHADOW_SPREAD, 6.0)
+                .create(11, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(12, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(11)), None)
+                .set_unsigned(ObjectRef::Id(12), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(12), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(12), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(12), css_keys::HEIGHT_KIND + 1, 100.0)
+                .create(13, TYPE_FILL, Some(ObjectRef::Id(11)), None)
+                .create(14, TYPE_SOLID_COLOR, Some(ObjectRef::Id(13)), None)
+                .set_color(ObjectRef::Id(14), PROP_SOLID_COLOR_VALUE, 0x8000_0000)
+                .create(15, css_keys::BOX_SHADOW, Some(ObjectRef::Id(13)), None)
+                .set_number(ObjectRef::Id(15), css_keys::SHADOW_SPREAD, 12.0);
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+
+            let mut factory = StrictFactory::new();
+            let mut renderer = StrictRenderer::default();
+            let stats = scene.draw(&mut renderer, &mut factory);
+
+            assert_eq!(stats.draw.boxes_drawn, 2);
+            assert_eq!(renderer.drawn.len(), 2);
+            assert_ne!(
+                renderer.drawn[0].id, renderer.drawn[1].id,
+                "each shadow-spread draw must own a distinct RenderPath"
+            );
+            assert_eq!(renderer.drawn[0].fill_rule, FillRule::NonZero);
+            assert_eq!(renderer.drawn[1].fill_rule, FillRule::NonZero);
+            let mut drawn_bounds: Vec<_> = renderer.drawn.iter().map(PathSnapshot::bounds).collect();
+            drawn_bounds.sort_by(|a, b| {
+                a.unwrap()
+                    .0
+                    .partial_cmp(&b.unwrap().0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            assert_eq!(
+                drawn_bounds,
+                vec![
+                    Some((-12.0, -12.0, 112.0, 112.0)),
+                    Some((-6.0, -6.0, 106.0, 106.0)),
+                ]
+            );
+        }
+
+        fn build_wgsl_paint_rstb() -> Vec<u8> {
+            use nux_render_api::shader_asset::{
+                NUX_INTERFACE_SECTION, RSTB_MAGIC, RSTB_VERSION, WGSL_BINDING_MAP_TARGET,
+                WGSL_SOURCE_TARGET,
+            };
+            use nux_render_api::{
+                Material3dFlags, ShaderGeometryKind, ShaderHookKind, ShaderInterface,
+                ShaderReadFlags, encode_shader_interface,
+            };
+
+            let iface = ShaderInterface {
+                hook_kind: ShaderHookKind::Paint,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags::default(),
+            };
+            let nxif = encode_shader_interface(&iface).expect("encode Paint NXIF");
+
+            // Whole-module WGSL blob with both `vs_main` (Vertex=0) and `fs_main` (Fragment=1).
+            let src = b"@vertex fn vs_main() {} @fragment fn fs_main() {}";
+            let mut wgsl_blob = Vec::new();
+            wgsl_blob.push(2); // entry_count = 2
+            for (stage, name) in [(0u8, b"vs_main".as_slice()), (1u8, b"fs_main".as_slice())] {
+                wgsl_blob.push(stage);
+                wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_blob.extend_from_slice(name);
+                wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_blob.extend_from_slice(name);
+            }
+            wgsl_blob.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            wgsl_blob.extend_from_slice(src);
+
+            // Canonical empty BindingMap v3 header (12 bytes).
+            let bmap: [u8; 12] = [3, 2, 18, 0, 0, 0, 0, 0, 9, 0, 0, 0];
+
+            let variants: &[(u8, &[u8])] = &[
+                (WGSL_SOURCE_TARGET, &wgsl_blob),
+                (WGSL_BINDING_MAP_TARGET, &bmap),
+            ];
+            let mut out = vec![0u8]; // unsigned envelope
+            out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+            out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+            out.push(variants.len() as u8);
+            out.push(1); // 1 section (NXIF)
+            let mut offset = 0u32;
+            for &(target, blob) in variants {
+                out.push(target);
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                offset += blob.len() as u32;
+            }
+            out.push(NUX_INTERFACE_SECTION);
+            out.extend_from_slice(&(nxif.len() as u16).to_le_bytes());
+            out.extend_from_slice(&nxif);
+            for &(_, blob) in variants {
+                out.extend_from_slice(blob);
+            }
+            out
+        }
+
+        #[test]
+        fn shader_paint_multi_glyph_text_and_decorations_keep_distinct_paths() {
+            use crate::shader::{PROP_SHADER_PAINT_ASSET_ID, TYPE_SHADER_PAINT};
+            use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+            use crate::text::{
+                PROP_TEXT_DECORATION_LINE, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT,
+                PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+                TYPE_TEXT_STYLE_DECORATION,
+            };
+
+            let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+                "../../../fixtures/fonts/roboto-input.ttf"
+            ))
+            .expect("decode roboto");
+
+            let rstb_paint = build_wgsl_paint_rstb();
+            let mut scene = Scene::with_size(400.0, 120.0);
+            scene.set_default_font(font);
+            scene
+                .register_shader_asset(701, "shaders/text_grad.wgsl", rstb_paint)
+                .expect("register paint shader");
+
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_TEXT, Some(ROOT), None)
+                .create(2, TYPE_TEXT_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_number(ObjectRef::Id(2), PROP_TEXT_STYLE_FONT_SIZE, 24.0)
+                .create(3, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+                .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+                .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+                .create(5, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(2)), None)
+                .set_unsigned(ObjectRef::Id(5), PROP_TEXT_DECORATION_LINE, 3) // underline + strike
+                .create(6, TYPE_TEXT_RUN, Some(ObjectRef::Id(1)), None)
+                .set_id(ObjectRef::Id(6), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(2))
+                .set_text(ObjectRef::Id(6), PROP_TEXT_RUN_TEXT, "ABC")
+                .create(7, TYPE_SHADER_PAINT, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(7), PROP_SHADER_PAINT_ASSET_ID, 701);
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+
+            let mut factory = StrictFactory::with_stub_ore();
+            let mut renderer = StrictRenderer::default();
+            let stats = scene.draw(&mut renderer, &mut factory);
+
+            let paint_idx = scene.resolve_ref(ObjectRef::Id(7)).expect("paint node");
+            let paint_sid = crate::id::ShaderId(scene.tree.payload(paint_idx));
+            assert_eq!(
+                scene
+                    .shaders
+                    .shader(paint_sid)
+                    .and_then(|s| s.last_error.as_deref()),
+                None,
+                "ShaderPaint execution should succeed against StubOreContext"
+            );
+            assert_eq!(stats.draw.shaders_drawn, 1);
+            assert_eq!(stats.draw.texts_drawn, 1);
+            assert_eq!(
+                renderer.images_drawn, 3,
+                "expected ShaderPaint to render one textured quad per glyph in \"ABC\""
+            );
+            assert_eq!(
+                renderer.clipped.len(),
+                3,
+                "expected 3 distinct glyph clip paths for \"ABC\""
+            );
+            let clip_ids: std::collections::HashSet<usize> =
+                renderer.clipped.iter().map(|p| p.id).collect();
+            assert_eq!(
+                clip_ids.len(),
+                3,
+                "every glyph clip must use a distinct RenderPath"
+            );
+            for clip in &renderer.clipped {
+                assert_eq!(clip.fill_rule, FillRule::NonZero);
+            }
+            assert!(
+                !renderer.drawn.is_empty(),
+                "expected underline/line-through decoration draw_path under ShaderPaint text"
+            );
+            for deco in &renderer.drawn {
+                assert_eq!(deco.fill_rule, FillRule::NonZero);
+                assert!(
+                    !clip_ids.contains(&deco.id),
+                    "decoration path must not reuse a glyph clip RenderPath"
+                );
+            }
+        }
+
+        #[test]
+        fn focused_text_input_selection_glyphs_underline_and_caret_keep_distinct_paths() {
+            use crate::input::{PROP_TEXT_INPUT_MULTILINE, PROP_TEXT_INPUT_TEXT, TYPE_TEXT_INPUT};
+            use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+            use crate::text::{PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT_STYLE};
+
+            const TYPE_TEXT_INPUT_CURSOR: u16 = 571;
+            const TYPE_TEXT_INPUT_TEXT: u16 = 572;
+            const TYPE_TEXT_INPUT_SELECTION: u16 = 574;
+
+            let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+                "../../../fixtures/fonts/roboto-input.ttf"
+            ))
+            .expect("decode roboto");
+
+            let mut scene = Scene::with_size(300.0, 100.0);
+            scene.set_default_font(font);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 40.0)
+                .create(3, TYPE_TEXT_INPUT, Some(ObjectRef::Id(1)), None)
+                .set_text(ObjectRef::Id(3), PROP_TEXT_INPUT_TEXT, "hi")
+                .set_bool(ObjectRef::Id(3), PROP_TEXT_INPUT_MULTILINE, false)
+                .create(4, TYPE_TEXT_STYLE, Some(ObjectRef::Id(3)), None)
+                .set_number(ObjectRef::Id(4), PROP_TEXT_STYLE_FONT_SIZE, 16.0)
+                .create(5, TYPE_TEXT_INPUT_TEXT, Some(ObjectRef::Id(3)), None)
+                .create(6, TYPE_FILL, Some(ObjectRef::Id(5)), None)
+                .create(7, TYPE_SOLID_COLOR, Some(ObjectRef::Id(6)), None)
+                .set_color(ObjectRef::Id(7), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+                .create(8, TYPE_TEXT_INPUT_CURSOR, Some(ObjectRef::Id(3)), None)
+                .create(9, TYPE_FILL, Some(ObjectRef::Id(8)), None)
+                .create(10, TYPE_SOLID_COLOR, Some(ObjectRef::Id(9)), None)
+                .set_color(ObjectRef::Id(10), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+                .create(11, TYPE_TEXT_INPUT_SELECTION, Some(ObjectRef::Id(3)), None)
+                .create(12, TYPE_FILL, Some(ObjectRef::Id(11)), None)
+                .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+                .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0x6633_99FF);
+            scene.apply_command_buffer(&b.finish()).expect("setup");
+            scene.advance(0.0);
+
+            let ti_ref = ObjectRef::Id(3);
+            assert!(scene.apply_text_edit(&EngineTextEdit {
+                target: ti_ref,
+                kind: EngineTextEditKind::Focus,
+            }));
+
+            let mut factory = StrictFactory::new();
+
+            // Frame A: active range selection + text glyphs + marked composition underline.
+            assert!(scene.apply_text_edit(&EngineTextEdit {
+                target: ti_ref,
+                kind: EngineTextEditKind::Mark {
+                    text: "world".to_owned(),
+                    sel_start: 1,
+                    sel_end: 4,
+                },
+            }));
+            let mut renderer_a = StrictRenderer::default();
+            scene.draw(&mut renderer_a, &mut factory);
+            let ids_a: std::collections::HashSet<usize> =
+                renderer_a.drawn.iter().map(|p| p.id).collect();
+            assert_eq!(
+                renderer_a.drawn.len(),
+                3,
+                "expected selection + glyphs + composition underline in Frame A"
+            );
+            assert_eq!(
+                ids_a.len(),
+                3,
+                "selection, glyphs, and composition underline must use distinct RenderPaths"
+            );
+
+            // Frame B: collapsed caret inside marked range -> glyphs + composition underline + caret.
+            assert!(scene.apply_text_edit(&EngineTextEdit {
+                target: ti_ref,
+                kind: EngineTextEditKind::Mark {
+                    text: "world".to_owned(),
+                    sel_start: 2,
+                    sel_end: 2,
+                },
+            }));
+            let mut renderer_b = StrictRenderer::default();
+            scene.draw(&mut renderer_b, &mut factory);
+            let ids_b: std::collections::HashSet<usize> =
+                renderer_b.drawn.iter().map(|p| p.id).collect();
+            assert_eq!(
+                renderer_b.drawn.len(),
+                3,
+                "expected glyphs + composition underline + caret in Frame B"
+            );
+            assert_eq!(
+                ids_b.len(),
+                3,
+                "glyphs, composition underline, and caret must use distinct RenderPaths"
+            );
+        }
     }
 }

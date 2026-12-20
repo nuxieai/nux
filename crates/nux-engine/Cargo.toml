@@ -25,6 +25,7 @@ nux-luau-ast = { path = "../nux-luau-ast" }
 nux-luau-bytecode = { path = "../nux-luau-bytecode" }
 nux-luau-common = { path = "../nux-luau-common" }
 nux-luau-compiler = { path = "../nux-luau-compiler" }
+nux-ore-metal = { path = "../nux-ore-metal" }
 
 [lints]
 workspace = true
