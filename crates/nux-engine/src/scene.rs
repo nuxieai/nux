@@ -1555,10 +1555,10 @@ impl Scene {
                 &mut self.transforms,
             );
         }
-        let updated = self
+        let _ = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
-        if self.keyboard_inset_height > 0.0 && (layout.taffy_ran || updated > 0) {
+        if self.keyboard_inset_height > 0.0 && layout.taffy_ran {
             self.keyboard_avoidance_dirty = true;
         }
     }
@@ -2973,10 +2973,10 @@ impl Scene {
                 &mut self.transforms,
             );
         }
-        let updated = self
+        let _ = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
-        if self.keyboard_inset_height > 0.0 && (layout.taffy_ran || updated > 0) {
+        if self.keyboard_inset_height > 0.0 && layout.taffy_ran {
             self.keyboard_avoidance_dirty = true;
         }
         if !self.scene3d.is_empty() {
@@ -6579,7 +6579,7 @@ impl Scene {
         if self.keyboard_avoidance_dirty
             || (kb_focus_changed && kb_relevant)
             || (self.keyboard_inset_height > 0.0
-                && (layout.rects_changed > 0 || layout.taffy_ran || transforms_updated > 0))
+                && (layout.rects_changed > 0 || layout.taffy_ran))
         {
             self.keyboard_avoidance_dirty = false;
             if self.update_keyboard_scroll_avoidance() {
@@ -6593,6 +6593,29 @@ impl Scene {
                     .offsets_applied
                     .saturating_add(scroll_kb.offsets_applied);
                 scroll.owes_time |= scroll_kb.owes_time;
+
+                // Keep scroll-follow animations synchronized on the exact same frame when
+                // keyboard avoidance snaps offsets or updates `max_scroll_y()`.
+                let scrolls_ref = &self.scrolls;
+                let tree_ref = &self.tree;
+                self.motions.resample_scroll_follows(
+                    |src_node, axis| {
+                        if !tree_ref.is_idx_alive(src_node)
+                            || tree_ref.flags(src_node).intersects(NodeFlags::ASLEEP)
+                        {
+                            return None;
+                        }
+                        scrolls_ref.sample_follow_source(src_node, axis)
+                    },
+                    &mut self.motion_writes_scratch,
+                );
+                let follow_writes_len = self.motion_writes_scratch.len();
+                for i in 0..follow_writes_len {
+                    let w = self.motion_writes_scratch[i];
+                    if self.apply_motion_write(w) {
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                }
                 transforms_updated = transforms_updated.saturating_add(
                     self.transforms
                         .update_dirty(&mut self.tree, &mut self.walk_scratch),

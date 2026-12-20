@@ -3669,6 +3669,63 @@ impl MotionTable {
     ///
     /// Emits resolved property writes into `out_writes` and any finished exit
     /// elements into `out_completed_exits` without allocating per frame.
+    /// Re-evaluate active scroll-driven `Follow` animations without advancing
+    /// any clocks, state machines, or timed transitions (used after synchronous
+    /// keyboard avoidance updates scroll offsets or ranges at the end of a step).
+    pub fn resample_scroll_follows<F>(
+        &self,
+        mut sample_follow_source: F,
+        out_writes: &mut Vec<PropertyWrite>,
+    ) where
+        F: FnMut(NodeIdx, u8) -> Option<(f32, f32)>,
+    {
+        out_writes.clear();
+        for inst in &self.playing {
+            if !inst.alive || inst.asleep {
+                continue;
+            }
+            let PlayingKind::Follow {
+                def_idx,
+                source: Some(src_node),
+                ..
+            } = inst.kind
+            else {
+                continue;
+            };
+            let Some(anim) = self.animations.get(def_idx) else {
+                continue;
+            };
+            let follow = anim.follow.unwrap_or_default();
+            if follow.axis == FOLLOW_AXIS_PRESENTATION {
+                continue;
+            }
+            let Some((position, travel)) = sample_follow_source(src_node, follow.axis) else {
+                continue;
+            };
+            let sample = if follow.range_unit == 1 {
+                if travel > 0.0 { position / travel } else { 0.0 }
+            } else {
+                position
+            };
+            let range = follow.range_end - follow.range_start;
+            let progress = if range.abs() > 1e-6 {
+                ((sample - follow.range_start) / range).clamp(0.0, 1.0)
+            } else if sample >= follow.range_end {
+                1.0
+            } else {
+                0.0
+            };
+            let eval_time = anim.start_seconds() + progress * anim.duration_seconds();
+            eval_animation_tracks(
+                anim,
+                &self.interpolators,
+                &inst.targets,
+                eval_time,
+                out_writes,
+            );
+        }
+    }
+
     pub fn advance<F>(
         &mut self,
         dt: f32,
