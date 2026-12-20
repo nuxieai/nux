@@ -1057,17 +1057,61 @@ pub(crate) fn decode_resource_json(t: &Tables, ty: TypeId, json: &str) -> Option
 
 /// Why [`decode_reply_json`] rejected a JSON reply payload.
 pub(crate) enum ReplyJsonError {
-    /// Input exceeded byte limits, was not valid UTF-8 JSON, or had trailing bytes.
+    /// Input exceeded byte/value limits, was not valid UTF-8 JSON, or had trailing bytes.
     Malformed,
-    /// Valid JSON that did not match the call's declared answer type or size limits.
+    /// Valid, carryable JSON that did not match the call's declared answer type.
     Mismatch,
+}
+
+/// Checks whether a parsed [`JsonValue`] stays within `primer-plan`'s
+/// `MAX_VALUE_SIZE` and `MAX_VALUE_DEPTH` limits when carried inside `Some`.
+fn json_value_within_limits(root: &JsonValue) -> bool {
+    let mut size: u32 = 1;
+    let mut depth: u32 = 1;
+    let mut pending: Vec<(&JsonValue, u32)> = vec![(root, 1)];
+    while let Some((node, at)) = pending.pop() {
+        depth = depth.max(at);
+        if !(primer_plan::Measure { size, depth }).admitted_inside_some() {
+            return false;
+        }
+        match node {
+            JsonValue::String(s) => {
+                let bytes = u32::try_from(s.len()).unwrap_or(u32::MAX);
+                size = size.saturating_add(bytes);
+                if !(primer_plan::Measure { size, depth }).admitted_inside_some() {
+                    return false;
+                }
+            }
+            JsonValue::Array(items) => {
+                for item in items {
+                    size = size.saturating_add(1);
+                    if !(primer_plan::Measure { size, depth }).admitted_inside_some() {
+                        return false;
+                    }
+                    pending.push((item, at.saturating_add(1)));
+                }
+            }
+            JsonValue::Object(entries) => {
+                for val in entries.values() {
+                    size = size.saturating_add(1);
+                    if !(primer_plan::Measure { size, depth }).admitted_inside_some() {
+                        return false;
+                    }
+                    pending.push((val, at.saturating_add(1)));
+                }
+            }
+            JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+        }
+    }
+    true
 }
 
 /// Decodes a host-supplied UTF-8 JSON reply payload strictly against `answer`
 /// in `t`, returning the positional answer values expected by `Reply::Value`
 /// (the shape's fields in declaration order when `answer` is a shape, or a
 /// single-element vector otherwise). Supports lists, optionals, and nested
-/// shapes while distinguishing malformed JSON from well-formed type mismatches.
+/// shapes while distinguishing malformed/oversized JSON from well-formed type
+/// mismatches.
 pub(crate) fn decode_reply_json(
     t: &Tables,
     answer: TypeId,
@@ -1082,6 +1126,9 @@ pub(crate) fn decode_reply_json(
     if parser.pos != parser.bytes.len() {
         return Err(ReplyJsonError::Malformed);
     }
+    if !json_value_within_limits(&parsed) {
+        return Err(ReplyJsonError::Malformed);
+    }
     let parts = t.answer_parts(answer).ok_or(ReplyJsonError::Mismatch)?;
     let mut remaining_size = MAX_VALUE_SIZE.saturating_sub(1);
     let value = decode_json_value(t, answer, &parsed, 1, &mut remaining_size)
@@ -1089,7 +1136,7 @@ pub(crate) fn decode_reply_json(
     value
         .measure()
         .filter(|m| m.admitted_inside_some())
-        .ok_or(ReplyJsonError::Mismatch)?;
+        .ok_or(ReplyJsonError::Malformed)?;
     if !t.fits(&value, answer) {
         return Err(ReplyJsonError::Mismatch);
     }
