@@ -218,12 +218,12 @@ fn haptic_beats(meter: &Meter, animation: &Animation, block: &KeyframesDecl) -> 
     if track.pulses.is_empty() {
         return Vec::new();
     }
-    if block.timed {
-        meter.charge(block.headings.len().saturating_add(track.pulses.len()));
+    if block.timed && !meter.charge(block.headings.len().saturating_add(track.pulses.len())) {
+        return Vec::new();
     }
     let length = block.length();
     let mut beats: Vec<HapticBeat> = Vec::new();
-    for pulse in meter.each(&track.pulses) {
+    for pulse in meter.each(track.pulses.iter()) {
         let beat = HapticBeat {
             frame: animation.key_with_length(block, length, pulse.at),
             duration_ms: pulse.duration_ms,

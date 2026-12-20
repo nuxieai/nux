@@ -60,6 +60,7 @@
 //! writes a cue (`animationcue.no_cue`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rive_compiler_core::easing::{Easing, parse_easing};
 
@@ -609,7 +610,7 @@ impl<'a> Checker<'a> {
                         return (None, true);
                     }
                     let pulses = match self.haptics.get(idx).and_then(|info| info.checked.as_ref()) {
-                        Some(HapticDecl { body: HapticDeclBody::Pattern { pulses, .. }, .. }) => pulses.clone(),
+                        Some(HapticDecl { body: HapticDeclBody::Pattern { pulses, .. }, .. }) => Arc::clone(pulses),
                         _ => return (None, true),
                     };
                     (
@@ -666,7 +667,7 @@ impl<'a> Checker<'a> {
 
     /// Validate a sequence of haptic pulse lines (used by both top-level
     /// `haptic <name>` multi-pulse patterns and inline `keyframes` `haptic` tracks).
-    fn check_haptic_pulses(&mut self, file: usize, pulses_syn: &'a [syn::Frame], timed: bool, subject: &str) -> Vec<HapticPulseDecl> {
+    fn check_haptic_pulses(&mut self, file: usize, pulses_syn: &'a [syn::Frame], timed: bool, subject: &str) -> Arc<[HapticPulseDecl]> {
         let mut pulses: Vec<HapticPulseDecl> = Vec::new();
         for pulse in self.meter.each(pulses_syn) {
             let at = match (pulse.at, timed) {
@@ -763,7 +764,7 @@ impl<'a> Checker<'a> {
                 intensity_span,
             });
         }
-        pulses
+        Arc::from(pulses)
     }
 
     /// Each line of a block unlike its first: a frame under no heading in

@@ -534,8 +534,9 @@ pub struct MapHapticTrack {
     pub word: Extent,
     /// The referenced top-level `haptic <name>` pattern name, when written as `haptic "<name>"`.
     pub reference: Option<String>,
-    /// Pulses in strictly increasing `time` order.
-    pub pulses: Vec<MapHapticPulse>,
+    /// Pulses in strictly increasing `time` order (shared with `Map::haptics`
+    /// when referencing a top-level `haptic <name>` pattern).
+    pub pulses: std::sync::Arc<[MapHapticPulse]>,
 }
 
 /// A top-level `haptic <name>` declaration in the source map.
@@ -558,7 +559,7 @@ pub enum MapHapticKind {
     },
     Pattern {
         timed: bool,
-        pulses: Vec<MapHapticPulse>,
+        pulses: std::sync::Arc<[MapHapticPulse]>,
     },
 }
 
@@ -1704,7 +1705,14 @@ pub(crate) fn of(
         .collect();
     let shapes = map_shapes(program, &read, shape_types);
     let components = mapped.iter().map(|one| maker.component(one, &fills, &versions)).collect();
-    let keyframes = program.keyframes.iter().map(|block| maker.keyframes(block)).collect();
+    let haptic_patterns: HashMap<&str, std::sync::Arc<[MapHapticPulse]>> = haptics
+        .iter()
+        .filter_map(|h| match &h.kind {
+            MapHapticKind::Pattern { pulses, .. } => Some((h.name.as_str(), std::sync::Arc::clone(pulses))),
+            MapHapticKind::Preset { .. } => None,
+        })
+        .collect();
+    let keyframes = program.keyframes.iter().map(|block| maker.keyframes(block, &haptic_patterns)).collect();
     let previews = program
         .previews
         .iter()
@@ -2621,7 +2629,7 @@ impl<'p, 's, 't> Maker<'p, 's, 't> {
     /// each heading in declaration order), earliest first within its group,
     /// with its head, its curve and its keys where the file writes them, plus
     /// its line metadata (`fps`, `quantize`, `work-start`, `work-end`, `cue`).
-    fn keyframes(&self, block: &KeyframesDecl) -> MapKeyframes {
+    fn keyframes(&self, block: &KeyframesDecl, haptic_patterns: &HashMap<&str, std::sync::Arc<[MapHapticPulse]>>) -> MapKeyframes {
         let file = block.file.0;
         let written = self.sources.get(file).and_then(|source| source.keyframes.get(&block.span).copied());
         let attr_span = |name: &str| {
@@ -2647,24 +2655,17 @@ impl<'p, 's, 't> Maker<'p, 's, 't> {
         });
         let frames = plain.chain(headed).collect();
         let haptic = block.haptic.as_ref().map(|track| {
-            let pulse_file = track.pulses_file.0;
+            let pulses = track
+                .reference
+                .as_ref()
+                .and_then(|r| haptic_patterns.get(r.text.as_str()))
+                .map(std::sync::Arc::clone)
+                .unwrap_or_else(|| map_haptic_pulses(track.pulses_file.0, &track.pulses));
             MapHapticTrack {
                 at: at(file, track.span),
                 word: at(file, track.word),
                 reference: track.reference.as_ref().map(|r| r.text.clone()),
-                pulses: track
-                    .pulses
-                    .iter()
-                    .map(|pulse| MapHapticPulse {
-                        at: at(pulse_file, pulse.span),
-                        head: at(pulse_file, pulse.head),
-                        time: pulse.at,
-                        duration_ms: pulse.duration_ms,
-                        duration_at: at(pulse_file, pulse.duration_span),
-                        intensity: pulse.intensity,
-                        intensity_at: pulse.intensity_span.map(|span| at(pulse_file, span)),
-                    })
-                    .collect(),
+                pulses,
             }
         });
         MapKeyframes { name: block.name.text.clone(), at: at(file, block.span), timed: block.timed, fps, quantize, work_start, work_end, cue, frames, haptic }
@@ -4012,6 +4013,21 @@ impl MapKeyframes {
     }
 }
 
+fn map_haptic_pulses(file: usize, pulses: &[crate::checked::HapticPulseDecl]) -> std::sync::Arc<[MapHapticPulse]> {
+    pulses
+        .iter()
+        .map(|pulse| MapHapticPulse {
+            at: at(file, pulse.span),
+            head: at(file, pulse.head),
+            time: pulse.at,
+            duration_ms: pulse.duration_ms,
+            duration_at: at(file, pulse.duration_span),
+            intensity: pulse.intensity,
+            intensity_at: pulse.intensity_span.map(|span| at(file, span)),
+        })
+        .collect()
+}
+
 fn map_haptic(decl: &HapticDecl) -> MapHaptic {
     let file = decl.file.0;
     let kind = match &decl.body {
@@ -4023,18 +4039,7 @@ fn map_haptic(decl: &HapticDecl) -> MapHaptic {
         },
         HapticDeclBody::Pattern { timed, pulses } => MapHapticKind::Pattern {
             timed: *timed,
-            pulses: pulses
-                .iter()
-                .map(|pulse| MapHapticPulse {
-                    at: at(file, pulse.span),
-                    head: at(file, pulse.head),
-                    time: pulse.at,
-                    duration_ms: pulse.duration_ms,
-                    duration_at: at(file, pulse.duration_span),
-                    intensity: pulse.intensity,
-                    intensity_at: pulse.intensity_span.map(|span| at(file, span)),
-                })
-                .collect(),
+            pulses: map_haptic_pulses(file, pulses),
         },
     };
     MapHaptic {

@@ -143,8 +143,9 @@ pub struct HapticTrackDecl {
     /// File containing `pulses` (same as the `keyframes` file for inline tracks,
     /// or the declaring file of the referenced top-level `haptic` pattern).
     pub pulses_file: FileId,
-    /// Pulses in strictly increasing `at` order.
-    pub pulses: Vec<HapticPulseDecl>,
+    /// Pulses in strictly increasing `at` order (shared immutable storage so
+    /// repeated references to a top-level `haptic` pattern do not clone pulses).
+    pub pulses: Arc<[HapticPulseDecl]>,
 }
 
 /// A checked top-level `haptic <name>` declaration: either a preset alias or a
@@ -174,7 +175,7 @@ pub enum HapticDeclBody {
     /// `haptic coin_burst` followed by validated pulse lines.
     Pattern {
         timed: bool,
-        pulses: Vec<HapticPulseDecl>,
+        pulses: Arc<[HapticPulseDecl]>,
     },
 }
 

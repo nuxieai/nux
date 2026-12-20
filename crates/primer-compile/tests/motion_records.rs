@@ -5555,15 +5555,39 @@ test "brand haptic tokens lower cleanly in actions and tests"
         other => panic!("expected Preset for confirm, got {other:?}"),
     }
     assert_eq!(map.haptics[2].name, "coin_burst");
-    match &map.haptics[2].kind {
+    let map_coin_burst_pulses = match &map.haptics[2].kind {
         primer_compile::map::MapHapticKind::Pattern { timed, pulses } => {
             assert!(*timed);
             assert_eq!(pulses.len(), 2);
             assert_eq!(pulses[0].duration_ms, 20);
             assert_eq!(pulses[1].duration_ms, 35);
+            pulses
         }
         other => panic!("expected Pattern for coin_burst, got {other:?}"),
-    }
+    };
+
+    // Shared immutable Arc storage: Checked keyframes track shares the exact allocation with Checked::haptics.
+    let checked_coin_burst_pulses = checked
+        .haptics
+        .iter()
+        .find_map(|h| match &h.body {
+            primer_compile::checked::HapticDeclBody::Pattern { pulses, .. } if h.name.text == "coin_burst" => Some(pulses),
+            _ => None,
+        })
+        .expect("coin_burst in Checked::haptics");
+    let checked_celebrate_pulses = &checked
+        .keyframes
+        .iter()
+        .find(|k| k.name.text == "celebrate")
+        .expect("celebrate in Checked::keyframes")
+        .haptic
+        .as_ref()
+        .expect("celebrate haptic track in Checked")
+        .pulses;
+    assert!(
+        std::sync::Arc::ptr_eq(checked_coin_burst_pulses, checked_celebrate_pulses),
+        "Checked::keyframes haptic pattern reference must share Arc<[HapticPulseDecl]> without cloning"
+    );
 
     let kf_celebrate = map
         .keyframes
@@ -5573,6 +5597,10 @@ test "brand haptic tokens lower cleanly in actions and tests"
     let kf_haptic = kf_celebrate.haptic.as_ref().expect("celebrate haptic track");
     assert_eq!(kf_haptic.reference.as_deref(), Some("coin_burst"));
     assert_eq!(kf_haptic.pulses.len(), 2);
+    assert!(
+        std::sync::Arc::ptr_eq(map_coin_burst_pulses, &kf_haptic.pulses),
+        "MapKeyframes haptic pattern reference must share Arc<[MapHapticPulse]> with Map::haptics"
+    );
     assert_eq!(
         kf_haptic.pulses[0].at.file, brand_file_idx,
         "inlined pulse extent must reference declaring file brand.pr"
