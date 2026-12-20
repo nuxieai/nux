@@ -148,11 +148,7 @@ pub fn printed(text: &str) -> String {
 
 /// `text` as the JSON form writes every string, quotes included, for a
 /// tool that says what it refuses in the same form.
-pub fn json_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().saturating_add(2));
-    string(&mut out, text);
-    out
-}
+pub use primer_map::json::json_string;
 
 /// `count` and the noun, one or many.
 fn counted(count: usize, one: &str, many: &str) -> String {
@@ -787,19 +783,5 @@ fn span_fields(out: &mut String, at: Span) {
 
 /// `text` as a JSON string.
 fn string(out: &mut String, text: &str) {
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if u32::from(c) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    primer_map::json::push_json_string(out, text);
 }

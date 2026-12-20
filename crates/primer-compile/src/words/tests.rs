@@ -1287,4 +1287,39 @@ fn keyable_properties_cover_keyed_and_apply_per_tag() {
     assert!(!keyable_applies("circle", "d"));
     assert!(keyable_applies("circle", "stroke"));
     assert!(!keyable_properties("text").is_empty());
+
+    // Exhaustive parity check: `primer_map::keyable::keyable_applies` must
+    // match `primer_compile::words`'s own `KEYED`/`SVG_PARTS`/`look_applies`
+    // tables across every drawn view tag, SVG part, and keyed property so
+    // `primer-map` can never drift from `primer-compile`.
+    for &tag in DRAWN_VIEW_TAGS.iter().chain(SVG_PARTS.iter()).chain(&["unknown"]) {
+        for &prop in KEYED.iter().chain(&["unknown"]) {
+            let expected = if !KEYED.contains(&prop) {
+                false
+            } else if SVG_PARTS.contains(&tag) {
+                if prop == PATH_DATA {
+                    tag == "path"
+                } else {
+                    prop == "opacity" || PART_KEYED.contains(&prop)
+                }
+            } else if tag == SVG {
+                if prop == PATH_DATA {
+                    false
+                } else if PART_PAINT_KEYED.contains(&prop) {
+                    true
+                } else {
+                    look_applies(tag, prop)
+                }
+            } else if prop == PATH_DATA || PART_PAINT_KEYED.contains(&prop) {
+                false
+            } else {
+                look_applies(tag, prop)
+            };
+            assert_eq!(
+                keyable_applies(tag, prop),
+                expected,
+                "primer_map::keyable_applies({tag:?}, {prop:?}) drifted from primer-compile"
+            );
+        }
+    }
 }

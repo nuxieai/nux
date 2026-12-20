@@ -32,6 +32,7 @@ members = [
     "crates/rive-compiler-svg",
     "crates/scripted-resource-compiler",
     "crates/primer-plan",
+    "crates/primer-map",
     "crates/nux-bundle-verify",
     "crates/nux-machine",
     "crates/nux-wire",

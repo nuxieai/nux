@@ -1732,6 +1732,7 @@ version = "0.16.0"
 dependencies = [
  "nux-machine",
  "nux-machine-session",
+ "primer-map",
  "primer-plan",
  "rive-compiler-core",
  "rive-compiler-svg",
@@ -1747,6 +1748,13 @@ dependencies = [
  "primer-plan",
  "scripted-resource-compiler",
  "sha2",
+]
+
+[[package]]
+name = "primer-map"
+version = "0.16.0"
+dependencies = [
+ "primer-plan",
 ]
 
 [[package]]

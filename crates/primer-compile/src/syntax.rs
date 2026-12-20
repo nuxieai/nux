@@ -6,36 +6,7 @@
 //! Every node carries its [`Span`]: where it starts and where it ends.
 
 use crate::refusals::{Edit, Kind, Remedy};
-
-/// A place in a file. Lines and columns count from one; a column counts
-/// characters, not bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct Pos {
-    pub line: u32,
-    pub column: u32,
-}
-
-impl Pos {
-    pub const fn new(line: u32, column: u32) -> Self {
-        Self { line, column }
-    }
-}
-
-/// Where a node is written. `start` is its first character and `end` is
-/// the place just past its last one, so a node on one line spans
-/// `end.column - start.column` characters. A node with lines beneath it
-/// ends where the last of them ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Span {
-    pub start: Pos,
-    pub end: Pos,
-}
-
-impl Span {
-    pub const fn new(start: Pos, end: Pos) -> Self {
-        Self { start, end }
-    }
-}
+pub use primer_map::syntax::{Pos, RouteSurface, Span};
 
 /// The text in a file that could not be read, what was expected there,
 /// and what to do: the text to put in place when the reader knows it.
@@ -899,30 +870,6 @@ pub enum Side {
     Server,
     /// Hosted web surface (`event web`).
     Web,
-}
-
-/// Which surface renders a route row of a `routes` table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum RouteSurface {
-    #[default]
-    Default,
-    Web,
-}
-
-impl RouteSurface {
-    pub fn plan(self) -> primer_plan::RouteSurface {
-        match self {
-            RouteSurface::Default => primer_plan::RouteSurface::Default,
-            RouteSurface::Web => primer_plan::RouteSurface::Web,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            RouteSurface::Default => "default",
-            RouteSurface::Web => "web",
-        }
-    }
 }
 
 /// A side and where it is written.
