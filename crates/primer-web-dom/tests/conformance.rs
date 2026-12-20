@@ -299,8 +299,8 @@ component Form
     set_note: action(string)
 
   view
-    column id="form_root" padding-bottom="calc(env(bottom-inset) + 16)" margin-bottom="env(keyboard-inset-height)"
-      input id="otp" type="tel" label="Code" value=code change=set_code autofocus=true autocomplete="one-time-code" return-key="done"
+    column id="form_root" padding-bottom="calc(env(bottom-inset) + 16)"
+      input id="otp" type="tel" label="Code" value=code change=set_code autofocus=true autocomplete="one-time-code" return-key="done" margin-bottom="env(keyboard-inset-height)"
       input id="secret" type="text" label="Note" value=note change=set_note autocomplete="off"
 "#;
 

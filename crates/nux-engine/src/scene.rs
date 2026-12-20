@@ -1159,6 +1159,8 @@ impl Scene {
 
     /// Update the live soft keyboard inset height and an optional explicit focused
     /// target (used by native hosts whose platform islands disable engine focus).
+    /// Avoidance is reconciled inside [`Scene::step`] once layout, scroll extents,
+    /// and world transforms are synchronized, coalescing repeated notifications cleanly.
     pub fn set_keyboard_inset_height_for(
         &mut self,
         height: f32,
@@ -1175,9 +1177,6 @@ impl Scene {
         self.keyboard_focus_override = focused_target;
         if height_changed || focus_changed {
             self.keyboard_avoidance_dirty = true;
-        }
-        let scroll_changed = self.update_keyboard_scroll_avoidance();
-        if height_changed || focus_changed || scroll_changed {
             self.revision = self.revision.saturating_add(1);
             true
         } else {
@@ -1185,10 +1184,31 @@ impl Scene {
         }
     }
 
+    fn is_keyboard_override_available(&self, node: NodeIdx) -> bool {
+        if !self.tree.is_idx_alive(node)
+            || !self.tree.node_is_css_visible(node)
+            || self.semantics.nearest_disabled(&self.tree, node)
+        {
+            return false;
+        }
+        let unavailable = NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0);
+        let mut cursor = node;
+        while cursor.is_some() {
+            if !self.tree.is_idx_alive(cursor) || self.tree.flags(cursor).intersects(unavailable) {
+                return false;
+            }
+            cursor = self.tree.parent(cursor);
+        }
+        true
+    }
+
     fn effective_keyboard_focus_node(&self) -> Option<NodeIdx> {
-        self.input
-            .focused_node()
-            .or_else(|| self.keyboard_focus_override.and_then(|r| self.resolve_ref(r)))
+        if let Some(target) = self.keyboard_focus_override {
+            return self
+                .resolve_ref(target)
+                .filter(|&node| self.is_keyboard_override_available(node));
+        }
+        self.input.focused_node()
     }
 
     fn update_keyboard_scroll_avoidance(&mut self) -> bool {
@@ -3687,7 +3707,7 @@ impl Scene {
         }
         if outcome.focused_node != prev_focus {
             self.pending_focus_changed = true;
-            self.update_keyboard_scroll_avoidance();
+            self.keyboard_avoidance_dirty = true;
             self.revision = self.revision.saturating_add(1);
         }
         self.flush_blur_committed_text_inputs();
@@ -4354,7 +4374,7 @@ impl Scene {
         let next = self.input.set_focus(&self.tree, idx);
         if next != prev {
             self.pending_focus_changed = true;
-            self.update_keyboard_scroll_avoidance();
+            self.keyboard_avoidance_dirty = true;
             self.revision = self.revision.saturating_add(1);
         }
         self.flush_blur_committed_text_inputs();
@@ -4369,7 +4389,7 @@ impl Scene {
             .advance_focus(&self.tree, &self.semantics, reverse);
         if next != prev {
             self.pending_focus_changed = true;
-            self.update_keyboard_scroll_avoidance();
+            self.keyboard_avoidance_dirty = true;
             self.revision = self.revision.saturating_add(1);
         }
         self.flush_blur_committed_text_inputs();
@@ -6552,7 +6572,8 @@ impl Scene {
         let kb_relevant = self.keyboard_inset_height > 0.0 || self.scrolls.has_active_keyboard_inset();
         if self.keyboard_avoidance_dirty
             || (kb_focus_changed && kb_relevant)
-            || (self.keyboard_inset_height > 0.0 && (layout.rects_changed > 0 || layout.taffy_ran))
+            || (self.keyboard_inset_height > 0.0
+                && (layout.rects_changed > 0 || layout.taffy_ran || transforms_updated > 0))
         {
             self.keyboard_avoidance_dirty = false;
             if self.update_keyboard_scroll_avoidance() {
@@ -28589,8 +28610,9 @@ mod tests {
         scene.step(0.5); // settle enter reveal to 128
         assert!((scene.scrolls.scroll(sid).unwrap().offset_y - 128.0).abs() < 1.0);
 
-        // Start animated dismiss: midpoint should be strictly between 0 and 128 (not snapped to 0).
+        // Start animated dismiss: frame 0 starts the return reveal, t=0.1s is strictly mid-flight.
         scene.set_keyboard_inset_height(0.0);
+        scene.step(0.0);
         scene.step(0.1);
         let mid_y = scene.scrolls.scroll(sid).unwrap().offset_y;
         assert!(mid_y > 10.0 && mid_y < 120.0, "expected smooth dismiss animation, got {mid_y}");

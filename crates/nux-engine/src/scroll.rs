@@ -1815,6 +1815,10 @@ impl ScrollEntry {
         self.snap_target_x = None;
         self.snap_target_y = None;
         self.reveal = None;
+        if self.pending_clear_keyboard_inset {
+            self.keyboard_bottom_inset = 0.0;
+            self.pending_clear_keyboard_inset = false;
+        }
         self.edge_left.on_catch();
         self.edge_right.on_catch();
         self.edge_top.on_catch();
@@ -3715,6 +3719,10 @@ impl ScrollTable {
         s.snap_target_x = None;
         s.snap_target_y = None;
         s.reveal = None;
+        if s.pending_clear_keyboard_inset {
+            s.keyboard_bottom_inset = 0.0;
+            s.pending_clear_keyboard_inset = false;
+        }
         s.reset_android_state();
         Some(true)
     }
@@ -3753,6 +3761,10 @@ impl ScrollTable {
                 continue;
             }
             if let Some(anim) = s.reveal.take() {
+                if s.pending_clear_keyboard_inset {
+                    s.keyboard_bottom_inset = 0.0;
+                    s.pending_clear_keyboard_inset = false;
+                }
                 let nx = anim.target_x.clamp(0.0, s.max_scroll_x());
                 let ny = anim.target_y.clamp(0.0, s.max_scroll_y());
                 s.precise_offset_x = f64::from(nx);
@@ -4057,8 +4069,10 @@ impl ScrollTable {
             }
             if s.keyboard_bottom_inset > 0.0 {
                 let restored_max_y = (s.content_height - s.viewport_height).max(0.0);
-                let current_target_y = s.target_offset_y();
-                if current_target_y > restored_max_y + 1e-4 {
+                // Compare actual current `s.offset_y` against `restored_max_y` so closing the
+                // keyboard mid-open stops any unfinished opening reveal instead of scrolling
+                // further down toward `restored_max_y`.
+                if s.offset_y > restored_max_y + 1e-4 {
                     let target_x = s.target_offset_x().clamp(0.0, s.max_scroll_x());
                     s.vel_ms_y = 0.0;
                     s.velocity_y = 0.0;
@@ -4092,8 +4106,12 @@ impl ScrollTable {
                         }
                     }
                     any_changed = true;
-                } else if !s.pending_clear_keyboard_inset {
+                } else {
                     s.keyboard_bottom_inset = 0.0;
+                    s.pending_clear_keyboard_inset = false;
+                    if s.reveal.is_some() {
+                        s.reveal = None;
+                    }
                     any_changed = true;
                 }
             }
