@@ -18,7 +18,7 @@ use nux_render_api::{
 };
 
 use crate::filter::FilterTable;
-use crate::flight::{DepartedRowSnapshot, FlightTable};
+use crate::flight::{DepartedRowSnapshot, FlightTable, PaintLayerKey, SnapIsolation};
 use crate::id::{
     BoxId, FastMap, FilterId, ImageId, Model3dId, NodeId, NodeIdx, PaintId, Scene3dId, ScriptId,
     ShaderId, ShapeId, StackingCtxId, TextId, TextInputId, TextStyleId, VideoId,
@@ -244,8 +244,11 @@ impl LiftedFlightPlan {
         let mut local_rank_cache: FastMap<NodeIdx, FastMap<NodeIdx, usize>> = FastMap::default();
         let mut row_isolation_cache: FastMap<NodeIdx, (bool, bool, bool, bool)> =
             FastMap::default();
-        let mut suffix_min_cache: FastMap<(usize, NodeIdx, bool), Vec<SuffixMinEntry>> =
-            FastMap::default();
+        let mut iso_cache: FastMap<NodeIdx, NodeIsolation> = FastMap::default();
+        let mut suffix_prefix_cache: FastMap<
+            (usize, NodeIdx, bool),
+            (Vec<SuffixMinEntry>, Vec<Option<usize>>),
+        > = FastMap::default();
 
         let mut case_a: Vec<(PendingEntry, NodeIdx)> = Vec::new();
         let mut case_b: Vec<(PendingEntry, NodeIdx)> = Vec::new();
@@ -360,21 +363,34 @@ impl LiftedFlightPlan {
                     *row_isolation_cache.entry(ur).or_insert_with(|| {
                         let ur_is_ctx = ur == NodeIdx::ROOT
                             || tree.flags(ur).contains(NodeFlags::IS_STACKING_CTX);
-                        let ur_iso =
-                            node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, ur);
-                        let collects_z0 = ur_is_ctx
-                            || ur_iso != NodeIsolation::None
-                            || is_positioned_box(tree, layout, ur);
-                        let collects_nonzero = ur_is_ctx || ur_iso != NodeIsolation::None;
-                        let collects_above = ur_is_ctx || ur_iso == NodeIsolation::Full;
+                        let (collects_z0, collects_nonzero, collects_above) = if ur_is_ctx {
+                            (true, true, true)
+                        } else {
+                            let ur_iso = *iso_cache.entry(ur).or_insert_with(|| {
+                                node_isolation_kind(
+                                    tree,
+                                    layout,
+                                    shaders,
+                                    owner_to_clips,
+                                    clips,
+                                    ur,
+                                )
+                            });
+                            (
+                                ur_iso != NodeIsolation::None
+                                    || is_positioned_box(tree, layout, ur),
+                                ur_iso != NodeIsolation::None,
+                                ur_iso == NodeIsolation::Full,
+                            )
+                        };
                         let clips_self = is_clipping_box_flags(tree, ur)
                             || has_active_shape_clip(owner_to_clips, clips, tree, ur);
                         (collects_z0, collects_nonzero, collects_above, clips_self)
                     });
-                let node_escaped_ur = match slot.row_boundary_layer {
+                let node_escaped_ur = match slot.row_boundary_key.layer {
                     3 => !ur_collects_above,
                     0 => !ur_collects_nonzero,
-                    2 if slot.row_boundary_z_index > 0 => !ur_collects_nonzero,
+                    2 if slot.row_boundary_key.z_index > 0 => !ur_collects_nonzero,
                     2 => !ur_collects_z0,
                     _ => false,
                 };
@@ -402,14 +418,61 @@ impl LiftedFlightPlan {
                     )
                 };
                 let slot_parent = tree.is_alive(slot.parent_id).then_some(slot.parent_id.idx);
+                let paint_host = tree
+                    .is_alive(slot.paint_host_id)
+                    .then_some(slot.paint_host_id.idx);
+                let anchor_ref = slot_parent.or(paint_host).unwrap_or(ur);
+
+                let node_clips = |n: NodeIdx| -> bool {
+                    is_clipping_box_flags(tree, n)
+                        || has_active_shape_clip(owner_to_clips, clips, tree, n)
+                };
+                let is_enclosing_host = |node: NodeIdx| -> bool {
+                    node == ur
+                        || paint_host.map_or_else(
+                            || slot_parent.is_some_and(|sp| is_ancestor_or_eq(tree, node, sp)),
+                            |ph| is_ancestor_or_eq(tree, node, ph),
+                        )
+                };
+                let dep_key_at =
+                    |lca: NodeIdx, cache: &mut FastMap<NodeIdx, NodeIsolation>| -> PaintLayerKey {
+                        match paint_host {
+                            Some(ph) if is_ancestor_or_eq(tree, ph, lca) => slot.host_key,
+                            Some(ph) => effective_layer_to_ancestor(
+                                ph,
+                                lca,
+                                tree,
+                                layout,
+                                shaders,
+                                owner_to_clips,
+                                clips,
+                                ctxs,
+                                cache,
+                            ),
+                            None => slot.row_boundary_key,
+                        }
+                    };
+                // A formerly clipping enclosing stacking context whose clip was removed
+                // after `Move` now paints its own background AFTER its negative-z children,
+                // so it must not stay in `min_bg_rank` or hoist negative-z flights after it.
+                let bg_now_paints_after_neg =
+                    |anc: NodeIdx, cache: &mut FastMap<NodeIdx, NodeIsolation>| -> bool {
+                        anc != NodeIdx::ROOT
+                            && is_enclosing_host(anc)
+                            && tree.flags(anc).contains(NodeFlags::IS_STACKING_CTX)
+                            && !node_clips(anc)
+                            && dep_key_at(anc, cache).layer == 0
+                    };
 
                 // Compute the background rank boundary of every enclosing container
-                // (`slot_parent..=ur`) that originally painted BEFORE the moved node so
-                // lowering a successor to `z < 0` after `Move` cannot pull the flight
-                // behind an opaque ancestor background. (When `ur` clips, `ur` itself is
-                // excluded as a candidate below rather than raising `min_bg_rank` past
-                // surviving negative-z children that still paint inside `ur`.)
+                // (`slot_parent..=ur`) that originally painted BEFORE the moved node and
+                // still paints before it now, so lowering a successor after `Move` cannot
+                // pull the flight behind an opaque ancestor background. Also track the
+                // earliest enclosing stacking context that stopped clipping after `Move`
+                // so a negative-z flight anchors before its newly unclipped background
+                // even when no other successor exists.
                 let mut min_bg_rank: Option<usize> = None;
+                let mut earliest_unclipped_bg: Option<(usize, NodeIdx)> = None;
                 let mut bg_cursor = slot_parent.unwrap_or(ur);
                 loop {
                     if slot
@@ -419,8 +482,16 @@ impl LiftedFlightPlan {
                         .is_some_and(|&r| r < slot.departed_rank)
                         && let Some(&anc_cur_rank) = ranks.get(&bg_cursor)
                     {
-                        min_bg_rank =
-                            Some(min_bg_rank.map_or(anc_cur_rank, |m| m.max(anc_cur_rank)));
+                        if bg_now_paints_after_neg(bg_cursor, &mut iso_cache) {
+                            if !has_asleep_or_collapsed_chain(tree, bg_cursor)
+                                && earliest_unclipped_bg.is_none_or(|(best, _)| anc_cur_rank < best)
+                            {
+                                earliest_unclipped_bg = Some((anc_cur_rank, bg_cursor));
+                            }
+                        } else {
+                            min_bg_rank =
+                                Some(min_bg_rank.map_or(anc_cur_rank, |m| m.max(anc_cur_rank)));
+                        }
                     }
                     if bg_cursor == ur || bg_cursor.is_none() {
                         break;
@@ -434,64 +505,274 @@ impl LiftedFlightPlan {
                             .is_some_and(|&r| r < slot.departed_rank)
                             && let Some(&ur_cur_rank) = ranks.get(&ur)
                         {
-                            min_bg_rank =
-                                Some(min_bg_rank.map_or(ur_cur_rank, |m| m.max(ur_cur_rank)));
+                            if bg_now_paints_after_neg(ur, &mut iso_cache) {
+                                if !has_asleep_or_collapsed_chain(tree, ur)
+                                    && earliest_unclipped_bg
+                                        .is_none_or(|(best, _)| ur_cur_rank < best)
+                                {
+                                    earliest_unclipped_bg = Some((ur_cur_rank, ur));
+                                }
+                            } else {
+                                min_bg_rank =
+                                    Some(min_bg_rank.map_or(ur_cur_rank, |m| m.max(ur_cur_rank)));
+                            }
                         }
                         break;
                     }
                 }
 
-                // Precompute earliest surviving successor per snapshot suffix once per
-                // `(snapshot, ur, node_escaped_ur)` so multi-transfer batches stay O(N + K).
-                // When `node_escaped_ur` is true, candidates from the enclosing `ROOT`
-                // scope (e.g. external overlays between z-indices) are eligible, while
-                // vacated elements and their descendants at destination rows are excluded.
+                // Precompute earliest surviving successor per snapshot suffix and maximum
+                // live predecessor rank per snapshot prefix once per `(snapshot, ur, node_escaped_ur)`
+                // so multi-transfer batches stay O(N + K) in the common unmutated path.
                 let scope_root = if node_escaped_ur { NodeIdx::ROOT } else { ur };
                 let suffix_key = (
                     std::rc::Rc::as_ptr(&slot.snapshot) as usize,
                     ur,
                     node_escaped_ur,
                 );
-                let suffix_min = suffix_min_cache.entry(suffix_key).or_insert_with(|| {
-                    let order = &slot.snapshot.order;
-                    let len = order.len();
-                    let mut smin: Vec<SuffixMinEntry> = vec![None; len];
-                    let mut running: SuffixMinEntry = None;
-                    let mut idx = len;
-                    while idx > 0 {
-                        idx = idx.saturating_sub(1);
-                        if let Some(&cand_id) = order.get(idx)
-                            && tree.is_alive(cand_id)
-                        {
-                            let cand = cand_id.idx;
-                            if cand != NodeIdx::ROOT
-                                && !(cand == ur && ur_clips)
-                                && (if scope_root == NodeIdx::ROOT {
-                                    !is_in_vacated_subtree(cand)
-                                } else {
-                                    is_ancestor_or_eq(tree, scope_root, cand)
-                                })
-                                && !has_asleep_or_collapsed_chain(tree, cand)
-                                && let Some(&cur_rank) = ranks.get(&cand)
-                                && running.is_none_or(|(best_rank, _)| cur_rank < best_rank)
+                let (suffix_min, prefix_max) =
+                    suffix_prefix_cache.entry(suffix_key).or_insert_with(|| {
+                        let order = &slot.snapshot.order;
+                        let len = order.len();
+                        let mut smin: Vec<SuffixMinEntry> = vec![None; len];
+                        let mut running: SuffixMinEntry = None;
+                        let mut idx = len;
+                        while idx > 0 {
+                            idx = idx.saturating_sub(1);
+                            if let Some(&cand_id) = order.get(idx)
+                                && tree.is_alive(cand_id)
                             {
-                                running = Some((cur_rank, cand));
+                                let cand = cand_id.idx;
+                                if cand != NodeIdx::ROOT
+                                    && !(cand == ur && ur_clips)
+                                    && (if scope_root == NodeIdx::ROOT {
+                                        !is_in_vacated_subtree(cand)
+                                    } else {
+                                        is_ancestor_or_eq(tree, scope_root, cand)
+                                    })
+                                    && !has_asleep_or_collapsed_chain(tree, cand)
+                                    && let Some(&cur_rank) = ranks.get(&cand)
+                                    && running.is_none_or(|(best_rank, _)| cur_rank < best_rank)
+                                {
+                                    running = Some((cur_rank, cand));
+                                }
+                            }
+                            if let Some(cell) = smin.get_mut(idx) {
+                                *cell = running;
                             }
                         }
-                        if let Some(cell) = smin.get_mut(idx) {
-                            *cell = running;
+                        let mut pmax: Vec<Option<usize>> = vec![None; len.saturating_add(1)];
+                        let mut run_max: Option<usize> = None;
+                        for (p_idx, &pred_id) in order.iter().enumerate() {
+                            if let Some(cell) = pmax.get_mut(p_idx) {
+                                *cell = run_max;
+                            }
+                            if tree.is_alive(pred_id) {
+                                let pred = pred_id.idx;
+                                if pred != NodeIdx::ROOT
+                                    && (if scope_root == NodeIdx::ROOT {
+                                        !is_in_vacated_subtree(pred)
+                                    } else {
+                                        is_ancestor_or_eq(tree, scope_root, pred)
+                                    })
+                                    && !has_asleep_or_collapsed_chain(tree, pred)
+                                    && let Some(&cur_rank) = ranks.get(&pred)
+                                {
+                                    run_max = Some(run_max.map_or(cur_rank, |m| m.max(cur_rank)));
+                                }
+                            }
+                        }
+                        if let Some(cell) = pmax.get_mut(len) {
+                            *cell = run_max;
+                        }
+                        (smin, pmax)
+                    });
+
+                // Lazily computed maximum live rank of any unraised surviving predecessor
+                // (only populated when an equal-layer candidate's live rank falls at or
+                // below `prefix_max[slot.departed_rank]`).
+                let mut max_unraised_pred_rank: Option<Option<usize>> = None;
+                let mut is_valid_successor = |cand: NodeIdx,
+                                              cur_rank: usize,
+                                              cache: &mut FastMap<NodeIdx, NodeIsolation>|
+                 -> bool {
+                    if min_bg_rank.is_some_and(|min_rank| cur_rank <= min_rank) {
+                        return false;
+                    }
+                    let cand_is_slot_anc = cand == ur
+                        || slot_parent.is_some_and(|sp| is_ancestor_or_eq(tree, cand, sp));
+                    if cand_is_slot_anc && node_clips(cand) {
+                        return false;
+                    }
+                    if is_enclosing_host(cand) {
+                        return true;
+                    }
+                    let mut lca = lowest_common_ancestor(tree, anchor_ref, cand, scope_root);
+                    if lca == cand {
+                        // `cand` is an ancestor of `slot_parent` strictly below `paint_host`
+                        // (e.g. a non-isolated wrapper whose child escaped to `paint_host`).
+                        lca = paint_host
+                            .filter(|&ph| is_ancestor_or_eq(tree, scope_root, ph))
+                            .unwrap_or(scope_root);
+                    }
+                    let dep_key = dep_key_at(lca, cache);
+                    let (cand_key, trap_pred_anc) = effective_layer_and_pred_trap(
+                        cand,
+                        lca,
+                        slot.departed_rank,
+                        &slot.snapshot.rank_of,
+                        tree,
+                        layout,
+                        shaders,
+                        owner_to_clips,
+                        clips,
+                        ctxs,
+                        cache,
+                    );
+                    match cand_key.cmp_layer(&dep_key) {
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => {
+                            // If `cand` became trapped inside a predecessor ancestor `trap_anc`
+                            // on the same layer (e.g. a DOM-earlier static box gained `clip`),
+                            // reject `cand` unless `trap_anc` itself was raised to this layer.
+                            if let Some(trap_anc) = trap_pred_anc {
+                                let trap_raised = snapshot_effective_layer_at_shared_scope(
+                                    trap_anc,
+                                    lca,
+                                    scope_root,
+                                    &slot.snapshot,
+                                    tree,
+                                )
+                                .is_some_and(
+                                    |(snap_eff, shared_stop)| {
+                                        effective_layer_to_ancestor(
+                                            trap_anc,
+                                            shared_stop,
+                                            tree,
+                                            layout,
+                                            shaders,
+                                            owner_to_clips,
+                                            clips,
+                                            ctxs,
+                                            cache,
+                                        )
+                                        .cmp_layer(&snap_eff)
+                                        .is_gt()
+                                    },
+                                );
+                                if !trap_raised {
+                                    return false;
+                                }
+                            }
+                            // O(1) fast path: if `cur_rank` exceeds every surviving
+                            // predecessor's live rank, no crossing occurred.
+                            if prefix_max
+                                .get(slot.departed_rank)
+                                .copied()
+                                .flatten()
+                                .is_none_or(|pm| cur_rank > pm)
+                            {
+                                return true;
+                            }
+                            let floor = *max_unraised_pred_rank.get_or_insert_with(|| {
+                                let mut max_rank: Option<usize> = None;
+                                if let Some(preceding) =
+                                    slot.snapshot.order.get(..slot.departed_rank)
+                                {
+                                    for &pred_id in preceding {
+                                        if !tree.is_alive(pred_id) {
+                                            continue;
+                                        }
+                                        let pred = pred_id.idx;
+                                        if pred == NodeIdx::ROOT
+                                            || pred == ur
+                                            || slot_parent
+                                                .is_some_and(|sp| is_ancestor_or_eq(tree, pred, sp))
+                                            || (if scope_root == NodeIdx::ROOT {
+                                                is_in_vacated_subtree(pred)
+                                            } else {
+                                                !is_ancestor_or_eq(tree, scope_root, pred)
+                                            })
+                                            || has_asleep_or_collapsed_chain(tree, pred)
+                                        {
+                                            continue;
+                                        }
+                                        let Some(&p_rank) = ranks.get(&pred) else {
+                                            continue;
+                                        };
+                                        let lca_p = lowest_common_ancestor(
+                                            tree, anchor_ref, pred, scope_root,
+                                        );
+                                        if lca_p == pred {
+                                            continue;
+                                        }
+                                        let dep_p = dep_key_at(lca_p, cache);
+                                        let pred_live_key = effective_layer_to_ancestor(
+                                            pred,
+                                            lca_p,
+                                            tree,
+                                            layout,
+                                            shaders,
+                                            owner_to_clips,
+                                            clips,
+                                            ctxs,
+                                            cache,
+                                        );
+                                        if pred_live_key.cmp_layer(&dep_p).is_gt() {
+                                            continue;
+                                        }
+                                        // Compare effective pre-move vs live layers at the nearest
+                                        // paint scope shared by `pred`'s snapshot and live chains
+                                        // so nested reparents + raises are never masked by an
+                                        // outer stacking context.
+                                        if let Some((snap_eff_key, shared_stop)) =
+                                            snapshot_effective_layer_at_shared_scope(
+                                                pred,
+                                                lca_p,
+                                                scope_root,
+                                                &slot.snapshot,
+                                                tree,
+                                            )
+                                        {
+                                            let cmp_live = if shared_stop == lca_p {
+                                                pred_live_key
+                                            } else {
+                                                effective_layer_to_ancestor(
+                                                    pred,
+                                                    shared_stop,
+                                                    tree,
+                                                    layout,
+                                                    shaders,
+                                                    owner_to_clips,
+                                                    clips,
+                                                    ctxs,
+                                                    cache,
+                                                )
+                                            };
+                                            if cmp_live.cmp_layer(&snap_eff_key).is_gt() {
+                                                continue;
+                                            }
+                                        }
+                                        max_rank = Some(max_rank.map_or(p_rank, |m| m.max(p_rank)));
+                                    }
+                                }
+                                max_rank
+                            });
+                            floor.is_none_or(|min_r| cur_rank > min_r)
                         }
                     }
-                    smin
-                });
+                };
 
                 let next_idx = slot.departed_rank.saturating_add(1);
                 let mut best_cand = suffix_min.get(next_idx).copied().flatten();
-                if let Some((cand_rank, _)) = best_cand
-                    && min_bg_rank.is_some_and(|min_rank| cand_rank <= min_rank)
+                if let Some((cand_rank, cand)) = best_cand
+                    && !is_valid_successor(cand, cand_rank, &mut iso_cache)
                 {
-                    // Rare fallback when a successor's z-index dropped below an enclosing
-                    // background after `Move`: scan only past the invalidated suffix minimum.
+                    // Rare fallback when a successor dropped below the departed paint layer,
+                    // crossed an unraised predecessor on the same layer, or an enclosing
+                    // container started clipping after `Move`: scan past the invalidated
+                    // suffix minimum.
                     best_cand = None;
                     if let Some(following) = slot.snapshot.order.get(next_idx..) {
                         for &cand_id in following {
@@ -513,7 +794,7 @@ impl LiftedFlightPlan {
                             let Some(&cur_rank) = ranks.get(&cand) else {
                                 continue;
                             };
-                            if min_bg_rank.is_some_and(|min_rank| cur_rank <= min_rank) {
+                            if !is_valid_successor(cand, cur_rank, &mut iso_cache) {
                                 continue;
                             }
                             if best_cand.is_none_or(|(best_rank, _)| cur_rank < best_rank) {
@@ -522,49 +803,169 @@ impl LiftedFlightPlan {
                         }
                     }
                 }
+                if let Some((ub_rank, ub_node)) = earliest_unclipped_bg
+                    && best_cand.is_none_or(|(best_rank, _)| ub_rank < best_rank)
+                {
+                    best_cand = Some((ub_rank, ub_node));
+                }
 
                 if let Some((_, mut cand)) = best_cand {
-                    if cand == ur {
-                        // A `z < 0` node in a non-clipping `ur` painted BEFORE `ur`'s own
-                        // background, but AFTER any surviving more-negative predecessor `prev_neg`
-                        // inside `ur` (e.g. `z:-2` before `z:-1`). Anchor after `prev_neg` if one
-                        // exists; otherwise `before_buckets[ur]`.
-                        let ur_cur_rank = ranks.get(&ur).copied().unwrap_or(0);
+                    let cand_is_enclosing_ctx = is_enclosing_host(cand)
+                        && (cand == NodeIdx::ROOT
+                            || tree.flags(cand).contains(NodeFlags::IS_STACKING_CTX));
+                    if cand_is_enclosing_ctx {
+                        // A `z < 0` node inside a non-clipping enclosing stacking context `cand`
+                        // (`ur` itself or a nested stacking context ancestor) painted BEFORE
+                        // `cand`'s own background, but AFTER any surviving more-negative
+                        // child `prev_neg` inside `cand` (including former successors that
+                        // dropped below the departed layer after `Move`). Anchor after
+                        // `prev_neg` if one exists; otherwise `before_buckets[cand]`.
+                        let cand_cur_rank = ranks.get(&cand).copied().unwrap_or(0);
+                        let dep_cand_key = dep_key_at(cand, &mut iso_cache);
                         let mut latest_prev_neg: Option<(usize, NodeIdx)> = None;
-                        if let Some(preceding) = slot.snapshot.order.get(..slot.departed_rank) {
-                            for &pred_id in preceding {
-                                if !tree.is_alive(pred_id) {
-                                    continue;
-                                }
-                                let pred = pred_id.idx;
-                                if pred == ur
-                                    || !is_ancestor_or_eq(tree, ur, pred)
-                                    || has_asleep_or_collapsed_chain(tree, pred)
-                                {
-                                    continue;
-                                }
-                                if let Some(&p_rank) = ranks.get(&pred)
-                                    && p_rank < ur_cur_rank
-                                    && latest_prev_neg.is_none_or(|(best, _)| p_rank > best)
-                                {
-                                    latest_prev_neg = Some((p_rank, pred));
-                                }
+                        for (snap_idx, &node_id) in slot.snapshot.order.iter().enumerate() {
+                            if snap_idx == slot.departed_rank || !tree.is_alive(node_id) {
+                                continue;
+                            }
+                            let pred = node_id.idx;
+                            if pred == cand
+                                || !is_ancestor_or_eq(tree, cand, pred)
+                                || has_asleep_or_collapsed_chain(tree, pred)
+                            {
+                                continue;
+                            }
+                            let Some(&p_rank) = ranks.get(&pred) else {
+                                continue;
+                            };
+                            if p_rank >= cand_cur_rank
+                                || latest_prev_neg.is_some_and(|(best, _)| p_rank <= best)
+                            {
+                                continue;
+                            }
+                            let is_neg_before_flight = if snap_idx < slot.departed_rank {
+                                effective_layer_to_ancestor(
+                                    pred,
+                                    cand,
+                                    tree,
+                                    layout,
+                                    shaders,
+                                    owner_to_clips,
+                                    clips,
+                                    ctxs,
+                                    &mut iso_cache,
+                                )
+                                .cmp_layer(&dep_cand_key)
+                                .is_le()
+                            } else {
+                                !is_valid_successor(pred, p_rank, &mut iso_cache)
+                            };
+                            if is_neg_before_flight {
+                                latest_prev_neg = Some((p_rank, pred));
                             }
                         }
-                        if let Some((_, prev_neg)) = latest_prev_neg {
-                            let host = highest_hoist_ancestor(
-                                tree, transforms, flights, shaders, filters, prev_neg, ur,
-                            )
-                            .unwrap_or(prev_neg);
-                            after_buckets.entry(host).or_default().push(entry);
+                        if let Some((_, mut prev_neg)) = latest_prev_neg {
+                            // Lift `prev_neg` to its top-most negative-z sibling root inside
+                            // `cand` that actually collects `prev_neg`'s paint layer, so
+                            // `after_buckets[prev_neg]` emits outside any clip/opacity/effect
+                            // on that sibling's container without pulling it before an escaped
+                            // positioned descendant.
+                            loop {
+                                let parent = tree.parent(prev_neg);
+                                if parent.is_none()
+                                    || parent == cand
+                                    || parent == scope_root
+                                    || parent == ur
+                                {
+                                    break;
+                                }
+                                if slot_parent.is_some_and(|sp| is_ancestor_or_eq(tree, parent, sp))
+                                {
+                                    break;
+                                }
+                                if node_escapes_parent(
+                                    prev_neg,
+                                    parent,
+                                    tree,
+                                    layout,
+                                    shaders,
+                                    owner_to_clips,
+                                    clips,
+                                    ctxs,
+                                    &mut iso_cache,
+                                ) {
+                                    break;
+                                }
+                                let Some(&parent_rank) = ranks.get(&parent) else {
+                                    break;
+                                };
+                                if parent_rank >= cand_cur_rank {
+                                    break;
+                                }
+                                let parent_before_flight = match slot.snapshot.rank_of.get(&parent)
+                                {
+                                    Some(&r) if r < slot.departed_rank => true,
+                                    Some(&r) if r > slot.departed_rank => {
+                                        !is_valid_successor(parent, parent_rank, &mut iso_cache)
+                                    }
+                                    _ => false,
+                                };
+                                if !parent_before_flight {
+                                    break;
+                                }
+                                prev_neg = parent;
+                            }
+                            let stop_at = if is_ancestor_or_eq(tree, ur, prev_neg) {
+                                ur
+                            } else {
+                                NodeIdx::ROOT
+                            };
+                            if let Some(host) = highest_hoist_ancestor(
+                                tree, transforms, flights, shaders, filters, prev_neg, stop_at,
+                            ) {
+                                if slot
+                                    .snapshot
+                                    .rank_of
+                                    .get(&host)
+                                    .is_some_and(|&r| r < slot.departed_rank)
+                                    && !bg_now_paints_after_neg(host, &mut iso_cache)
+                                {
+                                    after_buckets.entry(host).or_default().push(entry);
+                                } else {
+                                    before_buckets.entry(host).or_default().push(entry);
+                                }
+                            } else {
+                                after_buckets.entry(prev_neg).or_default().push(entry);
+                            }
                         } else {
-                            before_buckets.entry(ur).or_default().push(entry);
+                            let stop_at = if is_ancestor_or_eq(tree, ur, cand) {
+                                ur
+                            } else {
+                                NodeIdx::ROOT
+                            };
+                            if let Some(host) = highest_hoist_ancestor(
+                                tree, transforms, flights, shaders, filters, cand, stop_at,
+                            ) {
+                                if slot
+                                    .snapshot
+                                    .rank_of
+                                    .get(&host)
+                                    .is_some_and(|&r| r < slot.departed_rank)
+                                    && !bg_now_paints_after_neg(host, &mut iso_cache)
+                                {
+                                    after_buckets.entry(host).or_default().push(entry);
+                                } else {
+                                    before_buckets.entry(host).or_default().push(entry);
+                                }
+                            } else {
+                                before_buckets.entry(cand).or_default().push(entry);
+                            }
                         }
                     } else {
                         // If `cand` sits inside a later sibling subtree (e.g. a negative-z
-                        // child of a translucent sibling overlay) whose ancestor also painted
-                        // strictly after the moved node and is not an ancestor of `slot_parent`,
-                        // anchor before that sibling root rather than sandwiching inside it.
+                        // child of a translucent sibling overlay, or a successor collected by
+                        // a predecessor wrapper that was raised above the departed layer) whose
+                        // ancestor is not an ancestor of `slot_parent`, anchor before that
+                        // sibling root rather than sandwiching inside it.
                         loop {
                             let parent = tree.parent(cand);
                             if parent.is_none() || parent == scope_root || parent == ur {
@@ -573,15 +974,26 @@ impl LiftedFlightPlan {
                             if slot_parent.is_some_and(|sp| is_ancestor_or_eq(tree, parent, sp)) {
                                 break;
                             }
-                            if !slot
+                            let Some(&parent_rank) = ranks.get(&parent) else {
+                                break;
+                            };
+                            let parent_after_flight = slot
                                 .snapshot
                                 .rank_of
                                 .get(&parent)
                                 .is_some_and(|&r| r > slot.departed_rank)
-                            {
-                                break;
-                            }
-                            if !ranks.contains_key(&parent) {
+                                || (!node_escapes_parent(
+                                    cand,
+                                    parent,
+                                    tree,
+                                    layout,
+                                    shaders,
+                                    owner_to_clips,
+                                    clips,
+                                    ctxs,
+                                    &mut iso_cache,
+                                ) && is_valid_successor(parent, parent_rank, &mut iso_cache));
+                            if !parent_after_flight {
                                 break;
                             }
                             cand = parent;
@@ -596,10 +1008,18 @@ impl LiftedFlightPlan {
                         );
                         if let Some(host) = hoisted {
                             // When hoisting lands on an ancestor of the departed element
-                            // (e.g. an opaque lifted Case-A card or ShaderEffect parent),
-                            // place the vacated child AFTER `host` so `host`'s own paint
-                            // cannot obscure the child.
-                            if slot_parent.is_some_and(|sp| is_ancestor_or_eq(tree, host, sp)) {
+                            // that painted BEFORE it and still paints before it now (e.g.
+                            // an opaque lifted Case-A card, clipping ancestor, or
+                            // ShaderEffect parent), place the vacated child AFTER `host`
+                            // so `host`'s own paint cannot obscure it.
+                            if slot_parent.is_some_and(|sp| is_ancestor_or_eq(tree, host, sp))
+                                && slot
+                                    .snapshot
+                                    .rank_of
+                                    .get(&host)
+                                    .is_none_or(|&r| r < slot.departed_rank)
+                                && !bg_now_paints_after_neg(host, &mut iso_cache)
+                            {
                                 after_buckets.entry(host).or_default().push(entry);
                             } else {
                                 before_buckets.entry(host).or_default().push(entry);
@@ -609,8 +1029,8 @@ impl LiftedFlightPlan {
                         }
                     }
                 } else if node_escaped_ur
-                    && (slot.row_boundary_layer == 3
-                        || (slot.row_boundary_layer == 2 && slot.row_boundary_z_index > 0))
+                    && (slot.row_boundary_key.layer == 3
+                        || (slot.row_boundary_key.layer == 2 && slot.row_boundary_key.z_index > 0))
                 {
                     end_buckets.entry(NodeIdx::ROOT).or_default().push(entry);
                 } else {
@@ -925,6 +1345,213 @@ fn is_ancestor_or_eq(tree: &TreeTable, ancestor: NodeIdx, node: NodeIdx) -> bool
         cursor = tree.parent(cursor);
     }
     false
+}
+
+fn lowest_common_ancestor(tree: &TreeTable, a: NodeIdx, b: NodeIdx, stop_root: NodeIdx) -> NodeIdx {
+    let mut cursor = a;
+    while cursor.is_some() && cursor != stop_root && cursor != NodeIdx::ROOT {
+        if is_ancestor_or_eq(tree, cursor, b) {
+            return cursor;
+        }
+        cursor = tree.parent(cursor);
+    }
+    stop_root
+}
+
+#[allow(clippy::too_many_arguments)]
+fn node_escapes_parent(
+    node: NodeIdx,
+    parent: NodeIdx,
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    shaders: &ShaderTable,
+    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    clips: &[ClipEntry],
+    ctxs: &[StackingCtx],
+    iso_cache: &mut FastMap<NodeIdx, NodeIsolation>,
+) -> bool {
+    if parent == NodeIdx::ROOT || tree.flags(parent).contains(NodeFlags::IS_STACKING_CTX) {
+        return false;
+    }
+    let parent_ctx = tree.stacking_ctx(parent);
+    let (layer, z_index, _, _) = sibling_paint_key(tree, layout, ctxs, parent_ctx, node, 0);
+    let iso = *iso_cache.entry(parent).or_insert_with(|| {
+        node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, parent)
+    });
+    match iso {
+        NodeIsolation::Full => false,
+        NodeIsolation::ClipAllowsAbove => layer == 3,
+        NodeIsolation::None if is_positioned_box(tree, layout, parent) => {
+            layer == 0 || layer == 3 || (layer == 2 && z_index > 0)
+        }
+        NodeIsolation::None => layer != 1,
+    }
+}
+
+fn snapshot_effective_layer_at_shared_scope(
+    node: NodeIdx,
+    stop_anc: NodeIdx,
+    scope_root: NodeIdx,
+    snapshot: &DepartedRowSnapshot,
+    tree: &TreeTable,
+) -> Option<(PaintLayerKey, NodeIdx)> {
+    let idx = *snapshot.rank_of.get(&node)?;
+    let mut key = *snapshot.paint_keys.get(idx)?;
+    let mut parent = *snapshot.parents.get(idx)?;
+    while parent.is_some()
+        && parent != stop_anc
+        && parent != scope_root
+        && parent != NodeIdx::ROOT
+        && !is_ancestor_or_eq(tree, parent, stop_anc)
+    {
+        let Some(&p_idx) = snapshot.rank_of.get(&parent) else {
+            break;
+        };
+        let p_iso = *snapshot.isolations.get(p_idx)?;
+        let escapes = match p_iso {
+            SnapIsolation::Full => false,
+            SnapIsolation::ClipAllowsAbove => key.layer == 3,
+            SnapIsolation::PositionedAuto => {
+                key.layer == 0 || key.layer == 3 || (key.layer == 2 && key.z_index > 0)
+            }
+            SnapIsolation::None => key.layer != 1,
+        };
+        let grand = *snapshot.parents.get(p_idx)?;
+        if !escapes {
+            key = *snapshot.paint_keys.get(p_idx)?;
+        }
+        parent = grand;
+    }
+    let shared_stop = if parent == stop_anc
+        || parent == scope_root
+        || (parent.is_some() && is_ancestor_or_eq(tree, parent, stop_anc))
+    {
+        parent
+    } else {
+        scope_root
+    };
+    Some((key, shared_stop))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effective_layer_to_ancestor(
+    node: NodeIdx,
+    stop_anc: NodeIdx,
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    shaders: &ShaderTable,
+    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    clips: &[ClipEntry],
+    ctxs: &[StackingCtx],
+    iso_cache: &mut FastMap<NodeIdx, NodeIsolation>,
+) -> PaintLayerKey {
+    effective_layer_walk(
+        node,
+        stop_anc,
+        None,
+        tree,
+        layout,
+        shaders,
+        owner_to_clips,
+        clips,
+        ctxs,
+        iso_cache,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effective_layer_and_pred_trap(
+    node: NodeIdx,
+    stop_anc: NodeIdx,
+    departed_rank: usize,
+    snapshot_rank_of: &std::collections::HashMap<NodeIdx, usize>,
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    shaders: &ShaderTable,
+    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    clips: &[ClipEntry],
+    ctxs: &[StackingCtx],
+    iso_cache: &mut FastMap<NodeIdx, NodeIsolation>,
+) -> (PaintLayerKey, Option<NodeIdx>) {
+    effective_layer_walk(
+        node,
+        stop_anc,
+        Some((departed_rank, snapshot_rank_of)),
+        tree,
+        layout,
+        shaders,
+        owner_to_clips,
+        clips,
+        ctxs,
+        iso_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effective_layer_walk(
+    node: NodeIdx,
+    stop_anc: NodeIdx,
+    pred_trap_check: Option<(usize, &std::collections::HashMap<NodeIdx, usize>)>,
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    shaders: &ShaderTable,
+    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
+    clips: &[ClipEntry],
+    ctxs: &[StackingCtx],
+    iso_cache: &mut FastMap<NodeIdx, NodeIsolation>,
+) -> (PaintLayerKey, Option<NodeIdx>) {
+    let mut parent = tree.parent(node);
+    let parent_ctx = if parent.is_some() {
+        tree.stacking_ctx(parent)
+    } else {
+        StackingCtxId::ROOT
+    };
+    let (mut layer, mut z_index, mut above_rank, _) =
+        sibling_paint_key(tree, layout, ctxs, parent_ctx, node, 0);
+    let mut trapped_in_pred_anc: Option<NodeIdx> = None;
+    while parent.is_some() && parent != stop_anc && parent != NodeIdx::ROOT {
+        // Skip `node_isolation_kind` for stacking contexts (nothing escapes) and
+        // cache it for non-context ancestors so wide lowered containers stay O(N).
+        let escapes_anc = if tree.flags(parent).contains(NodeFlags::IS_STACKING_CTX) {
+            false
+        } else {
+            let anc_iso = *iso_cache.entry(parent).or_insert_with(|| {
+                node_isolation_kind(tree, layout, shaders, owner_to_clips, clips, parent)
+            });
+            match anc_iso {
+                NodeIsolation::Full => false,
+                NodeIsolation::ClipAllowsAbove => layer == 3,
+                NodeIsolation::None if is_positioned_box(tree, layout, parent) => {
+                    layer == 0 || layer == 3 || (layer == 2 && z_index > 0)
+                }
+                NodeIsolation::None => layer != 1,
+            }
+        };
+        let grand = tree.parent(parent);
+        if !escapes_anc {
+            if let Some((dep_rank, rank_of)) = pred_trap_check
+                && rank_of.get(&parent).is_some_and(|&r| r < dep_rank)
+            {
+                trapped_in_pred_anc = Some(parent);
+            }
+            let grand_ctx = if grand.is_some() {
+                tree.stacking_ctx(grand)
+            } else {
+                StackingCtxId::ROOT
+            };
+            let (p_layer, p_z, p_above, _) =
+                sibling_paint_key(tree, layout, ctxs, grand_ctx, parent, 0);
+            layer = p_layer;
+            z_index = p_z;
+            above_rank = p_above;
+        }
+        parent = grand;
+    }
+    (
+        PaintLayerKey::new(layer, z_index, above_rank),
+        trapped_in_pred_anc,
+    )
 }
 
 fn has_asleep_or_collapsed_chain(tree: &TreeTable, node: NodeIdx) -> bool {
@@ -1437,7 +2064,14 @@ fn assign_css_paint_ranks_inner(
         return;
     }
     let root_is_stacking_ctx = root == NodeIdx::ROOT || flags.contains(NodeFlags::IS_STACKING_CTX);
-    if !root_is_stacking_ctx {
+    let root_clips = root != NodeIdx::ROOT
+        && (is_clipping_box_flags(tree, root)
+            || has_active_shape_clip(owner_to_clips, clips, tree, root));
+    // Match `rebuild_dirty`: clipping stacking contexts paint their own BoxPaint
+    // and push their clip BEFORE negative-z children (`split_at = owner_prefix_len`),
+    // while non-clipping stacking contexts paint negative-z children behind them.
+    let root_paints_before_neg = !root_is_stacking_ctx || root_clips;
+    if root_paints_before_neg {
         out.insert(root, *next_rank);
         *next_rank = next_rank.saturating_add(1);
     }
@@ -1607,7 +2241,7 @@ fn assign_css_paint_ranks_inner(
             out,
         );
     }
-    if root_is_stacking_ctx {
+    if !root_paints_before_neg {
         out.insert(root, *next_rank);
         *next_rank = next_rank.saturating_add(1);
     }
@@ -1947,36 +2581,40 @@ impl DrawOrder {
     /// `row_root`'s boundary, walking intermediate ancestors up to (not including)
     /// `row_root` so a node trapped inside an intermediate stacking context inherits
     /// that context's boundary layer instead of falsely looking escaped.
-    pub(crate) fn effective_row_boundary_layer(
+    /// Walk `node`'s ancestor chain up to `row_root` to capture both:
+    /// 1. `Some((paint_host, host_key))` when an intermediate ancestor strictly
+    ///    below `row_root` collects `node`'s CSS paint layer (otherwise `None`).
+    /// 2. `row_boundary_key`: the effective [`PaintLayerKey`] with which `node`
+    ///    reaches `row_root`'s own boundary.
+    pub(crate) fn effective_paint_host_and_row_boundary(
         &self,
         node: NodeIdx,
         row_root: NodeIdx,
         tree: &TreeTable,
         layout: &LayoutTable,
         shaders: &ShaderTable,
-    ) -> (u8, i32) {
+    ) -> (Option<(NodeIdx, PaintLayerKey)>, PaintLayerKey) {
         let mut parent = tree.parent(node);
         let parent_ctx = if parent.is_some() {
             tree.stacking_ctx(parent)
         } else {
             StackingCtxId::ROOT
         };
-        let (mut layer, mut z_index, _, _) =
+        let (mut layer, mut z_index, mut above_rank, _) =
             sibling_paint_key(tree, layout, &self.ctxs, parent_ctx, node, 0);
+        let mut inner_paint_host: Option<(NodeIdx, PaintLayerKey)> = None;
         while parent.is_some() && parent != row_root && parent != NodeIdx::ROOT {
-            let anc_is_ctx = tree.flags(parent).contains(NodeFlags::IS_STACKING_CTX);
-            let anc_iso = node_isolation_kind(
-                tree,
-                layout,
-                shaders,
-                &self.owner_to_clips,
-                &self.clips,
-                parent,
-            );
-            let escapes_anc = if anc_is_ctx {
+            let escapes_anc = if tree.flags(parent).contains(NodeFlags::IS_STACKING_CTX) {
                 false
             } else {
-                match anc_iso {
+                match node_isolation_kind(
+                    tree,
+                    layout,
+                    shaders,
+                    &self.owner_to_clips,
+                    &self.clips,
+                    parent,
+                ) {
                     NodeIsolation::Full => false,
                     NodeIsolation::ClipAllowsAbove => layer == 3,
                     NodeIsolation::None if is_positioned_box(tree, layout, parent) => {
@@ -1987,19 +2625,27 @@ impl DrawOrder {
             };
             let grand = tree.parent(parent);
             if !escapes_anc {
+                if inner_paint_host.is_none() {
+                    inner_paint_host =
+                        Some((parent, PaintLayerKey::new(layer, z_index, above_rank)));
+                }
                 let grand_ctx = if grand.is_some() {
                     tree.stacking_ctx(grand)
                 } else {
                     StackingCtxId::ROOT
                 };
-                let (p_layer, p_z, _, _) =
+                let (p_layer, p_z, p_above, _) =
                     sibling_paint_key(tree, layout, &self.ctxs, grand_ctx, parent, 0);
                 layer = p_layer;
                 z_index = p_z;
+                above_rank = p_above;
             }
             parent = grand;
         }
-        (layer, z_index)
+        (
+            inner_paint_host,
+            PaintLayerKey::new(layer, z_index, above_rank),
+        )
     }
 
     /// Compute `(collects_z0, collects_nonzero, collects_above)` for `row_root`
@@ -2065,16 +2711,53 @@ impl DrawOrder {
             }
         }
         let mut order = Vec::with_capacity(slots.len());
+        let mut paint_keys = Vec::with_capacity(slots.len());
+        let mut parents = Vec::with_capacity(slots.len());
+        let mut isolations = Vec::with_capacity(slots.len());
         let mut rank_of = std::collections::HashMap::with_capacity(slots.len());
         for id in slots.into_iter().flatten() {
             let idx = order.len();
             rank_of.insert(id.idx, idx);
+            let parent = tree.parent(id.idx);
+            let parent_ctx = if parent.is_some() {
+                tree.stacking_ctx(parent)
+            } else {
+                StackingCtxId::ROOT
+            };
+            let (l, z, a, _) = sibling_paint_key(tree, layout, &self.ctxs, parent_ctx, id.idx, 0);
+            paint_keys.push(PaintLayerKey::new(l, z, a));
+            parents.push(parent);
+            let snap_iso = if id.idx == NodeIdx::ROOT
+                || tree.flags(id.idx).contains(NodeFlags::IS_STACKING_CTX)
+            {
+                SnapIsolation::Full
+            } else {
+                match node_isolation_kind(
+                    tree,
+                    layout,
+                    shaders,
+                    &self.owner_to_clips,
+                    &self.clips,
+                    id.idx,
+                ) {
+                    NodeIsolation::Full => SnapIsolation::Full,
+                    NodeIsolation::ClipAllowsAbove => SnapIsolation::ClipAllowsAbove,
+                    NodeIsolation::None if is_positioned_box(tree, layout, id.idx) => {
+                        SnapIsolation::PositionedAuto
+                    }
+                    NodeIsolation::None => SnapIsolation::None,
+                }
+            };
+            isolations.push(snap_iso);
             order.push(id);
         }
         DepartedRowSnapshot {
             scope_root_id,
             snapshot_gen,
             order,
+            paint_keys,
+            parents,
+            isolations,
             rank_of,
         }
     }
