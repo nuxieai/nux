@@ -2548,7 +2548,12 @@ component Root
     match media
       case some(m)
         if m.status == "selected"
-          nav = replace(nav, path("done"))
+          match first(m.items)
+            case some(item)
+              if item.uri == "file:///tmp/photo.jpg" and item.width == 1200
+                nav = replace(nav, path("done"))
+            case none
+              // ignored
       case none
         // ignored
 
@@ -2624,9 +2629,114 @@ component Done
         NUX_MACHINE_OK
     );
 
-    let mut presented = 0usize;
-    assert_eq!(unsafe { nux_machine_presented_count(session, &mut presented) }, NUX_MACHINE_OK);
-    assert_eq!(presented, 1);
+    let mut has_route = false;
+    let mut route = NuxMachineStr { ptr: ptr::null(), len: 0 };
+    let mut instance = 0u64;
+    assert_eq!(
+        unsafe { nux_machine_top_route(session, &mut has_route, &mut route, &mut instance) },
+        NUX_MACHINE_OK
+    );
+    assert!(has_route);
+    let route_name =
+        String::from_utf8(unsafe { core::slice::from_raw_parts(route.ptr, route.len) }.to_vec()).unwrap();
+    assert_eq!(route_name, "done");
+
+    free(session);
+}
+
+#[test]
+fn c_abi_reply_json_rejects_malformed_json_on_stated_source_read_without_consuming_call() {
+    let source = r#"
+use customer from "nuxie/person"
+
+shape Who
+  name: string
+
+routes nav
+  home "/"
+
+event client go()
+
+component Root
+  resource who: Who = customer()
+
+  on go
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home  presentation="cover"
+
+component Home
+  view
+    column
+      text "ok"
+"#;
+    let built_plan = built(source, "c_abi_reply_json_stated");
+    let opened = open(&built_plan.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    let session = opened.session;
+
+    assert_eq!(unsafe { nux_machine_online(session, true, NINE) }, NUX_MACHINE_OK);
+    assert_eq!(unsafe { nux_machine_clear(session, true, NINE) }, NUX_MACHINE_OK);
+    assert_eq!(unsafe { nux_machine_presence(session, true, NINE) }, NUX_MACHINE_OK);
+    assert_eq!(start(session, "go", NINE), NUX_MACHINE_OK);
+
+    let mut count = 0usize;
+    assert_eq!(unsafe { nux_machine_effect_count(session, &mut count) }, NUX_MACHINE_OK);
+    let mut read_call = None;
+    for i in 0..count {
+        let mut kind = 0u32;
+        assert_eq!(unsafe { nux_machine_effect_kind(session, i, &mut kind) }, NUX_MACHINE_OK);
+        if kind != NUX_MACHINE_ROW_CALL {
+            continue;
+        }
+        let mut id = NuxMachineCallId { record: 0, generation: 0, counter: 0 };
+        let mut name = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        let mut awaited = false;
+        let mut place = 0u32;
+        assert_eq!(
+            unsafe { nux_machine_effect_call(session, i, &mut id, &mut name, &mut awaited, &mut place) },
+            NUX_MACHINE_OK
+        );
+        let name_str = String::from_utf8(unsafe { core::slice::from_raw_parts(name.ptr, name.len) }.to_vec()).unwrap();
+        if name_str == "customer" {
+            read_call = Some(id);
+            break;
+        }
+    }
+    let call_id = read_call.expect("expected customer source call");
+
+    // Malformed JSON must return REPLY_DOES_NOT_FIT and leave the call pending for retry.
+    let malformed = "{";
+    assert_eq!(
+        unsafe {
+            nux_machine_reply_json(
+                session,
+                call_id,
+                NuxMachineStr { ptr: malformed.as_ptr(), len: malformed.len() },
+                NINE + 100,
+            )
+        },
+        NUX_MACHINE_REPLY_DOES_NOT_FIT
+    );
+
+    // Retrying with valid JSON must succeed on the same call_id.
+    let valid = r#"{"name":"Ada"}"#;
+    assert_eq!(
+        unsafe {
+            nux_machine_reply_json(
+                session,
+                call_id,
+                NuxMachineStr { ptr: valid.as_ptr(), len: valid.len() },
+                NINE + 200,
+            )
+        },
+        NUX_MACHINE_OK
+    );
 
     free(session);
 }
