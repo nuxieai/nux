@@ -265,6 +265,7 @@ impl<'a> Checker<'a> {
     /// test `expect [not] haptic "<name>"`: returns the built-in preset name
     /// and any declared default intensity from a top-level preset alias.
     pub(super) fn resolve_haptic_preset(&mut self, file: usize, span: Span, lit: &str) -> Option<(String, Option<f64>)> {
+        self.meter.charge(lit.len());
         if words::HAPTIC_PRESETS.contains(&lit) {
             return Some((lit.to_string(), None));
         }
@@ -564,7 +565,7 @@ impl<'a> Checker<'a> {
                 return (None, false);
             };
             enum PatternLookup {
-                Pattern { decl_file: FileId, pattern_timed: bool, pulses: Vec<HapticPulseDecl>, name_span: Span },
+                Pattern { decl_file: FileId, pattern_timed: bool, pulse_count: usize, name_span: Span },
                 Preset { decl_file: usize, name_span: Span },
                 Broken,
             }
@@ -577,7 +578,7 @@ impl<'a> Checker<'a> {
                     }) => PatternLookup::Pattern {
                         decl_file: *decl_file,
                         pattern_timed: *pattern_timed,
-                        pulses: pulses.clone(),
+                        pulse_count: pulses.len(),
                         name_span: info.syntax.name.span,
                     },
                     Some(HapticDecl { body: HapticDeclBody::Preset { .. }, .. }) => PatternLookup::Preset {
@@ -589,7 +590,7 @@ impl<'a> Checker<'a> {
                 None => PatternLookup::Broken,
             };
             return match lookup {
-                PatternLookup::Pattern { decl_file, pattern_timed, pulses, name_span } => {
+                PatternLookup::Pattern { decl_file, pattern_timed, pulse_count, name_span } => {
                     if pattern_timed != timed {
                         let (block_kind, pattern_kind) = if timed { ("times", "percents") } else { ("percents", "times") };
                         let message = format!(
@@ -604,7 +605,13 @@ impl<'a> Checker<'a> {
                         self.raise(Raised { also, ..Raised::new(file, target.span, ids::KEYFRAMES_MIXED, message, ids::KEYFRAMES_MIXED.remedy()) });
                         return (None, false);
                     }
-                    self.meter.charge(pulses.len());
+                    if !self.meter.charge(pulse_count) {
+                        return (None, true);
+                    }
+                    let pulses = match self.haptics.get(idx).and_then(|info| info.checked.as_ref()) {
+                        Some(HapticDecl { body: HapticDeclBody::Pattern { pulses, .. }, .. }) => pulses.clone(),
+                        _ => return (None, true),
+                    };
                     (
                         Some(HapticTrackDecl {
                             span: first.span,

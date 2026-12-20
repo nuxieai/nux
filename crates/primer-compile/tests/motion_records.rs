@@ -5767,3 +5767,323 @@ component App
     );
     assert_refused("timed pattern in percent keyframes", &[("brand.pr", &b), ("main.pr", &m)], "keyframes.mixed");
 }
+
+#[test]
+fn top_level_haptic_conditional_and_match_alias_resolution() {
+    let brand_src = r#"
+haptic confirm = "success" intensity=0.8
+haptic tap = "light" intensity=0.4
+haptic plain = "selection"
+
+haptic coin_burst
+  0ms duration=20ms intensity=0.5
+"#;
+    let main_src = r#"
+event client go(flag: boolean, picked: option<string>)
+
+component App
+  on go
+    run_all
+
+  action run_all(flag: boolean, picked: option<string>)
+    haptic flag ? "confirm" : "error"
+    haptic flag ? "confirm" : "tap"
+    haptic flag ? "confirm" : "error" intensity=0.25
+    haptic flag ? "plain" : "warning"
+    haptic (match picked { case none => "confirm", case some(v) => v == "x" ? "tap" : "error" })
+"#;
+    let files = [("brand.pr", brand_src), ("main.pr", main_src)];
+    let checked = primer_compile::check(&files, "main")
+        .unwrap_or_else(|refused| panic!("check failed:\n{}", refused.text(&files)));
+    let app = checked.components.iter().find(|c| c.name.text == "App").expect("App component");
+    let action = app.actions.iter().find(|a| a.name.text == "run_all").expect("run_all action");
+    assert_eq!(action.steps.len(), 5);
+
+    // Step 0: `flag ? "confirm" : "error"` -> rewrites `"confirm"` to `"success"` and synthesizes `flag ? 0.8 : 1.0`.
+    match &action.steps[0] {
+        primer_compile::checked::Step::Haptic { preset, intensity, .. } => {
+            match &preset.kind {
+                primer_compile::checked::ExprKind::If { then, otherwise, .. } => {
+                    assert_eq!(then.kind, primer_compile::checked::ExprKind::Text("success".to_owned()));
+                    assert_eq!(otherwise.kind, primer_compile::checked::ExprKind::Text("error".to_owned()));
+                }
+                other => panic!("expected If preset, got {other:?}"),
+            }
+            match &intensity.as_ref().expect("synthesized conditional intensity").kind {
+                primer_compile::checked::ExprKind::If { then, otherwise, .. } => {
+                    assert_eq!(then.kind, primer_compile::checked::ExprKind::Number(0.8));
+                    assert_eq!(otherwise.kind, primer_compile::checked::ExprKind::Number(1.0));
+                }
+                other => panic!("expected If intensity, got {other:?}"),
+            }
+        }
+        other => panic!("expected Step::Haptic at 0, got {other:?}"),
+    }
+
+    // Step 1: `flag ? "confirm" : "tap"` -> `"success"` / `"light"` with `0.8` / `0.4`.
+    match &action.steps[1] {
+        primer_compile::checked::Step::Haptic { preset, intensity, .. } => {
+            match &preset.kind {
+                primer_compile::checked::ExprKind::If { then, otherwise, .. } => {
+                    assert_eq!(then.kind, primer_compile::checked::ExprKind::Text("success".to_owned()));
+                    assert_eq!(otherwise.kind, primer_compile::checked::ExprKind::Text("light".to_owned()));
+                }
+                other => panic!("expected If preset, got {other:?}"),
+            }
+            match &intensity.as_ref().expect("synthesized dual-alias intensity").kind {
+                primer_compile::checked::ExprKind::If { then, otherwise, .. } => {
+                    assert_eq!(then.kind, primer_compile::checked::ExprKind::Number(0.8));
+                    assert_eq!(otherwise.kind, primer_compile::checked::ExprKind::Number(0.4));
+                }
+                other => panic!("expected If intensity, got {other:?}"),
+            }
+        }
+        other => panic!("expected Step::Haptic at 1, got {other:?}"),
+    }
+
+    // Step 2: explicit `intensity=0.25` overrides alias defaults while still rewriting `"confirm"` -> `"success"`.
+    match &action.steps[2] {
+        primer_compile::checked::Step::Haptic { preset, intensity, .. } => {
+            match &preset.kind {
+                primer_compile::checked::ExprKind::If { then, otherwise, .. } => {
+                    assert_eq!(then.kind, primer_compile::checked::ExprKind::Text("success".to_owned()));
+                    assert_eq!(otherwise.kind, primer_compile::checked::ExprKind::Text("error".to_owned()));
+                }
+                other => panic!("expected If preset, got {other:?}"),
+            }
+            assert_eq!(
+                intensity.as_ref().map(|e| &e.kind),
+                Some(&primer_compile::checked::ExprKind::Number(0.25))
+            );
+        }
+        other => panic!("expected Step::Haptic at 2, got {other:?}"),
+    }
+
+    // Step 3: alias without declared intensity leaves `intensity == None`.
+    match &action.steps[3] {
+        primer_compile::checked::Step::Haptic { preset, intensity, .. } => {
+            match &preset.kind {
+                primer_compile::checked::ExprKind::If { then, otherwise, .. } => {
+                    assert_eq!(then.kind, primer_compile::checked::ExprKind::Text("selection".to_owned()));
+                    assert_eq!(otherwise.kind, primer_compile::checked::ExprKind::Text("warning".to_owned()));
+                }
+                other => panic!("expected If preset, got {other:?}"),
+            }
+            assert!(intensity.is_none(), "no branch alias carries default intensity");
+        }
+        other => panic!("expected Step::Haptic at 3, got {other:?}"),
+    }
+
+    // Step 4: nested `match` + `if` synthesizes matching `Match` intensity tree.
+    match &action.steps[4] {
+        primer_compile::checked::Step::Haptic { intensity, .. } => {
+            assert!(
+                matches!(
+                    intensity.as_ref().map(|e| &e.kind),
+                    Some(primer_compile::checked::ExprKind::Match { cases, .. }) if cases.len() == 2
+                ),
+                "expected Match intensity for match preset: {intensity:?}"
+            );
+        }
+        other => panic!("expected Step::Haptic at 4, got {other:?}"),
+    }
+
+    // Emit plan and confirm raw alias names never leak into plan string table.
+    let emitted = primer_compile::emit_for_host(&checked, &files, &HEADER)
+        .unwrap_or_else(|refused| panic!("emit failed:\n{}", refused.text(&files)));
+    let strings: Vec<&str> = emitted.plan.tables().strings.iter().map(String::as_str).collect();
+    assert!(strings.contains(&"success"));
+    assert!(strings.contains(&"light"));
+    assert!(strings.contains(&"selection"));
+    assert!(!strings.contains(&"confirm"), "alias `confirm` leaked into emitted plan: {strings:?}");
+    assert!(!strings.contains(&"tap"), "alias `tap` leaked into emitted plan: {strings:?}");
+    assert!(!strings.contains(&"plain"), "alias `plain` leaked into emitted plan: {strings:?}");
+
+    // Refusals: multi-pulse pattern, unknown literal, or invalid enum in conditional branches.
+    let assert_refused = |label: &str, body: &str| {
+        let src = format!(
+            "event client go(flag: boolean, picked: option<string>, k: enum<\"light\", \"bogus\">)\ncomponent App\n  on go\n    act\n  action act(flag: boolean, picked: option<string>, k: enum<\"light\", \"bogus\">)\n    {body}\n"
+        );
+        let f = [("brand.pr", brand_src), ("main.pr", src.as_str())];
+        let err = primer_compile::check(&f, "main")
+            .expect_err(&format!("{label}: expected haptic.preset refusal"));
+        assert!(
+            err.refusals.iter().any(|r| r.id == "haptic.preset"),
+            "{label}: expected haptic.preset, got:\n{}",
+            err.text(&f)
+        );
+    };
+    assert_refused("pattern in if branch", "haptic flag ? \"coin_burst\" : \"error\"");
+    assert_refused("unknown literal in if branch", "haptic flag ? \"confirm\" : \"thunder\"");
+    assert_refused(
+        "pattern in match branch",
+        "haptic (match picked { case none => \"coin_burst\", case some(v) => v == \"x\" ? \"error\" : \"light\" })",
+    );
+    assert_refused("invalid enum in if branch", "haptic flag ? k : \"confirm\"");
+}
+
+#[test]
+fn action_only_experience_exposes_haptics_and_files_in_editor_maps() {
+    let brand_src = r#"
+haptic confirm = "success" intensity=0.8
+"#;
+    let main_src = r#"
+event client ping()
+
+component App
+  on ping
+    go
+  action go
+    haptic "confirm"
+"#;
+    let files = [("brand.pr", brand_src), ("main.pr", main_src)];
+    let checked = primer_compile::check(&files, "main")
+        .unwrap_or_else(|refused| panic!("check failed:\n{}", refused.text(&files)));
+
+    let host = primer_compile::emit_for_host(&checked, &files, &HEADER)
+        .unwrap_or_else(|refused| panic!("emit_for_host failed:\n{}", refused.text(&files)));
+    let (editor_map, _) = primer_compile::emit_editor_map_and_lowering(&checked, &files, &HEADER)
+        .unwrap_or_else(|refused| panic!("emit_editor_map_and_lowering failed:\n{}", refused.text(&files)));
+
+    for (label, map) in [("emit_for_host", &host.map), ("emit_editor_map_and_lowering", &editor_map)] {
+        assert!(map.components.is_empty(), "{label}: expected action-only experience with empty components");
+        assert_eq!(map.haptics.len(), 1, "{label}: expected 1 haptic in Map::haptics");
+        assert_eq!(map.haptics[0].name, "confirm");
+        let file_idx = map.haptics[0].at.file as usize;
+        assert_eq!(
+            map.files.get(file_idx).map(|f| f.path.as_str()),
+            Some("brand.pr"),
+            "{label}: haptic.at.file ({file_idx}) must resolve to brand.pr in Map::files: {:?}",
+            map.files
+        );
+    }
+}
+
+#[test]
+fn haptic_pattern_unit_mismatch_and_repeated_reference_metering() {
+    // 1. Unit mismatch must fail BEFORE cloning or charging pattern pulse count,
+    //    so mismatching against a large pattern does not multiply work by `blocks * pulses`.
+    let build_mismatch = |pulse_count: usize, block_count: usize| {
+        let mut brand = String::from("haptic big\n");
+        for i in 0..pulse_count {
+            let at = i * 20;
+            brand.push_str(&format!("  {at}ms duration=5ms intensity=0.5\n"));
+        }
+        let mut main = String::new();
+        for b in 0..block_count {
+            main.push_str(&format!("keyframes pct_{b}\n  0% opacity=0\n  100% opacity=1\n  haptic \"big\"\n\n"));
+        }
+        main.push_str("event client ping()\ncomponent App\n  on ping\n    go\n  action go\n    haptic \"light\"\n");
+        (brand, main)
+    };
+
+    let (brand_small, main_small) = build_mismatch(2, 25);
+    let (res_small, work_small) = primer_compile::check_with_work(
+        &[("brand.pr", &brand_small), ("main.pr", &main_small)],
+        "main",
+    );
+    let err_small = res_small.expect_err("small mismatch must fail");
+    assert!(err_small.refusals.iter().any(|r| r.id == "keyframes.mixed"));
+
+    let (brand_large, main_large) = build_mismatch(400, 25);
+    let (res_large, work_large) = primer_compile::check_with_work(
+        &[("brand.pr", &brand_large), ("main.pr", &main_large)],
+        "main",
+    );
+    let err_large = res_large.expect_err("large mismatch must fail");
+    assert!(err_large.refusals.iter().any(|r| r.id == "keyframes.mixed"));
+    assert!(!work_large.exhausted(), "unit mismatch must not exhaust work budget: {work_large:?}");
+
+    // Checking the 400-pulse declaration itself takes O(400) work, NOT O(25 * 400).
+    let per_extra_pulse = (work_large.spent.saturating_sub(work_small.spent)) as f64 / 398.0;
+    assert!(
+        per_extra_pulse < 20.0,
+        "unit mismatch appears to scale with blocks * pulses (delta={}, small={}, large={})",
+        work_large.spent.saturating_sub(work_small.spent),
+        work_small.spent,
+        work_large.spent
+    );
+
+    // 2. Repeated matching references charge `pulses.len()` per reference BEFORE cloning,
+    //    so a quadratic `blocks * pulses` bomb stops cleanly with `limit.work` inside budget.
+    let mut bomb_brand = String::from("haptic giant\n");
+    for i in 0..6_000 {
+        let at = i * 20;
+        bomb_brand.push_str(&format!("  {at}ms duration=5ms\n"));
+    }
+    let mut bomb_main = String::new();
+    for b in 0..6_000 {
+        bomb_main.push_str(&format!("keyframes k{b}\n  0ms opacity=0\n  haptic \"giant\"\n"));
+    }
+    bomb_main.push_str("event client ping()\ncomponent App\n  on ping\n    go\n  action go\n    haptic \"light\"\n");
+    let (res_bomb, work_bomb) = primer_compile::check_with_work(
+        &[("brand.pr", &bomb_brand), ("main.pr", &bomb_main)],
+        "main",
+    );
+    let Err(err_bomb) = res_bomb else {
+        panic!("quadratic pattern-copy bomb must hit limit.work, got Ok (work={work_bomb:?})");
+    };
+    assert!(work_bomb.exhausted(), "expected exhausted work budget: {work_bomb:?}");
+    assert!(
+        err_bomb.refusals.iter().any(|r| r.id == "limit.work"),
+        "expected limit.work refusal, got: {:?}",
+        err_bomb.refusals.iter().map(|r| r.id).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn haptic_named_failure_does_not_shadow_builtin_failure_shape_in_map() {
+    let main_src = r#"
+haptic Failure = "error" intensity=0.9
+
+routes nav
+  home "/home"
+
+event client started()
+
+component App
+  state err: option<Failure> = none
+  on started
+    open
+  action open
+    haptic "Failure"
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home(err=err)
+
+component Home
+  props
+    err: option<Failure>
+  view
+    column
+      if err != none
+        text "err"
+"#;
+    let files = [("main.pr", main_src)];
+    let checked = primer_compile::check(&files, "main")
+        .unwrap_or_else(|refused| panic!("check failed:\n{}", refused.text(&files)));
+    let host = primer_compile::emit_for_host(&checked, &files, &HEADER)
+        .unwrap_or_else(|refused| panic!("emit_for_host failed:\n{}", refused.text(&files)));
+    let map = &host.map;
+
+    let main_file = map
+        .files
+        .iter()
+        .position(|f| !f.shipped && f.path == "main.pr")
+        .expect("main.pr in Map::files") as u32;
+    let builtin_failure = map
+        .shapes
+        .iter()
+        .find(|s| s.name == "Failure" && map.files[s.file as usize].shipped)
+        .expect("built-in Failure shape in Map::shapes");
+    assert!(
+        builtin_failure.in_files.contains(&main_file),
+        "haptic `Failure` must NOT shadow built-in shape `Failure` in main.pr: in_files={:?}, main_file={main_file}",
+        builtin_failure.in_files
+    );
+    assert!(
+        map.haptics.iter().any(|h| h.name == "Failure"),
+        "haptic `Failure` must still appear in Map::haptics"
+    );
+}

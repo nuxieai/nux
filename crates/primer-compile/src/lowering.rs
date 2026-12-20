@@ -1411,21 +1411,6 @@ impl Lowering {
             }
         }
 
-        // Top-level `haptic` tokens are visible across the folder.
-        let mut seen_haptics: BTreeSet<String> = BTreeSet::new();
-        for parsed in self.parsed_sources() {
-            for decl in &parsed.file.declarations {
-                if let Declaration::Haptic(haptic) = decl
-                    && seen_haptics.insert(haptic.name.text.clone())
-                    && let Some((start, end)) = byte_range(&parsed.source, haptic.span)
-                    && let Some(slice) = parsed.source.get(start..end)
-                {
-                    out.push_str(slice);
-                    out.push_str("\n\n");
-                }
-            }
-        }
-
         // Styles visible in `file_path` (local styles + imported styles, with
         // transitive `from` base styles resolved first).
         let styles = self.collect_visible_styles(file_path);
@@ -1893,7 +1878,21 @@ fn is_literal_element_tree(element: &syn::Element) -> bool {
         return false;
     }
     for attr in &element.attributes {
-        let is_class = attr.name.text == words::CLASS;
+        let name = attr.name.text.as_str();
+        // Animations reference program-global `keyframes` (and any `haptic`
+        // pulse patterns, `fn`s, or scroll/drag timelines they depend on), so
+        // lower animated insertions in full component/folder scope instead of
+        // the isolated single-file probe.
+        if matches!(
+            name,
+            words::ANIMATION
+                | words::ENTER_ANIMATION
+                | words::EXIT_ANIMATION
+                | words::ANIMATION_TIMELINE
+        ) {
+            return false;
+        }
+        let is_class = name == words::CLASS;
         let ok = if is_class {
             matches!(attr.value.kind, syn::ExprKind::Name(_))
         } else {
@@ -3264,5 +3263,62 @@ component Page
             .expect("insert plan succeeds past aligned comment");
         assert_eq!(plan.rows, rows);
         assert_eq!(plan.inserted_elements.len(), 2);
+    }
+
+    #[test]
+    fn new_element_resolves_pattern_backed_haptic_animation_and_matches_plan() {
+        let brand_src = "\
+haptic coin_burst
+  0ms duration=20ms intensity=0.4
+  80ms duration=35ms intensity=0.9
+
+keyframes celebrate
+  0ms opacity=0
+  300ms opacity=1
+  haptic \"coin_burst\"
+";
+        let main_src = "\
+routes nav
+  home \"/home\"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        Page()
+
+component Page
+  view
+    column id=\"body\"
+      text \"Existing\"
+";
+        let files = [("brand.pr", brand_src), ("main.pr", main_src)];
+        let host = compile_folder(&files);
+        let lowering = Lowering::of(&host);
+        let body = find_element_by_id(&host, "Page", "body");
+
+        for snippet in [
+            "text \"Hi\" animation=\"celebrate\"",
+            "text \"Enter\" -primer-enter-animation=\"celebrate\"",
+            "box\n  text \"Nested\" animation=\"celebrate\"",
+        ] {
+            let inserted = lowering
+                .new_element(body.component, Some(body.element), snippet)
+                .unwrap_or_else(|r| panic!("new_element failed for `{snippet}`: {r:?}"));
+            let plan = lowering
+                .new_element_plan(body.component, Some(body.element), snippet)
+                .unwrap_or_else(|r| panic!("new_element_plan failed for `{snippet}`: {r:?}"));
+            assert_eq!(plan.rows, inserted, "new_element vs new_element_plan mismatch for `{snippet}`");
+
+            // Also verify against a full recompile oracle.
+            let indented = snippet.lines().map(|l| format!("      {l}")).collect::<Vec<_>>().join("\n");
+            let full_main = format!("{main_src}{indented}\n");
+            let full_host = compile_folder(&[("brand.pr", brand_src), ("main.pr", full_main.as_str())]);
+            for (offset, actual_row) in inserted.iter().enumerate() {
+                let key = ElementKey { component: body.component, element: 2 + offset as u32 };
+                let expected = ElementObjectRow::from_plan(&full_host.plan, key).expect("oracle row");
+                assert_eq!(*actual_row, expected, "oracle mismatch at offset {offset} for `{snippet}`");
+            }
+        }
     }
 }
