@@ -5,12 +5,11 @@ use std::borrow::Cow;
 
 use primer_plan::Tables;
 
-use super::system_ui_shared::{CollectedText, collect_visible_branches, contains_whole_word};
+use super::system_ui_shared::{Summary, TextPiece, TextSite, contains_whole_word, run_detector};
 use super::{Example, Kind, Warned};
 use crate::check::meter::Meter;
 use crate::checked::Checked;
 use crate::refusals::{File, Mark};
-use crate::syntax::Span;
 
 const WARNED: &str = concat!(
     "\
@@ -104,9 +103,8 @@ pub(crate) const KIND: Kind = Kind {
     quiet: &[File { path: "main.pr", text: QUIET }],
 };
 
-const IOS_DIRECT_PHRASES: &[&str] = &[
+const IOS_WOULD_LIKE_PHRASES: &[&str] = &[
     "would like to send you notifications",
-    "ask app not to track",
     "would like to access your camera",
     "would like to access the camera",
     "would like to access your microphone",
@@ -147,75 +145,108 @@ const PERMISSION_CONTEXT_WORDS: &[&str] = &[
     "speech",
 ];
 
-pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Warned> {
-    let mut warned = Vec::new();
-    for component in meter.each(&program.components) {
-        if program.files.get(component.file.0).is_some_and(|file| file.shipped) {
-            continue;
-        }
-        let branches = collect_visible_branches(program, component, meter);
-        for branch in meter.each(&branches) {
-            if let Some(hit) = detect_fake_permission_alert(branch, meter) {
-                warned.push(Warned {
-                    file: component.file.0,
-                    at: hit,
-                    kind: KIND,
-                    message: "this view looks like a hand-drawn OS permission alert".to_string(),
-                    fix: Cow::Borrowed(KIND.fix),
-                    write: None,
-                    also: Vec::new(),
-                });
-                break;
-            }
-        }
-    }
-    warned
+#[derive(Clone, Default, PartialEq, Eq)]
+struct PermissionSummary {
+    would_like_site: Option<TextSite>,
+    dont_allow_site: Option<TextSite>,
+    has_allow_button: bool,
+    context_site: Option<TextSite>,
 }
 
-fn detect_fake_permission_alert(texts: &[CollectedText], meter: &Meter) -> Option<Span> {
-    let mut dont_allow_span: Option<Span> = None;
-    let mut has_allow_button = false;
-    let mut context_span: Option<Span> = None;
+impl Summary for PermissionSummary {
+    type Hit = TextSite;
 
-    for item in meter.each(texts) {
-        let trimmed = item.lower.trim();
-        for phrase in IOS_DIRECT_PHRASES {
-            // unmetered: fixed compile-time phrase table
-            if trimmed.contains(phrase) {
-                return Some(item.span);
-            }
+    fn feed(&mut self, piece: &TextPiece, _meter: &Meter) -> Option<Self::Hit> {
+        let trimmed = piece.lower.trim();
+        if trimmed == "ask app not to track" {
+            return Some(piece.site);
         }
-        if contains_whole_word(trimmed, "allow") {
+        // Android system dialog titles always start with "Allow <AppName> to ...?"
+        if trimmed.starts_with("allow ") {
             for suffix in ANDROID_ALLOW_SUFFIXES {
                 // unmetered: fixed compile-time phrase table
                 if trimmed.contains(suffix) {
-                    return Some(item.span);
+                    return Some(piece.site);
                 }
             }
         }
+        // iOS system dialog titles contain `"<App>" Would Like to ...` (either quoted
+        // app name standalone, or corroborated by Allow / Don't Allow controls).
+        for phrase in IOS_WOULD_LIKE_PHRASES {
+            // unmetered: fixed compile-time phrase table
+            if let Some(pos) = trimmed.find(phrase) {
+                let prefix = trimmed.get(..pos).unwrap_or("").trim();
+                let is_quoted_ios_title = prefix.starts_with('"') && prefix.ends_with('"') && prefix.len() >= 2;
+                if is_quoted_ios_title {
+                    return Some(piece.site);
+                }
+                if self.would_like_site.is_none() {
+                    self.would_like_site = Some(piece.site);
+                }
+                break;
+            }
+        }
         if trimmed == "don't allow" || trimmed == "dont allow" {
-            if dont_allow_span.is_none() {
-                dont_allow_span = Some(item.span);
+            if self.dont_allow_site.is_none() {
+                self.dont_allow_site = Some(piece.site);
             }
         } else if trimmed == "allow"
             || trimmed == "allow while using app"
             || trimmed == "while using the app"
         {
-            has_allow_button = true;
+            self.has_allow_button = true;
         }
-        if context_span.is_none() {
+        if self.context_site.is_none() {
             for kw in PERMISSION_CONTEXT_WORDS {
                 // unmetered: fixed compile-time word table
                 if contains_whole_word(trimmed, kw) {
-                    context_span = Some(item.span);
+                    self.context_site = Some(piece.site);
                     break;
                 }
             }
         }
+        None
     }
 
-    if let (Some(dont_span), true, Some(ctx_span)) = (dont_allow_span, has_allow_button, context_span) {
-        return Some(if ctx_span.start <= dont_span.start { ctx_span } else { dont_span });
+    fn combine(&self, other: &Self, _meter: &Meter) -> Self {
+        Self {
+            would_like_site: self.would_like_site.or(other.would_like_site),
+            dont_allow_site: self.dont_allow_site.or(other.dont_allow_site),
+            has_allow_button: self.has_allow_button || other.has_allow_button,
+            context_site: self.context_site.or(other.context_site),
+        }
     }
-    None
+
+    fn finish(&self) -> Option<Self::Hit> {
+        if let Some(site) = self.would_like_site
+            && (self.dont_allow_site.is_some() || self.has_allow_button)
+        {
+            return Some(site);
+        }
+        if let (Some(dont_site), true, Some(ctx_site)) =
+            (self.dont_allow_site, self.has_allow_button, self.context_site)
+        {
+            return Some(if ctx_site.file == dont_site.file && ctx_site.span.start <= dont_site.span.start {
+                ctx_site
+            } else {
+                dont_site
+            });
+        }
+        None
+    }
+}
+
+pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Warned> {
+    run_detector::<PermissionSummary>(program, meter)
+        .into_iter()
+        .map(|site| Warned {
+            file: site.file,
+            at: site.span,
+            kind: KIND,
+            message: "this view looks like a hand-drawn OS permission alert".to_string(),
+            fix: Cow::Borrowed(KIND.fix),
+            write: None,
+            also: Vec::new(),
+        })
+        .collect()
 }
