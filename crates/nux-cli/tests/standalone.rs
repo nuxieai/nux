@@ -670,4 +670,96 @@ component Home
     assert_eq!(missing[0]["key"].as_str(), Some("hero"));
     assert_eq!(missing[0]["file"].as_str(), Some("main.pr"));
     assert_eq!(missing[0]["kind"].as_str(), Some("picture"));
+
+    // 4. Video step resolved in `.nuxie/media/` that renders `clip.poster` without
+    //    a poster picture must fail `nux check --strict-media` as a missing video poster.
+    let video_dir = TempDir::new("strict-media-missing-poster");
+    let video_src = r#"use video from "nuxie/media"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource clip = video(model="veo-3.1-fast", prompt="gentle waves at dusk")
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home clip=clip.address poster=clip.poster
+
+component Home
+  props
+    clip: string
+    poster: string
+
+  view
+    column
+      video clip poster=poster width=320 height=180
+"#;
+    video_dir.write("nux.toml", "[experience]\nplatform = \"nuxie\"\n");
+    video_dir.write("main.pr", video_src);
+
+    // Derive the exact compiler recipe hash for `clip`.
+    let compiled = primer_folder::compile(&primer_folder::Folder {
+        root: "main",
+        header: primer_compile::Header { app: "app", experience: "test", version: 1 },
+        files: &[("main.pr", video_src)],
+        assets: &[],
+        drawings: &[],
+    });
+    let recipe = match compiled {
+        primer_folder::Compiled::Built(built) => built.media_steps[0].recipe.clone(),
+        primer_folder::Compiled::Refused(refused) => panic!("video fixture refused: {}", refused.json()),
+    };
+
+    // Build a minimal valid MP4 container (ftyp + moov/trak/tkhd+mdia/hdlr=vide).
+    let mp4_box = |kind: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend(u32::try_from(8 + body.len()).unwrap().to_be_bytes());
+        out.extend(kind);
+        out.extend(body);
+        out
+    };
+    let mut tkhd_body = vec![0u8; 84];
+    tkhd_body[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd_body[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd_body[72..76].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    tkhd_body[76..80].copy_from_slice(&(320u32 << 16).to_be_bytes());
+    tkhd_body[80..84].copy_from_slice(&(180u32 << 16).to_be_bytes());
+    let mut hdlr_body = vec![0u8; 12];
+    hdlr_body[8..12].copy_from_slice(b"vide");
+    let mut trak_body = mp4_box(b"tkhd", &tkhd_body);
+    trak_body.extend(mp4_box(b"mdia", &mp4_box(b"hdlr", &hdlr_body)));
+    let mut mp4_bytes = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
+    mp4_bytes.extend(mp4_box(b"moov", &mp4_box(b"trak", &trak_body)));
+
+    let video_hash = nux_bundle_verify::sha256_hex(&mp4_bytes);
+    let media_asset_rel = format!(".nuxie/media/{video_hash}.mp4");
+    let media_asset_full = video_dir.path.join(&media_asset_rel);
+    fs::create_dir_all(media_asset_full.parent().unwrap()).unwrap();
+    fs::write(&media_asset_full, &mp4_bytes).unwrap();
+    video_dir.write(
+        "media.lock",
+        &format!(
+            "{{\"schema\":\"nuxie.media-lock.v1\",\"entries\":{{{}: {{\"chosen\":\"sha256:{video_hash}\",\"contentType\":\"video/mp4\"}}}}}}\n",
+            serde_json::to_string(&recipe).unwrap()
+        ),
+    );
+
+    let video_s = video_dir.path.to_str().unwrap();
+    let (code, out_poster_json) = call(&["check", video_s, "--strict-media", "--json"]);
+    assert_eq!(code, REFUSED, "--strict-media must fail when drawn video poster is missing:\n{out_poster_json}");
+    let parsed_poster: serde_json::Value = serde_json::from_str(&out_poster_json).unwrap();
+    let missing_poster = parsed_poster["missing_media"].as_array().expect("missing_media array");
+    assert_eq!(missing_poster.len(), 1, "{out_poster_json}");
+    assert_eq!(missing_poster[0]["key"].as_str(), Some("clip"));
+    assert_eq!(missing_poster[0]["file"].as_str(), Some("main.pr"));
+    assert_eq!(missing_poster[0]["kind"].as_str(), Some("video poster"));
 }
