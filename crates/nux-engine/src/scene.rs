@@ -6617,7 +6617,7 @@ impl Scene {
                 self.motions.resample_scroll_follows(
                     |src_node, axis| {
                         if !tree_ref.is_idx_alive(src_node)
-                            || tree_ref.flags(src_node).intersects(NodeFlags::ASLEEP)
+                            || tree_ref.any_in_ancestry_has_flag(src_node, NodeFlags::ASLEEP)
                         {
                             return None;
                         }
@@ -29155,6 +29155,185 @@ mod tests {
             rep_disp.haptic_commands.is_empty(),
             "ancestor display:none at 25% must suppress child 50% pulse on 0%->100% jump: {:?}",
             rep_disp.haptic_commands
+        );
+
+        // 5. Exact integer frame 502 at 1000fps (where `(502.0_f32 / 1000.0) * 1000.0 == 501.99997`):
+        //    visibility: hidden AND haptic pulse both at frame 502 must suppress the pulse cleanly.
+        let mut s_502 = Scene::with_size(390.0, 800.0);
+        let mut b502 = NxcbBuilder::new();
+        b502.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::VISIBILITY, 0)
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 1000)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 1000)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_PROPERTY_KEY, u32::from(css_keys::VISIBILITY))
+            .create(13, TYPE_KEYFRAME_ID, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_INTERP_TYPE, 0)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_ID_VALUE, 0)
+            .create(14, TYPE_KEYFRAME_ID, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 502)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_INTERP_TYPE, 0)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_ID_VALUE, 1)
+            .create(15, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_KEYED_OBJECT_ID, 1)
+            .create(16, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(15)), None)
+            .set_unsigned(ObjectRef::Id(16), PROP_KEYED_PROPERTY_KEY, 0)
+            .create(17, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(16)), None)
+            .set_unsigned(ObjectRef::Id(17), PROP_KEYFRAME_FRAME, 502)
+            .set_unsigned(ObjectRef::Id(17), PROP_KEYFRAME_HAPTIC_DURATION_MS, 25)
+            .set_number(ObjectRef::Id(17), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.85)
+            .create(18, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(18), PROP_FOLLOW_AXIS, u32::from(FOLLOW_AXIS_PRESENTATION))
+            .set_unsigned(ObjectRef::Id(18), PROP_FOLLOW_RANGE_UNIT, 0)
+            .set_number(ObjectRef::Id(18), PROP_FOLLOW_RANGE_START, 0.0)
+            .set_number(ObjectRef::Id(18), PROP_FOLLOW_RANGE_END, 1.0)
+            .play_follow(
+                100,
+                Some(ObjectRef::Id(1)),
+                ObjectRef::Id(10),
+                &[Some(ObjectRef::Id(2)), Some(ObjectRef::Id(1))],
+            );
+        s_502.apply_command_buffer(&b502.finish()).expect("setup frame-502 follow");
+        let _ = s_502.step(0.0);
+        let mut b502_jump = NxcbBuilder::new();
+        b502_jump.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 1.0);
+        s_502.apply_command_buffer(&b502_jump.finish()).expect("jump frame 502");
+        let rep_502 = s_502.step(0.016);
+        assert!(
+            rep_502.haptic_commands.is_empty(),
+            "1000fps frame-502 visibility:hidden must suppress co-located frame-502 haptic pulse: {:?}",
+            rep_502.haptic_commands
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn haptic_follow_asleep_ancestor_skipped_during_keyboard_avoidance_resample() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_FOLLOW_AXIS,
+            PROP_FOLLOW_RANGE_END, PROP_FOLLOW_RANGE_START, PROP_FOLLOW_RANGE_UNIT,
+            PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE,
+            PROP_KEYFRAME_FRAME, PROP_KEYFRAME_HAPTIC_DURATION_MS, PROP_KEYFRAME_HAPTIC_INTENSITY,
+            PROP_KEYFRAME_INTERP_TYPE, TYPE_ANIMATION_FOLLOW, TYPE_KEYED_OBJECT,
+            TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE, TYPE_KEYFRAME_HAPTIC, TYPE_LINEAR_ANIMATION,
+        };
+
+        let mut scene = Scene::with_size(390.0, 800.0);
+        scene.set_reduce_motion(true);
+
+        // Two scroll views:
+        // 1. An awake focused scroll view (id 10) that triggers keyboard avoidance when keyboard rises.
+        // 2. A second scroll view (id 31) inside an ASLEEP parent wrapper (id 30) with a scroll Follow
+        //    keying opacity on box 40 (from 1.0 -> 0.2) + haptic pulse at 500ms.
+        let mut b = NxcbBuilder::new();
+        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 800.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_Y, 3)
+            .create(12, crate::scroll::TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(12), crate::scroll::PROP_DRAG_DIRECTION, 1)
+            .create(13, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(14, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(13)), None)
+            .set_unsigned(ObjectRef::Id(14), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(14), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(14), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(14), css_keys::HEIGHT_KIND + 1, 560.0)
+            .set_number(ObjectRef::Id(14), css_keys::FLEX_SHRINK, 0.0)
+            .create(15, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), Some(ObjectRef::Id(13)))
+            .create(16, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(15)), None)
+            .set_unsigned(ObjectRef::Id(16), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(16), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(16), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(16), css_keys::HEIGHT_KIND + 1, 48.0)
+            .set_number(ObjectRef::Id(16), css_keys::FLEX_SHRINK, 0.0)
+            .create(17, 569, Some(ObjectRef::Id(15)), None)
+            // Parent wrapper 30 -> child scroll container 31 (already scrolled to y=100)
+            .create(30, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(31, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
+            .create(32, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(ObjectRef::Id(32), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(32), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(32), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(32), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(32), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(32), css_keys::OVERFLOW_Y, 3)
+            .create(33, crate::scroll::TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(31)), None)
+            .set_unsigned(ObjectRef::Id(33), crate::scroll::PROP_DRAG_DIRECTION, 1)
+            .create(34, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(31)), None)
+            .create(35, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(34)), None)
+            .set_unsigned(ObjectRef::Id(35), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(35), css_keys::WIDTH_KIND + 1, 390.0)
+            .set_unsigned(ObjectRef::Id(35), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(35), css_keys::HEIGHT_KIND + 1, 600.0)
+            .set_number(ObjectRef::Id(35), css_keys::FLEX_SHRINK, 0.0)
+            // Separate target box 40 whose opacity starts at 1.0
+            .create(40, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .set_number(ObjectRef::Id(40), PROP_OPACITY, 1.0)
+            .create(50, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(50), PROP_ANIM_FPS, 1000)
+            .set_unsigned(ObjectRef::Id(50), PROP_ANIM_DURATION, 1000)
+            .set_unsigned(ObjectRef::Id(50), PROP_ANIM_LOOP, 0)
+            .create(51, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(50)), None)
+            .set_unsigned(ObjectRef::Id(51), PROP_KEYED_OBJECT_ID, 0)
+            .create(52, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(51)), None)
+            .set_unsigned(ObjectRef::Id(52), PROP_KEYED_PROPERTY_KEY, u32::from(PROP_OPACITY))
+            .create(53, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(52)), None)
+            .set_unsigned(ObjectRef::Id(53), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(53), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(53), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .create(54, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(52)), None)
+            .set_unsigned(ObjectRef::Id(54), PROP_KEYFRAME_FRAME, 1000)
+            .set_unsigned(ObjectRef::Id(54), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(54), PROP_KEYFRAME_DOUBLE_VALUE, 0.2)
+            .create(55, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(51)), None)
+            .set_unsigned(ObjectRef::Id(55), PROP_KEYED_PROPERTY_KEY, 0)
+            .create(56, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(55)), None)
+            .set_unsigned(ObjectRef::Id(56), PROP_KEYFRAME_FRAME, 500)
+            .set_unsigned(ObjectRef::Id(56), PROP_KEYFRAME_HAPTIC_DURATION_MS, 20)
+            .set_number(ObjectRef::Id(56), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.8)
+            .create(57, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(50)), None)
+            .set_unsigned(ObjectRef::Id(57), PROP_FOLLOW_AXIS, 0)
+            .set_unsigned(ObjectRef::Id(57), PROP_FOLLOW_RANGE_UNIT, 0)
+            .set_number(ObjectRef::Id(57), PROP_FOLLOW_RANGE_START, 0.0)
+            .set_number(ObjectRef::Id(57), PROP_FOLLOW_RANGE_END, 100.0)
+            .play_follow(
+                200,
+                Some(ObjectRef::Id(31)),
+                ObjectRef::Id(50),
+                &[Some(ObjectRef::Id(40))],
+            );
+        scene.apply_command_buffer(&b.finish()).expect("setup asleep-ancestor kb resample test");
+        let _ = scene.step(0.0);
+
+        // Put parent wrapper 30 to sleep (child scroll 31 itself does NOT have ASLEEP set directly!),
+        // then mutate scroll 31's offset to 100 while its ancestor is asleep, and trigger keyboard avoidance!
+        assert!(scene.set_sleep(ObjectRef::Id(30), true));
+        let scroll31_idx = scene.resolve_ref(ObjectRef::Id(31)).expect("scroll 31");
+        let sid31 = scene.scrolls.scroll_for_node(scroll31_idx).expect("scroll id 31");
+        scene.scrolls.scroll_mut(sid31).expect("scroll state").offset_y = 100.0;
+
+        scene.set_focus(Some(ObjectRef::Id(17)));
+        assert!(scene.set_keyboard_inset_height(320.0));
+        let rep = scene.step(0.0);
+        assert!(rep.haptic_commands.is_empty());
+
+        // Box 40's opacity must remain 1.0 (NOT overwritten to 0.2 by resampling asleep-ancestor scroll 31!).
+        let box40_idx = scene.resolve_ref(ObjectRef::Id(40)).expect("box 40");
+        assert!(
+            (scene.transforms.render_opacity(box40_idx) - 1.0).abs() < 1e-4,
+            "keyboard-avoidance resample must skip scroll follows whose ancestor is ASLEEP (opacity={})",
+            scene.transforms.render_opacity(box40_idx)
         );
     }
 
