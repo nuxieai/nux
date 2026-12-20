@@ -3263,6 +3263,10 @@ impl ScrollTable {
                 let max_y = f64::from(s.max_scroll_y());
 
                 if let Some(mut anim) = s.reveal {
+                    if s.pending_clear_keyboard_inset {
+                        let uninset_max_y = (s.content_height - s.viewport_height).max(0.0);
+                        anim.target_y = anim.target_y.min(uninset_max_y);
+                    }
                     anim.start_x = anim.start_x.clamp(0.0, max_x as f32);
                     anim.start_y = anim.start_y.clamp(0.0, max_y as f32);
                     anim.target_x = anim.target_x.clamp(0.0, max_x as f32);
@@ -3281,9 +3285,11 @@ impl ScrollTable {
                         ios_content_offset_curve(u)
                     };
                     if p >= 1.0 || no_remaining_travel {
-                        s.precise_offset_x = f64::from(anim.target_x);
-                        s.precise_offset_y = f64::from(anim.target_y);
                         s.clear_reveal();
+                        let settled_max_x = f64::from(s.max_scroll_x());
+                        let settled_max_y = f64::from(s.max_scroll_y());
+                        s.precise_offset_x = f64::from(anim.target_x).clamp(0.0, settled_max_x);
+                        s.precise_offset_y = f64::from(anim.target_y).clamp(0.0, settled_max_y);
                     } else {
                         let start_x = f64::from(anim.start_x);
                         let start_y = f64::from(anim.start_y);
@@ -4015,24 +4021,23 @@ impl ScrollTable {
         any_moved
     }
 
-    /// Returns `true` iff any alive scroller currently holds a temporary keyboard bottom inset.
+    /// Returns `true` iff any alive scroller currently holds a temporary keyboard bottom inset
+    /// or an in-flight automatic keyboard reveal.
     pub fn has_active_keyboard_inset(&self) -> bool {
         self.scrolls
             .iter()
-            .any(|s| s.alive && s.keyboard_bottom_inset > 0.0)
+            .any(|s| s.alive && (s.keyboard_bottom_inset > 0.0 || s.keyboard_reveal_active))
     }
 
     /// Automatic `<scroll>` keyboard avoidance:
-    /// 1. Adds a temporary `keyboard_bottom_inset` equal to the scroll-local keyboard overlap
-    ///    on the enclosing vertical `ScrollConstraint` chain of the focused input (zero child
-    ///    layout resizing — only extends `max_scroll_y()`).
-    /// 2. Minimally scrolls vertically from innermost to outermost scroller so the focused input
-    ///    box stays visible above `keyboard_top_y - clearance`, propagating any remaining obscured
-    ///    distance to outer vertical scrollers and reconciling cleanly with high-DPI pixel snapping
-    ///    and in-flight reveal animations.
-    /// 3. Restores `keyboard_bottom_inset = 0` and clamps scroll offsets cleanly when focus
-    ///    clears or the keyboard dismisses, preserving animated return travel when
-    ///    `reduce_motion` is `false` and leaving non-keyboard scroll animations undisturbed.
+    /// 1. Phase 1 (inner-to-outer) uses each enclosing vertical scroller's natural scroll
+    ///    capacity first so inner lists scroll their own content before moving outer scrollers.
+    /// 2. Phase 2 (outer-to-inner) resolves each scroller's final viewport position after outer
+    ///    scroll shifts, computes its exact final `keyboard_bottom_inset` overlap against
+    ///    `keyboard_top_y`, and allocates any remaining vertical reveal across the chain without
+    ///    multi-frame nested-scroller oscillation.
+    /// 3. Restores `keyboard_bottom_inset = 0` and cancels in-flight keyboard reveals when focus
+    ///    clears or the keyboard dismisses, leaving user/script-initiated scroll reveals intact.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_keyboard_avoidance(
         &mut self,
@@ -4046,6 +4051,42 @@ impl ScrollTable {
         reduce_motion: bool,
     ) -> bool {
         use nux_kernels::math::vec2d::Vec2D;
+        #[inline]
+        fn transformed_y_bounds(world: Mat2D, x0: f32, y0: f32, x1: f32, y1: f32) -> (f32, f32) {
+            let p0 = world * Vec2D::new(x0, y0);
+            let p1 = world * Vec2D::new(x1, y0);
+            let p2 = world * Vec2D::new(x1, y1);
+            let p3 = world * Vec2D::new(x0, y1);
+            let min_y = p0.y.min(p1.y).min(p2.y).min(p3.y);
+            let max_y = p0.y.max(p1.y).max(p2.y).max(p3.y);
+            (min_y, max_y)
+        }
+        #[inline]
+        fn desired_delta_world(
+            t_min_y: f32,
+            t_max_y: f32,
+            v_min_y: f32,
+            v_max_y: f32,
+            keyboard_top_y: f32,
+            clearance: f32,
+        ) -> f32 {
+            let clamped_bottom = v_max_y.min(keyboard_top_y);
+            let available_h = (clamped_bottom - v_min_y).max(0.0);
+            let target_h = (t_max_y - t_min_y).max(0.0);
+            let eff_clearance = clearance.min(((available_h - target_h) * 0.5).max(0.0));
+            let visible_bottom = (clamped_bottom - eff_clearance).max(v_min_y);
+            let visible_top = v_min_y + eff_clearance;
+            if target_h >= available_h {
+                t_min_y - v_min_y
+            } else if t_max_y > visible_bottom {
+                t_max_y - visible_bottom
+            } else if t_min_y < visible_top {
+                t_min_y - visible_top
+            } else {
+                0.0
+            }
+        }
+
         let platform = self.platform;
         let kb_h = if keyboard_inset_height.is_finite() {
             keyboard_inset_height.max(0.0)
@@ -4075,7 +4116,7 @@ impl ScrollTable {
 
         let mut any_changed = false;
 
-        // Clear temporary keyboard inset on any other vertical scrollers and restore offset bounds.
+        // Clear temporary keyboard inset and/or active keyboard reveal on any non-active scroller.
         for (idx, s) in self.scrolls.iter_mut().enumerate() {
             if !s.alive || active_chain.contains(&ScrollId(idx as u32)) {
                 continue;
@@ -4131,6 +4172,11 @@ impl ScrollTable {
                     }
                     any_changed = true;
                 }
+            } else if s.keyboard_reveal_active {
+                s.reveal = None;
+                s.keyboard_reveal_active = false;
+                s.pending_clear_keyboard_inset = false;
+                any_changed = true;
             }
         }
 
@@ -4194,18 +4240,29 @@ impl ScrollTable {
         } else {
             layout.leaf_solved_rect(input_box_node)
         };
-        let tp0 = t_world * Vec2D::new(0.0, 0.0);
-        let tp1 = t_world * Vec2D::new(t_rect.width, t_rect.height);
-        let mut cur_min_y = tp0.y.min(tp1.y);
-        let mut cur_max_y = tp0.y.max(tp1.y);
+        let (base_t_min_y, base_t_max_y) =
+            transformed_y_bounds(t_world, 0.0, 0.0, t_rect.width, t_rect.height);
         let keyboard_top_y = (artboard_height - kb_h).max(0.0);
 
+        struct ChainPlan {
+            sid: ScrollId,
+            v_min_y: f32,
+            v_max_y: f32,
+            scale_y: f32,
+            displayed_y: f32,
+            base_max_y: f32,
+            content_height: f32,
+            viewport_height: f32,
+            planned_y: f32,
+            planned_inset: f32,
+            needed_move: bool,
+        }
+
+        let mut chain: Vec<ChainPlan> = Vec::with_capacity(active_chain.len());
         for sid in active_chain {
-            let Some(s) = self.scrolls.get_mut(sid.as_usize()).filter(|s| s.alive) else {
+            let Some(s) = self.scrolls.get(sid.as_usize()).filter(|s| s.alive) else {
                 continue;
             };
-            s.pending_clear_keyboard_inset = false;
-
             let vp_parent = tree.parent(s.owner_node);
             let vp_node = if vp_parent.is_some()
                 && vp_parent != NodeIdx::ROOT
@@ -4222,66 +4279,123 @@ impl ScrollTable {
             let v_world = transforms.world(vp_node);
             let v_rect = layout.solved_rect(vp_box);
             let [bt, br, bb, bl] = layout.solved_border(vp_box);
-            let vp0 = v_world * Vec2D::new(bl, bt);
-            let vp1 =
-                v_world * Vec2D::new((v_rect.width - br).max(bl), (v_rect.height - bb).max(bt));
-            let v_min_y = vp0.y.min(vp1.y);
-            let v_max_y = vp0.y.max(vp1.y);
-
-            // Convert world-space keyboard overlap and reveal deltas into scroll-local units.
+            let (v_min_y, v_max_y) = transformed_y_bounds(
+                v_world,
+                bl,
+                bt,
+                (v_rect.width - br).max(bl),
+                (v_rect.height - bb).max(bt),
+            );
             let owner_world = transforms.world(s.owner_node);
             let axis_y =
                 (owner_world * Vec2D::new(0.0, 1.0)) - (owner_world * Vec2D::new(0.0, 0.0));
             let scale_y = (axis_y.x * axis_y.x + axis_y.y * axis_y.y)
                 .sqrt()
                 .max(1e-4);
-
-            let overlap_world = (v_max_y - keyboard_top_y).max(0.0);
-            let overlap_local = overlap_world / scale_y;
-            if (s.keyboard_bottom_inset - overlap_local).abs() > 1e-4 {
-                s.keyboard_bottom_inset = overlap_local;
-                any_changed = true;
-            }
-
-            // Clamp clearance for tall inputs (or narrow visible bands above the keyboard)
-            // so bottom/top checks never contradict each other and oscillate across frames.
-            let clamped_bottom = v_max_y.min(keyboard_top_y);
-            let available_h = (clamped_bottom - v_min_y).max(0.0);
-            let target_h = (cur_max_y - cur_min_y).max(0.0);
-            let eff_clearance = clearance.min(((available_h - target_h) * 0.5).max(0.0));
-            let visible_bottom = (clamped_bottom - eff_clearance).max(v_min_y);
-            let visible_top = v_min_y + eff_clearance;
-            let delta_world = if target_h >= available_h {
-                cur_min_y - v_min_y
-            } else if cur_max_y > visible_bottom {
-                cur_max_y - visible_bottom
-            } else if cur_min_y < visible_top {
-                cur_min_y - visible_top
-            } else {
-                0.0
-            };
-
-            // Measure from the actually drawn offset (`last_applied_y`) because
-            // `transforms.world(input_box_node)` reflects the pixel-snapped offset applied
-            // on the last sync, preventing high-DPI sub-pixel retarget loops.
             let displayed_y = if s.last_applied_y.is_finite() {
                 s.last_applied_y
             } else {
                 s.offset_y
             };
-            let delta_local = delta_world / scale_y;
-            let target_y = (displayed_y + delta_local).clamp(0.0, s.max_scroll_y());
+            let base_max_y = (s.content_height - s.viewport_height).max(0.0);
+            chain.push(ChainPlan {
+                sid,
+                v_min_y,
+                v_max_y,
+                scale_y,
+                displayed_y,
+                base_max_y,
+                content_height: s.content_height,
+                viewport_height: s.viewport_height,
+                planned_y: displayed_y,
+                planned_inset: 0.0,
+                needed_move: false,
+            });
+        }
+
+        // Phase 1 (inner-to-outer): spend natural scroll capacity before relying on keyboard insets.
+        let mut cur_min_y = base_t_min_y;
+        let mut cur_max_y = base_t_max_y;
+        for plan in &mut chain {
+            let delta_world = desired_delta_world(
+                cur_min_y,
+                cur_max_y,
+                plan.v_min_y,
+                plan.v_max_y,
+                keyboard_top_y,
+                clearance,
+            );
+            let natural_cap = plan.base_max_y.max(plan.displayed_y);
+            let next_y = (plan.displayed_y + delta_world / plan.scale_y).clamp(0.0, natural_cap);
+            if (next_y - plan.displayed_y).abs() > 1e-4 {
+                plan.needed_move = true;
+            }
+            let achieved_world = (next_y - plan.displayed_y) * plan.scale_y;
+            plan.planned_y = next_y;
+            cur_min_y -= achieved_world;
+            cur_max_y -= achieved_world;
+        }
+
+        // Phase 2 (outer-to-inner): compute exact post-outer-scroll viewport overlaps and resolve
+        // any remaining obscured distance using the exact final `keyboard_bottom_inset`.
+        let mut outer_shift_world = 0.0_f32;
+        for i in (0..chain.len()).rev() {
+            let inner_shift_below: f32 = chain[..i]
+                .iter()
+                .map(|c| (c.planned_y - c.displayed_y) * c.scale_y)
+                .sum();
+            let plan = &mut chain[i];
+            let eff_v_min_y = plan.v_min_y - outer_shift_world;
+            let eff_v_max_y = plan.v_max_y - outer_shift_world;
+            let overlap_world = (eff_v_max_y - keyboard_top_y).max(0.0);
+            plan.planned_inset = overlap_world / plan.scale_y;
+            let final_max_y =
+                (plan.content_height + plan.planned_inset - plan.viewport_height).max(0.0);
+            plan.planned_y = plan.planned_y.clamp(0.0, final_max_y);
+
+            let total_shift = outer_shift_world
+                + (plan.planned_y - plan.displayed_y) * plan.scale_y
+                + inner_shift_below;
+            let eff_t_min_y = base_t_min_y - total_shift;
+            let eff_t_max_y = base_t_max_y - total_shift;
+            let delta_world = desired_delta_world(
+                eff_t_min_y,
+                eff_t_max_y,
+                eff_v_min_y,
+                eff_v_max_y,
+                keyboard_top_y,
+                clearance,
+            );
+            let next_y = (plan.planned_y + delta_world / plan.scale_y).clamp(0.0, final_max_y);
+            if (next_y - plan.displayed_y).abs() > 1e-4 {
+                plan.needed_move = true;
+            }
+            plan.planned_y = next_y;
+            outer_shift_world += (plan.planned_y - plan.displayed_y) * plan.scale_y;
+        }
+
+        // Commit resolved insets and scroll targets.
+        for plan in chain {
+            let Some(s) = self.scrolls.get_mut(plan.sid.as_usize()).filter(|s| s.alive) else {
+                continue;
+            };
+            s.pending_clear_keyboard_inset = false;
+            if (s.keyboard_bottom_inset - plan.planned_inset).abs() > 1e-4 {
+                s.keyboard_bottom_inset = plan.planned_inset;
+                any_changed = true;
+            }
+            let target_y = plan.planned_y.clamp(0.0, s.max_scroll_y());
             let existing_target_y = s.target_offset_y();
             let retarget_tol = if s.keyboard_reveal_active && s.reveal.is_some() {
-                (0.5 / scale_y).max(1e-2)
+                (0.5 / plan.scale_y).max(1e-2)
             } else {
                 1e-4
             };
 
-            if delta_local.abs() <= 1e-4 {
+            if !plan.needed_move && (target_y - plan.displayed_y).abs() <= 1e-4 {
                 if s.keyboard_reveal_active
                     && let Some(anim) = s.reveal
-                    && (anim.target_y - s.offset_y).abs() > (0.5 / scale_y).max(1e-2)
+                    && (anim.target_y - s.offset_y).abs() > (0.5 / plan.scale_y).max(1e-2)
                 {
                     s.reveal = None;
                     s.keyboard_reveal_active = false;
@@ -4317,10 +4431,6 @@ impl ScrollTable {
                 }
                 any_changed = true;
             }
-
-            let achieved_world = (target_y - displayed_y) * scale_y;
-            cur_min_y -= achieved_world;
-            cur_max_y -= achieved_world;
         }
         any_changed
     }
