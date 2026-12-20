@@ -1010,3 +1010,105 @@ take decimals
     let refused = compile_with_tests(&finer_files, "main", &HEADER).err().expect("a time finer than a millisecond is refused");
     assert!(refused.text(&finer_files).contains("whole milliseconds"), "{}", refused.text(&finer_files));
 }
+
+#[test]
+fn take_compiles_health_auth_and_system_answers() {
+    let main = r#"use HealthAccessResult, requestHealthAccess from "nux/health"
+use AuthCredential, WebAuthResult, BiometricResult, signInWithApple, authenticateWeb, authenticateBiometric from "nux/auth"
+use ShareResult, MediaPickResult, ContactPickResult, share, pickMedia, pickContact from "nux/system"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  mutation health: HealthAccessResult
+  mutation apple: AuthCredential
+  mutation web: WebAuthResult
+  mutation bio: BiometricResult
+  mutation shared: ShareResult
+  mutation media: MediaPickResult
+  mutation contact: ContactPickResult
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action ask_health
+    send health = requestHealthAccess(read=["steps", "sleep"], write=["workouts"])
+
+  action ask_apple
+    send apple = signInWithApple(scopes=["email", "full_name"])
+
+  action ask_web
+    send web = authenticateWeb(url="https://auth.example.com/oauth", callback_scheme="example")
+
+  action ask_bio
+    send bio = authenticateBiometric(reason="Verify identity")
+
+  action ask_share
+    send shared = share(text="Try this app", url="https://example.com")
+
+  action ask_media
+    send media = pickMedia(kind="images", limit=1)
+
+  action ask_contact
+    send contact = pickContact()
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        HomeView(ask_health=ask_health, ask_apple=ask_apple, ask_web=ask_web, ask_bio=ask_bio, ask_share=ask_share, ask_media=ask_media, ask_contact=ask_contact)
+
+component HomeView
+  props
+    ask_health: action
+    ask_apple: action
+    ask_web: action
+    ask_bio: action
+    ask_share: action
+    ask_media: action
+    ask_contact: action
+  view
+    column
+      button id="b_health" press=ask_health
+        text "Health"
+      button id="b_apple" press=ask_apple
+        text "Apple"
+      button id="b_web" press=ask_web
+        text "Web"
+      button id="b_bio" press=ask_bio
+        text "Bio"
+      button id="b_share" press=ask_share
+        text "Share"
+      button id="b_media" press=ask_media
+        text "Media"
+      button id="b_contact" press=ask_contact
+        text "Contact"
+
+take system_surfaces_phase3
+  event started
+  tap "b_health"
+  requestHealthAccess answers status="completed" read_granted=none write_granted=["workouts"]
+  tap "b_apple"
+  signInWithApple answers status="completed" provider="apple" token=some("tok_1") email=some("alex@example.com") display_name=some("Alex")
+  tap "b_web"
+  authenticateWeb answers status="completed" callback_url=some("example://cb?code=1")
+  tap "b_bio"
+  authenticateBiometric answers status="authenticated"
+  tap "b_share"
+  share answers status="shared" activity=some("messages")
+  tap "b_media"
+  pickMedia answers status="selected" items=[]
+  tap "b_contact"
+  pickContact answers status="selected" display_name=some("Alex") email=some("alex@example.com") phone=none
+"#;
+    let files = [("main.pr", main)];
+    let (_, compiled) = compile_with_tests(&files, "main", &HEADER)
+        .unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    assert_eq!(compiled.len(), 1);
+    assert_eq!(compiled[0].kind, TestKind::Take);
+}

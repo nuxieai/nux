@@ -1332,3 +1332,65 @@ component App
     assert!(!manifest.contains("nux/store.purchase"), "{manifest}");
     assert_all_json_object_keys_sorted(&manifest);
 }
+
+#[test]
+fn bundle_manifest_v2_publishes_health_auth_and_system_required_capabilities() {
+    let source = r#"use HealthAvailability, HealthAccessResult, healthAvailability, requestHealthAccess from "nux/health"
+use WebAuthResult, authenticateWeb from "nux/auth"
+use ShareResult, share from "nux/system"
+
+event client opened()
+
+component App
+  resource health = healthAvailability()
+  mutation m_health: HealthAccessResult
+  mutation m_web: WebAuthResult
+  mutation m_share: ShareResult
+
+  on opened
+    ask_all
+
+  action ask_all
+    send m_health = requestHealthAccess(read=["steps", "sleep"])
+    send m_web = authenticateWeb(url="https://example.com/oauth", callback_scheme="example")
+    send m_share = share(text="Hi")
+"#;
+    let files = [("main.pr", source)];
+    let built = match compile(&Folder {
+        root: "main",
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("{}", r.text(&files)),
+    };
+    let stored = publication(&built, |_| Ok(Vec::new())).expect("publication");
+    let manifest = stored.bundle_manifest_v2(
+        &built,
+        |role, file| match role {
+            Role::Plan => "plan.bin".to_owned(),
+            Role::Drawn => format!("sha256/{}", file.sha256),
+        },
+        &primer_folder::BundleManifestOptions {
+            bundle_id: Some("com.acme.phase3"),
+            version: Some(1),
+            mode: "standalone",
+            created_at: "2026-12-20T00:00:00Z",
+            expires_at: None,
+            compiler_version: "0.14.0",
+            compiler_commit: None,
+            web_dom: &[],
+        },
+    );
+    assert!(
+        manifest.contains(
+            "\"requiredCapabilities\":[\"nux/health.health\",\"nux/auth.web\",\"nux/system.share\"]"
+        ),
+        "expected exact requiredCapabilities in manifest: {manifest}"
+    );
+    assert!(!manifest.contains("nux/auth.apple"), "{manifest}");
+    assert!(!manifest.contains("nux/system.pick_media"), "{manifest}");
+    assert_all_json_object_keys_sorted(&manifest);
+}

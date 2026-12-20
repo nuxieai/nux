@@ -1,0 +1,23 @@
+shape ShareResult
+  status: enum<"shared", "canceled", "unavailable">
+  activity: option<string>
+
+shape PickedMediaItem
+  uri: string
+  kind: enum<"image", "video">
+  width: number
+  height: number
+
+shape MediaPickResult
+  status: enum<"selected", "canceled", "unavailable">
+  items: PickedMediaItem[]
+
+shape ContactPickResult
+  status: enum<"selected", "canceled", "unavailable">
+  display_name: option<string>
+  email: option<string>
+  phone: option<string>
+
+send client share(text: option<string>, url: option<string>, title: option<string>): ShareResult
+send client pickMedia(kind: option<enum<"images", "videos", "any">>, limit: option<number>): MediaPickResult
+send client pickContact(): ContactPickResult

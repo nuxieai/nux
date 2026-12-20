@@ -16,6 +16,9 @@ pub const LIBRARIES: &[(&str, &str)] = &[
     ("nuxie/person", include_str!("library/nuxie/person.pr")),
     ("nuxie/experiments", include_str!("library/nuxie/experiments.pr")),
     ("nux/app", include_str!("library/nux/app.pr")),
+    ("nux/health", include_str!("library/nux/health.pr")),
+    ("nux/auth", include_str!("library/nux/auth.pr")),
+    ("nux/system", include_str!("library/nux/system.pr")),
     ("nuxie/responses", include_str!("library/nuxie/responses.pr")),
     (MESSAGES, include_str!("library/nuxie/messages.pr")),
     ("nuxie/segments", include_str!("library/nuxie/segments.pr")),
@@ -258,6 +261,33 @@ pub const STORE_SHEET_OUTCOME_SHAPE: &str = "StoreSheetOutcome";
 pub const REQUEST_REVIEW: (&str, &str) = ("nux/store", "requestReview");
 pub const MANAGE_SUBSCRIPTIONS: (&str, &str) = ("nux/store", "manageSubscriptions");
 pub const REDEEM_OFFER_CODE: (&str, &str) = ("nux/store", "redeemOfferCode");
+
+/// `nux/health`'s shapes, source, and send.
+pub const HEALTH_AVAILABILITY_SHAPE: &str = "HealthAvailability";
+pub const HEALTH_ACCESS_RESULT_SHAPE: &str = "HealthAccessResult";
+pub const HEALTH_AVAILABILITY: (&str, &str) = ("nux/health", "healthAvailability");
+pub const REQUEST_HEALTH_ACCESS: (&str, &str) = ("nux/health", "requestHealthAccess");
+
+/// `nux/auth`'s shapes, source, and sends.
+pub const AUTH_CREDENTIAL_SHAPE: &str = "AuthCredential";
+pub const WEB_AUTH_RESULT_SHAPE: &str = "WebAuthResult";
+pub const BIOMETRIC_CAPABILITY_SHAPE: &str = "BiometricCapability";
+pub const BIOMETRIC_RESULT_SHAPE: &str = "BiometricResult";
+pub const BIOMETRIC_CAPABILITY: (&str, &str) = ("nux/auth", "biometricCapability");
+pub const SIGN_IN_WITH_APPLE: (&str, &str) = ("nux/auth", "signInWithApple");
+pub const SIGN_IN_WITH_GOOGLE: (&str, &str) = ("nux/auth", "signInWithGoogle");
+pub const AUTHENTICATE_PASSKEY: (&str, &str) = ("nux/auth", "authenticatePasskey");
+pub const AUTHENTICATE_WEB: (&str, &str) = ("nux/auth", "authenticateWeb");
+pub const AUTHENTICATE_BIOMETRIC: (&str, &str) = ("nux/auth", "authenticateBiometric");
+
+/// `nux/system`'s shapes and sends.
+pub const SHARE_RESULT_SHAPE: &str = "ShareResult";
+pub const PICKED_MEDIA_ITEM_SHAPE: &str = "PickedMediaItem";
+pub const MEDIA_PICK_RESULT_SHAPE: &str = "MediaPickResult";
+pub const CONTACT_PICK_RESULT_SHAPE: &str = "ContactPickResult";
+pub const SHARE: (&str, &str) = ("nux/system", "share");
+pub const PICK_MEDIA: (&str, &str) = ("nux/system", "pickMedia");
+pub const PICK_CONTACT: (&str, &str) = ("nux/system", "pickContact");
 
 /// The resource that says when the server last heard from an app of the
 /// person's: the path of the library that declares it, and its name. Each

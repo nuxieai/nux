@@ -1,0 +1,11 @@
+shape HealthAvailability
+  state: enum<"available", "update_required", "not_installed", "unavailable">
+  platform_provider: enum<"healthkit", "health_connect", "none">
+
+shape HealthAccessResult
+  status: enum<"completed", "canceled", "unavailable">
+  read_granted: option<string[]>
+  write_granted: string[]
+
+source client healthAvailability(): HealthAvailability
+send client requestHealthAccess(read: option<enum<"steps", "distance", "active_energy", "basal_energy", "flights_climbed", "workouts", "exercise_time", "vo2_max", "heart_rate", "resting_heart_rate", "heart_rate_variability", "blood_oxygen", "respiratory_rate", "blood_pressure", "blood_glucose", "body_temperature", "sleep", "mindfulness", "body_mass", "height", "body_fat", "bmi", "lean_body_mass", "water", "caffeine", "dietary_energy", "protein", "carbohydrates", "fat", "menstrual_flow">[]>, write: option<enum<"steps", "distance", "active_energy", "basal_energy", "flights_climbed", "workouts", "exercise_time", "vo2_max", "heart_rate", "resting_heart_rate", "heart_rate_variability", "blood_oxygen", "respiratory_rate", "blood_pressure", "blood_glucose", "body_temperature", "sleep", "mindfulness", "body_mass", "height", "body_fat", "bmi", "lean_body_mass", "water", "caffeine", "dietary_energy", "protein", "carbohydrates", "fat", "menstrual_flow">[]>): HealthAccessResult
