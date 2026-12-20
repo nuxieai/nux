@@ -1791,6 +1791,8 @@ component Home
         "haptic.attr",
         "haptic.order",
         "haptic.overlap",
+        "haptic.pattern",
+        "haptic.twice",
     ] {
         let mut exp_out = Vec::new();
         let exp_code = run(&os(&["explain", topic, "--json"]), &mut exp_out);
@@ -1800,4 +1802,126 @@ component Home
             String::from_utf8_lossy(&exp_out)
         );
     }
+}
+
+#[test]
+fn primer_ask_eval_haptic_conditional_and_match_aliases() {
+    let dir = std::env::temp_dir().join(format!("ask-eval-haptic-conditional-aliases-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir temp");
+
+    fs::write(
+        dir.join("brand.pr"),
+        r#"haptic confirm = "success" intensity=0.8
+haptic tap = "light" intensity=0.4
+"#,
+    )
+    .expect("write brand.pr");
+    fs::write(
+        dir.join("main.pr"),
+        r#"routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state flag = true
+  state picked: option<string> = none
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action fire_cond
+    haptic flag ? "confirm" : "error"
+
+  action toggle_flag
+    flag = not flag
+
+  action fire_override
+    haptic flag ? "confirm" : "error" intensity=0.25
+
+  action fire_match
+    haptic (match picked { case none => "confirm", case some(v) => v == "go" ? "tap" : "error" })
+
+  action set_picked
+    picked = some("go")
+
+  view
+    for e in stack(nav) key=e.id
+      Home(
+        on_cond=fire_cond,
+        on_toggle=toggle_flag,
+        on_override=fire_override,
+        on_match=fire_match,
+        on_set=set_picked
+      )
+
+component Home
+  props
+    on_cond: action
+    on_toggle: action
+    on_override: action
+    on_match: action
+    on_set: action
+  view
+    column width="100%" height="100%"
+      button id="cond_btn" width=120 height=44 press=on_cond
+        text "Cond"
+      button id="toggle_btn" width=120 height=44 press=on_toggle
+        text "Toggle"
+      button id="override_btn" width=120 height=44 press=on_override
+        text "Override"
+      button id="match_btn" width=120 height=44 press=on_match
+        text "Match"
+      button id="set_btn" width=120 height=44 press=on_set
+        text "Set"
+"#,
+    )
+    .expect("write main.pr");
+
+    let dir_str = dir.to_string_lossy().into_owned();
+    let query = r#"{"read":"haptics","steps":[{"tap":"cond_btn"},{"tap":"override_btn"},{"tap":"toggle_btn"},{"tap":"cond_btn"},{"tap":"match_btn"},{"tap":"set_btn"},{"tap":"match_btn"}]}"#;
+    let mut out = Vec::new();
+    let code = run(&os(&["ask", &dir_str, "--eval", query, "--json"]), &mut out);
+    assert_eq!(code, CLEAN, "conditional alias eval failed: {}", String::from_utf8_lossy(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+    let steps = json["stepResults"].as_array().expect("stepResults");
+    let preset_event = |step_idx: usize| {
+        steps[step_idx]["haptics"]
+            .as_array()
+            .expect("step haptics")
+            .iter()
+            .find(|e| e["kind"].as_str() == Some("preset"))
+            .unwrap_or_else(|| panic!("expected preset haptic in step {step_idx}: {}", steps[step_idx]))
+    };
+
+    // Step 0: flag == true -> `confirm` resolves to `"success"` at default intensity `0.8`.
+    let s0 = preset_event(0);
+    assert_eq!(s0["preset"].as_str(), Some("success"));
+    assert!((s0["intensity"].as_f64().expect("intensity") - 0.8).abs() < 1e-4, "s0={s0}");
+
+    // Step 1: flag == true with explicit `intensity=0.25` -> `"success"` at `0.25`.
+    let s1 = preset_event(1);
+    assert_eq!(s1["preset"].as_str(), Some("success"));
+    assert!((s1["intensity"].as_f64().expect("intensity") - 0.25).abs() < 1e-4, "s1={s1}");
+
+    // Step 3: after toggling flag == false -> `"error"` at default intensity `1.0`.
+    let s3 = preset_event(3);
+    assert_eq!(s3["preset"].as_str(), Some("error"));
+    assert!((s3["intensity"].as_f64().expect("intensity") - 1.0).abs() < 1e-4, "s3={s3}");
+
+    // Step 4: match with `picked == none` -> `confirm` -> `"success"` at `0.8`.
+    let s4 = preset_event(4);
+    assert_eq!(s4["preset"].as_str(), Some("success"));
+    assert!((s4["intensity"].as_f64().expect("intensity") - 0.8).abs() < 1e-4, "s4={s4}");
+
+    // Step 6: match after `picked = "go"` -> `tap` -> `"light"` at `0.4`.
+    let s6 = preset_event(6);
+    assert_eq!(s6["preset"].as_str(), Some("light"));
+    assert!((s6["intensity"].as_f64().expect("intensity") - 0.4).abs() < 1e-4, "s6={s6}");
+
+    let _ = fs::remove_dir_all(&dir);
 }

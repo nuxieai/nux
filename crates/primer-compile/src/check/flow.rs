@@ -893,30 +893,15 @@ impl<'a> Checker<'a> {
         work: &mut ActionWork,
     ) -> Option<Step> {
         let mut checked_preset = self.used(cx, preset, None, Use::Value);
-        let mut default_intensity: Option<f64> = None;
+        let synthesize_intensity = intensity.is_none();
+        let mut default_intensity: Option<out::Expr> = None;
         match checked_preset.ty {
             Ty::Refused => {}
             Ty::Text => {
-                if let out::ExprKind::Text(ref lit) = checked_preset.kind
-                    && let Some((resolved_preset, resolved_default)) = self.resolve_haptic_preset(cx.file(), preset.span, lit.as_str())
-                {
-                    checked_preset.kind = out::ExprKind::Text(resolved_preset);
-                    default_intensity = resolved_default;
-                }
+                default_intensity = self.resolve_haptic_preset_expr(cx.file(), &mut checked_preset, synthesize_intensity);
             }
             Ty::Enum(enum_id) => {
-                let bad = self
-                    .enums
-                    .get(enum_id.written)
-                    .and_then(|info| self.meter.each(&info.members).find(|member| !words::HAPTIC_PRESETS.contains(&member.as_str())))
-                    .cloned();
-                if let Some(member) = bad {
-                    let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
-                    let message = format!(
-                        "this enum includes `\"{member}\"`, which is not a built-in haptic preset: every variant must be one of {presets}"
-                    );
-                    self.refuse(cx.file(), preset.span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy());
-                }
+                self.check_haptic_enum(cx.file(), preset.span, enum_id);
             }
             _ => {
                 self.fit(cx, &Ty::Text, &checked_preset, Some(preset), &Expected::by(Plain::HapticPreset));
@@ -933,14 +918,154 @@ impl<'a> Checker<'a> {
                 }
                 Some(checked)
             }
-            None => default_intensity.map(|val| out::Expr {
-                span: preset.span,
-                ty: Ty::Number,
-                kind: out::ExprKind::Number(val),
-            }),
+            None => default_intensity,
         };
         work.client = true;
         Some(Step::Haptic { span, preset: checked_preset, intensity: checked_intensity })
+    }
+
+    /// Validates that every variant of an enum used as a haptic preset is one
+    /// of the built-in haptic preset names.
+    fn check_haptic_enum(&mut self, file: usize, span: Span, enum_id: out::EnumId) {
+        let bad = self
+            .enums
+            .get(enum_id.written)
+            .and_then(|info| self.meter.each(&info.members).find(|member| !words::HAPTIC_PRESETS.contains(&member.as_str())))
+            .cloned();
+        if let Some(member) = bad {
+            let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
+            let message = format!(
+                "this enum includes `\"{member}\"`, which is not a built-in haptic preset: every variant must be one of {presets}"
+            );
+            self.refuse(file, span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy());
+        }
+    }
+
+    /// Charges the work meter for cloning `root` before allocating a copy of a
+    /// conditional branch condition or match subject.
+    fn charge_expr_clone(&self, root: &out::Expr) -> bool {
+        let mut left = vec![root];
+        while let Some(expr) = left.pop() { // unmetered: each turn charges a unit
+            if !self.meter.charge(1) {
+                return false;
+            }
+            if let out::ExprKind::Text(ref text) = expr.kind
+                && !self.meter.charge(text.len())
+            {
+                return false;
+            }
+            expr.each_part(&mut |part| left.push(part));
+        }
+        true
+    }
+
+    /// Recursively resolves top-level `haptic` preset aliases across literal
+    /// result leaves (`Text`, `If`, `Match`, `As`) of an action's `haptic`
+    /// preset expression. Rewrites alias leaves to their underlying built-in
+    /// preset strings and refuses invalid literal leaves or multi-pulse
+    /// patterns with `haptic.preset`.
+    ///
+    /// When `synthesize_intensity` is `true` and at least one branch alias
+    /// declares a default intensity, synthesizes a matching `Ty::Number`
+    /// expression (defaulting branches without a declared intensity to `1.0`).
+    fn resolve_haptic_preset_expr(
+        &mut self,
+        file: usize,
+        expr: &mut out::Expr,
+        synthesize_intensity: bool,
+    ) -> Option<out::Expr> {
+        if !self.meter.charge(1) {
+            return None;
+        }
+        let span = expr.span;
+        match &mut expr.kind {
+            out::ExprKind::Text(lit) => {
+                let (resolved_preset, resolved_default) = self.resolve_haptic_preset(file, span, lit.as_str())?;
+                *lit = resolved_preset;
+                if synthesize_intensity {
+                    resolved_default.map(|val| out::Expr {
+                        span,
+                        ty: Ty::Number,
+                        kind: out::ExprKind::Number(val),
+                    })
+                } else {
+                    None
+                }
+            }
+            out::ExprKind::If { condition, then, otherwise } => {
+                let then_int = self.resolve_haptic_preset_expr(file, then, synthesize_intensity);
+                let else_int = self.resolve_haptic_preset_expr(file, otherwise, synthesize_intensity);
+                if !synthesize_intensity || (then_int.is_none() && else_int.is_none()) {
+                    return None;
+                }
+                if !self.charge_expr_clone(condition) {
+                    return None;
+                }
+                let default_num = |branch_span: Span| out::Expr {
+                    span: branch_span,
+                    ty: Ty::Number,
+                    kind: out::ExprKind::Number(1.0),
+                };
+                Some(out::Expr {
+                    span,
+                    ty: Ty::Number,
+                    kind: out::ExprKind::If {
+                        condition: Box::new((**condition).clone()),
+                        then: Box::new(then_int.unwrap_or_else(|| default_num(then.span))),
+                        otherwise: Box::new(else_int.unwrap_or_else(|| default_num(otherwise.span))),
+                    },
+                })
+            }
+            out::ExprKind::Match { value, cases } => {
+                let mut branch_ints: Vec<Option<out::Expr>> = Vec::new();
+                let mut any_default = false;
+                for idx in self.meter.each(0..cases.len()) {
+                    let Some(case) = cases.get_mut(idx) else { break };
+                    let resolved = self.resolve_haptic_preset_expr(file, &mut case.value, synthesize_intensity);
+                    if resolved.is_some() {
+                        any_default = true;
+                    }
+                    branch_ints.push(resolved);
+                }
+                if !synthesize_intensity || !any_default || self.meter.out() {
+                    return None;
+                }
+                if !self.charge_expr_clone(value) || !self.meter.charge(cases.len()) {
+                    return None;
+                }
+                let mut int_cases = Vec::new();
+                for (case, branch_int) in self.meter.each(cases.iter().zip(branch_ints)) {
+                    let case_value = branch_int.unwrap_or(out::Expr {
+                        span: case.value.span,
+                        ty: Ty::Number,
+                        kind: out::ExprKind::Number(1.0),
+                    });
+                    int_cases.push(out::Case {
+                        span: case.span,
+                        pattern: case.pattern.clone(),
+                        value: case_value,
+                        declares: case.declares,
+                    });
+                }
+                Some(out::Expr {
+                    span,
+                    ty: Ty::Number,
+                    kind: out::ExprKind::Match {
+                        value: Box::new((**value).clone()),
+                        cases: int_cases,
+                    },
+                })
+            }
+            out::ExprKind::As(inner) => {
+                if let Ty::Enum(enum_id) = inner.ty {
+                    self.check_haptic_enum(file, inner.span, enum_id);
+                    None
+                } else {
+                    self.resolve_haptic_preset_expr(file, inner, synthesize_intensity)
+                }
+            }
+            _ => None,
+        }
     }
 
     /// `match` as a line, and its cases: the value matched and each case's

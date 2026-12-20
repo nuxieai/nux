@@ -1641,8 +1641,16 @@ pub(crate) fn of(
     let web_entry_event = tables.web_entry_event().map(str::to_owned);
     let web_routes: Vec<String> = tables.web_routes().into_iter().map(str::to_owned).collect();
     let native_to_web_transitions: Vec<String> = tables.native_to_web_transitions().into_iter().map(str::to_owned).collect();
+    let haptics: Vec<MapHaptic> = program.haptics.iter().map(map_haptic).collect();
     if mapped.is_empty() {
+        let map_files = if haptics.is_empty() {
+            Vec::new()
+        } else {
+            build_map_files(program, files)
+        };
         return Map {
+            files: map_files,
+            haptics,
             has_web_surface,
             web_entry_event,
             web_routes,
@@ -1667,29 +1675,7 @@ pub(crate) fn of(
         })
         .collect();
     let read: Vec<syn::Parsed> = texts.iter().map(|text| crate::read(text)).collect();
-    let map_files = program
-        .files
-        .iter()
-        .map(|file| MapFile {
-            path: if file.is_library() {
-                file.path.clone()
-            } else {
-                files.get(file.handed).map_or_else(
-                    || {
-                        if file.path.ends_with(words::SCRIPT_EXTENSION)
-                            || file.path.ends_with(words::SHADER_EXTENSION)
-                        {
-                            file.path.clone()
-                        } else {
-                            format!("{}{}", file.path, words::SOURCE_EXTENSION)
-                        }
-                    },
-                    |(path, _)| (*path).to_owned(),
-                )
-            },
-            shipped: file.is_library(),
-        })
-        .collect();
+    let map_files = build_map_files(program, files);
     let sources: Vec<Source<'_>> = read.iter().map(|parsed| Source::of(&parsed.file)).collect();
     let index = Index::of(program, &sources);
     let mut rows = HashMap::new();
@@ -1719,7 +1705,6 @@ pub(crate) fn of(
     let shapes = map_shapes(program, &read, shape_types);
     let components = mapped.iter().map(|one| maker.component(one, &fills, &versions)).collect();
     let keyframes = program.keyframes.iter().map(|block| maker.keyframes(block)).collect();
-    let haptics = program.haptics.iter().map(map_haptic).collect();
     let previews = program
         .previews
         .iter()
@@ -1753,6 +1738,32 @@ pub(crate) fn of(
         web_routes,
         native_to_web_transitions,
     }
+}
+
+fn build_map_files(program: &Checked, files: &[(&str, &str)]) -> Vec<MapFile> {
+    program
+        .files
+        .iter()
+        .map(|file| MapFile {
+            path: if file.is_library() {
+                file.path.clone()
+            } else {
+                files.get(file.handed).map_or_else(
+                    || {
+                        if file.path.ends_with(words::SCRIPT_EXTENSION)
+                            || file.path.ends_with(words::SHADER_EXTENSION)
+                        {
+                            file.path.clone()
+                        } else {
+                            format!("{}{}", file.path, words::SOURCE_EXTENSION)
+                        }
+                    },
+                    |(path, _)| (*path).to_owned(),
+                )
+            },
+            shipped: file.is_library(),
+        })
+        .collect()
 }
 
 impl<'p, 's, 't> Maker<'p, 's, 't> {
@@ -3304,9 +3315,8 @@ fn declaration_name(decl: &syn::Declaration) -> Option<&str> {
         syn::Declaration::Event(d) => Some(d.name.text.as_str()),
         syn::Declaration::Style(d) => Some(d.name.text.as_str()),
         syn::Declaration::Keyframes(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Haptic(d) => Some(d.name.text.as_str()),
         syn::Declaration::Tag(d) => Some(d.name.text.as_str()),
-        syn::Declaration::Theme(_) | syn::Declaration::Font(_) => None,
+        syn::Declaration::Theme(_) | syn::Declaration::Font(_) | syn::Declaration::Haptic(_) => None,
     }
 }
 
