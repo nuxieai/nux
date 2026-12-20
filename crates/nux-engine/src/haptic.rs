@@ -561,13 +561,19 @@ impl HapticQueue {
     }
 
     /// Advance the expiry clock by `dt_sec` and retire all expired active owners.
+    /// When `forward_all_stops` is enabled (nested sub-scenes), active owners are
+    /// retained until explicitly stopped so visibility/lifecycle teardown still
+    /// forwards `Stop` to the enclosing player even if the child's local clock
+    /// advanced ahead of the enclosing player's published clock.
     pub fn advance_clock(&mut self, dt_sec: f32) {
         if dt_sec.is_finite() && dt_sec > 0.0 {
             self.clock_sec += f64::from(dt_sec);
         }
-        let now = self.clock_sec;
-        self.active_owners
-            .retain(|_, window| window.expires_at_sec > now);
+        if !self.forward_all_stops {
+            let now = self.clock_sec;
+            self.active_owners
+                .retain(|_, window| window.expires_at_sec > now);
+        }
     }
 
     /// Returns the number of currently tracked unexpired published owners.
@@ -581,14 +587,15 @@ impl HapticQueue {
         !self.active_owners.is_empty() || !self.pending_plays.is_empty()
     }
 
-    /// Returns `true` iff `owner_id` is either actively playing (unexpired) or
+    /// Returns `true` iff `owner_id` is either actively playing (unexpired, or
+    /// any previously played unstopped owner when `forward_all_stops` is set) or
     /// has an unpublished play queued for the current step.
     pub fn has_live_owner(&self, owner_id: u64) -> bool {
         self.pending_plays.contains_key(&owner_id)
             || self
                 .active_owners
                 .get(&owner_id)
-                .is_some_and(|w| w.expires_at_sec > self.clock_sec)
+                .is_some_and(|w| self.forward_all_stops || w.expires_at_sec > self.clock_sec)
     }
 
     /// Returns the expected pattern expiry timestamp on `self.clock_sec` if
@@ -824,8 +831,10 @@ impl HapticQueue {
     ///    [`MAX_ENGINE_HAPTIC_PLAYS_PER_STEP`].
     pub fn take_pending(&mut self) -> Vec<EngineHapticCommand> {
         let now = self.clock_sec;
-        self.active_owners
-            .retain(|_, window| window.expires_at_sec > now);
+        if !self.forward_all_stops {
+            self.active_owners
+                .retain(|_, window| window.expires_at_sec > now);
+        }
 
         let mut stops = std::mem::take(&mut self.pending_stops);
         let has_prepare = std::mem::take(&mut self.pending_prepare);
@@ -1533,6 +1542,28 @@ mod tests {
             after_expiry[0].kind,
             EngineHapticCommandKind::Pulses { owner_id, .. } if owner_id == owner2
         ));
+
+        // Nested sub-scene mode (`forward_all_stops = true`): local clock drift
+        // past preset duration must NOT retire `active_owners` or clear
+        // `has_live_owner` so visibility teardown still forwards `Stop` to the
+        // enclosing player until explicitly stopped.
+        let mut nested = HapticQueue::new();
+        nested.set_forward_all_stops(true);
+        let child = nested.alloc_owner();
+        nested.queue_preset(child, 0.0, "light", 1.0); // 15ms
+        let _ = nested.take_pending();
+        nested.advance_clock(0.050); // 50ms > 15ms local duration
+        assert!(nested.has_any_live_owners());
+        assert!(nested.has_live_owner(child));
+        nested.stop_owner(child);
+        assert_eq!(
+            nested.take_pending(),
+            vec![EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: EngineHapticCommandKind::Stop { owner_id: child },
+            }]
+        );
+        assert!(!nested.has_live_owner(child));
     }
 
     #[test]

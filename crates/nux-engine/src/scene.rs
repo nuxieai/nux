@@ -7090,6 +7090,10 @@ impl Scene {
         if caret_toggled {
             self.revision = self.revision.saturating_add(1);
         }
+        // Cancel any hidden/asleep active or unpublished script haptics once
+        // per advance pass so standalone `Scene::advance(dt)` also cleans up
+        // before `step()` (without running per-input sweeps during writes).
+        self.stop_invisible_script_haptics();
         self.presentation_tick = self.presentation_tick.saturating_add(1);
         AdvanceStats {
             motion,
