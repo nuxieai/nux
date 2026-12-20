@@ -8472,6 +8472,8 @@ impl Scene {
                     }
                     self.newly_created_stamp[ni] = batch_epoch;
                     self.mark_stacking_ctx_dirty(stacking_ctx);
+                    self.flights
+                        .invalidate_departed_row_snapshot_for_node(node_id.idx, &self.tree);
                     receipt.created.push(id);
                     receipt.structural_changed = true;
                 }
@@ -8501,6 +8503,8 @@ impl Scene {
                             receipt.written = receipt.written.saturating_add(1);
                         }
                         if property == PROP_LAYOUT_CLIP {
+                            self.flights
+                                .invalidate_departed_row_snapshot_for_node(idx, &self.tree);
                             receipt.structural_changed = true;
                         }
                     }
@@ -8541,6 +8545,8 @@ impl Scene {
                         receipt.structural_changed = true;
                         continue;
                     }
+                    self.flights
+                        .invalidate_departed_row_snapshot_for_node(idx, &self.tree);
                     self.drop_node_subtree(idx, &mut receipt.dropped);
                     receipt.structural_changed = true;
                 }
@@ -8559,8 +8565,15 @@ impl Scene {
                     };
                     let old_ctx = self.tree.stacking_ctx(idx);
                     let new_ctx = self.tree.stacking_ctx(parent_idx);
-                    self.flights
-                        .note_node_moved(idx, &self.tree, &self.layout, &self.transforms);
+                    self.flights.note_node_moved(
+                        idx,
+                        parent_idx,
+                        &self.tree,
+                        &self.layout,
+                        &self.transforms,
+                        &self.shaders,
+                        &self.draw_order,
+                    );
                     if self.tree.move_node(idx, parent_idx, after_idx) {
                         if old_ctx != new_ctx
                             && !self.tree.flags(idx).contains(NodeFlags::IS_STACKING_CTX)
@@ -8680,6 +8693,8 @@ impl Scene {
                         }
                         if let Some(idx) = self.resolve_ref(target) {
                             self.tree.set_sleep(idx, asleep);
+                            self.flights
+                                .invalidate_departed_row_snapshot_for_node(idx, &self.tree);
                             if asleep {
                                 any_node_slept = true;
                             }
@@ -9217,6 +9232,8 @@ impl Scene {
                 self.draw_order.mark_dirty(ctx);
             }
             self.draw_order.mark_dirty(parent_ctx);
+            self.flights
+                .invalidate_departed_row_snapshot_for_node(owner_node, &self.tree);
         } else if already {
             let old_ctx = self.tree.stacking_ctx(owner_node);
             if let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize()) {
@@ -9225,6 +9242,8 @@ impl Scene {
             propagate_stacking_ctx(&mut self.tree, owner_node, parent_ctx);
             self.draw_order.retire_ctx(old_ctx);
             self.draw_order.mark_dirty(parent_ctx);
+            self.flights
+                .invalidate_departed_row_snapshot_for_node(owner_node, &self.tree);
         }
     }
 
@@ -9274,6 +9293,8 @@ impl Scene {
                             flags.set(NodeFlags::COLLAPSED, is_none);
                         }
                         self.dirty_node_and_parent_ctx(owner_node);
+                        self.flights
+                            .invalidate_departed_row_snapshot_for_node(owner_node, &self.tree);
                     } else {
                         let ctx = self.tree.stacking_ctx(idx);
                         self.mark_stacking_ctx_dirty(ctx);
@@ -9304,6 +9325,8 @@ impl Scene {
                         }
                         let ctx = self.tree.stacking_ctx(idx);
                         self.mark_stacking_ctx_dirty(ctx);
+                        self.flights
+                            .invalidate_departed_row_snapshot_for_node(idx, &self.tree);
                     }
                     if matches!(
                         property,
@@ -9353,6 +9376,8 @@ impl Scene {
                             };
                             self.mark_stacking_ctx_dirty(parent_ctx);
                             self.mark_stacking_ctx_dirty(self.tree.stacking_ctx(owner_node));
+                            self.flights
+                                .invalidate_departed_row_snapshot_for_node(owner_node, &self.tree);
                         }
                     }
                     if matches!(
@@ -9439,6 +9464,8 @@ impl Scene {
                 {
                     let ctx = self.tree.stacking_ctx(idx);
                     self.mark_stacking_ctx_dirty(ctx);
+                    self.flights
+                        .invalidate_departed_row_snapshot_for_node(idx, &self.tree);
                     return true;
                 }
                 return false;
@@ -9727,6 +9754,8 @@ impl Scene {
                         )
                     {
                         self.draw_order.mark_all_dirty();
+                        self.flights
+                            .invalidate_departed_row_snapshot_for_node(idx, &self.tree);
                     } else if self.tree.kind(idx) == NodeKind::ShaderPaint
                         && property == crate::shader::PROP_SHADER_PAINT_ASSET_ID
                         && let Some(owner_node) = self
@@ -13524,6 +13553,1927 @@ mod tests {
             pos_blue < pos_red,
             "lifted subtree must paint in-flow blue before z-index=10 red:\n{rec}"
         );
+    }
+
+    #[test]
+    fn back_flight_vacated_transferables_anchor_before_departing_overlays_forkful_topology() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+
+        // Helper: create a positioned 100x100 colored box under `parent` after `after`.
+        let add_pos_box =
+            |b: &mut NxcbBuilder, id: u64, parent: u64, after: Option<u64>, top: f32, color: u32| {
+                b.create(
+                    id,
+                    TYPE_LAYOUT_COMPONENT,
+                    Some(ObjectRef::Id(parent)),
+                    after.map(ObjectRef::Id),
+                )
+                .create(id + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(id)), None)
+                .set_unsigned(ObjectRef::Id(id + 1), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(id + 1), inset_top_kind, 1)
+                .set_number(ObjectRef::Id(id + 1), inset_top_kind + 1, top)
+                .set_unsigned(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND + 1, 100.0)
+                .create(id + 2, TYPE_FILL, Some(ObjectRef::Id(id)), None)
+                .create(id + 3, TYPE_SOLID_COLOR, Some(ObjectRef::Id(id + 2)), None)
+                .set_color(ObjectRef::Id(id + 3), PROP_SOLID_COLOR_VALUE, color);
+            };
+        let add_flight_rec = |b: &mut NxcbBuilder, id: u64, key: u32, progress: f32| {
+            b.create(id, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+                .set_unsigned(ObjectRef::Id(id), PROP_LIVE_FLIGHT_KEY, key)
+                .set_unsigned(ObjectRef::Id(id), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+                .set_number(ObjectRef::Id(id), PROP_LIVE_FLIGHT_PROGRESS, progress)
+                .set_number(ObjectRef::Id(id), PROP_LIVE_FLIGHT_FADE, 1.0);
+        };
+
+        // --- Variant A: Focus -> Goal topology (two transferables + Case-A CTA at end) ---
+        // Row B: table -> plate (transferable) -> circle -> sheet (transferable) -> copy -> B.cta (Case-A)
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_pos_box(&mut b, 10, 1, None, 0.0, 0xFF11_1111); // A.bg
+            add_pos_box(&mut b, 20, 1, Some(10), 250.0, 0xFF00_AAFF); // A.cta
+
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(101, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(100)), None)
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0)
+            .set_number(ObjectRef::Id(100), 18, 0.9);
+            add_pos_box(&mut b, 110, 100, None, 0.0, 0xFF22_2222); // B.table
+            add_pos_box(&mut b, 120, 100, Some(110), 20.0, 0xFF00_FF00); // plate (transferable)
+            add_pos_box(&mut b, 130, 100, Some(120), 40.0, 0xFFFF_FFFF); // B.circle
+            add_pos_box(&mut b, 140, 100, Some(130), 120.0, 0xFFEE_EEAA); // sheet (transferable)
+            add_pos_box(&mut b, 150, 100, Some(140), 140.0, 0xFF33_3333); // B.sheet_copy
+            add_pos_box(&mut b, 160, 100, Some(150), 250.0, 0xFFFF_0000); // B.cta (Case-A)
+            add_flight_rec(&mut b, 200, 1, 0.05);
+            add_flight_rec(&mut b, 201, 2, 0.05);
+            add_flight_rec(&mut b, 202, 3, 0.05);
+            add_flight_rec(&mut b, 203, 4, 0.05);
+            scene.apply_command_buffer(&b.finish()).expect("setup A");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), Some(ObjectRef::Id(10)))
+                .move_element(ObjectRef::Id(140), ObjectRef::Id(1), Some(ObjectRef::Id(120)))
+                .begin_flights(&[
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(200),
+                        element: ObjectRef::Id(20),
+                        from: ObjectRef::Id(160),
+                        to: ObjectRef::Id(20),
+                        anchor: ObjectRef::Id(160),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(201),
+                        element: ObjectRef::Id(160),
+                        from: ObjectRef::Id(160),
+                        to: ObjectRef::Id(20),
+                        anchor: ObjectRef::Id(160),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(202),
+                        element: ObjectRef::Id(120),
+                        from: ObjectRef::Id(120),
+                        to: ObjectRef::Id(120),
+                        anchor: ObjectRef::Id(120),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(203),
+                        element: ObjectRef::Id(140),
+                        from: ObjectRef::Id(140),
+                        to: ObjectRef::Id(140),
+                        anchor: ObjectRef::Id(140),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                ]);
+            scene.apply_command_buffer(&rev.finish()).expect("reverse A");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_table = rec.find("color=0xe6222222").expect("B.table at 0.9 row opacity");
+            let p_plate = rec.find("color=0xff00ff00").expect("lifted plate at full opacity");
+            let p_circle = rec.find("color=0xe6ffffff").expect("B.circle at 0.9 row opacity");
+            let p_sheet = rec.find("color=0xffeeeeaa").expect("lifted sheet at full opacity");
+            let p_copy = rec.find("color=0xe6333333").expect("B.sheet_copy at 0.9 row opacity");
+            let p_cta_a = rec.find("color=0xff00aaff").expect("A.cta");
+            let p_cta_b = rec.find("color=0xffff0000").expect("B.cta");
+            assert!(
+                p_table < p_plate
+                    && p_plate < p_circle
+                    && p_circle < p_sheet
+                    && p_sheet < p_copy
+                    && p_copy < p_cta_a
+                    && p_cta_a < p_cta_b,
+                "Variant A (Focus->Goal) must preserve departed plate & sheet slots before overlays:\n{rec}"
+            );
+        }
+
+        // --- Variant B: Labeled -> Snap topology (non-shared CTA after copy; only `back` is Case-A) ---
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_pos_box(&mut b, 10, 1, None, 0.0, 0xFF11_1111); // A.bg
+            add_pos_box(&mut b, 20, 1, Some(10), 10.0, 0xFF00_AAFF); // A.back
+
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(101, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(100)), None)
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_pos_box(&mut b, 110, 100, None, 0.0, 0xFF22_2222); // B.table
+            add_pos_box(&mut b, 120, 100, Some(110), 20.0, 0xFF00_FF00); // plate
+            add_pos_box(&mut b, 130, 100, Some(120), 40.0, 0xFFFF_FFFF); // B.pills
+            add_pos_box(&mut b, 140, 100, Some(130), 120.0, 0xFFEE_EEAA); // sheet
+            add_pos_box(&mut b, 150, 100, Some(140), 140.0, 0xFF33_3333); // B.copy
+            add_pos_box(&mut b, 160, 100, Some(150), 220.0, 0xFFAA_2200); // B.non_shared_cta
+            add_pos_box(&mut b, 170, 100, Some(160), 10.0, 0xFFFF_0000); // B.back (Case-A)
+            add_flight_rec(&mut b, 200, 1, 0.05);
+            add_flight_rec(&mut b, 201, 2, 0.05);
+            add_flight_rec(&mut b, 202, 3, 0.05);
+            add_flight_rec(&mut b, 203, 4, 0.05);
+            scene.apply_command_buffer(&b.finish()).expect("setup B");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), Some(ObjectRef::Id(10)))
+                .move_element(ObjectRef::Id(140), ObjectRef::Id(1), Some(ObjectRef::Id(120)))
+                .begin_flights(&[
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(200),
+                        element: ObjectRef::Id(20),
+                        from: ObjectRef::Id(170),
+                        to: ObjectRef::Id(20),
+                        anchor: ObjectRef::Id(170),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(201),
+                        element: ObjectRef::Id(170),
+                        from: ObjectRef::Id(170),
+                        to: ObjectRef::Id(20),
+                        anchor: ObjectRef::Id(170),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(202),
+                        element: ObjectRef::Id(120),
+                        from: ObjectRef::Id(120),
+                        to: ObjectRef::Id(120),
+                        anchor: ObjectRef::Id(120),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(203),
+                        element: ObjectRef::Id(140),
+                        from: ObjectRef::Id(140),
+                        to: ObjectRef::Id(140),
+                        anchor: ObjectRef::Id(140),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                ]);
+            scene.apply_command_buffer(&rev.finish()).expect("reverse B");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_table = rec.find("color=0xff222222").expect("B.table");
+            let p_plate = rec.find("color=0xff00ff00").expect("plate");
+            let p_pills = rec.find("color=0xffffffff").expect("B.pills");
+            let p_sheet = rec.find("color=0xffeeeeaa").expect("sheet");
+            let p_copy = rec.find("color=0xff333333").expect("B.copy");
+            let p_non_shared_cta = rec.find("color=0xffaa2200").expect("B.non_shared_cta");
+            let p_back_a = rec.find("color=0xff00aaff").expect("A.back");
+            let p_back_b = rec.find("color=0xffff0000").expect("B.back");
+            assert!(
+                p_table < p_plate
+                    && p_plate < p_pills
+                    && p_pills < p_sheet
+                    && p_sheet < p_copy
+                    && p_copy < p_non_shared_cta
+                    && p_non_shared_cta < p_back_a
+                    && p_back_a < p_back_b,
+                "Variant B (Labeled->Snap) must keep sheet before copy & non-shared CTA:\n{rec}"
+            );
+        }
+
+        // --- Variant C: Snap -> Welcome topology (ZERO Case-A static shared elements) ---
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_pos_box(&mut b, 10, 1, None, 0.0, 0xFF11_1111); // A.bg
+
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(101, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(100)), None)
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_pos_box(&mut b, 110, 100, None, 0.0, 0xFF22_2222); // B.table
+            add_pos_box(&mut b, 120, 100, Some(110), 20.0, 0xFF00_FF00); // plate
+            add_pos_box(&mut b, 130, 100, Some(120), 40.0, 0xFFFF_FFFF); // B.viewfinder
+            add_pos_box(&mut b, 140, 100, Some(130), 120.0, 0xFFEE_EEAA); // sheet
+            add_pos_box(&mut b, 150, 100, Some(140), 220.0, 0xFFAA_2200); // B.shutter
+            add_flight_rec(&mut b, 202, 3, 0.05);
+            add_flight_rec(&mut b, 203, 4, 0.05);
+            scene.apply_command_buffer(&b.finish()).expect("setup C");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), Some(ObjectRef::Id(10)))
+                .move_element(ObjectRef::Id(140), ObjectRef::Id(1), Some(ObjectRef::Id(120)))
+                .begin_flights(&[
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(202),
+                        element: ObjectRef::Id(120),
+                        from: ObjectRef::Id(120),
+                        to: ObjectRef::Id(120),
+                        anchor: ObjectRef::Id(120),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(203),
+                        element: ObjectRef::Id(140),
+                        from: ObjectRef::Id(140),
+                        to: ObjectRef::Id(140),
+                        anchor: ObjectRef::Id(140),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                ]);
+            scene.apply_command_buffer(&rev.finish()).expect("reverse C");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_table = rec.find("color=0xff222222").expect("B.table");
+            let p_plate = rec.find("color=0xff00ff00").expect("plate");
+            let p_viewfinder = rec.find("color=0xffffffff").expect("B.viewfinder");
+            let p_sheet = rec.find("color=0xffeeeeaa").expect("sheet");
+            let p_shutter = rec.find("color=0xffaa2200").expect("B.shutter");
+            assert!(
+                p_table < p_plate
+                    && p_plate < p_viewfinder
+                    && p_viewfinder < p_sheet
+                    && p_sheet < p_shutter,
+                "Variant C (Snap->Welcome, zero Case-A flights) must keep plate before viewfinder and sheet before shutter:\n{rec}"
+            );
+        }
+    }
+
+    #[test]
+    fn back_flight_adjacent_transferables_preserve_departed_order_regardless_of_move_order() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let add_pos_box =
+            |b: &mut NxcbBuilder, id: u64, parent: u64, after: Option<u64>, top: f32, color: u32| {
+                b.create(
+                    id,
+                    TYPE_LAYOUT_COMPONENT,
+                    Some(ObjectRef::Id(parent)),
+                    after.map(ObjectRef::Id),
+                )
+                .create(id + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(id)), None)
+                .set_unsigned(ObjectRef::Id(id + 1), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(id + 1), inset_top_kind, 1)
+                .set_number(ObjectRef::Id(id + 1), inset_top_kind + 1, top)
+                .set_unsigned(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND + 1, 100.0)
+                .create(id + 2, TYPE_FILL, Some(ObjectRef::Id(id)), None)
+                .create(id + 3, TYPE_SOLID_COLOR, Some(ObjectRef::Id(id + 2)), None)
+                .set_color(ObjectRef::Id(id + 3), PROP_SOLID_COLOR_VALUE, color);
+            };
+
+        for (move_second_first, has_trailing_sibling) in
+            [(false, true), (true, true), (false, false), (true, false)]
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(101, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(100)), None)
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_pos_box(&mut b, 110, 100, None, 0.0, 0xFF11_1111); // B.bg
+            add_pos_box(&mut b, 120, 100, Some(110), 20.0, 0xFF00_FF00); // first (green)
+            add_pos_box(&mut b, 130, 100, Some(120), 40.0, 0xFF00_00FF); // second (blue)
+            if has_trailing_sibling {
+                add_pos_box(&mut b, 140, 100, Some(130), 60.0, 0xFFFF_FF00); // B.after (yellow)
+            }
+            for (rec_id, key) in [(200u64, 1u32), (201, 2)] {
+                b.create(rec_id, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+                    .set_unsigned(ObjectRef::Id(rec_id), PROP_LIVE_FLIGHT_KEY, key)
+                    .set_unsigned(ObjectRef::Id(rec_id), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+                    .set_number(ObjectRef::Id(rec_id), PROP_LIVE_FLIGHT_PROGRESS, 0.1)
+                    .set_number(ObjectRef::Id(rec_id), PROP_LIVE_FLIGHT_FADE, 1.0);
+            }
+            scene.apply_command_buffer(&b.finish()).expect("setup");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            // Intentionally place `second` BEFORE `first` in Row A AND pass `second`
+            // first to `BeginFlights` to prove departed Row B order wins over both!
+            if move_second_first {
+                rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None)
+                    .move_element(ObjectRef::Id(120), ObjectRef::Id(1), Some(ObjectRef::Id(130)));
+            } else {
+                rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                    .move_element(ObjectRef::Id(130), ObjectRef::Id(1), None);
+            }
+            rev.begin_flights(&[
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(201),
+                    element: ObjectRef::Id(130),
+                    from: ObjectRef::Id(130),
+                    to: ObjectRef::Id(130),
+                    anchor: ObjectRef::Id(130),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                },
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(120),
+                    from: ObjectRef::Id(120),
+                    to: ObjectRef::Id(120),
+                    anchor: ObjectRef::Id(120),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                },
+            ]);
+            scene.apply_command_buffer(&rev.finish()).expect("reverse");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_bg = rec.find("color=0xff111111").expect("B.bg");
+            let p_first = rec.find("color=0xff00ff00").expect("first green");
+            let p_second = rec.find("color=0xff0000ff").expect("second blue");
+            assert!(
+                p_bg < p_first && p_first < p_second,
+                "move_second_first={move_second_first} trailing={has_trailing_sibling}: departed order first < second broken:\n{rec}"
+            );
+            if has_trailing_sibling {
+                let p_after = rec.find("color=0xffffff00").expect("B.after yellow");
+                assert!(
+                    p_second < p_after,
+                    "move_second_first={move_second_first}: second must paint before B.after:\n{rec}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn back_flight_mixed_static_positioned_and_z_index_siblings_preserve_css_paint_order() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        // Row A (1)
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+        // Row B (100) with explicit z-index=0 stacking context so negative z-index stays inside Row B.
+        b.create(
+            100,
+            TYPE_LAYOUT_COMPONENT,
+            Some(ObjectRef::Loaded(0)),
+            Some(ObjectRef::Id(1)),
+        )
+        .create(101, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(100)), None)
+        .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+        .set_unsigned(ObjectRef::Id(101), css_keys::Z_INDEX_KIND, 1)
+        .set_number(ObjectRef::Id(101), css_keys::Z_INDEX, 0.0)
+        .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+        .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+
+        let add_box = |b: &mut NxcbBuilder,
+                       id: u64,
+                       after: Option<u64>,
+                       position: Option<u32>,
+                       z_index: Option<f32>,
+                       color: u32| {
+            b.create(
+                id,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(100)),
+                after.map(ObjectRef::Id),
+            )
+            .create(id + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(id)), None)
+            .set_unsigned(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND + 1, 80.0);
+            if let Some(pos) = position {
+                b.set_unsigned(ObjectRef::Id(id + 1), css_keys::POSITION, pos);
+            }
+            if let Some(z) = z_index {
+                b.set_unsigned(ObjectRef::Id(id + 1), css_keys::Z_INDEX_KIND, 1)
+                    .set_number(ObjectRef::Id(id + 1), css_keys::Z_INDEX, z);
+            }
+            b.create(id + 2, TYPE_FILL, Some(ObjectRef::Id(id)), None)
+                .create(id + 3, TYPE_SOLID_COLOR, Some(ObjectRef::Id(id + 2)), None)
+                .set_color(ObjectRef::Id(id + 3), PROP_SOLID_COLOR_VALUE, color);
+        };
+
+        // DOM order: bg_static (0), carried_pos (1), late_static (2), overlay_pos (3), badge_z10 (4), neg_bg (5)
+        // True CSS paint order: neg_bg < bg_static < late_static < carried_pos < overlay_pos < badge_z10
+        add_box(&mut b, 110, None, None, None, 0xFF11_1111); // bg_static (in-flow)
+        add_box(&mut b, 120, Some(110), Some(2), None, 0xFF00_FF00); // carried_pos (positioned z:auto)
+        add_box(&mut b, 130, Some(120), None, None, 0xFF22_2222); // late_static (in-flow, DOM after carried!)
+        add_box(&mut b, 140, Some(130), Some(2), None, 0xFFFF_FFFF); // overlay_pos (positioned z:auto)
+        add_box(&mut b, 150, Some(140), Some(2), Some(10.0), 0xFFFF_0000); // badge_z10 (z:10)
+        add_box(&mut b, 160, Some(150), Some(2), Some(-1.0), 0xFF00_00FF); // neg_bg (z:-1, DOM last!)
+
+        b.create(200, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(200), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(200), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(200), PROP_LIVE_FLIGHT_PROGRESS, 0.1)
+            .set_number(ObjectRef::Id(200), PROP_LIVE_FLIGHT_FADE, 1.0);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.016);
+
+        let mut rev = NxcbBuilder::new();
+        rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(200),
+                element: ObjectRef::Id(120),
+                from: ObjectRef::Id(120),
+                to: ObjectRef::Id(120),
+                anchor: ObjectRef::Id(120),
+                from_row_root: Some(ObjectRef::Id(100)),
+                to_row_root: Some(ObjectRef::Id(1)),
+            }]);
+        scene.apply_command_buffer(&rev.finish()).expect("reverse");
+        scene.advance(0.016);
+
+        let mut factory = nux_render_api::RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = scene.draw(&mut renderer, &mut factory);
+        let rec = factory.canonical_recording().stream().to_owned();
+        let p_neg = rec.find("color=0xff0000ff").expect("neg_bg");
+        let p_bg_static = rec.find("color=0xff111111").expect("bg_static");
+        let p_late_static = rec.find("color=0xff222222").expect("late_static");
+        let p_carried = rec.find("color=0xff00ff00").expect("carried_pos");
+        let p_overlay = rec.find("color=0xffffffff").expect("overlay_pos");
+        let p_z10 = rec.find("color=0xffff0000").expect("badge_z10");
+        assert!(
+            p_neg < p_bg_static
+                && p_bg_static < p_late_static
+                && p_late_static < p_carried
+                && p_carried < p_overlay
+                && p_overlay < p_z10,
+            "mixed static/positioned/z-index back-flight must follow CSS Appendix E paint order:\n{rec}"
+        );
+    }
+
+    #[test]
+    fn back_flight_nested_container_asleep_sibling_midflight_reversal_and_drop_cleanup() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        let add_pos_box =
+            |b: &mut NxcbBuilder, id: u64, parent: u64, after: Option<u64>, color: u32| {
+                b.create(
+                    id,
+                    TYPE_LAYOUT_COMPONENT,
+                    Some(ObjectRef::Id(parent)),
+                    after.map(ObjectRef::Id),
+                )
+                .create(id + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(id)), None)
+                .set_unsigned(ObjectRef::Id(id + 1), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND + 1, 100.0)
+                .create(id + 2, TYPE_FILL, Some(ObjectRef::Id(id)), None)
+                .create(id + 3, TYPE_SOLID_COLOR, Some(ObjectRef::Id(id + 2)), None)
+                .set_color(ObjectRef::Id(id + 3), PROP_SOLID_COLOR_VALUE, color);
+            };
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        // Row A (1)
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+        // Row B (100) -> nested container B.card (110) -> [carried (120), asleep_sib (130), awake_sib (140)],
+        // followed in Row B by B.after_card (150).
+        b.create(
+            100,
+            TYPE_LAYOUT_COMPONENT,
+            Some(ObjectRef::Loaded(0)),
+            Some(ObjectRef::Id(1)),
+        )
+        .create(101, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(100)), None)
+        .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+        .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+        .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+        add_pos_box(&mut b, 110, 100, None, 0xFF11_1111); // B.card (nested container)
+        add_pos_box(&mut b, 120, 110, None, 0xFF00_FF00); // carried (green)
+        add_pos_box(&mut b, 130, 110, Some(120), 0xFFAA_00AA); // asleep_sib (sleeping)
+        add_pos_box(&mut b, 140, 110, Some(130), 0xFFFF_FFFF); // awake_sib (white)
+        add_pos_box(&mut b, 150, 100, Some(110), 0xFFFF_0000); // B.after_card (red)
+        b.sleep(true, &[ObjectRef::Id(130)]);
+        b.create(200, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(200), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(200), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(200), PROP_LIVE_FLIGHT_PROGRESS, 0.3)
+            .set_number(ObjectRef::Id(200), PROP_LIVE_FLIGHT_FADE, 1.0);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.016);
+
+        // 1. Start a forward flight while `carried` is in Row B (so `carried` is actively lifted).
+        let mut fwd = NxcbBuilder::new();
+        fwd.begin_flights(&[SurfaceFlightRef {
+            record: ObjectRef::Id(200),
+            element: ObjectRef::Id(120),
+            from: ObjectRef::Id(120),
+            to: ObjectRef::Id(120),
+            anchor: ObjectRef::Id(120),
+            from_row_root: Some(ObjectRef::Id(1)),
+            to_row_root: Some(ObjectRef::Id(100)),
+        }]);
+        scene.apply_command_buffer(&fwd.finish()).expect("fwd");
+        scene.advance(0.016);
+        assert!(
+            scene.flights.has_active_surface_lifts(),
+            "carried must be actively lifted before mid-flight reversal"
+        );
+
+        // 2. Interrupt mid-flight: Move `carried` back into Row A and start reverse flight.
+        let mut rev = NxcbBuilder::new();
+        rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(200),
+                element: ObjectRef::Id(120),
+                from: ObjectRef::Id(120),
+                to: ObjectRef::Id(120),
+                anchor: ObjectRef::Id(120),
+                from_row_root: Some(ObjectRef::Id(100)),
+                to_row_root: Some(ObjectRef::Id(1)),
+            }]);
+        scene.apply_command_buffer(&rev.finish()).expect("rev");
+        scene.advance(0.016);
+
+        let mut factory = nux_render_api::RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = scene.draw(&mut renderer, &mut factory);
+        let rec = factory.canonical_recording().stream().to_owned();
+        let p_card = rec.find("color=0xff111111").expect("B.card");
+        let p_carried = rec.find("color=0xff00ff00").expect("carried");
+        let p_awake = rec.find("color=0xffffffff").expect("awake_sib");
+        let p_after_card = rec.find("color=0xffff0000").expect("B.after_card");
+        assert!(
+            p_card < p_carried && p_carried < p_awake && p_awake < p_after_card,
+            "mid-flight reversal must skip asleep sibling and anchor inside B.card before awake_sib:\n{rec}"
+        );
+
+        // 3. Drop `awake_sib` mid-flight: no surviving following sibling remains in `B.card`,
+        //    so `carried` must anchor at `EndOfContainer(B.card)` strictly BEFORE `B.after_card`!
+        let mut drop_sib = NxcbBuilder::new();
+        drop_sib.drop_element(ObjectRef::Id(140));
+        scene
+            .apply_command_buffer(&drop_sib.finish())
+            .expect("drop awake_sib");
+        scene.advance(0.016);
+
+        let mut factory2 = nux_render_api::RecordingFactory::new();
+        let mut renderer2 = factory2.make_renderer();
+        let _ = scene.draw(&mut renderer2, &mut factory2);
+        let rec2 = factory2.canonical_recording().stream().to_owned();
+        let p_card2 = rec2.find("color=0xff111111").expect("B.card2");
+        let p_carried2 = rec2.find("color=0xff00ff00").expect("carried2");
+        let p_after_card2 = rec2.find("color=0xffff0000").expect("B.after_card2");
+        assert!(
+            p_card2 < p_carried2 && p_carried2 < p_after_card2,
+            "after dropping awake_sib, carried must stay at EndOfContainer(B.card) before B.after_card:\n{rec2}"
+        );
+
+        // 4. End flights and confirm zero stale lift / pre-move state remains.
+        let mut end = NxcbBuilder::new();
+        end.end_flights();
+        scene.apply_command_buffer(&end.finish()).expect("end");
+        scene.advance(0.016);
+        assert!(!scene.flights.has_active_surface_lifts());
+    }
+
+    #[test]
+    fn back_flight_escaped_wrappers_non_isolating_rows_lifted_parent_and_post_move_z_reorder() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        let add_box = |b: &mut NxcbBuilder,
+                       id: u64,
+                       parent: u64,
+                       after: Option<u64>,
+                       position: Option<u32>,
+                       z_index: Option<f32>,
+                       color: u32| {
+            b.create(
+                id,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(parent)),
+                after.map(ObjectRef::Id),
+            )
+            .create(
+                id + 1,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(id)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND + 1, 80.0);
+            if let Some(pos) = position {
+                b.set_unsigned(ObjectRef::Id(id + 1), css_keys::POSITION, pos);
+            }
+            if let Some(z) = z_index {
+                b.set_unsigned(ObjectRef::Id(id + 1), css_keys::Z_INDEX_KIND, 1)
+                    .set_number(ObjectRef::Id(id + 1), css_keys::Z_INDEX, z);
+            }
+            b.create(id + 2, TYPE_FILL, Some(ObjectRef::Id(id)), None)
+                .create(id + 3, TYPE_SOLID_COLOR, Some(ObjectRef::Id(id + 2)), None)
+                .set_color(ObjectRef::Id(id + 3), PROP_SOLID_COLOR_VALUE, color);
+        };
+        let add_flight_rec = |b: &mut NxcbBuilder, id: u64, key: u32| {
+            b.create(id, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+                .set_unsigned(ObjectRef::Id(id), PROP_LIVE_FLIGHT_KEY, key)
+                .set_unsigned(ObjectRef::Id(id), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+                .set_number(ObjectRef::Id(id), PROP_LIVE_FLIGHT_PROGRESS, 0.1)
+                .set_number(ObjectRef::Id(id), PROP_LIVE_FLIGHT_FADE, 1.0);
+        };
+
+        // 1. Escaped positioned descendant inside a static sibling wrapper:
+        //    Row B: carried (pos) -> wrapper (static) -> overlay (pos)
+        //    Paint order must remain: wrapper -> carried -> overlay.
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 110, 100, None, Some(2), None, 0xFF00_FF00); // carried (pos)
+            add_box(&mut b, 120, 100, Some(110), None, None, 0xFF11_1111); // wrapper (static)
+            add_box(&mut b, 130, 120, None, Some(2), None, 0xFFFF_FFFF); // overlay (pos inside wrapper)
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 1");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(110), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(110),
+                    from: ObjectRef::Id(110),
+                    to: ObjectRef::Id(110),
+                    anchor: ObjectRef::Id(110),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 1");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_wrapper = rec.find("color=0xff111111").expect("wrapper");
+            let p_carried = rec.find("color=0xff00ff00").expect("carried");
+            let p_overlay = rec.find("color=0xffffffff").expect("overlay");
+            assert!(
+                p_wrapper < p_carried && p_carried < p_overlay,
+                "carried must stay between static wrapper and its escaped positioned overlay:\n{rec}"
+            );
+        }
+
+        // 2. Escaped positioned child inside a static non-isolating parent with no following sibling:
+        //    Row B -> static parent -> [pos_1, pos_2 (moved)]
+        //    Paint order must remain: parent -> pos_1 -> pos_2 (NOT parent -> pos_2 -> pos_1).
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 110, 100, None, None, None, 0xFF11_1111); // static parent
+            add_box(&mut b, 120, 110, None, Some(2), None, 0xFF00_00FF); // pos_1
+            add_box(&mut b, 130, 110, Some(120), Some(2), None, 0xFF00_FF00); // pos_2 (moved)
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 2");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(130),
+                    from: ObjectRef::Id(130),
+                    to: ObjectRef::Id(130),
+                    anchor: ObjectRef::Id(130),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 2");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_parent = rec.find("color=0xff111111").expect("parent");
+            let p_pos1 = rec.find("color=0xff0000ff").expect("pos_1");
+            let p_pos2 = rec.find("color=0xff00ff00").expect("pos_2");
+            assert!(
+                p_parent < p_pos1 && p_pos1 < p_pos2,
+                "escaped pos_2 must stay after pos_1 in Row B's paint scope:\n{rec}"
+            );
+        }
+
+        // 3. Unisolated positioned z:auto upper_row with a z:10 child + external overlay after row:
+        //    ROOT -> [Row A, Row B (pos z:auto, no ctx) -> [carried, badge (z:10)], external_overlay (pos z:auto)]
+        //    badge escapes Row B above external_overlay, so carried MUST stay below external_overlay!
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 110, 100, None, Some(2), None, 0xFF00_FF00); // carried (pos z:auto)
+            add_box(&mut b, 120, 100, Some(110), Some(2), Some(10.0), 0xFFFF_0000); // badge (z:10 escapes Row B!)
+            b.create(
+                150,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(100)),
+            )
+            .create(
+                151,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(150)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(151), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(151), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(151), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(151), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(151), css_keys::HEIGHT_KIND + 1, 80.0)
+            .create(152, TYPE_FILL, Some(ObjectRef::Id(150)), None)
+            .create(153, TYPE_SOLID_COLOR, Some(ObjectRef::Id(152)), None)
+            .set_color(ObjectRef::Id(153), PROP_SOLID_COLOR_VALUE, 0xFFFF_FFFF); // external_overlay
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 3");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(110), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(110),
+                    from: ObjectRef::Id(110),
+                    to: ObjectRef::Id(110),
+                    anchor: ObjectRef::Id(110),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 3");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_carried = rec.find("color=0xff00ff00").expect("carried");
+            let p_ext = rec.find("color=0xffffffff").expect("external_overlay");
+            let p_badge = rec.find("color=0xffff0000").expect("badge z:10");
+            assert!(
+                p_carried < p_ext && p_ext < p_badge,
+                "carried must stay below external_overlay when z:10 badge escapes unisolated Row B:\n{rec}"
+            );
+        }
+
+        // 4. Lifted opaque Case-A parent `card` containing `[carried (moved), copy]`,
+        //    with `carried` passed BEFORE `card` in `BeginFlights`:
+        //    `card` MUST still paint before `carried` (never obscure `carried`).
+        for with_copy in [true, false] {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 10, 1, None, Some(2), None, 0xFF00_AAFF); // A.card target
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 110, 100, None, Some(2), None, 0xFFFF_0000); // B.card (lifted Case-A)
+            add_box(&mut b, 120, 110, None, Some(2), None, 0xFF00_FF00); // carried child
+            if with_copy {
+                add_box(&mut b, 130, 110, Some(120), Some(2), None, 0xFFFF_FFFF); // copy sibling
+            }
+            add_flight_rec(&mut b, 200, 1);
+            add_flight_rec(&mut b, 201, 2);
+            scene.apply_command_buffer(&b.finish()).expect("setup 4");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            // Pass `carried` FIRST (flight_idx 0) before `B.card` (flight_idx 1).
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), Some(ObjectRef::Id(10)))
+                .begin_flights(&[
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(200),
+                        element: ObjectRef::Id(120),
+                        from: ObjectRef::Id(120),
+                        to: ObjectRef::Id(120),
+                        anchor: ObjectRef::Id(120),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(201),
+                        element: ObjectRef::Id(110),
+                        from: ObjectRef::Id(110),
+                        to: ObjectRef::Id(10),
+                        anchor: ObjectRef::Id(110),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                ]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 4");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_card = rec.find("color=0xffff0000").expect("B.card");
+            let p_carried = rec.find("color=0xff00ff00").expect("carried");
+            assert!(
+                p_card < p_carried,
+                "with_copy={with_copy}: lifted opaque B.card must paint before its vacated child:\n{rec}"
+            );
+        }
+
+        // 5. Post-move z-index change on a captured successor:
+        //    Row B (stacking ctx): [carried, overlay, shared_cta]
+        //    After Move, raise overlay to z:10 -> carried must anchor before shared_cta,
+        //    NOT jump over shared_cta to overlay!
+        //    Also verify lowering a successor to z:-1 does NOT pull carried behind Row B bg!
+        for raise_to_pos_z in [true, false] {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 10, 1, None, Some(2), None, 0xFF00_AAFF); // A.cta
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::Z_INDEX, 0.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(102, TYPE_FILL, Some(ObjectRef::Id(100)), None)
+            .create(103, TYPE_SOLID_COLOR, Some(ObjectRef::Id(102)), None)
+            .set_color(ObjectRef::Id(103), PROP_SOLID_COLOR_VALUE, 0xFF22_2222); // Row B bg
+            add_box(&mut b, 110, 100, None, Some(2), None, 0xFF00_FF00); // carried
+            add_box(&mut b, 120, 100, Some(110), Some(2), None, 0xFFFF_FFFF); // overlay
+            add_box(&mut b, 130, 100, Some(120), Some(2), None, 0xFFFF_0000); // B.cta
+            add_flight_rec(&mut b, 200, 1);
+            add_flight_rec(&mut b, 201, 2);
+            scene.apply_command_buffer(&b.finish()).expect("setup 5");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(110), ObjectRef::Id(1), None)
+                .set_unsigned(ObjectRef::Id(121), css_keys::Z_INDEX_KIND, 1)
+                .set_number(
+                    ObjectRef::Id(121),
+                    css_keys::Z_INDEX,
+                    if raise_to_pos_z { 10.0 } else { -1.0 },
+                )
+                .begin_flights(&[
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(200),
+                        element: ObjectRef::Id(110),
+                        from: ObjectRef::Id(110),
+                        to: ObjectRef::Id(110),
+                        anchor: ObjectRef::Id(110),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(201),
+                        element: ObjectRef::Id(130),
+                        from: ObjectRef::Id(130),
+                        to: ObjectRef::Id(10),
+                        anchor: ObjectRef::Id(130),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                ]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 5");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_bg = rec.find("color=0xff222222").expect("Row B bg");
+            let p_carried = rec.find("color=0xff00ff00").expect("carried");
+            let p_overlay = rec.find("color=0xffffffff").expect("overlay");
+            let p_cta = rec.find("color=0xffff0000").expect("B.cta");
+            if raise_to_pos_z {
+                assert!(
+                    p_bg < p_carried && p_carried < p_cta && p_cta < p_overlay,
+                    "raising overlay to z:10 must anchor carried before B.cta:\n{rec}"
+                );
+            } else {
+                assert!(
+                    p_overlay < p_bg && p_bg < p_carried && p_carried < p_cta,
+                    "lowering overlay to z:-1 must not pull carried behind Row B bg:\n{rec}"
+                );
+            }
+        }
+
+        // 6. Ordinary same-parent reorder batch skips paint-slot capture completely.
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            let mut prev: Option<u64> = None;
+            for i in 0..200u64 {
+                let id = 10 + i * 2;
+                b.create(
+                    id,
+                    TYPE_LAYOUT_COMPONENT,
+                    Some(ObjectRef::Id(1)),
+                    prev.map(ObjectRef::Id),
+                )
+                .create(
+                    id + 1,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(id)),
+                    None,
+                );
+                prev = Some(id);
+            }
+            scene.apply_command_buffer(&b.finish()).expect("setup 6");
+            scene.advance(0.016);
+
+            let mut reorder = NxcbBuilder::new();
+            for i in 0..200u64 {
+                let id = 10 + i * 2;
+                reorder.move_element(ObjectRef::Id(id), ObjectRef::Id(1), None);
+            }
+            scene
+                .apply_command_buffer(&reorder.finish())
+                .expect("reorder 6");
+            assert_eq!(
+                scene.flights.recently_moved_slot_count(),
+                0,
+                "same-parent reorders must not capture departed paint-order snapshots"
+            );
+        }
+
+        // 7. Round 2 regressions:
+        //    (a) Unisolated row starts fading after `Move`, pulling a `z:10` badge back inside `ur`.
+        //    (b) Escaped `z:5, z:7 (carried), z:9` children in an unisolated `z:auto` row preserve `5 < 7 < 9`.
+        //    (c) Intervening `Create` between two cross-row moves invalidates cached departure snapshot.
+        //    (d) Nested opaque `z:0` card background guard when sibling drops to `z:-1` after `Move`.
+        //    (e) `z:-1` carried node stays before non-clipping `z:0` row background (`carried < row_bg < content`).
+        // (a) Fading row pulls z:10 badge back in
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 110, 100, None, Some(2), None, 0xFF00_FF00); // carried
+            add_box(&mut b, 120, 100, Some(110), Some(2), Some(10.0), 0xFFFF_0000); // badge z:10
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 7a");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(110), ObjectRef::Id(1), None)
+                .set_number(ObjectRef::Id(100), 18, 0.9) // row starts fading -> becomes stacking ctx!
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(110),
+                    from: ObjectRef::Id(110),
+                    to: ObjectRef::Id(110),
+                    anchor: ObjectRef::Id(110),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 7a");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_carried = rec.find("color=0xff00ff00").expect("carried");
+            let p_badge = rec.find("color=0xe6ff0000").expect("badge at 0.9 fade");
+            assert!(
+                p_carried < p_badge,
+                "fading row pulling z:10 badge back inside must keep carried < badge:\n{rec}"
+            );
+        }
+
+        // (b) Escaped z:5, z:7 (carried), z:9 inside unisolated positioned z:auto row
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 110, 100, None, Some(2), Some(5.0), 0xFF00_00FF); // z:5
+            add_box(&mut b, 120, 100, Some(110), Some(2), Some(7.0), 0xFF00_FF00); // z:7 (carried)
+            add_box(&mut b, 130, 100, Some(120), Some(2), Some(9.0), 0xFFFF_0000); // z:9
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 7b");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(120),
+                    from: ObjectRef::Id(120),
+                    to: ObjectRef::Id(120),
+                    anchor: ObjectRef::Id(120),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 7b");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_z5 = rec.find("color=0xff0000ff").expect("z:5");
+            let p_z7 = rec.find("color=0xff00ff00").expect("z:7 carried");
+            let p_z9 = rec.find("color=0xffff0000").expect("z:9");
+            assert!(
+                p_z5 < p_z7 && p_z7 < p_z9,
+                "escaped z:7 carried child must preserve z:5 < z:7 < z:9:\n{rec}"
+            );
+        }
+
+        // (c) Intervening Create between two cross-row moves invalidates cached departure snapshot
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 110, 100, None, Some(2), None, 0xFF11_1111); // unrelated child
+            add_box(&mut b, 120, 100, Some(110), Some(2), None, 0xFF00_FF00); // carried
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 7c");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(110), ObjectRef::Id(1), None); // primes Row B snapshot
+            add_box(&mut rev, 210, 100, Some(120), Some(2), None, 0xFFFF_FFFF); // new overlay after carried!
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(120),
+                    from: ObjectRef::Id(120),
+                    to: ObjectRef::Id(120),
+                    anchor: ObjectRef::Id(120),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 7c");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_carried = rec.find("color=0xff00ff00").expect("carried");
+            let p_new_overlay = rec.find("color=0xffffffff").expect("new overlay");
+            assert!(
+                p_carried < p_new_overlay,
+                "intervening Create after first move must invalidate cached snapshot so carried < new_overlay:\n{rec}"
+            );
+        }
+
+        // (d) Nested opaque z:0 card background guard when sibling drops to z:-1 after Move
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::Z_INDEX, 0.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 110, 100, None, Some(2), Some(0.0), 0xFFFF_0000); // z:0 card (non-clipping)
+            add_box(&mut b, 120, 110, None, Some(2), None, 0xFF00_FF00); // carried inside card
+            add_box(&mut b, 130, 110, Some(120), Some(2), None, 0xFFFF_FFFF); // overlay -> drops to z:-1
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 7d");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                .set_unsigned(ObjectRef::Id(131), css_keys::Z_INDEX_KIND, 1)
+                .set_number(ObjectRef::Id(131), css_keys::Z_INDEX, -1.0)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(120),
+                    from: ObjectRef::Id(120),
+                    to: ObjectRef::Id(120),
+                    anchor: ObjectRef::Id(120),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 7d");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_overlay = rec.find("color=0xffffffff").expect("overlay z:-1");
+            let p_card = rec.find("color=0xffff0000").expect("card bg");
+            let p_carried = rec.find("color=0xff00ff00").expect("carried");
+            assert!(
+                p_overlay < p_card && p_card < p_carried,
+                "lowering nested overlay to z:-1 must not pull carried behind card bg:\n{rec}"
+            );
+        }
+
+        // (e) Negative-z carried node stays before non-clipping z:0 row background
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::Z_INDEX, 0.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(102, TYPE_FILL, Some(ObjectRef::Id(100)), None)
+            .create(103, TYPE_SOLID_COLOR, Some(ObjectRef::Id(102)), None)
+            .set_color(ObjectRef::Id(103), PROP_SOLID_COLOR_VALUE, 0xFF22_2222); // row bg
+            add_box(&mut b, 110, 100, None, Some(2), Some(-1.0), 0xFF00_FF00); // carried z:-1
+            add_box(&mut b, 120, 100, Some(110), Some(2), None, 0xFFFF_FFFF); // content
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 7e");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(110), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(110),
+                    from: ObjectRef::Id(110),
+                    to: ObjectRef::Id(110),
+                    anchor: ObjectRef::Id(110),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 7e");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_carried = rec.find("color=0xff00ff00").expect("carried z:-1");
+            let p_row_bg = rec.find("color=0xff222222").expect("row bg");
+            let p_content = rec.find("color=0xffffffff").expect("content");
+            assert!(
+                p_carried < p_row_bg && p_row_bg < p_content,
+                "z:-1 carried node must remain before non-clipping z:0 row background:\n{rec}"
+            );
+        }
+
+        // 8. Round 3 regressions:
+        //    (a) Adjacent transferables preserve departed order across an intervening
+        //        destination-row width edit AND across an intervening departed-row paint edit.
+        for invalidate_departed_row in [false, true] {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 110, 100, None, Some(2), None, 0xFF00_FF00); // first (green)
+            add_box(&mut b, 120, 100, Some(110), Some(2), None, 0xFF00_00FF); // second (blue)
+            add_box(&mut b, 130, 100, Some(120), Some(2), None, 0xFFFF_FFFF); // after (white)
+            add_flight_rec(&mut b, 200, 1);
+            add_flight_rec(&mut b, 201, 2);
+            scene.apply_command_buffer(&b.finish()).expect("setup 8a");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(110), ObjectRef::Id(1), None);
+            if invalidate_departed_row {
+                // Force snapshot invalidation inside Row B between the two moves.
+                rev.set_unsigned(ObjectRef::Id(131), css_keys::Z_INDEX_KIND, 1)
+                    .set_number(ObjectRef::Id(131), css_keys::Z_INDEX, 0.0);
+            } else {
+                // Unrelated destination width change on Row A must not break order or snapshot sharing.
+                rev.set_number(ObjectRef::Id(111), css_keys::WIDTH_KIND + 1, 120.0);
+            }
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                .begin_flights(&[
+                    // Reversed flight order: second (0), first (1).
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(201),
+                        element: ObjectRef::Id(120),
+                        from: ObjectRef::Id(120),
+                        to: ObjectRef::Id(120),
+                        anchor: ObjectRef::Id(120),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(200),
+                        element: ObjectRef::Id(110),
+                        from: ObjectRef::Id(110),
+                        to: ObjectRef::Id(110),
+                        anchor: ObjectRef::Id(110),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                ]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 8a");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_first = rec.find("color=0xff00ff00").expect("first");
+            let p_second = rec.find("color=0xff0000ff").expect("second");
+            let p_after = rec.find("color=0xffffffff").expect("after");
+            assert!(
+                p_first < p_second && p_second < p_after,
+                "invalidate={invalidate_departed_row}: departed order first < second < after broken:\n{rec}"
+            );
+        }
+
+        // (b) Escaped z:7 carried + z:10 badge inside unisolated row + external z:8 overlay in ROOT:
+        //     must preserve 7 < 8 < 10 (not jump over external z:8!).
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 110, 100, None, Some(2), Some(7.0), 0xFF00_FF00); // carried z:7
+            add_box(&mut b, 120, 100, Some(110), Some(2), Some(10.0), 0xFFFF_0000); // badge z:10
+            b.create(
+                150,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(100)),
+            )
+            .create(
+                151,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(150)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(151), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(151), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(151), css_keys::Z_INDEX, 8.0)
+            .set_unsigned(ObjectRef::Id(151), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(151), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(151), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(151), css_keys::HEIGHT_KIND + 1, 80.0)
+            .create(152, TYPE_FILL, Some(ObjectRef::Id(150)), None)
+            .create(153, TYPE_SOLID_COLOR, Some(ObjectRef::Id(152)), None)
+            .set_color(ObjectRef::Id(153), PROP_SOLID_COLOR_VALUE, 0xFFFF_FFFF); // external z:8
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 8b");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(110), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(110),
+                    from: ObjectRef::Id(110),
+                    to: ObjectRef::Id(110),
+                    anchor: ObjectRef::Id(110),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 8b");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_z7 = rec.find("color=0xff00ff00").expect("z:7 carried");
+            let p_z8 = rec.find("color=0xffffffff").expect("external z:8");
+            let p_z10 = rec.find("color=0xffff0000").expect("badge z:10");
+            assert!(
+                p_z7 < p_z8 && p_z8 < p_z10,
+                "escaped z:7 carried child must anchor before external z:8 overlay:\n{rec}"
+            );
+        }
+
+        // (c) Negative-z boundary:
+        //     - Non-clipping z:0 row with [z:-2, z:-1 (carried), row_bg, content]: -2 < -1 < row_bg < content
+        //     - Clipping z:0 row with [z:-1 (carried), row_bg, content]: row_bg < -1 < content
+        for row_clips in [false, true] {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::Z_INDEX, 0.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(102, TYPE_FILL, Some(ObjectRef::Id(100)), None)
+            .create(103, TYPE_SOLID_COLOR, Some(ObjectRef::Id(102)), None)
+            .set_color(ObjectRef::Id(103), PROP_SOLID_COLOR_VALUE, 0xFF22_2222);
+            if row_clips {
+                b.set_bool(ObjectRef::Id(100), PROP_LAYOUT_CLIP, true);
+            }
+            add_box(&mut b, 110, 100, None, Some(2), Some(-2.0), 0xFF00_00FF); // z:-2
+            add_box(&mut b, 120, 100, Some(110), Some(2), Some(-1.0), 0xFF00_FF00); // z:-1 (carried)
+            add_box(&mut b, 130, 100, Some(120), Some(2), None, 0xFFFF_FFFF); // content
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 8c");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(120),
+                    from: ObjectRef::Id(120),
+                    to: ObjectRef::Id(120),
+                    anchor: ObjectRef::Id(120),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 8c");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_neg2 = rec.find("color=0xff0000ff").expect("z:-2");
+            let p_neg1 = rec.find("color=0xff00ff00").expect("z:-1 carried");
+            let p_bg = rec.find("color=0xff222222").expect("row bg");
+            let p_content = rec.find("color=0xffffffff").expect("content");
+            if row_clips {
+                assert!(
+                    p_bg < p_neg2 && p_neg2 < p_neg1 && p_neg1 < p_content,
+                    "clipping row must paint row_bg < z:-2 < z:-1 < content:\n{rec}"
+                );
+            } else {
+                assert!(
+                    p_neg2 < p_neg1 && p_neg1 < p_bg && p_bg < p_content,
+                    "non-clipping row must paint z:-2 < z:-1 < row_bg < content:\n{rec}"
+                );
+            }
+        }
+
+        // 9. Round 4 regressions:
+        //    (a) Escaped ROOT-scope successors exclude vacated subtrees (both sibling A/B transfers
+        //        and paintable children inside a carried element): [P, A, B] all z:7 -> P < A < B.
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+            add_box(&mut b, 110, 100, None, Some(2), Some(7.0), 0xFF11_1111); // P (stays, z:7)
+            add_box(&mut b, 120, 100, Some(110), Some(2), Some(7.0), 0xFF00_FF00); // A (carried, z:7)
+            add_box(&mut b, 125, 120, None, Some(2), None, 0xFF00_AA00); // paintable child of A
+            add_box(&mut b, 130, 100, Some(120), Some(2), Some(7.0), 0xFF00_00FF); // B (carried, z:7)
+            add_flight_rec(&mut b, 200, 1);
+            add_flight_rec(&mut b, 201, 2);
+            scene.apply_command_buffer(&b.finish()).expect("setup 9a");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                .move_element(ObjectRef::Id(130), ObjectRef::Id(1), Some(ObjectRef::Id(120)))
+                .begin_flights(&[
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(200),
+                        element: ObjectRef::Id(120),
+                        from: ObjectRef::Id(120),
+                        to: ObjectRef::Id(120),
+                        anchor: ObjectRef::Id(120),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(201),
+                        element: ObjectRef::Id(130),
+                        from: ObjectRef::Id(130),
+                        to: ObjectRef::Id(130),
+                        anchor: ObjectRef::Id(130),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                ]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 9a");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_p = rec.find("color=0xff111111").expect("P z:7");
+            let p_a = rec.find("color=0xff00ff00").expect("A z:7");
+            let p_b = rec.find("color=0xff0000ff").expect("B z:7");
+            assert!(
+                p_p < p_a && p_a < p_b,
+                "escaped ROOT-scope lookup must exclude vacated subtrees so P < A < B:\n{rec}"
+            );
+        }
+
+        //    (b) Clipping z:0 row carrying z:-2 with surviving z:-1: row_bg < z:-2 < z:-1 < content.
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0);
+            b.create(
+                100,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                101,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(100)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::Z_INDEX, 0.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(102, TYPE_FILL, Some(ObjectRef::Id(100)), None)
+            .create(103, TYPE_SOLID_COLOR, Some(ObjectRef::Id(102)), None)
+            .set_color(ObjectRef::Id(103), PROP_SOLID_COLOR_VALUE, 0xFF22_2222)
+            .set_bool(ObjectRef::Id(100), PROP_LAYOUT_CLIP, true);
+            add_box(&mut b, 110, 100, None, Some(2), Some(-2.0), 0xFF00_FF00); // z:-2 (carried)
+            add_box(&mut b, 120, 100, Some(110), Some(2), Some(-1.0), 0xFF00_00FF); // z:-1 (survives)
+            add_box(&mut b, 130, 100, Some(120), Some(2), None, 0xFFFF_FFFF); // content
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 9b");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(110), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(110),
+                    from: ObjectRef::Id(110),
+                    to: ObjectRef::Id(110),
+                    anchor: ObjectRef::Id(110),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 9b");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_bg = rec.find("color=0xff222222").expect("row bg");
+            let p_neg2 = rec.find("color=0xff00ff00").expect("z:-2 carried");
+            let p_neg1 = rec.find("color=0xff0000ff").expect("z:-1 surviving");
+            let p_content = rec.find("color=0xffffffff").expect("content");
+            assert!(
+                p_bg < p_neg2 && p_neg2 < p_neg1 && p_neg1 < p_content,
+                "clipping row carrying z:-2 must preserve row_bg < z:-2 < z:-1 < content:\n{rec}"
+            );
+        }
     }
 
     #[test]

@@ -11,14 +11,17 @@
 //! Zero per-frame cost when no flights are active (`!has_active()`).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use nux_kernels::math::{mat2d::Mat2D, vec2d::Vec2D};
 use nux_render_api::ColorInt;
 
-use crate::id::{BoxId, NodeIdx};
+use crate::draw_order::DrawOrder;
+use crate::id::{BoxId, NodeId, NodeIdx};
 use crate::layout::LayoutTable;
 use crate::motion::InterpolatorDef;
 use crate::nxcb::BorrowedValue;
+use crate::shader::ShaderTable;
 use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
 
@@ -209,9 +212,58 @@ pub struct ResolvedSurfaceFlight {
     pub to_row_root: Option<NodeIdx>,
 }
 
+/// Immutable CSS paint-order snapshot of a departed row captured once before
+/// the first cross-row `CommandRecord::Move` detaches a carried node from it.
+///
+/// Shared via `Rc` across every node moved out of the same row in a frame so
+/// batch transfers stay `O(N_row)` in both time and memory. Generational
+/// [`NodeId`]s prevent recycled `TreeTable` slots from aliasing dropped nodes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DepartedRowSnapshot {
+    /// Generational ID of the snapshot root (`departed_row` or `NodeIdx::ROOT`
+    /// when a moved node escaped an unisolated row).
+    pub scope_root_id: NodeId,
+    /// Monotonic generation within the frame so `sort_bucket` can compare two
+    /// anchors captured across an intervening snapshot invalidation.
+    pub snapshot_gen: u32,
+    /// Paintable nodes that painted in `scope_root_id`, in exact CSS paint order.
+    pub order: Vec<NodeId>,
+    /// Map from `NodeIdx` to its index in `order` for `O(1)` rank lookup.
+    pub rank_of: HashMap<NodeIdx, usize>,
+}
+
+/// Pre-move CSS paint slot captured right before a cross-row `CommandRecord::Move`
+/// detaches a carried node from its departed row (`upper_row`).
+///
+/// Used by `LiftedFlightPlan::build` (Case B) when a vacated `transferable`
+/// component flies back (`Half::Exited`, `from == to`) so the lifted node
+/// stays anchored at its exact departed CSS paint slot inside `upper_row`
+/// rather than hopping after departing overlays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreMoveAnchor {
+    /// Generational ID of the departed row root (`upper_row`).
+    pub departed_row_id: NodeId,
+    /// Generational ID of the immediate parent that owned the moved element
+    /// right before `Move` (used to preserve parent-before-child ordering when
+    /// an ancestor container is itself hoisted/lifted).
+    pub parent_id: NodeId,
+    /// Exact index of the moved node in `snapshot.order`, providing a strict
+    /// total pre-move order across all nodes vacated from the same snapshot.
+    pub departed_rank: usize,
+    /// Effective CSS paint layer (`0`=neg z, `1`=in-flow, `2`=z0/pos z, `3`=above)
+    /// with which the moved node reached `departed_row_id`'s boundary before `Move`.
+    pub row_boundary_layer: u8,
+    /// Effective CSS `z-index` with which the moved node reached `departed_row_id`'s
+    /// boundary before `Move` (`0` when trapped inside an intermediate stacking ctx).
+    pub row_boundary_z_index: i32,
+    /// Shared linear paint-order snapshot of either `departed_row_id` or
+    /// `NodeIdx::ROOT` (when the moved node escaped an unisolated `departed_row`).
+    pub snapshot: Rc<DepartedRowSnapshot>,
+}
+
 /// Metadata for an active lifted surface flight used by `DrawOrder` to anchor
 /// paint order onto the upper row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiftedSurfaceFlight {
     pub element: NodeIdx,
     pub from: NodeIdx,
@@ -219,9 +271,10 @@ pub struct LiftedSurfaceFlight {
     pub anchor: NodeIdx,
     pub from_row_root: Option<NodeIdx>,
     pub to_row_root: Option<NodeIdx>,
+    pub pre_move_slot: Option<PreMoveAnchor>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ActiveSurfaceFlight {
     record_slot: u32,
     element: NodeIdx,
@@ -230,6 +283,7 @@ struct ActiveSurfaceFlight {
     anchor: NodeIdx,
     from_row_root: Option<NodeIdx>,
     to_row_root: Option<NodeIdx>,
+    pre_move_slot: Option<PreMoveAnchor>,
     last_from: WorldRect,
     last_to: WorldRect,
     from_override: Option<WorldRect>,
@@ -267,6 +321,18 @@ pub struct FlightTable {
     /// reparents a live node (used when a carried `transferable` component flies
     /// back from a vacated leaving row via `BeginFlights` with `from == to`).
     recently_moved: HashMap<NodeIdx, WorldRect>,
+    /// Pre-move CSS paint-order anchors captured right before a cross-row
+    /// `CommandRecord::Move` detaches a live node from its departed row.
+    recently_moved_slots: HashMap<NodeIdx, PreMoveAnchor>,
+    /// Per-frame shared paint-order snapshots keyed by scope root (`departed_row`
+    /// or `NodeIdx::ROOT`) so multiple transfers out of the same row compute CSS
+    /// paint order only once.
+    departed_row_snapshots: HashMap<NodeIdx, Rc<DepartedRowSnapshot>>,
+    /// Per-frame cached row isolation flags `(collects_z0, collects_nonzero, collects_above)`
+    /// keyed by departed row root so batch transfers skip repeated child shader scans.
+    departed_row_isolation: HashMap<NodeIdx, (bool, bool, bool)>,
+    /// Monotonic snapshot generation counter within the current frame.
+    snapshot_gen_counter: u32,
     /// Live lifted poses preserved when `on_node_dropped` prunes an active flight
     /// whose sibling endpoint or row root was dropped in the same frame before an
     /// interrupting `BeginFlights` replaces the lift (so `f.element` keeps its
@@ -288,6 +354,10 @@ impl FlightTable {
             completed_keyed: Vec::new(),
             render_overrides: HashMap::new(),
             recently_moved: HashMap::new(),
+            recently_moved_slots: HashMap::new(),
+            departed_row_snapshots: HashMap::new(),
+            departed_row_isolation: HashMap::new(),
+            snapshot_gen_counter: 0,
             interrupted_by_drop: HashMap::new(),
         }
     }
@@ -305,6 +375,12 @@ impl FlightTable {
     #[inline]
     pub fn active_keyed_count(&self) -> usize {
         self.active_keyed.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn recently_moved_slot_count(&self) -> usize {
+        self.recently_moved_slots.len()
     }
 
     /// Drain nodes whose keyed spring flight completed since the last step.
@@ -368,6 +444,7 @@ impl FlightTable {
                     anchor: f.anchor,
                     from_row_root: f.from_row_root,
                     to_row_root: f.to_row_root,
+                    pre_move_slot: f.pre_move_slot.clone(),
                 });
             }
         }
@@ -709,18 +786,106 @@ impl FlightTable {
             .filter(move |u| u.alive && u.step_node == step_node)
     }
 
-    /// Snapshot a node's pre-move world rect immediately before `CommandRecord::Move`
-    /// reparents it so a subsequent `BeginFlights` with `from == to` can fly the
-    /// carried node smoothly from its departed geometry without a placeholder copy.
+    /// Snapshot a node's pre-move world rect and (for cross-row transfers) its
+    /// departed CSS paint slot immediately before `CommandRecord::Move` reparents
+    /// it so a subsequent `BeginFlights` with `from == to` can fly the carried
+    /// node smoothly from its departed geometry and exact departed paint slot.
+    #[allow(clippy::too_many_arguments)]
     pub fn note_node_moved(
         &mut self,
         node: NodeIdx,
+        new_parent: NodeIdx,
         tree: &TreeTable,
         layout: &LayoutTable,
         transforms: &TransformTable,
+        shaders: &ShaderTable,
+        draw_order: &DrawOrder,
     ) {
         if !tree.is_idx_alive(node) {
             return;
+        }
+        // Locate the owning page row root (direct child of `NodeIdx::ROOT`) for
+        // both the departed position and destination parent in O(depth).
+        let old_row_root = owning_row_root(tree, node);
+        let new_row_root = owning_row_root_inclusive(tree, new_parent);
+        // Moving into or reordering within a row invalidates any cached departure
+        // snapshot of that row. Keep `NodeIdx::ROOT` shared across consecutive
+        // cross-row transfers out of `old_row_root` unless `new_row_root` was itself
+        // a previously snapshotted row or this is an in-row reorder.
+        if let Some(nr) = new_row_root {
+            let was_snapshotted = self.departed_row_snapshots.remove(&nr).is_some();
+            self.departed_row_isolation.remove(&nr);
+            if old_row_root == new_row_root || was_snapshotted {
+                self.departed_row_snapshots.remove(&NodeIdx::ROOT);
+            }
+        }
+        // Only cross-row moves can produce a Case-B vacated `CarriedPair` flight;
+        // same-parent reorders and in-row reparents skip snapshot capture completely.
+        if let Some(departed_row) = old_row_root
+            && Some(departed_row) != new_row_root
+            && !self.recently_moved_slots.contains_key(&node)
+            && let Some(departed_row_id) = tree.node_id(departed_row)
+            && let Some(parent_id) = tree.node_id(tree.parent(node))
+        {
+            let (row_boundary_layer, row_boundary_z_index) =
+                draw_order.effective_row_boundary_layer(node, departed_row, tree, layout, shaders);
+            let escaped_row = if row_boundary_layer == 1
+                || departed_row == NodeIdx::ROOT
+                || tree
+                    .flags(departed_row)
+                    .contains(NodeFlags::IS_STACKING_CTX)
+            {
+                false
+            } else {
+                let (collects_z0, collects_nonzero, collects_above) = *self
+                    .departed_row_isolation
+                    .entry(departed_row)
+                    .or_insert_with(|| {
+                        draw_order.row_collection_flags(departed_row, tree, layout, shaders)
+                    });
+                match row_boundary_layer {
+                    3 => !collects_above,
+                    0 => !collects_nonzero,
+                    2 if row_boundary_z_index > 0 => !collects_nonzero,
+                    2 => !collects_z0,
+                    _ => false,
+                }
+            };
+            let scope_root = if escaped_row {
+                NodeIdx::ROOT
+            } else {
+                departed_row
+            };
+            if let Some(scope_root_id) = tree.node_id(scope_root) {
+                let snapshot = self
+                    .departed_row_snapshots
+                    .entry(scope_root)
+                    .or_insert_with(|| {
+                        let snap_gen = self.snapshot_gen_counter;
+                        self.snapshot_gen_counter = self.snapshot_gen_counter.wrapping_add(1);
+                        Rc::new(draw_order.snapshot_row_paint_order(
+                            scope_root,
+                            scope_root_id,
+                            snap_gen,
+                            tree,
+                            layout,
+                            shaders,
+                        ))
+                    });
+                if let Some(&departed_rank) = snapshot.rank_of.get(&node) {
+                    self.recently_moved_slots.insert(
+                        node,
+                        PreMoveAnchor {
+                            departed_row_id,
+                            parent_id,
+                            departed_rank,
+                            row_boundary_layer,
+                            row_boundary_z_index,
+                            snapshot: Rc::clone(snapshot),
+                        },
+                    );
+                }
+            }
         }
         if let Some(live) = self
             .active_surface
@@ -735,29 +900,36 @@ impl FlightTable {
         // Exclude the owning page row root (direct child of `NodeIdx::ROOT`)
         // from ancestor opacity so row fade opacity never double-multiplies into
         // `LiveFlight::fade`.
-        let mut cursor = node;
-        let mut row_root = None;
-        while cursor.is_some() && cursor != NodeIdx::ROOT {
-            let parent = tree.parent(cursor);
-            if parent == NodeIdx::ROOT {
-                if cursor != node {
-                    row_root = Some(cursor);
-                }
-                break;
-            }
-            cursor = parent;
-        }
         if let Some(rect) =
-            sample_world_rect_stopping_before(node, row_root, tree, layout, transforms)
+            sample_world_rect_stopping_before(node, old_row_root, tree, layout, transforms)
             && (rect.width > 0.0 || rect.height > 0.0)
         {
             self.recently_moved.entry(node).or_insert(rect);
         }
     }
 
+    /// Invalidate cached departure snapshot & isolation flags for the row owning
+    /// `node` (plus `NodeIdx::ROOT` if an escaped-row snapshot was cached) after a
+    /// structural or stacking-order edit. Unrelated rows keep their shared snapshots intact.
+    #[inline]
+    pub fn invalidate_departed_row_snapshot_for_node(&mut self, node: NodeIdx, tree: &TreeTable) {
+        if self.departed_row_snapshots.is_empty() && self.departed_row_isolation.is_empty() {
+            return;
+        }
+        self.departed_row_snapshots.remove(&NodeIdx::ROOT);
+        if let Some(row_root) = owning_row_root_inclusive(tree, node) {
+            self.departed_row_snapshots.remove(&row_root);
+            self.departed_row_isolation.remove(&row_root);
+        }
+    }
+
     /// Clear unconsumed `CommandRecord::Move` / drop-interrupted departure snapshots at frame end.
     pub fn clear_recently_moved(&mut self) {
         self.recently_moved.clear();
+        self.recently_moved_slots.clear();
+        self.departed_row_snapshots.clear();
+        self.departed_row_isolation.clear();
+        self.snapshot_gen_counter = 0;
         self.interrupted_by_drop.clear();
     }
 
@@ -778,6 +950,10 @@ impl FlightTable {
             }
         }
         let recently_moved = core::mem::take(&mut self.recently_moved);
+        let recently_moved_slots = core::mem::take(&mut self.recently_moved_slots);
+        self.departed_row_snapshots.clear();
+        self.departed_row_isolation.clear();
+        self.snapshot_gen_counter = 0;
         self.end_surface_flights(tree, layout);
         let _ = transforms;
         for &f in flights {
@@ -790,6 +966,9 @@ impl FlightTable {
                         .flatten()
                 })
                 .copied();
+            let pre_move_slot = (f.from == f.to)
+                .then(|| recently_moved_slots.get(&f.element).cloned())
+                .flatten();
             // Defer non-interrupted endpoint capture until after layout + transform
             // settle so newly created or newly woken rows never seed stale/0x0 rects.
             self.active_surface.push(ActiveSurfaceFlight {
@@ -800,6 +979,7 @@ impl FlightTable {
                 anchor: f.anchor,
                 from_row_root: f.from_row_root,
                 to_row_root: f.to_row_root,
+                pre_move_slot,
                 last_from: from_override.unwrap_or_default(),
                 last_to: WorldRect::default(),
                 from_override,
@@ -831,34 +1011,37 @@ impl FlightTable {
 
     /// Prune any active flights referencing a dropped `node`.
     pub fn on_node_dropped(&mut self, node: NodeIdx, layout: &mut LayoutTable, tree: &TreeTable) {
-        let mut i = 0;
-        while i < self.active_surface.len() {
-            let f = self.active_surface[i];
-            if f.element == node
+        let mut i = 0usize;
+        while let Some(f) = self.active_surface.get_mut(i) {
+            let matches_node = f.element == node
                 || f.from == node
                 || f.to == node
                 || f.anchor == node
                 || f.from_row_root == Some(node)
-                || f.to_row_root == Some(node)
-            {
-                if f.element != node
+                || f.to_row_root == Some(node);
+            if matches_node {
+                let element = f.element;
+                if element != node
                     && f.currently_lifted
                     && let Some(live) = f.live_end
                 {
-                    self.interrupted_by_drop.entry(f.element).or_insert(live);
+                    self.interrupted_by_drop.entry(element).or_insert(live);
                 }
-                if tree.is_idx_alive(f.element) && tree.kind(f.element).is_layout_box() {
-                    layout.clear_flight_overrides(BoxId(tree.payload(f.element)));
+                if tree.is_idx_alive(element) && tree.kind(element).is_layout_box() {
+                    layout.clear_flight_overrides(BoxId(tree.payload(element)));
                 }
-                self.render_overrides.remove(&f.element);
+                self.render_overrides.remove(&element);
                 self.active_surface.swap_remove(i);
             } else {
-                i += 1;
+                i = i.saturating_add(1);
             }
         }
         self.active_keyed.retain(|k| k.node != node);
         self.completed_keyed.retain(|&n| n != node);
         self.recently_moved.remove(&node);
+        self.recently_moved_slots.remove(&node);
+        self.departed_row_snapshots.remove(&node);
+        self.departed_row_isolation.remove(&node);
         self.interrupted_by_drop.remove(&node);
     }
 
@@ -1266,6 +1449,32 @@ impl Default for FlightTable {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[inline]
+fn owning_row_root(tree: &TreeTable, node: NodeIdx) -> Option<NodeIdx> {
+    let mut cursor = node;
+    while cursor.is_some() && cursor != NodeIdx::ROOT {
+        let parent = tree.parent(cursor);
+        if parent == NodeIdx::ROOT {
+            return (cursor != node).then_some(cursor);
+        }
+        cursor = parent;
+    }
+    None
+}
+
+#[inline]
+fn owning_row_root_inclusive(tree: &TreeTable, node: NodeIdx) -> Option<NodeIdx> {
+    let mut cursor = node;
+    while cursor.is_some() && cursor != NodeIdx::ROOT {
+        let parent = tree.parent(cursor);
+        if parent == NodeIdx::ROOT {
+            return Some(cursor);
+        }
+        cursor = parent;
+    }
+    None
 }
 
 #[inline]
