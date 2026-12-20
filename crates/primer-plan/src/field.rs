@@ -169,10 +169,11 @@ impl InputKind {
 }
 
 /// `autocomplete="one-time-code"`: the autofill / suggestion hint an `input`
-/// asks the platform keyboard for. With no `autocomplete` it is [`Self::Off`].
+/// asks the platform keyboard for. With no `autocomplete` it is [`Self::Unspecified`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InputAutocomplete {
     #[default]
+    Unspecified,
     Off,
     OneTimeCode,
     Tel,
@@ -187,8 +188,9 @@ pub enum InputAutocomplete {
 }
 
 impl InputAutocomplete {
-    /// Every autocomplete hint, in wire order.
-    pub const ALL: [InputAutocomplete; 11] = [
+    /// Every autocomplete hint, in wire order (`Unspecified` = 0, then the 11 authored words).
+    pub const ALL: [InputAutocomplete; 12] = [
+        InputAutocomplete::Unspecified,
         InputAutocomplete::Off,
         InputAutocomplete::OneTimeCode,
         InputAutocomplete::Tel,
@@ -202,9 +204,25 @@ impl InputAutocomplete {
         InputAutocomplete::PostalCode,
     ];
 
-    /// The word `autocomplete=` takes for it.
+    /// The 11 authored words `autocomplete=` takes, in wire order.
+    pub const AUTHORED: [InputAutocomplete; 11] = [
+        InputAutocomplete::Off,
+        InputAutocomplete::OneTimeCode,
+        InputAutocomplete::Tel,
+        InputAutocomplete::Email,
+        InputAutocomplete::Name,
+        InputAutocomplete::GivenName,
+        InputAutocomplete::FamilyName,
+        InputAutocomplete::Username,
+        InputAutocomplete::NewPassword,
+        InputAutocomplete::CurrentPassword,
+        InputAutocomplete::PostalCode,
+    ];
+
+    /// The word `autocomplete=` takes for it (`""` for [`Self::Unspecified`]).
     pub const fn as_str(self) -> &'static str {
         match self {
+            InputAutocomplete::Unspecified => "",
             InputAutocomplete::Off => "off",
             InputAutocomplete::OneTimeCode => "one-time-code",
             InputAutocomplete::Tel => "tel",
@@ -219,42 +237,44 @@ impl InputAutocomplete {
         }
     }
 
-    /// The hint `word` names, if it names one.
+    /// The hint `word` names, if it names one of the authored words.
     pub fn from_word(word: &str) -> Option<InputAutocomplete> {
-        InputAutocomplete::ALL.into_iter().find(|hint| hint.as_str() == word)
+        InputAutocomplete::AUTHORED.into_iter().find(|hint| hint.as_str() == word)
     }
 
     /// Its number in an island row (`crate::IslandRow::autocomplete`).
     pub const fn number(self) -> u8 {
         match self {
-            InputAutocomplete::Off => 0,
-            InputAutocomplete::OneTimeCode => 1,
-            InputAutocomplete::Tel => 2,
-            InputAutocomplete::Email => 3,
-            InputAutocomplete::Name => 4,
-            InputAutocomplete::GivenName => 5,
-            InputAutocomplete::FamilyName => 6,
-            InputAutocomplete::Username => 7,
-            InputAutocomplete::NewPassword => 8,
-            InputAutocomplete::CurrentPassword => 9,
-            InputAutocomplete::PostalCode => 10,
+            InputAutocomplete::Unspecified => 0,
+            InputAutocomplete::Off => 1,
+            InputAutocomplete::OneTimeCode => 2,
+            InputAutocomplete::Tel => 3,
+            InputAutocomplete::Email => 4,
+            InputAutocomplete::Name => 5,
+            InputAutocomplete::GivenName => 6,
+            InputAutocomplete::FamilyName => 7,
+            InputAutocomplete::Username => 8,
+            InputAutocomplete::NewPassword => 9,
+            InputAutocomplete::CurrentPassword => 10,
+            InputAutocomplete::PostalCode => 11,
         }
     }
 
     /// The hint numbered `number`, if valid.
     pub const fn from_number(number: u8) -> Option<InputAutocomplete> {
         match number {
-            0 => Some(InputAutocomplete::Off),
-            1 => Some(InputAutocomplete::OneTimeCode),
-            2 => Some(InputAutocomplete::Tel),
-            3 => Some(InputAutocomplete::Email),
-            4 => Some(InputAutocomplete::Name),
-            5 => Some(InputAutocomplete::GivenName),
-            6 => Some(InputAutocomplete::FamilyName),
-            7 => Some(InputAutocomplete::Username),
-            8 => Some(InputAutocomplete::NewPassword),
-            9 => Some(InputAutocomplete::CurrentPassword),
-            10 => Some(InputAutocomplete::PostalCode),
+            0 => Some(InputAutocomplete::Unspecified),
+            1 => Some(InputAutocomplete::Off),
+            2 => Some(InputAutocomplete::OneTimeCode),
+            3 => Some(InputAutocomplete::Tel),
+            4 => Some(InputAutocomplete::Email),
+            5 => Some(InputAutocomplete::Name),
+            6 => Some(InputAutocomplete::GivenName),
+            7 => Some(InputAutocomplete::FamilyName),
+            8 => Some(InputAutocomplete::Username),
+            9 => Some(InputAutocomplete::NewPassword),
+            10 => Some(InputAutocomplete::CurrentPassword),
+            11 => Some(InputAutocomplete::PostalCode),
             _ => None,
         }
     }

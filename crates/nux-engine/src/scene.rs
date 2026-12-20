@@ -745,6 +745,9 @@ pub struct Scene {
     presentation_tick: u64,
     reduce_motion: bool,
     keyboard_inset_height: f32,
+    keyboard_focus_override: Option<ObjectRef>,
+    keyboard_avoidance_dirty: bool,
+    last_keyboard_avoidance_focus: Option<NodeIdx>,
     next_internal_motion_id: CommandId,
     /// Optional manual follow-source overrides `(pos_x, travel_x, pos_y, travel_y)` keyed by source `NodeIdx`.
     follow_sources: FastMap<NodeIdx, (f32, f32, f32, f32)>,
@@ -897,6 +900,9 @@ impl Scene {
             presentation_tick: 1,
             reduce_motion: false,
             keyboard_inset_height: 0.0,
+            keyboard_focus_override: None,
+            keyboard_avoidance_dirty: false,
+            last_keyboard_avoidance_focus: None,
             next_internal_motion_id: 1u64 << 62,
             follow_sources: FastMap::default(),
             presentation_progress: FastMap::default(),
@@ -1148,15 +1154,30 @@ impl Scene {
     /// Update the live soft keyboard inset height (in artboard points) for
     /// automatic `<scroll>` bottom inset and focused-input scroll-into-view.
     pub fn set_keyboard_inset_height(&mut self, height: f32) -> bool {
+        self.set_keyboard_inset_height_for(height, None)
+    }
+
+    /// Update the live soft keyboard inset height and an optional explicit focused
+    /// target (used by native hosts whose platform islands disable engine focus).
+    pub fn set_keyboard_inset_height_for(
+        &mut self,
+        height: f32,
+        focused_target: Option<ObjectRef>,
+    ) -> bool {
         let clamped = if height.is_finite() {
             height.max(0.0)
         } else {
             0.0
         };
         let height_changed = (self.keyboard_inset_height - clamped).abs() > 1e-4;
+        let focus_changed = self.keyboard_focus_override != focused_target;
         self.keyboard_inset_height = clamped;
+        self.keyboard_focus_override = focused_target;
+        if height_changed || focus_changed {
+            self.keyboard_avoidance_dirty = true;
+        }
         let scroll_changed = self.update_keyboard_scroll_avoidance();
-        if height_changed || scroll_changed {
+        if height_changed || focus_changed || scroll_changed {
             self.revision = self.revision.saturating_add(1);
             true
         } else {
@@ -1164,7 +1185,15 @@ impl Scene {
         }
     }
 
+    fn effective_keyboard_focus_node(&self) -> Option<NodeIdx> {
+        self.input
+            .focused_node()
+            .or_else(|| self.keyboard_focus_override.and_then(|r| self.resolve_ref(r)))
+    }
+
     fn update_keyboard_scroll_avoidance(&mut self) -> bool {
+        let eff_focus = self.effective_keyboard_focus_node();
+        self.last_keyboard_avoidance_focus = eff_focus;
         let artboard_height = self
             .transforms
             .height
@@ -1172,7 +1201,7 @@ impl Scene {
             .copied()
             .unwrap_or(0.0);
         if self.scrolls.apply_keyboard_avoidance(
-            self.input.focused_node(),
+            eff_focus,
             self.keyboard_inset_height,
             artboard_height,
             16.0,
@@ -6515,6 +6544,34 @@ impl Scene {
         let mut transforms_updated = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
+        // Reconcile automatic `<scroll>` keyboard avoidance after layout, scroll extents,
+        // and world transforms have resolved — catching initial layout, reflows, and
+        // implicit focus loss (e.g. dropping, hiding, disabling, or sleeping the focused input).
+        let eff_kb_focus = self.effective_keyboard_focus_node();
+        let kb_focus_changed = eff_kb_focus != self.last_keyboard_avoidance_focus;
+        let kb_relevant = self.keyboard_inset_height > 0.0 || self.scrolls.has_active_keyboard_inset();
+        if self.keyboard_avoidance_dirty
+            || (kb_focus_changed && kb_relevant)
+            || (self.keyboard_inset_height > 0.0 && (layout.rects_changed > 0 || layout.taffy_ran))
+        {
+            self.keyboard_avoidance_dirty = false;
+            if self.update_keyboard_scroll_avoidance() {
+                let scroll_kb = self.scrolls.sync_and_advance(
+                    0.0,
+                    &mut self.tree,
+                    &self.layout,
+                    &mut self.transforms,
+                );
+                scroll.offsets_applied = scroll
+                    .offsets_applied
+                    .saturating_add(scroll_kb.offsets_applied);
+                scroll.owes_time |= scroll_kb.owes_time;
+                transforms_updated = transforms_updated.saturating_add(
+                    self.transforms
+                        .update_dirty(&mut self.tree, &mut self.walk_scratch),
+                );
+            }
+        }
         // If a newly started Layout-mode (`size_mode == 1`) flight just resolved
         // its initial endpoint rects after the first layout pass, apply its size
         // barrier and re-solve once so takeoff lays out at the interpolated size.
@@ -28522,5 +28579,36 @@ mod tests {
         assert_eq!(s_restored.keyboard_bottom_inset, 0.0);
         assert_eq!(s_restored.max_scroll_y(), 0.0);
         assert_eq!(s_restored.offset_y, 0.0);
+
+        // Animated dismiss (reduce_motion = false) preserves smooth travel across frames,
+        // and implicit focus loss (dropping the focused input) clears the keyboard inset.
+        scene.set_reduce_motion(false);
+        scene.set_focus(Some(ObjectRef::Id(22)));
+        scene.set_keyboard_inset_height(320.0);
+        scene.step(0.0);
+        scene.step(0.5); // settle enter reveal to 128
+        assert!((scene.scrolls.scroll(sid).unwrap().offset_y - 128.0).abs() < 1.0);
+
+        // Start animated dismiss: midpoint should be strictly between 0 and 128 (not snapped to 0).
+        scene.set_keyboard_inset_height(0.0);
+        scene.step(0.1);
+        let mid_y = scene.scrolls.scroll(sid).unwrap().offset_y;
+        assert!(mid_y > 10.0 && mid_y < 120.0, "expected smooth dismiss animation, got {mid_y}");
+        scene.step(0.5);
+        let after_anim = scene.scrolls.scroll(sid).unwrap();
+        assert_eq!(after_anim.keyboard_bottom_inset, 0.0);
+        assert!(after_anim.offset_y.abs() < 1e-3);
+
+        // Re-focus and drop the input box implicitly -> keyboard inset clears on next step.
+        scene.set_reduce_motion(true);
+        scene.set_focus(Some(ObjectRef::Id(22)));
+        scene.set_keyboard_inset_height(320.0);
+        scene.step(0.0);
+        assert!((scene.scrolls.scroll(sid).unwrap().keyboard_bottom_inset - 320.0).abs() < 0.5);
+        let mut drop_b = NxcbBuilder::new();
+        drop_b.drop_element(ObjectRef::Id(20));
+        scene.apply_command_buffer(&drop_b.finish()).expect("drop input");
+        scene.step(0.0);
+        assert_eq!(scene.scrolls.scroll(sid).unwrap().keyboard_bottom_inset, 0.0);
     }
 }

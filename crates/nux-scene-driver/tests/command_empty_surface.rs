@@ -935,6 +935,7 @@ component Detail
         inset_right: Number::new(0.0).unwrap(),
         inset_bottom: Number::new(0.0).unwrap(),
         inset_left: Number::new(0.0).unwrap(),
+        keyboard_inset_height: Number::ZERO,
         on_top: true,
     };
     step_and_apply(
@@ -1124,6 +1125,7 @@ component Form
         inset_right: Number::new(0.0).unwrap(),
         inset_bottom: Number::new(0.0).unwrap(),
         inset_left: Number::new(0.0).unwrap(),
+        keyboard_inset_height: Number::ZERO,
         on_top: true,
     };
     let (r, v, effects) = step_client(&plan, record, view, 1, EventKind::Place { instance: form_instance, place });

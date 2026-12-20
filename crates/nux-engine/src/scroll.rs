@@ -1484,6 +1484,10 @@ pub struct ScrollEntry {
     /// vertical scroll viewport (matches iOS `UIScrollView` / Android `imeNestedScroll`
     /// without altering any child layout sizes).
     pub keyboard_bottom_inset: f32,
+    /// When `true`, `keyboard_bottom_inset` is being held only while the dismiss
+    /// return reveal animates back to the un-inset `max_scroll_y`, and is cleared
+    /// once that reveal settles.
+    pending_clear_keyboard_inset: bool,
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub interactive: bool,
@@ -1550,6 +1554,7 @@ impl ScrollEntry {
             content_width: 0.0,
             content_height: 0.0,
             keyboard_bottom_inset: 0.0,
+            pending_clear_keyboard_inset: false,
             viewport_width: 0.0,
             viewport_height: 0.0,
             interactive: true,
@@ -3252,6 +3257,10 @@ impl ScrollTable {
                         s.precise_offset_x = f64::from(anim.target_x);
                         s.precise_offset_y = f64::from(anim.target_y);
                         s.reveal = None;
+                        if s.pending_clear_keyboard_inset {
+                            s.keyboard_bottom_inset = 0.0;
+                            s.pending_clear_keyboard_inset = false;
+                        }
                     } else {
                         let start_x = f64::from(anim.start_x);
                         let start_y = f64::from(anim.start_y);
@@ -3978,14 +3987,22 @@ impl ScrollTable {
         any_moved
     }
 
+    /// Returns `true` iff any alive scroller currently holds a temporary keyboard bottom inset.
+    pub fn has_active_keyboard_inset(&self) -> bool {
+        self.scrolls
+            .iter()
+            .any(|s| s.alive && s.keyboard_bottom_inset > 0.0)
+    }
+
     /// Automatic `<scroll>` keyboard avoidance:
-    /// 1. Adds a temporary `keyboard_bottom_inset` equal to the keyboard overlap on the
-    ///    nearest enclosing vertical `ScrollConstraint` of the focused `TextInput` (zero
-    ///    child layout resizing — only extends `max_scroll_y()`).
+    /// 1. Adds a temporary `keyboard_bottom_inset` equal to the scroll-local keyboard overlap
+    ///    on the nearest enclosing vertical `ScrollConstraint` of the focused input (zero child
+    ///    layout resizing — only extends `max_scroll_y()`).
     /// 2. Minimally scrolls vertically so the focused input box stays visible above
-    ///    `keyboard_top_y - clearance`.
-    /// 3. Restores `keyboard_bottom_inset = 0` and clamps scroll offsets cleanly when
-    ///    focus clears or the keyboard dismisses.
+    ///    `keyboard_top_y - clearance`, reconciling cleanly with in-flight reveal animations.
+    /// 3. Restores `keyboard_bottom_inset = 0` and clamps scroll offsets cleanly when focus
+    ///    clears or the keyboard dismisses, preserving animated return travel when
+    ///    `reduce_motion` is `false`.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_keyboard_avoidance(
         &mut self,
@@ -4005,12 +4022,14 @@ impl ScrollTable {
         } else {
             0.0
         };
+        let valid_target = focused_node.filter(|&node| {
+            tree.is_idx_alive(node)
+                && (tree.kind(node) == NodeKind::TextInput || tree.kind(node).is_layout_box())
+        });
         let active_scroll: Option<(ScrollId, NodeIdx)> = if kb_h > 0.0
-            && let Some(ti_node) = focused_node
-            && tree.is_idx_alive(ti_node)
-            && tree.kind(ti_node) == NodeKind::TextInput
+            && let Some(target_node) = valid_target
         {
-            let mut cursor = tree.parent(ti_node);
+            let mut cursor = tree.parent(target_node);
             let mut found = None;
             while cursor.is_some() {
                 if let Some(&sid) = self.box_to_scroll.get(&cursor)
@@ -4018,7 +4037,7 @@ impl ScrollTable {
                     && s.alive
                     && s.direction.allows_y()
                 {
-                    found = Some((sid, ti_node));
+                    found = Some((sid, target_node));
                     break;
                 }
                 cursor = tree.parent(cursor);
@@ -4037,10 +4056,9 @@ impl ScrollTable {
                 continue;
             }
             if s.keyboard_bottom_inset > 0.0 {
-                s.keyboard_bottom_inset = 0.0;
-                let max_y = s.max_scroll_y();
+                let restored_max_y = (s.content_height - s.viewport_height).max(0.0);
                 let current_target_y = s.target_offset_y();
-                if current_target_y > max_y + 1e-4 {
+                if current_target_y > restored_max_y + 1e-4 {
                     let target_x = s.target_offset_x().clamp(0.0, s.max_scroll_x());
                     s.vel_ms_y = 0.0;
                     s.velocity_y = 0.0;
@@ -4048,50 +4066,91 @@ impl ScrollTable {
                     s.snap_target_y = None;
                     s.reset_android_state();
                     if reduce_motion {
-                        s.precise_offset_y = f64::from(max_y);
-                        s.raw_offset_y = f64::from(max_y);
-                        s.offset_y = max_y;
+                        s.keyboard_bottom_inset = 0.0;
+                        s.pending_clear_keyboard_inset = false;
+                        s.precise_offset_y = f64::from(restored_max_y);
+                        s.raw_offset_y = f64::from(restored_max_y);
+                        s.offset_y = restored_max_y;
                         s.reveal = None;
                     } else {
-                        s.reveal = Some(RevealAnim {
-                            start_x: s.offset_x,
-                            start_y: s.offset_y,
-                            target_x,
-                            target_y: max_y,
-                            elapsed: 0.0,
-                            duration: if platform == ScrollPlatform::Android {
-                                ANDROID_CONTENT_OFFSET_ANIM_DURATION_S
-                            } else {
-                                IOS_CONTENT_OFFSET_ANIM_DURATION_S
-                            },
-                        });
+                        let already_returning = s.pending_clear_keyboard_inset
+                            && s.reveal.is_some_and(|r| (r.target_y - restored_max_y).abs() <= 1e-4);
+                        if !already_returning {
+                            s.pending_clear_keyboard_inset = true;
+                            s.reveal = Some(RevealAnim {
+                                start_x: s.offset_x,
+                                start_y: s.offset_y,
+                                target_x,
+                                target_y: restored_max_y,
+                                elapsed: 0.0,
+                                duration: if platform == ScrollPlatform::Android {
+                                    ANDROID_CONTENT_OFFSET_ANIM_DURATION_S
+                                } else {
+                                    IOS_CONTENT_OFFSET_ANIM_DURATION_S
+                                },
+                            });
+                        }
                     }
+                    any_changed = true;
+                } else if !s.pending_clear_keyboard_inset {
+                    s.keyboard_bottom_inset = 0.0;
                     any_changed = true;
                 }
             }
         }
 
-        let Some((sid, ti_node)) = active_scroll else {
+        let Some((sid, target_node)) = active_scroll else {
             return any_changed;
         };
 
-        // Measure the enclosing `<input>` layout box (falling back to the TextInput node).
-        let input_box_node = {
-            let mut cursor = tree.parent(ti_node);
-            let mut chosen = ti_node;
-            for _ in 0..3 {
-                if !cursor.is_some() {
-                    break;
-                }
-                if tree.kind(cursor).is_layout_box()
-                    && !tree.flags(cursor).contains(NodeFlags::HAS_SCROLL)
-                {
-                    chosen = cursor;
-                }
-                cursor = tree.parent(cursor);
-            }
-            chosen
+        let Some(scroll_owner_node) = self
+            .scrolls
+            .get(sid.as_usize())
+            .filter(|s| s.alive)
+            .map(|s| s.owner_node)
+        else {
+            return any_changed;
         };
+
+        // Measure the actual `<input>` box without ever walking up into an outer form container
+        // or past the vertical scroller.
+        let input_box_node = if tree.kind(target_node) == NodeKind::TextInput {
+            let p1 = tree.parent(target_node);
+            let p2 = if p1.is_some() { tree.parent(p1) } else { NodeIdx::NONE };
+            let p3 = if p2.is_some() { tree.parent(p2) } else { NodeIdx::NONE };
+            let is_horiz_scroll = |n: NodeIdx| {
+                n.is_some()
+                    && n != scroll_owner_node
+                    && self
+                        .box_to_scroll
+                        .get(&n)
+                        .and_then(|&id| self.scrolls.get(id.as_usize()))
+                        .is_some_and(|s| s.alive && s.direction.allows_x() && !s.direction.allows_y())
+            };
+            if is_horiz_scroll(p2)
+                && p3.is_some()
+                && p3 != scroll_owner_node
+                && tree.kind(p3).is_layout_box()
+            {
+                p3
+            } else if is_horiz_scroll(p1)
+                && p2.is_some()
+                && p2 != scroll_owner_node
+                && tree.kind(p2).is_layout_box()
+            {
+                p2
+            } else if p1.is_some()
+                && p1 != scroll_owner_node
+                && tree.kind(p1).is_layout_box()
+            {
+                p1
+            } else {
+                target_node
+            }
+        } else {
+            target_node
+        };
+
         let t_world = transforms.world(input_box_node);
         let t_rect = if tree.kind(input_box_node).is_layout_box() {
             layout.solved_rect(BoxId(tree.payload(input_box_node)))
@@ -4106,6 +4165,8 @@ impl ScrollTable {
         let Some(s) = self.scrolls.get_mut(sid.as_usize()).filter(|s| s.alive) else {
             return any_changed;
         };
+        s.pending_clear_keyboard_inset = false;
+
         let vp_parent = tree.parent(s.owner_node);
         let vp_node = if vp_parent.is_some()
             && vp_parent != NodeIdx::ROOT
@@ -4127,24 +4188,40 @@ impl ScrollTable {
         let v_min_y = vp0.y.min(vp1.y);
         let v_max_y = vp0.y.max(vp1.y);
 
+        // Convert world-space keyboard overlap and reveal deltas into scroll-local units.
+        let owner_world = transforms.world(s.owner_node);
+        let axis_y = (owner_world * Vec2D::new(0.0, 1.0)) - (owner_world * Vec2D::new(0.0, 0.0));
+        let scale_y = (axis_y.x * axis_y.x + axis_y.y * axis_y.y).sqrt().max(1e-4);
+
         let keyboard_top_y = (artboard_height - kb_h).max(0.0);
-        let overlap = (v_max_y - keyboard_top_y).max(0.0);
-        if (s.keyboard_bottom_inset - overlap).abs() > 1e-4 {
-            s.keyboard_bottom_inset = overlap;
+        let overlap_world = (v_max_y - keyboard_top_y).max(0.0);
+        let overlap_local = overlap_world / scale_y;
+        if (s.keyboard_bottom_inset - overlap_local).abs() > 1e-4 {
+            s.keyboard_bottom_inset = overlap_local;
             any_changed = true;
         }
 
         let visible_bottom = (v_max_y.min(keyboard_top_y) - clearance).max(v_min_y);
         let visible_top = v_min_y + clearance;
-        let delta_y = if t_max_y > visible_bottom {
+        let delta_world = if t_max_y > visible_bottom {
             t_max_y - visible_bottom
         } else if t_min_y < visible_top {
             t_min_y - visible_top
         } else {
             0.0
         };
-        let target_y = (s.offset_y + delta_y).clamp(0.0, s.max_scroll_y());
-        if (target_y - s.offset_y).abs() > 1e-4 {
+        let delta_local = delta_world / scale_y;
+        let target_y = (s.offset_y + delta_local).clamp(0.0, s.max_scroll_y());
+        let existing_target_y = s.target_offset_y();
+
+        if delta_local.abs() <= 1e-4 {
+            if let Some(anim) = s.reveal
+                && (anim.target_y - s.offset_y).abs() > 1e-4
+            {
+                s.reveal = None;
+                any_changed = true;
+            }
+        } else if (target_y - existing_target_y).abs() > 1e-4 {
             let target_x = s.target_offset_x().clamp(0.0, s.max_scroll_x());
             s.vel_ms_y = 0.0;
             s.velocity_y = 0.0;

@@ -264,6 +264,59 @@ component FormView
 }
 
 #[test]
+fn input_keyboard_attributes_and_keyboard_env_insets_lower_to_web_dom() {
+    let main_pr = r#"
+routes nav
+  form "/"
+
+event client started()
+
+component App
+  state code = ""
+  state note = ""
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path("form"))
+
+  action set_code(v: string)
+    code = v
+
+  action set_note(v: string)
+    note = v
+
+  view
+    for e in stack(nav) key=e.id
+      Form(code=code, note=note, set_code=set_code, set_note=set_note)
+
+component Form
+  props
+    code: string
+    note: string
+    set_code: action(string)
+    set_note: action(string)
+
+  view
+    column id="form_root" padding-bottom="calc(env(bottom-inset) + 16)" margin-bottom="env(keyboard-inset-height)"
+      input id="otp" type="tel" label="Code" value=code change=set_code autofocus=true autocomplete="one-time-code" return-key="done"
+      input id="secret" type="text" label="Note" value=note change=set_note autocomplete="off"
+"#;
+
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile_plan");
+
+    assert!(bundle.module_js.contains("autofocus: true"), "missing autofocus: {}", bundle.module_js);
+    assert!(bundle.module_js.contains("autocomplete: \"one-time-code\""), "missing one-time-code: {}", bundle.module_js);
+    assert!(bundle.module_js.contains("autocomplete: \"off\""), "missing explicit autocomplete=off: {}", bundle.module_js);
+    assert!(bundle.module_js.contains("enterkeyhint: \"done\""), "missing enterkeyhint: {}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"padding-bottom\":"), "missing dynamic padding-bottom: {}", bundle.module_js);
+    assert!(bundle.module_js.contains("\"margin-bottom\":"), "missing dynamic margin-bottom: {}", bundle.module_js);
+    assert!(bundle.module_js.contains("keyboardInsetHeight"), "missing keyboardInsetHeight env: {}", bundle.module_js);
+}
+
+#[test]
 fn stillwater_paywall_compiles_cleanly_with_zero_wasm() {
     let paywall_pr = r#"
 use Product, Purchase, product, purchase from "nux/store"

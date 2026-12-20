@@ -4326,6 +4326,9 @@ pub struct NuxMachineIsland {
     pub field_created_id: u64,
     pub placeholder_created_id: u64,
     pub control_kind: u8,
+    pub autofocus: bool,
+    pub autocomplete: u8,
+    pub return_key: u8,
 }
 
 /// One engine-drawn `input` (`appearance="custom"`), returned by
@@ -4341,6 +4344,9 @@ pub struct NuxMachineDrawnField {
     pub kind: u32,
     pub field_created_id: u64,
     pub placeholder_created_id: u64,
+    pub autofocus: bool,
+    pub autocomplete: u8,
+    pub return_key: u8,
 }
 
 /// Live evaluated state of a platform island (`nux_machine_scene_island_state`).
@@ -4385,6 +4391,8 @@ const NUX_MACHINE_ISLAND_MIN_SIZE: usize = core::mem::offset_of!(NuxMachineIslan
 const NUX_MACHINE_ISLAND_CREATED_SIZE: usize = core::mem::offset_of!(NuxMachineIsland, placeholder_created_id) + size_of::<u64>();
 /// Size of `NuxMachineIsland` through `control_kind`.
 const NUX_MACHINE_ISLAND_CONTROL_SIZE: usize = core::mem::offset_of!(NuxMachineIsland, control_kind) + size_of::<u8>();
+/// Minimum `NuxMachineDrawnField` size (before `autofocus`, `autocomplete`, `return_key`).
+const NUX_MACHINE_DRAWN_FIELD_MIN_SIZE: usize = core::mem::offset_of!(NuxMachineDrawnField, placeholder_created_id) + size_of::<u64>();
 
 /// # Safety
 /// `session` must be NULL or a live session; `out_count` valid for a
@@ -4495,6 +4503,9 @@ pub unsafe extern "C" fn nux_machine_scene_island(
                 field_created_id,
                 placeholder_created_id,
                 control_kind: island.control_kind,
+                autofocus: island.autofocus,
+                autocomplete: island.autocomplete,
+                return_key: island.return_key,
             };
             // SAFETY: checked non-NULL and at least `NUX_MACHINE_ISLAND_MIN_SIZE`;
             // copy only `write_size` bytes so callers built against the earlier
@@ -4655,7 +4666,7 @@ pub unsafe extern "C" fn nux_machine_scene_drawn_field(
             // SAFETY: checked non-NULL; leading `u32` is `struct_size`.
             let size = unsafe { out.cast::<u32>().read() };
             let caller_size = usize::try_from(size).unwrap_or(0);
-            if caller_size < size_of::<NuxMachineDrawnField>() {
+            if caller_size < NUX_MACHINE_DRAWN_FIELD_MIN_SIZE {
                 return NUX_MACHINE_ISLAND_DOES_NOT_FIT;
             }
             let drawn = match s.drawn_fields(session::Presentation { journey, instance }) {
@@ -4665,6 +4676,7 @@ pub unsafe extern "C" fn nux_machine_scene_drawn_field(
             let Some(drawn) = drawn else {
                 return NUX_MACHINE_OUT_OF_RANGE;
             };
+            let write_size = caller_size.min(size_of::<NuxMachineDrawnField>());
             let (field, field_created_id) = match drawn.field {
                 SceneTarget::Loaded(local_id) => (local_id, 0),
                 SceneTarget::Created(id) => (0, id),
@@ -4675,7 +4687,7 @@ pub unsafe extern "C" fn nux_machine_scene_drawn_field(
                 None => (0, 0),
             };
             let read = NuxMachineDrawnField {
-                struct_size: u32::try_from(size_of::<NuxMachineDrawnField>()).unwrap_or(u32::MAX),
+                struct_size: u32::try_from(write_size).unwrap_or(u32::MAX),
                 r#box: drawn.object(drawn.r#box),
                 field,
                 has_placeholder: u32::from(drawn.placeholder.is_some()),
@@ -4683,9 +4695,15 @@ pub unsafe extern "C" fn nux_machine_scene_drawn_field(
                 kind: u32::from(drawn.kind),
                 field_created_id,
                 placeholder_created_id,
+                autofocus: drawn.autofocus,
+                autocomplete: drawn.autocomplete,
+                return_key: drawn.return_key,
             };
-            // SAFETY: checked non-NULL and at least `size_of::<NuxMachineDrawnField>()`.
-            unsafe { put(out, read) };
+            // SAFETY: checked non-NULL and at least `NUX_MACHINE_DRAWN_FIELD_MIN_SIZE`;
+            // copy only `write_size` bytes so older callers are not overrun.
+            unsafe {
+                core::ptr::copy_nonoverlapping((&raw const read).cast::<u8>(), out.cast::<u8>(), write_size);
+            }
             NUX_MACHINE_OK
         })
     })

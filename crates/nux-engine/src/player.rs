@@ -1479,6 +1479,17 @@ impl EnginePlayer {
         self.scene.set_keyboard_inset_height(height)
     }
 
+    /// Update the live soft keyboard inset height and optional explicit focused
+    /// target (used by native hosts whose platform islands disable engine focus).
+    pub fn set_keyboard_inset_height_for(
+        &mut self,
+        height: f32,
+        focused_target: Option<crate::id::ObjectRef>,
+    ) -> bool {
+        self.scene
+            .set_keyboard_inset_height_for(height, focused_target)
+    }
+
     /// Synchronize the active display pixel ratio (artboard-to-surface scale)
     /// into `<scene3d>` controllers and offscreen render targets. Returns `true`
     /// when the effective pixel ratio changed.

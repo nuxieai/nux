@@ -4121,6 +4121,16 @@ NuxStatus nux_player_set_global_view_model(struct NuxPlayer *player,
                                            const struct NuxViewModelInstance *instance);
 
 /**
+ * Update the live soft keyboard inset height (in artboard points) for automatic
+ * `<scroll>` bottom inset & focused-input scroll-into-view. Pass
+ * `focused_created_id = 0` when using engine focus, or a non-zero command-created
+ * `<input>` box id when a native platform island holds focus.
+ */
+NuxStatus nux_player_set_keyboard_inset_height(struct NuxPlayer *player,
+                                               float height_points,
+                                               uint64_t focused_created_id);
+
+/**
  * Collapse or wake the row mounted by `key` on a named keyed list that is
  * the page's rows (`isPageRows`), as nux_player_set_row_collapsed does for
  * a row by its index. collapsed is 0 or 1. The key's bytes are compared

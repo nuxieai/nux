@@ -285,8 +285,8 @@ const ISLAND_APPEARANCES: u8 = 2;
 /// The input kinds an `input` island's `input_kind` numbers.
 const ISLAND_INPUT_KINDS: u8 = 7;
 
-/// The autocomplete hints an `input` island's `autocomplete` numbers.
-const ISLAND_INPUT_AUTOCOMPLETES: u8 = 11;
+/// The autocomplete hints an `input` island's `autocomplete` numbers (`0` unspecified, `1..=11` authored).
+const ISLAND_INPUT_AUTOCOMPLETES: u8 = 12;
 
 /// The return-key hints an `input` island's `return_key` numbers.
 const ISLAND_INPUT_RETURN_KEYS: u8 = 7;
