@@ -249,7 +249,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(APP, Place::Step, "With `closes` or `opens`, the app closes, or opens again.", EVENING),
     word(CLOSES, Place::Step, "After `app`, the app closes, and the person is away until it opens.", EVENING),
     word(OPENS, Place::Step, "After `app`, the app opens again, and the person is back.", EVENING),
-    word(EXPECT, Place::Step, "What must be true: `route`, `held`, `ended`, `state`, `saved`, `text`, `has`, `missing`, `sent`, `not sent`, `called`, `not called`, `haptic` or `not haptic`.", HELLO),
+    word(EXPECT, Place::Step, "Checks `route`, `held`, `ended`, `state`, `saved`, `text`, `has`, `missing`, `sent`, `not sent`, `called`, `not called`, `haptic` or `not haptic`.", HELLO),
     word(ANSWERS, Place::Step, "After the name of a send with an answer type, answers the oldest send of it that is out, with the answer's fields, `name=value`.", PURCHASE),
     word(FAILS, Place::Step, "After a send with an answer type, its oldest send out fails, with a quoted code such as `\"timeout\"`, else `\"error\"`, and any `reason=`.", PURCHASE),
     word(ROUTE, Place::Step, "After `expect`, names the route on top, or `none`.", HELLO),
