@@ -4524,7 +4524,11 @@ fn player_operation_body(
             })
             .collect();
         let mut host_commands = Vec::with_capacity(
-            converted.out.audio_commands.len() + converted.out.haptic_commands.len(),
+            converted
+                .out
+                .audio_commands
+                .len()
+                .saturating_add(converted.out.haptic_commands.len()),
         );
         let mut host_values = Vec::with_capacity(
             converted
