@@ -1925,3 +1925,53 @@ component Home
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn explain_registers_haptics_recipe() {
+    let mut recipe_out = Vec::new();
+    let recipe_code = run(&os(&["explain", "haptics", "--json"]), &mut recipe_out);
+    assert_eq!(recipe_code, CLEAN, "`nux explain haptics` failed: {}", String::from_utf8_lossy(&recipe_out));
+    let recipe_json: serde_json::Value = serde_json::from_slice(&recipe_out).expect("valid explain haptics json");
+    let recipe_answers = recipe_json["answers"].as_array().expect("answers array");
+    assert!(
+        recipe_answers.iter().any(|a| {
+            a["kind"].as_str() == Some("recipe")
+                && a["name"].as_str() == Some("haptics")
+                && a["file"].as_str() == Some("interaction/references/haptics.md")
+        }),
+        "expected haptics recipe answer: {recipe_json}"
+    );
+
+    for word in ["haptic", "intensity"] {
+        let mut out = Vec::new();
+        let code = run(&os(&["explain", word, "--json"]), &mut out);
+        assert_eq!(code, CLEAN, "`nux explain {word}` failed: {}", String::from_utf8_lossy(&out));
+        let json: serde_json::Value = serde_json::from_slice(&out).expect("valid explain word json");
+        let answers = json["answers"].as_array().expect("answers array");
+        assert!(
+            answers.iter().any(|a| a["kind"].as_str() == Some("word") && a["text"].as_str() == Some(word)),
+            "expected `{word}` to have a word answer: {json}"
+        );
+        assert!(
+            answers.iter().any(|a| {
+                a["kind"].as_str() == Some("recipe")
+                    && a["name"].as_str() == Some("haptics")
+                    && a["file"].as_str() == Some("interaction/references/haptics.md")
+            }),
+            "expected `{word}` to point to haptics recipe: {json}"
+        );
+    }
+
+    let mut list_out = Vec::new();
+    let list_code = run(&os(&["explain", "--json"]), &mut list_out);
+    assert_eq!(list_code, CLEAN, "`nux explain --json` failed: {}", String::from_utf8_lossy(&list_out));
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out).expect("valid explain list json");
+    assert!(
+        list_json["recipes"]
+            .as_array()
+            .expect("recipes array")
+            .iter()
+            .any(|r| r["name"].as_str() == Some("haptics") && r["file"].as_str() == Some("interaction/references/haptics.md")),
+        "expected haptics in explain --json recipes list"
+    );
+}

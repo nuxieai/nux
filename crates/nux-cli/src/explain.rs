@@ -157,6 +157,7 @@ pub const RECIPES: &[Recipe] = &[
     Recipe { name: "controls-and-personalization", file: "interaction/references/controls-and-personalization.md" },
     Recipe { name: "character-motion", file: "character/references/character-motion.md" },
     Recipe { name: "web-screens", file: "interaction/references/web-screens.md" },
+    Recipe { name: "haptics", file: "interaction/references/haptics.md" },
 ];
 
 /// Words and declarations a recipe teaches: the name, and the recipe's
@@ -236,6 +237,8 @@ pub const RECIPE_WORDS: &[(&str, &str)] = &[
     ("animator", "character-motion"),
     ("surface", "web-screens"),
     ("web", "web-screens"),
+    ("haptic", "haptics"),
+    ("intensity", "haptics"),
 ];
 
 /// A term: a name a task or the Nux Skill uses about Nux that is not a
