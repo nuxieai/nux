@@ -19495,13 +19495,19 @@ end
         };
         let reject_node = scene.resolve_ref(ObjectRef::Id(2)).expect("reject node");
         let reject_sid = crate::id::ScriptId(scene.tree.payload(reject_node));
+        let reject_entry = scene.scripts.script(reject_sid).unwrap();
         assert!(
-            !scene.scripts.script(reject_sid).unwrap().initialized,
+            !reject_entry.initialized,
             "script whose init returned false must not be marked initialized"
         );
+        assert!(
+            !reject_entry.last_owes_time && !reject_entry.needs_advance,
+            "script whose init returned false must clear last_owes_time and needs_advance"
+        );
 
-        // Reload active script 2 with bytecode whose init queues "buzz" then returns false:
-        // must emit Stop for prior active pattern and discard "buzz"!
+        // Reload active script 2 (first tick it so last_owes_time/needs_advance could be set)
+        // with bytecode whose init queues "heavy" then returns false:
+        // must emit Stop for prior active pattern, discard "heavy", and clear owes_time!
         scene.register_script_bytecode(2, "active.luau", compile_luau(reject_init_src));
         let r1 = scene.step(0.016);
         assert_eq!(
@@ -19513,6 +19519,11 @@ end
                 },
             }]
         );
+        let active_node = scene.resolve_ref(ObjectRef::Id(4)).expect("active node");
+        let active_sid = crate::id::ScriptId(scene.tree.payload(active_node));
+        let active_entry = scene.scripts.script(active_sid).unwrap();
+        assert!(!active_entry.last_owes_time && !active_entry.needs_advance);
+        assert!(!r1.owes_time);
     }
 
     #[test]
@@ -19735,6 +19746,66 @@ end
             r1.haptic_commands.is_empty(),
             "unpublished play on newly hidden node must be dropped without publishing: {:?}",
             r1.haptic_commands
+        );
+
+        // Also verify Scene3D trigger input writes flush pending haptics (without requiring a
+        // full visibility sweep on each write) while step-end visibility sweep still stops it
+        // when hidden later.
+        let s3d_trigger_src = r#"
+            return function(scene)
+                return {
+                    onPing = function(self)
+                        scene:haptic({ at = 0, duration = 1000, intensity = 0.7 })
+                    end,
+                }
+            end
+        "#;
+        scene.register_script_bytecode(3, "s3d_trig.luau", compile_luau(s3d_trigger_src));
+        let s_box = h_canvas + 1;
+        let s_css = s_box + 1;
+        let s_node = s_box + 2;
+        let s_trig = s_box + 3;
+        let mut b3 = NxcbBuilder::new();
+        b3.create(s_box, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(s_css, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(s_box)), None)
+            .create(s_node, TYPE_SCENE3D, Some(ObjectRef::Id(s_box)), None)
+            .set_unsigned(ObjectRef::Id(s_node), PROP_SCENE3D_SCRIPT_ASSET_ID, 3)
+            .create(
+                s_trig,
+                crate::script::TYPE_SCRIPT_INPUT_TRIGGER,
+                Some(ObjectRef::Id(s_node)),
+                None,
+            )
+            .set_text(ObjectRef::Id(s_trig), PROP_COMPONENT_NAME, "onPing");
+        scene.apply_command_buffer(&b3.finish()).expect("mount s3d");
+        let _ = scene.step(0.0);
+
+        let mut fire = NxcbBuilder::new();
+        fire.set_unsigned(
+            ObjectRef::Id(s_trig),
+            crate::script::PROP_CUSTOM_TRIGGER_VALUE,
+            1,
+        );
+        scene.apply_command_buffer(&fire.finish()).expect("fire s3d trigger");
+        let r2 = scene.step(0.016);
+        assert_eq!(r2.haptic_commands.len(), 1, "{:?}", r2.haptic_commands);
+        let s3d_owner = match &r2.haptic_commands[0].kind {
+            crate::haptic::EngineHapticCommandKind::Pulses { owner_id, .. } => *owner_id,
+            other => panic!("expected Scene3D trigger Pulses, got {other:?}"),
+        };
+
+        let mut hide_s3d = NxcbBuilder::new();
+        hide_s3d.set_unsigned(ObjectRef::Id(s_css), css_keys::VISIBILITY, 1);
+        scene.apply_command_buffer(&hide_s3d.finish()).expect("hide s3d");
+        let r3 = scene.step(0.016);
+        assert_eq!(
+            r3.haptic_commands,
+            vec![crate::haptic::EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: crate::haptic::EngineHapticCommandKind::Stop {
+                    owner_id: s3d_owner,
+                },
+            }]
         );
     }
 }

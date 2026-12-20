@@ -3699,6 +3699,7 @@ fn scan_shaders(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CanvasCtxBinding {
     Context,
+    NodeSelf,
     Uninit,
     Other,
 }
@@ -3725,17 +3726,29 @@ impl CanvasLexicalScope {
     }
 }
 
-fn lookup_canvas_ctx_var(scopes: &[CanvasLexicalScope], name: &str, meter: &Meter) -> bool {
+fn lookup_canvas_binding(
+    scopes: &[CanvasLexicalScope],
+    name: &str,
+    meter: &Meter,
+) -> Option<CanvasCtxBinding> {
     for scope in scopes.iter().rev() {
         meter.charge(1);
         if meter.out() {
-            return false;
+            return None;
         }
         if let Some(&binding) = scope.ctx_vars.get(name) {
-            return binding == CanvasCtxBinding::Context;
+            return Some(binding);
         }
     }
-    false
+    None
+}
+
+fn lookup_canvas_ctx_var(scopes: &[CanvasLexicalScope], name: &str, meter: &Meter) -> bool {
+    lookup_canvas_binding(scopes, name, meter) == Some(CanvasCtxBinding::Context)
+}
+
+fn lookup_canvas_node_self_var(scopes: &[CanvasLexicalScope], name: &str, meter: &Meter) -> bool {
+    lookup_canvas_binding(scopes, name, meter) == Some(CanvasCtxBinding::NodeSelf)
 }
 
 fn is_self_ctx_field_at_end(
@@ -3748,17 +3761,19 @@ fn is_self_ctx_field_at_end(
     let Some(dot_idx) = end_idx.checked_sub(1) else {
         return false;
     };
-    let Some(self_idx) = end_idx.checked_sub(2) else {
+    let Some(base_idx) = end_idx.checked_sub(2) else {
         return false;
     };
     let Some(Tok { kind: TokKind::Ident(field), .. }) = tokens.get(end_idx) else {
         return false;
     };
+    let Some(Tok { kind: TokKind::Ident(base), .. }) = tokens.get(base_idx) else {
+        return false;
+    };
     is_punct(tokens.get(dot_idx), '.')
-        && is_ident(tokens.get(self_idx), "self")
-        && !is_member_name(tokens, self_idx)
+        && !is_member_name(tokens, base_idx)
         && promoted_self_ctx_fields.contains(field.as_str())
-        && !lookup_canvas_ctx_var(scopes, "self", meter)
+        && lookup_canvas_node_self_var(scopes, base.as_str(), meter)
 }
 
 fn is_self_ctx_field_at_start(
@@ -3768,15 +3783,17 @@ fn is_self_ctx_field_at_start(
     promoted_self_ctx_fields: &HashSet<String>,
     meter: &Meter,
 ) -> bool {
+    let Some(Tok { kind: TokKind::Ident(base), .. }) = tokens.get(start_idx) else {
+        return false;
+    };
     let Some(Tok { kind: TokKind::Ident(field), .. }) = tokens.get(start_idx.saturating_add(2))
     else {
         return false;
     };
-    is_ident(tokens.get(start_idx), "self")
-        && !is_member_name(tokens, start_idx)
+    !is_member_name(tokens, start_idx)
         && is_punct(tokens.get(start_idx.saturating_add(1)), '.')
         && promoted_self_ctx_fields.contains(field.as_str())
-        && !lookup_canvas_ctx_var(scopes, "self", meter)
+        && lookup_canvas_node_self_var(scopes, base.as_str(), meter)
 }
 
 fn is_known_canvas_ctx_receiver(
@@ -3912,36 +3929,41 @@ fn skip_fn_return_type(tokens: &[Tok], mut idx: usize, meter: &Meter) -> usize {
     idx
 }
 
-/// Returns `true` only for a node lifecycle table field `init = function(self, context)`
+/// Returns the field name for a lifecycle callback `<field> = function(self, ...)`
 /// directly inside the factory function's `return { ... }` table (avoiding false
-/// positives on unrelated helper tables like `local Pool = { init = function(...) end }`).
-fn is_node_init_field_fn(
-    tokens: &[Tok],
+/// positives on unrelated helper tables like `local Pool = { init = function(...) end }`
+/// or nested sub-tables).
+fn node_return_table_field_fn_name<'a>(
+    tokens: &'a [Tok],
     fn_idx: usize,
     is_method: bool,
     scopes: &[CanvasLexicalScope],
-) -> bool {
+) -> Option<&'a str> {
     if is_method {
-        return false;
+        return None;
     }
     if !scopes
         .last()
         .is_some_and(|s| s.is_factory && s.in_return_table && s.paren_depth == 1)
     {
-        return false;
+        return None;
     }
-    let Some(eq_idx) = fn_idx.checked_sub(1) else {
-        return false;
-    };
-    let Some(key_idx) = eq_idx.checked_sub(1) else {
-        return false;
-    };
-    is_punct(tokens.get(eq_idx), '=')
-        && is_ident(tokens.get(key_idx), "init")
-        && !is_member_name(tokens, key_idx)
-        && key_idx.checked_sub(1).and_then(|p| tokens.get(p)).is_some_and(|prev| {
-            matches!(prev.kind, TokKind::Punct('{' | ',' | ';'))
-        })
+    let eq_idx = fn_idx.checked_sub(1)?;
+    let key_idx = eq_idx.checked_sub(1)?;
+    if !is_punct(tokens.get(eq_idx), '=') || is_member_name(tokens, key_idx) {
+        return None;
+    }
+    let prev_ok = key_idx
+        .checked_sub(1)
+        .and_then(|p| tokens.get(p))
+        .is_some_and(|prev| matches!(prev.kind, TokKind::Punct('{' | ',' | ';')));
+    if !prev_ok {
+        return None;
+    }
+    match tokens.get(key_idx) {
+        Some(Tok { kind: TokKind::Ident(name), .. }) => Some(name.as_str()),
+        _ => None,
+    }
 }
 
 fn scan_canvas_emits(
@@ -4065,7 +4087,10 @@ fn run_canvas_emit_scan_pass(
                         if is_method {
                             fn_scope.ctx_vars.insert("self".to_owned(), CanvasCtxBinding::Other);
                         }
-                        let is_init = is_node_init_field_fn(tokens, i, is_method, &scopes);
+                        let node_field_fn =
+                            node_return_table_field_fn_name(tokens, i, is_method, &scopes);
+                        let is_init = node_field_fn == Some("init");
+                        let is_node_callback = node_field_fn.is_some();
                         let parts = split_top_level_commas(tokens, open_p.saturating_add(1), close_p, meter);
                         if meter.out() {
                             return false;
@@ -4087,6 +4112,8 @@ fn run_canvas_emit_scan_pass(
                             let is_init_ctx = is_init && param_idx == 1;
                             let binding = if is_factory_ctx || is_annotated_ctx || is_init_ctx {
                                 CanvasCtxBinding::Context
+                            } else if is_node_callback && param_idx == 0 {
+                                CanvasCtxBinding::NodeSelf
                             } else {
                                 CanvasCtxBinding::Other
                             };
@@ -4320,15 +4347,16 @@ fn run_canvas_emit_scan_pass(
             }
         }
 
-        // Track `self.<field> = <known_ctx>` assignments across callbacks.
+        // Track `<node_self>.<field> = <known_ctx>` assignments strictly on the
+        // Canvas node receiver (never arbitrary helper classes like `Pool:update`).
         if !is_member_name(tokens, i)
-            && is_ident(tokens.get(i), "self")
+            && let Some(Tok { kind: TokKind::Ident(base_name), .. }) = tokens.get(i)
             && is_punct(tokens.get(i.saturating_add(1)), '.')
             && let Some(Tok { kind: TokKind::Ident(field_name), .. }) =
                 tokens.get(i.saturating_add(2))
             && is_punct(tokens.get(i.saturating_add(3)), '=')
             && !is_punct(tokens.get(i.saturating_add(4)), '=')
-            && !lookup_canvas_ctx_var(&scopes, "self", meter)
+            && lookup_canvas_node_self_var(&scopes, base_name.as_str(), meter)
         {
             let rhs = i.saturating_add(4);
             let is_ctx_alias = extract_canvas_ctx_alias_rhs(
@@ -6004,12 +6032,23 @@ end
 type Inputs = {}
 local other = { haptic = function(self, _x) end, ctx = { haptic = function(self, _x) end } }
 function other:haptic(_x) end
+local Pool = {}
+function Pool:update(n)
+    self.ctx:emit(n)
+    self.ctx:haptic("light")
+end
 return function(context): Node<Inputs>
     local _ref = context.haptic
     other:haptic("light")
     other.haptic("light")
     context:stopHaptics()
     return {
+        helper = {
+            update = function(self, n)
+                self.ctx:emit(n)
+                self.ctx:haptic("light")
+            end,
+        },
         init = function(self, c)
             self.ctx = c
             self.fake = {}
@@ -6018,6 +6057,10 @@ return function(context): Node<Inputs>
         advance = function(self, _dt)
             self.fake:haptic("light")
             other.ctx:haptic("light")
+            local function shadowed(self)
+                self.ctx:emit(_dt)
+                self.ctx:haptic("light")
+            end
             return true
         end,
         draw = function(self, _renderer) end,
@@ -6027,7 +6070,12 @@ end
         );
         assert!(
             !canvas_unrelated.has_haptics,
-            "unrelated receiver, non-context self field, other.ctx, method declaration, plain field read, or stopHaptics alone must not set has_haptics"
+            "unrelated receiver, helper class Pool:update, nested table, shadowed self, non-context self field, other.ctx, method declaration, plain field read, or stopHaptics alone must not set has_haptics"
+        );
+        assert!(
+            canvas_unrelated.problems.is_empty(),
+            "unrelated Pool:update / nested helper / shadowed self.ctx:emit(n) must not trigger false ComputedEmit diagnostics: {:?}",
+            canvas_unrelated.problems
         );
 
         // Scene3D: `scene:haptic(`, `scene.haptic(`, `self.scene:haptic(`, helper propagation, negative control.

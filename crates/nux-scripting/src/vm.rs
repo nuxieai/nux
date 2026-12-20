@@ -1668,6 +1668,7 @@ pub struct LuaScriptInstance {
     context_emitted_events: Rc<RefCell<Vec<(String, ScriptValue)>>>,
     context_pending_cursor: Rc<RefCell<Option<Option<String>>>>,
     context_pending_haptics: Rc<RefCell<Vec<nux_runtime::ScriptHapticRequest>>>,
+    callback_faulted: Cell<bool>,
     context_logical_size: Rc<Cell<(f32, f32)>>,
     context_view_model_is_resolved: bool,
     context_parent_view_models: Vec<Option<ScriptViewModel>>,
@@ -1731,6 +1732,7 @@ impl LuaScriptInstance {
             context_emitted_events: Rc::new(RefCell::new(Vec::new())),
             context_pending_cursor: Rc::new(RefCell::new(None)),
             context_pending_haptics: Rc::new(RefCell::new(Vec::new())),
+            callback_faulted: Cell::new(false),
             context_logical_size: Rc::new(Cell::new((0.0, 0.0))),
             context_view_model_is_resolved: false,
             context_parent_view_models: Vec::new(),
@@ -1817,6 +1819,7 @@ impl LuaScriptInstance {
             context_emitted_events,
             context_pending_cursor,
             context_pending_haptics,
+            callback_faulted: Cell::new(false),
             context_logical_size,
             context_view_model_is_resolved: false,
             context_parent_view_models,
@@ -2092,6 +2095,7 @@ impl LuaScriptInstance {
     }
 
     fn abort_pending_haptics_with_stop(&self) {
+        self.callback_faulted.set(true);
         if let Ok(mut pending) = self.context_pending_haptics.try_borrow_mut() {
             nux_runtime::push_coalesced_script_haptic(
                 &mut pending,
@@ -4966,6 +4970,10 @@ impl ScriptInstance for LuaScriptInstance {
             .try_borrow_mut()
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default()
+    }
+
+    fn take_callback_faulted(&mut self) -> bool {
+        self.callback_faulted.replace(false)
     }
 
     fn take_cursor_override(&mut self) -> Option<Option<String>> {

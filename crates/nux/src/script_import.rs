@@ -812,16 +812,29 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
     }
 }
 
+struct NestedOwnerPending {
+    leading_stop: bool,
+    play: Option<nux_engine::EngineHapticCommand>,
+}
+
+/// Bounded O(1)-per-owner coalescing sink for nested `Input<Component>`
+/// sub-scene haptic commands and scope teardown drops.
 struct NestedArtboardHaptics {
     next_scope_id: u64,
-    events: Vec<nux_engine::NestedHapticEvent>,
+    pending_prepare: Option<u64>,
+    dropped_scopes: Vec<u64>,
+    owner_order: Vec<(u64, u64)>,
+    per_owner: HashMap<(u64, u64), NestedOwnerPending>,
 }
 
 impl NestedArtboardHaptics {
     fn new() -> Self {
         Self {
             next_scope_id: 1,
-            events: Vec::new(),
+            pending_prepare: None,
+            dropped_scopes: Vec::new(),
+            owner_order: Vec::new(),
+            per_owner: HashMap::new(),
         }
     }
 
@@ -829,6 +842,98 @@ impl NestedArtboardHaptics {
         let id = self.next_scope_id;
         self.next_scope_id = self.next_scope_id.wrapping_add(1).max(1);
         id
+    }
+
+    fn push_command(&mut self, scope_id: u64, command: nux_engine::EngineHapticCommand) {
+        match &command.kind {
+            nux_engine::EngineHapticCommandKind::Prepare => {
+                self.pending_prepare = Some(scope_id);
+            }
+            nux_engine::EngineHapticCommandKind::Stop { owner_id } => {
+                let key = (scope_id, *owner_id);
+                if !self.per_owner.contains_key(&key) {
+                    self.owner_order.push(key);
+                }
+                let slot = self.per_owner.entry(key).or_insert(NestedOwnerPending {
+                    leading_stop: false,
+                    play: None,
+                });
+                slot.leading_stop = true;
+                slot.play = None;
+            }
+            nux_engine::EngineHapticCommandKind::Preset { owner_id, .. }
+            | nux_engine::EngineHapticCommandKind::Pulses { owner_id, .. } => {
+                let key = (scope_id, *owner_id);
+                if !self.per_owner.contains_key(&key) {
+                    self.owner_order.push(key);
+                }
+                let slot = self.per_owner.entry(key).or_insert(NestedOwnerPending {
+                    leading_stop: false,
+                    play: None,
+                });
+                slot.play = Some(command);
+            }
+        }
+    }
+
+    fn push_scope_dropped(&mut self, scope_id: u64) {
+        self.owner_order.retain(|&(s, _)| s != scope_id);
+        self.per_owner.retain(|&(s, _), _| s != scope_id);
+        if self.pending_prepare == Some(scope_id) {
+            self.pending_prepare = None;
+        }
+        if !self.dropped_scopes.contains(&scope_id) {
+            self.dropped_scopes.push(scope_id);
+        }
+    }
+
+    /// Discard all unpublished nested plays/prepares on enclosing callback
+    /// fault while preserving `ScopeDropped` teardown notifications.
+    fn discard_unpublished_plays(&mut self) {
+        self.pending_prepare = None;
+        self.owner_order.clear();
+        self.per_owner.clear();
+    }
+
+    fn drain_events(&mut self) -> Vec<nux_engine::NestedHapticEvent> {
+        let mut out = Vec::with_capacity(
+            self.dropped_scopes
+                .len()
+                .saturating_add(usize::from(self.pending_prepare.is_some()))
+                .saturating_add(self.owner_order.len().saturating_mul(2)),
+        );
+        for scope_id in std::mem::take(&mut self.dropped_scopes) {
+            out.push(nux_engine::NestedHapticEvent::ScopeDropped { scope_id });
+        }
+        if let Some(scope_id) = self.pending_prepare.take() {
+            out.push(nux_engine::NestedHapticEvent::Command {
+                scope_id,
+                command: nux_engine::EngineHapticCommand {
+                    offset_ms: 0.0,
+                    kind: nux_engine::EngineHapticCommandKind::Prepare,
+                },
+            });
+        }
+        let order = std::mem::take(&mut self.owner_order);
+        let mut map = std::mem::take(&mut self.per_owner);
+        for key @ (scope_id, owner_id) in order {
+            let Some(pending) = map.remove(&key) else {
+                continue;
+            };
+            if pending.leading_stop {
+                out.push(nux_engine::NestedHapticEvent::Command {
+                    scope_id,
+                    command: nux_engine::EngineHapticCommand {
+                        offset_ms: 0.0,
+                        kind: nux_engine::EngineHapticCommandKind::Stop { owner_id },
+                    },
+                });
+            }
+            if let Some(command) = pending.play {
+                out.push(nux_engine::NestedHapticEvent::Command { scope_id, command });
+            }
+        }
+        out
     }
 }
 
@@ -1062,8 +1167,18 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
     fn drain_nested_haptic_events(&mut self) -> Vec<nux_engine::NestedHapticEvent> {
         self.nested_haptics
             .try_borrow_mut()
-            .map(|mut sink| std::mem::take(&mut sink.events))
+            .map(|mut sink| sink.drain_events())
             .unwrap_or_default()
+    }
+
+    fn take_callback_faulted(&mut self) -> bool {
+        let faulted = self.inner.take_callback_faulted();
+        if faulted
+            && let Ok(mut sink) = self.nested_haptics.try_borrow_mut()
+        {
+            sink.discard_unpublished_plays();
+        }
+        faulted
     }
 
     fn has_pointer_handler(&self) -> bool {
@@ -1283,9 +1398,7 @@ struct NestedArtboardInner {
 impl Drop for NestedArtboardInner {
     fn drop(&mut self) {
         if let Ok(mut sink) = self.sink.try_borrow_mut() {
-            sink.events.push(nux_engine::NestedHapticEvent::ScopeDropped {
-                scope_id: self.scope_id,
-            });
+            sink.push_scope_dropped(self.scope_id);
         }
     }
 }
@@ -1311,6 +1424,7 @@ impl EngineScriptArtboard {
     ) -> Self {
         let scope_id = sink.borrow_mut().alloc_scope_id();
         let mut scene = nux_engine::Scene::with_size(template.width, template.height);
+        scene.haptics.set_forward_all_stops(true);
         scene.set_pixel_ratio(pixel_ratio);
         scene
             .scripts
@@ -1332,9 +1446,7 @@ impl EngineScriptArtboard {
             && let Ok(mut sink_guard) = sink.try_borrow_mut()
         {
             for command in report.haptic_commands {
-                sink_guard
-                    .events
-                    .push(nux_engine::NestedHapticEvent::Command { scope_id, command });
+                sink_guard.push_command(scope_id, command);
             }
         }
         Self {
@@ -1449,10 +1561,7 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
             && let Ok(mut sink) = self.inner.sink.try_borrow_mut()
         {
             for command in report.haptic_commands {
-                sink.events.push(nux_engine::NestedHapticEvent::Command {
-                    scope_id: self.inner.scope_id,
-                    command,
-                });
+                sink.push_command(self.inner.scope_id, command);
             }
         }
         Ok(report.owes_time)

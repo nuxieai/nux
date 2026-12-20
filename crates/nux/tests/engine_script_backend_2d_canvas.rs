@@ -1880,3 +1880,239 @@ fn nested_input_component_canvas_forwards_haptics_and_cancels_on_lifecycle() {
         r3.haptic_commands
     );
 }
+
+#[test]
+fn nested_canvas_haptics_host_clock_stop_coalescing_and_enclosing_fault_abort() {
+    use nux::engine::{EngineHapticCommandKind, ObjectRef};
+
+    // Exercises:
+    // 1. Nested child advances 20ms in step 0 (init plays 35ms "heavy", host publishes at t=0),
+    //    then advances 20ms in step 1 (child clock 40ms > 35ms, host clock 20ms < 35ms) and calls
+    //    stopHaptics() -> enclosing player MUST still emit Stop!
+    // 2. Multiple `inst:advance` substeps in a single callback coalesce O(1) to latest play!
+    // 3. Enclosing callback faulting (`error("boom")`) after `inst:advance` discards unpublished
+    //    nested plays AND stops the active nested owner!
+    let child_bytes = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                ctx = nil,
+                substep = 0,
+                init = function(self, context)
+                    self.ctx = context
+                    context:haptic("heavy") -- 35ms preset
+                    return true
+                end,
+                advance = function(self, dt)
+                    if dt <= 0 then
+                        return true
+                    end
+                    self.substep += 1
+                    if self.substep == 1 then
+                        -- Step 0 init-time advance(0.020): child clock moves to 20ms while host stays at t=0.
+                    elseif self.substep == 2 then
+                        -- Step 1 advance(0.020): child clock moves to 40ms (> 35ms), host clock is 20ms (< 35ms)!
+                        self.ctx:stopHaptics()
+                    elseif self.substep == 3 then
+                        -- Step 2: redundant stopHaptics after host already stopped -> zero Stop!
+                        self.ctx:stopHaptics()
+                    elseif self.substep >= 4 and self.substep <= 13 then
+                        -- Step 3: 10 substeps in one enclosing callback -> must coalesce to ONLY final duration!
+                        local dur = 500 + (self.substep - 3) * 10
+                        self.ctx:haptic({ at = 0, duration = dur, intensity = 0.7 })
+                    elseif self.substep == 14 then
+                        -- Step 4: queued right before enclosing callback calls error("boom") -> must be discarded!
+                        self.ctx:haptic("buzz")
+                    end
+                    return true
+                end,
+                draw = function(self, renderer) end,
+            }
+        end
+        "#,
+    );
+    let outer_bytes = compile_luau_envelope(
+        br#"
+        return function()
+            local inst = nil
+            local frame = 0
+            return {
+                card = late(),
+                init = function(self, context)
+                    if self.card ~= nil then
+                        inst = self.card:instance()
+                        -- Advance child by 20ms during step 0 before host publishes init's 35ms preset!
+                        inst:advance(0.020)
+                    end
+                    return true
+                end,
+                advance = function(self, dt)
+                    if dt <= 0 then
+                        return true
+                    end
+                    frame += 1
+                    if frame == 1 or frame == 2 then
+                        inst:advance(dt)
+                    elseif frame == 3 then
+                        for _ = 1, 10 do
+                            inst:advance(0.001)
+                        end
+                    elseif frame == 4 then
+                        inst:advance(dt)
+                        error("enclosing callback boom")
+                    end
+                    return true
+                end,
+                draw = function(self, renderer) end,
+            }
+        end
+        "#,
+    );
+
+    let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    {
+        let mut f = factory.borrow_mut();
+        host.borrow_mut()
+            .register_script("child_clk.luau", &child_bytes, f.as_mut())
+            .expect("register child");
+        host.borrow_mut()
+            .register_script("outer_clk.luau", &outer_bytes, f.as_mut())
+            .expect("register outer");
+    }
+
+    let mut file = EngineFile::new_empty(200.0, 100.0).expect("file");
+    file.register_script("child_clk.luau", child_bytes);
+    file.register_script("outer_clk.luau", outer_bytes);
+
+    let mut child_b = NxcbBuilder::new();
+    child_b
+        .create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_asset(
+            ObjectRef::Id(2),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "child_clk.luau",
+        );
+    let card_idx = file
+        .add_empty_artboard("ClockCard", 80.0, 40.0)
+        .expect("add card");
+    assert!(file.commit_artboard_batches(card_idx, vec![child_b.finish()]));
+
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("instantiate");
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_asset(
+            ObjectRef::Id(2),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "outer_clk.luau",
+        )
+        .create(
+            3,
+            nux::engine::script::TYPE_SCRIPT_INPUT_ARTBOARD,
+            Some(ObjectRef::Id(2)),
+            None,
+        )
+        .set_text(ObjectRef::Id(3), PROP_COMPONENT_NAME, "card")
+        .set_asset(
+            ObjectRef::Id(3),
+            nux::engine::script::PROP_SCRIPT_INPUT_ARTBOARD_ID,
+            "ClockCard",
+        );
+    player.apply_command_buffer(&b.finish()).expect("mount");
+
+    // Step 0: host publishes child's 35ms "heavy" preset at host t=0 (child clock already at 20ms).
+    let r0 = player.step(&EngineStepInput::default()).expect("step 0");
+    assert_eq!(r0.haptic_commands.len(), 1, "{:?}", r0.haptic_commands);
+    let child_owner = match &r0.haptic_commands[0].kind {
+        EngineHapticCommandKind::Preset {
+            owner_id,
+            preset: "heavy",
+            ..
+        } => *owner_id,
+        other => panic!("expected child heavy preset, got {other:?}"),
+    };
+
+    // Step 1 (dt = 20ms): child clock reaches 40ms (> 35ms) and calls stopHaptics();
+    // host clock is 20ms (< 35ms), so host MUST still receive Stop { child_owner }!
+    let r1 = player
+        .step(&EngineStepInput {
+            dt: 0.020,
+            ..EngineStepInput::default()
+        })
+        .expect("step 1");
+    assert_eq!(
+        r1.haptic_commands,
+        vec![nux::engine::EngineHapticCommand {
+            offset_ms: 0.0,
+            kind: EngineHapticCommandKind::Stop {
+                owner_id: child_owner
+            },
+        }],
+        "nested stop must be filtered by enclosing player's clock, not child's local clock"
+    );
+
+    // Step 2 (dt = 20ms): redundant stopHaptics() when enclosing player has no active owner -> ZERO Stop!
+    let r2 = player
+        .step(&EngineStepInput {
+            dt: 0.020,
+            ..EngineStepInput::default()
+        })
+        .expect("step 2");
+    assert!(
+        r2.haptic_commands.is_empty(),
+        "enclosing player must filter out Stop once owner is inactive: {:?}",
+        r2.haptic_commands
+    );
+
+    // Step 3 (dt = 16ms): 10 nested substeps coalesce to a SINGLE Pulses command with final duration 600ms!
+    let r3 = player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("step 3");
+    assert_eq!(
+        r3.haptic_commands.len(),
+        1,
+        "10 substeps must coalesce to 1 play command: {:?}",
+        r3.haptic_commands
+    );
+    match &r3.haptic_commands[0].kind {
+        EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+            assert_eq!(*owner_id, child_owner);
+            assert_eq!(pulses.len(), 1);
+            assert_eq!(pulses[0].duration_ms, 600);
+        }
+        other => panic!("expected coalesced 600ms Pulses, got {other:?}"),
+    }
+
+    // Step 4 (dt = 16ms): outer calls inst:advance (which queues "buzz") then error("boom")!
+    // Must discard "buzz" AND emit Stop for active nested child_owner!
+    let r4 = player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("step 4");
+    assert_eq!(
+        r4.haptic_commands,
+        vec![nux::engine::EngineHapticCommand {
+            offset_ms: 0.0,
+            kind: EngineHapticCommandKind::Stop {
+                owner_id: child_owner
+            },
+        }],
+        "enclosing callback fault must discard unpublished nested play and stop active nested owner"
+    );
+}

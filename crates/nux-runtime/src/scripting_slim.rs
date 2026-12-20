@@ -912,6 +912,13 @@ pub trait ScriptInstance {
     fn drain_haptic_requests(&mut self) -> Vec<ScriptHapticRequest> {
         Vec::new()
     }
+    /// Returns `true` (and clears the flag) if a script callback faulted since
+    /// the previous check — including non-resource Luau errors caught internally
+    /// by the VM — so host adapters can abort auxiliary side effects (such as
+    /// nested artboard haptics).
+    fn take_callback_faulted(&mut self) -> bool {
+        false
+    }
     /// Take any pending desktop cursor override requested via `context:setCursor(keyword?)`.
     /// `Some(Some(keyword))` sets an explicit cursor; `Some(None)` clears back to CSS resolution;
     /// `None` means the script did not change the cursor since the last drain.
