@@ -161,7 +161,10 @@ impl Summary for SheetSummary {
         if trimmed == "allow" || trimmed == "don't allow" || trimmed == "dont allow" || trimmed == "cancel" {
             self.has_sheet_action = true;
         }
-        if trimmed == "health access" || trimmed == "apple health access" {
+        if trimmed == "health access"
+            || trimmed == "apple health access"
+            || trimmed.contains("would like to access your health data")
+        {
             if self.health_access_site.is_none() {
                 self.health_access_site = Some(piece.site);
             }
