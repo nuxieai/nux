@@ -4958,6 +4958,110 @@ component Page
 }
 
 #[test]
+fn coincident_low_fps_haptic_frames_coalesce_without_duplicate_id_fault_on_follow_and_exit() {
+    let main_custom = MAIN.replace("presentation=\"cover\"", "presentation=\"custom\"");
+
+    // 1. Low-FPS (`fps=10`) Follow with distinct pulses at 50% and 51% (both round to frame 5):
+    //    must compile with zero `animation.schema.duplicate_id` fault and coalesce newest-wins.
+    let follow_page = r#"keyframes coarse_follow fps=10
+  0% opacity=0.5
+  100% opacity=1
+  haptic
+    50% duration=1ms intensity=0.4
+    51% duration=1ms intensity=0.9
+
+component Page
+  props
+    close: action
+  view
+    column height="100%"
+      box animation="coarse_follow" animation-timeline="--list"
+        text "ScrollFollow"
+      box animation="coarse_follow" animation-timeline="-primer-presentation"
+        text "PresFollow"
+      scroll flex=1 scroll-timeline="--list y"
+        column
+          text "Row"
+          button press=close
+            text "Close"
+"#;
+    let files = [("main.pr", main_custom.as_str()), ("page.pr", follow_page)];
+    let (plan, _, _) = primer_compile::compile_with_scene(&files, "main", &HEADER)
+        .unwrap_or_else(|refused| panic!("coarse fps follow must compile cleanly:\n{}", refused.text(&files)));
+    let bytes = primer_plan::encode_plan(plan.tables()).expect("encode coarse follow");
+    let reloaded = primer_plan::Plan::load(
+        primer_plan::decode_plan(&bytes).expect("decode coarse follow"),
+        &primer_plan::Provides::nothing(),
+    )
+    .expect("load coarse follow");
+    let t = reloaded.tables();
+    assert_eq!(t.follows.len(), 2);
+    for follow in &t.follows {
+        let p_start = follow.parts.start as usize;
+        let p_end = follow.parts.end().unwrap() as usize;
+        let haptic_parts: Vec<_> = t.follow_parts[p_start..p_end]
+            .iter()
+            .filter(|p| p.kind == primer_plan::KEYFRAME_HAPTIC_TYPE_KEY)
+            .collect();
+        assert_eq!(haptic_parts.len(), 1, "coincident rounded follow pulses must coalesce into 1 keyframe");
+        let c_start = haptic_parts[0].constants.start as usize;
+        let c_end = haptic_parts[0].constants.end().unwrap() as usize;
+        let intensity = t.follow_constants[c_start..c_end].iter().find_map(|c| match (c.property, &c.value) {
+            (p, primer_plan::EngineValue::Number(i)) if p == primer_plan::KEYFRAME_HAPTIC_INTENSITY_KEY => Some(*i),
+            _ => None,
+        });
+        assert!((intensity.expect("intensity") - 0.9).abs() < 1e-4, "newest pulse must win on frame collision");
+    }
+
+    // 2. Low-FPS (`fps=10`) Exit with distinct pulses at 50% and 51% (both round to frame 5):
+    //    must compile cleanly and coalesce newest-wins.
+    let exit_page = r#"keyframes coarse_exit fps=10
+  0% opacity=1
+  100% opacity=0
+  haptic
+    50% duration=1ms intensity=0.35
+    51% duration=1ms intensity=0.85
+
+component Page
+  props
+    close: action
+  state open = true
+  view
+    column
+      if open
+        box -primer-exit-animation="coarse_exit 1000ms"
+          text "Bye"
+      button press=close
+        text "Close"
+"#;
+    let exit_files = [("main.pr", MAIN), ("page.pr", exit_page)];
+    let (exit_plan, _, _) = primer_compile::compile_with_scene(&exit_files, "main", &HEADER)
+        .unwrap_or_else(|refused| panic!("coarse fps exit must compile cleanly:\n{}", refused.text(&exit_files)));
+    let exit_bytes = primer_plan::encode_plan(exit_plan.tables()).expect("encode coarse exit");
+    let exit_reloaded = primer_plan::Plan::load(
+        primer_plan::decode_plan(&exit_bytes).expect("decode coarse exit"),
+        &primer_plan::Provides::nothing(),
+    )
+    .expect("load coarse exit");
+    let et = exit_reloaded.tables();
+    assert_eq!(et.exit_animations.len(), 1);
+    let o_start = et.exit_animations[0].objects.start as usize;
+    let o_end = et.exit_animations[0].objects.end().unwrap() as usize;
+    let exit_haptics: Vec<_> = et.exit_objects[o_start..o_end]
+        .iter()
+        .filter(|o| o.kind == primer_plan::KEYFRAME_HAPTIC_TYPE_KEY)
+        .collect();
+    assert_eq!(exit_haptics.len(), 1, "coincident rounded exit pulses must coalesce into 1 keyframe");
+    let c_start = exit_haptics[0].constants.start as usize;
+    let c_end = exit_haptics[0].constants.end().unwrap() as usize;
+    let intensity = et.exit_constants[c_start..c_end].iter().find_map(|c| match (c.property, &c.value) {
+        (p, primer_plan::EngineValue::Number(i)) if p == primer_plan::KEYFRAME_HAPTIC_INTENSITY_KEY => Some(*i),
+        _ => None,
+    });
+    assert!((intensity.expect("intensity") - 0.85).abs() < 1e-4, "newest exit pulse must win on frame collision");
+}
+
+#[test]
 fn haptic_only_animator_state_passes_and_emits_keyframe_haptic_with_both_properties() {
     let page_src = r#"keyframes heartbeat
   haptic

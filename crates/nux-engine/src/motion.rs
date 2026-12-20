@@ -13,12 +13,14 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use nux_kernels::css_layout::keys as css_keys;
 use nux_render_api::ColorInt;
 
 use crate::haptic::HapticQueue;
 use crate::id::{CommandId, NodeIdx};
 use crate::nxcb::BorrowedValue;
-use crate::tree::TreeTable;
+use crate::scene::PROP_DRAWABLE_FLAGS;
+use crate::tree::{NodeFlags, NodeKind, TreeTable};
 
 /// Schema type keys for animations, interpolators, and state machines.
 pub const TYPE_KEYED_OBJECT: u16 = 25;
@@ -425,6 +427,7 @@ struct AnimationDef {
     follow: Option<FollowDef>,
     compiled: bool,
     has_haptic_tracks: bool,
+    has_visibility_tracks: bool,
     tracks: Vec<TrackDef>,
     /// Contiguous SoA keyframe slabs shared across all tracks in this animation.
     kf_frames: Vec<u32>,
@@ -452,6 +455,7 @@ impl AnimationDef {
             follow: None,
             compiled: false,
             has_haptic_tracks: false,
+            has_visibility_tracks: false,
             tracks: Vec::new(),
             kf_frames: Vec::new(),
             kf_interp_type: Vec::new(),
@@ -2819,6 +2823,7 @@ impl MotionTable {
         let mut kf_haptic_duration_ms = Vec::new();
         let mut kf_haptic_intensity = Vec::new();
         let mut has_haptic_tracks = false;
+        let mut has_visibility_tracks = false;
 
         for ko_idx in ko_ids {
             let Some(ko) = self.keyed_objects.get(ko_idx) else {
@@ -2849,6 +2854,12 @@ impl MotionTable {
                 if kp.kind == TrackKind::Haptic {
                     has_haptic_tracks = true;
                 }
+                if matches!(
+                    kp.property_key,
+                    css_keys::DISPLAY | css_keys::VISIBILITY | PROP_DRAWABLE_FLAGS
+                ) {
+                    has_visibility_tracks = true;
+                }
                 tracks.push(TrackDef {
                     slot,
                     property_key: kp.property_key,
@@ -2869,6 +2880,7 @@ impl MotionTable {
             anim.kf_haptic_duration_ms = kf_haptic_duration_ms;
             anim.kf_haptic_intensity = kf_haptic_intensity;
             anim.has_haptic_tracks = has_haptic_tracks;
+            anim.has_visibility_tracks = has_visibility_tracks;
             anim.compiled = true;
         }
     }
@@ -3252,6 +3264,35 @@ impl MotionTable {
             {
                 *source = None;
                 *needs_reset = true;
+                *last_time = None;
+                for entry in haptic_owners.drain(..) {
+                    haptics.stop_owner(entry.owner_id);
+                }
+                for entry in m.trailing_haptic_owners.drain(..) {
+                    haptics.stop_owner(entry.owner_id);
+                }
+            }
+        }
+    }
+
+    /// Stop active haptic owners and clear the scrubbing cursor on any `Follow`
+    /// motion whose source node (or any ancestor) is dead or `ASLEEP`, so waking
+    /// after progress changed while asleep silently reanchors instead of emitting
+    /// phantom pulses.
+    pub fn reset_asleep_follow_haptics(&mut self, tree: &TreeTable, haptics: &mut HapticQueue) {
+        for m in &mut self.playing {
+            if !m.alive {
+                continue;
+            }
+            if let PlayingKind::Follow {
+                source: Some(src),
+                last_time,
+                haptic_owners,
+                ..
+            } = &mut m.kind
+                && (!tree.is_idx_alive(*src)
+                    || tree.any_in_ancestry_has_flag(*src, NodeFlags::ASLEEP))
+            {
                 *last_time = None;
                 for entry in haptic_owners.drain(..) {
                     haptics.stop_owner(entry.owner_id);
@@ -4118,6 +4159,25 @@ impl MotionTable {
                     let (eval_time, from_live_source) = if let Some(src_node) = source {
                         let Some((position, travel)) = sample_follow_source(src_node, follow.axis)
                         else {
+                            let PlayingMotion {
+                                trailing_haptic_owners,
+                                kind,
+                                ..
+                            } = &mut self.playing[mi];
+                            if let PlayingKind::Follow {
+                                last_time,
+                                haptic_owners,
+                                ..
+                            } = kind
+                            {
+                                *last_time = None;
+                                for entry in haptic_owners.drain(..) {
+                                    haptics.stop_owner(entry.owner_id);
+                                }
+                                for entry in trailing_haptic_owners.drain(..) {
+                                    haptics.stop_owner(entry.owner_id);
+                                }
+                            }
                             continue;
                         };
                         let sample = if follow.range_unit == 1 {
@@ -5764,6 +5824,158 @@ fn is_haptic_owner_visible(tree: &TreeTable, node: NodeIdx) -> bool {
     tree.is_idx_alive(node) && tree.node_is_awake_in_tree(node) && tree.node_is_css_visible(node)
 }
 
+/// Evaluate a single discrete/linear track at `frame_f` (used to evaluate keyed
+/// `css_keys::DISPLAY`, `css_keys::VISIBILITY`, and `PROP_DRAWABLE_FLAGS` at a
+/// haptic crossing timestamp before post-step visual writes are committed).
+fn eval_discrete_or_linear_track_at(anim: &AnimationDef, track: &TrackDef, frame_f: f32) -> Option<MotionValue> {
+    let start = track.range.start as usize;
+    let end = track.range.end as usize;
+    if start >= end {
+        return None;
+    }
+    let frames = &anim.kf_frames[start..end];
+    if frames.len() == 1 || frame_f <= frames[0] as f32 {
+        return Some(read_kf_value(anim, track.kind, start));
+    }
+    if frame_f >= frames[frames.len() - 1] as f32 {
+        return Some(read_kf_value(anim, track.kind, end - 1));
+    }
+    let pos = frames.partition_point(|&f| (f as f32) <= frame_f);
+    let lo = pos.saturating_sub(1);
+    let hi = (lo + 1).min(frames.len() - 1);
+    let idx_lo = start + lo;
+    let idx_hi = start + hi;
+    let interp_type = anim.kf_interp_type[idx_lo];
+    if interp_type == 0 || matches!(track.kind, TrackKind::Bool | TrackKind::Unsigned) {
+        Some(read_kf_value(anim, track.kind, idx_lo))
+    } else {
+        let f0 = frames[lo] as f32;
+        let f1 = frames[hi] as f32;
+        let span = (f1 - f0).max(1e-6);
+        let raw = ((frame_f - f0) / span).clamp(0.0, 1.0);
+        Some(lerp_motion_value(
+            read_kf_value(anim, track.kind, idx_lo),
+            read_kf_value(anim, track.kind, idx_hi),
+            raw,
+        ))
+    }
+}
+
+/// Evaluate whether `host_node` is visible at `time_sec`, overlaying any keyed
+/// `DISPLAY`, `VISIBILITY`, or `PROP_DRAWABLE_FLAGS` tracks in `anim` onto the
+/// current tree flags so multi-percent jumps suppress hidden pulses identically
+/// to finely-sampled scrubbing.
+fn is_haptic_owner_visible_at_time(
+    anim: &AnimationDef,
+    targets: &[Option<NodeIdx>],
+    tree: &TreeTable,
+    host_node: NodeIdx,
+    time_sec: f32,
+) -> bool {
+    if !anim.has_visibility_tracks {
+        return is_haptic_owner_visible(tree, host_node);
+    }
+    let fps = anim.fps.max(1) as f32;
+    let frame_f = if anim.quantize {
+        (time_sec * fps + 1e-5).floor()
+    } else {
+        time_sec * fps
+    };
+
+    let mut cursor = host_node;
+    let mut resolved_css_vis: Option<bool> = None;
+    while cursor.is_some() {
+        if !tree.is_idx_alive(cursor) {
+            return false;
+        }
+        let flags = tree.flags(cursor);
+        if flags.contains(NodeFlags::ASLEEP) {
+            return false;
+        }
+
+        // Check keyed CSS `display: none` (`COLLAPSED`) on `cursor`'s `CssStyle` child.
+        let mut keyed_display: Option<bool> = None;
+        let mut keyed_visibility: Option<bool> = None;
+        let mut keyed_drawable_hidden: Option<bool> = None;
+        for track in &anim.tracks {
+            if !matches!(
+                track.property_key,
+                css_keys::DISPLAY | css_keys::VISIBILITY | PROP_DRAWABLE_FLAGS
+            ) {
+                continue;
+            }
+            let Some(Some(target)) = targets.get(track.slot as usize).copied() else {
+                continue;
+            };
+            if !tree.is_idx_alive(target) {
+                continue;
+            }
+            match track.property_key {
+                css_keys::DISPLAY
+                    if tree.kind(target) == NodeKind::CssStyle && tree.parent(target) == cursor =>
+                {
+                    if let Some(val) = eval_discrete_or_linear_track_at(anim, track, frame_f) {
+                        let is_none = match val {
+                            MotionValue::Unsigned(v) => v == 3,
+                            MotionValue::Number(v) => (v as u32) == 3,
+                            _ => false,
+                        };
+                        keyed_display = Some(is_none);
+                    }
+                }
+                css_keys::VISIBILITY
+                    if resolved_css_vis.is_none()
+                        && tree.kind(target) == NodeKind::CssStyle
+                        && tree.parent(target) == cursor =>
+                {
+                    if let Some(val) = eval_discrete_or_linear_track_at(anim, track, frame_f) {
+                        let is_hidden = match val {
+                            MotionValue::Unsigned(v) => v != 0,
+                            MotionValue::Number(v) => v > 0.5,
+                            MotionValue::Bool(b) => b,
+                            _ => false,
+                        };
+                        keyed_visibility = Some(is_hidden);
+                    }
+                }
+                PROP_DRAWABLE_FLAGS if resolved_css_vis.is_none() && target == cursor => {
+                    if let Some(val) = eval_discrete_or_linear_track_at(anim, track, frame_f) {
+                        let hidden = match val {
+                            MotionValue::Unsigned(bits) => (bits & 1) != 0,
+                            _ => false,
+                        };
+                        keyed_drawable_hidden = Some(hidden);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let is_collapsed = keyed_display.unwrap_or_else(|| flags.contains(NodeFlags::COLLAPSED));
+        if is_collapsed {
+            return false;
+        }
+        if resolved_css_vis.is_none() {
+            if let Some(is_hidden) = keyed_visibility {
+                resolved_css_vis = Some(!is_hidden);
+            } else if let Some(hidden) = keyed_drawable_hidden {
+                if hidden {
+                    resolved_css_vis = Some(false);
+                } else if flags.contains(NodeFlags::VISIBILITY_EXPLICIT_VISIBLE) {
+                    resolved_css_vis = Some(true);
+                }
+            } else if flags.contains(NodeFlags::HIDDEN_IN_PLACE) {
+                resolved_css_vis = Some(false);
+            } else if flags.contains(NodeFlags::VISIBILITY_EXPLICIT_VISIBLE) {
+                resolved_css_vis = Some(true);
+            }
+        }
+
+        cursor = tree.parent(cursor);
+    }
+    resolved_css_vis.unwrap_or(true)
+}
+
 fn stop_motion_haptics(m: &mut PlayingMotion, haptics: &mut HapticQueue) {
     for entry in m.trailing_haptic_owners.drain(..) {
         haptics.stop_owner(entry.owner_id);
@@ -6456,7 +6668,7 @@ fn collect_segment_haptics(
         let Some(Some(host_node)) = targets.get(track.slot as usize).copied() else {
             continue;
         };
-        if !is_haptic_owner_visible(tree, host_node) {
+        if !anim.has_visibility_tracks && !is_haptic_owner_visible(tree, host_node) {
             continue;
         }
         let start = track.range.start as usize;
@@ -6489,6 +6701,11 @@ fn collect_segment_haptics(
                 kf_sec > seg_start + EPS && upper_ok
             };
             if !hit {
+                continue;
+            }
+            if anim.has_visibility_tracks
+                && !is_haptic_owner_visible_at_time(anim, targets, tree, host_node, kf_sec)
+            {
                 continue;
             }
             let intensity = anim.kf_haptic_intensity[idx];

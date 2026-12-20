@@ -2395,6 +2395,8 @@ impl Scene {
         };
         self.tree.set_sleep(idx, asleep);
         if asleep {
+            self.motions
+                .reset_asleep_follow_haptics(&self.tree, &mut self.haptics);
             self.shaders.release_asleep_targets(&self.tree);
             self.filters.release_asleep_targets(&self.tree);
             self.draw_order.clear_target_pool();
@@ -6440,7 +6442,7 @@ impl Scene {
             &mut self.haptics,
             |src_node, axis| {
                 if !tree_ref.is_idx_alive(src_node)
-                    || tree_ref.flags(src_node).intersects(NodeFlags::ASLEEP)
+                    || tree_ref.any_in_ancestry_has_flag(src_node, NodeFlags::ASLEEP)
                 {
                     return None;
                 }
@@ -8457,6 +8459,8 @@ impl Scene {
                         }
                     }
                     if any_node_slept {
+                        self.motions
+                            .reset_asleep_follow_haptics(&self.tree, &mut self.haptics);
                         self.shaders.release_asleep_targets(&self.tree);
                         self.filters.release_asleep_targets(&self.tree);
                         self.draw_order.clear_target_pool();
@@ -28970,6 +28974,297 @@ mod tests {
             rep_kb_next.haptic_commands.is_empty(),
             "step after keyboard avoidance snap must not emit phantom haptics: {:?}",
             rep_kb_next.haptic_commands
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn haptic_follow_keyed_visibility_gates_pulses_at_crossing_timestamp() {
+        use crate::haptic::EngineHapticCommandKind;
+        use crate::motion::{
+            FOLLOW_AXIS_PRESENTATION, PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP,
+            PROP_FOLLOW_AXIS, PROP_FOLLOW_RANGE_END, PROP_FOLLOW_RANGE_START,
+            PROP_FOLLOW_RANGE_UNIT, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_FRAME, PROP_KEYFRAME_HAPTIC_DURATION_MS, PROP_KEYFRAME_HAPTIC_INTENSITY,
+            PROP_KEYFRAME_ID_VALUE, PROP_KEYFRAME_INTERP_TYPE, PROP_PRESENTATION_PROGRESS,
+            TYPE_ANIMATION_FOLLOW, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_HAPTIC,
+            TYPE_KEYFRAME_ID, TYPE_LINEAR_ANIMATION,
+        };
+
+        // Helper building a scene with a presentation Follow that keys `visibility: hidden` at 25%
+        // and has pulses at 10% (while visible) and 50% (while hidden).
+        let build_scene = |include_10pct_pulse: bool| -> Scene {
+            let mut scene = Scene::with_size(390.0, 800.0);
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+                .set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.0)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::VISIBILITY, 0)
+                .create(10, TYPE_LINEAR_ANIMATION, None, None)
+                .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 1000)
+                .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 1000)
+                .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+                // Slot 0 = CssStyle (visibility: 0 at 0ms -> 1 hidden at 250ms)
+                .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+                .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+                .set_unsigned(ObjectRef::Id(12), PROP_KEYED_PROPERTY_KEY, u32::from(css_keys::VISIBILITY))
+                .create(13, TYPE_KEYFRAME_ID, Some(ObjectRef::Id(12)), None)
+                .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 0)
+                .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_INTERP_TYPE, 0)
+                .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_ID_VALUE, 0)
+                .create(14, TYPE_KEYFRAME_ID, Some(ObjectRef::Id(12)), None)
+                .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 250)
+                .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_INTERP_TYPE, 0)
+                .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_ID_VALUE, 1)
+                // Slot 1 = Box 1 (haptic pulse at 500ms, plus optional 100ms pulse)
+                .create(15, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(15), PROP_KEYED_OBJECT_ID, 1)
+                .create(16, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(15)), None)
+                .set_unsigned(ObjectRef::Id(16), PROP_KEYED_PROPERTY_KEY, 0);
+            if include_10pct_pulse {
+                b.create(17, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(16)), None)
+                    .set_unsigned(ObjectRef::Id(17), PROP_KEYFRAME_FRAME, 100)
+                    .set_unsigned(ObjectRef::Id(17), PROP_KEYFRAME_HAPTIC_DURATION_MS, 20)
+                    .set_number(ObjectRef::Id(17), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.7);
+            }
+            b.create(18, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(16)), None)
+                .set_unsigned(ObjectRef::Id(18), PROP_KEYFRAME_FRAME, 500)
+                .set_unsigned(ObjectRef::Id(18), PROP_KEYFRAME_HAPTIC_DURATION_MS, 35)
+                .set_number(ObjectRef::Id(18), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.9)
+                .create(19, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(19), PROP_FOLLOW_AXIS, u32::from(FOLLOW_AXIS_PRESENTATION))
+                .set_unsigned(ObjectRef::Id(19), PROP_FOLLOW_RANGE_UNIT, 0)
+                .set_number(ObjectRef::Id(19), PROP_FOLLOW_RANGE_START, 0.0)
+                .set_number(ObjectRef::Id(19), PROP_FOLLOW_RANGE_END, 1.0)
+                .play_follow(
+                    100,
+                    Some(ObjectRef::Id(1)),
+                    ObjectRef::Id(10),
+                    &[Some(ObjectRef::Id(2)), Some(ObjectRef::Id(1))],
+                );
+            scene.apply_command_buffer(&b.finish()).expect("setup visibility-gated follow");
+            let _ = scene.step(0.0);
+            scene
+        };
+
+        // 1. Single jump 0% -> 100% with pulse only at 50% (hidden since 25%):
+        //    must emit ZERO Pulses and ZERO Stop on this and subsequent step!
+        let mut s_jump = build_scene(false);
+        let mut b_j = NxcbBuilder::new();
+        b_j.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 1.0);
+        s_jump.apply_command_buffer(&b_j.finish()).expect("jump to 1.0");
+        let rep_jump = s_jump.step(0.016);
+        assert!(
+            rep_jump.haptic_commands.is_empty(),
+            "single 0%->100% jump must suppress 50% pulse hidden at 25%: {:?}",
+            rep_jump.haptic_commands
+        );
+        let rep_jump_next = s_jump.step(0.016);
+        assert!(
+            rep_jump_next.haptic_commands.is_empty(),
+            "next step after suppressed jump must emit zero Stop: {:?}",
+            rep_jump_next.haptic_commands
+        );
+
+        // 2. Split jump 0% -> 37.5% -> 100%: identical silence!
+        let mut s_split = build_scene(false);
+        for p in [0.375f32, 1.0] {
+            let mut b_s = NxcbBuilder::new();
+            b_s.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, p);
+            s_split.apply_command_buffer(&b_s.finish()).expect("split step");
+            let rep = s_split.step(0.016);
+            assert!(
+                rep.haptic_commands.is_empty(),
+                "split jump at {p} must be silent: {:?}",
+                rep.haptic_commands
+            );
+        }
+
+        // 3. Reverse single jump 100% -> 0% while currently hidden at 100%:
+        //    50% pulse stays suppressed (hidden at 50%), while 10% pulse FIRES (visible at 10%)!
+        let mut s_rev = build_scene(true);
+        let mut b_to1 = NxcbBuilder::new();
+        b_to1.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 1.0);
+        s_rev.apply_command_buffer(&b_to1.finish()).expect("jump to 1.0");
+        let _ = s_rev.step(0.016); // now box 1 has HIDDEN_IN_PLACE set in tree!
+        let mut b_to0 = NxcbBuilder::new();
+        b_to0.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.0);
+        s_rev.apply_command_buffer(&b_to0.finish()).expect("reverse jump to 0.0");
+        let rep_rev = s_rev.step(0.060);
+        assert!(
+            rep_rev.haptic_commands.iter().any(|c| matches!(
+                &c.kind,
+                EngineHapticCommandKind::Pulses { pulses, .. }
+                    if pulses.len() == 1 && pulses[0].duration_ms == 20
+            )),
+            "reverse jump 100%->0% must fire 10% visible pulse while suppressing 50% hidden pulse: {:?}",
+            rep_rev.haptic_commands
+        );
+
+        // 4. Ancestor keyed `display: none` at 25% hides child's 50% pulse on single 0% -> 100% jump!
+        let mut s_disp = Scene::with_size(390.0, 800.0);
+        let mut bd = NxcbBuilder::new();
+        bd.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.0)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1) // Flex
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None) // child
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 1000)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 1000)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_PROPERTY_KEY, u32::from(css_keys::DISPLAY))
+            .create(13, TYPE_KEYFRAME_ID, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_INTERP_TYPE, 0)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_ID_VALUE, 1)
+            .create(14, TYPE_KEYFRAME_ID, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 250)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_INTERP_TYPE, 0)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_ID_VALUE, 3) // display: none
+            .create(15, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_KEYED_OBJECT_ID, 1)
+            .create(16, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(15)), None)
+            .set_unsigned(ObjectRef::Id(16), PROP_KEYED_PROPERTY_KEY, 0)
+            .create(17, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(16)), None)
+            .set_unsigned(ObjectRef::Id(17), PROP_KEYFRAME_FRAME, 500)
+            .set_unsigned(ObjectRef::Id(17), PROP_KEYFRAME_HAPTIC_DURATION_MS, 30)
+            .set_number(ObjectRef::Id(17), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.8)
+            .create(18, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(18), PROP_FOLLOW_AXIS, u32::from(FOLLOW_AXIS_PRESENTATION))
+            .set_unsigned(ObjectRef::Id(18), PROP_FOLLOW_RANGE_UNIT, 0)
+            .set_number(ObjectRef::Id(18), PROP_FOLLOW_RANGE_START, 0.0)
+            .set_number(ObjectRef::Id(18), PROP_FOLLOW_RANGE_END, 1.0)
+            .play_follow(
+                100,
+                Some(ObjectRef::Id(1)),
+                ObjectRef::Id(10),
+                &[Some(ObjectRef::Id(2)), Some(ObjectRef::Id(3))],
+            );
+        s_disp.apply_command_buffer(&bd.finish()).expect("setup ancestor display:none follow");
+        let _ = s_disp.step(0.0);
+        let mut bd_jump = NxcbBuilder::new();
+        bd_jump.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 1.0);
+        s_disp.apply_command_buffer(&bd_jump.finish()).expect("jump display:none");
+        let rep_disp = s_disp.step(0.016);
+        assert!(
+            rep_disp.haptic_commands.is_empty(),
+            "ancestor display:none at 25% must suppress child 50% pulse on 0%->100% jump: {:?}",
+            rep_disp.haptic_commands
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn haptic_follow_source_sleep_resets_cursor_preventing_phantom_wake_pulses() {
+        use crate::haptic::EngineHapticCommandKind;
+        use crate::motion::{
+            FOLLOW_AXIS_PRESENTATION, PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP,
+            PROP_FOLLOW_AXIS, PROP_FOLLOW_RANGE_END, PROP_FOLLOW_RANGE_START,
+            PROP_FOLLOW_RANGE_UNIT, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_FRAME, PROP_KEYFRAME_HAPTIC_DURATION_MS, PROP_KEYFRAME_HAPTIC_INTENSITY,
+            PROP_PRESENTATION_PROGRESS, TYPE_ANIMATION_FOLLOW, TYPE_KEYED_OBJECT,
+            TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_HAPTIC, TYPE_LINEAR_ANIMATION,
+        };
+
+        let mut scene = Scene::with_size(390.0, 800.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.0)
+            .create(2, TYPE_LAYOUT_COMPONENT, Some(ROOT), None) // independent visible target
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 1000)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 1000)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 0)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_PROPERTY_KEY, 0)
+            .create(13, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 200)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_DURATION_MS, 500)
+            .set_number(ObjectRef::Id(13), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.7)
+            .create(14, TYPE_KEYFRAME_HAPTIC, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 500)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_HAPTIC_DURATION_MS, 30)
+            .set_number(ObjectRef::Id(14), PROP_KEYFRAME_HAPTIC_INTENSITY, 0.9)
+            .create(15, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_FOLLOW_AXIS, u32::from(FOLLOW_AXIS_PRESENTATION))
+            .set_unsigned(ObjectRef::Id(15), PROP_FOLLOW_RANGE_UNIT, 0)
+            .set_number(ObjectRef::Id(15), PROP_FOLLOW_RANGE_START, 0.0)
+            .set_number(ObjectRef::Id(15), PROP_FOLLOW_RANGE_END, 1.0)
+            .play_follow(
+                100,
+                Some(ObjectRef::Id(1)),
+                ObjectRef::Id(10),
+                &[Some(ObjectRef::Id(2))],
+            );
+        scene.apply_command_buffer(&b.finish()).expect("setup follow for sleep test");
+        let _ = scene.step(0.0);
+
+        // Trigger the 200ms (500ms-duration) pulse at 0.3.
+        let mut b1 = NxcbBuilder::new();
+        b1.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.3);
+        scene.apply_command_buffer(&b1.finish()).expect("scrub to 0.3");
+        let rep1 = scene.step(0.016);
+        let owner_id = match &rep1.haptic_commands[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, .. } => *owner_id,
+            other => panic!("expected 200ms pulse, got {other:?}"),
+        };
+
+        // Put source node 1 to sleep -> stops active follow haptic owner and clears last_time.
+        assert!(scene.set_sleep(ObjectRef::Id(1), true));
+        let rep_sleep = scene.step(0.016);
+        assert!(
+            rep_sleep.haptic_commands.iter().any(|c| matches!(c.kind, EngineHapticCommandKind::Stop { owner_id: id } if id == owner_id)),
+            "sleeping follow source must stop active follow haptic owner: {:?}",
+            rep_sleep.haptic_commands
+        );
+
+        // Mutate progress across 0.5 (0.3 -> 0.9) while source is asleep, then wake source.
+        let mut b2 = NxcbBuilder::new();
+        b2.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.9);
+        scene.apply_command_buffer(&b2.finish()).expect("progress changed while asleep");
+        let rep_asleep = scene.step(0.016);
+        assert!(rep_asleep.haptic_commands.is_empty());
+
+        assert!(scene.set_sleep(ObjectRef::Id(1), false));
+        let rep_wake = scene.step(0.016);
+        assert!(
+            rep_wake.haptic_commands.is_empty(),
+            "waking source after progress changed while asleep must silently reanchor (zero phantom pulses): {:?}",
+            rep_wake.haptic_commands
+        );
+
+        // Also test sleep -> mutate across 0.5 -> wake WITHOUT an intervening step while asleep.
+        assert!(scene.set_sleep(ObjectRef::Id(1), true));
+        let mut b3 = NxcbBuilder::new();
+        b3.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.1);
+        scene.apply_command_buffer(&b3.finish()).expect("mutate while asleep without step");
+        assert!(scene.set_sleep(ObjectRef::Id(1), false));
+        let rep_wake2 = scene.step(0.016);
+        assert!(
+            rep_wake2.haptic_commands.is_empty(),
+            "sleep->mutate->wake without intervening step must still emit zero phantom pulses: {:?}",
+            rep_wake2.haptic_commands
+        );
+
+        // Subsequent live move 0.1 -> 0.6 crosses 0.2 and 0.5 normally.
+        let mut b4 = NxcbBuilder::new();
+        b4.set_number(ObjectRef::Id(1), PROP_PRESENTATION_PROGRESS, 0.6);
+        scene.apply_command_buffer(&b4.finish()).expect("live scrub 0.1->0.6");
+        let rep_live = scene.step(0.060);
+        assert!(
+            rep_live.haptic_commands.iter().any(|c| matches!(
+                &c.kind,
+                EngineHapticCommandKind::Pulses { pulses, .. } if pulses.len() == 2
+            )),
+            "live scrub after wake must resume normal crossings: {:?}",
+            rep_live.haptic_commands
         );
     }
 }
