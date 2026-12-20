@@ -821,26 +821,27 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
 /// Bounded O(1)-per-owner coalescing sink for nested `Input<Component>`
 /// sub-scene haptic commands and scope teardown drops.
 ///
-/// Keeps `stopped_owners` and `dropped_scopes` separate from `play_order` so
-/// forwarded stops never reorder relative plays between owners and dropping
-/// many scopes avoids O(N²) vector rescans.
+/// Keeps `stopped_owners` and `dropped_scopes` separate from `pending_plays`
+/// (which tracks insertion sequence via `next_seq`) so forwarded stops are O(1)
+/// without linear rescans, never reorder relative plays between owners, and
+/// dropping many scopes avoids O(N²) rescans.
 struct NestedArtboardHaptics {
     next_scope_id: u64,
+    next_seq: u64,
     pending_prepare: Option<u64>,
     dropped_scopes: BTreeSet<u64>,
     stopped_owners: BTreeSet<(u64, u64)>,
-    play_order: Vec<(u64, u64)>,
-    pending_plays: HashMap<(u64, u64), nux_engine::EngineHapticCommand>,
+    pending_plays: HashMap<(u64, u64), (u64, nux_engine::EngineHapticCommand)>,
 }
 
 impl NestedArtboardHaptics {
     fn new() -> Self {
         Self {
             next_scope_id: 1,
+            next_seq: 0,
             pending_prepare: None,
             dropped_scopes: BTreeSet::new(),
             stopped_owners: BTreeSet::new(),
-            play_order: Vec::new(),
             pending_plays: HashMap::new(),
         }
     }
@@ -859,17 +860,20 @@ impl NestedArtboardHaptics {
             nux_engine::EngineHapticCommandKind::Stop { owner_id } => {
                 let key = (scope_id, *owner_id);
                 self.stopped_owners.insert(key);
-                if self.pending_plays.remove(&key).is_some() {
-                    self.play_order.retain(|&k| k != key);
-                }
+                self.pending_plays.remove(&key);
             }
             nux_engine::EngineHapticCommandKind::Preset { owner_id, .. }
             | nux_engine::EngineHapticCommandKind::Pulses { owner_id, .. } => {
                 let key = (scope_id, *owner_id);
-                if !self.pending_plays.contains_key(&key) {
-                    self.play_order.push(key);
-                }
-                self.pending_plays.insert(key, command);
+                let seq = match self.pending_plays.get(&key) {
+                    Some(&(existing, _)) => existing,
+                    None => {
+                        let s = self.next_seq;
+                        self.next_seq = self.next_seq.wrapping_add(1);
+                        s
+                    }
+                };
+                self.pending_plays.insert(key, (seq, command));
             }
         }
     }
@@ -883,15 +887,13 @@ impl NestedArtboardHaptics {
     fn discard_unpublished_plays(&mut self) {
         self.pending_prepare = None;
         self.stopped_owners.clear();
-        self.play_order.clear();
         self.pending_plays.clear();
     }
 
     fn drain_events(&mut self) -> Vec<nux_engine::NestedHapticEvent> {
         let dropped_scopes = std::mem::take(&mut self.dropped_scopes);
         let stopped_owners = std::mem::take(&mut self.stopped_owners);
-        let play_order = std::mem::take(&mut self.play_order);
-        let mut pending_plays = std::mem::take(&mut self.pending_plays);
+        let pending_plays = std::mem::take(&mut self.pending_plays);
         let pending_prepare = self
             .pending_prepare
             .take()
@@ -927,13 +929,15 @@ impl NestedArtboardHaptics {
                 },
             });
         }
-        for key @ (scope_id, _) in play_order {
-            if dropped_scopes.contains(&scope_id) {
-                continue;
-            }
-            if let Some(command) = pending_plays.remove(&key) {
-                out.push(nux_engine::NestedHapticEvent::Command { scope_id, command });
-            }
+        let mut plays: Vec<(u64, u64, nux_engine::EngineHapticCommand)> = pending_plays
+            .into_iter()
+            .filter_map(|((scope_id, _), (seq, command))| {
+                (!dropped_scopes.contains(&scope_id)).then_some((seq, scope_id, command))
+            })
+            .collect();
+        plays.sort_by_key(|(seq, _, _)| *seq);
+        for (_, scope_id, command) in plays {
+            out.push(nux_engine::NestedHapticEvent::Command { scope_id, command });
         }
         out
     }
