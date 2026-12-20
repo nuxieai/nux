@@ -15477,6 +15477,1040 @@ mod tests {
     }
 
     #[test]
+    fn back_flight_nested_clipping_and_non_clipping_stacking_context_negative_z() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        let add_box = |b: &mut NxcbBuilder,
+                       id: u64,
+                       parent: u64,
+                       after: Option<u64>,
+                       position: Option<u32>,
+                       z_index: Option<f32>,
+                       clip: bool,
+                       color: u32| {
+            b.create(
+                id,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(parent)),
+                after.map(ObjectRef::Id),
+            )
+            .create(
+                id + 1,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(id)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND + 1, 80.0);
+            if let Some(pos) = position {
+                b.set_unsigned(ObjectRef::Id(id + 1), css_keys::POSITION, pos);
+            }
+            if let Some(z) = z_index {
+                b.set_unsigned(ObjectRef::Id(id + 1), css_keys::Z_INDEX_KIND, 1)
+                    .set_number(ObjectRef::Id(id + 1), css_keys::Z_INDEX, z);
+            }
+            if clip {
+                b.set_bool(ObjectRef::Id(id), PROP_LAYOUT_CLIP, true);
+            }
+            b.create(id + 2, TYPE_FILL, Some(ObjectRef::Id(id)), None)
+                .create(id + 3, TYPE_SOLID_COLOR, Some(ObjectRef::Id(id + 2)), None)
+                .set_color(ObjectRef::Id(id + 3), PROP_SOLID_COLOR_VALUE, color);
+        };
+        let add_rows = |b: &mut NxcbBuilder| {
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+                .create(
+                    100,
+                    TYPE_LAYOUT_COMPONENT,
+                    Some(ObjectRef::Loaded(0)),
+                    Some(ObjectRef::Id(1)),
+                )
+                .create(
+                    101,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(100)),
+                    None,
+                )
+                .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(101), css_keys::Z_INDEX_KIND, 1)
+                .set_number(ObjectRef::Id(101), css_keys::Z_INDEX, 0.0)
+                .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+        };
+        let add_flight_rec = |b: &mut NxcbBuilder, id: u64, key: u32| {
+            b.create(id, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+                .set_unsigned(ObjectRef::Id(id), PROP_LIVE_FLIGHT_KEY, key)
+                .set_unsigned(ObjectRef::Id(id), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+                .set_number(ObjectRef::Id(id), PROP_LIVE_FLIGHT_PROGRESS, 0.1)
+                .set_number(ObjectRef::Id(id), PROP_LIVE_FLIGHT_FADE, 1.0);
+        };
+
+        // 1A. Nested clipping `z:0` card containing `z:-2` sibling and `z:-1` transferable
+        //     (both alone and with a later sibling / card body).
+        //     Must preserve: card -> sibling -> transferable (-> later), never transferable -> card.
+        for with_later in [false, true] {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, Some(2), Some(0.0), true, 0xFF22_2222); // clipping card
+            add_box(&mut b, 120, 110, None, Some(2), Some(-2.0), false, 0xFF00_00FF); // sibling z:-2
+            add_box(&mut b, 130, 110, Some(120), Some(2), Some(-1.0), false, 0xFF00_FF00); // transferable z:-1
+            if with_later {
+                add_box(&mut b, 140, 110, Some(130), None, None, false, 0xFFFF_FFFF); // card body
+            }
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 1A");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(130),
+                    from: ObjectRef::Id(130),
+                    to: ObjectRef::Id(130),
+                    anchor: ObjectRef::Id(130),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 1A");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_card = rec.find("color=0xff222222").expect("card");
+            let p_sib = rec.find("color=0xff0000ff").expect("sibling z:-2");
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable z:-1");
+            assert!(
+                p_card < p_sib && p_sib < p_xfer,
+                "nested clipping card must keep card < sibling < transferable (with_later={with_later}):\n{rec}"
+            );
+            if with_later {
+                let p_body = rec.find("color=0xffffffff").expect("card body");
+                assert!(
+                    p_xfer < p_body,
+                    "transferable z:-1 must stay before card body:\n{rec}"
+                );
+            }
+        }
+
+        // 1B. Nested non-clipping `z:0` card containing `z:-2` sibling (with nested leaf inside
+        //     a clipping z:-2 container) and `z:-1` transferable -> sibling -> leaf -> transferable -> card.
+        //     Also verify when no z:-2 sibling exists -> transferable -> card.
+        for with_sibling in [true, false] {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, Some(2), Some(0.0), false, 0xFF22_2222); // non-clipping card
+            let after_sib = if with_sibling {
+                add_box(&mut b, 120, 110, None, Some(2), Some(-2.0), true, 0xFF00_00FF); // clipping z:-2 sibling
+                add_box(&mut b, 125, 120, None, None, None, false, 0xFFAA_00AA); // leaf inside z:-2
+                Some(120)
+            } else {
+                None
+            };
+            add_box(&mut b, 130, 110, after_sib, Some(2), Some(-1.0), false, 0xFF00_FF00); // transferable z:-1
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 1B");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(130),
+                    from: ObjectRef::Id(130),
+                    to: ObjectRef::Id(130),
+                    anchor: ObjectRef::Id(130),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 1B");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_card = rec.find("color=0xff222222").expect("card");
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable z:-1");
+            if with_sibling {
+                let p_sib = rec.find("color=0xff0000ff").expect("sibling z:-2");
+                let p_leaf = rec.find("color=0xffaa00aa").expect("leaf inside z:-2");
+                assert!(
+                    p_sib < p_leaf && p_leaf < p_xfer && p_xfer < p_card,
+                    "nested non-clipping card must keep sibling < leaf < transferable < card:\n{rec}"
+                );
+            } else {
+                assert!(
+                    p_xfer < p_card,
+                    "nested non-clipping card without z:-2 sibling must keep transferable < card:\n{rec}"
+                );
+            }
+        }
+
+        // 1C. Nested `z:0` card gains `clip = true` immediately after `Move`:
+        //     must not anchor `transferable` before the now-clipping `card`.
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, Some(2), Some(0.0), false, 0xFF22_2222); // non-clipping initially
+            add_box(&mut b, 120, 110, None, Some(2), Some(-2.0), false, 0xFF00_00FF); // sibling z:-2
+            add_box(&mut b, 130, 110, Some(120), Some(2), Some(-1.0), false, 0xFF00_FF00); // transferable z:-1
+            add_box(&mut b, 140, 110, Some(130), None, None, false, 0xFFFF_FFFF); // body
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 1C");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None)
+                .set_bool(ObjectRef::Id(110), PROP_LAYOUT_CLIP, true)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(130),
+                    from: ObjectRef::Id(130),
+                    to: ObjectRef::Id(130),
+                    anchor: ObjectRef::Id(130),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 1C");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_card = rec.find("color=0xff222222").expect("card");
+            let p_sib = rec.find("color=0xff0000ff").expect("sibling z:-2");
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable z:-1");
+            let p_body = rec.find("color=0xffffffff").expect("body");
+            assert!(
+                p_card < p_sib && p_sib < p_xfer && p_xfer < p_body,
+                "card gaining clip after Move must keep card < sibling < transferable < body:\n{rec}"
+            );
+        }
+
+        // 1D. Lifted Case-A `z:0` card containing `z:-2` sibling and Case-B `z:-1` transferable
+        //     (both initially non-clipping and initially clipping with clip cleared after Move):
+        //     transferable must NOT be dropped inside the skipped lifted subtree and must paint
+        //     before the lifted card.
+        for cleared_clip in [false, true] {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 105, 1, None, Some(2), Some(0.0), false, 0xFF00_AAFF); // Row A card target
+            add_box(
+                &mut b,
+                110,
+                100,
+                None,
+                Some(2),
+                Some(0.0),
+                cleared_clip,
+                0xFF22_2222,
+            ); // Row B card
+            add_box(&mut b, 120, 110, None, Some(2), Some(-2.0), false, 0xFF00_00FF); // sibling z:-2
+            add_box(&mut b, 130, 110, Some(120), Some(2), Some(-1.0), false, 0xFF00_FF00); // transferable z:-1
+            add_flight_rec(&mut b, 200, 1);
+            add_flight_rec(&mut b, 201, 2);
+            scene.apply_command_buffer(&b.finish()).expect("setup 1D");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None);
+            if cleared_clip {
+                rev.set_bool(ObjectRef::Id(110), PROP_LAYOUT_CLIP, false);
+            }
+            rev.begin_flights(&[
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(130),
+                    from: ObjectRef::Id(130),
+                    to: ObjectRef::Id(130),
+                    anchor: ObjectRef::Id(130),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                },
+                SurfaceFlightRef {
+                    record: ObjectRef::Id(201),
+                    element: ObjectRef::Id(110),
+                    from: ObjectRef::Id(110),
+                    to: ObjectRef::Id(105),
+                    anchor: ObjectRef::Id(110),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                },
+            ]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 1D");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable drawn");
+            let p_card = rec.find("color=0xff222222").expect("lifted card drawn");
+            assert!(
+                p_xfer < p_card,
+                "z:-1 transferable inside lifted unclipped card must paint before card (cleared_clip={cleared_clip}):\n{rec}"
+            );
+        }
+
+        // 1E. Predecessor promotion must stop at non-isolating static wrappers:
+        //     non-clipping Row B (z:0) -> non-clipping card (z:-1) -> [static wrapper -> child(z:0), transferable(z:0)]
+        //     Must preserve: card -> wrapper -> child -> transferable (never wrapper -> transferable -> child).
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, Some(2), Some(-1.0), false, 0xFF22_2222); // card z:-1
+            add_box(&mut b, 120, 110, None, None, None, false, 0xFF44_4444); // static wrapper
+            add_box(&mut b, 125, 120, None, Some(2), Some(0.0), false, 0xFF00_00FF); // escaped z:0 child
+            add_box(&mut b, 130, 110, Some(120), Some(2), Some(0.0), false, 0xFF00_FF00); // transferable z:0
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 1E");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(130),
+                    from: ObjectRef::Id(130),
+                    to: ObjectRef::Id(130),
+                    anchor: ObjectRef::Id(130),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 1E");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_card = rec.find("color=0xff222222").expect("card");
+            let p_wrap = rec.find("color=0xff444444").expect("wrapper");
+            let p_child = rec.find("color=0xff0000ff").expect("escaped z:0 child");
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable");
+            assert!(
+                p_card < p_wrap && p_wrap < p_child && p_child < p_xfer,
+                "predecessor promotion must stop at non-isolating wrapper:\n{rec}"
+            );
+        }
+
+        // 1E2. Hoisting from an escaped child onto a predecessor sibling lifted `z:-2` card
+        //      must NOT treat the sibling card as an enclosing newly-unclipped background:
+        //      card(z:-2, lifted) -> static wrapper -> child(z:0), followed by transferable(z:-1)
+        //      must keep lifted card < transferable.
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 105, 1, None, Some(2), Some(-2.0), false, 0xFF00_AAFF); // Row A card target
+            add_box(&mut b, 110, 100, None, Some(2), Some(-2.0), false, 0xFF22_2222); // lifted sibling card z:-2
+            add_box(&mut b, 120, 110, None, None, None, false, 0xFF44_4444); // static wrapper
+            add_box(&mut b, 125, 120, None, Some(2), Some(0.0), false, 0xFF00_00FF); // escaped child z:0
+            add_box(&mut b, 130, 100, Some(110), Some(2), Some(-1.0), false, 0xFF00_FF00); // transferable z:-1
+            add_flight_rec(&mut b, 200, 1);
+            add_flight_rec(&mut b, 201, 2);
+            scene.apply_command_buffer(&b.finish()).expect("setup 1E2");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None)
+                .begin_flights(&[
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(200),
+                        element: ObjectRef::Id(130),
+                        from: ObjectRef::Id(130),
+                        to: ObjectRef::Id(130),
+                        anchor: ObjectRef::Id(130),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                    SurfaceFlightRef {
+                        record: ObjectRef::Id(201),
+                        element: ObjectRef::Id(110),
+                        from: ObjectRef::Id(110),
+                        to: ObjectRef::Id(105),
+                        anchor: ObjectRef::Id(110),
+                        from_row_root: Some(ObjectRef::Id(100)),
+                        to_row_root: Some(ObjectRef::Id(1)),
+                    },
+                ]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 1E2");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_card = rec.find("color=0xff222222").expect("lifted z:-2 sibling card");
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable z:-1");
+            assert!(
+                p_card < p_xfer,
+                "hoisting onto a predecessor sibling lifted card must keep card < transferable:\n{rec}"
+            );
+        }
+
+        // 1F. Clearing clip on a formerly clipping `z:0` card containing `z:-2` transferable
+        //     (both with a surviving `z:-1` sibling and as the card's only child):
+        //     must exclude card from `min_bg_rank` and consider the newly unclipped card as a
+        //     live successor so recording is transferable -> (sibling ->) card.
+        for with_sibling in [true, false] {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, Some(2), Some(0.0), true, 0xFF22_2222); // clipping card initially
+            add_box(&mut b, 120, 110, None, Some(2), Some(-2.0), false, 0xFF00_FF00); // transferable z:-2
+            if with_sibling {
+                add_box(&mut b, 130, 110, Some(120), Some(2), Some(-1.0), false, 0xFF00_00FF); // sibling z:-1
+            }
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 1F");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                .set_bool(ObjectRef::Id(110), PROP_LAYOUT_CLIP, false)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(120),
+                    from: ObjectRef::Id(120),
+                    to: ObjectRef::Id(120),
+                    anchor: ObjectRef::Id(120),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 1F");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable z:-2");
+            let p_card = rec.find("color=0xff222222").expect("card");
+            if with_sibling {
+                let p_sib = rec.find("color=0xff0000ff").expect("sibling z:-1");
+                assert!(
+                    p_xfer < p_sib && p_sib < p_card,
+                    "removing clip from card must keep transferable < sibling < card:\n{rec}"
+                );
+            } else {
+                assert!(
+                    p_xfer < p_card,
+                    "removing clip from sole-child card must keep transferable < card:\n{rec}"
+                );
+            }
+        }
+
+        // 1G. Non-clipping `z:0` card containing `z:-2` transferable and `z:-1` overlay lowered
+        //     to `z:-3` after `Move`: rejected overlay must be picked as `prev_neg` so recording
+        //     becomes overlay(z:-3) -> transferable -> card (not transferable -> overlay -> card).
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, Some(2), Some(0.0), false, 0xFF22_2222); // non-clipping card
+            add_box(&mut b, 120, 110, None, Some(2), Some(-2.0), false, 0xFF00_FF00); // transferable z:-2
+            add_box(&mut b, 130, 110, Some(120), Some(2), Some(-1.0), false, 0xFF00_00FF); // overlay z:-1 -> z:-3
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 1G");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                .set_number(ObjectRef::Id(131), css_keys::Z_INDEX, -3.0)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(120),
+                    from: ObjectRef::Id(120),
+                    to: ObjectRef::Id(120),
+                    anchor: ObjectRef::Id(120),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 1G");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_overlay = rec.find("color=0xff0000ff").expect("lowered overlay z:-3");
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable z:-2");
+            let p_card = rec.find("color=0xff222222").expect("card");
+            assert!(
+                p_overlay < p_xfer && p_xfer < p_card,
+                "lowered former successor inside non-clipping card must anchor transferable after it:\n{rec}"
+            );
+        }
+    }
+
+    #[test]
+    fn back_flight_rejects_successors_that_drop_below_departed_layer() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,
+            PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        let add_box = |b: &mut NxcbBuilder,
+                       id: u64,
+                       parent: u64,
+                       after: Option<u64>,
+                       z_index: f32,
+                       color: u32| {
+            b.create(
+                id,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(parent)),
+                after.map(ObjectRef::Id),
+            )
+            .create(
+                id + 1,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(id)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(id + 1), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(id + 1), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(id + 1), css_keys::Z_INDEX, z_index)
+            .set_unsigned(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(id + 1), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(id + 1), css_keys::HEIGHT_KIND + 1, 80.0)
+            .create(id + 2, TYPE_FILL, Some(ObjectRef::Id(id)), None)
+            .create(id + 3, TYPE_SOLID_COLOR, Some(ObjectRef::Id(id + 2)), None)
+            .set_color(ObjectRef::Id(id + 3), PROP_SOLID_COLOR_VALUE, color);
+        };
+        let add_rows = |b: &mut NxcbBuilder| {
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+                .create(
+                    100,
+                    TYPE_LAYOUT_COMPONENT,
+                    Some(ObjectRef::Loaded(0)),
+                    Some(ObjectRef::Id(1)),
+                )
+                .create(
+                    101,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(100)),
+                    None,
+                )
+                .set_unsigned(ObjectRef::Id(101), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(101), css_keys::Z_INDEX_KIND, 1)
+                .set_number(ObjectRef::Id(101), css_keys::Z_INDEX, 0.0)
+                .set_unsigned(ObjectRef::Id(101), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(101), css_keys::WIDTH_KIND + 1, 400.0)
+                .set_unsigned(ObjectRef::Id(101), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(101), css_keys::HEIGHT_KIND + 1, 400.0);
+        };
+        let add_flight_rec = |b: &mut NxcbBuilder, id: u64, key: u32| {
+            b.create(id, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+                .set_unsigned(ObjectRef::Id(id), PROP_LIVE_FLIGHT_KEY, key)
+                .set_unsigned(ObjectRef::Id(id), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+                .set_number(ObjectRef::Id(id), PROP_LIVE_FLIGHT_PROGRESS, 0.1)
+                .set_number(ObjectRef::Id(id), PROP_LIVE_FLIGHT_FADE, 1.0);
+        };
+
+        // 2A & 2B. Opaque bg at z:1, transferable at z:2, overlay lowered z:3 -> z:0 after Move
+        //          (both alone and with a higher surviving overlay2 at z:4).
+        //          Must paint overlay(z:0) -> bg(z:1) -> transferable (-> overlay2(z:4)).
+        for with_overlay2 in [false, true] {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, 1.0, 0xFF11_1111); // bg z:1
+            add_box(&mut b, 120, 100, Some(110), 2.0, 0xFF00_FF00); // transferable z:2
+            add_box(&mut b, 130, 100, Some(120), 3.0, 0xFF00_00FF); // overlay z:3 -> z:0
+            if with_overlay2 {
+                add_box(&mut b, 140, 100, Some(130), 4.0, 0xFFFF_FFFF); // overlay2 z:4
+            }
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 2A");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                .set_number(ObjectRef::Id(131), css_keys::Z_INDEX, 0.0)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(120),
+                    from: ObjectRef::Id(120),
+                    to: ObjectRef::Id(120),
+                    anchor: ObjectRef::Id(120),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 2A");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_overlay = rec.find("color=0xff0000ff").expect("overlay z:0");
+            let p_bg = rec.find("color=0xff111111").expect("bg z:1");
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable");
+            assert!(
+                p_overlay < p_bg && p_bg < p_xfer,
+                "lowered overlay must not pull transferable behind unchanged bg (with_overlay2={with_overlay2}):\n{rec}"
+            );
+            if with_overlay2 {
+                let p_ov2 = rec.find("color=0xffffffff").expect("overlay2 z:4");
+                assert!(
+                    p_xfer < p_ov2,
+                    "transferable must still anchor before unchanged overlay2 z:4:\n{rec}"
+                );
+            }
+        }
+
+        // 2C. Same-layer DOM-earlier drop: overlay (DOM 0, z:1 -> z:0) drops into transferable's
+        //     own z:0 layer ahead of unchanged bg (DOM 1, z:0) and transferable (DOM 2, z:0).
+        //     Must paint overlay -> bg -> transferable.
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, 1.0, 0xFF00_00FF); // overlay DOM 0: z:1 -> z:0
+            add_box(&mut b, 120, 100, Some(110), 0.0, 0xFF11_1111); // bg DOM 1: z:0
+            add_box(&mut b, 130, 100, Some(120), 0.0, 0xFF00_FF00); // transferable DOM 2: z:0
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 2C");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None)
+                .set_number(ObjectRef::Id(111), css_keys::Z_INDEX, 0.0)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(130),
+                    from: ObjectRef::Id(130),
+                    to: ObjectRef::Id(130),
+                    anchor: ObjectRef::Id(130),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 2C");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_overlay = rec.find("color=0xff0000ff").expect("overlay");
+            let p_bg = rec.find("color=0xff111111").expect("bg");
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable");
+            assert!(
+                p_overlay < p_bg && p_bg < p_xfer,
+                "same-layer drop ahead of unchanged bg must keep overlay < bg < transferable:\n{rec}"
+            );
+        }
+
+        // 2D. Raising a predecessor must NOT reject an unchanged successor on the same layer:
+        //     transferable (DOM 0, z:2), overlay (DOM 1, z:2 unchanged), bg (DOM 2, z:1 -> z:2).
+        //     Must preserve transferable -> overlay -> bg.
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, 2.0, 0xFF00_FF00); // transferable DOM 0: z:2
+            add_box(&mut b, 120, 100, Some(110), 2.0, 0xFFFF_FFFF); // overlay DOM 1: z:2 unchanged
+            add_box(&mut b, 130, 100, Some(120), 1.0, 0xFF11_1111); // bg DOM 2: z:1 -> z:2
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 2D");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(110), ObjectRef::Id(1), None)
+                .set_number(ObjectRef::Id(131), css_keys::Z_INDEX, 2.0)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(110),
+                    from: ObjectRef::Id(110),
+                    to: ObjectRef::Id(110),
+                    anchor: ObjectRef::Id(110),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 2D");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable");
+            let p_overlay = rec.find("color=0xffffffff").expect("overlay");
+            let p_bg = rec.find("color=0xff111111").expect("raised bg");
+            assert!(
+                p_xfer < p_overlay && p_overlay < p_bg,
+                "raising predecessor bg must not reject unchanged overlay:\n{rec}"
+            );
+        }
+
+        // 2E. Nested stacking context `card (z:0)` containing bg(z:1), transferable(z:2),
+        //     lowered overlay(z:3 -> z:0), PLUS an unchanged outer sibling `after_card (z:0)`
+        //     in Row B: must reject inner lowered overlay while STILL anchoring before `after_card`!
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, 0.0, 0xFF22_2222); // card z:0
+            add_box(&mut b, 120, 110, None, 1.0, 0xFF11_1111); // bg z:1 inside card
+            add_box(&mut b, 130, 110, Some(120), 2.0, 0xFF00_FF00); // transferable z:2 inside card
+            add_box(&mut b, 140, 110, Some(130), 3.0, 0xFF00_00FF); // overlay z:3 -> z:0 inside card
+            add_box(&mut b, 150, 100, Some(110), 0.0, 0xFFFF_FFFF); // after_card z:0 in Row B
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 2E");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None)
+                .set_number(ObjectRef::Id(141), css_keys::Z_INDEX, 0.0)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(130),
+                    from: ObjectRef::Id(130),
+                    to: ObjectRef::Id(130),
+                    anchor: ObjectRef::Id(130),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 2E");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_card = rec.find("color=0xff222222").expect("card");
+            let p_overlay = rec.find("color=0xff0000ff").expect("lowered inner overlay");
+            let p_bg = rec.find("color=0xff111111").expect("inner bg");
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable");
+            let p_after = rec.find("color=0xffffffff").expect("after_card");
+            assert!(
+                p_card < p_overlay && p_overlay < p_bg && p_bg < p_xfer && p_xfer < p_after,
+                "nested card must reject lowered inner overlay while preserving after_card anchor:\n{rec}"
+            );
+        }
+
+        // 2F. Predecessor raised via isolation change (wrapper gains clip trapping escaped z:-1
+        //     background into a later z:auto wrapper): must recognize background as raised so
+        //     lowered overlay (z:1 -> z:0) still anchors transferable -> overlay -> wrapper -> bg.
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, 0.0, 0xFF00_FF00); // transferable DOM 0: z:0
+            add_box(&mut b, 120, 100, Some(110), 1.0, 0xFFFF_FFFF); // overlay DOM 1: z:1 -> z:0
+            // wrapper DOM 2: positioned z:auto (no z-index ctx), initially non-clipping
+            b.create(
+                130,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(100)),
+                Some(ObjectRef::Id(120)),
+            )
+            .create(
+                131,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(130)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(131), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(131), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(131), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(131), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(131), css_keys::HEIGHT_KIND + 1, 80.0)
+            .create(132, TYPE_FILL, Some(ObjectRef::Id(130)), None)
+            .create(133, TYPE_SOLID_COLOR, Some(ObjectRef::Id(132)), None)
+            .set_color(ObjectRef::Id(133), PROP_SOLID_COLOR_VALUE, 0xFF44_4444);
+            add_box(&mut b, 140, 130, None, -1.0, 0xFF11_1111); // bg z:-1 (escapes wrapper initially)
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 2F");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(110), ObjectRef::Id(1), None)
+                .set_number(ObjectRef::Id(121), css_keys::Z_INDEX, 0.0)
+                .set_bool(ObjectRef::Id(130), PROP_LAYOUT_CLIP, true)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(110),
+                    from: ObjectRef::Id(110),
+                    to: ObjectRef::Id(110),
+                    anchor: ObjectRef::Id(110),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 2F");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable");
+            let p_overlay = rec.find("color=0xffffffff").expect("overlay");
+            let p_wrap = rec.find("color=0xff444444").expect("wrapper");
+            let p_bg = rec.find("color=0xff111111").expect("trapped bg");
+            assert!(
+                p_xfer < p_overlay && p_overlay < p_wrap && p_wrap < p_bg,
+                "wrapper gaining clip raises trapped bg and must not invalidate overlay:\n{rec}"
+            );
+        }
+
+        // 2G. Same-layer DOM reorder without any key change: bg, transferable, overlay all at z:0;
+        //     moving overlay to the beginning of Row B after moving transferable must reject overlay
+        //     so recording stays overlay -> bg -> transferable.
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, 0.0, 0xFF11_1111); // bg z:0
+            add_box(&mut b, 120, 100, Some(110), 0.0, 0xFF00_FF00); // transferable z:0
+            add_box(&mut b, 130, 100, Some(120), 0.0, 0xFF00_00FF); // overlay z:0
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 2G");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                .move_element(ObjectRef::Id(130), ObjectRef::Id(100), None)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(120),
+                    from: ObjectRef::Id(120),
+                    to: ObjectRef::Id(120),
+                    anchor: ObjectRef::Id(120),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 2G");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_overlay = rec.find("color=0xff0000ff").expect("reordered overlay");
+            let p_bg = rec.find("color=0xff111111").expect("unchanged bg");
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable");
+            assert!(
+                p_overlay < p_bg && p_bg < p_xfer,
+                "DOM-reordered equal-layer overlay crossing bg must stay overlay < bg < transferable:\n{rec}"
+            );
+        }
+
+        // 2H. Wide lowered stacking-context overlay (400 children) lowered below transferable:
+        //     must stay linear (skipping isolation scans on stacking contexts / caching non-ctx)
+        //     and keep overlay subtree -> bg -> transferable -> overlay2.
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            add_box(&mut b, 110, 100, None, 1.0, 0xFF11_1111); // bg z:1
+            add_box(&mut b, 120, 100, Some(110), 2.0, 0xFF00_FF00); // transferable z:2
+            add_box(&mut b, 130, 100, Some(120), 3.0, 0xFF00_00FF); // wide overlay z:3 -> z:0
+            let mut prev_child: Option<u64> = None;
+            for i in 0..400u64 {
+                let cid = 1000 + i * 2;
+                b.create(
+                    cid,
+                    TYPE_LAYOUT_COMPONENT,
+                    Some(ObjectRef::Id(130)),
+                    prev_child.map(ObjectRef::Id),
+                )
+                .create(
+                    cid + 1,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(cid)),
+                    None,
+                )
+                .set_unsigned(ObjectRef::Id(cid + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(cid + 1), css_keys::WIDTH_KIND + 1, 2.0)
+                .set_unsigned(ObjectRef::Id(cid + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(cid + 1), css_keys::HEIGHT_KIND + 1, 2.0);
+                prev_child = Some(cid);
+            }
+            add_box(&mut b, 3000, 100, Some(130), 4.0, 0xFFFF_FFFF); // overlay2 z:4
+            add_flight_rec(&mut b, 3100, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 2H");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(120), ObjectRef::Id(1), None)
+                .set_number(ObjectRef::Id(131), css_keys::Z_INDEX, 0.0)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(3100),
+                    element: ObjectRef::Id(120),
+                    from: ObjectRef::Id(120),
+                    to: ObjectRef::Id(120),
+                    anchor: ObjectRef::Id(120),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 2H");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_overlay = rec.find("color=0xff0000ff").expect("lowered wide overlay");
+            let p_bg = rec.find("color=0xff111111").expect("bg");
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable");
+            let p_ov2 = rec.find("color=0xffffffff").expect("overlay2");
+            assert!(
+                p_overlay < p_bg && p_bg < p_xfer && p_xfer < p_ov2,
+                "wide lowered overlay must preserve overlay < bg < transferable < overlay2:\n{rec}"
+            );
+        }
+
+        // 2I. Successor collected by a predecessor wrapper that was raised above the departed layer:
+        //     positioned z:auto wrapper containing escaped z:2 overlay + sibling z:1 transferable;
+        //     raising wrapper to z:3 after Move must anchor before wrapper (transferable < wrapper < overlay).
+        {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            b.create(110, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(100)), None)
+                .create(111, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(110)), None)
+                .set_unsigned(ObjectRef::Id(111), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(111), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(111), css_keys::WIDTH_KIND + 1, 80.0)
+                .set_unsigned(ObjectRef::Id(111), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(111), css_keys::HEIGHT_KIND + 1, 80.0)
+                .create(112, TYPE_FILL, Some(ObjectRef::Id(110)), None)
+                .create(113, TYPE_SOLID_COLOR, Some(ObjectRef::Id(112)), None)
+                .set_color(ObjectRef::Id(113), PROP_SOLID_COLOR_VALUE, 0xFF44_4444); // wrapper z:auto -> z:3
+            add_box(&mut b, 120, 110, None, 2.0, 0xFFFF_FFFF); // escaped overlay z:2
+            add_box(&mut b, 130, 100, Some(110), 1.0, 0xFF00_FF00); // sibling transferable z:1
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 2I");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None)
+                .set_unsigned(ObjectRef::Id(111), css_keys::Z_INDEX_KIND, 1)
+                .set_number(ObjectRef::Id(111), css_keys::Z_INDEX, 3.0)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(130),
+                    from: ObjectRef::Id(130),
+                    to: ObjectRef::Id(130),
+                    anchor: ObjectRef::Id(130),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 2I");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable");
+            let p_wrap = rec.find("color=0xff444444").expect("raised wrapper z:3");
+            let p_overlay = rec.find("color=0xffffffff").expect("overlay");
+            assert!(
+                p_xfer < p_wrap && p_wrap < p_overlay,
+                "raised predecessor wrapper collecting overlay must anchor transferable < wrapper < overlay:\n{rec}"
+            );
+        }
+
+        // 2J. Reparented and raised predecessor compared at the nearest shared paint scope
+        //     (both directly under Row B and inside a nested `z:0` card):
+        //     container -> [bg(z:-1), static wrapper -> [transferable(z:0), overlay(z:0)]];
+        //     reparenting bg into wrapper after overlay and raising bg to z:0 must NOT reject overlay
+        //     (transferable < overlay < bg).
+        for nested_in_card in [false, true] {
+            let mut scene = Scene::with_size(400.0, 400.0);
+            let mut b = NxcbBuilder::new();
+            add_rows(&mut b);
+            let host = if nested_in_card {
+                add_box(&mut b, 105, 100, None, 0.0, 0xFF22_2222); // nested card z:0
+                105
+            } else {
+                100
+            };
+            add_box(&mut b, 110, host, None, -1.0, 0xFF11_1111); // bg z:-1 -> reparented + z:0
+            b.create(
+                120,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(host)),
+                Some(ObjectRef::Id(110)),
+            )
+            .create(121, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(120)), None)
+            .set_unsigned(ObjectRef::Id(121), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(121), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(121), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(121), css_keys::HEIGHT_KIND + 1, 200.0); // static wrapper
+            add_box(&mut b, 130, 120, None, 0.0, 0xFF00_FF00); // transferable z:0
+            add_box(&mut b, 140, 120, Some(130), 0.0, 0xFFFF_FFFF); // overlay z:0
+            add_flight_rec(&mut b, 200, 1);
+            scene.apply_command_buffer(&b.finish()).expect("setup 2J");
+            scene.advance(0.016);
+
+            let mut rev = NxcbBuilder::new();
+            rev.move_element(ObjectRef::Id(130), ObjectRef::Id(1), None)
+                .move_element(ObjectRef::Id(110), ObjectRef::Id(120), Some(ObjectRef::Id(140)))
+                .set_number(ObjectRef::Id(111), css_keys::Z_INDEX, 0.0)
+                .begin_flights(&[SurfaceFlightRef {
+                    record: ObjectRef::Id(200),
+                    element: ObjectRef::Id(130),
+                    from: ObjectRef::Id(130),
+                    to: ObjectRef::Id(130),
+                    anchor: ObjectRef::Id(130),
+                    from_row_root: Some(ObjectRef::Id(100)),
+                    to_row_root: Some(ObjectRef::Id(1)),
+                }]);
+            scene.apply_command_buffer(&rev.finish()).expect("rev 2J");
+            scene.advance(0.016);
+
+            let mut factory = nux_render_api::RecordingFactory::new();
+            let mut renderer = factory.make_renderer();
+            let _ = scene.draw(&mut renderer, &mut factory);
+            let rec = factory.canonical_recording().stream().to_owned();
+            let p_xfer = rec.find("color=0xff00ff00").expect("transferable");
+            let p_overlay = rec.find("color=0xffffffff").expect("overlay");
+            let p_bg = rec.find("color=0xff111111").expect("reparented raised bg");
+            assert!(
+                p_xfer < p_overlay && p_overlay < p_bg,
+                "reparented raised bg must compare at shared scope (nested={nested_in_card}):\n{rec}"
+            );
+        }
+    }
+
+    #[test]
     fn univ_8705_layout_flight_probes_one_shot_animation_end_size_for_destination() {
         use crate::flight::{
             PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PROGRESS,

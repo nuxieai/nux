@@ -212,6 +212,64 @@ pub struct ResolvedSurfaceFlight {
     pub to_row_root: Option<NodeIdx>,
 }
 
+/// Canonical CSS stacking layer key used for exact paint-layer comparisons
+/// across `Move` snapshots without violating `Eq` on [`PreMoveAnchor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaintLayerKey {
+    /// `0` = negative z-index, `1` = in-flow, `2` = z-level 0 / positive z-index,
+    /// `3` = above-list (`fadeOutside == 3`).
+    pub layer: u8,
+    pub z_index: i32,
+    /// `f32::to_bits` of `above_rank` when `layer == 3` (`0.0f32.to_bits()` otherwise).
+    pub above_rank_bits: u32,
+}
+
+impl PaintLayerKey {
+    #[inline]
+    pub fn new(layer: u8, z_index: i32, above_rank: f32) -> Self {
+        let bits = if layer == 3 && above_rank != 0.0 {
+            above_rank.to_bits()
+        } else {
+            0.0f32.to_bits()
+        };
+        Self {
+            layer,
+            z_index,
+            above_rank_bits: bits,
+        }
+    }
+
+    #[inline]
+    pub fn cmp_layer(&self, other: &Self) -> std::cmp::Ordering {
+        self.layer
+            .cmp(&other.layer)
+            .then(self.z_index.cmp(&other.z_index))
+            .then_with(|| {
+                if self.layer == 3 {
+                    f32::from_bits(self.above_rank_bits)
+                        .total_cmp(&f32::from_bits(other.above_rank_bits))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+    }
+}
+
+/// Compact pre-move CSS isolation class recorded per node in [`DepartedRowSnapshot`]
+/// so Case-B validation can reconstruct any predecessor's exact pre-move effective
+/// layer even if an ancestor's clipping or isolation changes after `Move`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapIsolation {
+    /// Non-isolating static box (collects only in-flow `layer == 1`).
+    None,
+    /// Non-isolating positioned `z:auto` box (collects `layer == 1` and `(2, z == 0)`).
+    PositionedAuto,
+    /// Clipping non-viewport box without `ShaderEffect` (collects `layer != 3`).
+    ClipAllowsAbove,
+    /// Stacking context, `position: viewport`, or active `ShaderEffect` (collects all layers).
+    Full,
+}
+
 /// Immutable CSS paint-order snapshot of a departed row captured once before
 /// the first cross-row `CommandRecord::Move` detaches a carried node from it.
 ///
@@ -228,6 +286,13 @@ pub struct DepartedRowSnapshot {
     pub snapshot_gen: u32,
     /// Paintable nodes that painted in `scope_root_id`, in exact CSS paint order.
     pub order: Vec<NodeId>,
+    /// Immediate CSS stacking key captured for each node in `order` (same index)
+    /// so Case-B resolution can detect post-`Move` layer drops and raises.
+    pub paint_keys: Vec<PaintLayerKey>,
+    /// Immediate parent `NodeIdx` captured for each node in `order` (same index).
+    pub parents: Vec<NodeIdx>,
+    /// Pre-move CSS isolation class captured for each node in `order` (same index).
+    pub isolations: Vec<SnapIsolation>,
     /// Map from `NodeIdx` to its index in `order` for `O(1)` rank lookup.
     pub rank_of: HashMap<NodeIdx, usize>,
 }
@@ -247,15 +312,19 @@ pub struct PreMoveAnchor {
     /// right before `Move` (used to preserve parent-before-child ordering when
     /// an ancestor container is itself hoisted/lifted).
     pub parent_id: NodeId,
+    /// Generational ID of the nearest enclosing ancestor that collected the
+    /// moved element's CSS paint layer before `Move` (or `NodeIdx::ROOT` when
+    /// it escaped an unisolated row).
+    pub paint_host_id: NodeId,
     /// Exact index of the moved node in `snapshot.order`, providing a strict
     /// total pre-move order across all nodes vacated from the same snapshot.
     pub departed_rank: usize,
-    /// Effective CSS paint layer (`0`=neg z, `1`=in-flow, `2`=z0/pos z, `3`=above)
-    /// with which the moved node reached `departed_row_id`'s boundary before `Move`.
-    pub row_boundary_layer: u8,
-    /// Effective CSS `z-index` with which the moved node reached `departed_row_id`'s
-    /// boundary before `Move` (`0` when trapped inside an intermediate stacking ctx).
-    pub row_boundary_z_index: i32,
+    /// Effective CSS stacking key with which the moved node participated inside
+    /// `paint_host_id` before `Move`.
+    pub host_key: PaintLayerKey,
+    /// Effective CSS stacking key with which the moved node reached
+    /// `departed_row_id`'s boundary before `Move`.
+    pub row_boundary_key: PaintLayerKey,
     /// Shared linear paint-order snapshot of either `departed_row_id` or
     /// `NodeIdx::ROOT` (when the moved node escaped an unisolated `departed_row`).
     pub snapshot: Rc<DepartedRowSnapshot>,
@@ -827,9 +896,9 @@ impl FlightTable {
             && let Some(departed_row_id) = tree.node_id(departed_row)
             && let Some(parent_id) = tree.node_id(tree.parent(node))
         {
-            let (row_boundary_layer, row_boundary_z_index) =
-                draw_order.effective_row_boundary_layer(node, departed_row, tree, layout, shaders);
-            let escaped_row = if row_boundary_layer == 1
+            let (inner_paint_host, row_boundary_key) = draw_order
+                .effective_paint_host_and_row_boundary(node, departed_row, tree, layout, shaders);
+            let escaped_row = if row_boundary_key.layer == 1
                 || departed_row == NodeIdx::ROOT
                 || tree
                     .flags(departed_row)
@@ -843,10 +912,10 @@ impl FlightTable {
                     .or_insert_with(|| {
                         draw_order.row_collection_flags(departed_row, tree, layout, shaders)
                     });
-                match row_boundary_layer {
+                match row_boundary_key.layer {
                     3 => !collects_above,
                     0 => !collects_nonzero,
-                    2 if row_boundary_z_index > 0 => !collects_nonzero,
+                    2 if row_boundary_key.z_index > 0 => !collects_nonzero,
                     2 => !collects_z0,
                     _ => false,
                 }
@@ -856,7 +925,10 @@ impl FlightTable {
             } else {
                 departed_row
             };
-            if let Some(scope_root_id) = tree.node_id(scope_root) {
+            let (paint_host, host_key) = inner_paint_host.unwrap_or((scope_root, row_boundary_key));
+            if let Some(scope_root_id) = tree.node_id(scope_root)
+                && let Some(paint_host_id) = tree.node_id(paint_host)
+            {
                 let snapshot = self
                     .departed_row_snapshots
                     .entry(scope_root)
@@ -878,9 +950,10 @@ impl FlightTable {
                         PreMoveAnchor {
                             departed_row_id,
                             parent_id,
+                            paint_host_id,
                             departed_rank,
-                            row_boundary_layer,
-                            row_boundary_z_index,
+                            host_key,
+                            row_boundary_key,
                             snapshot: Rc::clone(snapshot),
                         },
                     );
