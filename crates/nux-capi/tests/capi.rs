@@ -2460,10 +2460,25 @@ fn player_step_marshals_nux_haptic_host_commands_from_canvas_and_scene3d_luau() 
         unsafe { nux_player_step_result_info(res2, &mut info2) },
         NuxStatus::Ok
     );
-    assert_eq!(info2.host_command_count, 1);
+    // Step 2 (dt = 0.016s < 35ms "heavy" preset): canvas frame 1 preempts the
+    // still-active "heavy" preset with a 600ms pulse pattern -> marshals "stop"
+    // followed by "pulses" for canvas_owner!
+    assert_eq!(info2.host_command_count, 2);
+    let mut cmd2_stop = NuxHostCommandView::default();
+    assert_eq!(
+        unsafe { nux_player_step_result_host_command(res2, 0, &mut cmd2_stop) },
+        NuxStatus::Ok
+    );
+    let (k_a2_stop, _, v_a2_stop) = read_child(res2, cmd2_stop.root_value_index, 0);
+    assert_eq!(k_a2_stop, "action");
+    assert_eq!(read_str(&v_a2_stop), "stop");
+    let (k_o2_stop, _, v_o2_stop) = read_child(res2, cmd2_stop.root_value_index, 2);
+    assert_eq!(k_o2_stop, "ownerId");
+    assert_eq!(v_o2_stop.number_value, canvas_owner);
+
     let mut cmd2 = NuxHostCommandView::default();
     assert_eq!(
-        unsafe { nux_player_step_result_host_command(res2, 0, &mut cmd2) },
+        unsafe { nux_player_step_result_host_command(res2, 1, &mut cmd2) },
         NuxStatus::Ok
     );
     let (_, _, v_a2) = read_child(res2, cmd2.root_value_index, 0);

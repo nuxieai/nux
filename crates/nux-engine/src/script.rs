@@ -26,7 +26,7 @@ use nux_luau_vm::{Function, HostError, Limits, Table, Value, Vm};
 use nux_render_api::{BlendMode, FillRule, RenderPaintStyle};
 use nux_render_api::{ColorInt, Factory, Mat2D as RenderMat2D, RenderImage, Renderer};
 
-use crate::haptic::{ScriptHapticRequest, push_coalesced_script_haptic};
+use crate::haptic::{NestedHapticEvent, ScriptHapticRequest, push_coalesced_script_haptic};
 use crate::id::{NodeIdx, ObjectRef, ScriptId, VideoId};
 use crate::layout::CursorStyle;
 use crate::nxcb::BorrowedValue;
@@ -249,6 +249,11 @@ pub trait ExternalScriptInstance {
     /// Drain any outbound `context:haptic(...)` / `context:stopHaptics()` requests
     /// queued since the last drain.
     fn drain_haptic_requests(&mut self) -> Vec<ScriptHapticRequest> {
+        Vec::new()
+    }
+    /// Drain any haptic commands or scope-teardown events forwarded from nested
+    /// `Input<Component>` sub-scenes owned by this script instance.
+    fn drain_nested_haptic_events(&mut self) -> Vec<NestedHapticEvent> {
         Vec::new()
     }
     /// Returns `true` when this script defines an `advance(self, dt)` callback.
@@ -523,6 +528,8 @@ pub struct ScriptTable {
     pending_haptic_order: Vec<ScriptId>,
     pending_haptics: HashMap<ScriptId, Vec<ScriptHapticRequest>>,
     stopped_haptic_owners: Vec<u64>,
+    pending_nested_haptics: Vec<(ScriptId, Vec<NestedHapticEvent>)>,
+    stopped_nested_scripts: Vec<ScriptId>,
     pixel_ratio: f32,
     pixel_ratio_cell: Rc<Cell<f32>>,
     pointer_modifiers: u8,
@@ -581,6 +588,8 @@ impl ScriptTable {
             pending_haptic_order: Vec::new(),
             pending_haptics: HashMap::new(),
             stopped_haptic_owners: Vec::new(),
+            pending_nested_haptics: Vec::new(),
+            stopped_nested_scripts: Vec::new(),
             pixel_ratio: 1.0,
             pixel_ratio_cell: Rc::new(Cell::new(1.0)),
             pointer_modifiers: 0,
@@ -1095,10 +1104,6 @@ impl ScriptTable {
         if changed {
             for &sid in &targets {
                 self.stop_entry_haptics(sid);
-                #[cfg(feature = "scripting-luau")]
-                if let Some(s) = self.scripts.get_mut(sid.as_usize()) {
-                    s.builtin_haptics = Rc::new(RefCell::new(Vec::new()));
-                }
                 self.captured_pointers
                     .retain(|_, (cap_id, ..)| *cap_id != sid);
                 self.last_pointer_positions
@@ -1259,10 +1264,15 @@ impl ScriptTable {
     }
 
     /// Stop haptics for `id`: discard any unpublished pending requests for `id`
-    /// and queue `id`'s `haptic_owner_id` for lifecycle cancellation in `HapticQueue`.
+    /// and queue `id`'s `haptic_owner_id` (and nested artboard scopes) for
+    /// lifecycle cancellation in `HapticQueue`.
     fn stop_entry_haptics(&mut self, id: ScriptId) {
         if self.pending_haptics.remove(&id).is_some() {
             self.pending_haptic_order.retain(|&sid| sid != id);
+        }
+        self.pending_nested_haptics.retain(|(sid, _)| *sid != id);
+        if !self.stopped_nested_scripts.contains(&id) {
+            self.stopped_nested_scripts.push(id);
         }
         if let Some(s) = self.scripts.get_mut(id.as_usize()) {
             #[cfg(feature = "scripting-luau")]
@@ -1286,9 +1296,22 @@ impl ScriptTable {
         }
     }
 
+    fn record_nested_haptic_events(&mut self, sid: ScriptId, events: Vec<NestedHapticEvent>) {
+        if events.is_empty() || !self.scripts.get(sid.as_usize()).is_some_and(|s| s.alive) {
+            return;
+        }
+        self.pending_nested_haptics.push((sid, events));
+    }
+
     /// Drain haptic owner IDs stopped by script lifecycle boundaries.
     pub fn take_stopped_haptic_owners(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.stopped_haptic_owners)
+    }
+
+    /// Drain parent `ScriptId`s whose nested `Input<Component>` haptic owners
+    /// must be canceled due to a script lifecycle boundary.
+    pub fn take_stopped_nested_scripts(&mut self) -> Vec<ScriptId> {
+        std::mem::take(&mut self.stopped_nested_scripts)
     }
 
     /// Drain pending per-script haptic request queues in call order.
@@ -1309,10 +1332,36 @@ impl ScriptTable {
         out
     }
 
-    /// Discard unpublished haptic requests without dropping lifecycle `stopped_haptic_owners`.
+    /// Drain pending nested `Input<Component>` haptic events in call order.
+    pub fn take_pending_nested_haptics(&mut self) -> Vec<(ScriptId, NodeIdx, Vec<NestedHapticEvent>)> {
+        let raw = std::mem::take(&mut self.pending_nested_haptics);
+        let mut out = Vec::with_capacity(raw.len());
+        for (sid, events) in raw {
+            if let Some(s) = self.scripts.get(sid.as_usize()).filter(|s| s.alive) {
+                out.push((sid, s.node, events));
+            } else {
+                let drops: Vec<NestedHapticEvent> = events
+                    .into_iter()
+                    .filter(|ev| matches!(ev, NestedHapticEvent::ScopeDropped { .. }))
+                    .collect();
+                if !drops.is_empty() {
+                    out.push((sid, NodeIdx::NONE, drops));
+                }
+            }
+        }
+        out
+    }
+
+    /// Discard unpublished haptic requests without dropping lifecycle
+    /// `stopped_haptic_owners` or nested scope-teardown drops.
     pub fn discard_pending_haptics(&mut self) {
         self.pending_haptic_order.clear();
         self.pending_haptics.clear();
+        for (_, events) in &mut self.pending_nested_haptics {
+            events.retain(|ev| matches!(ev, NestedHapticEvent::ScopeDropped { .. }));
+        }
+        self.pending_nested_haptics
+            .retain(|(_, events)| !events.is_empty());
         #[cfg(feature = "scripting-luau")]
         for s in &self.scripts {
             s.builtin_haptics.borrow_mut().clear();
@@ -1553,11 +1602,13 @@ impl ScriptTable {
         let events = ext.drain_emitted_events();
         let cursor = ext.take_cursor_override();
         let haptics = ext.drain_haptic_requests();
+        let nested_haptics = ext.drain_nested_haptic_events();
         self.collect_emitted_events(sid, events);
         if let Some(c) = cursor {
             self.record_cursor_override(sid, c);
         }
         self.record_haptic_requests(sid, haptics);
+        self.record_nested_haptic_events(sid, nested_haptics);
     }
 
     #[cfg(feature = "scripting-luau")]
@@ -1989,6 +2040,7 @@ impl ScriptTable {
                         let events = ext.drain_emitted_events();
                         let cursor = ext.take_cursor_override();
                         let haptics = ext.drain_haptic_requests();
+                        let nested_haptics = ext.drain_nested_haptic_events();
                         if let Some(s_back) = self.scripts.get_mut(id.as_usize()) {
                             s_back.external = Some(ext);
                         }
@@ -1997,6 +2049,7 @@ impl ScriptTable {
                             self.record_cursor_override(id, c);
                         }
                         self.record_haptic_requests(id, haptics);
+                        self.record_nested_haptic_events(id, nested_haptics);
                     }
                 }
                 return;
@@ -2474,15 +2527,16 @@ impl ScriptTable {
                     let events = inst.drain_emitted_events();
                     let cursor = inst.take_cursor_override();
                     let haptics = inst.drain_haptic_requests();
+                    let nested_haptics = inst.drain_nested_haptic_events();
                     if ok {
-                        Ok((Some(inst), events, cursor, haptics))
+                        Ok((Some(inst), events, cursor, haptics, nested_haptics))
                     } else {
-                        Ok((None, events, cursor, Vec::new()))
+                        Ok((None, events, cursor, Vec::new(), Vec::new()))
                     }
                 });
             self.external_backend = Some(backend);
             return match res {
-                Ok((Some(inst), events, cursor, haptics)) => {
+                Ok((Some(inst), events, cursor, haptics, nested_haptics)) => {
                     if had_prior_instance {
                         self.stop_entry_haptics(id);
                     }
@@ -2508,9 +2562,10 @@ impl ScriptTable {
                         self.record_cursor_override(id, c);
                     }
                     self.record_haptic_requests(id, haptics);
+                    self.record_nested_haptic_events(id, nested_haptics);
                     Ok(())
                 }
-                Ok((None, events, cursor, _)) => {
+                Ok((None, events, cursor, _, _)) => {
                     self.stop_entry_haptics(id);
                     if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                         s.external = None;
@@ -2597,7 +2652,7 @@ impl ScriptTable {
                 }
             };
 
-            let methods_res: Result<PreInternedMethods, ScriptError> = (|| {
+            let methods_res: Result<Option<PreInternedMethods>, ScriptError> = (|| {
                 let Some(vm) = self.vm.as_mut() else {
                     return Err(ScriptError::VmInit("vm missing".into()));
                 };
@@ -2648,12 +2703,15 @@ impl ScriptTable {
 
                 if let Some(init_fn) = init.as_ref() {
                     step_counter.set(0);
-                    let _: Value = init_fn
+                    let init_val: Value = init_fn
                         .call(vm, (self_table.clone(), context_table))
                         .map_err(&map_err)?;
+                    if matches!(init_val, Value::Boolean(false)) {
+                        return Ok(None);
+                    }
                 }
 
-                Ok(PreInternedMethods {
+                Ok(Some(PreInternedMethods {
                     self_table,
                     advance,
                     draw,
@@ -2666,13 +2724,13 @@ impl ScriptTable {
                     pointer_up,
                     pointer_cancel,
                     pointer_wheel,
-                })
+                }))
             })();
 
             self.drain_builtin_side_effects();
 
             match methods_res {
-                Ok(methods) => {
+                Ok(Some(methods)) => {
                     if had_prior_instance {
                         self.stop_entry_haptics(id);
                     }
@@ -2691,6 +2749,22 @@ impl ScriptTable {
                         s.last_error = None;
                     }
                     self.drain_builtin_haptics_for(id);
+                    Ok(())
+                }
+                Ok(None) => {
+                    drop(new_builtin_haptics);
+                    self.stop_entry_haptics(id);
+                    if let Some(s) = self.scripts.get_mut(id.as_usize()) {
+                        s.methods = None;
+                        s.builtin_haptics = Rc::new(RefCell::new(Vec::new()));
+                        s.external = None;
+                        s.initialized = false;
+                        s.init_attempted = true;
+                        s.pending_reinit = false;
+                        s.staged_size = None;
+                        s.pixel_ratio_dirty = false;
+                        s.last_error = None;
+                    }
                     Ok(())
                 }
                 Err(err) => {
@@ -2770,6 +2844,7 @@ impl ScriptTable {
                     let events = ext.drain_emitted_events();
                     let cursor = ext.take_cursor_override();
                     let _ = ext.drain_haptic_requests();
+                    let _ = ext.drain_nested_haptic_events();
                     self.collect_emitted_events(sid, events);
                     if let Some(c) = cursor {
                         self.record_cursor_override(sid, c);
@@ -3098,7 +3173,13 @@ impl ScriptTable {
             let _ = ext.drain_emitted_events();
             let _ = ext.take_cursor_override();
             let _ = ext.drain_haptic_requests();
+            let dropped_scopes: Vec<NestedHapticEvent> = ext
+                .drain_nested_haptic_events()
+                .into_iter()
+                .filter(|ev| matches!(ev, NestedHapticEvent::ScopeDropped { .. }))
+                .collect();
             renderer.restore();
+            self.record_nested_haptic_events(id, dropped_scopes);
             return 1;
         }
         #[cfg(not(feature = "scripting-luau"))]

@@ -3738,15 +3738,63 @@ fn lookup_canvas_ctx_var(scopes: &[CanvasLexicalScope], name: &str, meter: &Mete
     false
 }
 
+fn is_self_ctx_field_at_end(
+    tokens: &[Tok],
+    end_idx: usize,
+    scopes: &[CanvasLexicalScope],
+    promoted_self_ctx_fields: &HashSet<String>,
+    meter: &Meter,
+) -> bool {
+    let Some(dot_idx) = end_idx.checked_sub(1) else {
+        return false;
+    };
+    let Some(self_idx) = end_idx.checked_sub(2) else {
+        return false;
+    };
+    let Some(Tok { kind: TokKind::Ident(field), .. }) = tokens.get(end_idx) else {
+        return false;
+    };
+    is_punct(tokens.get(dot_idx), '.')
+        && is_ident(tokens.get(self_idx), "self")
+        && !is_member_name(tokens, self_idx)
+        && promoted_self_ctx_fields.contains(field.as_str())
+        && !lookup_canvas_ctx_var(scopes, "self", meter)
+}
+
+fn is_self_ctx_field_at_start(
+    tokens: &[Tok],
+    start_idx: usize,
+    scopes: &[CanvasLexicalScope],
+    promoted_self_ctx_fields: &HashSet<String>,
+    meter: &Meter,
+) -> bool {
+    let Some(Tok { kind: TokKind::Ident(field), .. }) = tokens.get(start_idx.saturating_add(2))
+    else {
+        return false;
+    };
+    is_ident(tokens.get(start_idx), "self")
+        && !is_member_name(tokens, start_idx)
+        && is_punct(tokens.get(start_idx.saturating_add(1)), '.')
+        && promoted_self_ctx_fields.contains(field.as_str())
+        && !lookup_canvas_ctx_var(scopes, "self", meter)
+}
+
 fn is_known_canvas_ctx_receiver(
     tokens: &[Tok],
     colon_idx: usize,
     scopes: &[CanvasLexicalScope],
+    promoted_self_ctx_fields: &HashSet<String>,
     meter: &Meter,
 ) -> bool {
     let Some(recv_idx) = colon_idx.checked_sub(1) else {
         return false;
     };
+    if is_self_ctx_field_at_end(tokens, recv_idx, scopes, promoted_self_ctx_fields, meter) {
+        return true;
+    }
+    if meter.out() {
+        return false;
+    }
     if is_member_name(tokens, recv_idx) {
         return false;
     }
@@ -3760,6 +3808,7 @@ fn extract_canvas_ctx_alias_rhs(
     tokens: &[Tok],
     mut rhs_idx: usize,
     scopes: &[CanvasLexicalScope],
+    promoted_self_ctx_fields: &HashSet<String>,
     meter: &Meter,
 ) -> bool {
     let mut end_limit: Option<usize> = None;
@@ -3779,7 +3828,15 @@ fn extract_canvas_ctx_alias_rhs(
         rhs_idx = rhs_idx.saturating_add(1);
         end_limit = Some(close);
     }
-    let after = if let Some(Tok { kind: TokKind::Ident(ident), .. }) = tokens.get(rhs_idx)
+    let after = if is_self_ctx_field_at_start(
+        tokens,
+        rhs_idx,
+        scopes,
+        promoted_self_ctx_fields,
+        meter,
+    ) {
+        rhs_idx.saturating_add(3)
+    } else if let Some(Tok { kind: TokKind::Ident(ident), .. }) = tokens.get(rhs_idx)
         && lookup_canvas_ctx_var(scopes, ident.as_str(), meter)
     {
         rhs_idx.saturating_add(1)
@@ -3897,33 +3954,42 @@ fn scan_canvas_emits(
 ) {
     let problems_before = out.problems.len();
     let mut promoted_ctx_locals: HashSet<(usize, String)> = HashSet::new();
-    let promoted = run_canvas_emit_scan_pass(
+    let mut promoted_self_ctx_fields: HashSet<String> = HashSet::new();
+    let mut promoted = run_canvas_emit_scan_pass(
         source,
         lines,
         tokens,
         factory_info.as_ref(),
         &mut promoted_ctx_locals,
+        &mut promoted_self_ctx_fields,
         meter,
         Some(&mut *out),
     );
     if meter.out() {
         return;
     }
-    if promoted {
-        // Re-scan once so callbacks declared before `init` see outer locals
-        // assigned `ctx = context` inside `init`.
+    for _ in 0..2 {
+        if !promoted {
+            break;
+        }
+        // Re-scan so callbacks declared before `init` see outer locals or
+        // `self.<field>` bindings assigned from a known `Context` inside `init`.
         out.emits.clear();
         out.has_haptics = false;
         out.problems.truncate(problems_before);
-        let _ = run_canvas_emit_scan_pass(
+        promoted = run_canvas_emit_scan_pass(
             source,
             lines,
             tokens,
             factory_info.as_ref(),
             &mut promoted_ctx_locals,
+            &mut promoted_self_ctx_fields,
             meter,
             Some(&mut *out),
         );
+        if meter.out() {
+            return;
+        }
     }
 }
 
@@ -3933,6 +3999,7 @@ fn run_canvas_emit_scan_pass(
     tokens: &[Tok],
     factory_info: Option<&(usize, Option<String>)>,
     promoted_ctx_locals: &mut HashSet<(usize, String)>,
+    promoted_self_ctx_fields: &mut HashSet<String>,
     meter: &Meter,
     mut out: Option<&mut ScriptAnalysis>,
 ) -> bool {
@@ -4223,7 +4290,13 @@ fn run_canvas_emit_scan_pass(
                             CanvasCtxBinding::Uninit
                         }
                     } else {
-                        let alias = extract_canvas_ctx_alias_rhs(tokens, rhs, &scopes, meter);
+                        let alias = extract_canvas_ctx_alias_rhs(
+                            tokens,
+                            rhs,
+                            &scopes,
+                            promoted_self_ctx_fields,
+                            meter,
+                        );
                         if meter.out() {
                             return false;
                         }
@@ -4247,6 +4320,60 @@ fn run_canvas_emit_scan_pass(
             }
         }
 
+        // Track `self.<field> = <known_ctx>` assignments across callbacks.
+        if !is_member_name(tokens, i)
+            && is_ident(tokens.get(i), "self")
+            && is_punct(tokens.get(i.saturating_add(1)), '.')
+            && let Some(Tok { kind: TokKind::Ident(field_name), .. }) =
+                tokens.get(i.saturating_add(2))
+            && is_punct(tokens.get(i.saturating_add(3)), '=')
+            && !is_punct(tokens.get(i.saturating_add(4)), '=')
+            && !lookup_canvas_ctx_var(&scopes, "self", meter)
+        {
+            let rhs = i.saturating_add(4);
+            let is_ctx_alias = extract_canvas_ctx_alias_rhs(
+                tokens,
+                rhs,
+                &scopes,
+                promoted_self_ctx_fields,
+                meter,
+            );
+            if meter.out() {
+                return false;
+            }
+            if is_ctx_alias && promoted_self_ctx_fields.insert(field_name.clone()) {
+                promoted_any = true;
+            }
+        }
+
+        // Track `<field> = <known_ctx>` initialized directly inside the factory's `return { ... }` table.
+        if scopes
+            .last()
+            .is_some_and(|s| s.is_factory && s.in_return_table && s.paren_depth == 1)
+            && !is_member_name(tokens, i)
+            && let Some(Tok { kind: TokKind::Ident(field_name), .. }) = tokens.get(i)
+            && is_punct(tokens.get(i.saturating_add(1)), '=')
+            && !is_punct(tokens.get(i.saturating_add(2)), '=')
+            && i.checked_sub(1)
+                .and_then(|p| tokens.get(p))
+                .is_some_and(|prev| matches!(prev.kind, TokKind::Punct('{' | ',' | ';')))
+        {
+            let rhs = i.saturating_add(2);
+            let is_ctx_alias = extract_canvas_ctx_alias_rhs(
+                tokens,
+                rhs,
+                &scopes,
+                promoted_self_ctx_fields,
+                meter,
+            );
+            if meter.out() {
+                return false;
+            }
+            if is_ctx_alias && promoted_self_ctx_fields.insert(field_name.clone()) {
+                promoted_any = true;
+            }
+        }
+
         // Track simple reassignment `<ident> = <rhs>` (outside table keys `{ k = v }`).
         if !is_member_name(tokens, i)
             && let Some(Tok { kind: TokKind::Ident(var_name), .. }) = tokens.get(i)
@@ -4257,7 +4384,13 @@ fn run_canvas_emit_scan_pass(
             })
         {
             let rhs = i.saturating_add(2);
-            let is_ctx_alias = extract_canvas_ctx_alias_rhs(tokens, rhs, &scopes, meter);
+            let is_ctx_alias = extract_canvas_ctx_alias_rhs(
+                tokens,
+                rhs,
+                &scopes,
+                promoted_self_ctx_fields,
+                meter,
+            );
             if meter.out() {
                 return false;
             }
@@ -4292,7 +4425,13 @@ fn run_canvas_emit_scan_pass(
 
         if (is_punct(tokens.get(i), ':') || is_punct(tokens.get(i), '.'))
             && is_ident(tokens.get(i.saturating_add(1)), "haptic")
-            && is_known_canvas_ctx_receiver(tokens, i, &scopes, meter)
+            && is_known_canvas_ctx_receiver(
+                tokens,
+                i,
+                &scopes,
+                promoted_self_ctx_fields,
+                meter,
+            )
         {
             let call_idx = i.saturating_add(2);
             let is_call = match tokens.get(call_idx).map(|t| &t.kind) {
@@ -4310,7 +4449,13 @@ fn run_canvas_emit_scan_pass(
 
         if is_punct(tokens.get(i), ':')
             && is_ident(tokens.get(i.saturating_add(1)), "emit")
-            && is_known_canvas_ctx_receiver(tokens, i, &scopes, meter)
+            && is_known_canvas_ctx_receiver(
+                tokens,
+                i,
+                &scopes,
+                promoted_self_ctx_fields,
+                meter,
+            )
         {
             let call_idx = i.saturating_add(2);
             match tokens.get(call_idx) {
@@ -5782,23 +5927,107 @@ end
         );
         assert!(canvas_dot.has_haptics, "context.haptic(...) must set has_haptics");
 
+        // Stored Canvas context on `self.<field>` across callbacks (both orderings + `.` call + local alias + factory field).
+        let canvas_self_ctx = analyze(
+            r#"
+type Inputs = {}
+return function(): Node<Inputs>
+    return {
+        init = function(self, context)
+            self.ctx = context
+            return true
+        end,
+        advance = function(self, _dt)
+            if self.ctx ~= nil then
+                self.ctx:haptic("medium")
+            end
+            return true
+        end,
+        draw = function(self, _renderer) end,
+    }
+end
+"#,
+        );
+        assert!(
+            canvas_self_ctx.has_haptics,
+            "self.ctx = context in init + self.ctx:haptic(...) in advance must set has_haptics"
+        );
+
+        let canvas_self_ctx_before_init = analyze(
+            r#"
+type Inputs = {}
+return function(): Node<Inputs>
+    return {
+        advance = function(self, _dt)
+            if self.ctx ~= nil then
+                self.ctx.haptic(self.ctx, "light")
+            end
+            return true
+        end,
+        init = function(self, context)
+            self.ctx = context
+            return true
+        end,
+        draw = function(self, _renderer) end,
+    }
+end
+"#,
+        );
+        assert!(
+            canvas_self_ctx_before_init.has_haptics,
+            "advance declared before init calling self.ctx.haptic(...) must set has_haptics"
+        );
+
+        let canvas_factory_table_field = analyze(
+            r#"
+type Inputs = {}
+return function(context): Node<Inputs>
+    return {
+        ctx = context,
+        advance = function(self, _dt)
+            local c = self.ctx
+            c:haptic("heavy")
+            return true
+        end,
+        draw = function(self, _renderer) end,
+    }
+end
+"#,
+        );
+        assert!(
+            canvas_factory_table_field.has_haptics,
+            "factory return table ctx = context + local alias from self.ctx must set has_haptics"
+        );
+
         let canvas_unrelated = analyze(
             r#"
 type Inputs = {}
-local other = { haptic = function(self, _x) end }
+local other = { haptic = function(self, _x) end, ctx = { haptic = function(self, _x) end } }
 function other:haptic(_x) end
 return function(context): Node<Inputs>
     local _ref = context.haptic
     other:haptic("light")
     other.haptic("light")
     context:stopHaptics()
-    return { draw = function(self, _renderer) end }
+    return {
+        init = function(self, c)
+            self.ctx = c
+            self.fake = {}
+            return true
+        end,
+        advance = function(self, _dt)
+            self.fake:haptic("light")
+            other.ctx:haptic("light")
+            return true
+        end,
+        draw = function(self, _renderer) end,
+    }
 end
 "#,
         );
         assert!(
             !canvas_unrelated.has_haptics,
-            "unrelated receiver, method declaration, plain field read, or stopHaptics alone must not set has_haptics"
+            "unrelated receiver, non-context self field, other.ctx, method declaration, plain field read, or stopHaptics alone must not set has_haptics"
         );
 
         // Scene3D: `scene:haptic(`, `scene.haptic(`, `self.scene:haptic(`, helper propagation, negative control.

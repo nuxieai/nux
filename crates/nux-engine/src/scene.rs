@@ -783,6 +783,9 @@ pub struct Scene {
     /// cached `.glb` assets lazily right after an `NXCB` batch creates the first
     /// `<model3d>` / `<scene3d>` node and strictly before Scene3D controllers run.
     lazy_model3d_sync: Option<Rc<dyn Fn(&mut Scene)>>,
+    /// Maps `(parent_script_id, nested_scope_id, child_owner_id)` -> parent-allocated
+    /// `owner_id` for haptic commands forwarded from nested `Input<Component>` sub-scenes.
+    nested_script_haptic_owners: FastMap<(ScriptId, u64, u64), u64>,
 }
 
 /// Expected schema field kind for a host driver property write.
@@ -931,6 +934,7 @@ impl Scene {
             last_hover_hit: None,
             declined_script_overlays: FastMap::default(),
             lazy_model3d_sync: None,
+            nested_script_haptic_owners: FastMap::default(),
         }
     }
 
@@ -4401,22 +4405,90 @@ impl Scene {
         next
     }
 
+    fn stop_nested_owners_for_script(&mut self, sid: ScriptId) {
+        if self.nested_script_haptic_owners.is_empty() {
+            return;
+        }
+        let mut to_stop = Vec::new();
+        self.nested_script_haptic_owners
+            .retain(|&(s, _, _), &mut parent_owner| {
+                if s == sid {
+                    to_stop.push(parent_owner);
+                    false
+                } else {
+                    true
+                }
+            });
+        for owner_id in to_stop {
+            self.haptics.stop_owner(owner_id);
+        }
+    }
+
+    fn stop_nested_owners_for_scope(&mut self, sid: ScriptId, scope_id: u64) {
+        if self.nested_script_haptic_owners.is_empty() {
+            return;
+        }
+        let mut to_stop = Vec::new();
+        self.nested_script_haptic_owners
+            .retain(|&(s, sc, _), &mut parent_owner| {
+                if s == sid && sc == scope_id {
+                    to_stop.push(parent_owner);
+                    false
+                } else {
+                    true
+                }
+            });
+        for owner_id in to_stop {
+            self.haptics.stop_owner(owner_id);
+        }
+    }
+
     fn stop_invisible_script_haptics(&mut self) {
+        // Fast-path: when zero owners are actively playing or queued, skip all
+        // tree ancestry walks completely (O(1) for non-haptic scenes).
+        if !self.haptics.has_any_live_owners() {
+            return;
+        }
         for (node, owner_id) in self.scripts.active_haptic_owners() {
-            if !crate::haptic::is_haptic_owner_visible(&self.tree, node) {
+            if self.haptics.has_live_owner(owner_id)
+                && !crate::haptic::is_haptic_owner_visible(&self.tree, node)
+            {
                 self.haptics.stop_owner(owner_id);
             }
         }
         for (node, owner_id) in self.scene3d.active_haptic_owners() {
-            if !crate::haptic::is_haptic_owner_visible(&self.tree, node) {
+            if self.haptics.has_live_owner(owner_id)
+                && !crate::haptic::is_haptic_owner_visible(&self.tree, node)
+            {
+                self.haptics.stop_owner(owner_id);
+            }
+        }
+        if !self.nested_script_haptic_owners.is_empty() {
+            let mut to_stop = Vec::new();
+            for (&(sid, _, _), &parent_owner) in &self.nested_script_haptic_owners {
+                if !self.haptics.has_live_owner(parent_owner) {
+                    continue;
+                }
+                let visible = self
+                    .scripts
+                    .script(sid)
+                    .is_some_and(|s| crate::haptic::is_haptic_owner_visible(&self.tree, s.node));
+                if !visible {
+                    to_stop.push(parent_owner);
+                }
+            }
+            for owner_id in to_stop {
                 self.haptics.stop_owner(owner_id);
             }
         }
     }
 
-    fn flush_script_haptics(&mut self) {
+    fn flush_pending_script_haptics(&mut self) {
         for owner_id in self.scripts.take_stopped_haptic_owners() {
             self.haptics.stop_owner(owner_id);
+        }
+        for sid in self.scripts.take_stopped_nested_scripts() {
+            self.stop_nested_owners_for_script(sid);
         }
         for owner_id in self.scene3d.take_stopped_haptic_owners() {
             self.haptics.stop_owner(owner_id);
@@ -4446,6 +4518,75 @@ impl Scene {
                 }
             }
         }
+        for (sid, node, events) in self.scripts.take_pending_nested_haptics() {
+            let visible =
+                node.is_some() && crate::haptic::is_haptic_owner_visible(&self.tree, node);
+            for ev in events {
+                match ev {
+                    crate::haptic::NestedHapticEvent::ScopeDropped { scope_id } => {
+                        self.stop_nested_owners_for_scope(sid, scope_id);
+                    }
+                    crate::haptic::NestedHapticEvent::Command { scope_id, command } => {
+                        match command.kind {
+                            crate::haptic::EngineHapticCommandKind::Prepare => {
+                                if visible {
+                                    self.haptics.queue_prepare();
+                                }
+                            }
+                            crate::haptic::EngineHapticCommandKind::Stop {
+                                owner_id: child_owner,
+                            } => {
+                                if let Some(parent_owner) = self
+                                    .nested_script_haptic_owners
+                                    .get(&(sid, scope_id, child_owner))
+                                    .copied()
+                                {
+                                    self.haptics.stop_owner(parent_owner);
+                                }
+                            }
+                            crate::haptic::EngineHapticCommandKind::Preset {
+                                owner_id: child_owner,
+                                preset,
+                                intensity,
+                            } => {
+                                if visible {
+                                    let parent_owner = *self
+                                        .nested_script_haptic_owners
+                                        .entry((sid, scope_id, child_owner))
+                                        .or_insert_with(|| self.haptics.alloc_owner());
+                                    self.haptics.queue_preset(
+                                        parent_owner,
+                                        command.offset_ms,
+                                        preset,
+                                        intensity,
+                                    );
+                                }
+                            }
+                            crate::haptic::EngineHapticCommandKind::Pulses {
+                                owner_id: child_owner,
+                                pulses,
+                            } => {
+                                if visible {
+                                    let parent_owner = *self
+                                        .nested_script_haptic_owners
+                                        .entry((sid, scope_id, child_owner))
+                                        .or_insert_with(|| self.haptics.alloc_owner());
+                                    self.haptics.queue_forwarded_pulses(
+                                        parent_owner,
+                                        command.offset_ms,
+                                        pulses,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_script_haptics(&mut self) {
+        self.flush_pending_script_haptics();
         self.stop_invisible_script_haptics();
     }
 
@@ -4456,10 +4597,20 @@ impl Scene {
         for owner_id in self.scripts.take_stopped_haptic_owners() {
             self.haptics.stop_owner(owner_id);
         }
+        for sid in self.scripts.take_stopped_nested_scripts() {
+            self.stop_nested_owners_for_script(sid);
+        }
         for owner_id in self.scene3d.take_stopped_haptic_owners() {
             self.haptics.stop_owner(owner_id);
         }
         self.scripts.discard_pending_haptics();
+        for (sid, _, events) in self.scripts.take_pending_nested_haptics() {
+            for ev in events {
+                if let crate::haptic::NestedHapticEvent::ScopeDropped { scope_id } = ev {
+                    self.stop_nested_owners_for_scope(sid, scope_id);
+                }
+            }
+        }
         self.scene3d.discard_pending_haptics();
         self.stop_invisible_script_haptics();
         self.haptics.discard_pending();
@@ -4551,25 +4702,35 @@ impl Scene {
     /// draining presses, swipes, focus changes, and state-machine transitions
     /// recorded since the previous step (matching `nux_player_step`).
     pub fn step(&mut self, dt: f32) -> StepReport {
-        self.step_inner(dt, true, true)
+        self.step_inner(dt, true, true, true)
     }
 
     /// Advance the scene while deferring Scene3D audio publication until the
     /// enclosing [`crate::EnginePlayer::step`] succeeds (avoiding committed
     /// audio state transitions when a host driver later faults).
+    ///
+    /// Expects the caller (`EnginePlayer::step_inner`) to have already advanced
+    /// `self.haptics` by `dt` before dispatching player pointer/wheel callbacks
+    /// so input handlers observe up-to-date haptic expiry without double-advancing.
     pub(crate) fn step_deferred_audio(&mut self, dt: f32) -> StepReport {
-        self.step_inner(dt, true, false)
+        self.step_inner(dt, true, false, false)
     }
 
     /// Settle driver-emitted writes within the same frame without replaying
     /// per-frame `<scene3d>` simulation (`advance(self, dt)`) and while
     /// deferring audio publication until the full step succeeds.
     pub(crate) fn step_settle_deferred_audio(&mut self) -> StepReport {
-        self.step_inner(0.0, false, false)
+        self.step_inner(0.0, false, false, false)
     }
 
-    fn step_inner(&mut self, dt: f32, run_scene3d_advance: bool, take_audio: bool) -> StepReport {
-        let advance = self.advance_inner(dt, false, run_scene3d_advance);
+    fn step_inner(
+        &mut self,
+        dt: f32,
+        run_scene3d_advance: bool,
+        take_audio: bool,
+        advance_haptic_clock: bool,
+    ) -> StepReport {
+        let advance = self.advance_inner(dt, false, run_scene3d_advance, advance_haptic_clock);
         let mut state_changes = Vec::new();
         self.motions.drain_state_changes(&mut state_changes);
         // Drain any remaining motion/flight/script reports produced outside `advance`.
@@ -6408,7 +6569,7 @@ impl Scene {
     /// exits, spring flights), drops completed exits, re-solves layout if
     /// motions mutated styles, and updates only dirty transform subtrees.
     pub fn advance(&mut self, dt: f32) -> AdvanceStats {
-        self.advance_inner(dt, true, true)
+        self.advance_inner(dt, true, true, true)
     }
 
     fn advance_inner(
@@ -6416,10 +6577,14 @@ impl Scene {
         dt: f32,
         bound_pending_reports: bool,
         run_scene3d_advance: bool,
+        advance_haptic_clock: bool,
     ) -> AdvanceStats {
-        // Advance the haptic expiry clock first so expired owners auto-retire
-        // before any script, `<scene3d>`, or motion callback runs this step.
-        self.haptics.advance_clock(dt);
+        // Advance the haptic expiry clock first (unless `EnginePlayer::step_inner`
+        // already advanced it ahead of input callbacks for this step) so expired
+        // owners auto-retire before any script, `<scene3d>`, or motion callback runs.
+        if advance_haptic_clock {
+            self.haptics.advance_clock(dt);
+        }
         // Drop focus if the focused node is no longer focusable, visible, awake, or enabled.
         if let Some(focused) = self.input.focused_node() {
             let valid = self.tree.is_idx_alive(focused)
@@ -8728,6 +8893,20 @@ impl Scene {
                     for owner_id in self.scripts.take_stopped_haptic_owners() {
                         self.haptics.stop_owner(owner_id);
                     }
+                    for sid in self.scripts.take_stopped_nested_scripts() {
+                        if !self.nested_script_haptic_owners.is_empty() {
+                            let haptics = &mut self.haptics;
+                            self.nested_script_haptic_owners
+                                .retain(|&(s, _, _), &mut parent_owner| {
+                                    if s == sid {
+                                        haptics.stop_owner(parent_owner);
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                        }
+                    }
                     if self.script_cursor_owner == Some(r_idx) {
                         self.script_cursor_owner = None;
                         self.script_cursor_override = None;
@@ -9525,7 +9704,7 @@ impl Scene {
                         }
                     }
                     if self.scripts.set_input_property(slot_id, property, value) {
-                        self.flush_script_haptics();
+                        self.flush_pending_script_haptics();
                         return true;
                     }
                 }

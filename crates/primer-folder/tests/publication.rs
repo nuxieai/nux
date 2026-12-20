@@ -1699,4 +1699,50 @@ end
     let manifest_plain = pub_plain.bundle_manifest_v2(&built_plain, key, &opts);
     assert!(!manifest_plain.contains("\"hasHaptics\""), "{manifest_plain}");
     assert_all_json_object_keys_sorted(&manifest_plain);
+
+    // 4. Stored `self.ctx = context` in init + `self.ctx:haptic("medium")` in advance sets Built.has_haptics = true.
+    let canvas_stored_ctx_script = r#"
+type Inputs = {}
+return function(): Node<Inputs>
+  return {
+    init = function(self, context)
+      self.ctx = context
+      return true
+    end,
+    advance = function(self, dt)
+      if self.ctx ~= nil then
+        self.ctx:haptic("medium")
+      end
+      return true
+    end,
+    draw = function(self, renderer) end,
+  }
+end
+"#;
+    let stored_files = [
+        ("main.pr", canvas_main),
+        ("scripts/pulse.luau", canvas_stored_ctx_script),
+    ];
+    let built_stored = match compile(&Folder {
+        root: "main",
+        header: HEADER,
+        files: &stored_files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("{}", r.text(&stored_files)),
+    };
+    assert!(
+        built_stored.has_haptics,
+        "stored self.ctx = context + self.ctx:haptic must set Built.has_haptics"
+    );
+    let pub_stored = publication(&built_stored, |path| match path {
+        "scripts/pulse.luau" => Ok(canvas_stored_ctx_script.as_bytes().to_vec()),
+        other => Err(format!("missing {other}")),
+    })
+    .expect("pub stored");
+    let manifest_stored = pub_stored.bundle_manifest_v2(&built_stored, key, &opts);
+    assert!(manifest_stored.contains("\"hasHaptics\":true"), "{manifest_stored}");
+    assert_all_json_object_keys_sorted(&manifest_stored);
 }

@@ -137,6 +137,25 @@ pub enum ScriptHapticRequest {
     Stop,
 }
 
+/// Forwarded haptic command or lifecycle teardown event emitted by a nested
+/// sub-scene (such as an `Input<Component>` artboard inside a `<canvas>` script).
+///
+/// `scope_id` uniquely identifies the nested child `Scene` within its enclosing
+/// script instance. The enclosing `Scene` remaps `(parent_script, scope_id,
+/// child_owner_id)` to a unique parent-allocated owner ID in its own
+/// [`HapticQueue`] so nested plays never collide with parent or sibling owners
+/// and cancel cleanly on parent or child lifecycle boundaries.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NestedHapticEvent {
+    Command {
+        scope_id: u64,
+        command: EngineHapticCommand,
+    },
+    ScopeDropped {
+        scope_id: u64,
+    },
+}
+
 /// Coalesce a per-instance pending [`ScriptHapticRequest`] queue in O(1) time
 /// and bounded space (`len <= 2`):
 /// - `Stop` drops any prior unpublished plays and keeps a single leading `Stop`.
@@ -463,6 +482,16 @@ enum PendingOwnerPlay {
         total_ms: u64,
         pulses: Vec<EngineHapticPulse>,
     },
+    /// Already-normalized hardware pulse batch forwarded from a nested sub-scene.
+    /// The child `Scene`'s `HapticQueue` already emitted any preemption `Stop`
+    /// needed before this batch, so the parent anchors onto `now` when stopped
+    /// and preserves Phase 1 motion chaining otherwise.
+    ForwardedPulses {
+        offset_ms: f32,
+        total_ms: u64,
+        last_onset_ms: u64,
+        pulses: Vec<EngineHapticPulse>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -535,6 +564,22 @@ impl HapticQueue {
         self.active_owners.len()
     }
 
+    /// Returns `true` when at least one owner is either actively playing or has
+    /// an unpublished play queued for the current step.
+    pub fn has_any_live_owners(&self) -> bool {
+        !self.active_owners.is_empty() || !self.pending_plays.is_empty()
+    }
+
+    /// Returns `true` iff `owner_id` is either actively playing (unexpired) or
+    /// has an unpublished play queued for the current step.
+    pub fn has_live_owner(&self, owner_id: u64) -> bool {
+        self.pending_plays.contains_key(&owner_id)
+            || self
+                .active_owners
+                .get(&owner_id)
+                .is_some_and(|w| w.expires_at_sec > self.clock_sec)
+    }
+
     /// Returns the expected pattern expiry timestamp on `self.clock_sec` if
     /// `owner_id` has either an unpublished play queued in this step or an
     /// unexpired previously published play.
@@ -557,6 +602,18 @@ impl HapticQueue {
                 let dur_sec = (*total_ms as f64) / 1000.0;
                 if dur_sec > 0.0 {
                     Some(self.clock_sec + dur_sec)
+                } else {
+                    active.map(|w| w.expires_at_sec)
+                }
+            }
+            Some(PendingOwnerPlay::ForwardedPulses { total_ms, .. }) => {
+                let pending_dur_sec = (*total_ms as f64) / 1000.0;
+                if pending_dur_sec > 0.0 {
+                    let base = match active {
+                        Some(w) if w.last_onset_sec > self.clock_sec => w.expires_at_sec,
+                        _ => self.clock_sec,
+                    };
+                    Some(base + pending_dur_sec)
                 } else {
                     active.map(|w| w.expires_at_sec)
                 }
@@ -690,6 +747,46 @@ impl HapticQueue {
         );
     }
 
+    /// Enqueue a normalized hardware pulse batch forwarded from a nested
+    /// sub-scene for `owner_id`, replacing any prior unpublished play for
+    /// `owner_id`. Empty batches are no-ops.
+    pub fn queue_forwarded_pulses(
+        &mut self,
+        owner_id: u64,
+        offset_ms: f32,
+        pulses: Vec<EngineHapticPulse>,
+    ) {
+        if owner_id == 0 || pulses.is_empty() {
+            return;
+        }
+        let safe_offset = if offset_ms.is_finite() && offset_ms > 0.0 {
+            offset_ms
+        } else {
+            0.0
+        };
+        let total_ms = pulses.iter().fold(0u64, |acc, p| {
+            acc.saturating_add(u64::from(p.delay_ms))
+                .saturating_add(u64::from(p.duration_ms))
+        });
+        if total_ms == 0 {
+            return;
+        }
+        let last_dur = pulses.last().map_or(0u64, |p| u64::from(p.duration_ms));
+        let last_onset_ms = total_ms.saturating_sub(last_dur);
+        if !self.pending_plays.contains_key(&owner_id) {
+            self.pending_order.push(owner_id);
+        }
+        self.pending_plays.insert(
+            owner_id,
+            PendingOwnerPlay::ForwardedPulses {
+                offset_ms: safe_offset,
+                total_ms,
+                last_onset_ms,
+                pulses,
+            },
+        );
+    }
+
     /// Cancel `owner_id`: removes any unpublished play queued in the current
     /// step and, if `owner_id` has an unexpired previously published play,
     /// enqueues an uncapped `Stop { owner_id }`.
@@ -717,35 +814,11 @@ impl HapticQueue {
         self.active_owners
             .retain(|_, window| window.expires_at_sec > now);
 
-        let mut out = Vec::with_capacity(
-            self.pending_stops.len()
-                + usize::from(self.pending_prepare)
-                + self
-                    .pending_order
-                    .len()
-                    .min(MAX_ENGINE_HAPTIC_PLAYS_PER_STEP),
-        );
+        let mut stops = std::mem::take(&mut self.pending_stops);
+        let has_prepare = std::mem::take(&mut self.pending_prepare);
+        let play_budget = MAX_ENGINE_HAPTIC_PLAYS_PER_STEP.saturating_sub(usize::from(has_prepare));
 
-        // 1. Uncapped lifecycle stops always go first.
-        for owner_id in std::mem::take(&mut self.pending_stops) {
-            out.push(EngineHapticCommand {
-                offset_ms: 0.0,
-                kind: EngineHapticCommandKind::Stop { owner_id },
-            });
-        }
-
-        let mut play_budget = MAX_ENGINE_HAPTIC_PLAYS_PER_STEP;
-
-        // 2. Deduplicated Prepare hint.
-        if std::mem::take(&mut self.pending_prepare) && play_budget > 0 {
-            out.push(EngineHapticCommand {
-                offset_ms: 0.0,
-                kind: EngineHapticCommandKind::Prepare,
-            });
-            play_budget -= 1;
-        }
-
-        // 3. Coalesced per-owner play commands, sorted by first crossing offset.
+        // Coalesce per-owner play commands, sorted by first crossing offset.
         let pending_order = std::mem::take(&mut self.pending_order);
         let mut pending_plays = std::mem::take(&mut self.pending_plays);
 
@@ -818,14 +891,70 @@ impl HapticQueue {
                         },
                     ));
                 }
+                PendingOwnerPlay::ForwardedPulses {
+                    offset_ms,
+                    total_ms,
+                    last_onset_ms,
+                    pulses,
+                } => {
+                    let dur_sec = (total_ms as f64) / 1000.0;
+                    let last_onset_offset_sec = (last_onset_ms as f64) / 1000.0;
+                    coalesced.push((
+                        offset_ms,
+                        seq,
+                        owner_id,
+                        dur_sec,
+                        last_onset_offset_sec,
+                        false,
+                        EngineHapticCommand {
+                            offset_ms,
+                            kind: EngineHapticCommandKind::Pulses { owner_id, pulses },
+                        },
+                    ));
+                }
             }
         }
 
         coalesced.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let emitted_plays: Vec<_> = coalesced.into_iter().take(play_budget).collect();
 
-        for (_, _, owner_id, dur_sec, last_onset_offset_sec, preempts_prior, cmd) in
-            coalesced.into_iter().take(play_budget)
-        {
+        // Communicate scripted preemption to the host: when a preempting
+        // `Preset` or `Pattern` replaces an owner that is ALREADY unexpired on
+        // the host (without an explicit prior `stopHaptics()`), emit an
+        // explicit `Stop { owner_id }` before the replacement play so hosts
+        // following Phase 1's `Pulses` chaining rule cancel the prior pattern
+        // immediately instead of letting it run past the new owner expiry.
+        for (_, _, owner_id, dur_sec, _, preempts_prior, _) in &emitted_plays {
+            if *preempts_prior && *dur_sec > 0.0 && self.active_owners.contains_key(owner_id) {
+                stops.insert(*owner_id);
+            }
+        }
+
+        let mut out = Vec::with_capacity(
+            stops
+                .len()
+                .saturating_add(usize::from(has_prepare))
+                .saturating_add(emitted_plays.len()),
+        );
+
+        // 1. Uncapped lifecycle & preemption stops always go first.
+        for owner_id in stops {
+            out.push(EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: EngineHapticCommandKind::Stop { owner_id },
+            });
+        }
+
+        // 2. Deduplicated Prepare hint.
+        if has_prepare && MAX_ENGINE_HAPTIC_PLAYS_PER_STEP > 0 {
+            out.push(EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: EngineHapticCommandKind::Prepare,
+            });
+        }
+
+        // 3. Emit plays and update active owner expiry windows.
+        for (_, _, owner_id, dur_sec, last_onset_offset_sec, preempts_prior, cmd) in emitted_plays {
             if dur_sec > 0.0 {
                 // Only chain onto a prior batch's end for motion keyframe sweeps
                 // when that prior batch still has an unstarted future pulse pending
@@ -1296,9 +1425,98 @@ mod tests {
             (q.owner_expires_at(owner).unwrap() - (now + 0.015)).abs() < 1e-6,
             "Preset must anchor at now, not chain onto prior expires_at"
         );
-        let _ = q.take_pending();
+        let preempt_cmds = q.take_pending();
+        assert_eq!(preempt_cmds.len(), 2, "{preempt_cmds:?}");
+        assert_eq!(
+            preempt_cmds[0].kind,
+            EngineHapticCommandKind::Stop { owner_id: owner },
+            "preempting an active owner with a Preset must emit Stop first"
+        );
+        assert!(matches!(
+            preempt_cmds[1].kind,
+            EngineHapticCommandKind::Preset {
+                owner_id,
+                preset: "light",
+                ..
+            } if owner_id == owner
+        ));
         q.advance_clock(0.020);
         assert_eq!(q.active_owner_count(), 0);
+
+        // Replacing an active 500ms scripted Pattern with a 10ms Pattern on the
+        // next frame (without explicit stopHaptics) must emit Stop before the
+        // replacement Pulses batch and update expiry to now + 10ms.
+        let owner2 = q.alloc_owner();
+        q.queue_pulse_pattern(
+            owner2,
+            vec![ScriptHapticPulse {
+                at_ms: 0.0,
+                duration_ms: 500,
+                intensity: 0.9,
+            }],
+        );
+        let first = q.take_pending();
+        assert_eq!(
+            first.len(),
+            1,
+            "brand-new owner must not emit Stop before first Pattern"
+        );
+        assert!(matches!(
+            first[0].kind,
+            EngineHapticCommandKind::Pulses { owner_id, .. } if owner_id == owner2
+        ));
+
+        q.advance_clock(0.016);
+        let t_replace = q.clock_sec();
+        q.queue_pulse_pattern(
+            owner2,
+            vec![ScriptHapticPulse {
+                at_ms: 0.0,
+                duration_ms: 10,
+                intensity: 0.4,
+            }],
+        );
+        let replaced = q.take_pending();
+        assert_eq!(replaced.len(), 2, "{replaced:?}");
+        assert_eq!(
+            replaced[0].kind,
+            EngineHapticCommandKind::Stop { owner_id: owner2 },
+            "replacing an active Pattern must communicate Stop to host before replacement Pulses"
+        );
+        match &replaced[1].kind {
+            EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+                assert_eq!(*owner_id, owner2);
+                assert_eq!(pulses.len(), 1);
+                assert_eq!(pulses[0].duration_ms, 10);
+            }
+            other => panic!("expected replacement Pulses, got {other:?}"),
+        }
+        assert!(
+            (q.owner_expires_at(owner2).unwrap() - (t_replace + 0.010)).abs() < 1e-6,
+            "active_owners must reflect replacement 10ms expiry"
+        );
+
+        // Once the 10ms replacement expires, a subsequent Pattern must NOT emit Stop.
+        q.advance_clock(0.020);
+        assert_eq!(q.active_owner_count(), 0);
+        q.queue_pulse_pattern(
+            owner2,
+            vec![ScriptHapticPulse {
+                at_ms: 0.0,
+                duration_ms: 20,
+                intensity: 0.6,
+            }],
+        );
+        let after_expiry = q.take_pending();
+        assert_eq!(
+            after_expiry.len(),
+            1,
+            "expired owner must not emit stale Stop before new Pattern: {after_expiry:?}"
+        );
+        assert!(matches!(
+            after_expiry[0].kind,
+            EngineHapticCommandKind::Pulses { owner_id, .. } if owner_id == owner2
+        ));
     }
 
     #[test]

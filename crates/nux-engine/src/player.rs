@@ -1583,13 +1583,17 @@ impl EnginePlayer {
             }
         }
 
-        // Prepare each live awake Scene3D controller's effective `scene.dt` for this
-        // step BEFORE dispatching pointer/wheel callbacks so handlers observe the
-        // current step's delta rather than a stale delta from an earlier step.
+        // Prepare each live awake Scene3D controller's effective `scene.dt` and
+        // advance the haptic expiry clock for this step BEFORE dispatching
+        // pointer/wheel callbacks so handlers observe current dt and up-to-date
+        // expiry (preventing stale Stops when an earlier haptic already expired).
         if !self.scene.scene3d.is_empty() {
             self.scene
                 .scene3d
                 .prepare_frame_dt(input.dt, &self.scene.tree);
+        }
+        if !settle_only {
+            self.scene.haptics.advance_clock(input.dt);
         }
 
         // 2. Pointer events.
