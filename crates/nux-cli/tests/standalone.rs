@@ -762,4 +762,16 @@ component Home
     assert_eq!(missing_poster[0]["key"].as_str(), Some("clip"));
     assert_eq!(missing_poster[0]["file"].as_str(), Some("main.pr"));
     assert_eq!(missing_poster[0]["kind"].as_str(), Some("video poster"));
+
+    // Adding a valid local `.mp4.poster.jpg` resolves the poster so `--strict-media` passes.
+    let mut jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+    jpeg_bytes.extend(180u16.to_be_bytes());
+    jpeg_bytes.extend(320u16.to_be_bytes());
+    jpeg_bytes.extend([0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9]);
+    let poster_full = video_dir.path.join(format!("{media_asset_rel}.poster.jpg"));
+    fs::write(&poster_full, &jpeg_bytes).unwrap();
+    let (code, out_poster_ok) = call(&["check", video_s, "--strict-media", "--json"]);
+    assert_eq!(code, CLEAN, "--strict-media must pass once video poster is resolved:\n{out_poster_ok}");
+    let parsed_ok: serde_json::Value = serde_json::from_str(&out_poster_ok).unwrap();
+    assert_eq!(parsed_ok["missing_media"].as_array().map(Vec::len), Some(0), "{out_poster_ok}");
 }

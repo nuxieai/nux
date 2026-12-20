@@ -790,7 +790,7 @@ pub fn edit_project_config_targets(
         let wanted_set: BTreeSet<&str> = wanted.iter().map(String::as_str).collect();
         actual_set == wanted_set
     };
-    if cfg.targets.as_ref() == Some(&wanted) {
+    if same_target_set(cfg.targets.as_deref()) {
         return Ok(None);
     }
     if cfg.targets.as_deref() != read {
@@ -994,25 +994,44 @@ fn rewrite_array_literal_preserving_comments(
             }
             continue;
         }
-        let item_raw = trimmed_code.trim_end_matches(',').trim();
-        let Ok(parsed_item) = parse_toml_string(item_raw, line_idx.saturating_add(1)) else {
-            // Multiple items on one line or non-standard layout: fall back to clean replacement.
-            return Ok(rendered.to_owned());
-        };
+        let line_items = split_line_string_items(trimmed_code, line_idx.saturating_add(1))
+            .map_err(TargetsEditError::Unwritable)?;
         if item_indent.is_none() {
             let ws_len = raw_line.len().saturating_sub(raw_line.trim_start().len());
             item_indent = Some(raw_line.get(..ws_len).unwrap_or("  ").to_owned());
         }
-        if wanted_set.contains(parsed_item.as_str()) {
-            retained.insert(parsed_item);
-            // Ensure retained item lines end with a comma before any trailing comment so
-            // newly appended entries below remain valid TOML.
-            if trimmed_code.ends_with(',') {
-                out_lines.push((*raw_line).to_owned());
-            } else {
-                let code_trimmed_end = code.trim_end();
-                let comment_tail = raw_line.get(code_trimmed_end.len()..).unwrap_or("");
-                out_lines.push(format!("{code_trimmed_end},{comment_tail}"));
+        let code_trimmed_end = code.trim_end();
+        let comment_tail = raw_line.get(code_trimmed_end.len()..).unwrap_or("");
+        if line_items.len() == 1 {
+            if let Some(parsed_item) = line_items.first() {
+                if wanted_set.contains(parsed_item.as_str()) {
+                    retained.insert(parsed_item.clone());
+                    if trimmed_code.ends_with(',') {
+                        out_lines.push((*raw_line).to_owned());
+                    } else {
+                        out_lines.push(format!("{code_trimmed_end},{comment_tail}"));
+                    }
+                } else if !comment_tail.trim().is_empty() {
+                    let ws_len = raw_line.len().saturating_sub(raw_line.trim_start().len());
+                    let lead_ws = raw_line.get(..ws_len).unwrap_or("");
+                    out_lines.push(format!("{lead_ws}{}", comment_tail.trim_start()));
+                }
+            }
+        } else {
+            let ws_len = raw_line.len().saturating_sub(raw_line.trim_start().len());
+            let lead_ws = raw_line.get(..ws_len).unwrap_or("");
+            let kept: Vec<String> = line_items
+                .into_iter()
+                .filter(|item| wanted_set.contains(item.as_str()))
+                .inspect(|item| {
+                    retained.insert(item.clone());
+                })
+                .map(|item| format!("\"{item}\""))
+                .collect();
+            if !kept.is_empty() {
+                out_lines.push(format!("{lead_ws}{},{comment_tail}", kept.join(", ")));
+            } else if !comment_tail.trim().is_empty() {
+                out_lines.push(format!("{lead_ws}{}", comment_tail.trim_start()));
             }
         }
     }
@@ -1051,6 +1070,50 @@ fn rewrite_array_literal_preserving_comments(
     }
     out.push_str(&closing_indent);
     out.push(']');
+    Ok(out)
+}
+
+/// Parses one or more comma-separated TOML string literals on a single line of
+/// a multiline array (allowing an optional trailing comma).
+fn split_line_string_items(trimmed_code: &str, line_no: usize) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in trimmed_code.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ',' => {
+                    let part = trimmed_code.get(start..idx).unwrap_or("").trim();
+                    if part.is_empty() {
+                        return Err(format!("`nux.toml` line {line_no}: empty item in array"));
+                    }
+                    out.push(parse_toml_string(part, line_no)?);
+                    start = idx.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    let tail = trimmed_code.get(start..).unwrap_or("").trim();
+    if !tail.is_empty() {
+        out.push(parse_toml_string(tail, line_no)?);
+    }
     Ok(out)
 }
 
@@ -1895,6 +1958,31 @@ targets = [
         assert_eq!(parsed.targets.as_ref().map(Vec::len), Some(2));
         assert!(parsed.targets.as_ref().unwrap().contains(&ios.to_owned()));
         assert!(parsed.targets.as_ref().unwrap().contains(&web.to_owned()));
+
+        // Retrying the exact same edit on a commented non-canonical order array is idempotent.
+        assert_eq!(
+            edit_project_config_targets(Some(&inline_edited), Some(&pairs(&[web])), &pairs(&[ios, web])),
+            Ok(None)
+        );
+
+        // Multiple targets on one line inside a commented multiline array preserve comments.
+        let multi_per_line = "[experience]\ntargets = [\n  # header note\n  \"ios:apple_app_store\", \"web:web\", # pair note\n]\n";
+        let multi_edited = edit_project_config_targets(
+            Some(multi_per_line),
+            Some(&pairs(&[ios, web])),
+            &pairs(&[ios, android]),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(multi_edited.contains("# header note"), "{multi_edited}");
+        assert!(multi_edited.contains("# pair note"), "{multi_edited}");
+        assert!(multi_edited.contains("\"ios:apple_app_store\","), "{multi_edited}");
+        assert!(multi_edited.contains("\"android:google_play\","), "{multi_edited}");
+        assert!(!multi_edited.contains("\"web:web\""), "{multi_edited}");
+        assert_eq!(
+            parse_project_config(&multi_edited).unwrap().targets,
+            Some(pairs(&[ios, android]))
+        );
     }
 
     #[test]

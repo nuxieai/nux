@@ -930,6 +930,12 @@ pub(crate) fn compiled_with_libraries_and_runner(
                         let Some(video_hash) = media_video_poster_hash(drawn) else {
                             continue;
                         };
+                        if owned_media
+                            .iter()
+                            .any(|media| media.poster.as_ref().is_some_and(|poster| poster.path == drawn))
+                        {
+                            continue;
+                        }
                         let chosen_digest = format!("sha256:{video_hash}");
                         let (key, file, line) = match built
                             .media_steps
