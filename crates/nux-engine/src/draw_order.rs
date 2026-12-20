@@ -14,7 +14,7 @@ use nux_kernels::css_layout::paint::{
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath};
 use nux_render_api::{
     BlendMode, DeferredCanvasHostHandle, Factory, FillRule, ImageSampler, Mat2D as RenderMat2D,
-    RenderCanvasHandle, RenderPaint, RenderPaintStyle, RenderPath, Renderer,
+    RenderCanvasHandle, RenderPaint, RenderPaintStyle, Renderer,
 };
 
 use crate::filter::FilterTable;
@@ -1226,11 +1226,7 @@ pub struct DrawOrder {
     pressed_overlay_paint: Option<Box<dyn RenderPaint>>,
     flight_shadow_paint: Option<Box<dyn RenderPaint>>,
     border_paint: Option<Box<dyn RenderPaint>>,
-    clip_box_rp: Option<Box<dyn RenderPath>>,
-    glyph_clip_rp: Option<Box<dyn RenderPath>>,
-    text_input_rp: Option<Box<dyn RenderPath>>,
     shadow_spread_raw: RawPath,
-    shadow_spread_rp: Option<Box<dyn RenderPath>>,
     interleaved_effect_stack: Vec<ActiveOffscreenCapture>,
     interleaved_clip_stack: Vec<ActiveClip>,
     interleaved_backdrop_splits: usize,
@@ -1365,11 +1361,7 @@ impl DrawOrder {
             pressed_overlay_paint: None,
             flight_shadow_paint: None,
             border_paint: None,
-            clip_box_rp: None,
-            glyph_clip_rp: None,
-            text_input_rp: None,
             shadow_spread_raw: RawPath::default(),
-            shadow_spread_rp: None,
             interleaved_effect_stack: Vec::new(),
             interleaved_clip_stack: Vec::new(),
             interleaved_backdrop_splits: 0,
@@ -3680,7 +3672,7 @@ impl DrawOrder {
     }
 
     fn apply_clip_box(
-        &mut self,
+        &self,
         node: NodeIdx,
         box_id: BoxId,
         transforms: &TransformTable,
@@ -3702,10 +3694,7 @@ impl DrawOrder {
         let inner = inner_radii(radii, border);
         let mut raw = RawPath::default();
         if add_overflow_clip(&mut raw, pad_box, inner, axes) {
-            let clip_rp = self
-                .clip_box_rp
-                .get_or_insert_with(|| factory.make_empty_render_path());
-            clip_rp.rewind();
+            let mut clip_rp = factory.make_empty_render_path();
             clip_rp.fill_rule(FillRule::NonZero);
             clip_rp.add_raw_path(raw.as_render_path_ref());
             renderer.transform(RenderMat2D(*world.values()));
@@ -5246,10 +5235,7 @@ impl DrawOrder {
                                 spread,
                                 &mut self.shadow_spread_raw,
                             );
-                            let srp = self
-                                .shadow_spread_rp
-                                .get_or_insert_with(|| factory.make_empty_render_path());
-                            srp.rewind();
+                            let mut srp = factory.make_empty_render_path();
                             srp.fill_rule(FillRule::NonZero);
                             srp.add_raw_path(self.shadow_spread_raw.as_render_path_ref());
                             renderer.save();
@@ -5274,10 +5260,7 @@ impl DrawOrder {
                             spread,
                             &mut self.shadow_spread_raw,
                         );
-                        let srp = self
-                            .shadow_spread_rp
-                            .get_or_insert_with(|| factory.make_empty_render_path());
-                        srp.rewind();
+                        let mut srp = factory.make_empty_render_path();
                         srp.fill_rule(FillRule::NonZero);
                         srp.add_raw_path(self.shadow_spread_raw.as_render_path_ref());
                         renderer.save();
@@ -5571,10 +5554,7 @@ impl DrawOrder {
                                 {
                                     continue;
                                 }
-                                let clip_rp = self
-                                    .glyph_clip_rp
-                                    .get_or_insert_with(|| factory.make_empty_render_path());
-                                clip_rp.rewind();
+                                let mut clip_rp = factory.make_empty_render_path();
                                 clip_rp.fill_rule(FillRule::NonZero);
                                 clip_rp.add_raw_path(item.raw_path.as_render_path_ref());
                                 let count_this = !counted_draw;
@@ -5642,10 +5622,7 @@ impl DrawOrder {
                                             shapes.ensure_paint_opacity(paint_id, opacity, factory);
                                         }
                                     }
-                                    let deco_rp = self
-                                        .glyph_clip_rp
-                                        .get_or_insert_with(|| factory.make_empty_render_path());
-                                    deco_rp.rewind();
+                                    let mut deco_rp = factory.make_empty_render_path();
                                     deco_rp.fill_rule(FillRule::NonZero);
                                     deco_rp.add_raw_path(deco.raw_path.as_render_path_ref());
                                     for &paint_id in paints {
@@ -5802,10 +5779,7 @@ impl DrawOrder {
                             raw.line_to(x1, shaped.height);
                             raw.line_to(x0, shaped.height);
                             raw.close();
-                            let path = self
-                                .text_input_rp
-                                .get_or_insert_with(|| factory.make_empty_render_path());
-                            path.rewind();
+                            let mut path = factory.make_empty_render_path();
                             path.fill_rule(FillRule::NonZero);
                             path.add_raw_path(raw.as_render_path_ref());
                             renderer.save();
@@ -5827,10 +5801,7 @@ impl DrawOrder {
                         shapes.ensure_paint_opacity(pid, opacity, factory);
                         if let Some(rp) = shapes.paint(pid).and_then(|p| p.render_paint.as_deref())
                         {
-                            let path = self
-                                .text_input_rp
-                                .get_or_insert_with(|| factory.make_empty_render_path());
-                            path.rewind();
+                            let mut path = factory.make_empty_render_path();
                             path.fill_rule(FillRule::NonZero);
                             path.add_raw_path(raw.as_render_path_ref());
                             renderer.save();
@@ -5880,10 +5851,7 @@ impl DrawOrder {
                             if let Some(rp) =
                                 shapes.paint(pid).and_then(|p| p.render_paint.as_deref())
                             {
-                                let path = self
-                                    .text_input_rp
-                                    .get_or_insert_with(|| factory.make_empty_render_path());
-                                path.rewind();
+                                let mut path = factory.make_empty_render_path();
                                 path.fill_rule(FillRule::NonZero);
                                 path.add_raw_path(raw.as_render_path_ref());
                                 renderer.save();
@@ -5915,10 +5883,7 @@ impl DrawOrder {
                             raw.line_to(cx + 1.0, shaped.height);
                             raw.line_to(cx, shaped.height);
                             raw.close();
-                            let path = self
-                                .text_input_rp
-                                .get_or_insert_with(|| factory.make_empty_render_path());
-                            path.rewind();
+                            let mut path = factory.make_empty_render_path();
                             path.fill_rule(FillRule::NonZero);
                             path.add_raw_path(raw.as_render_path_ref());
                             renderer.save();

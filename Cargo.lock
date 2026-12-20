@@ -1070,6 +1070,7 @@ dependencies = [
  "nux-luau-compiler",
  "nux-luau-vm",
  "nux-model3d",
+ "nux-ore-metal",
  "nux-render-api",
  "nux-schema",
  "taffy",
