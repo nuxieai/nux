@@ -11,7 +11,12 @@ use std::rc::Rc;
 use crate::gpu_canvas::GpuCanvasContextBindings;
 use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{AnyUserData, Error, Lua, Result, Table, reborrow_loan, with_lent_lua_result};
-use nux_runtime::{ScriptValue, ScriptViewModel, ScriptedContextSource};
+use nux_runtime::{
+    MAX_SCRIPT_HAPTIC_AT_MS, MAX_SCRIPT_HAPTIC_DURATION_MS, MAX_SCRIPT_HAPTIC_PULSES_PER_CALL,
+    MIN_SCRIPT_HAPTIC_DURATION_MS, ScriptHapticPulse, ScriptHapticRequest, ScriptValue,
+    ScriptViewModel, ScriptedContextSource, canonical_script_haptic_preset,
+    push_coalesced_script_haptic,
+};
 
 use super::userdata_tags::{
     self, HostFn, borrow_tagged, check_tagged_userdata, from_vm_arg, get_optional_string_arg,
@@ -47,6 +52,8 @@ fn ensure_context_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
             ("emit", context_emit),
             ("setCursor", context_set_cursor),
             ("size", context_size),
+            ("haptic", context_haptic),
+            ("stopHaptics", context_stop_haptics),
         ],
         &[("__namecall", context_namecall)],
     )?;
@@ -113,6 +120,7 @@ pub(super) struct ScriptedContext {
     mark_needs_update_requested: Rc<Cell<bool>>,
     emitted_events: Rc<RefCell<Vec<(String, ScriptValue)>>>,
     pending_cursor: Rc<RefCell<Option<Option<String>>>>,
+    pending_haptics: Rc<RefCell<Vec<ScriptHapticRequest>>>,
     logical_size: Rc<Cell<(f32, f32)>>,
     gpu_canvas: Option<GpuCanvasContextBindings>,
     listener_owner: ScriptedPropertyListenerOwner,
@@ -153,6 +161,7 @@ impl ScriptedContext {
             mark_needs_update_requested: Rc::new(Cell::new(false)),
             emitted_events: Rc::new(RefCell::new(Vec::new())),
             pending_cursor: Rc::new(RefCell::new(None)),
+            pending_haptics: Rc::new(RefCell::new(Vec::new())),
             logical_size: Rc::new(Cell::new((0.0, 0.0))),
             gpu_canvas,
             listener_owner: ScriptedPropertyListenerOwner,
@@ -197,6 +206,10 @@ impl ScriptedContext {
 
     pub(super) fn pending_cursor(&self) -> Rc<RefCell<Option<Option<String>>>> {
         Rc::clone(&self.pending_cursor)
+    }
+
+    pub(super) fn pending_haptics(&self) -> Rc<RefCell<Vec<ScriptHapticRequest>>> {
+        Rc::clone(&self.pending_haptics)
     }
 
     pub(super) fn logical_size(&self) -> Rc<Cell<(f32, f32)>> {
@@ -253,6 +266,8 @@ fn context_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErr
         b"emit" => context_emit(ctx),
         b"setCursor" => context_set_cursor(ctx),
         b"size" => context_size(ctx),
+        b"haptic" => context_haptic(ctx),
+        b"stopHaptics" => context_stop_haptics(ctx),
         _ => Err(HostError::new(format!(
             "attempt to call missing method '{}' of Context",
             String::from_utf8_lossy(&method)
@@ -586,6 +601,206 @@ fn context_size(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> 
     ctx.push(f64::from(w))?;
     ctx.push(f64::from(h))?;
     Ok(2)
+}
+
+fn parse_context_pulse_fields(
+    at_val: vm::Value,
+    dur_val: vm::Value,
+    int_val: vm::Value,
+) -> std::result::Result<Option<ScriptHapticPulse>, HostError> {
+    let at_f64 = match at_val {
+        vm::Value::Nil => 0.0,
+        vm::Value::Number(n) => n,
+        vm::Value::Integer(i) => i as f64,
+        _ => {
+            return Err(Error::runtime("Context:haptic() pulse 'at' must be a number").into_host());
+        }
+    };
+    let dur_f64 = match dur_val {
+        vm::Value::Number(n) => n,
+        vm::Value::Integer(i) => i as f64,
+        _ => {
+            return Err(
+                Error::runtime("Context:haptic() pulse 'duration' must be a number").into_host(),
+            );
+        }
+    };
+    let int_f64 = match int_val {
+        vm::Value::Nil => 0.5,
+        vm::Value::Number(n) => n,
+        vm::Value::Integer(i) => i as f64,
+        _ => {
+            return Err(
+                Error::runtime("Context:haptic() pulse 'intensity' must be a number").into_host(),
+            );
+        }
+    };
+    if !at_f64.is_finite()
+        || !dur_f64.is_finite()
+        || dur_f64 <= 0.0
+        || !int_f64.is_finite()
+        || int_f64 <= 0.0
+    {
+        return Ok(None);
+    }
+    let at_ms = at_f64.clamp(0.0, f64::from(MAX_SCRIPT_HAPTIC_AT_MS)) as f32;
+    let duration_ms = dur_f64
+        .clamp(
+            f64::from(MIN_SCRIPT_HAPTIC_DURATION_MS),
+            f64::from(MAX_SCRIPT_HAPTIC_DURATION_MS),
+        )
+        .round() as u32;
+    let intensity = (int_f64 as f32).clamp(0.0, 1.0);
+    if !intensity.is_finite() || intensity <= 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(ScriptHapticPulse {
+        at_ms,
+        duration_ms,
+        intensity,
+    }))
+}
+
+fn context_haptic(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    // Validate liveness and release the `ScriptedContext` borrow BEFORE reading
+    // Lua table arguments so any `__index` metamethod re-entering `context` cannot
+    // trip a RefCell borrow violation.
+    let pending = {
+        let this = borrow_tagged(&cell, "Context")?;
+        this.require_live("haptic").map_err(Error::into_host)?;
+        Rc::clone(&this.pending_haptics)
+    };
+    if ctx.top() < 2 {
+        return Err(
+            Error::runtime("Context:haptic() expected preset string or pulse table").into_host(),
+        );
+    }
+    let arg1 = ctx.value(2)?;
+    let arg2 = if ctx.top() >= 3 {
+        Some(ctx.value(3)?)
+    } else {
+        None
+    };
+
+    let req = match arg1 {
+        vm::Value::String(preset_str) => {
+            let preset_name = preset_str
+                .to_str(ctx)
+                .map_err(|e| userdata_tags::raise_vm_error(ctx, e))?;
+            let intensity_f64 = match arg2 {
+                None | Some(vm::Value::Nil) => 1.0,
+                Some(vm::Value::Number(n)) => n,
+                Some(vm::Value::Integer(i)) => i as f64,
+                Some(_) => {
+                    return Err(
+                        Error::runtime("Context:haptic() intensity must be a number").into_host(),
+                    );
+                }
+            };
+            match canonical_script_haptic_preset(&preset_name) {
+                Some(preset) if intensity_f64.is_finite() && intensity_f64 > 0.0 => {
+                    let intensity = (intensity_f64 as f32).clamp(0.0, 1.0);
+                    if intensity.is_finite() && intensity > 0.0 {
+                        Some(ScriptHapticRequest::Preset { preset, intensity })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        vm::Value::Table(table) => {
+            let (vm, mut loan) = ctx.vm_and_loan();
+            let first_elem: vm::Value =
+                table_get_lent(&table, vm, reborrow_loan(&mut loan), 1i64)?;
+            if !first_elem.is_nil() {
+                if table
+                    .raw_len(vm)
+                    .map_err(|e| userdata_tags::raise_vm_error(vm, e))?
+                    > MAX_SCRIPT_HAPTIC_PULSES_PER_CALL
+                {
+                    return Err(Error::runtime(format!(
+                        "Context:haptic() accepts at most {MAX_SCRIPT_HAPTIC_PULSES_PER_CALL} pulses per call"
+                    ))
+                    .into_host());
+                }
+                let mut pulses = Vec::new();
+                let mut idx: i64 = 1;
+                let mut cur = first_elem;
+                while !cur.is_nil() {
+                    if (idx as usize) > MAX_SCRIPT_HAPTIC_PULSES_PER_CALL {
+                        return Err(Error::runtime(format!(
+                            "Context:haptic() accepts at most {MAX_SCRIPT_HAPTIC_PULSES_PER_CALL} pulses per call"
+                        ))
+                        .into_host());
+                    }
+                    let vm::Value::Table(pulse_tbl) = cur else {
+                        return Err(Error::runtime(format!(
+                            "Context:haptic() pulse entry at index {idx} must be a table"
+                        ))
+                        .into_host());
+                    };
+                    let at_val: vm::Value =
+                        table_get_lent(&pulse_tbl, vm, reborrow_loan(&mut loan), "at")?;
+                    let dur_val: vm::Value =
+                        table_get_lent(&pulse_tbl, vm, reborrow_loan(&mut loan), "duration")?;
+                    let int_val: vm::Value =
+                        table_get_lent(&pulse_tbl, vm, reborrow_loan(&mut loan), "intensity")?;
+                    if let Some(pulse) = parse_context_pulse_fields(at_val, dur_val, int_val)? {
+                        pulses.push(pulse);
+                    }
+                    idx = idx.saturating_add(1);
+                    cur = table_get_lent(&table, vm, reborrow_loan(&mut loan), idx)?;
+                }
+                if pulses.is_empty() {
+                    None
+                } else {
+                    Some(ScriptHapticRequest::Pulses(pulses))
+                }
+            } else {
+                let at_val: vm::Value = table_get_lent(&table, vm, reborrow_loan(&mut loan), "at")?;
+                let dur_val: vm::Value =
+                    table_get_lent(&table, vm, reborrow_loan(&mut loan), "duration")?;
+                let int_val: vm::Value =
+                    table_get_lent(&table, vm, reborrow_loan(&mut loan), "intensity")?;
+                if at_val.is_nil() && dur_val.is_nil() && int_val.is_nil() {
+                    None
+                } else {
+                    parse_context_pulse_fields(at_val, dur_val, int_val)?
+                        .map(|pulse| ScriptHapticRequest::Pulses(vec![pulse]))
+                }
+            }
+        }
+        _ => {
+            return Err(Error::runtime(
+                "Context:haptic() expected preset string or pulse table",
+            )
+            .into_host());
+        }
+    };
+
+    // Re-check liveness after Lua table reads (which may invoke `__index` metamethods).
+    borrow_tagged(&cell, "Context")?
+        .require_live("haptic")
+        .map_err(Error::into_host)?;
+    if let Some(req) = req {
+        let mut queue = crate::SafeRefCell::safe_borrow_mut(&*pending).map_err(Error::into_host)?;
+        push_coalesced_script_haptic(&mut queue, req);
+    }
+    Ok(0)
+}
+
+fn context_stop_haptics(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    let cell = check_context(ctx)?;
+    let pending = {
+        let this = borrow_tagged(&cell, "Context")?;
+        this.require_live("stopHaptics").map_err(Error::into_host)?;
+        Rc::clone(&this.pending_haptics)
+    };
+    let mut queue = crate::SafeRefCell::safe_borrow_mut(&*pending).map_err(Error::into_host)?;
+    push_coalesced_script_haptic(&mut queue, ScriptHapticRequest::Stop);
+    Ok(0)
 }
 
 pub(super) fn create_scripted_view_model(_lua: &Lua, _model: ScriptViewModel) -> Result<Table> {

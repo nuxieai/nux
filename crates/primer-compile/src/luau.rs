@@ -68,6 +68,7 @@ pub(crate) struct ScriptAnalysis {
     event_index: HashMap<String, usize>,
     pub(crate) shaders: Vec<ShaderCall>,
     pub(crate) emits: Vec<EmitCall>,
+    pub(crate) has_haptics: bool,
     pub(crate) unique_shaders: Arc<[String]>,
     pub(crate) problems: Vec<ScriptProblem>,
     pub(crate) inputs_known: bool,
@@ -160,6 +161,7 @@ pub(crate) struct Scene3dAnalysis {
     pub(crate) images: Vec<AssetCall>,
     pub(crate) audio: Vec<AssetCall>,
     pub(crate) emits: Vec<EmitCall>,
+    pub(crate) has_haptics: bool,
     pub(crate) material_sets: Vec<MaterialSetCall>,
     pub(crate) unique_models: Arc<[String]>,
     pub(crate) unique_materials: Arc<[String]>,
@@ -2829,6 +2831,7 @@ fn scan_scene3d_calls(
         out.images.clear();
         out.audio.clear();
         out.emits.clear();
+        out.has_haptics = false;
         out.material_sets.clear();
         out.problems.truncate(problems_before);
         let _ = run_scene3d_scan_pass(
@@ -3297,6 +3300,24 @@ fn run_scene3d_scan_pass(
                 }
             } else if meter.out() {
                 return false;
+            }
+        }
+
+        if (is_punct(tokens.get(i), ':') || is_punct(tokens.get(i), '.'))
+            && is_ident(tokens.get(i.saturating_add(1)), "haptic")
+            && is_known_scene_receiver(tokens, i, &scopes)
+        {
+            let call_idx = i.saturating_add(2);
+            let is_call = match tokens.get(call_idx).map(|t| &t.kind) {
+                Some(TokKind::Punct('(')) => !is_method_declaration(tokens, i, meter),
+                Some(TokKind::Punct('{') | TokKind::String(_) | TokKind::Interpolated) => true,
+                _ => false,
+            };
+            if meter.out() {
+                return false;
+            }
+            if is_call && let Some(out) = out.as_mut() {
+                out.has_haptics = true;
             }
         }
 
@@ -3892,6 +3913,7 @@ fn scan_canvas_emits(
         // Re-scan once so callbacks declared before `init` see outer locals
         // assigned `ctx = context` inside `init`.
         out.emits.clear();
+        out.has_haptics = false;
         out.problems.truncate(problems_before);
         let _ = run_canvas_emit_scan_pass(
             source,
@@ -4265,6 +4287,24 @@ fn run_canvas_emit_scan_pass(
                 } else if owner_idx.saturating_add(1) == scopes_len {
                     owner.ctx_vars.insert(var_name.clone(), CanvasCtxBinding::Other);
                 }
+            }
+        }
+
+        if (is_punct(tokens.get(i), ':') || is_punct(tokens.get(i), '.'))
+            && is_ident(tokens.get(i.saturating_add(1)), "haptic")
+            && is_known_canvas_ctx_receiver(tokens, i, &scopes, meter)
+        {
+            let call_idx = i.saturating_add(2);
+            let is_call = match tokens.get(call_idx).map(|t| &t.kind) {
+                Some(TokKind::Punct('(')) => !is_method_declaration(tokens, i, meter),
+                Some(TokKind::Punct('{') | TokKind::String(_) | TokKind::Interpolated) => true,
+                _ => false,
+            };
+            if meter.out() {
+                return false;
+            }
+            if is_call && let Some(out) = out.as_mut() {
+                out.has_haptics = true;
             }
         }
 
@@ -5703,6 +5743,112 @@ end
             !edge_info.problems.iter().any(|(_, m)| m.contains(":emit(...)")),
             "helper Pool table/method init and shadowed multi-local `context` must not produce ComputedEmit: {:?}",
             edge_info.problems
+        );
+    }
+
+    #[test]
+    fn luau_analysis_tracks_haptic_calls_on_tracked_context_and_scene_receivers() {
+        // Canvas: `:haptic(`, `.haptic(`, `:haptic "..."`, `:haptic { ... }`, promoted local alias.
+        let canvas_colon = analyze(
+            r#"
+type Inputs = {}
+return function(): Node<Inputs>
+    local ctx = nil
+    return {
+        pointerDown = function(self, _ev)
+            if ctx ~= nil then
+                ctx:haptic("selection")
+            end
+        end,
+        init = function(self, context)
+            ctx = context
+            return true
+        end,
+        draw = function(self, _renderer) end,
+    }
+end
+"#,
+        );
+        assert!(canvas_colon.has_haptics, "promoted ctx:haptic must set has_haptics");
+
+        let canvas_dot = analyze(
+            r#"
+type Inputs = {}
+return function(context): Node<Inputs>
+    context.haptic(context, { duration = 20 })
+    return { draw = function(self, _renderer) end }
+end
+"#,
+        );
+        assert!(canvas_dot.has_haptics, "context.haptic(...) must set has_haptics");
+
+        let canvas_unrelated = analyze(
+            r#"
+type Inputs = {}
+local other = { haptic = function(self, _x) end }
+function other:haptic(_x) end
+return function(context): Node<Inputs>
+    local _ref = context.haptic
+    other:haptic("light")
+    other.haptic("light")
+    context:stopHaptics()
+    return { draw = function(self, _renderer) end }
+end
+"#,
+        );
+        assert!(
+            !canvas_unrelated.has_haptics,
+            "unrelated receiver, method declaration, plain field read, or stopHaptics alone must not set has_haptics"
+        );
+
+        // Scene3D: `scene:haptic(`, `scene.haptic(`, `self.scene:haptic(`, helper propagation, negative control.
+        let s3d_colon = analyze_scene3d(
+            r#"
+type Inputs = {}
+return function(scene: Scene3D<Inputs>)
+    return {
+        init = function(self)
+            scene:haptic("heavy", 0.8)
+        end,
+    }
+end
+"#,
+        );
+        assert!(s3d_colon.has_haptics, "scene:haptic(...) must set has_haptics");
+
+        let s3d_self_dot = analyze_scene3d(
+            r#"
+type Inputs = {}
+return function(scene: Scene3D<Inputs>)
+    return {
+        update = function(self)
+            self.scene.haptic({ duration = 30 })
+        end,
+    }
+end
+"#,
+        );
+        assert!(s3d_self_dot.has_haptics, "self.scene.haptic(...) must set has_haptics");
+
+        let s3d_unrelated = analyze_scene3d(
+            r#"
+type Inputs = {}
+local fake = {}
+function fake:haptic(_p) end
+return function(scene: Scene3D<Inputs>)
+    local _f = scene.haptic
+    return {
+        init = function(self)
+            fake:haptic("light")
+            scene:stopHaptics()
+        end,
+    }
+end
+"#,
+        );
+        assert!(
+            !s3d_unrelated.has_haptics,
+            "unrelated fake:haptic or scene:stopHaptics alone must not set has_haptics"
         );
     }
 }

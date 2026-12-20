@@ -26,6 +26,7 @@ use nux_luau_vm::{Function, HostError, Limits, Table, Value, Vm};
 use nux_render_api::{BlendMode, FillRule, RenderPaintStyle};
 use nux_render_api::{ColorInt, Factory, Mat2D as RenderMat2D, RenderImage, Renderer};
 
+use crate::haptic::{ScriptHapticRequest, push_coalesced_script_haptic};
 use crate::id::{NodeIdx, ObjectRef, ScriptId, VideoId};
 use crate::layout::CursorStyle;
 use crate::nxcb::BorrowedValue;
@@ -245,6 +246,11 @@ pub trait ExternalScriptInstance {
     fn take_cursor_override(&mut self) -> Option<Option<CursorStyle>> {
         None
     }
+    /// Drain any outbound `context:haptic(...)` / `context:stopHaptics()` requests
+    /// queued since the last drain.
+    fn drain_haptic_requests(&mut self) -> Vec<ScriptHapticRequest> {
+        Vec::new()
+    }
     /// Returns `true` when this script defines an `advance(self, dt)` callback.
     fn has_advance_handler(&self) -> bool {
         false
@@ -340,6 +346,7 @@ pub struct ScriptEntry {
     pub alive: bool,
     pub node: NodeIdx,
     pub owner_object_ref: Option<ObjectRef>,
+    pub haptic_owner_id: u64,
     pub protocol: ScriptProtocol,
     pub asset_id: u32,
     pub initialized: bool,
@@ -352,6 +359,8 @@ pub struct ScriptEntry {
     pub last_owes_time: bool,
     pub needs_advance: bool,
     size_cell: Rc<Cell<(f32, f32)>>,
+    #[cfg(feature = "scripting-luau")]
+    builtin_haptics: Rc<RefCell<Vec<ScriptHapticRequest>>>,
     pub inputs: HashMap<String, ScriptInputValue>,
     video_inputs: HashMap<String, Rc<RefCell<ScriptVideoBridge>>>,
     #[cfg(feature = "scripting-luau")]
@@ -366,6 +375,7 @@ impl ScriptEntry {
             alive: true,
             node,
             owner_object_ref,
+            haptic_owner_id: 0,
             protocol,
             asset_id: u32::MAX,
             initialized: false,
@@ -378,6 +388,8 @@ impl ScriptEntry {
             last_owes_time: false,
             needs_advance: false,
             size_cell: Rc::new(Cell::new((0.0, 0.0))),
+            #[cfg(feature = "scripting-luau")]
+            builtin_haptics: Rc::new(RefCell::new(Vec::new())),
             inputs: HashMap::new(),
             video_inputs: HashMap::new(),
             #[cfg(feature = "scripting-luau")]
@@ -508,6 +520,9 @@ pub struct ScriptTable {
     pending_events: Vec<ScriptEventReport>,
     pending_event_bytes: usize,
     pending_cursor_override: Option<(NodeIdx, Option<CursorStyle>)>,
+    pending_haptic_order: Vec<ScriptId>,
+    pending_haptics: HashMap<ScriptId, Vec<ScriptHapticRequest>>,
+    stopped_haptic_owners: Vec<u64>,
     pixel_ratio: f32,
     pixel_ratio_cell: Rc<Cell<f32>>,
     pointer_modifiers: u8,
@@ -563,6 +578,9 @@ impl ScriptTable {
             pending_events: Vec::new(),
             pending_event_bytes: 0,
             pending_cursor_override: None,
+            pending_haptic_order: Vec::new(),
+            pending_haptics: HashMap::new(),
+            stopped_haptic_owners: Vec::new(),
             pixel_ratio: 1.0,
             pixel_ratio_cell: Rc::new(Cell::new(1.0)),
             pointer_modifiers: 0,
@@ -1076,6 +1094,11 @@ impl ScriptTable {
         }
         if changed {
             for &sid in &targets {
+                self.stop_entry_haptics(sid);
+                #[cfg(feature = "scripting-luau")]
+                if let Some(s) = self.scripts.get_mut(sid.as_usize()) {
+                    s.builtin_haptics = Rc::new(RefCell::new(Vec::new()));
+                }
                 self.captured_pointers
                     .retain(|_, (cap_id, ..)| *cap_id != sid);
                 self.last_pointer_positions
@@ -1113,14 +1136,19 @@ impl ScriptTable {
     }
 
     pub fn retire_script(&mut self, id: ScriptId) {
+        if self.scripts.get(id.as_usize()).is_some_and(|s| s.alive) {
+            self.stop_entry_haptics(id);
+        }
         if let Some(s) = self.scripts.get_mut(id.as_usize())
             && s.alive
         {
             let retired_node = s.node;
             s.alive = false;
+            s.haptic_owner_id = 0;
             #[cfg(feature = "scripting-luau")]
             {
                 s.methods = None;
+                s.builtin_haptics = Rc::new(RefCell::new(Vec::new()));
             }
             s.external = None;
             s.inputs.clear();
@@ -1221,6 +1249,82 @@ impl ScriptTable {
     /// Take and clear any pending desktop cursor override set via `context:setCursor`.
     pub fn take_cursor_override(&mut self) -> Option<(NodeIdx, Option<CursorStyle>)> {
         self.pending_cursor_override.take()
+    }
+
+    /// Assign the engine-local [`crate::haptic::HapticQueue`] owner ID for a script entry.
+    pub fn set_haptic_owner_id(&mut self, id: ScriptId, owner_id: u64) {
+        if let Some(s) = self.scripts.get_mut(id.as_usize()).filter(|s| s.alive) {
+            s.haptic_owner_id = owner_id;
+        }
+    }
+
+    /// Stop haptics for `id`: discard any unpublished pending requests for `id`
+    /// and queue `id`'s `haptic_owner_id` for lifecycle cancellation in `HapticQueue`.
+    fn stop_entry_haptics(&mut self, id: ScriptId) {
+        if self.pending_haptics.remove(&id).is_some() {
+            self.pending_haptic_order.retain(|&sid| sid != id);
+        }
+        if let Some(s) = self.scripts.get_mut(id.as_usize()) {
+            #[cfg(feature = "scripting-luau")]
+            s.builtin_haptics.borrow_mut().clear();
+            if s.haptic_owner_id != 0 {
+                self.stopped_haptic_owners.push(s.haptic_owner_id);
+            }
+        }
+    }
+
+    fn record_haptic_requests(&mut self, sid: ScriptId, reqs: Vec<ScriptHapticRequest>) {
+        if reqs.is_empty() || !self.scripts.get(sid.as_usize()).is_some_and(|s| s.alive) {
+            return;
+        }
+        if !self.pending_haptics.contains_key(&sid) {
+            self.pending_haptic_order.push(sid);
+        }
+        let queue = self.pending_haptics.entry(sid).or_default();
+        for req in reqs {
+            push_coalesced_script_haptic(queue, req);
+        }
+    }
+
+    /// Drain haptic owner IDs stopped by script lifecycle boundaries.
+    pub fn take_stopped_haptic_owners(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.stopped_haptic_owners)
+    }
+
+    /// Drain pending per-script haptic request queues in call order.
+    pub fn take_pending_haptics(&mut self) -> Vec<(NodeIdx, u64, Vec<ScriptHapticRequest>)> {
+        let order = std::mem::take(&mut self.pending_haptic_order);
+        let mut map = std::mem::take(&mut self.pending_haptics);
+        let mut out = Vec::with_capacity(order.len());
+        for sid in order {
+            let Some(reqs) = map.remove(&sid) else {
+                continue;
+            };
+            if let Some(s) = self.scripts.get(sid.as_usize()).filter(|s| s.alive)
+                && !reqs.is_empty()
+            {
+                out.push((s.node, s.haptic_owner_id, reqs));
+            }
+        }
+        out
+    }
+
+    /// Discard unpublished haptic requests without dropping lifecycle `stopped_haptic_owners`.
+    pub fn discard_pending_haptics(&mut self) {
+        self.pending_haptic_order.clear();
+        self.pending_haptics.clear();
+        #[cfg(feature = "scripting-luau")]
+        for s in &self.scripts {
+            s.builtin_haptics.borrow_mut().clear();
+        }
+    }
+
+    /// Iterate `(node, haptic_owner_id)` for every live script entry with an assigned haptic owner.
+    pub fn active_haptic_owners(&self) -> impl Iterator<Item = (NodeIdx, u64)> + '_ {
+        self.scripts
+            .iter()
+            .filter(|s| s.alive && s.haptic_owner_id != 0)
+            .map(|s| (s.node, s.haptic_owner_id))
     }
 
     /// Update the display scale (`pixel_ratio`) for all 2D canvas scripts.
@@ -1448,10 +1552,12 @@ impl ScriptTable {
     fn drain_external_side_effects(&mut self, sid: ScriptId, ext: &mut dyn ExternalScriptInstance) {
         let events = ext.drain_emitted_events();
         let cursor = ext.take_cursor_override();
+        let haptics = ext.drain_haptic_requests();
         self.collect_emitted_events(sid, events);
         if let Some(c) = cursor {
             self.record_cursor_override(sid, c);
         }
+        self.record_haptic_requests(sid, haptics);
     }
 
     #[cfg(feature = "scripting-luau")]
@@ -1464,6 +1570,17 @@ impl ScriptTable {
         if let Some((sid, cursor)) = cursor_opt {
             self.record_cursor_override(sid, cursor);
         }
+    }
+
+    #[cfg(feature = "scripting-luau")]
+    fn drain_builtin_haptics_for(&mut self, sid: ScriptId) {
+        let reqs = self
+            .scripts
+            .get(sid.as_usize())
+            .filter(|s| s.alive)
+            .map(|s| std::mem::take(&mut *s.builtin_haptics.borrow_mut()))
+            .unwrap_or_default();
+        self.record_haptic_requests(sid, reqs);
     }
 
     pub fn alloc_input_slot(&mut self, owner_script: ScriptId, initial: ScriptInputValue) -> u32 {
@@ -1592,11 +1709,13 @@ impl ScriptTable {
         #[cfg(feature = "scripting-luau")]
         {
             s.methods = None;
+            s.builtin_haptics = Rc::new(RefCell::new(Vec::new()));
         }
         s.external = None;
         s.initialized = false;
         s.init_attempted = false;
         s.last_error = None;
+        self.stop_entry_haptics(id);
         self.captured_pointers
             .retain(|_, (cap_id, ..)| *cap_id != id);
         self.last_pointer_positions
@@ -1610,7 +1729,8 @@ impl ScriptTable {
     pub fn instantiate_pending(&mut self) -> usize {
         if !cfg!(feature = "scripting-luau") && self.external_backend.is_none() {
             let mut count = 0usize;
-            for s in &mut self.scripts {
+            let mut stopped = Vec::new();
+            for (i, s) in self.scripts.iter_mut().enumerate() {
                 if s.alive
                     && s.asset_id != u32::MAX
                     && (!s.has_any_instance() || s.pending_reinit)
@@ -1623,8 +1743,12 @@ impl ScriptTable {
                     s.init_attempted = true;
                     s.pending_reinit = false;
                     s.last_error = Some(ScriptError::Unsupported);
+                    stopped.push(ScriptId(i as u32));
                     count = count.saturating_add(1);
                 }
+            }
+            for sid in stopped {
+                self.stop_entry_haptics(sid);
             }
             return count;
         }
@@ -1864,6 +1988,7 @@ impl ScriptTable {
                         ext.call_trigger(name);
                         let events = ext.drain_emitted_events();
                         let cursor = ext.take_cursor_override();
+                        let haptics = ext.drain_haptic_requests();
                         if let Some(s_back) = self.scripts.get_mut(id.as_usize()) {
                             s_back.external = Some(ext);
                         }
@@ -1871,6 +1996,7 @@ impl ScriptTable {
                         if let Some(c) = cursor {
                             self.record_cursor_override(id, c);
                         }
+                        self.record_haptic_requests(id, haptics);
                     }
                 }
                 return;
@@ -2271,12 +2397,14 @@ impl ScriptTable {
                 s.pending_reinit = false;
                 s.last_error = Some(ScriptError::Unsupported);
             }
+            self.stop_entry_haptics(id);
             return Err(ScriptError::Unsupported);
         }
 
         let (
             asset_id,
             protocol,
+            had_prior_instance,
             prev_w,
             prev_h,
             solved_w,
@@ -2292,6 +2420,7 @@ impl ScriptTable {
             (
                 s.asset_id,
                 s.protocol,
+                s.has_any_instance(),
                 s.solved_width,
                 s.solved_height,
                 init_w,
@@ -2344,15 +2473,19 @@ impl ScriptTable {
                     let ok = inst.init()?;
                     let events = inst.drain_emitted_events();
                     let cursor = inst.take_cursor_override();
+                    let haptics = inst.drain_haptic_requests();
                     if ok {
-                        Ok((Some(inst), events, cursor))
+                        Ok((Some(inst), events, cursor, haptics))
                     } else {
-                        Ok((None, events, cursor))
+                        Ok((None, events, cursor, Vec::new()))
                     }
                 });
             self.external_backend = Some(backend);
             return match res {
-                Ok((Some(inst), events, cursor)) => {
+                Ok((Some(inst), events, cursor, haptics)) => {
+                    if had_prior_instance {
+                        self.stop_entry_haptics(id);
+                    }
                     if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                         s.external = Some(inst);
                         #[cfg(feature = "scripting-luau")]
@@ -2374,9 +2507,11 @@ impl ScriptTable {
                     if let Some(c) = cursor {
                         self.record_cursor_override(id, c);
                     }
+                    self.record_haptic_requests(id, haptics);
                     Ok(())
                 }
-                Ok((None, events, cursor)) => {
+                Ok((None, events, cursor, _)) => {
+                    self.stop_entry_haptics(id);
                     if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                         s.external = None;
                         #[cfg(feature = "scripting-luau")]
@@ -2397,6 +2532,7 @@ impl ScriptTable {
                     Ok(())
                 }
                 Err(err) => {
+                    self.stop_entry_haptics(id);
                     if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                         s.external = None;
                         s.initialized = false;
@@ -2416,6 +2552,7 @@ impl ScriptTable {
             let _ = (
                 name,
                 bytecode,
+                had_prior_instance,
                 prev_w,
                 prev_h,
                 solved_w,
@@ -2424,6 +2561,7 @@ impl ScriptTable {
                 inputs_snapshot,
             );
             let err = ScriptError::Unsupported;
+            self.stop_entry_haptics(id);
             if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                 s.external = None;
                 s.initialized = false;
@@ -2448,6 +2586,8 @@ impl ScriptTable {
             let draw_cmds = Rc::clone(&self.draw_cmds);
             let builtin_emits = Rc::clone(&self.builtin_emits);
             let builtin_cursor = Rc::clone(&self.builtin_cursor);
+            let new_builtin_haptics = Rc::new(RefCell::new(Vec::new()));
+            let builtin_haptics_for_ctx = Rc::clone(&new_builtin_haptics);
             let pixel_ratio_cell = Rc::clone(&self.pixel_ratio_cell);
             let map_err = |err: nux_luau_vm::Error| -> ScriptError {
                 if step_counter.get() > step_budget.get() {
@@ -2466,6 +2606,7 @@ impl ScriptTable {
                     id,
                     builtin_emits,
                     builtin_cursor,
+                    builtin_haptics_for_ctx,
                     pixel_ratio_cell,
                     size_cell,
                 )
@@ -2532,8 +2673,12 @@ impl ScriptTable {
 
             match methods_res {
                 Ok(methods) => {
+                    if had_prior_instance {
+                        self.stop_entry_haptics(id);
+                    }
                     if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                         s.methods = Some(methods);
+                        s.builtin_haptics = new_builtin_haptics;
                         s.initialized = true;
                         s.init_attempted = true;
                         s.pending_reinit = false;
@@ -2545,9 +2690,12 @@ impl ScriptTable {
                         s.needs_advance = s.can_advance();
                         s.last_error = None;
                     }
+                    self.drain_builtin_haptics_for(id);
                     Ok(())
                 }
                 Err(err) => {
+                    drop(new_builtin_haptics);
+                    self.stop_entry_haptics(id);
                     if let Some(s) = self.scripts.get_mut(id.as_usize()) {
                         s.init_attempted = true;
                         s.pending_reinit = false;
@@ -2616,7 +2764,18 @@ impl ScriptTable {
             if let Some(mut ext) = ext_opt {
                 let res = ext.advance(dt);
                 let sid = ScriptId(i as u32);
-                self.drain_external_side_effects(sid, ext.as_mut());
+                if res.is_ok() {
+                    self.drain_external_side_effects(sid, ext.as_mut());
+                } else {
+                    let events = ext.drain_emitted_events();
+                    let cursor = ext.take_cursor_override();
+                    let _ = ext.drain_haptic_requests();
+                    self.collect_emitted_events(sid, events);
+                    if let Some(c) = cursor {
+                        self.record_cursor_override(sid, c);
+                    }
+                    self.stop_entry_haptics(sid);
+                }
                 if let Some(s) = self.scripts.get_mut(i)
                     && s.alive
                 {
@@ -2651,8 +2810,10 @@ impl ScriptTable {
                     continue;
                 };
                 self.drain_builtin_side_effects();
+                let sid = ScriptId(i as u32);
                 match call_res {
                     Ok(val) => {
+                        self.drain_builtin_haptics_for(sid);
                         stats.scripts_advanced = stats.scripts_advanced.saturating_add(1);
                         let keep_going = match val {
                             Value::Boolean(b) => b,
@@ -2669,6 +2830,7 @@ impl ScriptTable {
                         }
                     }
                     Err(err) => {
+                        self.stop_entry_haptics(sid);
                         let mapped = self.map_vm_err(err);
                         if let Some(s) = self.scripts.get_mut(i) {
                             s.needs_advance = false;
@@ -2881,19 +3043,28 @@ impl ScriptTable {
                 });
             if let Some((protocol, self_table, resize_fn)) = maybe_call {
                 self.reset_budget();
-                if let Some(vm) = self.vm.as_mut() {
+                let call_res = if let Some(vm) = self.vm.as_mut() {
                     if protocol == ScriptProtocol::Drawable {
                         if let Ok(size_tbl) = vm.create_table() {
                             let _ = size_tbl.set(vm, "x", f64::from(width));
                             let _ = size_tbl.set(vm, "y", f64::from(height));
-                            let _ = resize_fn.call::<_, ()>(vm, (self_table, size_tbl));
+                            resize_fn.call::<_, ()>(vm, (self_table, size_tbl))
+                        } else {
+                            Ok(())
                         }
                     } else {
-                        let _ = resize_fn
-                            .call::<_, ()>(vm, (self_table, f64::from(width), f64::from(height)));
+                        resize_fn
+                            .call::<_, ()>(vm, (self_table, f64::from(width), f64::from(height)))
                     }
-                }
+                } else {
+                    Ok(())
+                };
                 self.drain_builtin_side_effects();
+                if call_res.is_ok() {
+                    self.drain_builtin_haptics_for(id);
+                } else {
+                    self.stop_entry_haptics(id);
+                }
                 return true;
             }
         }
@@ -2923,9 +3094,10 @@ impl ScriptTable {
             }
             ext.draw(renderer, factory);
             // `draw` is a pure rendering pass; discard any accidental draw-time
-            // emit/cursor mutations so they cannot leak across steps or recycled IDs.
+            // emit/cursor/haptic mutations so they cannot leak across steps or recycled IDs.
             let _ = ext.drain_emitted_events();
             let _ = ext.take_cursor_override();
+            let _ = ext.drain_haptic_requests();
             renderer.restore();
             return 1;
         }
@@ -2964,6 +3136,9 @@ impl ScriptTable {
                 if matches!(*cur, Some((sid, _)) if sid == id) {
                     *cur = None;
                 }
+            }
+            if let Some(s) = self.scripts.get(id.as_usize()) {
+                s.builtin_haptics.borrow_mut().clear();
             }
             if let Err(err) = res {
                 let mapped = self.map_vm_err(err);
@@ -3332,10 +3507,19 @@ impl ScriptTable {
                 let _ = ev.set(vm, "consume", consume_fn.clone());
                 let _ = ev.set(vm, "hit", consume_fn);
             }
-            let handled = match wheel_fn.call::<_, Value>(vm, (self_table, ev)) {
-                Ok(Value::Boolean(true)) => true,
-                Ok(_) => consumed.get(),
+            let call_res = wheel_fn.call::<_, Value>(vm, (self_table, ev));
+            self.drain_builtin_side_effects();
+            let handled = match call_res {
+                Ok(Value::Boolean(true)) => {
+                    self.drain_builtin_haptics_for(script_id);
+                    true
+                }
+                Ok(_) => {
+                    self.drain_builtin_haptics_for(script_id);
+                    consumed.get()
+                }
                 Err(err) => {
+                    self.stop_entry_haptics(script_id);
                     let mapped = self.map_vm_err(err);
                     if let Some(s) = self.scripts.get_mut(script_id.as_usize()) {
                         s.last_error = Some(mapped);
@@ -3343,7 +3527,6 @@ impl ScriptTable {
                     false
                 }
             };
-            self.drain_builtin_side_effects();
             (handled, true)
         }
         #[cfg(not(feature = "scripting-luau"))]
@@ -3427,10 +3610,19 @@ impl ScriptTable {
                 let _ = ev.set(vm, "consume", consume_fn.clone());
                 let _ = ev.set(vm, "hit", consume_fn);
             }
-            let handled = match handler_fn.call::<_, Value>(vm, (self_table, ev)) {
-                Ok(Value::Boolean(true)) => true,
-                Ok(_) => consumed.get(),
+            let call_res = handler_fn.call::<_, Value>(vm, (self_table, ev));
+            self.drain_builtin_side_effects();
+            let handled = match call_res {
+                Ok(Value::Boolean(true)) => {
+                    self.drain_builtin_haptics_for(script_id);
+                    true
+                }
+                Ok(_) => {
+                    self.drain_builtin_haptics_for(script_id);
+                    consumed.get()
+                }
                 Err(err) => {
+                    self.stop_entry_haptics(script_id);
                     let mapped = self.map_vm_err(err);
                     if let Some(s) = self.scripts.get_mut(script_id.as_usize()) {
                         s.last_error = Some(mapped);
@@ -3438,7 +3630,6 @@ impl ScriptTable {
                     false
                 }
             };
-            self.drain_builtin_side_effects();
             (true, handled)
         }
         #[cfg(not(feature = "scripting-luau"))]
@@ -3456,15 +3647,42 @@ impl Default for ScriptTable {
 }
 
 #[cfg(feature = "scripting-luau")]
+struct BuiltinContextMarker;
+
+#[cfg(feature = "scripting-luau")]
+fn is_builtin_context_receiver(ctx: &mut nux_luau_vm::HostCtx<'_>, index: isize) -> bool {
+    if (ctx.top() as isize) < index {
+        return false;
+    }
+    let Ok(Value::Table(t)) = ctx.value(index) else {
+        return false;
+    };
+    let Ok(Some(mt)) = t.metatable(ctx) else {
+        return false;
+    };
+    match mt.raw_get::<_, Value>(ctx, "__nux_ctx") {
+        Ok(Value::UserData(ud)) => ud.is::<BuiltinContextMarker>(ctx).unwrap_or(false),
+        _ => false,
+    }
+}
+
+#[cfg(feature = "scripting-luau")]
 fn build_builtin_context_table(
     vm: &mut Vm,
     sid: ScriptId,
     builtin_emits: Rc<RefCell<Vec<(ScriptId, String, ScriptEventPayload)>>>,
     builtin_cursor: Rc<RefCell<Option<(ScriptId, Option<CursorStyle>)>>>,
+    builtin_haptics: Rc<RefCell<Vec<ScriptHapticRequest>>>,
     pixel_ratio_cell: Rc<Cell<f32>>,
     size_cell: Rc<Cell<(f32, f32)>>,
 ) -> Result<Table, nux_luau_vm::Error> {
     let ctx_tbl = vm.create_table()?;
+    let mt = vm.create_table()?;
+    let marker = vm.create_userdata(BuiltinContextMarker)?;
+    mt.raw_set(vm, "__nux_ctx", marker)?;
+    mt.raw_set(vm, "__metatable", "Context")?;
+    mt.set_readonly(vm, true)?;
+    ctx_tbl.set_metatable(vm, Some(&mt))?;
 
     let emits_c = Rc::clone(&builtin_emits);
     let emit_fn = vm.create_host_function("Context.emit", move |ctx| {
@@ -3563,6 +3781,29 @@ fn build_builtin_context_table(
         Ok(2)
     })?;
     ctx_tbl.set(vm, "size", size_fn)?;
+
+    let haptics_c = Rc::clone(&builtin_haptics);
+    let haptic_fn = vm.create_host_function("Context.haptic", move |ctx| {
+        let first_arg: isize = if is_builtin_context_receiver(ctx, 1) {
+            2
+        } else {
+            1
+        };
+        if let Some(req) = crate::haptic::parse_luau_haptic_args(ctx, first_arg)? {
+            let mut q = haptics_c.borrow_mut();
+            push_coalesced_script_haptic(&mut q, req);
+        }
+        Ok(0)
+    })?;
+    ctx_tbl.set(vm, "haptic", haptic_fn)?;
+
+    let stop_haptics_c = Rc::clone(&builtin_haptics);
+    let stop_haptics_fn = vm.create_host_function("Context.stopHaptics", move |_ctx| {
+        let mut q = stop_haptics_c.borrow_mut();
+        push_coalesced_script_haptic(&mut q, ScriptHapticRequest::Stop);
+        Ok(0)
+    })?;
+    ctx_tbl.set(vm, "stopHaptics", stop_haptics_fn)?;
 
     Ok(ctx_tbl)
 }

@@ -818,6 +818,29 @@ struct EngineScriptInstanceAdapter {
     pixel_ratio: f32,
 }
 
+fn convert_script_haptic_request(
+    req: nux_runtime::ScriptHapticRequest,
+) -> nux_engine::ScriptHapticRequest {
+    match req {
+        nux_runtime::ScriptHapticRequest::Preset { preset, intensity } => {
+            nux_engine::ScriptHapticRequest::Preset { preset, intensity }
+        }
+        nux_runtime::ScriptHapticRequest::Pulses(pulses) => {
+            nux_engine::ScriptHapticRequest::Pulses(
+                pulses
+                    .into_iter()
+                    .map(|p| nux_engine::ScriptHapticPulse {
+                        at_ms: p.at_ms,
+                        duration_ms: p.duration_ms,
+                        intensity: p.intensity,
+                    })
+                    .collect(),
+            )
+        }
+        nux_runtime::ScriptHapticRequest::Stop => nux_engine::ScriptHapticRequest::Stop,
+    }
+}
+
 impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
     fn set_number(&mut self, name: &str, value: f64) {
         let _ = self
@@ -1002,6 +1025,14 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         self.inner.take_cursor_override().map(|opt| {
             opt.and_then(|kw| nux_engine::CursorStyle::from_css_keyword(&kw))
         })
+    }
+
+    fn drain_haptic_requests(&mut self) -> Vec<nux_engine::ScriptHapticRequest> {
+        self.inner
+            .drain_haptic_requests()
+            .into_iter()
+            .map(convert_script_haptic_request)
+            .collect()
     }
 
     fn has_pointer_handler(&self) -> bool {

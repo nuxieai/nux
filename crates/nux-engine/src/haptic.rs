@@ -9,6 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::id::NodeIdx;
+use crate::tree::TreeTable;
+
 /// Maximum non-`Stop` haptic play commands published in a single engine step.
 /// Lifecycle `Stop` commands live in a separate uncapped set and can never be
 /// dropped by playback budget saturation.
@@ -19,6 +22,12 @@ pub const MIN_HAPTIC_DURATION_MS: u32 = 1;
 
 /// Maximum physical pulse duration in milliseconds.
 pub const MAX_HAPTIC_DURATION_MS: u32 = 10_000;
+
+/// Maximum number of pulses accepted in a single Luau `haptic({ ... })` call.
+pub const MAX_SCRIPT_HAPTIC_PULSES_PER_CALL: usize = 64;
+
+/// Maximum relative onset timestamp (`at`, in milliseconds) for a Luau haptic pulse.
+pub const MAX_SCRIPT_HAPTIC_AT_MS: u32 = 30_000;
 
 /// Closed set of 11 built-in perceptual haptic preset names.
 pub const HAPTIC_PRESET_NAMES: [&str; 11] = [
@@ -104,6 +113,336 @@ pub enum EngineHapticCommandKind {
     },
 }
 
+/// One custom haptic pulse requested by a Luau script (`context:haptic(...)` /
+/// `scene:haptic(...)`) before normalization into hardware [`EngineHapticPulse`]s.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScriptHapticPulse {
+    /// Relative onset time in milliseconds from call time (`0.0..=30_000.0`).
+    pub at_ms: f32,
+    /// Physical pulse duration in milliseconds (`1..=10_000`).
+    pub duration_ms: u32,
+    /// Normalized perceptual intensity (`0.0..=1.0`).
+    pub intensity: f32,
+}
+
+/// Outbound haptic request queued by a Luau script instance before flushing
+/// into [`HapticQueue`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScriptHapticRequest {
+    Preset {
+        preset: &'static str,
+        intensity: f32,
+    },
+    Pulses(Vec<ScriptHapticPulse>),
+    Stop,
+}
+
+/// Coalesce a per-instance pending [`ScriptHapticRequest`] queue in O(1) time
+/// and bounded space (`len <= 2`):
+/// - `Stop` drops any prior unpublished plays and keeps a single leading `Stop`.
+/// - `Preset` / `Pulses` replaces any trailing unpublished play while preserving
+///   a leading `Stop`.
+pub fn push_coalesced_script_haptic(
+    queue: &mut Vec<ScriptHapticRequest>,
+    req: ScriptHapticRequest,
+) {
+    match req {
+        ScriptHapticRequest::Stop => {
+            queue.clear();
+            queue.push(ScriptHapticRequest::Stop);
+        }
+        play => {
+            if matches!(
+                queue.last(),
+                Some(ScriptHapticRequest::Preset { .. } | ScriptHapticRequest::Pulses(_))
+            ) {
+                queue.pop();
+            }
+            queue.push(play);
+        }
+    }
+}
+
+/// Returns `true` iff `node` is alive, awake (no `ASLEEP`/`COLLAPSED` ancestor),
+/// and CSS-visible (no `HIDDEN_IN_PLACE` without an explicit visible override).
+#[inline]
+pub(crate) fn is_haptic_owner_visible(tree: &TreeTable, node: NodeIdx) -> bool {
+    tree.is_idx_alive(node) && tree.node_is_awake_in_tree(node) && tree.node_is_css_visible(node)
+}
+
+/// Normalize a Luau script pulse pattern into chronologically ordered hardware
+/// pulses while preserving pulse 0's relative future `delay_ms` from call time.
+///
+/// Drops silent/non-positive/non-finite pulses, stably sorts by `at_ms`,
+/// resolves coinciding `at_ms` (newest wins) and overlaps (truncating the
+/// earlier pulse at the later rounded `at_ms`, min 1ms), and returns
+/// `(first_eval_offset_ms, total_hw_ms_including_initial_delay, pulses)`.
+pub fn normalize_script_pulses(
+    raw: Vec<ScriptHapticPulse>,
+) -> Option<(f32, u64, Vec<EngineHapticPulse>)> {
+    let mut entries: Vec<ScriptHapticPulse> = raw
+        .into_iter()
+        .filter_map(|p| {
+            if !p.at_ms.is_finite()
+                || !p.intensity.is_finite()
+                || p.intensity <= 0.0
+                || p.duration_ms == 0
+            {
+                return None;
+            }
+            let intensity = p.intensity.clamp(0.0, 1.0);
+            if !intensity.is_finite() || intensity <= 0.0 {
+                return None;
+            }
+            Some(ScriptHapticPulse {
+                at_ms: p.at_ms.clamp(0.0, MAX_SCRIPT_HAPTIC_AT_MS as f32),
+                duration_ms: p
+                    .duration_ms
+                    .clamp(MIN_HAPTIC_DURATION_MS, MAX_HAPTIC_DURATION_MS),
+                intensity,
+            })
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+
+    // Stable sort by onset time preserves newest-wins when two pulses share
+    // the exact same timestamp.
+    entries.sort_by(|a, b| a.at_ms.total_cmp(&b.at_ms));
+
+    let mut out: Vec<EngineHapticPulse> = Vec::with_capacity(entries.len());
+    let mut starts: Vec<u64> = Vec::with_capacity(entries.len());
+    let mut hw_cursor_ms: u64 = 0;
+
+    for entry in entries {
+        let abs_start_ms = f64::from(entry.at_ms).round().max(0.0) as u64;
+
+        // Drop any earlier pulse whose scheduled start is at or after this
+        // pulse's rounded start (newest wins on coincidence).
+        while let Some(&prev_start) = starts.last() {
+            if abs_start_ms <= prev_start {
+                out.pop();
+                starts.pop();
+                hw_cursor_ms = starts
+                    .last()
+                    .zip(out.last())
+                    .map_or(0, |(&s, p)| s.saturating_add(u64::from(p.duration_ms)));
+            } else {
+                break;
+            }
+        }
+
+        let delay_ms =
+            if let (Some(&prev_start), Some(prev_pulse)) = (starts.last(), out.last_mut()) {
+                if abs_start_ms < hw_cursor_ms {
+                    let truncated = abs_start_ms
+                        .saturating_sub(prev_start)
+                        .clamp(u64::from(MIN_HAPTIC_DURATION_MS), u64::from(u32::MAX))
+                        as u32;
+                    prev_pulse.duration_ms = truncated;
+                    hw_cursor_ms = prev_start.saturating_add(u64::from(truncated));
+                    0u32
+                } else {
+                    abs_start_ms
+                        .saturating_sub(hw_cursor_ms)
+                        .min(u64::from(u32::MAX)) as u32
+                }
+            } else {
+                // Pulse 0 preserves its relative future delay from call time.
+                abs_start_ms.min(u64::from(u32::MAX)) as u32
+            };
+
+        let effective_start = if out.is_empty() {
+            u64::from(delay_ms)
+        } else {
+            hw_cursor_ms.saturating_add(u64::from(delay_ms))
+        };
+        out.push(EngineHapticPulse {
+            delay_ms,
+            duration_ms: entry.duration_ms,
+            intensity: entry.intensity,
+            eval_offset_ms: entry.at_ms,
+        });
+        starts.push(effective_start);
+        hw_cursor_ms = effective_start.saturating_add(u64::from(entry.duration_ms));
+    }
+
+    let first_offset = out.first()?.eval_offset_ms;
+    Some((first_offset, hw_cursor_ms, out))
+}
+
+#[cfg(feature = "scripting-luau")]
+fn haptic_host_err(msg: impl Into<String>) -> nux_luau_vm::HostError {
+    nux_luau_vm::HostError::from(nux_luau_vm::Error::Host(msg.into()))
+}
+
+#[cfg(feature = "scripting-luau")]
+fn parse_luau_pulse_fields(
+    at_val: nux_luau_vm::Value,
+    dur_val: nux_luau_vm::Value,
+    int_val: nux_luau_vm::Value,
+) -> Result<Option<ScriptHapticPulse>, nux_luau_vm::HostError> {
+    use nux_luau_vm::Value;
+    let at_f64 = match at_val {
+        Value::Nil => 0.0,
+        Value::Number(n) => n,
+        Value::Integer(i) => i as f64,
+        _ => return Err(haptic_host_err("haptic() pulse 'at' must be a number")),
+    };
+    let dur_f64 = match dur_val {
+        Value::Number(n) => n,
+        Value::Integer(i) => i as f64,
+        _ => {
+            return Err(haptic_host_err(
+                "haptic() pulse 'duration' must be a number",
+            ));
+        }
+    };
+    let int_f64 = match int_val {
+        Value::Nil => 0.5,
+        Value::Number(n) => n,
+        Value::Integer(i) => i as f64,
+        _ => {
+            return Err(haptic_host_err(
+                "haptic() pulse 'intensity' must be a number",
+            ));
+        }
+    };
+    if !at_f64.is_finite()
+        || !dur_f64.is_finite()
+        || dur_f64 <= 0.0
+        || !int_f64.is_finite()
+        || int_f64 <= 0.0
+    {
+        return Ok(None);
+    }
+    let at_ms = at_f64.clamp(0.0, f64::from(MAX_SCRIPT_HAPTIC_AT_MS)) as f32;
+    let duration_ms = dur_f64
+        .clamp(
+            f64::from(MIN_HAPTIC_DURATION_MS),
+            f64::from(MAX_HAPTIC_DURATION_MS),
+        )
+        .round() as u32;
+    let intensity = (int_f64 as f32).clamp(0.0, 1.0);
+    if !intensity.is_finite() || intensity <= 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(ScriptHapticPulse {
+        at_ms,
+        duration_ms,
+        intensity,
+    }))
+}
+
+#[cfg(feature = "scripting-luau")]
+fn parse_luau_pulse_table(
+    ctx: &mut nux_luau_vm::HostCtx<'_>,
+    tbl: &nux_luau_vm::Table,
+) -> Result<Option<ScriptHapticPulse>, nux_luau_vm::HostError> {
+    use nux_luau_vm::{HostError, Value};
+    let at_val: Value = tbl.get_field(ctx, "at").map_err(HostError::from)?;
+    let dur_val: Value = tbl.get_field(ctx, "duration").map_err(HostError::from)?;
+    let int_val: Value = tbl.get_field(ctx, "intensity").map_err(HostError::from)?;
+    parse_luau_pulse_fields(at_val, dur_val, int_val)
+}
+
+/// Shared Luau argument parser for built-in `<canvas>` `context:haptic(...)`
+/// and `<scene3d>` `scene:haptic(...)`.
+///
+/// Supports all three overloads:
+/// - `haptic(preset: string, intensity?: number)`
+/// - `haptic({ at?: number, duration: number, intensity?: number })` (empty `{}` -> no-op)
+/// - `haptic({ { at?, duration, intensity? }, ... })` (1-indexed, max 64 pulses)
+#[cfg(feature = "scripting-luau")]
+pub(crate) fn parse_luau_haptic_args(
+    ctx: &mut nux_luau_vm::HostCtx<'_>,
+    first_arg: isize,
+) -> Result<Option<ScriptHapticRequest>, nux_luau_vm::HostError> {
+    use nux_luau_vm::{HostError, Value};
+    if (ctx.top() as isize) < first_arg {
+        return Err(haptic_host_err(
+            "haptic() expected preset string or pulse table",
+        ));
+    }
+    match ctx.value(first_arg)? {
+        Value::String(preset_str) => {
+            let preset_name = preset_str.to_str(ctx).map_err(HostError::from)?;
+            let second_arg = first_arg.saturating_add(1);
+            let intensity_f64 = if (ctx.top() as isize) < second_arg {
+                1.0
+            } else {
+                match ctx.value(second_arg)? {
+                    Value::Nil => 1.0,
+                    Value::Number(n) => n,
+                    Value::Integer(i) => i as f64,
+                    _ => return Err(haptic_host_err("haptic() intensity must be a number")),
+                }
+            };
+            let Some(preset) = canonical_haptic_preset(&preset_name) else {
+                return Ok(None);
+            };
+            if !intensity_f64.is_finite() || intensity_f64 <= 0.0 {
+                return Ok(None);
+            }
+            let intensity = (intensity_f64 as f32).clamp(0.0, 1.0);
+            if !intensity.is_finite() || intensity <= 0.0 {
+                return Ok(None);
+            }
+            Ok(Some(ScriptHapticRequest::Preset { preset, intensity }))
+        }
+        Value::Table(tbl) => {
+            let first_elem: Value = tbl.get(ctx, 1i64).map_err(HostError::from)?;
+            if !first_elem.is_nil() {
+                if tbl.raw_len(ctx).map_err(HostError::from)? > MAX_SCRIPT_HAPTIC_PULSES_PER_CALL {
+                    return Err(haptic_host_err(format!(
+                        "haptic() accepts at most {MAX_SCRIPT_HAPTIC_PULSES_PER_CALL} pulses per call"
+                    )));
+                }
+                let mut pulses = Vec::new();
+                let mut idx: i64 = 1;
+                let mut cur = first_elem;
+                while !cur.is_nil() {
+                    if (idx as usize) > MAX_SCRIPT_HAPTIC_PULSES_PER_CALL {
+                        return Err(haptic_host_err(format!(
+                            "haptic() accepts at most {MAX_SCRIPT_HAPTIC_PULSES_PER_CALL} pulses per call"
+                        )));
+                    }
+                    let Value::Table(pulse_tbl) = cur else {
+                        return Err(haptic_host_err(format!(
+                            "haptic() pulse entry at index {idx} must be a table"
+                        )));
+                    };
+                    if let Some(pulse) = parse_luau_pulse_table(ctx, &pulse_tbl)? {
+                        pulses.push(pulse);
+                    }
+                    idx = idx.saturating_add(1);
+                    cur = tbl.get(ctx, idx).map_err(HostError::from)?;
+                }
+                if pulses.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(ScriptHapticRequest::Pulses(pulses)))
+                }
+            } else {
+                let at_val: Value = tbl.get_field(ctx, "at").map_err(HostError::from)?;
+                let dur_val: Value = tbl.get_field(ctx, "duration").map_err(HostError::from)?;
+                let int_val: Value = tbl.get_field(ctx, "intensity").map_err(HostError::from)?;
+                if at_val.is_nil() && dur_val.is_nil() && int_val.is_nil() {
+                    return Ok(None);
+                }
+                match parse_luau_pulse_fields(at_val, dur_val, int_val)? {
+                    Some(pulse) => Ok(Some(ScriptHapticRequest::Pulses(vec![pulse]))),
+                    None => Ok(None),
+                }
+            }
+        }
+        _ => Err(haptic_host_err(
+            "haptic() expected preset string or pulse table",
+        )),
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingPulseEntry {
     eval_offset_ms: f32,
@@ -119,6 +458,11 @@ enum PendingOwnerPlay {
         intensity: f32,
     },
     Pulses(Vec<PendingPulseEntry>),
+    Pattern {
+        offset_ms: f32,
+        total_ms: u64,
+        pulses: Vec<EngineHapticPulse>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -200,25 +544,38 @@ impl HapticQueue {
             .get(&owner_id)
             .copied()
             .filter(|w| w.expires_at_sec > self.clock_sec);
-        let pending_dur_sec = self
-            .pending_plays
-            .get(&owner_id)
-            .map_or(0.0, |play| match play {
-                PendingOwnerPlay::Preset { preset, .. } => {
-                    f64::from(preset_total_duration_ms(preset)) / 1000.0
+        match self.pending_plays.get(&owner_id) {
+            Some(PendingOwnerPlay::Preset { preset, .. }) => {
+                let dur_sec = f64::from(preset_total_duration_ms(preset)) / 1000.0;
+                if dur_sec > 0.0 {
+                    Some(self.clock_sec + dur_sec)
+                } else {
+                    active.map(|w| w.expires_at_sec)
                 }
-                PendingOwnerPlay::Pulses(entries) => coalesce_owner_pulses(entries.clone())
-                    .map_or(0.0, |(_, total_ms, _, _)| (total_ms as f64) / 1000.0),
-            });
-        if pending_dur_sec > 0.0 {
-            Some(match active {
-                Some(prev) if prev.last_onset_sec > self.clock_sec => {
-                    prev.expires_at_sec + pending_dur_sec
+            }
+            Some(PendingOwnerPlay::Pattern { total_ms, .. }) => {
+                let dur_sec = (*total_ms as f64) / 1000.0;
+                if dur_sec > 0.0 {
+                    Some(self.clock_sec + dur_sec)
+                } else {
+                    active.map(|w| w.expires_at_sec)
                 }
-                _ => self.clock_sec + pending_dur_sec,
-            })
-        } else {
-            active.map(|w| w.expires_at_sec)
+            }
+            Some(PendingOwnerPlay::Pulses(entries)) => {
+                let pending_dur_sec = coalesce_owner_pulses(entries.clone())
+                    .map_or(0.0, |(_, total_ms, _, _)| (total_ms as f64) / 1000.0);
+                if pending_dur_sec > 0.0 {
+                    Some(match active {
+                        Some(prev) if prev.last_onset_sec > self.clock_sec => {
+                            prev.expires_at_sec + pending_dur_sec
+                        }
+                        _ => self.clock_sec + pending_dur_sec,
+                    })
+                } else {
+                    active.map(|w| w.expires_at_sec)
+                }
+            }
+            None => active.map(|w| w.expires_at_sec),
         }
     }
 
@@ -310,6 +667,29 @@ impl HapticQueue {
         );
     }
 
+    /// Enqueue a normalized Luau script pulse pattern for `owner_id`, replacing
+    /// any prior unpublished play for `owner_id` (newest wins). Silent/empty
+    /// patterns are no-ops.
+    pub fn queue_pulse_pattern(&mut self, owner_id: u64, raw_pulses: Vec<ScriptHapticPulse>) {
+        if owner_id == 0 {
+            return;
+        }
+        let Some((offset_ms, total_ms, pulses)) = normalize_script_pulses(raw_pulses) else {
+            return;
+        };
+        if !self.pending_plays.contains_key(&owner_id) {
+            self.pending_order.push(owner_id);
+        }
+        self.pending_plays.insert(
+            owner_id,
+            PendingOwnerPlay::Pattern {
+                offset_ms,
+                total_ms,
+                pulses,
+            },
+        );
+    }
+
     /// Cancel `owner_id`: removes any unpublished play queued in the current
     /// step and, if `owner_id` has an unexpired previously published play,
     /// enqueues an uncapped `Stop { owner_id }`.
@@ -369,7 +749,7 @@ impl HapticQueue {
         let pending_order = std::mem::take(&mut self.pending_order);
         let mut pending_plays = std::mem::take(&mut self.pending_plays);
 
-        let mut coalesced: Vec<(f32, usize, u64, f64, f64, EngineHapticCommand)> =
+        let mut coalesced: Vec<(f32, usize, u64, f64, f64, bool, EngineHapticCommand)> =
             Vec::with_capacity(pending_order.len());
         for (seq, owner_id) in pending_order.into_iter().enumerate() {
             let Some(play) = pending_plays.remove(&owner_id) else {
@@ -388,6 +768,7 @@ impl HapticQueue {
                         owner_id,
                         dur_sec,
                         0.0,
+                        true,
                         EngineHapticCommand {
                             offset_ms,
                             kind: EngineHapticCommandKind::Preset {
@@ -410,6 +791,7 @@ impl HapticQueue {
                             owner_id,
                             dur_sec,
                             last_onset_offset_sec,
+                            false,
                             EngineHapticCommand {
                                 offset_ms,
                                 kind: EngineHapticCommandKind::Pulses { owner_id, pulses },
@@ -417,23 +799,46 @@ impl HapticQueue {
                         ));
                     }
                 }
+                PendingOwnerPlay::Pattern {
+                    offset_ms,
+                    total_ms,
+                    pulses,
+                } => {
+                    let dur_sec = (total_ms as f64) / 1000.0;
+                    coalesced.push((
+                        offset_ms,
+                        seq,
+                        owner_id,
+                        dur_sec,
+                        0.0,
+                        true,
+                        EngineHapticCommand {
+                            offset_ms,
+                            kind: EngineHapticCommandKind::Pulses { owner_id, pulses },
+                        },
+                    ));
+                }
             }
         }
 
         coalesced.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        for (_, _, owner_id, dur_sec, last_onset_offset_sec, cmd) in
+        for (_, _, owner_id, dur_sec, last_onset_offset_sec, preempts_prior, cmd) in
             coalesced.into_iter().take(play_budget)
         {
             if dur_sec > 0.0 {
-                // Only chain onto a prior batch's end when that prior batch still
-                // has an unstarted future pulse pending on the host (spec §4.5
-                // 3-pulse unequal-frame rule). Otherwise incoming pulses preempt
-                // already-started playback, avoiding unbounded deadline drift on
-                // overlapping repeating loops.
-                let base_start = match self.active_owners.get(&owner_id).copied() {
-                    Some(prev) if prev.last_onset_sec > now => prev.expires_at_sec,
-                    _ => now,
+                // Only chain onto a prior batch's end for motion keyframe sweeps
+                // when that prior batch still has an unstarted future pulse pending
+                // on the host (spec §4.5 3-pulse unequal-frame rule). Scripted
+                // `Pattern` and `Preset` plays always anchor `base_start = now`
+                // so they preempt prior playback cleanly without drift.
+                let base_start = if preempts_prior {
+                    now
+                } else {
+                    match self.active_owners.get(&owner_id).copied() {
+                        Some(prev) if prev.last_onset_sec > now => prev.expires_at_sec,
+                        _ => now,
+                    }
                 };
                 self.active_owners.insert(
                     owner_id,
@@ -780,5 +1185,181 @@ mod tests {
         assert_eq!(q.active_owner_count(), 0);
         q.stop_owner(owner);
         assert!(q.take_pending().is_empty());
+    }
+
+    #[test]
+    fn normalize_script_pulses_preserves_initial_delay_sorts_truncates_and_drops_silent() {
+        let raw = vec![
+            // Silent / non-finite / zero-duration pulses must be dropped.
+            ScriptHapticPulse {
+                at_ms: f32::NAN,
+                duration_ms: 20,
+                intensity: 0.8,
+            },
+            ScriptHapticPulse {
+                at_ms: 10.0,
+                duration_ms: 0,
+                intensity: 0.8,
+            },
+            ScriptHapticPulse {
+                at_ms: 10.0,
+                duration_ms: 20,
+                intensity: 0.0,
+            },
+            ScriptHapticPulse {
+                at_ms: 10.0,
+                duration_ms: 20,
+                intensity: f32::INFINITY,
+            },
+            // Unsorted valid pulses with future onset, coincidence, and overlap:
+            ScriptHapticPulse {
+                at_ms: 80.0,
+                duration_ms: 25,
+                intensity: 0.9,
+            },
+            ScriptHapticPulse {
+                at_ms: 50.0,
+                duration_ms: 40,
+                intensity: 0.4,
+            },
+            // Coincides with 50.0 (rounds to 50): newest wins!
+            ScriptHapticPulse {
+                at_ms: 50.4,
+                duration_ms: 40,
+                intensity: 0.7,
+            },
+        ];
+
+        let (first_offset, total_ms, pulses) = normalize_script_pulses(raw).expect("normalized");
+        assert!((first_offset - 50.4).abs() < 1e-5);
+        // Pulse 0 at 50ms (truncated from 40ms to 30ms by pulse 1 at 80ms) + pulse 1 (25ms) = 105ms total from call time.
+        assert_eq!(total_ms, 105);
+        assert_eq!(pulses.len(), 2);
+        assert_eq!(pulses[0].delay_ms, 50);
+        assert_eq!(pulses[0].duration_ms, 30);
+        assert!((pulses[0].intensity - 0.7).abs() < 1e-6);
+        assert!((pulses[0].eval_offset_ms - 50.4).abs() < 1e-5);
+        assert_eq!(pulses[1].delay_ms, 0);
+        assert_eq!(pulses[1].duration_ms, 25);
+        assert!((pulses[1].intensity - 0.9).abs() < 1e-6);
+        assert!((pulses[1].eval_offset_ms - 80.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pattern_and_preset_preempt_without_drift_and_expiry_includes_initial_delay() {
+        let mut q = HapticQueue::new();
+        let owner = q.alloc_owner();
+
+        // First enqueue a delayed script pattern: at=500ms, duration=100ms -> total_ms = 600ms.
+        q.queue_pulse_pattern(
+            owner,
+            vec![ScriptHapticPulse {
+                at_ms: 500.0,
+                duration_ms: 100,
+                intensity: 0.8,
+            }],
+        );
+        assert!((q.owner_expires_at(owner).unwrap() - 0.600).abs() < 1e-6);
+        let cmds = q.take_pending();
+        assert_eq!(cmds.len(), 1);
+        assert!((cmds[0].offset_ms - 500.0).abs() < 1e-5);
+        match &cmds[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+                assert_eq!(*owner_id, owner);
+                assert_eq!(pulses.len(), 1);
+                assert_eq!(pulses[0].delay_ms, 500);
+                assert_eq!(pulses[0].duration_ms, 100);
+            }
+            other => panic!("expected Pulses, got {other:?}"),
+        }
+
+        // At t=400ms (still inside 500ms initial delay), owner is still active -> stop emits Stop.
+        q.advance_clock(0.400);
+        assert_eq!(q.active_owner_count(), 1);
+        q.stop_owner(owner);
+        assert_eq!(
+            q.take_pending(),
+            vec![EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: EngineHapticCommandKind::Stop { owner_id: owner },
+            }]
+        );
+
+        // Even if a prior motion batch had an unstarted future pulse (last_onset > now),
+        // Pattern and Preset must anchor base_start = now (preempt without drift).
+        q.queue_pulse(owner, 0.0, 20, 0.5);
+        q.queue_pulse(owner, 500.0, 20, 0.5);
+        let _ = q.take_pending();
+        let now = q.clock_sec();
+        q.queue_preset(owner, 0.0, "light", 1.0);
+        assert!(
+            (q.owner_expires_at(owner).unwrap() - (now + 0.015)).abs() < 1e-6,
+            "Preset must anchor at now, not chain onto prior expires_at"
+        );
+        let _ = q.take_pending();
+        q.advance_clock(0.020);
+        assert_eq!(q.active_owner_count(), 0);
+    }
+
+    #[test]
+    fn push_coalesced_script_haptic_preserves_leading_stop_and_keeps_o1_bound() {
+        let mut q = Vec::new();
+        push_coalesced_script_haptic(
+            &mut q,
+            ScriptHapticRequest::Preset {
+                preset: "light",
+                intensity: 0.5,
+            },
+        );
+        push_coalesced_script_haptic(
+            &mut q,
+            ScriptHapticRequest::Preset {
+                preset: "heavy",
+                intensity: 1.0,
+            },
+        );
+        assert_eq!(
+            q,
+            vec![ScriptHapticRequest::Preset {
+                preset: "heavy",
+                intensity: 1.0
+            }]
+        );
+
+        push_coalesced_script_haptic(&mut q, ScriptHapticRequest::Stop);
+        assert_eq!(q, vec![ScriptHapticRequest::Stop]);
+
+        push_coalesced_script_haptic(&mut q, ScriptHapticRequest::Stop);
+        assert_eq!(q, vec![ScriptHapticRequest::Stop]);
+
+        push_coalesced_script_haptic(
+            &mut q,
+            ScriptHapticRequest::Preset {
+                preset: "medium",
+                intensity: 0.7,
+            },
+        );
+        push_coalesced_script_haptic(
+            &mut q,
+            ScriptHapticRequest::Pulses(vec![ScriptHapticPulse {
+                at_ms: 0.0,
+                duration_ms: 25,
+                intensity: 0.9,
+            }]),
+        );
+        assert_eq!(
+            q,
+            vec![
+                ScriptHapticRequest::Stop,
+                ScriptHapticRequest::Pulses(vec![ScriptHapticPulse {
+                    at_ms: 0.0,
+                    duration_ms: 25,
+                    intensity: 0.9,
+                }])
+            ]
+        );
+
+        push_coalesced_script_haptic(&mut q, ScriptHapticRequest::Stop);
+        assert_eq!(q, vec![ScriptHapticRequest::Stop]);
     }
 }

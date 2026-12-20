@@ -4572,6 +4572,24 @@ fn build_camera_table(
     Ok(cam)
 }
 
+struct Scene3dReceiverMarker;
+
+fn is_scene3d_receiver(ctx: &mut HostCtx<'_>, index: isize) -> bool {
+    if (ctx.top() as isize) < index {
+        return false;
+    }
+    let Ok(Value::Table(t)) = ctx.value(index) else {
+        return false;
+    };
+    let Ok(Some(mt)) = t.metatable(ctx) else {
+        return false;
+    };
+    match mt.raw_get::<_, Value>(ctx, "__nux_scene3d") {
+        Ok(Value::UserData(ud)) => ud.is::<Scene3dReceiverMarker>(ctx).unwrap_or(false),
+        _ => false,
+    }
+}
+
 fn build_scene_table(
     vm: &mut Vm,
     world: &Rc<RefCell<Scene3dWorld>>,
@@ -5171,6 +5189,29 @@ fn build_scene_table(
         })
         .map_err(vm_init_err)?;
 
+    let w_haptic = Rc::clone(world);
+    let haptic_fn = vm
+        .create_host_function("Scene3D.haptic", move |ctx| {
+            let first_arg: isize = if is_scene3d_receiver(ctx, 1) { 2 } else { 1 };
+            // Parse Luau arguments before borrowing `w_haptic` so any `__index`
+            // metamethod re-entering `scene:*` cannot trip a RefCell borrow panic.
+            if let Some(req) = crate::haptic::parse_luau_haptic_args(ctx, first_arg)? {
+                w_haptic.borrow_mut().queue_haptic(req);
+            }
+            Ok(0)
+        })
+        .map_err(vm_init_err)?;
+
+    let w_stop_haptics = Rc::clone(world);
+    let stop_haptics_fn = vm
+        .create_host_function("Scene3D.stopHaptics", move |_ctx| {
+            w_stop_haptics
+                .borrow_mut()
+                .queue_haptic(crate::haptic::ScriptHapticRequest::Stop);
+            Ok(0)
+        })
+        .map_err(vm_init_err)?;
+
     methods.set(vm, "model", model_fn).map_err(vm_init_err)?;
     methods
         .set(vm, "material", material_fn)
@@ -5200,6 +5241,10 @@ fn build_scene_table(
         .set(vm, "setShadows", set_sh_fn)
         .map_err(vm_init_err)?;
     methods.set(vm, "emit", emit_fn).map_err(vm_init_err)?;
+    methods.set(vm, "haptic", haptic_fn).map_err(vm_init_err)?;
+    methods
+        .set(vm, "stopHaptics", stop_haptics_fn)
+        .map_err(vm_init_err)?;
     methods
         .set(vm, "raycast", raycast_fn)
         .map_err(vm_init_err)?;
@@ -5261,6 +5306,11 @@ fn build_scene_table(
         .map_err(vm_init_err)?;
 
     let mt = vm.create_table().map_err(vm_init_err)?;
+    let receiver_marker = vm
+        .create_userdata(Scene3dReceiverMarker)
+        .map_err(vm_init_err)?;
+    mt.set(vm, "__nux_scene3d", receiver_marker)
+        .map_err(vm_init_err)?;
     mt.set(vm, "__index", index_fn).map_err(vm_init_err)?;
     scene.set_metatable(vm, Some(&mt)).map_err(vm_init_err)?;
     Ok(scene)

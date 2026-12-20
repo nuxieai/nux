@@ -1529,3 +1529,174 @@ component App
     assert!(!manifest.contains("nux/system.pick_media"), "{manifest}");
     assert_all_json_object_keys_sorted(&manifest);
 }
+
+#[test]
+fn built_has_haptics_covers_luau_only_canvas_and_scene3d_haptic_experiences() {
+    let opts = primer_folder::BundleManifestOptions {
+        bundle_id: Some("com.acme.luau-haptics"),
+        version: Some(1),
+        mode: "standalone",
+        created_at: "2026-12-20T00:00:00Z",
+        expires_at: None,
+        compiler_version: "0.14.0",
+        compiler_commit: None,
+        web_dom: &[],
+    };
+    let key = |role: Role, file: &Stored| match role {
+        Role::Plan => "plan.bin".to_owned(),
+        Role::Drawn => format!("sha256/{}", file.sha256),
+    };
+
+    // 1. Luau-only <canvas> haptic Experience sets Built.has_haptics = true and "hasHaptics":true.
+    let canvas_main = r#"
+use canvas from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Page
+
+component Page
+  view
+    column
+      canvas "scripts/pulse.luau" width=200 height=120
+"#;
+    let canvas_haptic_script = r#"
+type Inputs = {}
+return function(): Node<Inputs>
+  return {
+    init = function(self, context)
+      context:haptic("selection")
+      return true
+    end,
+    draw = function(self, renderer) end,
+  }
+end
+"#;
+    let canvas_files = [("main.pr", canvas_main), ("scripts/pulse.luau", canvas_haptic_script)];
+    let built_canvas = match compile(&Folder {
+        root: "main",
+        header: HEADER,
+        files: &canvas_files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("{}", r.text(&canvas_files)),
+    };
+    assert!(
+        built_canvas.has_haptics,
+        "Luau-only <canvas> haptic Experience must set Built.has_haptics = true"
+    );
+    let pub_canvas = publication(&built_canvas, |path| match path {
+        "scripts/pulse.luau" => Ok(canvas_haptic_script.as_bytes().to_vec()),
+        other => Err(format!("missing {other}")),
+    })
+    .expect("pub canvas");
+    let manifest_canvas = pub_canvas.bundle_manifest_v2(&built_canvas, key, &opts);
+    assert!(manifest_canvas.contains("\"hasHaptics\":true"), "{manifest_canvas}");
+    assert_all_json_object_keys_sorted(&manifest_canvas);
+
+    // 2. Luau-only <scene3d> haptic Experience sets Built.has_haptics = true and "hasHaptics":true.
+    let s3d_main = r#"
+use scene3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    start
+  action start
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Page
+
+component Page
+  view
+    column
+      scene3d "scripts/arena.luau" width=200 height=120
+"#;
+    let s3d_haptic_script = r#"
+type Inputs = {}
+return function(scene: Scene3D<Inputs>)
+  return {
+    init = function(self)
+      scene:haptic({ at = 0, duration = 25, intensity = 0.8 })
+    end,
+  }
+end
+"#;
+    let s3d_files = [("main.pr", s3d_main), ("scripts/arena.luau", s3d_haptic_script)];
+    let built_s3d = match compile(&Folder {
+        root: "main",
+        header: HEADER,
+        files: &s3d_files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("{}", r.text(&s3d_files)),
+    };
+    assert!(
+        built_s3d.has_haptics,
+        "Luau-only <scene3d> haptic Experience must set Built.has_haptics = true"
+    );
+    let pub_s3d = publication(&built_s3d, |path| match path {
+        "scripts/arena.luau" => Ok(s3d_haptic_script.as_bytes().to_vec()),
+        other => Err(format!("missing {other}")),
+    })
+    .expect("pub scene3d");
+    let manifest_s3d = pub_s3d.bundle_manifest_v2(&built_s3d, key, &opts);
+    assert!(manifest_s3d.contains("\"hasHaptics\":true"), "{manifest_s3d}");
+    assert_all_json_object_keys_sorted(&manifest_s3d);
+
+    // 3. Negative control: <canvas> script without context:haptic keeps Built.has_haptics = false.
+    let canvas_plain_script = r#"
+type Inputs = {}
+return function(): Node<Inputs>
+  return {
+    init = function(self, context)
+      context:stopHaptics()
+      return true
+    end,
+    draw = function(self, renderer) end,
+  }
+end
+"#;
+    let plain_files = [("main.pr", canvas_main), ("scripts/pulse.luau", canvas_plain_script)];
+    let built_plain = match compile(&Folder {
+        root: "main",
+        header: HEADER,
+        files: &plain_files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("{}", r.text(&plain_files)),
+    };
+    assert!(
+        !built_plain.has_haptics,
+        "non-haptic <canvas> Experience must keep Built.has_haptics = false"
+    );
+    let pub_plain = publication(&built_plain, |path| match path {
+        "scripts/pulse.luau" => Ok(canvas_plain_script.as_bytes().to_vec()),
+        other => Err(format!("missing {other}")),
+    })
+    .expect("pub plain");
+    let manifest_plain = pub_plain.bundle_manifest_v2(&built_plain, key, &opts);
+    assert!(!manifest_plain.contains("\"hasHaptics\""), "{manifest_plain}");
+    assert_all_json_object_keys_sorted(&manifest_plain);
+}
