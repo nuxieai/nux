@@ -892,17 +892,16 @@ impl<'a> Checker<'a> {
         intensity: Option<&'a syn::Expr>,
         work: &mut ActionWork,
     ) -> Option<Step> {
-        let checked_preset = self.used(cx, preset, None, Use::Value);
+        let mut checked_preset = self.used(cx, preset, None, Use::Value);
+        let mut default_intensity: Option<f64> = None;
         match checked_preset.ty {
             Ty::Refused => {}
             Ty::Text => {
                 if let out::ExprKind::Text(ref lit) = checked_preset.kind
-                    && !words::HAPTIC_PRESETS.contains(&lit.as_str())
+                    && let Some((resolved_preset, resolved_default)) = self.resolve_haptic_preset(cx.file(), preset.span, lit.as_str())
                 {
-                    // unmetered: fixed list of 11 built-in preset names
-                    let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
-                    let message = format!("`\"{lit}\"` is not a built-in haptic preset: choose one of {presets}");
-                    self.refuse(cx.file(), preset.span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy());
+                    checked_preset.kind = out::ExprKind::Text(resolved_preset);
+                    default_intensity = resolved_default;
                 }
             }
             Ty::Enum(enum_id) => {
@@ -923,16 +922,23 @@ impl<'a> Checker<'a> {
                 self.fit(cx, &Ty::Text, &checked_preset, Some(preset), &Expected::by(Plain::HapticPreset));
             }
         }
-        let checked_intensity = intensity.map(|expr| {
-            let checked = self.value(cx, expr, &Ty::Number, Expected::by(Plain::HapticIntensity));
-            if let Some(number) = haptic_number_literal(expr)
-                && (!number.is_finite() || !(0.0..=1.0).contains(&number))
-            {
-                let message = format!("`intensity={number}` is outside `0` to `1`: haptic intensity must be between `0` and `1`");
-                self.refuse(cx.file(), expr.span, ids::HAPTIC_INTENSITY, message, ids::HAPTIC_INTENSITY.remedy());
+        let checked_intensity = match intensity {
+            Some(expr) => {
+                let checked = self.value(cx, expr, &Ty::Number, Expected::by(Plain::HapticIntensity));
+                if let Some(number) = haptic_number_literal(expr)
+                    && (!number.is_finite() || !(0.0..=1.0).contains(&number))
+                {
+                    let message = format!("`intensity={number}` is outside `0` to `1`: haptic intensity must be between `0` and `1`");
+                    self.refuse(cx.file(), expr.span, ids::HAPTIC_INTENSITY, message, ids::HAPTIC_INTENSITY.remedy());
+                }
+                Some(checked)
             }
-            checked
-        });
+            None => default_intensity.map(|val| out::Expr {
+                span: preset.span,
+                ty: Ty::Number,
+                kind: out::ExprKind::Number(val),
+            }),
+        };
         work.client = true;
         Some(Step::Haptic { span, preset: checked_preset, intensity: checked_intensity })
     }

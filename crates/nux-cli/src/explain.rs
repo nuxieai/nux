@@ -331,6 +331,7 @@ fn declared_name(declaration: &Declaration) -> &str {
         Declaration::Theme(_) => "theme",
         Declaration::Font(_) => "font",
         Declaration::Keyframes(declared) => &declared.name.text,
+        Declaration::Haptic(declared) => &declared.name.text,
         Declaration::Tag(declared) => &declared.name.text,
     }
 }

@@ -14,7 +14,7 @@ use crate::tables::{
 };
 
 /// Every table and pool, in order.
-pub(super) fn write_plan(w: &mut W, tables: &Tables, format_version: u16) -> Result<(), BytesError> {
+pub(super) fn write_plan(w: &mut W, tables: &Tables) -> Result<(), BytesError> {
     // A new table? Write it here and in the reader below, then see README.md in this folder.
     let Tables {
         header,
@@ -96,7 +96,7 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables, format_version: u16) -> Res
         code,
         data,
     } = tables;
-    header::write_header(w, header, format_version);
+    header::write_header(w, header);
     w.list("types", types, MOST_ROWS, write_type)?;
     w.list("fields", fields, MOST_ROWS, write_field)?;
     w.list("rules", rules, MOST_ROWS, write_rule)?;
@@ -152,7 +152,7 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables, format_version: u16) -> Res
     w.list("stack_props", stack_props, MOST_ROWS, flow::write_stack_prop)?;
     w.list("swipe_controls", swipe_controls, MOST_ROWS, flow::write_swipe_control)?;
     w.list("swipe_sides", swipe_sides, MOST_ROWS, flow::write_swipe_side)?;
-    w.list("islands", islands, MOST_ROWS, |w, row| flow::write_island(w, row, format_version))?;
+    w.list("islands", islands, MOST_ROWS, flow::write_island)?;
     w.list("handlers", handlers, MOST_ROWS, flow::write_handler)?;
     w.list("arguments", arguments, MOST_ROWS, flow::write_argument)?;
     w.list("entries", entries, MOST_ROWS, flow::write_entry)?;
@@ -182,7 +182,7 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables, format_version: u16) -> Res
 }
 
 pub(super) fn read_plan(r: &mut R<'_>) -> Result<Tables, BytesError> {
-    let (header, format_version) = header::read_header(r)?;
+    let header = header::read_header(r)?;
     let types = r.list("types", MOST_ROWS, TYPE_BYTES, read_type)?;
     let fields = r.list("fields", MOST_ROWS, ROW_BYTES, read_field)?;
     let rules = r.list("rules", MOST_ROWS, ROW_BYTES, read_rule)?;
@@ -236,7 +236,7 @@ pub(super) fn read_plan(r: &mut R<'_>) -> Result<Tables, BytesError> {
     let stack_props = r.list("stack_props", MOST_ROWS, ROW_BYTES, flow::read_stack_prop)?;
     let swipe_controls = r.list("swipe_controls", MOST_ROWS, ROW_BYTES, flow::read_swipe_control)?;
     let swipe_sides = r.list("swipe_sides", MOST_ROWS, ROW_BYTES, flow::read_swipe_side)?;
-    let islands = r.list("islands", MOST_ROWS, ROW_BYTES, |r| flow::read_island(r, format_version))?;
+    let islands = r.list("islands", MOST_ROWS, ROW_BYTES, flow::read_island)?;
     let handlers = r.list("handlers", MOST_ROWS, ROW_BYTES, flow::read_handler)?;
     let arguments = r.list("arguments", MOST_ROWS, ROW_BYTES, flow::read_argument)?;
     let entries = r.list("entries", MOST_ROWS, ROW_BYTES, flow::read_entry)?;
@@ -256,7 +256,7 @@ pub(super) fn read_plan(r: &mut R<'_>) -> Result<Tables, BytesError> {
     let transitions = r.list("transitions", MOST_ROWS, scene::TRANSITION_BYTES, scene::read_transition)?;
     let shared_elements = r.list("shared_elements", MOST_ROWS, scene::SHARED_ELEMENT_BYTES, scene::read_shared_element)?;
     let strings = r.list("strings", MOST_ROWS, TEXT_BYTES, |r| r.text("string", MAX_VALUE_SIZE))?;
-    let code = r.list("code", MOST_ROWS, instr::INSTR_BYTES, |r| instr::read_instr(r, format_version))?;
+    let code = r.list("code", MOST_ROWS, instr::INSTR_BYTES, instr::read_instr)?;
     let data = r.list("data", MOST_ROWS, value::VALUE_BYTES, value::read)?;
     Ok(Tables {
         header,

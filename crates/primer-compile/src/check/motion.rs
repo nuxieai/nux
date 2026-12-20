@@ -67,7 +67,7 @@ use super::{Checker, Site};
 use super::look::Within;
 use super::svg as drawn;
 use crate::checked::{
-    self as out, Animation, Cue, Curve, CurveWritten, DragTimeline, Ease, Eased, Follow, FollowAxis, FollowRangeUnit, FrameDecl, HapticPulseDecl, HapticTrackDecl, HeadingDecl, KeyDecl, KeyValue, Keyed, KeyframesDecl, Mark, Press, ScrollTimeline, Shown, ViewNode,
+    self as out, Animation, Cue, Curve, CurveWritten, DragTimeline, Ease, Eased, FileId, Follow, FollowAxis, FollowRangeUnit, FrameDecl, HapticDecl, HapticDeclBody, HapticPulseDecl, HapticTrackDecl, HeadingDecl, KeyDecl, KeyValue, Keyed, KeyframesDecl, Mark, Press, ScrollTimeline, Shown, ViewNode,
 };
 use crate::hashed::HashSet;
 use crate::refusals::{self as ids, Raised, Remedy, Seen, Written};
@@ -91,6 +91,16 @@ pub(super) struct KeyframesInfo<'a> {
     /// anything in it was refused, so an `animation=` that names it is not
     /// refused again.
     pub(super) checked: Option<KeyframesDecl>,
+}
+
+/// A top-level `haptic <name>` declaration, declared in any file and known in
+/// every file of the Experience.
+pub(super) struct HapticInfo<'a> {
+    pub(super) file: usize,
+    pub(super) syntax: &'a syn::Haptic,
+    /// The declaration checked ([`Checker::declare_haptic`]): none when
+    /// anything in it was refused, so callers naming it are not refused again.
+    pub(super) checked: Option<HapticDecl>,
 }
 
 /// What an element with `animation=` is, for what its frames may key
@@ -138,6 +148,167 @@ impl<'a> Checker<'a> {
         }
         self.keyframes_names.insert(name, self.keyframes.len());
         self.keyframes.push(KeyframesInfo { file, syntax: keyframes, checked: None });
+    }
+
+    /// `haptic name = "success" [intensity=0.8]` or `haptic name\n  <pulses...>`:
+    /// program-global haptic preset alias or reusable multi-pulse pattern.
+    pub(super) fn declare_haptic(&mut self, file: usize, haptic: &'a syn::Haptic) {
+        let name = haptic.name.text.as_str();
+        self.meter.charge(name.len());
+        if words::HAPTIC_PRESETS.contains(&name) {
+            let message = format!(
+                "`{name}` is a built-in haptic preset and cannot be redeclared: choose another name for this `{}` declaration",
+                words::HAPTIC
+            );
+            self.refuse(file, haptic.name.span, ids::NAME_RESERVED, message, ids::NAME_RESERVED.remedy());
+            return;
+        }
+        if let Some(&first) = self.haptic_names.get(name) {
+            let message = format!(
+                "`{name}` names another `{}` declaration: a `{}` declaration has a name no other `{}` declaration of the Experience has",
+                words::HAPTIC,
+                words::HAPTIC,
+                words::HAPTIC
+            );
+            let also = self
+                .haptics
+                .get(first)
+                .map(|info| vec![Seen { file: info.file, at: info.syntax.name.span, note: format!("the first `{name}` is here") }])
+                .unwrap_or_default();
+            self.raise(Raised { also, ..Raised::new(file, haptic.name.span, ids::HAPTIC_TWICE, message, ids::HAPTIC_TWICE.remedy()) });
+            return;
+        }
+        let before = self.refusals.len();
+        let checked = match &haptic.body {
+            syn::HapticBody::Preset { preset, intensity } => {
+                self.meter.charge(preset.text.len());
+                if !words::HAPTIC_PRESETS.contains(&preset.text.as_str()) {
+                    let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
+                    let message = if self.haptic_names.contains_key(preset.text.as_str()) {
+                        format!(
+                            "`\"{}\"` is not a built-in haptic preset: a `{}` preset alias must reference one of the 11 built-in presets ({presets})",
+                            preset.text,
+                            words::HAPTIC
+                        )
+                    } else {
+                        format!("`\"{}\"` is not a built-in haptic preset: choose one of {presets}", preset.text)
+                    };
+                    self.refuse(file, preset.span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy());
+                }
+                let mut intensity_val: Option<f64> = None;
+                let mut intensity_span: Option<Span> = None;
+                if let Some(expr) = intensity {
+                    match haptic_pulse_number_literal(expr) {
+                        Some(n) if n.is_finite() && (0.0..=1.0).contains(&n) => {
+                            intensity_val = Some(n);
+                            intensity_span = Some(expr.span);
+                        }
+                        Some(n) => {
+                            let message = format!("`intensity={n}` is outside `0` to `1`: haptic intensity must be between `0` and `1`");
+                            self.refuse(file, expr.span, ids::HAPTIC_INTENSITY, message, ids::HAPTIC_INTENSITY.remedy());
+                        }
+                        None => {
+                            let message = format!("`{}=` must be a finite number literal from `0` to `1`", words::INTENSITY);
+                            self.refuse(file, expr.span, ids::HAPTIC_INTENSITY, message, ids::HAPTIC_INTENSITY.remedy());
+                        }
+                    }
+                }
+                if !haptic.broken && self.refusals.len() == before {
+                    Some(HapticDecl {
+                        file: FileId(file),
+                        span: haptic.span,
+                        word: haptic.word,
+                        name: haptic.name.clone(),
+                        body: HapticDeclBody::Preset {
+                            preset: preset.text.clone(),
+                            preset_span: preset.span,
+                            intensity: intensity_val,
+                            intensity_span,
+                        },
+                    })
+                } else {
+                    None
+                }
+            }
+            syn::HapticBody::Pattern { pulses } => {
+                if pulses.is_empty() {
+                    if !haptic.broken {
+                        let message = format!(
+                            "`{}` has no pulses beneath it: write at least one pulse line such as `0ms duration=20ms`",
+                            words::HAPTIC
+                        );
+                        self.refuse(file, haptic.word, ids::HAPTIC_EMPTY, message, ids::HAPTIC_EMPTY.remedy());
+                    }
+                    None
+                } else {
+                    let timed = matches!(pulses.first().map(|pulse| pulse.at), Some(syn::FrameAt::Time(_)));
+                    let checked_pulses = self.check_haptic_pulses(file, pulses, timed, "this haptic pattern");
+                    if !haptic.broken && self.refusals.len() == before && !checked_pulses.is_empty() {
+                        Some(HapticDecl {
+                            file: FileId(file),
+                            span: haptic.span,
+                            word: haptic.word,
+                            name: haptic.name.clone(),
+                            body: HapticDeclBody::Pattern { timed, pulses: checked_pulses },
+                        })
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        self.haptic_names.insert(name, self.haptics.len());
+        self.haptics.push(HapticInfo { file, syntax: haptic, checked });
+    }
+
+    /// Resolve a quoted preset name written in an action `haptic "<name>"` or
+    /// test `expect [not] haptic "<name>"`: returns the built-in preset name
+    /// and any declared default intensity from a top-level preset alias.
+    pub(super) fn resolve_haptic_preset(&mut self, file: usize, span: Span, lit: &str) -> Option<(String, Option<f64>)> {
+        if words::HAPTIC_PRESETS.contains(&lit) {
+            return Some((lit.to_string(), None));
+        }
+        if let Some(&idx) = self.haptic_names.get(lit) {
+            let (decl_file, name_span, resolved) = {
+                let info = self.haptics.get(idx)?;
+                let resolved = match info.checked.as_ref() {
+                    Some(HapticDecl {
+                        body: HapticDeclBody::Preset { preset, intensity, .. },
+                        ..
+                    }) => Some(Ok((preset.clone(), *intensity))),
+                    Some(HapticDecl { body: HapticDeclBody::Pattern { .. }, .. }) => Some(Err(())),
+                    None => None,
+                };
+                (info.file, info.syntax.name.span, resolved)
+            };
+            return match resolved {
+                Some(Ok(found)) => Some(found),
+                Some(Err(())) => {
+                    let message = format!(
+                        "`\"{lit}\"` is a multi-pulse `{}` pattern, not a preset: use `{} \"{lit}\"` inside a `{}` block, or pass a built-in preset or `{}` preset alias here",
+                        words::HAPTIC,
+                        words::HAPTIC,
+                        words::KEYFRAMES,
+                        words::HAPTIC
+                    );
+                    let also = vec![Seen {
+                        file: decl_file,
+                        at: name_span,
+                        note: format!("`{lit}` is declared as a multi-pulse pattern here"),
+                    }];
+                    self.raise(Raised { also, ..Raised::new(file, span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy()) });
+                    None
+                }
+                None => None,
+            };
+        }
+        if self.tops_lost || self.broken_tops.contains(lit) {
+            return None;
+        }
+        let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
+        let message = format!("`\"{lit}\"` is not a built-in haptic preset or declared `{}` alias: choose one of {presets}", words::HAPTIC);
+        self.refuse(file, span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy());
+        None
     }
 
     /// Each block, checked once every function's body is: a frame's value
@@ -284,7 +455,17 @@ impl<'a> Checker<'a> {
                 first = Some(frame);
             }
         }
-        let timed = matches!(first.map(|frame| frame.at), Some(syn::FrameAt::Time(_)));
+        let timed = match first {
+            Some(frame) => matches!(frame.at, syn::FrameAt::Time(_)),
+            None => syntax
+                .haptics
+                .first()
+                .and_then(|track| track.reference.as_ref())
+                .and_then(|target| self.haptic_names.get(target.text.as_str()).copied())
+                .and_then(|idx| self.haptics.get(idx))
+                .and_then(|info| info.checked.as_ref())
+                .is_some_and(|decl| matches!(decl.body, HapticDeclBody::Pattern { timed: true, .. })),
+        };
         // A block the reader refused a line of is not judged as a whole.
         if !syntax.broken {
             self.headings_mixed(file, syntax);
@@ -319,7 +500,7 @@ impl<'a> Checker<'a> {
             }
             headings.push(HeadingDecl { span: heading.span, id: heading.name.clone(), frames, from: None, to: None });
         }
-        let haptic = self.check_haptic_tracks(file, syntax, timed);
+        let (haptic, haptic_broken) = self.check_haptic_tracks(file, syntax, timed);
         let length = timed.then(|| {
             let last = |frames: &[FrameDecl]| frames.iter().map(|frame| frame.at).fold(0.0, f64::max); // unmetered: each frame charged as it was read
             let visual = headings.iter().map(|heading| last(&heading.frames)).fold(last(&frames), f64::max); // unmetered: each heading charged as it was read
@@ -342,7 +523,7 @@ impl<'a> Checker<'a> {
         if let Some((cue, head, _)) = &cue {
             self.cue_plays(file, syntax, cue, *head, length, work_start, work_end);
         }
-        if syntax.broken || self.refusals.len() > before {
+        if syntax.broken || haptic_broken || self.refusals.len() > before {
             return None;
         }
         for heading_index in self.meter.each(deferred_here) {
@@ -354,9 +535,15 @@ impl<'a> Checker<'a> {
         Some(KeyframesDecl { file: out::FileId(file), span: syntax.span, name: syntax.name.clone(), timed, frames, headings, haptic, work_start, work_end, fps, quantize, off_frame, quantize_alone, cue })
     }
 
-    /// Check the optional bare `haptic` sensory track inside a `keyframes` block.
-    fn check_haptic_tracks(&mut self, file: usize, syntax: &'a syn::Keyframes, timed: bool) -> Option<HapticTrackDecl> {
-        let first = syntax.haptics.first()?;
+    /// Check the optional bare `haptic` sensory track (or `haptic "<name>"`
+    /// pattern reference) inside a `keyframes` block. Returns `(track, broken)`,
+    /// where `broken` is `true` when a referenced top-level `haptic` declaration
+    /// was already refused or unread, so this `keyframes` block skips cascading
+    /// downstream refusals.
+    fn check_haptic_tracks(&mut self, file: usize, syntax: &'a syn::Keyframes, timed: bool) -> (Option<HapticTrackDecl>, bool) {
+        let Some(first) = syntax.haptics.first() else {
+            return (None, false);
+        };
         for extra in self.meter.each(syntax.haptics.iter().skip(1)) {
             let message = format!("`{}` already has a `{}` track: a block holds at most one", syntax.name.text, words::HAPTIC);
             let also = vec![Seen { file, at: first.word, note: format!("the first `{}` heading is here", words::HAPTIC) }];
@@ -366,21 +553,121 @@ impl<'a> Checker<'a> {
             let message = format!("`{}` takes no attributes on its heading line", words::HAPTIC);
             self.refuse(file, attr.name.span, ids::HAPTIC_HEADING_ATTR, message, ids::HAPTIC_HEADING_ATTR.remedy());
         }
+        if let Some(target) = &first.reference {
+            self.meter.charge(target.text.len());
+            let Some(&idx) = self.haptic_names.get(target.text.as_str()) else {
+                if self.tops_lost || self.broken_tops.contains(target.text.as_str()) {
+                    return (None, true);
+                }
+                let message = format!("no top-level `{}` pattern named `\"{}\"` is declared in this Experience", words::HAPTIC, target.text);
+                self.refuse(file, target.span, ids::HAPTIC_PATTERN, message, ids::HAPTIC_PATTERN.remedy());
+                return (None, false);
+            };
+            enum PatternLookup {
+                Pattern { decl_file: FileId, pattern_timed: bool, pulses: Vec<HapticPulseDecl>, name_span: Span },
+                Preset { decl_file: usize, name_span: Span },
+                Broken,
+            }
+            let lookup = match self.haptics.get(idx) {
+                Some(info) => match info.checked.as_ref() {
+                    Some(HapticDecl {
+                        file: decl_file,
+                        body: HapticDeclBody::Pattern { timed: pattern_timed, pulses },
+                        ..
+                    }) => PatternLookup::Pattern {
+                        decl_file: *decl_file,
+                        pattern_timed: *pattern_timed,
+                        pulses: pulses.clone(),
+                        name_span: info.syntax.name.span,
+                    },
+                    Some(HapticDecl { body: HapticDeclBody::Preset { .. }, .. }) => PatternLookup::Preset {
+                        decl_file: info.file,
+                        name_span: info.syntax.name.span,
+                    },
+                    None => PatternLookup::Broken,
+                },
+                None => PatternLookup::Broken,
+            };
+            return match lookup {
+                PatternLookup::Pattern { decl_file, pattern_timed, pulses, name_span } => {
+                    if pattern_timed != timed {
+                        let (block_kind, pattern_kind) = if timed { ("times", "percents") } else { ("percents", "times") };
+                        let message = format!(
+                            "this block's frames are {block_kind}, and haptic pattern `\"{}\"` uses {pattern_kind}: a block's frames and haptic pulses must use the same units",
+                            target.text
+                        );
+                        let also = vec![Seen {
+                            file: decl_file.0,
+                            at: name_span,
+                            note: format!("`{}` is declared here", target.text),
+                        }];
+                        self.raise(Raised { also, ..Raised::new(file, target.span, ids::KEYFRAMES_MIXED, message, ids::KEYFRAMES_MIXED.remedy()) });
+                        return (None, false);
+                    }
+                    self.meter.charge(pulses.len());
+                    (
+                        Some(HapticTrackDecl {
+                            span: first.span,
+                            word: first.word,
+                            reference: Some(target.clone()),
+                            pulses_file: decl_file,
+                            pulses,
+                        }),
+                        false,
+                    )
+                }
+                PatternLookup::Preset { decl_file, name_span } => {
+                    let message = format!(
+                        "`\"{}\"` is a `{}` preset alias, not a multi-pulse pattern: use `{} \"{}\"` in an action, or reference a multi-pulse `{}` pattern inside `{}`",
+                        target.text,
+                        words::HAPTIC,
+                        words::HAPTIC,
+                        target.text,
+                        words::HAPTIC,
+                        words::KEYFRAMES
+                    );
+                    let also = vec![Seen {
+                        file: decl_file,
+                        at: name_span,
+                        note: format!("`{}` is declared as a preset alias here", target.text),
+                    }];
+                    self.raise(Raised { also, ..Raised::new(file, target.span, ids::HAPTIC_PATTERN, message, ids::HAPTIC_PATTERN.remedy()) });
+                    (None, false)
+                }
+                PatternLookup::Broken => (None, true),
+            };
+        }
         if first.pulses.is_empty() {
             if !syntax.broken {
                 let message = format!("`{}` has no pulses beneath it: write at least one pulse line such as `0ms duration=20ms`", words::HAPTIC);
                 self.refuse(file, first.word, ids::HAPTIC_EMPTY, message, ids::HAPTIC_EMPTY.remedy());
             }
-            return None;
+            return (None, false);
         }
+        let pulses = self.check_haptic_pulses(file, &first.pulses, timed, "this block");
+        (
+            Some(HapticTrackDecl {
+                span: first.span,
+                word: first.word,
+                reference: None,
+                pulses_file: FileId(file),
+                pulses,
+            }),
+            false,
+        )
+    }
+
+    /// Validate a sequence of haptic pulse lines (used by both top-level
+    /// `haptic <name>` multi-pulse patterns and inline `keyframes` `haptic` tracks).
+    fn check_haptic_pulses(&mut self, file: usize, pulses_syn: &'a [syn::Frame], timed: bool, subject: &str) -> Vec<HapticPulseDecl> {
         let mut pulses: Vec<HapticPulseDecl> = Vec::new();
-        for pulse in self.meter.each(&first.pulses) {
+        for pulse in self.meter.each(pulses_syn) {
             let at = match (pulse.at, timed) {
                 (syn::FrameAt::Time(t), true) => t,
                 (syn::FrameAt::Percent(p), false) => p,
                 (_, _) => {
                     let (first_kind, this_kind) = if timed { ("a time", "a percent") } else { ("a percent", "a time") };
-                    let message = format!("this block's first frame is {first_kind}, and this one is {this_kind}: a block's frames are all percents or all times");
+                    let message = format!("{subject}'s first frame is {first_kind}, and this one is {this_kind}: all pulses must be percents or all times");
                     self.refuse(file, pulse.head, ids::KEYFRAMES_MIXED, message, ids::KEYFRAMES_MIXED.remedy());
                     continue;
                 }
@@ -469,7 +756,7 @@ impl<'a> Checker<'a> {
                 intensity_span,
             });
         }
-        Some(HapticTrackDecl { span: first.span, word: first.word, pulses })
+        pulses
     }
 
     /// Each line of a block unlike its first: a frame under no heading in

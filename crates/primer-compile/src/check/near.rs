@@ -1356,7 +1356,7 @@ pub(super) fn declared_name(declaration: &syn::Declaration) -> Option<&syn::Name
         syn::Declaration::Style(style) => &style.name,
         syn::Declaration::Event(event) => &event.name,
         syn::Declaration::Tag(tag) => &tag.name,
-        syn::Declaration::Theme(_) | syn::Declaration::Font(_) | syn::Declaration::Keyframes(_) => return None,
+        syn::Declaration::Theme(_) | syn::Declaration::Font(_) | syn::Declaration::Keyframes(_) | syn::Declaration::Haptic(_) => return None,
     })
 }
 

@@ -125,6 +125,18 @@ pub(crate) const WORDS: &[Word] = &[
         "Declares an animation `animation=` plays: one frame a line, as `50% opacity=0.4`, or each moved element's quoted `id` with its frames beneath.",
         MOTION,
     ),
+    word(
+        HAPTIC,
+        Place::Top,
+        "Declares a named haptic preset alias (`haptic confirm = \"success\"`) or reusable multi-pulse pattern for `keyframes`.",
+        HAPTICS,
+    ),
+    word(
+        INTENSITY,
+        Place::Top,
+        "Optional `0..=1` default strength on a top-level `haptic` preset alias: `haptic tap = \"light\" intensity=0.6`.",
+        HAPTICS,
+    ),
     word(EVENT, Place::Top, "Something that happens, with values, that an Experience can start on: `event client signed_up(plan: string)`.", HEARD),
     word(GOAL, Place::Top, "At the top of the root's file, names the one event this Experience measures and its time limit: `goal \"$purchase_completed\" within 14d`.", GOAL_LINE),
     word(WITHIN, Place::Top, "Sets the time limit on a `goal` line, in whole minutes up to 90 days: `goal \"$purchase_completed\" within 14d`.", GOAL_LINE),

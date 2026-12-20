@@ -9,8 +9,8 @@ pub(crate) const ORDER: u32 = 473;
 pub const HAPTIC_PRESET: Kind = Kind {
     id: "haptic.preset",
     unit: Unit::Place,
-    rule: "A `haptic` preset must be one of the 11 built-in presets: `\"selection\"`, `\"light\"`, `\"medium\"`, `\"heavy\"`, `\"soft\"`, `\"rigid\"`, `\"success\"`, `\"warning\"`, `\"error\"`, `\"nudge\"`, or `\"buzz\"`.",
-    fix: "Replace the preset name with one of the 11 built-in haptic presets.",
+    rule: "A `haptic` preset must be one of the 11 built-in presets (`\"selection\"`, `\"light\"`, `\"medium\"`, `\"heavy\"`, `\"soft\"`, `\"rigid\"`, `\"success\"`, `\"warning\"`, `\"error\"`, `\"nudge\"`, or `\"buzz\"`) or a declared `haptic` preset alias.",
+    fix: "Replace the preset name with one of the 11 built-in haptic presets or a declared `haptic` preset alias.",
     wrong: wrong(
         main!("\
 event client tapped()

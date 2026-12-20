@@ -20,7 +20,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(MOVE_DURATION, Place::Animator, "On a `to` line, how long the two states mix as the layer moves, a time: `duration=200ms`. With none, the move is instant.", CHEER),
     word(EXIT_TIME, Place::Animator, "On a `to` line, how far through the state's animation the move waits, a percent or a time: `exit-time=100%`.", CHEER),
     word(STATE_ACTION, Place::Animator, "On a state, names the action it runs each time the layer enters it: `entered=cheered`.", CHEER),
-    word(HAPTIC, Place::Animator, "Inside `keyframes`, a bare `haptic` track of timed or percent pulse lines (`100ms duration=30ms intensity=0.8`).", HAPTICS),
+    word(HAPTIC, Place::Animator, "Inside `keyframes`, a bare `haptic` track of pulses or `haptic \"<name>\"` referencing a top-level `haptic` pattern.", HAPTICS),
     word(
         SCROLL_TIMELINE,
         Place::Attribute,

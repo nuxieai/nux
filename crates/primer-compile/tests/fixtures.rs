@@ -33,6 +33,7 @@ fn names(file: &File) -> Vec<&str> {
             Declaration::Theme(_) => "theme",
             Declaration::Font(_) => "font",
             Declaration::Keyframes(declared) => declared.name.text.as_str(),
+            Declaration::Haptic(declared) => declared.name.text.as_str(),
             Declaration::Tag(declared) => declared.name.text.as_str(),
         })
         .collect()

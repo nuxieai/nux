@@ -905,6 +905,24 @@ impl Found {
                     }
                 }
             }
+            syn::Declaration::Haptic(haptic) => {
+                self.at(HAPTIC, place);
+                match &haptic.body {
+                    syn::HapticBody::Preset { intensity, .. } => {
+                        self.at(EQUALS, Place::Mark);
+                        if let Some(intensity) = intensity {
+                            self.at(INTENSITY, place);
+                            self.at(EQUALS, Place::Mark);
+                            self.value(intensity);
+                        }
+                    }
+                    syn::HapticBody::Pattern { pulses } => {
+                        for pulse in pulses {
+                            self.attributes(&pulse.attributes);
+                        }
+                    }
+                }
+            }
             syn::Declaration::Event(event) => {
                 self.at(EVENT, place);
                 if let Some(at) = event.place {
