@@ -769,3 +769,70 @@ component App
     assert!(!caps.contains(&RequiredCapability::Microphone));
     assert!(!caps.contains(&RequiredCapability::StorePurchase));
 }
+
+#[test]
+fn health_auth_and_system_libraries_check_and_emit_required_capabilities() {
+    use primer_compile::Header;
+    use primer_plan::RequiredCapability;
+
+    let source = r#"use HealthAvailability, HealthAccessResult, healthAvailability, requestHealthAccess from "nux/health"
+use AuthCredential, WebAuthResult, BiometricCapability, BiometricResult from "nux/auth"
+use biometricCapability, signInWithApple, signInWithGoogle, authenticatePasskey, authenticateWeb, authenticateBiometric from "nux/auth"
+use ShareResult, PickedMediaItem, MediaPickResult, ContactPickResult, share, pickMedia, pickContact from "nux/system"
+
+event client opened()
+
+component App
+  resource health_avail = healthAvailability()
+  resource bio = biometricCapability()
+  mutation m_health: HealthAccessResult
+  mutation m_apple: AuthCredential
+  mutation m_google: AuthCredential
+  mutation m_passkey: AuthCredential
+  mutation m_web: WebAuthResult
+  mutation m_bio: BiometricResult
+  mutation m_share: ShareResult
+  mutation m_media: MediaPickResult
+  mutation m_contact: ContactPickResult
+
+  derive health_ready = health_avail.state == "available" and health_avail.platform_provider == "healthkit"
+  derive has_face_id = bio.available and bio.kind == "face_id"
+
+  on opened
+    run_all
+
+  action run_all
+    send m_health = requestHealthAccess(read=["steps", "sleep", "heart_rate", "menstrual_flow"], write=["workouts", "water"])
+    send m_apple = signInWithApple(scopes=["email", "full_name"])
+    send m_google = signInWithGoogle(auto_select=true)
+    send m_passkey = authenticatePasskey(challenge="nonce-123")
+    send m_web = authenticateWeb(url="https://auth.example.com/oauth", callback_scheme="myapp", ephemeral=true)
+    send m_bio = authenticateBiometric(reason="Unlock your vault", allow_passcode=true)
+    send m_share = share(text="Check this out", url="https://example.com", title="Share")
+    send m_media = pickMedia(kind="images", limit=3)
+    send m_contact = pickContact()
+"#;
+    let checked = support::clean(&[("main.pr", source)], "main");
+    let plan = primer_compile::emit(
+        &checked,
+        &Header { app: "test.app", experience: "phase3", version: 1 },
+    )
+    .expect("emits plan");
+    let caps = plan.required_capabilities();
+    assert_eq!(
+        caps,
+        vec![
+            RequiredCapability::Health,
+            RequiredCapability::AuthApple,
+            RequiredCapability::AuthGoogle,
+            RequiredCapability::AuthPasskey,
+            RequiredCapability::AuthWeb,
+            RequiredCapability::AuthBiometric,
+            RequiredCapability::SystemShare,
+            RequiredCapability::SystemPickMedia,
+            RequiredCapability::SystemPickContact,
+        ]
+    );
+    assert!(!caps.contains(&RequiredCapability::Camera));
+    assert!(!caps.contains(&RequiredCapability::StorePurchase));
+}

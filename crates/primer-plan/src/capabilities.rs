@@ -39,6 +39,15 @@ pub enum RequiredCapability {
     StoreReview,
     StoreManageSubscriptions,
     StoreRedeemOfferCode,
+    Health,
+    AuthApple,
+    AuthGoogle,
+    AuthPasskey,
+    AuthWeb,
+    AuthBiometric,
+    SystemShare,
+    SystemPickMedia,
+    SystemPickContact,
 }
 
 impl RequiredCapability {
@@ -70,6 +79,15 @@ impl RequiredCapability {
             Self::StoreReview => "nux/store.review",
             Self::StoreManageSubscriptions => "nux/store.manage_subscriptions",
             Self::StoreRedeemOfferCode => "nux/store.redeem_offer_code",
+            Self::Health => "nux/health.health",
+            Self::AuthApple => "nux/auth.apple",
+            Self::AuthGoogle => "nux/auth.google",
+            Self::AuthPasskey => "nux/auth.passkey",
+            Self::AuthWeb => "nux/auth.web",
+            Self::AuthBiometric => "nux/auth.biometric",
+            Self::SystemShare => "nux/system.share",
+            Self::SystemPickMedia => "nux/system.pick_media",
+            Self::SystemPickContact => "nux/system.pick_contact",
         }
     }
 
@@ -121,6 +139,17 @@ impl RequiredCapability {
             ("nux/store", "requestReview") => Some(Self::StoreReview),
             ("nux/store", "manageSubscriptions") => Some(Self::StoreManageSubscriptions),
             ("nux/store", "redeemOfferCode") => Some(Self::StoreRedeemOfferCode),
+            ("nux/health", "healthAvailability" | "requestHealthAccess") => Some(Self::Health),
+            ("nux/auth", "signInWithApple") => Some(Self::AuthApple),
+            ("nux/auth", "signInWithGoogle") => Some(Self::AuthGoogle),
+            ("nux/auth", "authenticatePasskey") => Some(Self::AuthPasskey),
+            ("nux/auth", "authenticateWeb") => Some(Self::AuthWeb),
+            ("nux/auth", "biometricCapability" | "authenticateBiometric") => {
+                Some(Self::AuthBiometric)
+            }
+            ("nux/system", "share") => Some(Self::SystemShare),
+            ("nux/system", "pickMedia") => Some(Self::SystemPickMedia),
+            ("nux/system", "pickContact") => Some(Self::SystemPickContact),
             _ => None,
         }
     }

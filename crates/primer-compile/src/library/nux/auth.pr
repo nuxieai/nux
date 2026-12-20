@@ -1,0 +1,24 @@
+shape AuthCredential
+  status: enum<"completed", "canceled", "failed", "unavailable">
+  provider: enum<"apple", "google", "passkey">
+  token: option<string>
+  email: option<string>
+  display_name: option<string>
+
+shape WebAuthResult
+  status: enum<"completed", "canceled", "failed">
+  callback_url: option<string>
+
+shape BiometricCapability
+  kind: enum<"none", "face_id", "touch_id", "fingerprint", "face", "biometric">
+  available: boolean
+
+shape BiometricResult
+  status: enum<"authenticated", "canceled", "fallback", "failed", "unavailable">
+
+source client biometricCapability(): BiometricCapability
+send client signInWithApple(scopes: option<enum<"email", "full_name">[]>): AuthCredential
+send client signInWithGoogle(auto_select: option<boolean>): AuthCredential
+send client authenticatePasskey(challenge: option<string>): AuthCredential
+send client authenticateWeb(url: string, callback_scheme: string, ephemeral: option<boolean>): WebAuthResult
+send client authenticateBiometric(reason: string, allow_passcode: option<boolean>): BiometricResult
