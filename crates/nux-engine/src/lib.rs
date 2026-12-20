@@ -60,8 +60,10 @@ pub use flight::{
 };
 pub use haptic::{
     EngineHapticCommand, EngineHapticCommandKind, EngineHapticPulse, HAPTIC_PRESET_NAMES,
-    HapticQueue, MAX_ENGINE_HAPTIC_PLAYS_PER_STEP, MAX_HAPTIC_DURATION_MS, MIN_HAPTIC_DURATION_MS,
-    canonical_haptic_preset, preset_total_duration_ms,
+    HapticQueue, MAX_ENGINE_HAPTIC_PLAYS_PER_STEP, MAX_HAPTIC_DURATION_MS, MAX_SCRIPT_HAPTIC_AT_MS,
+    MAX_SCRIPT_HAPTIC_PULSES_PER_CALL, MIN_HAPTIC_DURATION_MS, ScriptHapticPulse,
+    ScriptHapticRequest, canonical_haptic_preset, normalize_script_pulses,
+    preset_total_duration_ms, push_coalesced_script_haptic,
 };
 pub use id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, FilterId, ImageId, Model3dId, NodeId, NodeIdx,

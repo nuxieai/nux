@@ -2407,6 +2407,7 @@ impl Scene {
             if self.scripts.release_sleeping_captures(&self.tree) {
                 self.revision = self.revision.saturating_add(1);
             }
+            self.flush_script_haptics();
         }
         let parent = self.tree.parent(idx);
         if parent.is_some() && self.tree.kind(parent).is_layout_box() {
@@ -4400,10 +4401,75 @@ impl Scene {
         next
     }
 
+    fn stop_invisible_script_haptics(&mut self) {
+        for (node, owner_id) in self.scripts.active_haptic_owners() {
+            if !crate::haptic::is_haptic_owner_visible(&self.tree, node) {
+                self.haptics.stop_owner(owner_id);
+            }
+        }
+        for (node, owner_id) in self.scene3d.active_haptic_owners() {
+            if !crate::haptic::is_haptic_owner_visible(&self.tree, node) {
+                self.haptics.stop_owner(owner_id);
+            }
+        }
+    }
+
+    fn flush_script_haptics(&mut self) {
+        for owner_id in self.scripts.take_stopped_haptic_owners() {
+            self.haptics.stop_owner(owner_id);
+        }
+        for owner_id in self.scene3d.take_stopped_haptic_owners() {
+            self.haptics.stop_owner(owner_id);
+        }
+        let pending_scripts = self.scripts.take_pending_haptics();
+        let pending_scene3d = self.scene3d.take_pending_haptics();
+        for (node, owner_id, reqs) in pending_scripts.into_iter().chain(pending_scene3d) {
+            if owner_id == 0 {
+                continue;
+            }
+            let visible = crate::haptic::is_haptic_owner_visible(&self.tree, node);
+            for req in reqs {
+                match req {
+                    crate::haptic::ScriptHapticRequest::Stop => {
+                        self.haptics.stop_owner(owner_id);
+                    }
+                    crate::haptic::ScriptHapticRequest::Preset { preset, intensity } => {
+                        if visible {
+                            self.haptics.queue_preset(owner_id, 0.0, preset, intensity);
+                        }
+                    }
+                    crate::haptic::ScriptHapticRequest::Pulses(pulses) => {
+                        if visible {
+                            self.haptics.queue_pulse_pattern(owner_id, pulses);
+                        }
+                    }
+                }
+            }
+        }
+        self.stop_invisible_script_haptics();
+    }
+
+    /// Discard unpublished haptic plays across `HapticQueue`, `ScriptTable`, and
+    /// `Scene3dTable` while preserving teardown `Stop`s for already-published
+    /// active owners (used when a host driver faults mid-step).
+    pub(crate) fn discard_pending_haptics(&mut self) {
+        for owner_id in self.scripts.take_stopped_haptic_owners() {
+            self.haptics.stop_owner(owner_id);
+        }
+        for owner_id in self.scene3d.take_stopped_haptic_owners() {
+            self.haptics.stop_owner(owner_id);
+        }
+        self.scripts.discard_pending_haptics();
+        self.scene3d.discard_pending_haptics();
+        self.stop_invisible_script_haptics();
+        self.haptics.discard_pending();
+    }
+
     fn drain_scene3d_events_ordered(&mut self) {
         use crate::scene3d::{
             MAX_PENDING_SCENE3D_EVENTS, MAX_SCENE3D_PENDING_EVENT_BYTES, script_event_bytes,
         };
+        self.flush_script_haptics();
         if let Some((owner_node, cursor_opt)) = self.scripts.take_cursor_override() {
             match cursor_opt {
                 Some(c) => {
@@ -6351,6 +6417,9 @@ impl Scene {
         bound_pending_reports: bool,
         run_scene3d_advance: bool,
     ) -> AdvanceStats {
+        // Advance the haptic expiry clock first so expired owners auto-retire
+        // before any script, `<scene3d>`, or motion callback runs this step.
+        self.haptics.advance_clock(dt);
         // Drop focus if the focused node is no longer focusable, visible, awake, or enabled.
         if let Some(focused) = self.input.focused_node() {
             let valid = self.tree.is_idx_alive(focused)
@@ -6431,7 +6500,6 @@ impl Scene {
 
         self.motions
             .unbind_dead_follow_sources(&self.tree, &mut self.haptics);
-        self.haptics.advance_clock(dt);
         let follow_sources = &self.follow_sources;
         let presentation_progress = &self.presentation_progress;
         let scrolls_ref = &self.scrolls;
@@ -7883,6 +7951,8 @@ impl Scene {
                                 Some(ObjectRef::Id(id)),
                                 protocol,
                             );
+                            let haptic_owner = self.haptics.alloc_owner();
+                            self.scripts.set_haptic_owner_id(script_id, haptic_owner);
                             self.tree.set_payload(node_id.idx, script_id.0);
                             if node_kind == NodeKind::ScriptedLayout {
                                 self.layout.alloc_leaf(node_id.idx);
@@ -8041,6 +8111,8 @@ impl Scene {
                             let sid = self
                                 .scene3d
                                 .alloc_scene3d(node_id.idx, Some(ObjectRef::Id(id)));
+                            let haptic_owner = self.haptics.alloc_owner();
+                            self.scene3d.set_haptic_owner_id(sid, haptic_owner);
                             self.tree.set_payload(node_id.idx, sid.0);
                         }
                         NodeKind::Scene3dEventSlot => {
@@ -8471,6 +8543,7 @@ impl Scene {
                         if self.scripts.release_sleeping_captures(&self.tree) {
                             self.revision = self.revision.saturating_add(1);
                         }
+                        self.flush_script_haptics();
                     }
                 }
                 CommandRecord::BeginFlights { flights } => {
@@ -8652,6 +8725,9 @@ impl Scene {
                     }
                     self.scripts
                         .retire_script(ScriptId(self.tree.payload(r_idx)));
+                    for owner_id in self.scripts.take_stopped_haptic_owners() {
+                        self.haptics.stop_owner(owner_id);
+                    }
                     if self.script_cursor_owner == Some(r_idx) {
                         self.script_cursor_owner = None;
                         self.script_cursor_override = None;
@@ -8752,6 +8828,9 @@ impl Scene {
                 NodeKind::Scene3d => {
                     self.scene3d
                         .retire_scene3d(Scene3dId(self.tree.payload(r_idx)));
+                    for owner_id in self.scene3d.take_stopped_haptic_owners() {
+                        self.haptics.stop_owner(owner_id);
+                    }
                     if self.pending_script_event_count > 0 {
                         let before = self.pending_ordered_reports.len();
                         self.pending_ordered_reports.retain(|rep| {
@@ -9446,6 +9525,7 @@ impl Scene {
                         }
                     }
                     if self.scripts.set_input_property(slot_id, property, value) {
+                        self.flush_script_haptics();
                         return true;
                     }
                 }

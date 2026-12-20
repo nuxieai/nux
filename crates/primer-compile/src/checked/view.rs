@@ -830,6 +830,7 @@ pub struct Canvas {
     pub shaders: Arc<[String]>,
     pub inputs: Vec<CanvasInput>,
     pub events: Vec<Scene3dEvent>,
+    pub has_haptics: bool,
 }
 
 impl Canvas {
@@ -1049,6 +1050,7 @@ pub struct Scene3d {
     pub reduce_motion: u32,
     pub inputs: Vec<Scene3dInput>,
     pub events: Vec<Scene3dEvent>,
+    pub has_haptics: bool,
 }
 
 impl Scene3d {

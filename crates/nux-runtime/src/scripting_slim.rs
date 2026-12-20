@@ -216,6 +216,86 @@ impl PartialEq<&str> for ScriptCoreString {
     }
 }
 
+/// Maximum number of pulses accepted in a single Luau `context:haptic(...)` call.
+pub const MAX_SCRIPT_HAPTIC_PULSES_PER_CALL: usize = 64;
+
+/// Maximum relative onset timestamp (`at`, in milliseconds) for a Luau haptic pulse.
+pub const MAX_SCRIPT_HAPTIC_AT_MS: u32 = 30_000;
+
+/// Minimum physical pulse duration in milliseconds.
+pub const MIN_SCRIPT_HAPTIC_DURATION_MS: u32 = 1;
+
+/// Maximum physical pulse duration in milliseconds.
+pub const MAX_SCRIPT_HAPTIC_DURATION_MS: u32 = 10_000;
+
+/// Closed set of 11 built-in perceptual haptic preset names.
+pub const SCRIPT_HAPTIC_PRESET_NAMES: [&str; 11] = [
+    "selection",
+    "light",
+    "medium",
+    "heavy",
+    "soft",
+    "rigid",
+    "success",
+    "warning",
+    "error",
+    "nudge",
+    "buzz",
+];
+
+/// Returns the canonical `&'static str` for a built-in haptic preset name, if valid.
+pub fn canonical_script_haptic_preset(name: &str) -> Option<&'static str> {
+    SCRIPT_HAPTIC_PRESET_NAMES
+        .iter()
+        .copied()
+        .find(|&p| p == name)
+}
+
+/// One custom haptic pulse requested by a Luau script (`context:haptic(...)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptHapticPulse {
+    pub at_ms: f32,
+    pub duration_ms: u32,
+    pub intensity: f32,
+}
+
+/// Outbound haptic request queued by a Luau script instance.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptHapticRequest {
+    Preset {
+        preset: &'static str,
+        intensity: f32,
+    },
+    Pulses(Vec<ScriptHapticPulse>),
+    Stop,
+}
+
+/// Coalesce a per-instance pending [`ScriptHapticRequest`] queue in O(1) time
+/// and bounded space (`len <= 2`):
+/// - `Stop` drops any prior unpublished plays and keeps a single leading `Stop`.
+/// - `Preset` / `Pulses` replaces any trailing unpublished play while preserving
+///   a leading `Stop`.
+pub fn push_coalesced_script_haptic(
+    queue: &mut Vec<ScriptHapticRequest>,
+    req: ScriptHapticRequest,
+) {
+    match req {
+        ScriptHapticRequest::Stop => {
+            queue.clear();
+            queue.push(ScriptHapticRequest::Stop);
+        }
+        play => {
+            if matches!(
+                queue.last(),
+                Some(ScriptHapticRequest::Preset { .. } | ScriptHapticRequest::Pulses(_))
+            ) {
+                queue.pop();
+            }
+            queue.push(play);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptValue {
     Nil,
@@ -825,6 +905,11 @@ pub trait ScriptInstance {
     /// Drain outbound `context:emit(name, payload?)` events queued by this instance.
     /// Payload values are `ScriptValue::Nil`, `Number`, `Bool`, or `String`.
     fn drain_emitted_events(&mut self) -> Vec<(String, ScriptValue)> {
+        Vec::new()
+    }
+    /// Drain outbound `context:haptic(...)` / `context:stopHaptics()` requests
+    /// queued by this instance.
+    fn drain_haptic_requests(&mut self) -> Vec<ScriptHapticRequest> {
         Vec::new()
     }
     /// Take any pending desktop cursor override requested via `context:setCursor(keyword?)`.

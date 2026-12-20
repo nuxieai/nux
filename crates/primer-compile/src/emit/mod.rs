@@ -4854,9 +4854,10 @@ fn covered_element(element: &ElementDecl) {
     covered_view(children);
 }
 
-/// Whether a checked program uses any Phase 1 haptic feature: an imperative
-/// `haptic` action statement, a `keyframes` `haptic` track, or a read of
-/// `device.supportsHaptics`.
+/// Whether a checked program uses any haptic feature: an imperative
+/// `haptic` action statement, a `keyframes` `haptic` track, a read of
+/// `device.supportsHaptics`, or a Luau `context:haptic(...)` / `scene:haptic(...)`
+/// call inside `<canvas>` or `<scene3d>`.
 pub fn checked_uses_haptics(program: &Checked) -> bool {
     let meter = Meter::new(meter::budget(program.bytes));
     if meter.each(&program.keyframes).any(crate::checked::KeyframesDecl::has_haptics) {
@@ -4870,6 +4871,73 @@ pub fn checked_uses_haptics(program: &Checked) -> bool {
             if steps_contain_haptic(&action.steps, &meter) {
                 return true;
             }
+        }
+        if view_uses_luau_haptics(&component.view, &meter) {
+            return true;
+        }
+    }
+    false
+}
+
+fn view_uses_luau_haptics(nodes: &[ViewNode], meter: &Meter) -> bool {
+    let mut node_stack: Vec<&ViewNode> = Vec::new();
+    let mut elem_stack: Vec<&crate::checked::ElementDecl> = Vec::new();
+    for node in meter.each(nodes) {
+        node_stack.push(node);
+    }
+    loop {
+        meter.charge(1);
+        if let Some(el) = elem_stack.pop() {
+            if el.canvas.as_ref().is_some_and(|c| c.has_haptics)
+                || el.scene3d.as_ref().is_some_and(|s| s.has_haptics)
+            {
+                return true;
+            }
+            if let Some(svg) = &el.svg {
+                for svg_part in meter.each(&svg.parts) {
+                    elem_stack.push(svg_part);
+                }
+            }
+            if let Some(part) = &el.part {
+                for sub_part in meter.each(&part.parts) {
+                    elem_stack.push(sub_part);
+                }
+            }
+            for child in meter.each(&el.children) {
+                node_stack.push(child);
+            }
+            continue;
+        }
+        let Some(node) = node_stack.pop() else {
+            break;
+        };
+        match node {
+            ViewNode::Element(el) => elem_stack.push(el),
+            ViewNode::Use(used) => {
+                for child in meter.each(&used.children) {
+                    node_stack.push(child);
+                }
+            }
+            ViewNode::For(loop_node) => {
+                for child in meter.each(&loop_node.row.children) {
+                    node_stack.push(child);
+                }
+                for child in meter.each(&loop_node.body) {
+                    node_stack.push(child);
+                }
+            }
+            ViewNode::If { then, otherwise, .. } => {
+                node_stack.push(then);
+                if let Some(otherwise) = otherwise {
+                    node_stack.push(otherwise);
+                }
+            }
+            ViewNode::Match { cases, .. } => {
+                for case in meter.each(cases) {
+                    node_stack.push(&case.shows);
+                }
+            }
+            ViewNode::Children { .. } => {}
         }
     }
     false
@@ -5288,7 +5356,7 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                     return true;
                 }
             }
-            if let Some(crate::checked::Canvas { script: _, shaders: _, inputs, events }) = canvas {
+            if let Some(crate::checked::Canvas { script: _, shaders: _, inputs, events, has_haptics: _ }) = canvas {
                 for input in meter.each(inputs) {
                     if let crate::checked::CanvasInputValue::Value(shown) = &input.value
                         && shown_uses_device_supports_haptics(shown, device_shape, meter)
@@ -5389,6 +5457,7 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                     reduce_motion: _,
                     inputs,
                     events,
+                    has_haptics: _,
                 } = scene3d.as_ref();
                 let env_uses = environment.as_ref().is_some_and(|env| match env {
                     crate::checked::Scene3dEnvironment::Fixed(_) => false,

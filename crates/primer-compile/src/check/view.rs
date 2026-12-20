@@ -3037,6 +3037,7 @@ impl<'a> Checker<'a> {
                 shaders: Arc::clone(&loaded.analysis.unique_shaders),
                 inputs: canvas_inputs,
                 events,
+                has_haptics: loaded.analysis.has_haptics,
             }
         });
         let shader_geometry = {
@@ -3168,6 +3169,7 @@ impl<'a> Checker<'a> {
                 materials: Arc::clone(&loaded.cached.materials),
                 images: loaded.cached.images.clone(),
                 audio: Arc::clone(&loaded.cached.audio),
+                has_haptics: loaded.cached.analysis.has_haptics,
             })
         });
         let app_decl = out::AppElementDecl {

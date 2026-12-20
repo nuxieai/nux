@@ -1857,7 +1857,7 @@ impl EnginePlayer {
             }
             self.driver = Some(driver);
             if let Some(err) = driver_err {
-                self.scene.haptics.discard_pending();
+                self.scene.discard_pending_haptics();
                 return Err(err);
             }
         }

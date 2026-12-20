@@ -1479,3 +1479,158 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
         );
     }
 }
+
+#[test]
+fn external_canvas_script_backend_haptics_and_constant_parity() {
+    use nux::engine::{EngineHapticCommandKind, ObjectRef};
+
+    // Guard parity between nux-engine and nux-runtime haptic constants/presets.
+    assert_eq!(
+        nux::engine::HAPTIC_PRESET_NAMES,
+        nux_runtime::SCRIPT_HAPTIC_PRESET_NAMES
+    );
+    assert_eq!(
+        nux::engine::MAX_SCRIPT_HAPTIC_PULSES_PER_CALL,
+        nux_runtime::MAX_SCRIPT_HAPTIC_PULSES_PER_CALL
+    );
+    assert_eq!(
+        nux::engine::MAX_SCRIPT_HAPTIC_AT_MS,
+        nux_runtime::MAX_SCRIPT_HAPTIC_AT_MS
+    );
+    assert_eq!(
+        nux::engine::MIN_HAPTIC_DURATION_MS,
+        nux_runtime::MIN_SCRIPT_HAPTIC_DURATION_MS
+    );
+    assert_eq!(
+        nux::engine::MAX_HAPTIC_DURATION_MS,
+        nux_runtime::MAX_SCRIPT_HAPTIC_DURATION_MS
+    );
+
+    let bytecode = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                step = 0,
+                ctx = nil,
+                init = function(self, context)
+                    self.ctx = context
+                    context:haptic("heavy", 0.9)
+                    return true
+                end,
+                advance = function(self, dt)
+                    if dt <= 0 then
+                        return true
+                    end
+                    self.step += 1
+                    if self.step == 1 then
+                        -- Replace active play with stop + multi-pulse pattern via EngineScriptInstanceAdapter
+                        self.ctx:stopHaptics()
+                        self.ctx:haptic({
+                            { at = 15, duration = 60, intensity = 0.7 },
+                            { at = 120, duration = 40, intensity = 0.5 },
+                        })
+                    elseif self.step == 2 then
+                        -- Runtime error after queuing a haptic must discard new play and emit Stop
+                        self.ctx:haptic("buzz")
+                        error("boom")
+                    end
+                    return true
+                end,
+                draw = function(self, renderer)
+                    -- Draw-time haptic must be discarded
+                    if self.ctx ~= nil then
+                        self.ctx:haptic("error")
+                    end
+                end,
+            }
+        end
+        "#,
+    );
+
+    let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    {
+        let mut f = factory.borrow_mut();
+        host.borrow_mut()
+            .register_script("ext_haptic.luau", &bytecode, f.as_mut())
+            .expect("register external haptic canvas script");
+    }
+
+    let mut file = EngineFile::new_empty(200.0, 200.0).expect("file");
+    let (asset_id, _) = file.register_script("ext_haptic.luau", bytecode);
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("instantiate player");
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, asset_id);
+    player.apply_command_buffer(&b.finish()).expect("mount");
+
+    let r0 = player.step(&EngineStepInput::default()).expect("step 0");
+    assert_eq!(r0.haptic_commands.len(), 1, "{:?}", r0.haptic_commands);
+    let owner_id = match &r0.haptic_commands[0].kind {
+        EngineHapticCommandKind::Preset {
+            owner_id,
+            preset,
+            intensity,
+        } => {
+            assert_eq!(*preset, "heavy");
+            assert!((*intensity - 0.9).abs() < 1e-6);
+            *owner_id
+        }
+        other => panic!("expected Preset on step 0, got {other:?}"),
+    };
+
+    // Draw frame -> draw-time `context:haptic("error")` must be discarded!
+    let mut draw_factory = RecordingFactory::new();
+    let mut draw_renderer = draw_factory.make_renderer();
+    let _ = player.draw(&mut draw_renderer, &mut draw_factory);
+
+    // Step 1 (dt = 0.010s, heavy preset is 35ms so still active): Stop + 2-pulse pattern!
+    let r1 = player
+        .step(&EngineStepInput {
+            dt: 0.010,
+            ..EngineStepInput::default()
+        })
+        .expect("step 1");
+    assert_eq!(r1.haptic_commands.len(), 2, "{:?}", r1.haptic_commands);
+    assert_eq!(
+        r1.haptic_commands[0].kind,
+        EngineHapticCommandKind::Stop { owner_id }
+    );
+    match &r1.haptic_commands[1].kind {
+        EngineHapticCommandKind::Pulses {
+            owner_id: pid,
+            pulses,
+        } => {
+            assert_eq!(*pid, owner_id);
+            assert_eq!(pulses.len(), 2);
+            assert_eq!(pulses[0].delay_ms, 15);
+            assert_eq!(pulses[0].duration_ms, 60);
+            assert_eq!(pulses[1].delay_ms, 45);
+            assert_eq!(pulses[1].duration_ms, 40);
+        }
+        other => panic!("expected Pulses on step 1, got {other:?}"),
+    }
+
+    // Step 2 (dt = 0.016s): advance errors after queuing "buzz" -> discards "buzz" and emits Stop!
+    let r2 = player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("step 2");
+    assert_eq!(r2.haptic_commands.len(), 1, "{:?}", r2.haptic_commands);
+    assert_eq!(
+        r2.haptic_commands[0].kind,
+        EngineHapticCommandKind::Stop { owner_id }
+    );
+}

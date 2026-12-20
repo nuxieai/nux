@@ -40,6 +40,7 @@ use nux_render_api::{
     material3d_artifact_supports_instancing,
 };
 
+use crate::haptic::{ScriptHapticRequest, push_coalesced_script_haptic};
 use crate::id::{BoxId, FastMap, NodeIdx, ObjectRef, Scene3dId, VideoId};
 use crate::layout::LayoutTable;
 use crate::model3d::{
@@ -810,6 +811,7 @@ pub struct Scene3dWorld {
     pub pending_emit_bytes: usize,
     pub pending_audio: Vec<Scene3dAudioCommand>,
     pub pending_audio_bytes: usize,
+    pub pending_haptics: Vec<ScriptHapticRequest>,
     pub emits_this_callback: usize,
     pub audio_this_callback: usize,
     pub dirty_transforms: bool,
@@ -899,6 +901,7 @@ impl Scene3dWorld {
             pending_emit_bytes: 0,
             pending_audio: Vec::new(),
             pending_audio_bytes: 0,
+            pending_haptics: Vec::new(),
             emits_this_callback: 0,
             audio_this_callback: 0,
             dirty_transforms: true,
@@ -913,6 +916,10 @@ impl Scene3dWorld {
             input_video_tokens: HashMap::new(),
             registry,
         }
+    }
+
+    pub fn queue_haptic(&mut self, req: ScriptHapticRequest) {
+        push_coalesced_script_haptic(&mut self.pending_haptics, req);
     }
 
     pub fn record_missing_model(&mut self, asset_ref: &ScriptAssetRef) {
@@ -3033,6 +3040,7 @@ pub struct Scene3dEntry {
     pub node: NodeIdx,
     pub owner_object_ref: Option<ObjectRef>,
     pub audio_owner_id: u64,
+    pub haptic_owner_id: u64,
     pub name: String,
     pub script_asset_id: u32,
     pub script_asset_name: Option<String>,
@@ -3125,6 +3133,9 @@ pub struct Scene3dTable {
     /// Kept separate from `pending_audio` so teardown cleanup never exhausts the live
     /// per-step audio command budget for surviving or replacement controllers.
     teardown_audio_stops: Vec<Scene3dAudioCommand>,
+    pending_haptic_order: Vec<Scene3dId>,
+    pending_haptics: HashMap<Scene3dId, Vec<ScriptHapticRequest>>,
+    stopped_haptic_owners: Vec<u64>,
     next_audio_owner_id: u64,
     /// Audio clip paths previously published to the host as playing per controller owner ID,
     /// bounded per owner so tearing down or replacing a controller stops every active clip.
@@ -3182,6 +3193,9 @@ impl Scene3dTable {
             pending_audio: Vec::new(),
             pending_audio_bytes: 0,
             teardown_audio_stops: Vec::new(),
+            pending_haptic_order: Vec::new(),
+            pending_haptics: HashMap::new(),
+            stopped_haptic_owners: Vec::new(),
             next_audio_owner_id: 1,
             published_audio: HashMap::new(),
             flush_ore_before_draw: false,
@@ -3239,8 +3253,67 @@ impl Scene3dTable {
             .fold(0usize, |acc, cmd| acc.saturating_add(audio_cmd_bytes(cmd)));
     }
 
-    /// Finish disabling a failed `<scene3d>` entry: discard any undrained events/audio
-    /// queued by the failing callback, stop any active/published audio for this owner,
+    /// Assign the engine-local [`crate::haptic::HapticQueue`] owner ID for a `<scene3d>` entry.
+    pub fn set_haptic_owner_id(&mut self, id: Scene3dId, owner_id: u64) {
+        if let Some(e) = self.entries.get_mut(id.as_usize()).filter(|e| e.alive) {
+            e.haptic_owner_id = owner_id;
+        }
+    }
+
+    fn stop_scene_haptics(&mut self, id: Scene3dId, owner_id: u64) {
+        if self.pending_haptics.remove(&id).is_some() {
+            self.pending_haptic_order.retain(|&sid| sid != id);
+        }
+        if let Some(e) = self.entries.get(id.as_usize()) {
+            e.world.borrow_mut().pending_haptics.clear();
+        }
+        if owner_id != 0 {
+            self.stopped_haptic_owners.push(owner_id);
+        }
+    }
+
+    /// Drain haptic owner IDs stopped by `<scene3d>` lifecycle boundaries.
+    pub fn take_stopped_haptic_owners(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.stopped_haptic_owners)
+    }
+
+    /// Drain pending per-`<scene3d>` haptic request queues in call order.
+    pub fn take_pending_haptics(&mut self) -> Vec<(NodeIdx, u64, Vec<ScriptHapticRequest>)> {
+        let order = std::mem::take(&mut self.pending_haptic_order);
+        let mut map = std::mem::take(&mut self.pending_haptics);
+        let mut out = Vec::with_capacity(order.len());
+        for sid in order {
+            let Some(reqs) = map.remove(&sid) else {
+                continue;
+            };
+            if let Some(e) = self.entries.get(sid.as_usize()).filter(|e| e.alive)
+                && !reqs.is_empty()
+            {
+                out.push((e.node, e.haptic_owner_id, reqs));
+            }
+        }
+        out
+    }
+
+    /// Discard unpublished `<scene3d>` haptic requests without dropping lifecycle stops.
+    pub fn discard_pending_haptics(&mut self) {
+        self.pending_haptic_order.clear();
+        self.pending_haptics.clear();
+        for e in &self.entries {
+            e.world.borrow_mut().pending_haptics.clear();
+        }
+    }
+
+    /// Iterate `(node, haptic_owner_id)` for every live `<scene3d>` entry with an assigned haptic owner.
+    pub fn active_haptic_owners(&self) -> impl Iterator<Item = (NodeIdx, u64)> + '_ {
+        self.entries
+            .iter()
+            .filter(|e| e.alive && e.haptic_owner_id != 0)
+            .map(|e| (e.node, e.haptic_owner_id))
+    }
+
+    /// Finish disabling a failed `<scene3d>` entry: discard any undrained events/audio/haptics
+    /// queued by the failing callback, stop any active/published audio and haptics for this owner,
     /// and release all captured pointers.
     fn finish_entry_failure(&mut self, id: Scene3dId) {
         if let Some(e) = self.entries.get(id.as_usize()) {
@@ -3249,10 +3322,13 @@ impl Scene3dTable {
             w.pending_emit_bytes = 0;
             w.pending_audio.clear();
             w.pending_audio_bytes = 0;
+            w.pending_haptics.clear();
             let owner_id = e.audio_owner_id;
+            let haptic_owner_id = e.haptic_owner_id;
             let node = e.node;
             drop(w);
             self.stop_scene_audio(owner_id, node);
+            self.stop_scene_haptics(id, haptic_owner_id);
         }
         self.release_entry_captures(id);
     }
@@ -3626,20 +3702,23 @@ impl Scene3dTable {
                         e.vm_state = None;
                     }
                     let old_audio_owner = e.audio_owner_id;
+                    let old_haptic_owner = e.haptic_owner_id;
                     to_reset.push((
                         Scene3dId(i as u32),
                         e.node,
                         old_audio_owner,
+                        old_haptic_owner,
                         Rc::clone(&e.world),
                     ));
                     invalidated_any = true;
                 }
             }
-            for (sid, owner_node, old_audio_owner, world_rc) in to_reset {
+            for (sid, owner_node, old_audio_owner, old_haptic_owner, world_rc) in to_reset {
                 self.captured_pointers.retain(|_, (cid, ..)| *cid != sid);
                 self.last_pointer_positions
                     .retain(|&(_, cid), _| cid != sid);
                 self.stop_scene_audio(old_audio_owner, owner_node);
+                self.stop_scene_haptics(sid, old_haptic_owner);
                 let new_audio_owner = self.alloc_audio_owner_id();
                 if let Some(e) = self.entries.get_mut(sid.as_usize()) {
                     e.audio_owner_id = new_audio_owner;
@@ -4555,6 +4634,7 @@ impl Scene3dTable {
             node,
             owner_object_ref,
             audio_owner_id,
+            haptic_owner_id: 0,
             name: String::new(),
             script_asset_id: u32::MAX,
             script_asset_name: None,
@@ -4593,14 +4673,16 @@ impl Scene3dTable {
     }
 
     pub fn retire_scene3d(&mut self, id: Scene3dId) {
-        let (node, audio_owner_id, world_rc) = {
+        let (node, audio_owner_id, haptic_owner_id, world_rc) = {
             let Some(e) = self.entries.get_mut(id.as_usize()) else {
                 return;
             };
             if !e.alive {
                 return;
             }
+            let haptic_owner_id = e.haptic_owner_id;
             e.alive = false;
+            e.haptic_owner_id = 0;
             e.initialized = false;
             e.init_failed = false;
             e.waiting_models.clear();
@@ -4620,7 +4702,7 @@ impl Scene3dTable {
             {
                 e.vm_state = None;
             }
-            (e.node, e.audio_owner_id, Rc::clone(&e.world))
+            (e.node, e.audio_owner_id, haptic_owner_id, Rc::clone(&e.world))
         };
         // Release retained CPU meshes, packed vertex/index buffers, batches, and materials.
         *world_rc.borrow_mut() = Scene3dWorld::new(
@@ -4637,6 +4719,7 @@ impl Scene3dTable {
         // Drop unpublished play commands for the retired scene, preserve explicit stops,
         // and synthesize stop commands for any clips already published to the host.
         self.stop_scene_audio(audio_owner_id, node);
+        self.stop_scene_haptics(id, haptic_owner_id);
         for (slot_idx, slot) in self.event_slots.iter_mut().enumerate() {
             if slot.alive && slot.owner == id {
                 slot.alive = false;
@@ -5057,10 +5140,11 @@ impl Scene3dTable {
                 let old_info = self
                     .entries
                     .get(id.as_usize())
-                    .map(|e| (e.node, e.audio_owner_id, Rc::clone(&e.world)));
+                    .map(|e| (e.node, e.audio_owner_id, e.haptic_owner_id, Rc::clone(&e.world)));
                 let new_audio_owner = self.alloc_audio_owner_id();
-                if let Some((owner_node, old_audio_owner, world_rc)) = old_info {
+                if let Some((owner_node, old_audio_owner, old_haptic_owner, world_rc)) = old_info {
                     self.stop_scene_audio(old_audio_owner, owner_node);
+                    self.stop_scene_haptics(id, old_haptic_owner);
                     let mut w = world_rc.borrow_mut();
                     let (env, exp, tm, sm, width, height, pr, rm) = (
                         w.environment,
@@ -5771,13 +5855,20 @@ impl Scene3dTable {
                     if update_res.is_ok() {
                         self.collect_entry_queues(id);
                     } else {
-                        // Discard events/audio queued during a failed initialization
+                        // Discard events/audio/haptics queued during a failed initialization
                         // attempt so retrying after late asset arrival never duplicates them.
                         let mut w = world_rc.borrow_mut();
                         w.pending_emits.clear();
                         w.pending_emit_bytes = 0;
                         w.pending_audio.clear();
                         w.pending_audio_bytes = 0;
+                        w.pending_haptics.clear();
+                        drop(w);
+                        let haptic_owner = self
+                            .entries
+                            .get(id.as_usize())
+                            .map_or(0, |e| e.haptic_owner_id);
+                        self.stop_scene_haptics(id, haptic_owner);
                     }
                     update_res
                 }
@@ -5789,12 +5880,15 @@ impl Scene3dTable {
                         w.pending_emit_bytes = 0;
                         w.pending_audio.clear();
                         w.pending_audio_bytes = 0;
+                        w.pending_haptics.clear();
                         (
                             std::mem::take(&mut w.missing_models),
                             std::mem::take(&mut w.missing_materials),
                         )
                     };
+                    let mut haptic_owner = 0;
                     if let Some(e) = self.entries.get_mut(id.as_usize()) {
+                        haptic_owner = e.haptic_owner_id;
                         e.vm_state = None;
                         e.initialized = false;
                         e.init_failed = true;
@@ -5803,6 +5897,7 @@ impl Scene3dTable {
                         e.advance_wants_time = false;
                         e.last_error = Some(err.clone());
                     }
+                    self.stop_scene_haptics(id, haptic_owner);
                     Err(err)
                 }
             }
@@ -5810,7 +5905,7 @@ impl Scene3dTable {
     }
 
     fn collect_entry_queues(&mut self, id: Scene3dId) {
-        let (node, object, drained_emits, drained_audio) = {
+        let (node, object, drained_emits, drained_audio, drained_haptics) = {
             let Some(e) = self.entries.get(id.as_usize()).filter(|e| e.alive) else {
                 return;
             };
@@ -5822,8 +5917,18 @@ impl Scene3dTable {
                 e.owner_object_ref,
                 std::mem::take(&mut w.pending_emits),
                 std::mem::take(&mut w.pending_audio),
+                std::mem::take(&mut w.pending_haptics),
             )
         };
+        if !drained_haptics.is_empty() {
+            if !self.pending_haptics.contains_key(&id) {
+                self.pending_haptic_order.push(id);
+            }
+            let queue = self.pending_haptics.entry(id).or_default();
+            for req in drained_haptics {
+                push_coalesced_script_haptic(queue, req);
+            }
+        }
         let mut limit_err: Option<String> = None;
         for (name, payload) in drained_emits {
             // Honor declared Scene3dEventSlot payload kinds when a matching port exists
@@ -18777,5 +18882,482 @@ end
             }
             assert!(checked_entity, "expected spawned model entity in world17");
         }
+    }
+
+    #[cfg(feature = "scripting-luau")]
+    #[test]
+    fn luau_canvas_and_scene3d_haptics_overloads_lifecycle_visibility_and_fault_isolation() {
+        use crate::haptic::EngineHapticCommandKind;
+        use crate::player::{
+            EngineDriver, EngineDriverRound, EngineFile, EngineStepInput, EngineWriter,
+        };
+        use crate::scene::TYPE_LAYOUT_COMPONENT;
+        use crate::script::{PROP_SCRIPTED_DRAWABLE_ASSET_ID, TYPE_SCRIPTED_DRAWABLE};
+        use nux_kernels::css_layout::keys as css_keys;
+
+        // 1. Disjoint owners, both `:` and `.` syntax, all 3 overloads, reentrancy,
+        //    clock-advance-before-callbacks, and draw-time discard.
+        let canvas_src = r#"
+            return function(context)
+                local ctx = context
+                local frame = 0
+                return {
+                    init = function(self, c)
+                        ctx = c
+                        -- Colon & dot syntax + validation assertions:
+                        assert(not pcall(function() c:haptic("light", "bad") end))
+                        assert(not pcall(function() c.haptic("light", "bad") end))
+                        assert(not pcall(function() c:haptic({ { duration = 10 }, "bad" }) end))
+                        assert(not pcall(function() c:haptic() end))
+                        assert(not pcall(function() c.haptic() end))
+                        c:haptic({})
+                        c.haptic({})
+                        -- Dot syntax with single pulse table (must NOT mistake pulse table for self!):
+                        c.haptic({ at = 20, duration = 500, intensity = 0.8 })
+                        return true
+                    end,
+                    advance = function(self, dt)
+                        if dt <= 0 then
+                            return true
+                        end
+                        frame = frame + 1
+                        if frame == 1 then
+                            -- Reentrant __index calling stopHaptics during haptic(proxy):
+                            local proxy = setmetatable({}, {
+                                __index = function(_t, k)
+                                    if k == "duration" then
+                                        ctx.stopHaptics()
+                                        return 500
+                                    elseif k == "at" then
+                                        return 10
+                                    elseif k == "intensity" then
+                                        return 0.6
+                                    end
+                                    return nil
+                                end
+                            })
+                            ctx:haptic(proxy)
+                        elseif frame == 2 then
+                            -- Error on frame 2 must discard this haptic and stop prior active 500ms pattern!
+                            ctx:haptic("heavy")
+                            error("canvas boom")
+                        end
+                        return true
+                    end,
+                    draw = function(self, _renderer)
+                        -- Accidental draw-time haptics must be discarded!
+                        ctx:haptic("buzz")
+                    end,
+                }
+            end
+        "#;
+
+        let scene3d_src = r#"
+            return function(scene)
+                local frame = 0
+                return {
+                    init = function(self)
+                        assert(not pcall(function() scene:haptic("light", "bad") end))
+                        assert(not pcall(function() scene.haptic("light", "bad") end))
+                        scene:haptic({})
+                        -- Dot syntax with single preset:
+                        scene.haptic("medium", 0.75)
+                    end,
+                    advance = function(self, dt)
+                        if dt <= 0 then
+                            return true
+                        end
+                        frame = frame + 1
+                        if frame == 1 then
+                            -- After 50ms dt, 25ms "medium" preset already expired at top of advance_inner,
+                            -- so calling stopHaptics() must emit ZERO stale Stop commands!
+                            scene:stopHaptics()
+                        elseif frame == 2 then
+                            -- Multi-pulse delayed pattern (500ms + 500ms = 1000ms active window):
+                            scene:haptic({
+                                { at = 500, duration = 500, intensity = 0.9 },
+                            })
+                        end
+                        return true
+                    end,
+                }
+            end
+        "#;
+
+        let mut scene = crate::scene::Scene::with_size(200.0, 200.0);
+        scene.register_script_bytecode(1, "canvas_h.luau", compile_luau(canvas_src));
+        scene.register_script_bytecode(2, "scene3d_h.luau", compile_luau(scene3d_src));
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 1)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(4, TYPE_SCENE3D, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), PROP_SCENE3D_SCRIPT_ASSET_ID, 2)
+            .create(
+                5,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(3)),
+                None,
+            );
+        scene.apply_command_buffer(&b.finish()).expect("initial mount");
+
+        // Step 0 (dt = 0): both init() run and emit disjoint owner IDs!
+        let r0 = scene.step(0.0);
+        let mut canvas_owner = 0u64;
+        let mut scene3d_owner = 0u64;
+        for cmd in &r0.haptic_commands {
+            match &cmd.kind {
+                EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+                    canvas_owner = *owner_id;
+                    assert_eq!(pulses.len(), 1);
+                    assert_eq!(pulses[0].delay_ms, 20);
+                    assert_eq!(pulses[0].duration_ms, 500);
+                    assert!((pulses[0].intensity - 0.8).abs() < 1e-6);
+                }
+                EngineHapticCommandKind::Preset {
+                    owner_id,
+                    preset,
+                    intensity,
+                } => {
+                    scene3d_owner = *owner_id;
+                    assert_eq!(*preset, "medium");
+                    assert!((*intensity - 0.75).abs() < 1e-6);
+                }
+                other => panic!("unexpected step 0 haptic: {other:?}"),
+            }
+        }
+        assert!(canvas_owner >= 1 && scene3d_owner >= 1 && canvas_owner != scene3d_owner);
+
+        // Draw canvas: draw-time `ctx:haptic("buzz")` must be discarded!
+        let canvas_node = scene.resolve_ref(ObjectRef::Id(2)).expect("canvas node");
+        let canvas_sid = crate::id::ScriptId(scene.tree.payload(canvas_node));
+        let mut noop_factory = nux_render_api::RecordingFactory::new();
+        let mut noop_renderer = noop_factory.make_renderer();
+        let _ = scene.scripts.draw_script(
+            canvas_sid,
+            Mat2D::default(),
+            1.0,
+            &mut noop_renderer,
+            &mut noop_factory,
+        );
+        assert!(
+            scene.scripts.take_pending_haptics().is_empty(),
+            "draw-time haptics must be discarded"
+        );
+
+        // Step 1 (dt = 0.050s):
+        // - scene3d's 25ms "medium" preset expired at top of advance_inner -> scene:stopHaptics() emits ZERO Stop!
+        // - canvas's 520ms pattern is still active -> reentrant __index stopHaptics + Pulses emits Stop + Pulses!
+        let r1 = scene.step(0.050);
+        assert_eq!(r1.haptic_commands.len(), 2, "{:?}", r1.haptic_commands);
+        assert_eq!(
+            r1.haptic_commands[0].kind,
+            EngineHapticCommandKind::Stop {
+                owner_id: canvas_owner
+            }
+        );
+        match &r1.haptic_commands[1].kind {
+            EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+                assert_eq!(*owner_id, canvas_owner);
+                assert_eq!(pulses[0].delay_ms, 10);
+                assert_eq!(pulses[0].duration_ms, 500);
+            }
+            other => panic!("expected Pulses, got {other:?}"),
+        }
+
+        // Step 2 (dt = 0.016s):
+        // - canvas frame 2 errors after calling ctx:haptic("heavy"): must discard "heavy" AND emit Stop!
+        // - scene3d frame 2 queues 500ms-delayed + 500ms-duration pattern!
+        let r2 = scene.step(0.016);
+        assert_eq!(r2.haptic_commands.len(), 2, "{:?}", r2.haptic_commands);
+        assert_eq!(
+            r2.haptic_commands[0].kind,
+            EngineHapticCommandKind::Stop {
+                owner_id: canvas_owner
+            }
+        );
+        match &r2.haptic_commands[1].kind {
+            EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+                assert_eq!(*owner_id, scene3d_owner);
+                assert_eq!(pulses[0].delay_ms, 500);
+                assert_eq!(pulses[0].duration_ms, 500);
+            }
+            other => panic!("expected scene3d Pulses, got {other:?}"),
+        }
+
+        // Step 3: CSS visibility: hidden on scene3d's parent Box stops active scene3d haptic!
+        let mut hide_b = NxcbBuilder::new();
+        hide_b.set_unsigned(ObjectRef::Id(5), css_keys::VISIBILITY, 1); // hidden
+        scene.apply_command_buffer(&hide_b.finish()).expect("hide_b");
+        let r3 = scene.step(0.016);
+        assert_eq!(
+            r3.haptic_commands,
+            vec![crate::haptic::EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: EngineHapticCommandKind::Stop {
+                    owner_id: scene3d_owner
+                },
+            }]
+        );
+
+        // 2. Lifecycle boundaries: set_sleep, CommandRecord::Sleep, script reload, asset swap, retire, and driver fault!
+        let long_s3d = r#"
+            return function(scene)
+                return {
+                    init = function(self)
+                        scene:haptic({ at = 0, duration = 2000, intensity = 0.8 })
+                    end,
+                }
+            end
+        "#;
+        let silent_s3d = r#"
+            return function(scene)
+                return { init = function(self) end }
+            end
+        "#;
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        let (sid_long, _) = file.register_script("long.luau", {
+            let mut env = vec![0u8];
+            env.extend_from_slice(&compile_luau(long_s3d));
+            env
+        });
+        let (sid_silent, _) = file.register_script("silent.luau", {
+            let mut env = vec![0u8];
+            env.extend_from_slice(&compile_luau(silent_s3d));
+            env
+        });
+        let mut player = file.instantiate(0).expect("player");
+        let mut mount = NxcbBuilder::new();
+        mount
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(11, TYPE_SCENE3D, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_SCENE3D_SCRIPT_ASSET_ID, sid_long);
+        player
+            .apply_command_buffer(&mount.finish())
+            .expect("mount");
+        let out0 = player.step(&EngineStepInput::default()).expect("step 0");
+        assert_eq!(out0.haptic_commands.len(), 1);
+        let owner_s3d = match &out0.haptic_commands[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, .. } => *owner_id,
+            other => panic!("expected Pulses, got {other:?}"),
+        };
+
+        // Asset swap (PROP_SCENE3D_SCRIPT_ASSET_ID -> silent) emits Stop!
+        let mut swap = NxcbBuilder::new();
+        swap.set_unsigned(ObjectRef::Id(11), PROP_SCENE3D_SCRIPT_ASSET_ID, sid_silent);
+        player.apply_command_buffer(&swap.finish()).expect("swap");
+        let out1 = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                ..EngineStepInput::default()
+            })
+            .expect("step 1");
+        assert_eq!(
+            out1.haptic_commands,
+            vec![crate::haptic::EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: EngineHapticCommandKind::Stop {
+                    owner_id: owner_s3d
+                },
+            }]
+        );
+
+        // Swap back to long, publish, then test CommandRecord::Sleep!
+        let mut swap_back = NxcbBuilder::new();
+        swap_back.set_unsigned(ObjectRef::Id(11), PROP_SCENE3D_SCRIPT_ASSET_ID, sid_long);
+        player
+            .apply_command_buffer(&swap_back.finish())
+            .expect("swap back");
+        let out2 = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                ..EngineStepInput::default()
+            })
+            .expect("step 2");
+        assert_eq!(out2.haptic_commands.len(), 1);
+
+        let mut sleep_b = NxcbBuilder::new();
+        sleep_b.sleep(true, &[ObjectRef::Id(10)]);
+        player
+            .apply_command_buffer(&sleep_b.finish())
+            .expect("sleep");
+        let out3 = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                ..EngineStepInput::default()
+            })
+            .expect("step 3");
+        assert_eq!(
+            out3.haptic_commands,
+            vec![crate::haptic::EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: EngineHapticCommandKind::Stop {
+                    owner_id: owner_s3d
+                },
+            }]
+        );
+
+        // Wake, verify reload-while-active emits Stop + new Pulses, verify direct set_sleep,
+        // and verify driver fault discards unpublished plays while preserving teardown Stop!
+        let mut wake_b = NxcbBuilder::new();
+        wake_b.sleep(false, &[ObjectRef::Id(10)]);
+        player.apply_command_buffer(&wake_b.finish()).expect("wake");
+        // Reload script bytecode to start a fresh 2000ms pattern:
+        player.scene.register_script_bytecode(
+            sid_long,
+            "long.luau",
+            compile_luau(
+                r#"
+                return function(scene)
+                    return {
+                        init = function(self)
+                            scene:haptic({ at = 0, duration = 2000, intensity = 0.7 })
+                        end,
+                    }
+                end
+                "#,
+            ),
+        );
+        let out4 = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                ..EngineStepInput::default()
+            })
+            .expect("step 4");
+        assert_eq!(out4.haptic_commands.len(), 1);
+
+        // Reload while active -> emits Stop for prior play AND new Pulses!
+        player.scene.register_script_bytecode(
+            sid_long,
+            "long.luau",
+            compile_luau(
+                r#"
+                return function(scene)
+                    return {
+                        init = function(self)
+                            scene:haptic({ at = 0, duration = 2000, intensity = 0.6 })
+                        end,
+                    }
+                end
+                "#,
+            ),
+        );
+        let out4b = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                ..EngineStepInput::default()
+            })
+            .expect("step 4b reload while active");
+        assert_eq!(out4b.haptic_commands.len(), 2, "{:?}", out4b.haptic_commands);
+        assert_eq!(
+            out4b.haptic_commands[0].kind,
+            EngineHapticCommandKind::Stop {
+                owner_id: owner_s3d
+            }
+        );
+        assert!(matches!(
+            out4b.haptic_commands[1].kind,
+            EngineHapticCommandKind::Pulses { owner_id, .. } if owner_id == owner_s3d
+        ));
+
+        // Direct Scene::set_sleep(true) stops active haptic immediately on next step!
+        assert!(player.scene.set_sleep(ObjectRef::Id(10), true));
+        let out4c = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                ..EngineStepInput::default()
+            })
+            .expect("step 4c set_sleep");
+        assert_eq!(
+            out4c.haptic_commands,
+            vec![crate::haptic::EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: EngineHapticCommandKind::Stop {
+                    owner_id: owner_s3d
+                },
+            }]
+        );
+        assert!(player.scene.set_sleep(ObjectRef::Id(10), false));
+        // Reload once more so owner_s3d is active again before driver fault test:
+        player.scene.register_script_bytecode(
+            sid_long,
+            "long.luau",
+            compile_luau(
+                r#"
+                return function(scene)
+                    return {
+                        init = function(self)
+                            scene:haptic({ at = 0, duration = 2000, intensity = 0.65 })
+                        end,
+                    }
+                end
+                "#,
+            ),
+        );
+        let out4d = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                ..EngineStepInput::default()
+            })
+            .expect("step 4d reactivate");
+        assert_eq!(out4d.haptic_commands.len(), 1);
+
+        struct FaultingDriver {
+            nxcb: Vec<u8>,
+            ran: bool,
+        }
+        impl EngineDriver for FaultingDriver {
+            fn drive(
+                &mut self,
+                _round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if !self.ran {
+                    self.ran = true;
+                    writer
+                        .apply_command_buffer(&self.nxcb)
+                        .map_err(|e| format!("{e:?}"))?;
+                    return Err("simulated driver fault".to_owned());
+                }
+                Ok(())
+            }
+        }
+        // In the faulting round: drop active node 10 AND create a brand-new node 20 that plays a haptic!
+        let mut fault_b = NxcbBuilder::new();
+        fault_b
+            .drop_element(ObjectRef::Id(10))
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(21, TYPE_SCENE3D, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), PROP_SCENE3D_SCRIPT_ASSET_ID, sid_long);
+        player.set_driver(Some(Box::new(FaultingDriver {
+            nxcb: fault_b.finish(),
+            ran: false,
+        })));
+        let fault_res = player.step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        });
+        assert!(fault_res.is_err(), "expected driver fault");
+        // Next step commits: the dropped node's Stop is preserved; node 21 was created in the
+        // faulted driver round before step_settle ran, so it instantiates cleanly on this next step
+        // (while any unpublished plays queued BEFORE the fault were discarded!).
+        let after_fault = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                ..EngineStepInput::default()
+            })
+            .expect("step after fault");
+        assert!(
+            after_fault.haptic_commands.iter().any(|c| {
+                c.kind
+                    == EngineHapticCommandKind::Stop {
+                        owner_id: owner_s3d,
+                    }
+            }),
+            "teardown Stop for dropped active owner must survive driver fault: {:?}",
+            after_fault.haptic_commands
+        );
     }
 }

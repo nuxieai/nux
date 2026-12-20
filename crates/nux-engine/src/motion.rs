@@ -16,7 +16,7 @@ use std::ops::Range;
 use nux_kernels::css_layout::keys as css_keys;
 use nux_render_api::ColorInt;
 
-use crate::haptic::HapticQueue;
+use crate::haptic::{HapticQueue, is_haptic_owner_visible};
 use crate::id::{CommandId, NodeIdx};
 use crate::nxcb::BorrowedValue;
 use crate::scene::PROP_DRAWABLE_FLAGS;
@@ -5817,11 +5817,6 @@ fn read_kf_value(anim: &AnimationDef, kind: TrackKind, idx: usize) -> MotionValu
         TrackKind::Unsigned => MotionValue::Unsigned(anim.kf_u32[idx]),
         TrackKind::Callback | TrackKind::Haptic => MotionValue::Unsigned(0),
     }
-}
-
-#[inline]
-fn is_haptic_owner_visible(tree: &TreeTable, node: NodeIdx) -> bool {
-    tree.is_idx_alive(node) && tree.node_is_awake_in_tree(node) && tree.node_is_css_visible(node)
 }
 
 /// Evaluate a single discrete/linear track at an exact integer `frame` (used to

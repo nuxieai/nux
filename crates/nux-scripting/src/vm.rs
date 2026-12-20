@@ -1667,6 +1667,7 @@ pub struct LuaScriptInstance {
     context_mark_needs_update_requested: Rc<Cell<bool>>,
     context_emitted_events: Rc<RefCell<Vec<(String, ScriptValue)>>>,
     context_pending_cursor: Rc<RefCell<Option<Option<String>>>>,
+    context_pending_haptics: Rc<RefCell<Vec<nux_runtime::ScriptHapticRequest>>>,
     context_logical_size: Rc<Cell<(f32, f32)>>,
     context_view_model_is_resolved: bool,
     context_parent_view_models: Vec<Option<ScriptViewModel>>,
@@ -1729,6 +1730,7 @@ impl LuaScriptInstance {
             context_mark_needs_update_requested: Rc::new(Cell::new(false)),
             context_emitted_events: Rc::new(RefCell::new(Vec::new())),
             context_pending_cursor: Rc::new(RefCell::new(None)),
+            context_pending_haptics: Rc::new(RefCell::new(Vec::new())),
             context_logical_size: Rc::new(Cell::new((0.0, 0.0))),
             context_view_model_is_resolved: false,
             context_parent_view_models: Vec::new(),
@@ -1777,6 +1779,11 @@ impl LuaScriptInstance {
             .and_then(|context| context.borrow::<ScriptedContext>().ok())
             .map(|context| context.pending_cursor())
             .unwrap_or_else(|| Rc::new(RefCell::new(None)));
+        let context_pending_haptics = context
+            .as_ref()
+            .and_then(|context| context.borrow::<ScriptedContext>().ok())
+            .map(|context| context.pending_haptics())
+            .unwrap_or_else(|| Rc::new(RefCell::new(Vec::new())));
         let context_logical_size = context
             .as_ref()
             .and_then(|context| context.borrow::<ScriptedContext>().ok())
@@ -1809,6 +1816,7 @@ impl LuaScriptInstance {
             context_mark_needs_update_requested,
             context_emitted_events,
             context_pending_cursor,
+            context_pending_haptics,
             context_logical_size,
             context_view_model_is_resolved: false,
             context_parent_view_models,
@@ -2068,6 +2076,7 @@ impl LuaScriptInstance {
                 self.user_init_done = initialized;
                 self.init_retry_requires_recreation = !initialized && self.generator.is_some();
                 if !initialized {
+                    self.abort_pending_haptics_with_stop();
                     self.release_failed_user_init();
                 }
                 Ok(initialized)
@@ -2075,9 +2084,19 @@ impl LuaScriptInstance {
             Err(error) => {
                 self.user_init_done = false;
                 self.init_retry_requires_recreation = self.generator.is_some();
+                self.abort_pending_haptics_with_stop();
                 self.release_failed_user_init();
                 Err(error)
             }
+        }
+    }
+
+    fn abort_pending_haptics_with_stop(&self) {
+        if let Ok(mut pending) = self.context_pending_haptics.try_borrow_mut() {
+            nux_runtime::push_coalesced_script_haptic(
+                &mut pending,
+                nux_runtime::ScriptHapticRequest::Stop,
+            );
         }
     }
 
@@ -2188,6 +2207,12 @@ impl LuaScriptInstance {
             .and_then(|context| context.borrow::<ScriptedContext>().ok())
             .map(|context| context.pending_cursor())
             .unwrap_or_else(|| Rc::new(RefCell::new(None)));
+        self.context_pending_haptics = self
+            .context
+            .as_ref()
+            .and_then(|context| context.borrow::<ScriptedContext>().ok())
+            .map(|context| context.pending_haptics())
+            .unwrap_or_else(|| Rc::new(RefCell::new(Vec::new())));
         self.context_logical_size = self
             .context
             .as_ref()
@@ -4096,14 +4121,22 @@ impl ScriptInstance for LuaScriptInstance {
                     if error.resource_code().is_none()
                         && !host.requires_atomic_script_callbacks() =>
                 {
+                    self.abort_pending_haptics_with_stop();
                     Ok(ScriptValue::Bool(false))
                 }
-                Err(error) => Err(error),
+                Err(error) => {
+                    self.abort_pending_haptics_with_stop();
+                    Err(error)
+                }
             }
         } else {
-            self.call_method_value(method, args).and_then(|value| {
+            let res = self.call_method_value(method, args).and_then(|value| {
                 script_value_from_lua(value).map_err(|error| self.script_error(error))
-            })
+            });
+            if res.is_err() && method != ScriptMethod::Draw {
+                self.abort_pending_haptics_with_stop();
+            }
+            res
         };
         let requested = self.context_mark_needs_update_requested.replace(false);
         if requested && (result.is_ok() || !host.requires_atomic_script_callbacks()) {
@@ -4145,9 +4178,18 @@ impl ScriptInstance for LuaScriptInstance {
             call_args.push_back(script_value_to_lua(&lua, arg));
         }
         let _property_owner = self.enter_property_owner(&lua);
-        let returned: Value = function
+        let returned: Value = match function
             .protected_call(call_args)
-            .map_err(|error| self.script_error(error))?;
+            .map_err(|error| self.script_error(error))
+        {
+            Ok(v) => v,
+            Err(error) => {
+                if method != ScriptMethod::Draw {
+                    self.abort_pending_haptics_with_stop();
+                }
+                return Err(error);
+            }
+        };
         script_value_from_lua(returned)
             .map(ScriptOptionalMethodResult::Returned)
             .map_err(|error| self.script_error(error))
@@ -4236,9 +4278,13 @@ impl ScriptInstance for LuaScriptInstance {
             Err(error)
                 if error.resource_code().is_none() && !host.requires_atomic_script_callbacks() =>
             {
+                self.abort_pending_haptics_with_stop();
                 Ok(false)
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.abort_pending_haptics_with_stop();
+                Err(error)
+            }
         };
         let requested = self.context_mark_needs_update_requested.replace(false);
         if requested && (result.is_ok() || !host.requires_atomic_script_callbacks()) {
@@ -4380,6 +4426,7 @@ impl ScriptInstance for LuaScriptInstance {
             }
             Ok(_) => {}
             Err(error) => {
+                self.abort_pending_haptics_with_stop();
                 let error = self.script_error(error);
                 if error.resource_code().is_some() {
                     return Err(error);
@@ -4454,6 +4501,7 @@ impl ScriptInstance for LuaScriptInstance {
             }
             Ok(_) => {}
             Err(error) => {
+                self.abort_pending_haptics_with_stop();
                 let error = self.script_error(error);
                 if error.resource_code().is_some() {
                     return Err(error);
@@ -4482,6 +4530,9 @@ impl ScriptInstance for LuaScriptInstance {
         let result = function
             .protected_call::<()>(table)
             .map_err(|error| self.script_error(error));
+        if result.is_err() {
+            self.abort_pending_haptics_with_stop();
+        }
         // This direct-instance seam carries ScriptedObject::trigger's dirt
         // effect as well as the backend call. Missing fields above and ordinary
         // protected-call failures both dirty, matching the owner protocol.
@@ -4510,6 +4561,9 @@ impl ScriptInstance for LuaScriptInstance {
         let result = function
             .protected_call::<()>(table)
             .map_err(|error| self.script_error(error));
+        if result.is_err() {
+            self.abort_pending_haptics_with_stop();
+        }
         host.mark_script_update();
         result
     }
@@ -4902,6 +4956,13 @@ impl ScriptInstance for LuaScriptInstance {
 
     fn drain_emitted_events(&mut self) -> Vec<(String, ScriptValue)> {
         self.context_emitted_events
+            .try_borrow_mut()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+
+    fn drain_haptic_requests(&mut self) -> Vec<nux_runtime::ScriptHapticRequest> {
+        self.context_pending_haptics
             .try_borrow_mut()
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default()
