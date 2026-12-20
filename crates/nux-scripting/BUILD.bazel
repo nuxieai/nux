@@ -100,6 +100,21 @@ rust_test(
 )
 
 rust_test(
+    name = "nux-scripting__test_context_haptics",
+    crate_name = "context_haptics",
+    crate_root = "tests/context_haptics.rs",
+    srcs = _test_sources,
+    compile_data = _compile_data,
+    data = _compile_data + [],
+    edition = "2024",
+    version = "0.15.0",
+    crate_features = ["compiler", "default", "js-host-seed", "luau", "luau-host"],
+    deps = [":nux-scripting__test"] + ["//crates/nux-binary:nux-binary__test", "//crates/nux-image-codec:nux-image-codec__test", "//crates/nux-luau-ast:nux-luau-ast__test", "//crates/nux-luau-bytecode:nux-luau-bytecode__test", "//crates/nux-luau-common:nux-luau-common__test", "//crates/nux-luau-compiler:nux-luau-compiler__test", "//crates/nux-luau-vm:nux-luau-vm__test", "//crates/nux-ore-metal:nux-ore-metal__test", "//crates/nux-render-api:nux-render-api__test", "//crates/nux-renderer:nux-renderer__test", "//crates/nux-runtime:nux-runtime__test", "//crates/nux-schema:nux-schema__test", "//crates/nux-script-signature:nux-script-signature__test", "//crates/nux-sriv:nux-sriv__test", "//tools/runtime-test-support:runtime-test-support__test"] + crate_deps(["image-webp", "libhydrogen", "serde_json", "sha2"], package_name = "bazel/cargo/nux-scripting"),
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-scripting"),
+    rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-scripting"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+)
+
+rust_test(
     name = "nux-scripting__test_deterministic_seed",
     crate_name = "deterministic_seed",
     crate_root = "tests/deterministic_seed.rs",

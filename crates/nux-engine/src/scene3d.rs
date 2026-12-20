@@ -19360,4 +19360,381 @@ end
             after_fault.haptic_commands
         );
     }
+
+    #[test]
+    fn builtin_canvas_failed_reload_preserves_live_haptic_queue() {
+        use crate::haptic::EngineHapticCommandKind;
+        use crate::nxcb::NxcbBuilder;
+        use crate::scene::TYPE_LAYOUT_COMPONENT;
+        use crate::script::{PROP_SCRIPTED_DRAWABLE_ASSET_ID, TYPE_SCRIPTED_DRAWABLE};
+
+        let live_src = r#"
+            return function(ctx)
+                return {
+                    init = function(self, c)
+                        self.ctx = c
+                        self.ticks = 0
+                        return true
+                    end,
+                    advance = function(self, dt)
+                        if dt <= 0 then
+                            return true
+                        end
+                        self.ticks += 1
+                        self.ctx:haptic("light", 0.5)
+                        return true
+                    end,
+                }
+            end
+        "#;
+        let broken_reload_src = r#"
+            return function(ctx)
+                return {
+                    init = function(self, c)
+                        c:haptic("heavy")
+                        error("bad reload init")
+                    end,
+                }
+            end
+        "#;
+
+        let mut scene = crate::scene::Scene::with_size(200.0, 200.0);
+        scene.register_script_bytecode(1, "live_reload.luau", compile_luau(live_src));
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 1);
+        scene.apply_command_buffer(&b.finish()).expect("mount");
+
+        let r0 = scene.step(0.0);
+        assert!(r0.haptic_commands.is_empty());
+        let r1 = scene.step(0.020);
+        assert_eq!(r1.haptic_commands.len(), 1, "{:?}", r1.haptic_commands);
+        let owner_id = match &r1.haptic_commands[0].kind {
+            EngineHapticCommandKind::Preset {
+                owner_id, preset, ..
+            } => {
+                assert_eq!(*preset, "light");
+                *owner_id
+            }
+            other => panic!("expected light preset, got {other:?}"),
+        };
+
+        // Reload with broken bytecode that throws in init():
+        // - prior live instance is retained
+        // - broken init's "heavy" is discarded
+        // - retained live instance's `builtin_haptics` Rc stays connected!
+        scene.register_script_bytecode(1, "live_reload.luau", compile_luau(broken_reload_src));
+        let r2 = scene.step(0.050);
+        assert_eq!(
+            r2.haptic_commands.len(),
+            1,
+            "retained live instance must still emit haptics after failed reload: {:?}",
+            r2.haptic_commands
+        );
+        assert!(matches!(
+            r2.haptic_commands[0].kind,
+            EngineHapticCommandKind::Preset {
+                owner_id: id,
+                preset: "light",
+                ..
+            } if id == owner_id
+        ));
+    }
+
+    #[test]
+    fn builtin_canvas_init_returning_false_discards_haptics_and_stops_prior() {
+        use crate::haptic::EngineHapticCommandKind;
+        use crate::nxcb::NxcbBuilder;
+        use crate::scene::TYPE_LAYOUT_COMPONENT;
+        use crate::script::{PROP_SCRIPTED_DRAWABLE_ASSET_ID, TYPE_SCRIPTED_DRAWABLE};
+
+        let reject_init_src = r#"
+            return function()
+                return {
+                    init = function(self, ctx)
+                        ctx:haptic("heavy")
+                        return false
+                    end,
+                    advance = function(self, dt)
+                        return true
+                    end,
+                }
+            end
+        "#;
+        let active_src = r#"
+            return function()
+                return {
+                    init = function(self, ctx)
+                        ctx:haptic({ at = 0, duration = 2000, intensity = 0.8 })
+                        return true
+                    end,
+                }
+            end
+        "#;
+
+        let mut scene = crate::scene::Scene::with_size(200.0, 200.0);
+        scene.register_script_bytecode(1, "reject.luau", compile_luau(reject_init_src));
+        scene.register_script_bytecode(2, "active.luau", compile_luau(active_src));
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 1)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(4, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 2);
+        scene.apply_command_buffer(&b.finish()).expect("mount");
+
+        // Step 0: script 1's init returns false -> its "heavy" must be discarded; only script 2 emits!
+        let r0 = scene.step(0.0);
+        assert_eq!(r0.haptic_commands.len(), 1, "{:?}", r0.haptic_commands);
+        let active_owner = match &r0.haptic_commands[0].kind {
+            EngineHapticCommandKind::Pulses { owner_id, .. } => *owner_id,
+            other => panic!("expected only script 2 Pulses, got {other:?}"),
+        };
+        let reject_node = scene.resolve_ref(ObjectRef::Id(2)).expect("reject node");
+        let reject_sid = crate::id::ScriptId(scene.tree.payload(reject_node));
+        assert!(
+            !scene.scripts.script(reject_sid).unwrap().initialized,
+            "script whose init returned false must not be marked initialized"
+        );
+
+        // Reload active script 2 with bytecode whose init queues "buzz" then returns false:
+        // must emit Stop for prior active pattern and discard "buzz"!
+        scene.register_script_bytecode(2, "active.luau", compile_luau(reject_init_src));
+        let r1 = scene.step(0.016);
+        assert_eq!(
+            r1.haptic_commands,
+            vec![crate::haptic::EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: EngineHapticCommandKind::Stop {
+                    owner_id: active_owner
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn player_step_advances_haptic_expiry_before_pointer_callbacks() {
+        use crate::haptic::EngineHapticCommandKind;
+        use crate::nxcb::NxcbBuilder;
+        use crate::player::{EngineFile, EnginePointerEvent, EngineStepInput};
+        use crate::scene::TYPE_LAYOUT_COMPONENT;
+        use crate::script::{PROP_SCRIPTED_DRAWABLE_ASSET_ID, TYPE_SCRIPTED_DRAWABLE};
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let src = r#"
+            return function()
+                return {
+                    init = function(self, ctx)
+                        self.ctx = ctx
+                        self.presses = 0
+                        ctx:haptic("selection") -- 8ms preset
+                        return true
+                    end,
+                    pointerDown = function(self, ev)
+                        ev:hit()
+                        self.presses += 1
+                        if self.presses == 1 then
+                            -- Fired after dt = 16ms (> 8ms): selection already expired -> ZERO Stop!
+                            self.ctx:stopHaptics()
+                        elseif self.presses == 2 then
+                            -- Start a fresh 8ms selection preset
+                            self.ctx:haptic("selection")
+                        elseif self.presses == 3 then
+                            -- Fired after dt = 4ms (< 8ms): selection STILL active -> emits Stop!
+                            self.ctx:stopHaptics()
+                        end
+                    end,
+                }
+            end
+        "#;
+
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        let mut env = vec![0u8];
+        env.extend_from_slice(&compile_luau(src));
+        let (sid, _) = file.register_script("ptr_haptic.luau", env);
+        let mut player = file.instantiate(0).expect("player");
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(3, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_SCRIPTED_DRAWABLE_ASSET_ID, sid);
+        player.apply_command_buffer(&b.finish()).expect("mount");
+
+        let out0 = player.step(&EngineStepInput::default()).expect("step 0");
+        assert_eq!(out0.haptic_commands.len(), 1);
+        let owner_id = match &out0.haptic_commands[0].kind {
+            EngineHapticCommandKind::Preset {
+                owner_id, preset, ..
+            } => {
+                assert_eq!(*preset, "selection");
+                *owner_id
+            }
+            other => panic!("expected selection Preset, got {other:?}"),
+        };
+
+        // Step 1 (dt = 16ms > 8ms): pointerDown calls stopHaptics() -> ZERO stale Stop!
+        let out1 = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                pointer_events: vec![
+                    EnginePointerEvent::Down {
+                        x: 50.0,
+                        y: 50.0,
+                        pointer_id: 1,
+                    },
+                    EnginePointerEvent::Up {
+                        x: 50.0,
+                        y: 50.0,
+                        pointer_id: 1,
+                    },
+                ],
+                ..EngineStepInput::default()
+            })
+            .expect("step 1");
+        assert!(
+            out1.haptic_commands.is_empty(),
+            "expired 8ms selection preset must not emit stale Stop from pointerDown after 16ms: {:?}",
+            out1.haptic_commands
+        );
+
+        // Step 2 (dt = 16ms): pointerDown triggers a fresh 8ms selection preset.
+        let out2 = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                pointer_events: vec![
+                    EnginePointerEvent::Down {
+                        x: 50.0,
+                        y: 50.0,
+                        pointer_id: 2,
+                    },
+                    EnginePointerEvent::Up {
+                        x: 50.0,
+                        y: 50.0,
+                        pointer_id: 2,
+                    },
+                ],
+                ..EngineStepInput::default()
+            })
+            .expect("step 2");
+        assert_eq!(out2.haptic_commands.len(), 1);
+
+        // Step 3 (dt = 4ms < 8ms): pointerDown calls stopHaptics() -> MUST emit Stop!
+        let out3 = player
+            .step(&EngineStepInput {
+                dt: 0.004,
+                pointer_events: vec![
+                    EnginePointerEvent::Down {
+                        x: 50.0,
+                        y: 50.0,
+                        pointer_id: 3,
+                    },
+                    EnginePointerEvent::Up {
+                        x: 50.0,
+                        y: 50.0,
+                        pointer_id: 3,
+                    },
+                ],
+                ..EngineStepInput::default()
+            })
+            .expect("step 3");
+        assert_eq!(
+            out3.haptic_commands,
+            vec![crate::haptic::EngineHapticCommand {
+                offset_ms: 0.0,
+                kind: EngineHapticCommandKind::Stop { owner_id },
+            }]
+        );
+    }
+
+    #[test]
+    fn non_haptic_canvases_skip_visibility_sweep_while_pending_haptic_still_cancels_on_hide() {
+        use crate::nxcb::NxcbBuilder;
+        use crate::scene::TYPE_LAYOUT_COMPONENT;
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            TYPE_SCRIPTED_DRAWABLE, TYPE_SCRIPT_INPUT_NUMBER,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let plain_src = r#"
+            return function()
+                return {
+                    val = 0,
+                    draw = function(self, _r) end,
+                }
+            end
+        "#;
+        let pending_haptic_src = r#"
+            return function()
+                return {
+                    init = function(self, ctx)
+                        ctx:haptic({ at = 0, duration = 500, intensity = 0.8 })
+                        return true
+                    end,
+                }
+            end
+        "#;
+
+        let mut scene = crate::scene::Scene::with_size(200.0, 200.0);
+        scene.register_script_bytecode(1, "plain.luau", compile_luau(plain_src));
+        scene.register_script_bytecode(2, "pending.luau", compile_luau(pending_haptic_src));
+
+        // Mount 64 non-haptic canvases with numeric inputs: `has_any_live_owners()` remains false.
+        let mut b = NxcbBuilder::new();
+        let mut next_id = 1u64;
+        for _ in 0..64 {
+            let box_id = next_id;
+            let canvas_id = next_id + 1;
+            let input_id = next_id + 2;
+            next_id += 3;
+            b.create(box_id, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(canvas_id, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(box_id)), None)
+                .set_unsigned(ObjectRef::Id(canvas_id), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 1)
+                .create(input_id, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(canvas_id)), None)
+                .set_text(ObjectRef::Id(input_id), PROP_COMPONENT_NAME, "val")
+                .set_number(ObjectRef::Id(input_id), PROP_CUSTOM_NUMBER_VALUE, 1.0);
+        }
+        scene.apply_command_buffer(&b.finish()).expect("mount 64");
+        assert!(
+            !scene.haptics.has_any_live_owners(),
+            "non-haptic canvases must leave HapticQueue empty (O(1) visibility fast-path)"
+        );
+        let r0 = scene.step(0.016);
+        assert!(r0.haptic_commands.is_empty());
+        assert!(!scene.haptics.has_any_live_owners());
+
+        // Mount a haptic canvas with CssStyle, advance without draining (so play sits in pending_plays),
+        // then hide it BEFORE step commits -> unpublished pending play must be canceled!
+        let mut b2 = NxcbBuilder::new();
+        let h_box = next_id;
+        let h_css = next_id + 1;
+        let h_canvas = next_id + 2;
+        b2.create(h_box, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(h_css, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(h_box)), None)
+            .create(h_canvas, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(h_box)), None)
+            .set_unsigned(ObjectRef::Id(h_canvas), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 2);
+        scene.apply_command_buffer(&b2.finish()).expect("mount haptic");
+        let _ = scene.advance(0.0);
+        assert!(
+            scene.haptics.has_any_live_owners(),
+            "unpublished queued play must register as live owner for visibility cancellation"
+        );
+        let mut hide = NxcbBuilder::new();
+        hide.set_unsigned(ObjectRef::Id(h_css), css_keys::VISIBILITY, 1);
+        scene.apply_command_buffer(&hide.finish()).expect("hide");
+        let r1 = scene.step(0.016);
+        assert!(
+            r1.haptic_commands.is_empty(),
+            "unpublished play on newly hidden node must be dropped without publishing: {:?}",
+            r1.haptic_commands
+        );
+    }
 }

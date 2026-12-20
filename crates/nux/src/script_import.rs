@@ -807,7 +807,28 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
             pixel_ratio,
+            nested_haptics: Rc::new(RefCell::new(NestedArtboardHaptics::new())),
         }))
+    }
+}
+
+struct NestedArtboardHaptics {
+    next_scope_id: u64,
+    events: Vec<nux_engine::NestedHapticEvent>,
+}
+
+impl NestedArtboardHaptics {
+    fn new() -> Self {
+        Self {
+            next_scope_id: 1,
+            events: Vec::new(),
+        }
+    }
+
+    fn alloc_scope_id(&mut self) -> u64 {
+        let id = self.next_scope_id;
+        self.next_scope_id = self.next_scope_id.wrapping_add(1).max(1);
+        id
     }
 }
 
@@ -816,6 +837,7 @@ struct EngineScriptInstanceAdapter {
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
     pixel_ratio: f32,
+    nested_haptics: Rc<RefCell<NestedArtboardHaptics>>,
 }
 
 fn convert_script_haptic_request(
@@ -885,6 +907,8 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
                     Rc::clone(&self.factory),
                     init,
                     self.pixel_ratio,
+                    Rc::clone(&self.nested_haptics),
+                    false,
                 )),
             );
         }
@@ -1033,6 +1057,13 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
             .into_iter()
             .map(convert_script_haptic_request)
             .collect()
+    }
+
+    fn drain_nested_haptic_events(&mut self) -> Vec<nux_engine::NestedHapticEvent> {
+        self.nested_haptics
+            .try_borrow_mut()
+            .map(|mut sink| std::mem::take(&mut sink.events))
+            .unwrap_or_default()
     }
 
     fn has_pointer_handler(&self) -> bool {
@@ -1243,12 +1274,28 @@ impl nux_runtime::ScriptVideoController for EngineScriptVideoController {
     }
 }
 
+struct NestedArtboardInner {
+    scope_id: u64,
+    scene: RefCell<nux_engine::Scene>,
+    sink: Rc<RefCell<NestedArtboardHaptics>>,
+}
+
+impl Drop for NestedArtboardInner {
+    fn drop(&mut self) {
+        if let Ok(mut sink) = self.sink.try_borrow_mut() {
+            sink.events.push(nux_engine::NestedHapticEvent::ScopeDropped {
+                scope_id: self.scope_id,
+            });
+        }
+    }
+}
+
 struct EngineScriptArtboard {
     template: nux_engine::ScriptArtboardTemplate,
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
     scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
-    scene: Rc<RefCell<nux_engine::Scene>>,
+    inner: Rc<NestedArtboardInner>,
     frame_origin: bool,
 }
 
@@ -1259,7 +1306,10 @@ impl EngineScriptArtboard {
         factory: Rc<RefCell<Box<dyn Factory>>>,
         scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
         pixel_ratio: f32,
+        sink: Rc<RefCell<NestedArtboardHaptics>>,
+        emit_init_haptics: bool,
     ) -> Self {
+        let scope_id = sink.borrow_mut().alloc_scope_id();
         let mut scene = nux_engine::Scene::with_size(template.width, template.height);
         scene.set_pixel_ratio(pixel_ratio);
         scene
@@ -1275,14 +1325,28 @@ impl EngineScriptArtboard {
         for batch in &template.init_batches {
             let _ = scene.apply_command_buffer(batch);
         }
-        scene.advance(0.0);
+        let report = scene.step(0.0);
         scene.refresh_layout();
+        if emit_init_haptics
+            && !report.haptic_commands.is_empty()
+            && let Ok(mut sink_guard) = sink.try_borrow_mut()
+        {
+            for command in report.haptic_commands {
+                sink_guard
+                    .events
+                    .push(nux_engine::NestedHapticEvent::Command { scope_id, command });
+            }
+        }
         Self {
             template,
             host,
             factory,
             scene_init,
-            scene: Rc::new(RefCell::new(scene)),
+            inner: Rc::new(NestedArtboardInner {
+                scope_id,
+                scene: RefCell::new(scene),
+                sink,
+            }),
             frame_origin: true,
         }
     }
@@ -1295,17 +1359,17 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
             host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
             scene_init: self.scene_init.clone(),
-            scene: Rc::clone(&self.scene),
+            inner: Rc::clone(&self.inner),
             frame_origin: self.frame_origin,
         })
     }
 
     fn width(&self) -> f32 {
-        self.scene.borrow().viewport_size().0
+        self.inner.scene.borrow().viewport_size().0
     }
 
     fn height(&self) -> f32 {
-        self.scene.borrow().viewport_size().1
+        self.inner.scene.borrow().viewport_size().1
     }
 
     fn frame_origin(&self) -> bool {
@@ -1313,13 +1377,13 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
     }
 
     fn set_width(&mut self, width: f32) {
-        let h = self.scene.borrow().viewport_size().1;
-        self.scene.borrow_mut().set_viewport_size(width, h);
+        let h = self.inner.scene.borrow().viewport_size().1;
+        self.inner.scene.borrow_mut().set_viewport_size(width, h);
     }
 
     fn set_height(&mut self, height: f32) {
-        let w = self.scene.borrow().viewport_size().0;
-        self.scene.borrow_mut().set_viewport_size(w, height);
+        let w = self.inner.scene.borrow().viewport_size().0;
+        self.inner.scene.borrow_mut().set_viewport_size(w, height);
     }
 
     fn set_frame_origin(&mut self, frame_origin: bool) {
@@ -1327,7 +1391,7 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
     }
 
     fn bounds(&self) -> nux_render_api::Aabb {
-        let (w, h) = self.scene.borrow().viewport_size();
+        let (w, h) = self.inner.scene.borrow().viewport_size();
         nux_render_api::Aabb::new(0.0, 0.0, w, h)
     }
 
@@ -1369,14 +1433,29 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
             Rc::clone(&self.factory),
             self.scene_init.clone(),
             dpr,
+            Rc::clone(&self.inner.sink),
+            true,
         )))
     }
 
     fn advance(&mut self, seconds: f32) -> std::result::Result<bool, ScriptError> {
         let dpr = self.host.borrow().pixel_ratio();
-        let mut scene = self.scene.borrow_mut();
-        scene.set_pixel_ratio(dpr);
-        Ok(scene.advance(seconds).owes_time)
+        let report = {
+            let mut scene = self.inner.scene.borrow_mut();
+            scene.set_pixel_ratio(dpr);
+            scene.step(seconds)
+        };
+        if !report.haptic_commands.is_empty()
+            && let Ok(mut sink) = self.inner.sink.try_borrow_mut()
+        {
+            for command in report.haptic_commands {
+                sink.events.push(nux_engine::NestedHapticEvent::Command {
+                    scope_id: self.inner.scope_id,
+                    command,
+                });
+            }
+        }
+        Ok(report.owes_time)
     }
 
     fn draw(
@@ -1388,7 +1467,7 @@ impl nux_runtime::ScriptArtboard for EngineScriptArtboard {
             .host
             .borrow()
             .push_active_draw_context(factory.persistent_context());
-        self.scene.borrow_mut().draw(renderer, factory);
+        self.inner.scene.borrow_mut().draw(renderer, factory);
         Ok(())
     }
 }

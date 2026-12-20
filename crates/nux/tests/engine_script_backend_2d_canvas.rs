@@ -1634,3 +1634,249 @@ fn external_canvas_script_backend_haptics_and_constant_parity() {
         EngineHapticCommandKind::Stop { owner_id }
     );
 }
+
+#[test]
+fn nested_input_component_canvas_forwards_haptics_and_cancels_on_lifecycle() {
+    use nux::engine::{EngineHapticCommandKind, ObjectRef};
+
+    let child_bytes = compile_luau_envelope(
+        br#"
+        return function()
+            return {
+                ctx = nil,
+                ticks = 0,
+                init = function(self, context)
+                    self.ctx = context
+                    context:haptic("light", 0.6)
+                    return true
+                end,
+                advance = function(self, dt)
+                    if dt <= 0 then
+                        return true
+                    end
+                    self.ticks += 1
+                    if self.ticks == 1 then
+                        -- Long 2000ms pattern forwarded to enclosing player
+                        self.ctx:haptic({ at = 0, duration = 2000, intensity = 0.75 })
+                    elseif self.ticks == 2 then
+                        -- Preempt active 2000ms pattern with 1500ms pattern (no explicit stopHaptics)
+                        self.ctx:haptic({ at = 0, duration = 1500, intensity = 0.5 })
+                    end
+                    return true
+                end,
+                draw = function(self, renderer) end,
+            }
+        end
+        "#,
+    );
+    let outer_bytes = compile_luau_envelope(
+        br#"
+        return function()
+            local inst = nil
+            return {
+                card = late(),
+                ctx = nil,
+                init = function(self, context)
+                    self.ctx = context
+                    context:haptic({ at = 0, duration = 2000, intensity = 0.9 })
+                    if self.card ~= nil then
+                        inst = self.card:instance()
+                    end
+                    return true
+                end,
+                advance = function(self, dt)
+                    if dt <= 0 then
+                        return true
+                    end
+                    if inst ~= nil then
+                        inst:advance(dt)
+                    end
+                    return true
+                end,
+                draw = function(self, renderer)
+                    if inst ~= nil then
+                        inst:draw(renderer)
+                    end
+                end,
+            }
+        end
+        "#,
+    );
+
+    let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    {
+        let mut f = factory.borrow_mut();
+        host.borrow_mut()
+            .register_script("child_h.luau", &child_bytes, f.as_mut())
+            .expect("register child");
+        host.borrow_mut()
+            .register_script("outer_h.luau", &outer_bytes, f.as_mut())
+            .expect("register outer");
+    }
+
+    let mut file = EngineFile::new_empty(200.0, 100.0).expect("file");
+    file.register_script("child_h.luau", child_bytes);
+    file.register_script("outer_h.luau", outer_bytes);
+
+    let mut child_b = NxcbBuilder::new();
+    child_b
+        .create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(2), WIDTH_KIND + 1, 80.0)
+        .set_unsigned(ObjectRef::Id(2), HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(2), HEIGHT_KIND + 1, 40.0)
+        .create(3, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_asset(
+            ObjectRef::Id(3),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "child_h.luau",
+        );
+    let card_idx = file
+        .add_empty_artboard("HapticCard", 80.0, 40.0)
+        .expect("add card artboard");
+    assert!(file.commit_artboard_batches(card_idx, vec![child_b.finish()]));
+
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("instantiate");
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(2), WIDTH_KIND + 1, 200.0)
+        .set_unsigned(ObjectRef::Id(2), HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(2), HEIGHT_KIND + 1, 100.0)
+        .create(3, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_asset(
+            ObjectRef::Id(3),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "outer_h.luau",
+        )
+        .create(
+            4,
+            nux::engine::script::TYPE_SCRIPT_INPUT_ARTBOARD,
+            Some(ObjectRef::Id(3)),
+            None,
+        )
+        .set_text(ObjectRef::Id(4), PROP_COMPONENT_NAME, "card")
+        .set_asset(
+            ObjectRef::Id(4),
+            nux::engine::script::PROP_SCRIPT_INPUT_ARTBOARD_ID,
+            "HapticCard",
+        );
+    player.apply_command_buffer(&b.finish()).expect("mount");
+
+    // Step 0: BOTH outer (2000ms Pulses) and nested child (`:instance()` -> "light" Preset) emit with DISTINCT owner IDs!
+    let r0 = player.step(&EngineStepInput::default()).expect("step 0");
+    assert_eq!(
+        r0.haptic_commands.len(),
+        2,
+        "expected both outer and nested child haptics: {:?}",
+        r0.haptic_commands
+    );
+    let mut outer_owner = 0u64;
+    let mut child_owner = 0u64;
+    for cmd in &r0.haptic_commands {
+        match &cmd.kind {
+            EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+                outer_owner = *owner_id;
+                assert_eq!(pulses[0].duration_ms, 2000);
+            }
+            EngineHapticCommandKind::Preset {
+                owner_id,
+                preset,
+                intensity,
+            } => {
+                child_owner = *owner_id;
+                assert_eq!(*preset, "light");
+                assert!((*intensity - 0.6).abs() < 1e-6);
+            }
+            other => panic!("unexpected step 0 cmd: {other:?}"),
+        }
+    }
+    assert!(
+        outer_owner >= 1 && child_owner >= 1 && outer_owner != child_owner,
+        "nested child owner_id ({child_owner}) must be distinct from outer ({outer_owner})"
+    );
+
+    // Step 1 (dt = 20ms > 15ms light preset): child advance emits 2000ms Pulses (no Stop since light expired)!
+    let r1 = player
+        .step(&EngineStepInput {
+            dt: 0.020,
+            ..EngineStepInput::default()
+        })
+        .expect("step 1");
+    assert_eq!(r1.haptic_commands.len(), 1, "{:?}", r1.haptic_commands);
+    match &r1.haptic_commands[0].kind {
+        EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+            assert_eq!(*owner_id, child_owner);
+            assert_eq!(pulses[0].duration_ms, 2000);
+        }
+        other => panic!("expected child 2000ms Pulses, got {other:?}"),
+    }
+
+    // Step 2 (dt = 16ms): child preempts active 2000ms pattern with 1500ms pattern -> emits Stop + Pulses for child_owner!
+    let r2 = player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("step 2");
+    assert_eq!(r2.haptic_commands.len(), 2, "{:?}", r2.haptic_commands);
+    assert_eq!(
+        r2.haptic_commands[0].kind,
+        EngineHapticCommandKind::Stop {
+            owner_id: child_owner
+        }
+    );
+    match &r2.haptic_commands[1].kind {
+        EngineHapticCommandKind::Pulses { owner_id, pulses } => {
+            assert_eq!(*owner_id, child_owner);
+            assert_eq!(pulses[0].duration_ms, 1500);
+        }
+        other => panic!("expected child 1500ms Pulses, got {other:?}"),
+    }
+
+    // Step 3: dropping the outer node must emit Stop for BOTH outer_owner AND child_owner!
+    let mut drop_b = NxcbBuilder::new();
+    drop_b.drop_element(ObjectRef::Id(1));
+    player
+        .apply_command_buffer(&drop_b.finish())
+        .expect("drop outer");
+    let r3 = player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("step 3 drop");
+    assert_eq!(r3.haptic_commands.len(), 2, "{:?}", r3.haptic_commands);
+    assert!(
+        r3.haptic_commands.iter().any(|c| {
+            c.kind
+                == EngineHapticCommandKind::Stop {
+                    owner_id: outer_owner,
+                }
+        }),
+        "missing outer Stop: {:?}",
+        r3.haptic_commands
+    );
+    assert!(
+        r3.haptic_commands.iter().any(|c| {
+            c.kind
+                == EngineHapticCommandKind::Stop {
+                    owner_id: child_owner,
+                }
+        }),
+        "missing nested child Stop: {:?}",
+        r3.haptic_commands
+    );
+}
