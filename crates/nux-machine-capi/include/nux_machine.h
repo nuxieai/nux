@@ -1074,7 +1074,11 @@ uint32_t nux_machine_reply(NuxMachineSession *session, NuxMachineCallId call,
 // against the call's declared answer type. Supports lists, optionals, and
 // nested shapes (such as `HealthAccessResult` and `MediaPickResult`) that flat
 // `NuxMachineValue` arrays cannot encode. Returns NUX_MACHINE_REPLY_DOES_NOT_FIT
-// when `json` is malformed or does not match the expected answer type.
+// without consuming the call when `json` is malformed, exceeds value size/depth
+// limits, or does not match the answer type of a send or unstated read. For a
+// source read that states its own answer type, a well-formed, in-bounds JSON
+// value that fails type checking settles the read with a `shape` failure and
+// returns NUX_MACHINE_OK (matching `nux_machine_reply`).
 uint32_t nux_machine_reply_json(NuxMachineSession *session, NuxMachineCallId call,
                                 NuxMachineStr json, int64_t now);
 

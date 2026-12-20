@@ -2724,6 +2724,21 @@ component Home
         NUX_MACHINE_REPLY_DOES_NOT_FIT
     );
 
+    // Oversized JSON exceeding value limits must also return REPLY_DOES_NOT_FIT
+    // without consuming the pending stated read.
+    let oversized = format!(r#"{{"name":"{}"}}"#, "x".repeat(66_000));
+    assert_eq!(
+        unsafe {
+            nux_machine_reply_json(
+                session,
+                call_id,
+                NuxMachineStr { ptr: oversized.as_ptr(), len: oversized.len() },
+                NINE + 150,
+            )
+        },
+        NUX_MACHINE_REPLY_DOES_NOT_FIT
+    );
+
     // Retrying with valid JSON must succeed on the same call_id.
     let valid = r#"{"name":"Ada"}"#;
     assert_eq!(
