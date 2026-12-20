@@ -73,7 +73,7 @@ def valid_build_inputs() -> tuple[dict[str, object], bytes, str]:
                 "resolvedSourceHash": None,
                 "source": None,
                 "targets": {target: ["apple-runtime"] for target in APPLE_TARGETS},
-                "version": "0.14.0",
+                "version": "0.15.0",
             },
             {
                 "checksum": None,
@@ -85,7 +85,7 @@ def valid_build_inputs() -> tuple[dict[str, object], bytes, str]:
                 "targets": {
                     target: ["apple-metal", "scripting"] for target in APPLE_TARGETS
                 },
-                "version": "0.14.0",
+                "version": "0.15.0",
             },
             {
                 "checksum": None,
@@ -95,7 +95,7 @@ def valid_build_inputs() -> tuple[dict[str, object], bytes, str]:
                 "resolvedSourceHash": None,
                 "source": None,
                 "targets": {target: [] for target in APPLE_TARGETS},
-                "version": "0.14.0",
+                "version": "0.15.0",
             },
         ],
         "luauBytecodeVersionMin": luau_bytecode_version_bounds()[0],
@@ -113,10 +113,10 @@ def valid_distribution_metadata() -> dict[str, object]:
     luau_min, luau_max = luau_bytecode_version_bounds()
     return {
         "schemaVersion": 7,
-        "runtimeVersion": "0.14.0",
+        "runtimeVersion": "0.15.0",
         "buildSourceRevision": revision,
         "releaseRevision": revision,
-        "runtimeIdentity": f"0.14.0@{revision}",
+        "runtimeIdentity": f"0.15.0@{revision}",
         "contractFingerprint": "b" * 64,
         "buildInputsHash": "c" * 64,
         "luauBytecodeVersionMin": luau_min,
@@ -320,7 +320,7 @@ class DistributionContractTests(unittest.TestCase):
         provenance = {
             "schemaVersion": 6,
             "rootPackage": "nux-apple-product-extension",
-            "runtimeVersion": "0.14.0",
+            "runtimeVersion": "0.15.0",
             "buildSourceRevision": "a" * 40,
             "target": target,
             "profile": "release-apple",
@@ -782,7 +782,7 @@ class DistributionContractTests(unittest.TestCase):
             {
                 "schemaVersion": 6,
                 "rootPackage": "nux-apple-product-extension",
-                "runtimeVersion": "0.14.0",
+                "runtimeVersion": "0.15.0",
                 "buildSourceRevision": "a" * 40,
                 "target": target,
                 "profile": "release-apple",
