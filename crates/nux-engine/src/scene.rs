@@ -748,6 +748,7 @@ pub struct Scene {
     keyboard_focus_override: Option<ObjectRef>,
     keyboard_avoidance_dirty: bool,
     last_keyboard_avoidance_focus: Option<NodeIdx>,
+    last_keyboard_avoidance_key: Option<crate::scroll::KeyboardAvoidanceKey>,
     next_internal_motion_id: CommandId,
     /// Optional manual follow-source overrides `(pos_x, travel_x, pos_y, travel_y)` keyed by source `NodeIdx`.
     follow_sources: FastMap<NodeIdx, (f32, f32, f32, f32)>,
@@ -903,6 +904,7 @@ impl Scene {
             keyboard_focus_override: None,
             keyboard_avoidance_dirty: false,
             last_keyboard_avoidance_focus: None,
+            last_keyboard_avoidance_key: None,
             next_internal_motion_id: 1u64 << 62,
             follow_sources: FastMap::default(),
             presentation_progress: FastMap::default(),
@@ -1558,9 +1560,6 @@ impl Scene {
         let _ = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
-        if self.keyboard_inset_height > 0.0 && layout.taffy_ran {
-            self.keyboard_avoidance_dirty = true;
-        }
     }
 
     fn instantiate_pending_scene3d_with_layout(&mut self) -> usize {
@@ -2976,9 +2975,6 @@ impl Scene {
         let _ = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
-        if self.keyboard_inset_height > 0.0 && layout.taffy_ran {
-            self.keyboard_avoidance_dirty = true;
-        }
         if !self.scene3d.is_empty() {
             let mut any_resized = false;
             for (sid, snode) in self.scene3d.alive_nodes() {
@@ -6571,16 +6567,32 @@ impl Scene {
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
         // Reconcile automatic `<scroll>` keyboard avoidance after layout, scroll extents,
-        // and world transforms have resolved — catching initial layout, reflows, and
-        // implicit focus loss (e.g. dropping, hiding, disabling, or sleeping the focused input).
+        // and world transforms have resolved — catching initial layout, reflows,
+        // transform-only moves of the focused input/viewport, and implicit focus loss,
+        // while staying invariant under user or programmatic scroll offsets.
         let eff_kb_focus = self.effective_keyboard_focus_node();
         let kb_focus_changed = eff_kb_focus != self.last_keyboard_avoidance_focus;
         let kb_relevant = self.keyboard_inset_height > 0.0 || self.scrolls.has_active_keyboard_inset();
-        if self.keyboard_avoidance_dirty
-            || (kb_focus_changed && kb_relevant)
-            || (self.keyboard_inset_height > 0.0
-                && (layout.rects_changed > 0 || layout.taffy_ran))
-        {
+        let kb_artboard_h = self
+            .transforms
+            .height
+            .get(NodeIdx::ROOT.as_usize())
+            .copied()
+            .unwrap_or(0.0);
+        let cur_kb_key = if self.keyboard_inset_height > 0.0 {
+            self.scrolls.keyboard_avoidance_key(
+                eff_kb_focus,
+                kb_artboard_h,
+                &self.tree,
+                &self.transforms,
+                &self.layout,
+            )
+        } else {
+            None
+        };
+        let kb_geom_changed =
+            self.keyboard_inset_height > 0.0 && cur_kb_key != self.last_keyboard_avoidance_key;
+        if self.keyboard_avoidance_dirty || (kb_focus_changed && kb_relevant) || kb_geom_changed {
             self.keyboard_avoidance_dirty = false;
             if self.update_keyboard_scroll_avoidance() {
                 let scroll_kb = self.scrolls.sync_and_advance(
@@ -6595,7 +6607,8 @@ impl Scene {
                 scroll.owes_time |= scroll_kb.owes_time;
 
                 // Keep scroll-follow animations synchronized on the exact same frame when
-                // keyboard avoidance snaps offsets or updates `max_scroll_y()`.
+                // keyboard avoidance snaps offsets or updates `max_scroll_y()`, settling any
+                // layout-affecting writes they emit.
                 let scrolls_ref = &self.scrolls;
                 let tree_ref = &self.tree;
                 self.motions.resample_scroll_follows(
@@ -6616,11 +6629,45 @@ impl Scene {
                         self.revision = self.revision.saturating_add(1);
                     }
                 }
+                if follow_writes_len > 0 {
+                    let layout_kb = self.layout.solve(
+                        &mut self.tree,
+                        &mut self.transforms,
+                        &mut self.texts,
+                        &mut self.media,
+                        &mut self.videos,
+                        &mut self.scripts,
+                        &self.input,
+                    );
+                    if layout_kb.taffy_ran {
+                        let scroll_kb2 = self.scrolls.sync_and_advance(
+                            0.0,
+                            &mut self.tree,
+                            &self.layout,
+                            &mut self.transforms,
+                        );
+                        scroll.offsets_applied = scroll
+                            .offsets_applied
+                            .saturating_add(scroll_kb2.offsets_applied);
+                        scroll.owes_time |= scroll_kb2.owes_time;
+                    }
+                }
                 transforms_updated = transforms_updated.saturating_add(
                     self.transforms
                         .update_dirty(&mut self.tree, &mut self.walk_scratch),
                 );
             }
+            self.last_keyboard_avoidance_key = if self.keyboard_inset_height > 0.0 {
+                self.scrolls.keyboard_avoidance_key(
+                    eff_kb_focus,
+                    kb_artboard_h,
+                    &self.tree,
+                    &self.transforms,
+                    &self.layout,
+                )
+            } else {
+                None
+            };
         }
         // If a newly started Layout-mode (`size_mode == 1`) flight just resolved
         // its initial endpoint rects after the first layout pass, apply its size

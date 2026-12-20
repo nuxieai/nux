@@ -2977,15 +2977,21 @@ fn collect_dynamic_style_entries_filtered(
                     "height: () => (typeof ({expr}) === \"number\" ? ({expr}) + \"px\" : String({expr}))"
                 ));
             }
-            "padding-top"
-            | "padding-right"
-            | "padding-bottom"
-            | "padding-left"
-            | "margin-top"
+            "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+                let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
+                style_entries.push(format!(
+                    "{}: () => {{ const _v = ({expr}); if (typeof _v === \"number\") return Math.max(0, _v) + \"px\"; const _s = String(_v); return /^-?\\d+(?:\\.\\d+)?$/.test(_s) ? Math.max(0, Number(_s)) + \"px\" : _s; }}",
+                    js_string(key)
+                ));
+            }
+            "margin-top"
             | "margin-right"
             | "margin-bottom"
-            | "margin-left" =>
-            {
+            | "margin-left"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left" => {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
                     "{}: () => {{ const _v = ({expr}); if (typeof _v === \"number\") return _v + \"px\"; const _s = String(_v); return /^-?\\d+(?:\\.\\d+)?$/.test(_s) ? _s + \"px\" : _s; }}",
