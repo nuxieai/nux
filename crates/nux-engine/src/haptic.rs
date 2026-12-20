@@ -498,6 +498,12 @@ enum PendingOwnerPlay {
 struct ActiveOwnerWindow {
     expires_at_sec: f64,
     last_onset_sec: f64,
+    /// When `true` (set only for scripted `Preset`/`Pattern` plays inside a
+    /// `forward_all_stops` nested sub-scene), local clock advancement does not
+    /// auto-retire this owner so visibility teardown still forwards `Stop` to
+    /// the enclosing player across child/host clock drift. Motion `Pulses`
+    /// owners keep `false` so naturally completed motions retire cleanly.
+    retain_until_stopped: bool,
 }
 
 /// Per-scene haptic command queue with bounded playback budget, same-step
@@ -561,19 +567,17 @@ impl HapticQueue {
     }
 
     /// Advance the expiry clock by `dt_sec` and retire all expired active owners.
-    /// When `forward_all_stops` is enabled (nested sub-scenes), active owners are
-    /// retained until explicitly stopped so visibility/lifecycle teardown still
-    /// forwards `Stop` to the enclosing player even if the child's local clock
-    /// advanced ahead of the enclosing player's published clock.
+    /// Scripted owners inside a `forward_all_stops` nested sub-scene carry
+    /// `retain_until_stopped = true` so visibility teardown still forwards
+    /// `Stop` across child/host clock drift, while completed motion owners
+    /// (`retain_until_stopped = false`) still expire and retire cleanly.
     pub fn advance_clock(&mut self, dt_sec: f32) {
         if dt_sec.is_finite() && dt_sec > 0.0 {
             self.clock_sec += f64::from(dt_sec);
         }
-        if !self.forward_all_stops {
-            let now = self.clock_sec;
-            self.active_owners
-                .retain(|_, window| window.expires_at_sec > now);
-        }
+        let now = self.clock_sec;
+        self.active_owners
+            .retain(|_, window| window.retain_until_stopped || window.expires_at_sec > now);
     }
 
     /// Returns the number of currently tracked unexpired published owners.
@@ -588,14 +592,14 @@ impl HapticQueue {
     }
 
     /// Returns `true` iff `owner_id` is either actively playing (unexpired, or
-    /// any previously played unstopped owner when `forward_all_stops` is set) or
-    /// has an unpublished play queued for the current step.
+    /// retained until stopped in a nested sub-scene) or has an unpublished play
+    /// queued for the current step.
     pub fn has_live_owner(&self, owner_id: u64) -> bool {
         self.pending_plays.contains_key(&owner_id)
             || self
                 .active_owners
                 .get(&owner_id)
-                .is_some_and(|w| self.forward_all_stops || w.expires_at_sec > self.clock_sec)
+                .is_some_and(|w| w.retain_until_stopped || w.expires_at_sec > self.clock_sec)
     }
 
     /// Returns the expected pattern expiry timestamp on `self.clock_sec` if
@@ -831,10 +835,8 @@ impl HapticQueue {
     ///    [`MAX_ENGINE_HAPTIC_PLAYS_PER_STEP`].
     pub fn take_pending(&mut self) -> Vec<EngineHapticCommand> {
         let now = self.clock_sec;
-        if !self.forward_all_stops {
-            self.active_owners
-                .retain(|_, window| window.expires_at_sec > now);
-        }
+        self.active_owners
+            .retain(|_, window| window.retain_until_stopped || window.expires_at_sec > now);
 
         let mut stops = std::mem::take(&mut self.pending_stops);
         let has_prepare = std::mem::take(&mut self.pending_prepare);
@@ -999,6 +1001,7 @@ impl HapticQueue {
                     ActiveOwnerWindow {
                         expires_at_sec: base_start + dur_sec,
                         last_onset_sec: base_start + last_onset_offset_sec,
+                        retain_until_stopped: self.forward_all_stops && preempts_prior,
                     },
                 );
             }
@@ -1544,17 +1547,25 @@ mod tests {
         ));
 
         // Nested sub-scene mode (`forward_all_stops = true`): local clock drift
-        // past preset duration must NOT retire `active_owners` or clear
-        // `has_live_owner` so visibility teardown still forwards `Stop` to the
-        // enclosing player until explicitly stopped.
+        // past preset duration must NOT retire scripted `active_owners` (so
+        // visibility teardown still forwards `Stop`), while completed motion
+        // `Pulses` owners STILL expire and retire cleanly.
         let mut nested = HapticQueue::new();
         nested.set_forward_all_stops(true);
         let child = nested.alloc_owner();
-        nested.queue_preset(child, 0.0, "light", 1.0); // 15ms
+        let motion_child = nested.alloc_owner();
+        nested.queue_preset(child, 0.0, "light", 1.0); // 15ms scripted preset
+        nested.queue_pulse(motion_child, 0.0, 20, 0.7); // 20ms motion pulse
         let _ = nested.take_pending();
-        nested.advance_clock(0.050); // 50ms > 15ms local duration
+        assert_eq!(nested.active_owner_count(), 2);
+        nested.advance_clock(0.050); // 50ms > both local durations
         assert!(nested.has_any_live_owners());
         assert!(nested.has_live_owner(child));
+        assert!(
+            !nested.has_live_owner(motion_child),
+            "completed nested motion owner must retire on clock expiry"
+        );
+        assert_eq!(nested.active_owner_count(), 1);
         nested.stop_owner(child);
         assert_eq!(
             nested.take_pending(),
@@ -1564,6 +1575,7 @@ mod tests {
             }]
         );
         assert!(!nested.has_live_owner(child));
+        assert_eq!(nested.active_owner_count(), 0);
     }
 
     #[test]
