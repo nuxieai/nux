@@ -83,7 +83,7 @@ use nux_scene_driver::{
 use crate::adopt::{AdoptRefused, ElementKey, IdRemap};
 use crate::engine_path::{NuxMachineBytes, NuxMachineScenePathSegment, NuxMachineSceneObject, NuxMachineSceneRowKey};
 use crate::rows::{Held, Row, carry};
-use crate::world::{Clock, World, decode_persisted_state_json, decode_reply_json, decode_resource_json, is_host_settable_resource, keep_this_launch, time_of_day};
+use crate::world::{Clock, ReplyJsonError, World, decode_persisted_state_json, decode_reply_json, decode_resource_json, is_host_settable_resource, keep_this_launch, time_of_day};
 
 /// The number of the first record a session makes. Each record after one
 /// that has ended takes the next number, as the harness does.
@@ -9325,9 +9325,11 @@ impl Delivery<'_> {
                 };
                 if let Some((answer, stated)) = sent.or_else(asked) {
                     let reply = match decode_reply_json(t, answer, json) {
-                        Some(values) => Reply::Value(values),
-                        None if stated => Reply::Failure(Failure::shape()),
-                        None => return Err(Status::ReplyDoesNotFit),
+                        Ok(values) => Reply::Value(values),
+                        Err(ReplyJsonError::Mismatch) if stated => Reply::Failure(Failure::shape()),
+                        Err(ReplyJsonError::Malformed | ReplyJsonError::Mismatch) => {
+                            return Err(Status::ReplyDoesNotFit);
+                        }
                     };
                     s.deliver(EventKind::Reply { call, reply }, Moment(now))?;
                     if !s.has_out(call) {
@@ -9359,7 +9361,7 @@ impl Delivery<'_> {
                         .and_then(|(idx, _)| u32::try_from(idx).ok().and_then(|i| t.read_answer(primer_plan::ReadId(i))))
                 })
                 .ok_or(Status::UnknownCall)?;
-            decode_reply_json(t, answer, json).ok_or(Status::ReplyDoesNotFit)?;
+            decode_reply_json(t, answer, json).map_err(|_| Status::ReplyDoesNotFit)?;
             s.device.disk.call_arrivals.remove(index);
             Ok(())
         })
