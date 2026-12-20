@@ -2512,3 +2512,121 @@ component Home
     free(mut_s);
     free(mut_standalone);
 }
+
+#[test]
+fn c_abi_reply_json_delivers_health_and_media_list_answers() {
+    let source = r#"
+use HealthAccessResult, requestHealthAccess from "nux/health"
+use MediaPickResult, pickMedia from "nux/system"
+
+routes nav
+  home "/"
+  done "/done"
+
+event client go()
+
+component Root
+  mutation health: HealthAccessResult  then after_health
+  mutation media: MediaPickResult  then after_media
+
+  on go
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+    send health = requestHealthAccess(read=["steps", "sleep"], write=["workouts"])
+
+  action after_health
+    match health
+      case some(h)
+        if h.status == "completed"
+          send media = pickMedia(kind="images", limit=2)
+      case none
+        // ignored
+
+  action after_media
+    match media
+      case some(m)
+        if m.status == "selected"
+          nav = replace(nav, path("done"))
+      case none
+        // ignored
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home  presentation="cover"
+      if e.name == "done"
+        Done  presentation="cover"
+
+component Home
+  view
+    column
+      text "home"
+
+component Done
+  view
+    column
+      text "done"
+"#;
+    let built_plan = built(source, "c_abi_reply_json");
+    let opened = open_standalone(&built_plan.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    let session = opened.session;
+
+    unsafe fn find_call(session: *const NuxMachineSession, want: &str) -> NuxMachineCallId {
+        let mut count = 0usize;
+        assert_eq!(unsafe { nux_machine_effect_count(session, &mut count) }, NUX_MACHINE_OK);
+        for i in 0..count {
+            let mut kind = 0u32;
+            assert_eq!(unsafe { nux_machine_effect_kind(session, i, &mut kind) }, NUX_MACHINE_OK);
+            if kind != NUX_MACHINE_ROW_CALL {
+                continue;
+            }
+            let mut id = NuxMachineCallId { record: 0, generation: 0, counter: 0 };
+            let mut name = NuxMachineStr { ptr: ptr::null(), len: 0 };
+            let mut awaited = false;
+            let mut place = 0u32;
+            assert_eq!(
+                unsafe { nux_machine_effect_call(session, i, &mut id, &mut name, &mut awaited, &mut place) },
+                NUX_MACHINE_OK
+            );
+            let name_str = String::from_utf8(unsafe { core::slice::from_raw_parts(name.ptr, name.len) }.to_vec()).unwrap();
+            if name_str == want {
+                return id;
+            }
+        }
+        panic!("expected outgoing call `{want}`");
+    }
+
+    assert_eq!(start(session, "go", NINE), NUX_MACHINE_OK);
+    let health_call = unsafe { find_call(session, "requestHealthAccess") };
+
+    // Malformed / unknown-field JSON must fail closed with NUX_MACHINE_REPLY_DOES_NOT_FIT.
+    let bad_json = r#"{"status":"completed","write_granted":[],"extra":1}"#;
+    assert_eq!(
+        unsafe { nux_machine_reply_json(session, health_call, NuxMachineStr { ptr: bad_json.as_ptr(), len: bad_json.len() }, NINE + 100) },
+        NUX_MACHINE_REPLY_DOES_NOT_FIT
+    );
+
+    // Valid HealthAccessResult JSON with list-valued fields succeeds and triggers pickMedia.
+    let health_json = r#"{"status":"completed","read_granted":["steps","sleep"],"write_granted":["workouts"]}"#;
+    assert_eq!(
+        unsafe { nux_machine_reply_json(session, health_call, NuxMachineStr { ptr: health_json.as_ptr(), len: health_json.len() }, NINE + 200) },
+        NUX_MACHINE_OK
+    );
+
+    let media_call = unsafe { find_call(session, "pickMedia") };
+    // Valid MediaPickResult JSON with nested PickedMediaItem[] succeeds and advances route to "done".
+    let media_json = r#"{"status":"selected","items":[{"uri":"file:///tmp/photo.jpg","kind":"image","width":1200,"height":900}]}"#;
+    assert_eq!(
+        unsafe { nux_machine_reply_json(session, media_call, NuxMachineStr { ptr: media_json.as_ptr(), len: media_json.len() }, NINE + 300) },
+        NUX_MACHINE_OK
+    );
+
+    let mut presented = 0usize;
+    assert_eq!(unsafe { nux_machine_presented_count(session, &mut presented) }, NUX_MACHINE_OK);
+    assert_eq!(presented, 1);
+
+    free(session);
+}

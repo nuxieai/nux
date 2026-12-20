@@ -1069,6 +1069,15 @@ uint32_t nux_machine_reply(NuxMachineSession *session, NuxMachineCallId call,
                            const NuxMachineValue *fields, size_t field_count,
                            const NuxMachineFailure *failure, int64_t now);
 
+// Replies to an outgoing send or source read `call` with a UTF-8 JSON object
+// (for shape answers) or JSON value (for non-shape answers), validated strictly
+// against the call's declared answer type. Supports lists, optionals, and
+// nested shapes (such as `HealthAccessResult` and `MediaPickResult`) that flat
+// `NuxMachineValue` arrays cannot encode. Returns NUX_MACHINE_REPLY_DOES_NOT_FIT
+// when `json` is malformed or does not match the expected answer type.
+uint32_t nux_machine_reply_json(NuxMachineSession *session, NuxMachineCallId call,
+                                NuxMachineStr json, int64_t now);
+
 // The moment the record asked for (its last `wake at`) has come. `now` is
 // that moment. The session works out each `next HH:MM` again for it first.
 uint32_t nux_machine_wake(NuxMachineSession *session, int64_t now);

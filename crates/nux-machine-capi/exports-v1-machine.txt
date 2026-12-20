@@ -61,6 +61,7 @@ nux_machine_presented_swipe
 nux_machine_reached
 nux_machine_record_open
 nux_machine_reply
+nux_machine_reply_json
 nux_machine_report
 nux_machine_report_count
 nux_machine_report_said

@@ -95,13 +95,14 @@ fn every_extern_c_function_opens_with_a_guard() {
 
 /// The exports that deliver something to the machine, which the header
 /// says replace the session's rows.
-const DELIVERING: [&str; 24] = [
+const DELIVERING: [&str; 25] = [
     "nux_machine_start",
     "nux_machine_resume",
     "nux_machine_closed",
     "nux_machine_web_surface_resume",
     "nux_machine_web_surface_cancel",
     "nux_machine_reply",
+    "nux_machine_reply_json",
     "nux_machine_wake",
     "nux_machine_presence",
     "nux_machine_clear",

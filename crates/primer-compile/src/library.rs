@@ -16,9 +16,6 @@ pub const LIBRARIES: &[(&str, &str)] = &[
     ("nuxie/person", include_str!("library/nuxie/person.pr")),
     ("nuxie/experiments", include_str!("library/nuxie/experiments.pr")),
     ("nux/app", include_str!("library/nux/app.pr")),
-    ("nux/health", include_str!("library/nux/health.pr")),
-    ("nux/auth", include_str!("library/nux/auth.pr")),
-    ("nux/system", include_str!("library/nux/system.pr")),
     ("nuxie/responses", include_str!("library/nuxie/responses.pr")),
     (MESSAGES, include_str!("library/nuxie/messages.pr")),
     ("nuxie/segments", include_str!("library/nuxie/segments.pr")),
@@ -26,6 +23,9 @@ pub const LIBRARIES: &[(&str, &str)] = &[
     ("nuxie/media", include_str!("library/nuxie/media.pr")),
     (GRAPHICS, include_str!("library/nux/graphics.pr")),
     (RECORDING, include_str!("library/nux/recording.pr")),
+    ("nux/health", include_str!("library/nux/health.pr")),
+    ("nux/auth", include_str!("library/nux/auth.pr")),
+    ("nux/system", include_str!("library/nux/system.pr")),
 ];
 
 /// Reserved prefixes for shipped open-core (`nux/*`) and Nuxie platform
