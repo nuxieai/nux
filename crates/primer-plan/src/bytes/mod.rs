@@ -164,7 +164,7 @@
 //! | `stack_props` | `route`, a stack route row; `fill`, a case of [fill](#fill) |
 //! | `swipe_controls` | `component`, a component row; `id`, a string; `object`, an object; `handler`, a handler row; `sides`, rows; `disabled`, a case of [swipe disabled](#swipe-disabled) |
 //! | `swipe_sides` | `control`, a swipe control row; `region`, a region row; `arm`, a `u32` |
-//! | `islands` | `component`, a component row; `object`, an object; `control_kind`, a `u8` (0 input, 1 button, 2 toggle, 3 slider, 4 select); `appearance`, a `u8` (0 platform, 1 custom); `input_kind`, a `u8` (0 text, 1 email, 2 password, 3 search, 4 tel, 5 url, 6 number for input; 0 otherwise); `maxlength`, a `u32` (>= 1 for input; 0 otherwise); `autofocus`, a yes or no (format version 35+); `autocomplete`, a `u8` (0..=11 for input, 0 otherwise; format version 35+); `return_key`, a `u8` (0..=6 for input, 0 otherwise; format version 35+) |
+//! | `islands` | `component`, a component row; `object`, an object; `control_kind`, a `u8` (0 input, 1 button, 2 toggle, 3 slider, 4 select); `appearance`, a `u8` (0 platform, 1 custom); `input_kind`, a `u8` (0 text, 1 email, 2 password, 3 search, 4 tel, 5 url, 6 number for input; 0 otherwise); `maxlength`, a `u32` (>= 1 for input; 0 otherwise); `autofocus`, a yes or no; `autocomplete`, a `u8` (0..=11 for input, 0 otherwise); `return_key`, a `u8` (0..=6 for input, 0 otherwise) |
 //! | `handlers` | `component`, a component row; `object`, an object; `event`, a string; `values`, a type row; `does`, a case of [does](#does); `arguments`, rows |
 //! | `arguments` | `handler`, a handler row; `body`, code |
 //! | `entries` | `starts`, a case of [place](#place); `on`, a case of [on](#on); `if_`, optional code; `frequency`, a case of [frequency](#frequency); `action`, an action row; `exits`, rows; `within`, an optional `i64` of milliseconds; `else_`, an optional action row; `answers`, an optional of: `send`, a string, then `answer`, an optional type row; `wait_reads`, rows of `entry_wait_reads`; `entry_surface`, a case of [entry surface](#entry-surface) |
@@ -415,7 +415,7 @@
 //! | 75 | `env` | which field of the environment (table below) |
 //! | 76 | `valid` | a type row |
 //! | 77 | `problem` | a field row |
-//! | 78 | `haptic` | `has_intensity`, a yes or no (format version 34+) |
+//! | 78 | `haptic` | `has_intensity`, a yes or no |
 //!
 //! A built-in, by the number `call` carries: 0 `length`, 1 `abs`,
 //! 2 `number_text`. The form carries the number as it is; a number no
@@ -530,9 +530,6 @@ pub use write::Writer;
 /// and `IslandRow.{autofocus, autocomplete, return_key}` for `<input>`.
 pub const PLAN_FORMAT_VERSION: u16 = 35;
 
-/// Oldest plan format version accepted on decode during Stage A dual-read rollout.
-pub const MIN_READ_PLAN_FORMAT_VERSION: u16 = 33;
-
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";
 
@@ -636,8 +633,6 @@ pub enum BytesError {
     NotPlan,
     /// The header names a format version this reader does not read.
     UnknownVersion { found: u16, known: u16 },
-    /// The plan uses features requiring a newer format version than requested.
-    RequiresNewerVersion { required: u16, target: u16 },
     /// The bytes ended first: `needed` more were wanted where `left` were.
     Truncated { needed: usize, left: usize },
     /// Bytes were left after the last pool.
@@ -687,10 +682,6 @@ impl fmt::Display for BytesError {
         match self {
             BytesError::NotPlan => write!(f, "not a plan's bytes: the magic is not PRMP"),
             BytesError::UnknownVersion { found, known } => write!(f, "plan format version {found}; this reader reads {known}"),
-            BytesError::RequiresNewerVersion { required, target } => write!(
-                f,
-                "plan uses features requiring format version {required}; cannot encode for version {target}"
-            ),
             BytesError::Truncated { needed, left } => write!(f, "cut short: {needed} bytes needed, {left} left"),
             BytesError::Trailing { left } => write!(f, "{left} bytes left after the last pool"),
             BytesError::TooLong { field, length, most } => write!(f, "{field}: length {length}, at most {most}"),
@@ -708,34 +699,8 @@ impl std::error::Error for BytesError {}
 /// A plan's tables, as bytes at [`PLAN_FORMAT_VERSION`]. Any tables encode,
 /// checked or not, as long as every length is inside its bound.
 pub fn encode_plan(tables: &Tables) -> Result<Vec<u8>, BytesError> {
-    encode_for_version(tables, PLAN_FORMAT_VERSION)
-}
-
-/// A plan's tables, as bytes at `version` (`MIN_READ_PLAN_FORMAT_VERSION..=PLAN_FORMAT_VERSION`).
-/// Fails closed with [`BytesError::RequiresNewerVersion`] when `version < 34`
-/// and `tables` uses any v34-only haptic construct.
-pub fn encode_for_version(tables: &Tables, version: u16) -> Result<Vec<u8>, BytesError> {
-    if !(MIN_READ_PLAN_FORMAT_VERSION..=PLAN_FORMAT_VERSION).contains(&version) {
-        return Err(BytesError::UnknownVersion {
-            found: version,
-            known: PLAN_FORMAT_VERSION,
-        });
-    }
-    let required = if tables.uses_v35_input_or_keyboard_env() {
-        35
-    } else if tables.uses_haptics() {
-        34
-    } else {
-        33
-    };
-    if version < required {
-        return Err(BytesError::RequiresNewerVersion {
-            required,
-            target: version,
-        });
-    }
     let mut w = W::new();
-    tables::write_plan(&mut w, tables, version)?;
+    tables::write_plan(&mut w, tables)?;
     Ok(w.finish())
 }
 

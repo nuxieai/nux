@@ -352,7 +352,7 @@ pub(super) fn write_instr(w: &mut W, instr: &Instr) {
     }
 }
 
-pub(super) fn read_instr(r: &mut R<'_>, format_version: u16) -> Result<Instr, BytesError> {
+pub(super) fn read_instr(r: &mut R<'_>) -> Result<Instr, BytesError> {
     Ok(match r.u8()? {
         tag::NUMBER => Instr::Number(r.float()?),
         tag::BOOL => Instr::Bool(r.flag()?),
@@ -449,14 +449,9 @@ pub(super) fn read_instr(r: &mut R<'_>, format_version: u16) -> Result<Instr, By
             let trigger = read_id(r)?;
             Instr::Fire { object, trigger }
         }
-        tag::HAPTIC => {
-            if format_version < 34 {
-                return Err(codes::unknown(TagTable::Instr, tag::HAPTIC));
-            }
-            Instr::Haptic {
-                has_intensity: r.flag()?,
-            }
-        }
+        tag::HAPTIC => Instr::Haptic {
+            has_intensity: r.flag()?,
+        },
         tag::NOW => Instr::Now,
         tag::HERE => Instr::Here,
         tag::CLEAR => Instr::Clear,
@@ -469,7 +464,7 @@ pub(super) fn read_instr(r: &mut R<'_>, format_version: u16) -> Result<Instr, By
         tag::FACT => Instr::Fact(read_id(r)?),
         tag::SINCE => Instr::Since,
         tag::SINCE_FACT => Instr::SinceFact(read_fact_ref(r)?),
-        tag::ENV => Instr::Env(env_field_of(r.u8()?, format_version)?),
+        tag::ENV => Instr::Env(env_field_of(r.u8()?)?),
         found => return Err(codes::unknown(TagTable::Instr, found)),
     })
 }
@@ -570,7 +565,7 @@ fn env_field(field: EnvField) -> u8 {
     }
 }
 
-fn env_field_of(number: u8, format_version: u16) -> Result<EnvField, BytesError> {
+fn env_field_of(number: u8) -> Result<EnvField, BytesError> {
     let style = |first: u8| number.checked_sub(first).and_then(|at| TextStyle::at(usize::from(at)));
     let field = match number {
         1 => Some(EnvField::Dark),
@@ -586,8 +581,8 @@ fn env_field_of(number: u8, format_version: u16) -> Result<EnvField, BytesError>
         PLATFORM_CONTROLS => Some(EnvField::PlatformControls),
         LOCALE => Some(EnvField::Locale),
         PLATFORM => Some(EnvField::Platform),
-        KEYBOARD_INSET_HEIGHT if format_version >= 35 => Some(EnvField::KeyboardInsetHeight),
-        BOTTOM_INSET if format_version >= 35 => Some(EnvField::BottomInset),
+        KEYBOARD_INSET_HEIGHT => Some(EnvField::KeyboardInsetHeight),
+        BOTTOM_INSET => Some(EnvField::BottomInset),
         _ => None,
     };
     field.ok_or_else(|| codes::unknown(TagTable::EnvField, number))
@@ -647,9 +642,9 @@ mod tests {
     #[test]
     fn the_environment_goes_both_ways() {
         for field in EnvField::ALL {
-            assert_eq!(env_field_of(env_field(field), crate::PLAN_FORMAT_VERSION).ok(), Some(field));
+            assert_eq!(env_field_of(env_field(field)).ok(), Some(field));
         }
-        let known = (0..=u8::MAX).filter(|n| env_field_of(*n, crate::PLAN_FORMAT_VERSION).is_ok()).count();
+        let known = (0..=u8::MAX).filter(|n| env_field_of(*n).is_ok()).count();
         assert_eq!(known, EnvField::ALL.len());
         assert_eq!(env_field(EnvField::StyleWeight(TextStyle::Caption2)), LAST_STYLE_WEIGHT, "the last style's number");
         assert_eq!(env_field(EnvField::PlatformControls), LAST_STYLE_WEIGHT.saturating_add(1), "platform controls follows the styles");
@@ -657,8 +652,6 @@ mod tests {
         assert_eq!(env_field(EnvField::Platform), 33, "platform tag");
         assert_eq!(env_field(EnvField::KeyboardInsetHeight), 34, "keyboard inset height tag");
         assert_eq!(env_field(EnvField::BottomInset), 35, "bottom inset tag");
-        assert!(env_field_of(34, 34).is_err(), "v34 must reject KeyboardInsetHeight");
-        assert!(env_field_of(35, 34).is_err(), "v34 must reject BottomInset");
     }
 
     /// A style's number is its place in the list the form fixes, so each

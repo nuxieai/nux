@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::library;
 use crate::syntax::{
-    Argument, Attribute, Case, Component, Declaration, Element, Expr, ExprKind, File, Frame, FrameAt, Heading, HeadingAttribute, HeadingValue, Keyframes, Member, Name, Node, NodeCase, Operator,
+    Argument, Attribute, Case, Component, Declaration, Element, Expr, ExprKind, File, Frame, FrameAt, Haptic, HapticBody, Heading, HeadingAttribute, HeadingValue, Keyframes, Member, Name, Node, NodeCase, Operator,
     Pattern, Pos, Span, Style, StylePart, TemplatePart, Theme, ThemeToken, Unit,
 };
 use crate::words;
@@ -49,6 +49,8 @@ pub enum WalkKind {
     Keyframes,
     /// One frame inside a `keyframes` declaration (top-level or under a heading).
     Frame,
+    /// A top-level `haptic <name>` declaration (preset alias or multi-pulse pattern).
+    Haptic,
 }
 
 /// One named item visited by [`walk_file`].
@@ -219,6 +221,7 @@ pub fn walk_file_in<'a>(file: &'a File, files: &[(&str, &File)]) -> Vec<WalkItem
             Declaration::Style(style) => walk_style(style, &mut items),
             Declaration::Theme(theme) => walk_theme(theme, &mut items),
             Declaration::Keyframes(keyframes) => walk_keyframes(keyframes, &mut items),
+            Declaration::Haptic(haptic) => walk_haptic(haptic, &mut items),
             _ => {}
         }
     }
@@ -380,6 +383,27 @@ fn walk_keyframes<'a>(keyframes: &'a Keyframes, items: &mut Vec<WalkItem<'a>>) {
     }
     for track in &keyframes.haptics {
         for pulse in &track.pulses {
+            push_haptic_pulse(pulse, idx, items);
+        }
+    }
+}
+
+fn walk_haptic<'a>(haptic: &'a Haptic, items: &mut Vec<WalkItem<'a>>) {
+    let head_hash = hash_haptic_head(haptic);
+    let subtree_hash = hash_haptic_subtree(head_hash, haptic);
+    let idx = items.len();
+    items.push(WalkItem {
+        kind: WalkKind::Haptic,
+        name: haptic.name.text.as_str(),
+        id: None,
+        span: haptic.span,
+        tag: haptic.word,
+        parent: None,
+        head_hash,
+        subtree_hash,
+    });
+    if let HapticBody::Pattern { pulses } = &haptic.body {
+        for pulse in pulses {
             push_haptic_pulse(pulse, idx, items);
         }
     }
@@ -568,6 +592,7 @@ fn kind_tag(kind: WalkKind) -> u8 {
         WalkKind::ThemeColor => 8,
         WalkKind::Keyframes => 9,
         WalkKind::Frame => 10,
+        WalkKind::Haptic => 11,
     }
 }
 
@@ -663,9 +688,52 @@ fn hash_keyframes_subtree(head_hash: u64, keyframes: &Keyframes) -> u64 {
     h.usize(keyframes.haptics.len());
     for track in &keyframes.haptics {
         h.tag(0x25);
+        match &track.reference {
+            Some(reference) => {
+                h.bool(true);
+                h.str(&reference.text);
+            }
+            None => h.bool(false),
+        }
         hash_attributes(&mut h, &track.attributes);
         h.usize(track.pulses.len());
         for pulse in &track.pulses {
+            hash_frame_body(&mut h, pulse);
+        }
+    }
+    h.finish()
+}
+
+fn hash_haptic_head(haptic: &Haptic) -> u64 {
+    let mut h = Fnv64::new();
+    h.tag(kind_tag(WalkKind::Haptic));
+    h.str(&haptic.name.text);
+    match &haptic.body {
+        HapticBody::Preset { preset, intensity } => {
+            h.tag(1);
+            h.str(&preset.text);
+            match intensity {
+                Some(expr) => {
+                    h.bool(true);
+                    hash_expr(&mut h, expr);
+                }
+                None => h.bool(false),
+            }
+        }
+        HapticBody::Pattern { .. } => {
+            h.tag(2);
+        }
+    }
+    h.finish()
+}
+
+fn hash_haptic_subtree(head_hash: u64, haptic: &Haptic) -> u64 {
+    let mut h = Fnv64::new();
+    h.tag(0x16);
+    h.u64(head_hash);
+    if let HapticBody::Pattern { pulses } = &haptic.body {
+        h.usize(pulses.len());
+        for pulse in pulses {
             hash_frame_body(&mut h, pulse);
         }
     }

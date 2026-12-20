@@ -159,6 +159,9 @@ pub struct Checked {
     /// The `keyframes` blocks of the Experience, in the order declared:
     /// what an element's `animation=` plays ([`Animation::keyframes`]).
     pub keyframes: Vec<KeyframesDecl>,
+    /// The top-level `haptic` declarations of the Experience, in the order
+    /// declared: preset aliases and reusable multi-pulse patterns.
+    pub haptics: Vec<HapticDecl>,
     /// The `preview` blocks of the Experience, in file and source order:
     /// carried only for the editor map and never emitted to a device or
     /// the server.

@@ -505,6 +505,9 @@ pub enum Declaration {
     /// `keyframes breathe` and its frames: a timeline an element plays
     /// with `animation=`.
     Keyframes(Keyframes),
+    /// `haptic confirm = "success"` or `haptic coin_burst` and its pulses:
+    /// a named haptic preset alias or reusable multi-pulse pattern.
+    Haptic(Haptic),
     /// `tag text-range  engine="TextModifierRange"  inside="text-motion"`
     /// and its attributes beneath it, as fields: a tag of the view that
     /// is an engine object, which only a library Nuxie ships declares.
@@ -555,17 +558,53 @@ pub struct Keyframes {
     pub comments: Vec<Comment>,
 }
 
-/// Bare `haptic` track inside a `keyframes` block: its line, any erroneously
-/// written heading attributes, and its pulse lines beneath it.
+/// Bare `haptic` track or quoted `haptic "<name>"` reference inside a
+/// `keyframes` block: its line, optional referenced pattern name, any
+/// erroneously written heading attributes, and its pulse lines beneath it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HapticTrack {
     pub span: Span,
     /// The keyword `haptic`.
     pub word: Span,
+    /// Optional quoted name of a top-level `haptic <name>` pattern (`haptic "coin_burst"`).
+    pub reference: Option<Text>,
     /// Attributes written on the `haptic` line (refused by checker as `haptic.heading_attr`).
     pub attributes: Vec<Attribute>,
-    /// Pulse lines beneath `haptic`, in the order written.
+    /// Pulse lines beneath `haptic`, in the order written (empty when `reference` is `Some`).
     pub pulses: Vec<Frame>,
+}
+
+/// Top-level `haptic <name>` declaration: either a single-line preset alias
+/// (`haptic confirm = "success" [intensity=0.8]`) or a reusable multi-pulse
+/// pattern (`haptic coin_burst` followed by pulse lines).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Haptic {
+    pub span: Span,
+    /// The keyword `haptic`.
+    pub word: Span,
+    /// The declared token name.
+    pub name: Name,
+    /// Preset alias or multi-pulse pattern body.
+    pub body: HapticBody,
+    /// Whether the reader refused a line beneath a pulse pattern, so its
+    /// pulses are not all known.
+    pub broken: bool,
+    /// The comments kept with it ([`Comment`]).
+    pub comments: Vec<Comment>,
+}
+
+/// The body of a top-level `haptic <name>` declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HapticBody {
+    /// Single-line preset alias: `haptic confirm = "success" [intensity=0.8]`.
+    Preset {
+        preset: Text,
+        intensity: Option<Expr>,
+    },
+    /// Multi-pulse pattern block: pulse lines beneath `haptic <name>`.
+    Pattern {
+        pulses: Vec<Frame>,
+    },
 }
 
 /// `animator` inside a component: its state machine, a layer a line
@@ -1197,6 +1236,7 @@ impl Declaration {
             Self::Font(font) => font.span,
             Self::Event(event) => event.span,
             Self::Keyframes(keyframes) => keyframes.span,
+            Self::Haptic(haptic) => haptic.span,
             Self::Tag(tag) => tag.span,
         }
     }

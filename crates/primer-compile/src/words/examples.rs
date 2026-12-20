@@ -3494,19 +3494,23 @@ test \"controls respond to tap, slide, and select\"
     drawings: &[],
 };
 
-/// Imperative `haptic` action statements, `keyframes` `haptic` sensory tracks,
-/// and `expect haptic` / `expect not haptic` test assertions.
+/// Top-level `haptic` tokens, imperative `haptic` action statements, `keyframes`
+/// `haptic` sensory tracks, and `expect haptic` / `expect not haptic` test assertions.
 pub(super) const HAPTICS: Program = Program {
     files: &[
         File {
             path: "main.pr",
             text: "\
+haptic confirm_tap = \"success\" intensity=0.8
+
+haptic celebrate_burst
+  0ms duration=30ms intensity=0.8
+  150ms duration=20ms
+
 keyframes celebrate
   0ms opacity=0
   300ms opacity=1
-  haptic
-    0ms duration=30ms intensity=0.8
-    150ms duration=20ms
+  haptic \"celebrate_burst\"
 
 routes nav
   home \"/\"
@@ -3519,7 +3523,8 @@ component App
   action begin
     nav = push(nav, path(\"home\"))
   action confirm
-    haptic \"success\" intensity=0.8
+    haptic \"confirm_tap\"
+    haptic \"light\" intensity=0.5
   action close
     exit
   view
@@ -3546,7 +3551,8 @@ test \"haptic fires on confirm\"
   event started
   expect not haptic
   tap \"confirm\"
-  expect haptic \"success\" intensity=0.8
+  expect haptic \"confirm_tap\" intensity=0.8
+  expect haptic \"light\" intensity=0.5
   tap \"close\"
   expect ended
 ",

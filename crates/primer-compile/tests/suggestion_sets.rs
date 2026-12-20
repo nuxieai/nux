@@ -613,7 +613,7 @@ fn shipped_names() -> (Vec<(&'static str, String)>, usize) {
                 Declaration::Send(declared) => &declared.name,
                 Declaration::Function(declared) => &declared.name,
                 Declaration::Derive(declared) => &declared.name,
-                Declaration::Style(_) | Declaration::Theme(_) | Declaration::Font(_) | Declaration::Keyframes(_) | Declaration::Event(_) | Declaration::Tag(_) => continue,
+                Declaration::Style(_) | Declaration::Theme(_) | Declaration::Font(_) | Declaration::Keyframes(_) | Declaration::Haptic(_) | Declaration::Event(_) | Declaration::Tag(_) => continue,
             };
             if kitchen_declares(&name.text) {
                 skipped += 1;

@@ -4540,6 +4540,7 @@ fn covered(program: &Checked) {
         bytes: _,        // the budget (`emit_with_work`)
         tokens: _,       // a token's light color, where a look is written out (`look::written_out`)
         keyframes: _,    // the scene's timelines of each element that plays one (`scene::motion`)
+        haptics: _,      // resolved at compile time into actions, tests, and keyframes; carried for editor map (`Map::haptics`)
         steps: _,        // the server program (`steps::server`), never the Experience plan
         call_tests: _,   // the server program's tests (`steps::call_tests`)
         matched: _,      // what a view's case name reads, worked out at the start of each body that reads it (`Emit::hoisted`)

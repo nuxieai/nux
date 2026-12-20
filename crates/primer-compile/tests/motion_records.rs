@@ -5356,3 +5356,414 @@ component Home
         .expect("placed child component with conditional root + haptic animator must pass Plan::load without MotionTarget::File error");
     assert!(loaded.tables().uses_haptics());
 }
+
+#[test]
+fn top_level_haptic_tokens_compile_across_files_and_lower_to_v35_and_map() {
+    let brand = r#"
+haptic confirm = "success" intensity=0.8
+haptic tick = "selection"
+
+haptic coin_burst
+  0ms duration=20ms intensity=0.4
+  80ms duration=35ms intensity=0.9
+
+haptic pct_pulse
+  0% duration=15ms intensity=0.3
+  50% duration=25ms intensity=0.7
+"#;
+
+    let main = r#"
+keyframes celebrate
+  0ms opacity=0
+  300ms opacity=1
+  haptic "coin_burst"
+
+keyframes burst_only
+  haptic "coin_burst"
+
+keyframes shimmer
+  0% opacity=0.4
+  100% opacity=1
+  haptic "pct_pulse"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  action confirm_default
+    haptic "confirm"
+  action confirm_override
+    haptic "confirm" intensity=0.4
+  action tick_action
+    haptic "tick"
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(confirm_default=confirm_default, confirm_override=confirm_override, tick_action=tick_action, close=close)
+
+component Home
+  props
+    confirm_default: action
+    confirm_override: action
+    tick_action: action
+    close: action
+  view
+    column
+      text "Celebrate" animation="celebrate"
+      text "Burst" animation="burst_only"
+      text "Shimmer" animation="shimmer 400ms"
+      button id="confirm_default" press=confirm_default
+        text "Confirm Default"
+      button id="confirm_override" press=confirm_override
+        text "Confirm Override"
+      button id="tick_btn" press=tick_action
+        text "Tick"
+      button id="close" press=close
+        text "Close"
+"#;
+
+    let test_file = r#"
+test "brand haptic tokens lower cleanly in actions and tests"
+  event opened
+  expect not haptic "confirm"
+  tap "confirm_default"
+  expect haptic "confirm"
+  tap "confirm_override"
+  expect haptic "confirm" intensity=0.4
+  tap "tick_btn"
+  expect haptic "tick"
+  tap "close"
+  expect ended
+"#;
+
+    let files = [("brand.pr", brand), ("main.pr", main), ("main.test.pr", test_file)];
+    let (plan, tests) = primer_compile::compile_with_tests(&files, "main", &HEADER)
+        .unwrap_or_else(|refused| panic!("compile_with_tests failed:\n{}", refused.text(&files)));
+
+    // 1. Verify PRMP v35 round-trip & Plan::load.
+    let tables = plan.tables();
+    assert!(tables.uses_haptics(), "plan using brand.pr haptic tokens must set Tables::uses_haptics");
+    let encoded = primer_plan::bytes::encode_plan(tables).expect("encode v35 plan");
+    assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), primer_plan::PLAN_FORMAT_VERSION);
+    let decoded = primer_plan::bytes::decode_plan(&encoded).expect("decode v35 plan");
+    let loaded = primer_plan::Plan::load(decoded, &primer_plan::Provides::nothing())
+        .expect("compiled plan using brand.pr haptic tokens must pass Plan::load");
+    assert!(loaded.tables().uses_haptics());
+
+    // 2. Verify action bytecode lowered preset aliases and default/overridden intensities at compile time.
+    let find_action_code = |name: &str| -> Vec<&primer_plan::Instr> {
+        let row = tables
+            .actions
+            .iter()
+            .find(|a| tables.string(a.name) == Some(name))
+            .unwrap_or_else(|| panic!("missing action {name}"));
+        let start = row.body.start as usize;
+        let end = start + row.body.len as usize;
+        tables.code[start..end].iter().collect()
+    };
+
+    let default_code = find_action_code("confirm_default");
+    assert!(
+        default_code.iter().any(|i| matches!(i, primer_plan::Instr::Text(id) if tables.string(*id) == Some("success"))),
+        "confirm_default must resolve preset alias to \"success\": {default_code:?}"
+    );
+    assert!(
+        default_code.iter().any(|i| matches!(i, primer_plan::Instr::Number(n) if (*n - 0.8).abs() < 1e-12)),
+        "confirm_default must emit declared default intensity 0.8: {default_code:?}"
+    );
+    assert!(
+        default_code.iter().any(|i| matches!(i, primer_plan::Instr::Haptic { has_intensity: true })),
+        "confirm_default must emit Instr::Haptic {{ has_intensity: true }}: {default_code:?}"
+    );
+
+    let override_code = find_action_code("confirm_override");
+    assert!(
+        override_code.iter().any(|i| matches!(i, primer_plan::Instr::Text(id) if tables.string(*id) == Some("success"))),
+        "confirm_override must resolve preset alias to \"success\": {override_code:?}"
+    );
+    assert!(
+        override_code.iter().any(|i| matches!(i, primer_plan::Instr::Number(n) if (*n - 0.4).abs() < 1e-12)),
+        "confirm_override must emit caller override intensity 0.4: {override_code:?}"
+    );
+
+    let tick_code = find_action_code("tick_action");
+    assert!(
+        tick_code.iter().any(|i| matches!(i, primer_plan::Instr::Text(id) if tables.string(*id) == Some("selection"))),
+        "tick_action must resolve preset alias to \"selection\": {tick_code:?}"
+    );
+    assert!(
+        tick_code.iter().any(|i| matches!(i, primer_plan::Instr::Haptic { has_intensity: false })),
+        "tick_action without default intensity must emit Instr::Haptic {{ has_intensity: false }}: {tick_code:?}"
+    );
+
+    // 3. Verify KeyFrameHaptic motion parts were emitted for referenced keyframes tracks.
+    let haptic_parts = tables
+        .motion_parts
+        .iter()
+        .filter(|part| part.kind == primer_plan::KEYFRAME_HAPTIC_TYPE_KEY)
+        .count();
+    assert!(
+        haptic_parts >= 6,
+        "expected >= 6 KeyFrameHaptic parts across celebrate, burst_only, and shimmer, got {haptic_parts}"
+    );
+
+    // 4. Verify compiled test expectations resolved aliases cleanly.
+    assert_eq!(tests.len(), 1);
+    let acts: Vec<&primer_compile::Act> = tests[0].steps.iter().map(|s| &s.act).collect();
+    assert!(
+        acts.iter().any(|a| matches!(a, primer_compile::Act::ExpectNotHaptic { preset: Some(p) } if p == "success")),
+        "expect not haptic \"confirm\" must resolve to \"success\": {acts:?}"
+    );
+    assert!(
+        acts.iter().any(|a| matches!(a, primer_compile::Act::ExpectHaptic { preset, intensity: None } if preset == "success")),
+        "expect haptic \"confirm\" must resolve to \"success\" matching any intensity: {acts:?}"
+    );
+    assert!(
+        acts.iter().any(|a| matches!(a, primer_compile::Act::ExpectHaptic { preset, intensity: Some(i) } if preset == "success" && (*i - 0.4).abs() < 1e-4)),
+        "expect haptic \"confirm\" intensity=0.4 must resolve to \"success\" at 0.4: {acts:?}"
+    );
+    assert!(
+        acts.iter().any(|a| matches!(a, primer_compile::Act::ExpectHaptic { preset, intensity: None } if preset == "selection")),
+        "expect haptic \"tick\" must resolve to \"selection\": {acts:?}"
+    );
+
+    // 5. Verify editor Map & JSON expose brand.pr haptics and keyframes references with accurate file extents.
+    let checked = primer_compile::check(&files, "main")
+        .unwrap_or_else(|refused| panic!("check failed:\n{}", refused.text(&files)));
+    let (map, _) = primer_compile::emit_editor_map_and_lowering(&checked, &files, &HEADER)
+        .unwrap_or_else(|refused| panic!("emit_editor_map_and_lowering failed:\n{}", refused.text(&files)));
+    let brand_file_idx = map
+        .files
+        .iter()
+        .position(|f| f.path == "brand.pr")
+        .expect("brand.pr in Map::files") as u32;
+    assert_eq!(map.haptics.len(), 4, "expected 4 top-level haptics in Map::haptics");
+    assert_eq!(map.haptics[0].name, "confirm");
+    assert_eq!(map.haptics[0].at.file, brand_file_idx);
+    match &map.haptics[0].kind {
+        primer_compile::map::MapHapticKind::Preset { preset, intensity, .. } => {
+            assert_eq!(preset, "success");
+            assert_eq!(*intensity, Some(0.8));
+        }
+        other => panic!("expected Preset for confirm, got {other:?}"),
+    }
+    assert_eq!(map.haptics[2].name, "coin_burst");
+    match &map.haptics[2].kind {
+        primer_compile::map::MapHapticKind::Pattern { timed, pulses } => {
+            assert!(*timed);
+            assert_eq!(pulses.len(), 2);
+            assert_eq!(pulses[0].duration_ms, 20);
+            assert_eq!(pulses[1].duration_ms, 35);
+        }
+        other => panic!("expected Pattern for coin_burst, got {other:?}"),
+    }
+
+    let kf_celebrate = map
+        .keyframes
+        .iter()
+        .find(|k| k.name == "celebrate")
+        .expect("celebrate in Map::keyframes");
+    let kf_haptic = kf_celebrate.haptic.as_ref().expect("celebrate haptic track");
+    assert_eq!(kf_haptic.reference.as_deref(), Some("coin_burst"));
+    assert_eq!(kf_haptic.pulses.len(), 2);
+    assert_eq!(
+        kf_haptic.pulses[0].at.file, brand_file_idx,
+        "inlined pulse extent must reference declaring file brand.pr"
+    );
+
+    let json = map.json();
+    assert!(
+        json.contains("\"haptics\":[") && json.contains("\"name\":\"confirm\"") && json.contains("\"reference\":\"coin_burst\""),
+        "Map::json must serialize top-level haptics and keyframes reference: {json}"
+    );
+
+    // 6. Verify walk_file visits WalkKind::Haptic and child #haptic pulses, and hashes track.reference.
+    let parsed_brand = primer_compile::read(brand);
+    let walked = primer_compile::walk_file(&parsed_brand.file);
+    let haptic_nodes: Vec<_> = walked.iter().filter(|w| w.kind == primer_compile::WalkKind::Haptic).collect();
+    assert_eq!(haptic_nodes.len(), 4);
+    assert_eq!(haptic_nodes[0].name, "confirm");
+    assert_eq!(haptic_nodes[2].name, "coin_burst");
+    let burst_idx = walked.iter().position(|w| w.kind == primer_compile::WalkKind::Haptic && w.name == "coin_burst").unwrap();
+    let burst_pulses: Vec<_> = walked
+        .iter()
+        .filter(|w| w.kind == primer_compile::WalkKind::Frame && w.name == "#haptic" && w.parent == Some(burst_idx))
+        .collect();
+    assert_eq!(burst_pulses.len(), 2);
+
+    let parsed_a = primer_compile::read("keyframes k\n  0ms opacity=0\n  haptic \"a\"\n");
+    let parsed_b = primer_compile::read("keyframes k\n  0ms opacity=0\n  haptic \"b\"\n");
+    assert_ne!(
+        primer_compile::walk_file(&parsed_a.file)[0].subtree_hash,
+        primer_compile::walk_file(&parsed_b.file)[0].subtree_hash,
+        "changing keyframes haptic reference name must change subtree_hash"
+    );
+}
+
+#[test]
+fn top_level_haptic_token_refusals() {
+    let base_app = r#"
+event client tapped()
+
+component App
+  on tapped
+    go
+  action go
+    haptic "light"
+"#;
+
+    let assert_refused = |label: &str, files: &[(&str, &str)], expected_id: &str| {
+        let Err(refused) = primer_compile::check(files, "main") else {
+            panic!("{label}: expected refusal `{expected_id}`, but check succeeded");
+        };
+        assert!(
+            refused.refusals.iter().any(|r| r.id == expected_id),
+            "{label}: expected `{expected_id}`, got:\n{}",
+            refused.text(files)
+        );
+    };
+
+    // 1. Shadowing a built-in preset name (Form A & Form B).
+    assert_refused(
+        "shadow built-in preset alias",
+        &[("main.pr", &format!("haptic success = \"light\"\n{base_app}"))],
+        "name.reserved",
+    );
+    assert_refused(
+        "shadow built-in preset pattern",
+        &[("main.pr", &format!("haptic buzz\n  0ms duration=20ms\n{base_app}"))],
+        "name.reserved",
+    );
+
+    // 2. Duplicate top-level haptic name across files.
+    assert_refused(
+        "duplicate haptic across brand.pr and main.pr",
+        &[
+            ("brand.pr", "haptic confirm = \"success\"\n"),
+            ("main.pr", &format!("haptic confirm = \"light\"\n{base_app}")),
+        ],
+        "haptic.twice",
+    );
+
+    // 3. Invalid preset in Form A alias (unknown & chained alias).
+    assert_refused(
+        "invalid preset in alias",
+        &[("main.pr", &format!("haptic confirm = \"thunder\"\n{base_app}"))],
+        "haptic.preset",
+    );
+    assert_refused(
+        "chained alias refused",
+        &[("main.pr", &format!("haptic first_tap = \"light\"\nhaptic second_tap = \"first_tap\"\n{base_app}"))],
+        "haptic.preset",
+    );
+
+    // 4. Out-of-range and non-numeric intensity in Form A alias.
+    assert_refused(
+        "intensity > 1 in alias",
+        &[("main.pr", &format!("haptic confirm = \"success\" intensity=1.5\n{base_app}"))],
+        "haptic.intensity",
+    );
+    assert_refused(
+        "negative intensity in alias",
+        &[("main.pr", &format!("haptic confirm = \"success\" intensity=-0.1\n{base_app}"))],
+        "haptic.intensity",
+    );
+    assert_refused(
+        "non-numeric intensity in alias",
+        &[("main.pr", &format!("haptic confirm = \"success\" intensity=\"loud\"\n{base_app}"))],
+        "haptic.intensity",
+    );
+
+    // 5. Empty Form B pattern block.
+    assert_refused(
+        "empty Form B pattern",
+        &[("main.pr", &format!("haptic coin_burst\n{base_app}"))],
+        "syntax.nothing_beneath",
+    );
+
+    // 6. Mixed units & overlapping pulses in Form B.
+    assert_refused(
+        "mixed units in Form B pattern",
+        &[("main.pr", &format!("haptic bad_mix\n  0ms duration=20ms\n  50% duration=20ms\n{base_app}"))],
+        "keyframes.mixed",
+    );
+    assert_refused(
+        "overlapping pulses in Form B pattern",
+        &[("main.pr", &format!("haptic bad_overlap\n  0ms duration=50ms\n  20ms duration=20ms\n{base_app}"))],
+        "haptic.overlap",
+    );
+
+    // 7. Invoking multi-pulse pattern in an action or test.
+    assert_refused(
+        "multi-pulse pattern in action",
+        &[(
+            "main.pr",
+            r#"
+haptic coin_burst
+  0ms duration=20ms intensity=0.5
+
+event client tapped()
+
+component App
+  on tapped
+    go
+  action go
+    haptic "coin_burst"
+"#,
+        )],
+        "haptic.preset",
+    );
+    assert_refused(
+        "multi-pulse pattern in expect haptic",
+        &[
+            (
+                "main.pr",
+                &format!("haptic coin_burst\n  0ms duration=20ms\n{base_app}"),
+            ),
+            (
+                "main.test.pr",
+                "test \"bad\"\n  event tapped\n  expect haptic \"coin_burst\"\n",
+            ),
+        ],
+        "haptic.preset",
+    );
+
+    // 8. Unknown name, preset alias, duplicate track, and unit mismatch inside `keyframes`.
+    let kf_shell = |brand_src: &str, kf_src: &str| {
+        let main_src = format!(
+            "{kf_src}\nroutes nav\n  home \"/\"\nevent client opened()\ncomponent App\n  on opened\n    open\n  action open\n    nav = push(nav, path(\"home\"))\n  action close\n    exit\n  view\n    for e in stack(nav) key=e.id\n      Home(close=close)\ncomponent Home\n  props\n    close: action\n  view\n    column\n      text \"Hi\" animation=\"k 300ms\"\n      button press=close\n        text \"Close\"\n"
+        );
+        (brand_src.to_string(), main_src)
+    };
+
+    let (b, m) = kf_shell("", "keyframes k\n  0ms opacity=0\n  300ms opacity=1\n  haptic \"nope\"\n");
+    assert_refused("unknown pattern in keyframes", &[("brand.pr", &b), ("main.pr", &m)], "haptic.pattern");
+
+    let (b, m) = kf_shell("haptic confirm = \"success\"\n", "keyframes k\n  0ms opacity=0\n  300ms opacity=1\n  haptic \"confirm\"\n");
+    assert_refused("preset alias in keyframes", &[("brand.pr", &b), ("main.pr", &m)], "haptic.pattern");
+
+    let (b, m) = kf_shell(
+        "haptic coin_burst\n  0ms duration=20ms\n",
+        "keyframes k\n  0ms opacity=0\n  300ms opacity=1\n  haptic\n    0ms duration=20ms\n  haptic \"coin_burst\"\n",
+    );
+    assert_refused("inline + ref duplicate haptic track in keyframes", &[("brand.pr", &b), ("main.pr", &m)], "haptic.heading_twice");
+
+    let (b, m) = kf_shell(
+        "haptic pct_pulse\n  0% duration=20ms\n",
+        "keyframes k\n  0ms opacity=0\n  300ms opacity=1\n  haptic \"pct_pulse\"\n",
+    );
+    assert_refused("percent pattern in timed keyframes", &[("brand.pr", &b), ("main.pr", &m)], "keyframes.mixed");
+
+    let (b, m) = kf_shell(
+        "haptic coin_burst\n  0ms duration=20ms\n",
+        "keyframes k\n  0% opacity=0\n  100% opacity=1\n  haptic \"coin_burst\"\n",
+    );
+    assert_refused("timed pattern in percent keyframes", &[("brand.pr", &b), ("main.pr", &m)], "keyframes.mixed");
+}

@@ -1411,6 +1411,21 @@ impl Lowering {
             }
         }
 
+        // Top-level `haptic` tokens are visible across the folder.
+        let mut seen_haptics: BTreeSet<String> = BTreeSet::new();
+        for parsed in self.parsed_sources() {
+            for decl in &parsed.file.declarations {
+                if let Declaration::Haptic(haptic) = decl
+                    && seen_haptics.insert(haptic.name.text.clone())
+                    && let Some((start, end)) = byte_range(&parsed.source, haptic.span)
+                    && let Some(slice) = parsed.source.get(start..end)
+                {
+                    out.push_str(slice);
+                    out.push_str("\n\n");
+                }
+            }
+        }
+
         // Styles visible in `file_path` (local styles + imported styles, with
         // transitive `from` base styles resolved first).
         let styles = self.collect_visible_styles(file_path);

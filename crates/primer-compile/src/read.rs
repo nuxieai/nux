@@ -25,7 +25,7 @@ use crate::refusals::{
 };
 use crate::syntax::{
     Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element,
-    Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Node, Nodes, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
+    Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Node, Nodes, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
      Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
     StepCase, ThenAt, Typed, Unit, Use, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
 };
@@ -49,6 +49,7 @@ const TOP: &[&str] = &[
     words::THEME,
     words::FONT,
     words::KEYFRAMES,
+    words::HAPTIC,
     words::TAKE,
     words::PREVIEW,
     words::PERSON,
@@ -1481,6 +1482,7 @@ impl Beneath for Top {
                     | Declaration::Theme(_)
                     | Declaration::Font(_)
                     | Declaration::Keyframes(_)
+                    | Declaration::Haptic(_)
                     | Declaration::Tag(_)
             ),
         }
@@ -1805,6 +1807,7 @@ impl Reader<'_> {
             words::THEME => Declaration::Theme(self.theme(cursor, line)?),
             words::FONT => Declaration::Font(self.font(cursor, line)?),
             words::KEYFRAMES => Declaration::Keyframes(self.keyframes(cursor, line)?),
+            words::HAPTIC => Declaration::Haptic(self.haptic(cursor, line)?),
             words::TAG if cursor.name_follows() => Declaration::Tag(self.tag(cursor, line)?),
             words::EVENT => Declaration::Event(event(cursor, line)?),
             words::TEST => return Ok(Top::Test(self.test(cursor, line)?)),
@@ -2044,20 +2047,81 @@ impl Reader<'_> {
         Ok(Keyframes { span: line.block(), word, name, attributes, frames, headings, haptics, broken, comments })
     }
 
-    /// Bare `haptic` heading inside a `keyframes` block and its pulse lines.
+    /// `haptic confirm = "success" [intensity=0.8]` (preset alias) or
+    /// `haptic coin_burst` followed by pulse lines (reusable multi-pulse pattern).
+    fn haptic(&mut self, mut cursor: Cursor, line: &Line) -> Read<Haptic> {
+        let at = cursor.here();
+        cursor.expect_word(words::HAPTIC)?;
+        let word = cursor.since(at);
+        let name = cursor.name("the haptic's name")?;
+        let mut comments = noted(line);
+        if cursor.eat(words::EQUALS) {
+            let preset = cursor.text("a haptic preset in quotes, as `\"success\"`")?;
+            let intensity = if cursor.eat_word(words::INTENSITY) {
+                cursor.expect(words::EQUALS)?;
+                Some(cursor.expression()?)
+            } else {
+                None
+            };
+            cursor.finish()?;
+            childless(line, "a haptic preset alias")?;
+            return Ok(Haptic {
+                span: line.block(),
+                word,
+                name,
+                body: HapticBody::Preset { preset, intensity },
+                broken: false,
+                comments,
+            });
+        }
+        cursor.finish()?;
+        if line.children.is_empty() {
+            return Err(cursor.expected(
+                SYNTAX_NOTHING_BENEATH,
+                "`=` and a haptic preset in quotes, as `haptic confirm = \"success\"`, or pulse lines indented beneath it, as `0ms duration=20ms intensity=0.5`",
+            ));
+        }
+        let before = self.refusals.len();
+        let mut pulses = Vec::new();
+        for child in &line.children {
+            also(&mut comments, child);
+            let read = self.haptic_pulse(child);
+            pulses.extend(self.keep(child, read));
+        }
+        let broken = self.refused_within(line, before);
+        Ok(Haptic {
+            span: line.block(),
+            word,
+            name,
+            body: HapticBody::Pattern { pulses },
+            broken,
+            comments,
+        })
+    }
+
+    /// Bare `haptic` heading (with pulse lines beneath) or quoted `haptic "<name>"`
+    /// reference inside a `keyframes` block.
     fn haptic_track(&mut self, line: &Line, comments: &mut Vec<Comment>) -> Read<HapticTrack> {
         let mut cursor = start(line)?;
         let at = cursor.here();
         cursor.expect_word(words::HAPTIC)?;
         let word = cursor.since(at);
+        let reference = if cursor.at_text() {
+            Some(cursor.text("the haptic pattern's name in quotes, as `\"coin_burst\"`")?)
+        } else {
+            None
+        };
         let attributes = cursor.attributes()?;
+        if reference.is_some() {
+            childless(line, "a `haptic` pattern reference")?;
+        }
         let mut pulses = Vec::new();
         for child in &line.children {
             also(comments, child);
             let read = self.haptic_pulse(child);
             pulses.extend(self.keep(child, read));
         }
-        Ok(HapticTrack { span: line.block(), word, attributes, pulses })
+        Ok(HapticTrack { span: line.block(), word, reference, attributes, pulses })
     }
 
     /// One pulse line under `keyframes` -> `haptic`, e.g. `450ms duration=30ms intensity=0.9`.
@@ -3509,6 +3573,7 @@ const NAMED: &[(&str, &[&str], bool)] = &[
     (words::DERIVE, &[words::EQUALS], false),
     (words::FN, &[words::OPEN], false),
     (words::STYLE, &[words::FROM], true),
+    (words::HAPTIC, &[words::EQUALS], true),
     (words::SEND, &[words::OPEN], false),
     (words::SOURCE, &[words::OPEN], false),
     (words::EVENT, &[words::OPEN], false),

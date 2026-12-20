@@ -1131,7 +1131,7 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
 }
 
 #[test]
-fn built_has_haptics_and_fail_closed_v33_cover_device_supports_haptics_only_plans() {
+fn built_has_haptics_covers_device_supports_haptics_only_plans() {
     let supports_only = r#"
 use device from "nux/app"
 
@@ -1212,8 +1212,8 @@ component Home
         Role::Drawn => format!("sha256/{}", file.sha256),
     };
 
-    // 1. Experience reading only `device.supportsHaptics` sets `has_haptics = true`,
-    //    emits `"hasHaptics":true` in manifest capabilities, and refuses v33 encoding.
+    // 1. Experience reading only `device.supportsHaptics` sets `has_haptics = true`
+    //    and emits `"hasHaptics":true` in manifest capabilities.
     let built_haptics = match primer_folder::compile(&primer_folder::Folder {
         root: "main",
         header,
@@ -1228,18 +1228,13 @@ component Home
         built_haptics.has_haptics,
         "device.supportsHaptics-only Experience must set Built.has_haptics = true"
     );
-    assert_eq!(
-        primer_plan::encode_for_version(built_haptics.loaded_plan().tables(), 33),
-        Err(primer_plan::BytesError::RequiresNewerVersion { required: 34, target: 33 }),
-        "device.supportsHaptics-only plan must fail closed on v33 encoding"
-    );
     let pub_haptics = primer_folder::publication(&built_haptics, |_| Ok(Vec::new())).expect("pub haptics");
     let manifest_haptics = pub_haptics.bundle_manifest_v2(&built_haptics, key, &opts);
     assert!(manifest_haptics.contains("\"hasHaptics\":true"), "{manifest_haptics}");
     assert_all_json_object_keys_sorted(&manifest_haptics);
 
-    // 2. Legacy 3-field `device.onLine` Experience sets `has_haptics = false`,
-    //    omits `"hasHaptics"`, and encodes cleanly to v33 during Stage A.
+    // 2. Legacy 3-field `device.onLine` Experience sets `has_haptics = false`
+    //    and omits `"hasHaptics"` in manifest capabilities.
     let built_legacy = match primer_folder::compile(&primer_folder::Folder {
         root: "main",
         header,
@@ -1254,17 +1249,157 @@ component Home
         !built_legacy.has_haptics,
         "legacy 3-field device.onLine Experience must keep Built.has_haptics = false"
     );
-    let v33_bytes = primer_plan::encode_for_version(built_legacy.loaded_plan().tables(), 33)
-        .expect("legacy 3-field device plan must encode cleanly as v33");
-    let decoded_v33 = primer_plan::decode_plan(&v33_bytes).expect("v33 plan must dual-read decode");
-    assert_eq!(
-        decoded_v33.resources.len(),
-        built_legacy.loaded_plan().tables().resources.len()
-    );
     let pub_legacy = primer_folder::publication(&built_legacy, |_| Ok(Vec::new())).expect("pub legacy");
     let manifest_legacy = pub_legacy.bundle_manifest_v2(&built_legacy, key, &opts);
     assert!(!manifest_legacy.contains("\"hasHaptics\""), "{manifest_legacy}");
     assert_all_json_object_keys_sorted(&manifest_legacy);
+}
+
+#[test]
+fn built_has_haptics_true_for_brand_haptic_tokens_and_false_when_unused() {
+    let brand = r#"
+haptic confirm = "success" intensity=0.8
+
+haptic coin_burst
+  0ms duration=20ms intensity=0.4
+  80ms duration=35ms intensity=0.9
+"#;
+
+    let uses_alias = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action confirm_tap
+    haptic "confirm"
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(confirm_tap=confirm_tap, close=close)
+
+component Home
+  props
+    confirm_tap: action
+    close: action
+  view
+    column
+      button press=confirm_tap
+        text "Confirm"
+      button press=close
+        text "Close"
+"#;
+
+    let uses_pattern = r#"
+keyframes celebrate
+  0ms opacity=0
+  300ms opacity=1
+  haptic "coin_burst"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Home
+  props
+    close: action
+  view
+    column
+      text "Done" animation="celebrate"
+      button press=close
+        text "Close"
+"#;
+
+    let unused_tokens = r#"
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Home
+  props
+    close: action
+  view
+    column
+      button press=close
+        text "Close"
+"#;
+
+    let header = primer_compile::Header {
+        app: "com.acme.haptics",
+        experience: "brand-tokens",
+        version: 1,
+    };
+    let opts = primer_folder::BundleManifestOptions {
+        bundle_id: Some("com.acme.haptics"),
+        version: Some(1),
+        mode: "standalone",
+        created_at: "2026-12-20T00:00:00Z",
+        expires_at: None,
+        compiler_version: "0.15.0",
+        compiler_commit: None,
+        web_dom: &[],
+    };
+    let key = |role: Role, file: &Stored| match role {
+        Role::Plan => "plan.bin".to_owned(),
+        Role::Drawn => format!("sha256/{}", file.sha256),
+    };
+
+    for (label, main_src, expect_haptics) in [
+        ("brand alias in action", uses_alias, true),
+        ("brand pattern in keyframes", uses_pattern, true),
+        ("unused brand tokens", unused_tokens, false),
+    ] {
+        let files = [("brand.pr", brand), ("main.pr", main_src)];
+        let built = match primer_folder::compile(&primer_folder::Folder {
+            root: "main",
+            header,
+            files: &files,
+            assets: &[],
+            drawings: &[],
+        }) {
+            primer_folder::Compiled::Built(b) => b,
+            primer_folder::Compiled::Refused(r) => panic!("{label} failed:\n{}", r.text(&files)),
+        };
+        assert_eq!(built.has_haptics, expect_haptics, "{label}: Built.has_haptics mismatch");
+        let publication = primer_folder::publication(&built, |_| Ok(Vec::new())).expect("publication");
+        let manifest = publication.bundle_manifest_v2(&built, key, &opts);
+        assert_eq!(
+            manifest.contains("\"hasHaptics\":true"),
+            expect_haptics,
+            "{label}: manifest hasHaptics mismatch: {manifest}"
+        );
+        assert_all_json_object_keys_sorted(&manifest);
+    }
 }
 
 #[test]

@@ -14,7 +14,7 @@ use std::cell::Cell;
 use primer_plan::bytes::{PLAN_MAGIC, PREFIX_LEN, TagTable};
 use primer_plan::limits::{MAX_PLAN_SIZE, MAX_VALUE_DEPTH};
 use primer_plan::{
-    Builder, BytesError, Detent, FieldId, Format, Instr, LoadError, MIN_READ_PLAN_FORMAT_VERSION, Number, PLAN_FORMAT_VERSION, Place, Plan, Presentation, Problem,
+    Builder, BytesError, Detent, FieldId, Format, Instr, LoadError, Number, PLAN_FORMAT_VERSION, Place, Plan, Presentation, Problem,
     Provides, RouterOp, RuleKind, RuleRow, Table, Tables, TaskSchedule, Value, decode_plan, encode_plan,
 };
 
@@ -166,43 +166,42 @@ fn other_magic_or_another_version_is_refused_by_name() {
     }
     let record = b"NUX\x01\x01\x00\x04";
     assert_eq!(decode_plan(record), Err(BytesError::NotPlan));
-    // Versions outside Stage A's [MIN_READ_PLAN_FORMAT_VERSION..=PLAN_FORMAT_VERSION]
-    // window are refused immediately.
-    for version in [0, MIN_READ_PLAN_FORMAT_VERSION - 1, PLAN_FORMAT_VERSION + 1, u16::MAX] {
+    // Any format version other than PLAN_FORMAT_VERSION is refused immediately.
+    for version in [0, 33, PLAN_FORMAT_VERSION - 1, PLAN_FORMAT_VERSION + 1, u16::MAX] {
         let mut bytes = good.clone();
         bytes[4..PREFIX_LEN].copy_from_slice(&version.to_le_bytes());
         assert_eq!(decode_plan(&bytes), Err(BytesError::UnknownVersion { found: version, known: PLAN_FORMAT_VERSION }));
     }
 }
 
-/// A plan from before the Stage A dual-read window (`tests/previous/experience-view-arms.bin`)
-/// is still refused by its version, while a genuine v33 fixture decodes cleanly during Stage A.
+/// Plans from older formats (`tests/previous/experience-view-arms.bin` and
+/// `tests/previous/experience-view-arms-v33.bin`) as well as `PLAN_FORMAT_VERSION - 1`
+/// are refused immediately by version.
 #[test]
 fn a_plan_of_the_last_format_is_refused_by_its_version() {
     let kept = include_bytes!("previous/experience-view-arms.bin");
     let found = u16::from_le_bytes([kept[4], kept[5]]);
-    assert!(found < MIN_READ_PLAN_FORMAT_VERSION, "tests/previous holds a pre-window plan");
+    assert!(found < PLAN_FORMAT_VERSION, "tests/previous holds an older-format plan");
     assert_eq!(decode_plan(kept), Err(BytesError::UnknownVersion { found, known: PLAN_FORMAT_VERSION }));
 
-    // Stage A dual-read: genuine v33 plan decodes cleanly.
     let v33 = include_bytes!("previous/experience-view-arms-v33.bin");
-    assert_eq!(u16::from_le_bytes([v33[4], v33[5]]), MIN_READ_PLAN_FORMAT_VERSION);
-    let tables = decode_plan(v33).expect("Stage A dual-read decodes v33 fixture");
-    assert!(!tables.uses_haptics());
-
-    // A hostile v33 byte stream carrying v34-only `Instr::Haptic` (tag 78) is refused.
-    let mut b = Builder::new("app", "haptic_v33_hostile", 1);
-    let _act = b.action("tap", &[], &[], |e| {
-        e.text("selection");
-        e.haptic(false);
-    });
-    let mut forged = encode_plan(&b.finish()).unwrap();
-    forged[4..PREFIX_LEN].copy_from_slice(&MIN_READ_PLAN_FORMAT_VERSION.to_le_bytes());
+    assert_eq!(u16::from_le_bytes([v33[4], v33[5]]), 33);
     assert_eq!(
-        decode_plan(&forged),
-        Err(BytesError::UnknownTag {
-            table: primer_plan::bytes::TagTable::Instr,
-            found: 78,
+        decode_plan(v33),
+        Err(BytesError::UnknownVersion {
+            found: 33,
+            known: PLAN_FORMAT_VERSION,
+        })
+    );
+
+    let mut forged_prev = encode_plan(&rich()).unwrap();
+    let prev_version = PLAN_FORMAT_VERSION - 1;
+    forged_prev[4..PREFIX_LEN].copy_from_slice(&prev_version.to_le_bytes());
+    assert_eq!(
+        decode_plan(&forged_prev),
+        Err(BytesError::UnknownVersion {
+            found: prev_version,
+            known: PLAN_FORMAT_VERSION,
         })
     );
 }
@@ -232,8 +231,7 @@ fn a_good_plan_with_any_byte_changed_never_panics() {
             bad[at] ^= change;
             if let Ok(tables) = decode_counted(&bad, "changed") {
                 decoded += 1;
-                let ver = u16::from_le_bytes([bad[4], bad[5]]);
-                assert_eq!(primer_plan::encode_for_version(&tables, ver).as_ref(), Ok(&bad), "at {at} ^ {change:#x}");
+                assert_eq!(encode_plan(&tables).as_ref(), Ok(&bad), "at {at} ^ {change:#x}");
             }
         }
     }

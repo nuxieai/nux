@@ -964,6 +964,7 @@ fn empty_starter_checked(
         steps: Vec::new(),
         call_tests: Vec::new(),
         keyframes: Vec::new(),
+        haptics: Vec::new(),
         previews: Vec::new(),
         people: Vec::new(),
         matched: Vec::new(),
@@ -1439,7 +1440,7 @@ fn declared_class(declaration: &syn::Declaration) -> Option<Class> {
         syn::Declaration::Style(_) => Class::Style,
         syn::Declaration::Event(_) => Class::Event,
         syn::Declaration::Tag(_) => Class::Tag,
-        syn::Declaration::Theme(_) | syn::Declaration::Font(_) | syn::Declaration::Keyframes(_) => return None,
+        syn::Declaration::Theme(_) | syn::Declaration::Font(_) | syn::Declaration::Keyframes(_) | syn::Declaration::Haptic(_) => return None,
     })
 }
 
@@ -2067,6 +2068,11 @@ pub(crate) struct Checker<'a> {
     /// each by its name: one name in any file names it ([`motion`]).
     keyframes: Vec<motion::KeyframesInfo<'a>>,
     keyframes_names: HashMap<&'a str, usize>,
+    /// The Experience's top-level `haptic` declarations (preset aliases and
+    /// reusable multi-pulse patterns), in the order declared, and each by its
+    /// name: one name in any file names it ([`motion`]).
+    haptics: Vec<motion::HapticInfo<'a>>,
+    haptic_names: HashMap<&'a str, usize>,
     /// Headings (`(keyframes_index, heading_index)`) whose frame keys were
     /// deferred during `keyframes_blocks` because their block and `id` may
     /// target a host-read tag; undeferred before any element or SVG part
@@ -2578,6 +2584,8 @@ impl<'a> Checker<'a> {
             font_names: HashMap::new(),
             keyframes: Vec::new(),
             keyframes_names: HashMap::new(),
+            haptics: Vec::new(),
+            haptic_names: HashMap::new(),
             deferred_headings: Vec::new(),
             deferred_failed: HashSet::new(),
             in_side: 0,
@@ -2971,6 +2979,15 @@ impl<'a> Checker<'a> {
                             self.refuse(file, Span::new(keyframes.span.start, keyframes.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
                         } else {
                             self.declare_keyframes(file, keyframes);
+                        }
+                        continue;
+                    }
+                    syn::Declaration::Haptic(haptic) => {
+                        if source.external && !self.app_profile {
+                            let message = format!("external library `{}` cannot declare `{}`", source.path, words::HAPTIC);
+                            self.refuse(file, Span::new(haptic.span.start, haptic.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+                        } else {
+                            self.declare_haptic(file, haptic);
                         }
                         continue;
                     }
@@ -3763,6 +3780,7 @@ impl<'a> Checker<'a> {
                                 .any(|d| matches!(d, syn::Declaration::Theme(_))))
                             || self.meter.each(&from_info.syntax.declarations).any(|d| {
                                 matches!(d, syn::Declaration::Keyframes(k) if k.name.text == name.text)
+                                    || matches!(d, syn::Declaration::Haptic(h) if h.name.text == name.text)
                             });
                         if imports_global {
                             continue;
@@ -6476,6 +6494,7 @@ impl<'a> Checker<'a> {
             steps: self.bodies.into_iter().filter_map(|body| body.checked.map(std::rc::Rc::unwrap_or_clone)).collect(), // unmetered: one for each send with steps, each charged as it was checked
             call_tests: self.call_tests,
             keyframes: self.keyframes.into_iter().filter_map(|info| info.checked).collect(), // unmetered: one for each block, each charged as it was checked
+            haptics: self.haptics.into_iter().filter_map(|info| info.checked).collect(), // unmetered: one for each top-level haptic declaration, each charged as it was checked
             previews: self.previews,
             people: self.people,
             matched: self.matched,

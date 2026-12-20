@@ -714,15 +714,11 @@ impl<'a> Checker<'a> {
     }
 
     /// `expect haptic "<preset>" [intensity=<n>]`: validate built-in preset name
-    /// and optional numeric literal intensity in `0..=1`.
+    /// or declared top-level `haptic` preset alias, and optional numeric literal
+    /// intensity in `0..=1`.
     fn expected_haptic(&mut self, file: usize, preset: &syn::Text, intensity: Option<&syn::Expr>) -> Option<TestDoes> {
-        let mut ok = true;
-        if !words::HAPTIC_PRESETS.contains(&preset.text.as_str()) {
-            let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
-            let message = format!("`\"{}\"` is not a built-in haptic preset: choose one of {presets}", preset.text);
-            self.refuse(file, preset.span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy());
-            ok = false;
-        }
+        let resolved = self.resolve_haptic_preset(file, preset.span, preset.text.as_str());
+        let mut ok = resolved.is_some();
         let intensity_val = if let Some(expr) = intensity {
             let number = match &expr.kind {
                 syn::ExprKind::Number(n) => Some(*n),
@@ -744,19 +740,18 @@ impl<'a> Checker<'a> {
         } else {
             None
         };
-        ok.then(|| TestDoes::ExpectHaptic { preset: preset.text.clone(), intensity: intensity_val })
+        if !ok {
+            return None;
+        }
+        let (resolved_preset, _) = resolved?;
+        Some(TestDoes::ExpectHaptic { preset: resolved_preset, intensity: intensity_val })
     }
 
     /// `expect not haptic` or `expect not haptic "<preset>"`.
     fn expected_not_haptic(&mut self, file: usize, preset: Option<&syn::Text>) -> Option<TestDoes> {
         if let Some(preset) = preset {
-            if !words::HAPTIC_PRESETS.contains(&preset.text.as_str()) {
-                let presets = words::HAPTIC_PRESETS.iter().map(|p| format!("`\"{p}\"`")).collect::<Vec<_>>().join(", "); // unmetered: fixed list of 11 built-in preset names
-                let message = format!("`\"{}\"` is not a built-in haptic preset: choose one of {presets}", preset.text);
-                self.refuse(file, preset.span, ids::HAPTIC_PRESET, message, ids::HAPTIC_PRESET.remedy());
-                return None;
-            }
-            return Some(TestDoes::ExpectNotHaptic(Some(preset.text.clone())));
+            let (resolved_preset, _) = self.resolve_haptic_preset(file, preset.span, preset.text.as_str())?;
+            return Some(TestDoes::ExpectNotHaptic(Some(resolved_preset)));
         }
         Some(TestDoes::ExpectNotHaptic(None))
     }
@@ -4574,6 +4569,7 @@ fn declared_word(declaration: &syn::Declaration) -> &'static str {
         syn::Declaration::Theme(_) => words::THEME,
         syn::Declaration::Font(_) => words::FONT,
         syn::Declaration::Keyframes(_) => words::KEYFRAMES,
+        syn::Declaration::Haptic(_) => words::HAPTIC,
         syn::Declaration::Event(_) => words::EVENT,
         syn::Declaration::Tag(_) => words::TAG,
     }

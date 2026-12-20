@@ -1100,14 +1100,13 @@ fn a_header_is_written_field_by_field() {
 }
 
 #[test]
-fn stage_a_dual_read_and_fail_closed_v33_encoding() {
+fn v35_haptics_and_input_keyboard_metadata_round_trip() {
     use primer_plan::{
         EngineValue, KEYFRAME_HAPTIC_DURATION_MS_KEY, KEYFRAME_HAPTIC_INTENSITY_KEY,
-        KEYFRAME_HAPTIC_TYPE_KEY, LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY, MIN_READ_PLAN_FORMAT_VERSION,
-        MadeMotionPart, MadeObject, encode_for_version,
+        KEYFRAME_HAPTIC_TYPE_KEY, LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY, MadeMotionPart, MadeObject,
     };
 
-    // 1. Non-haptic plan (including legacy 3-field Device) encodes to v33 and decodes back identically.
+    // 1. Non-haptic plan (3-field Device) reports `uses_haptics == false` and round-trips at v35.
     let mut legacy_dev = Builder::new("app", "legacy_dev", 1);
     let ty_bool = legacy_dev.ty(TypeKind::Boolean);
     let ty_text = legacy_dev.ty(TypeKind::Text);
@@ -1119,11 +1118,11 @@ fn stage_a_dual_read_and_fail_closed_v33_encoding() {
     let _dev = legacy_dev.resource("device", dev_ty_3, Place::Client, false);
     let legacy_tables = legacy_dev.finish();
     assert!(!legacy_tables.uses_haptics());
-    let v33_bytes = encode_for_version(&legacy_tables, MIN_READ_PLAN_FORMAT_VERSION).expect("v33 encode");
-    assert_eq!(u16::from_le_bytes([v33_bytes[4], v33_bytes[5]]), 33);
-    assert_eq!(decode_plan(&v33_bytes), Ok(legacy_tables));
+    let encoded_legacy = encode_plan(&legacy_tables).expect("v35 encode");
+    assert_eq!(u16::from_le_bytes([encoded_legacy[4], encoded_legacy[5]]), PLAN_FORMAT_VERSION);
+    assert_eq!(decode_plan(&encoded_legacy), Ok(legacy_tables));
 
-    // 2. Instr::Haptic fails closed on v33, round-trips on v34.
+    // 2. Instr::Haptic sets `uses_haptics` and round-trips at v35.
     let mut b_act = Builder::new("app", "haptic_act", 1);
     b_act.action("tap", &[], &[], |e| {
         e.text("medium");
@@ -1132,17 +1131,11 @@ fn stage_a_dual_read_and_fail_closed_v33_encoding() {
     });
     let t_act = b_act.finish();
     assert!(t_act.uses_haptics());
-    assert_eq!(
-        encode_for_version(&t_act, 33),
-        Err(BytesError::RequiresNewerVersion { required: 34, target: 33 })
-    );
-    let b34 = encode_for_version(&t_act, 34).expect("v34 encode");
-    assert_eq!(u16::from_le_bytes([b34[4], b34[5]]), 34);
-    assert_eq!(decode_plan(&b34), Ok(t_act.clone()));
     let b35 = encode_plan(&t_act).expect("v35 encode");
+    assert_eq!(u16::from_le_bytes([b35[4], b35[5]]), PLAN_FORMAT_VERSION);
     assert_eq!(decode_plan(&b35), Ok(t_act));
 
-    // 3. KeyFrameHaptic (60010) motion part fails closed on v33, round-trips on v34.
+    // 3. KeyFrameHaptic (60010) motion part sets `uses_haptics` and round-trips at v35.
     let mut b_kf = Builder::new("app", "haptic_kf", 1);
     let comp = b_kf.component("C");
     b_kf.motion(
@@ -1162,13 +1155,9 @@ fn stage_a_dual_read_and_fail_closed_v33_encoding() {
     );
     let t_kf = b_kf.finish();
     assert!(t_kf.uses_haptics());
-    assert_eq!(
-        encode_for_version(&t_kf, 33),
-        Err(BytesError::RequiresNewerVersion { required: 34, target: 33 })
-    );
     assert_eq!(decode_plan(&encode_plan(&t_kf).unwrap()), Ok(t_kf));
 
-    // 4. LayoutCssStyle.hapticPrepare (61114) constant fails closed on v33.
+    // 4. LayoutCssStyle.hapticPrepare (61114) constant sets `uses_haptics` and round-trips at v35.
     let mut b_prep = Builder::new("app", "haptic_prep", 1);
     let c2 = b_prep.component("C");
     let _el = b_prep.element(
@@ -1186,12 +1175,9 @@ fn stage_a_dual_read_and_fail_closed_v33_encoding() {
     );
     let t_prep = b_prep.finish();
     assert!(t_prep.uses_haptics());
-    assert_eq!(
-        encode_for_version(&t_prep, 33),
-        Err(BytesError::RequiresNewerVersion { required: 34, target: 33 })
-    );
+    assert_eq!(decode_plan(&encode_plan(&t_prep).unwrap()), Ok(t_prep));
 
-    // 5. 4-field Device resource exposing supportsHaptics fails closed on v33.
+    // 5. 4-field Device resource exposing supportsHaptics sets `uses_haptics` and round-trips at v35.
     let mut b_dev4 = Builder::new("app", "haptic_dev4", 1);
     let b_bool = b_dev4.ty(TypeKind::Boolean);
     let b_text = b_dev4.ty(TypeKind::Text);
@@ -1204,52 +1190,20 @@ fn stage_a_dual_read_and_fail_closed_v33_encoding() {
     let _dev4 = b_dev4.resource("device", dev_ty_4, Place::Client, false);
     let t_dev4 = b_dev4.finish();
     assert!(t_dev4.uses_haptics());
-    assert_eq!(
-        encode_for_version(&t_dev4, 33),
-        Err(BytesError::RequiresNewerVersion { required: 34, target: 33 })
-    );
     assert_eq!(decode_plan(&encode_plan(&t_dev4).unwrap()), Ok(t_dev4));
 
-    // 6. Out-of-window versions fail with UnknownVersion.
-    assert_eq!(
-        encode_for_version(&smallest(), 32),
-        Err(BytesError::UnknownVersion { found: 32, known: PLAN_FORMAT_VERSION })
-    );
-    assert_eq!(
-        encode_for_version(&smallest(), PLAN_FORMAT_VERSION + 1),
-        Err(BytesError::UnknownVersion { found: PLAN_FORMAT_VERSION + 1, known: PLAN_FORMAT_VERSION })
-    );
-
-    // 7. v35 input metadata and keyboard env fields fail closed on v34, round-trip on v35.
+    // 6. v35 input metadata (`autofocus`, `autocomplete`, `return_key`) and keyboard env fields round-trip at v35.
     let mut b_v35 = Builder::new("app", "v35_input", 1);
     let c = b_v35.component("C");
     let obj = b_v35.object(c, "code");
     b_v35.island_input(c, obj, IslandRow::APPEARANCE_PLATFORM, 4, 6, true, 2, 1);
-    let t_v35 = b_v35.finish();
-    assert!(t_v35.uses_v35_input_or_keyboard_env());
-    assert_eq!(
-        encode_for_version(&t_v35, 34),
-        Err(BytesError::RequiresNewerVersion { required: 35, target: 34 })
-    );
-    assert_eq!(decode_plan(&encode_plan(&t_v35).unwrap()), Ok(t_v35));
-
-    // v34 header must reject v35 env fields on decode.
-    let mut b_env = Builder::new("app", "v35_env", 1);
-    let c_env = b_env.component("C");
-    let obj_env = b_env.object(c_env, "box");
-    b_env.bind(c_env, obj_env, "padding-bottom", |e| {
+    b_v35.bind(c, obj, "padding-bottom", |e| {
         e.env(primer_plan::EnvField::BottomInset);
     });
-    let t_env = b_env.finish();
-    assert!(t_env.uses_v35_input_or_keyboard_env());
-    assert_eq!(
-        encode_for_version(&t_env, 34),
-        Err(BytesError::RequiresNewerVersion { required: 35, target: 34 })
-    );
-    let mut forged_v34 = encode_plan(&t_env).expect("v35 encode");
-    forged_v34[4..6].copy_from_slice(&34u16.to_le_bytes());
-    assert_eq!(
-        decode_plan(&forged_v34),
-        Err(BytesError::UnknownTag { table: primer_plan::bytes::TagTable::EnvField, found: 35 })
-    );
+    b_v35.bind(c, obj, "margin-bottom", |e| {
+        e.env(primer_plan::EnvField::KeyboardInsetHeight);
+    });
+    let t_v35 = b_v35.finish();
+    assert!(!t_v35.uses_haptics());
+    assert_eq!(decode_plan(&encode_plan(&t_v35).unwrap()), Ok(t_v35));
 }

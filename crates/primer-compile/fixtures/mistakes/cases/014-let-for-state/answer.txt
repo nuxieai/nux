@@ -6,7 +6,7 @@ main.pr:32:3 syntax.unknown_declaration
   `let` names a value on a line of an action; a component's own value is a `state` an action changes, or a `derive` worked out from others
   fix: Start the line with a declaration its place takes, or take the line out; a value worked out from others is a `derive`.
 
-syntax.unknown_declaration: A line at the top of a file starts with `use`, `component`, `shape`, `resource`, `send`, `source`, `event`, `goal`, `fn`, `derive`, `style`, `theme`, `font`, `keyframes`, `take`, `preview`, `person` or `routes`, and in a test file with `test`; a line in a component starts with `props`, `state`, `derive`, `mutation`, `action`, `slot`, `view`, `animator`, `on` or `task`.
+syntax.unknown_declaration: A line at the top of a file starts with `use`, `component`, `shape`, `resource`, `send`, `source`, `event`, `goal`, `fn`, `derive`, `style`, `theme`, `font`, `keyframes`, `haptic`, `take`, `preview`, `person` or `routes`, and in a test file with `test`; a line in a component starts with `props`, `state`, `derive`, `mutation`, `action`, `slot`, `view`, `animator`, `on` or `task`.
 
 1 refusal. Read and checked; the plan is written once this is fixed.
 `nux explain syntax.unknown_declaration` shows a program refused with that id and the same program corrected.

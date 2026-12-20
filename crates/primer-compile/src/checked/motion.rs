@@ -129,15 +129,53 @@ pub struct HapticPulseDecl {
     pub intensity_span: Option<Span>,
 }
 
-/// The bare `haptic` track inside a `keyframes` block.
+/// The bare `haptic` track inside a `keyframes` block (either inline pulses
+/// or resolved from a top-level `haptic <name>` pulse pattern).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HapticTrackDecl {
-    /// Its line and every pulse beneath it.
+    /// Its line and every pulse beneath it (or the `haptic "<name>"` line).
     pub span: Span,
     /// The keyword `haptic`.
     pub word: Span,
+    /// When resolved from a top-level `haptic <name>` pattern, the quoted
+    /// reference written inside `keyframes`.
+    pub reference: Option<Text>,
+    /// File containing `pulses` (same as the `keyframes` file for inline tracks,
+    /// or the declaring file of the referenced top-level `haptic` pattern).
+    pub pulses_file: FileId,
     /// Pulses in strictly increasing `at` order.
     pub pulses: Vec<HapticPulseDecl>,
+}
+
+/// A checked top-level `haptic <name>` declaration: either a preset alias or a
+/// reusable multi-pulse pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HapticDecl {
+    pub file: FileId,
+    pub span: Span,
+    /// The keyword `haptic`.
+    pub word: Span,
+    /// The declared token name.
+    pub name: Name,
+    /// Preset alias or multi-pulse pattern body.
+    pub body: HapticDeclBody,
+}
+
+/// The checked body of a top-level `haptic <name>` declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HapticDeclBody {
+    /// `haptic confirm = "success" [intensity=0.8]`
+    Preset {
+        preset: String,
+        preset_span: Span,
+        intensity: Option<f64>,
+        intensity_span: Option<Span>,
+    },
+    /// `haptic coin_burst` followed by validated pulse lines.
+    Pattern {
+        timed: bool,
+        pulses: Vec<HapticPulseDecl>,
+    },
 }
 
 impl KeyframesDecl {
