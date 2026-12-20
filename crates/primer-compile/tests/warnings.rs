@@ -1216,3 +1216,68 @@ component SharedReceiver
         "shared empty argument must aggregate notes for both image and video: {shared:#?}"
     );
 }
+
+#[test]
+fn fake_system_ui_warnings_catch_mock_os_surfaces_without_false_positives() {
+    let compile = |body: &str| -> Warnings {
+        let src = format!(
+            "routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  on started\n    begin\n  action begin\n    nav = push(nav, path(\"home\"))\n  action leave\n    exit\n  view\n    for e in stack(nav) key=e.id\n      Home(close=leave)\n\ncomponent Home\n  props\n    close: action\n  view\n    column\n{body}\n"
+        );
+        let files = [("main.pr", src.as_str())];
+        let program = check_in(&files, &[], &[], "main")
+            .unwrap_or_else(|refused| panic!("refused:\n{}", refused.text(&files)));
+        let (written, warnings) = emit_with_warnings(&program, &files, &HEADER);
+        written.unwrap_or_else(|refused| panic!("emit refused:\n{}", refused.text(&files)));
+        warnings
+    };
+
+    // 1. Fake permission alerts (iOS & Android copy, plus Don't Allow + Allow + context).
+    for (label, body) in [
+        ("ios_tracking", "      text \"Ask App Not to Track\"\n      button press=close\n        text \"Allow\""),
+        ("android_notif", "      text \"Allow Demo to send you notifications?\"\n      button press=close\n        text \"Allow\""),
+        ("dont_allow_pair", "      text \"Camera access\"\n      button press=close\n        text \"Don't Allow\"\n      button press=close\n        text \"Allow\""),
+    ] {
+        let w = compile(body);
+        assert!(
+            w.warnings.iter().any(|item| item.id == "system.fake_permission_alert"),
+            "{label} should trigger system.fake_permission_alert, got {w:#?}"
+        );
+    }
+
+    // 2. Fake OS sheets (HealthKit, StoreKit, OAuth, Review).
+    for (label, body) in [
+        ("healthkit", "      text \"Apple Health\"\n      button press=close\n        text \"Turn On All\""),
+        ("storekit", "      text \"Double Click to Pay\"\n      button press=close\n        text \"Close\""),
+        ("oauth", "      text \"\\\"Demo\\\" Wants to Use \\\"google.com\\\" to Sign In\"\n      button press=close\n        text \"Continue\""),
+        ("review", "      text \"Enjoying Demo? Tap a star to rate it on the App Store.\"\n      button press=close\n        text \"Submit\""),
+    ] {
+        let w = compile(body);
+        assert!(
+            w.warnings.iter().any(|item| item.id == "system.fake_os_sheet"),
+            "{label} should trigger system.fake_os_sheet, got {w:#?}"
+        );
+    }
+
+    // 3. Fake keyboards (telephone keypad + From Messages OTP bar).
+    for (label, body) in [
+        ("phone_pad", "      text \"ABC\"\n      text \"DEF\"\n      text \"GHI\"\n      text \"JKL\"\n      button press=close\n        text \"Close\""),
+        ("otp_bar", "      text \"From Messages\"\n      text \"482 910\"\n      button press=close\n        text \"Close\""),
+    ] {
+        let w = compile(body);
+        assert!(
+            w.warnings.iter().any(|item| item.id == "system.fake_keyboard"),
+            "{label} should trigger system.fake_keyboard, got {w:#?}"
+        );
+    }
+
+    // 4. Genuine app UI must emit zero fake-OS warnings.
+    for (label, body) in [
+        ("paywall", "      text \"Unlock Pro\"\n      text \"Cancel anytime\"\n      button press=close\n        text \"Subscribe\""),
+        ("health_explainer", "      text \"Sync with Apple Health\"\n      text \"Track your daily steps and sleep automatically.\"\n      button press=close\n        text \"Connect Health\""),
+        ("notif_explainer", "      text \"Stay consistent with daily reminders\"\n      button press=close\n        text \"Turn on notifications\"\n      button press=close\n        text \"Maybe later\""),
+        ("choice_pills", "      text \"A\"\n      text \"B\"\n      text \"C\"\n      button press=close\n        text \"Continue\""),
+    ] {
+        let w = compile(body);
+        assert!(w.is_empty(), "{label} should emit zero warnings, got {w:#?}");
+    }
+}

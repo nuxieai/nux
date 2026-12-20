@@ -33,6 +33,9 @@ mod media_empty;
 mod move_nothing_flies;
 mod move_transfer_breaks;
 mod svg_group_opacity;
+mod system_fake_keyboard;
+mod system_fake_os_sheet;
+mod system_fake_permission_alert;
 mod take_unused;
 mod text_ellipsis_wraps;
 mod web_checkout_slot_missing;
@@ -146,7 +149,7 @@ impl Warnings {
 
 // A kind is admitted only if every program it fires on has an edit that is right for what the author meant. A warning cannot be silenced, so one that fires on a program the author meant as written is a bug in the kind.
 /// Every kind of warning, in the order their finders run ([`FINDERS`]).
-pub const ALL: &[Kind] = &[move_nothing_flies::KIND, move_transfer_breaks::KIND, svg_group_opacity::KIND, keyframes_off_frame::KIND, keyframes_quantize_alone::KIND, take_unused::KIND, text_ellipsis_wraps::KIND, exit_animation_placement::KIND, media_empty::KIND, web_product_missing_web_id::KIND, web_checkout_slot_missing::KIND];
+pub const ALL: &[Kind] = &[move_nothing_flies::KIND, move_transfer_breaks::KIND, svg_group_opacity::KIND, keyframes_off_frame::KIND, keyframes_quantize_alone::KIND, take_unused::KIND, text_ellipsis_wraps::KIND, exit_animation_placement::KIND, media_empty::KIND, web_product_missing_web_id::KIND, web_checkout_slot_missing::KIND, system_fake_permission_alert::KIND, system_fake_os_sheet::KIND, system_fake_keyboard::KIND];
 
 /// The kind with this id.
 pub fn kind_of(id: &str) -> Option<Kind> {
@@ -167,7 +170,7 @@ type Finder = fn(&Checked, &Tables, &Meter) -> Vec<Warned>;
 /// (`tests/warnings.rs`, and `nux-cli`'s tests of `nux check` and
 /// `nux explain`), and every loop of it charges the meter as the
 /// emitter's do.
-const FINDERS: &[Finder] = &[move_nothing_flies::find, move_transfer_breaks::find, svg_group_opacity::find, keyframes_off_frame::find, keyframes_quantize_alone::find, take_unused::find, text_ellipsis_wraps::find, exit_animation_placement::find, media_empty::find, web_product_missing_web_id::find, web_checkout_slot_missing::find];
+const FINDERS: &[Finder] = &[move_nothing_flies::find, move_transfer_breaks::find, svg_group_opacity::find, keyframes_off_frame::find, keyframes_quantize_alone::find, take_unused::find, text_ellipsis_wraps::find, exit_animation_placement::find, media_empty::find, web_product_missing_web_id::find, web_checkout_slot_missing::find, system_fake_permission_alert::find, system_fake_os_sheet::find, system_fake_keyboard::find];
 
 /// A warning as it is found, its file and the files of its other places
 /// named by position, as a refusal is ([`crate::refusals::Raised`]). A
