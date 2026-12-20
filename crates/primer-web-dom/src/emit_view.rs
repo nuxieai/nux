@@ -2984,8 +2984,7 @@ fn collect_dynamic_style_entries_filtered(
             | "margin-top"
             | "margin-right"
             | "margin-bottom"
-            | "margin-left"
-                if !app_only =>
+            | "margin-left" =>
             {
                 let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
                 style_entries.push(format!(
