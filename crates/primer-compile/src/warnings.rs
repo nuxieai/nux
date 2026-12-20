@@ -36,6 +36,7 @@ mod svg_group_opacity;
 mod system_fake_keyboard;
 mod system_fake_os_sheet;
 mod system_fake_permission_alert;
+mod system_ui_shared;
 mod take_unused;
 mod text_ellipsis_wraps;
 mod web_checkout_slot_missing;

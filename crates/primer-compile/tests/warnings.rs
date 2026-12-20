@@ -1244,10 +1244,11 @@ fn fake_system_ui_warnings_catch_mock_os_surfaces_without_false_positives() {
         );
     }
 
-    // 2. Fake OS sheets (HealthKit, StoreKit, OAuth, Review).
+    // 2. Fake OS sheets (HealthKit, StoreKit, Google Play, OAuth, Review).
     for (label, body) in [
         ("healthkit", "      text \"Apple Health\"\n      button press=close\n        text \"Turn On All\""),
         ("storekit", "      text \"Double Click to Pay\"\n      button press=close\n        text \"Close\""),
+        ("google_play", "      text \"Google Play\"\n      button press=close\n        text \"1-tap buy\""),
         ("oauth", "      text \"\\\"Demo\\\" Wants to Use \\\"google.com\\\" to Sign In\"\n      button press=close\n        text \"Continue\""),
         ("review", "      text \"Enjoying Demo? Tap a star to rate it on the App Store.\"\n      button press=close\n        text \"Submit\""),
     ] {
@@ -1258,10 +1259,11 @@ fn fake_system_ui_warnings_catch_mock_os_surfaces_without_false_positives() {
         );
     }
 
-    // 3. Fake keyboards (telephone keypad + From Messages OTP bar).
+    // 3. Fake keyboards (telephone keypad + From Messages OTP bar + for-loop QWERTY rows).
     for (label, body) in [
         ("phone_pad", "      text \"ABC\"\n      text \"DEF\"\n      text \"GHI\"\n      text \"JKL\"\n      button press=close\n        text \"Close\""),
         ("otp_bar", "      text \"From Messages\"\n      text \"482 910\"\n      button press=close\n        text \"Close\""),
+        ("for_qwerty", "      for k in [\"Q\", \"W\", \"E\", \"R\", \"T\", \"Y\", \"U\", \"I\", \"A\", \"S\", \"D\", \"F\", \"G\", \"H\", \"J\"] key=k\n        button press=close\n          text k"),
     ] {
         let w = compile(body);
         assert!(
@@ -1270,14 +1272,89 @@ fn fake_system_ui_warnings_catch_mock_os_surfaces_without_false_positives() {
         );
     }
 
-    // 4. Genuine app UI must emit zero fake-OS warnings.
+    // 4. Genuine app UI must emit zero fake-OS warnings (including former false-positive traps).
     for (label, body) in [
         ("paywall", "      text \"Unlock Pro\"\n      text \"Cancel anytime\"\n      button press=close\n        text \"Subscribe\""),
         ("health_explainer", "      text \"Sync with Apple Health\"\n      text \"Track your daily steps and sleep automatically.\"\n      button press=close\n        text \"Connect Health\""),
         ("notif_explainer", "      text \"Stay consistent with daily reminders\"\n      button press=close\n        text \"Turn on notifications\"\n      button press=close\n        text \"Maybe later\""),
+        ("ready_to_record", "      text \"Ready to record audio?\"\n      button press=close\n        text \"Enable microphone\""),
+        ("promotions_word_boundary", "      text \"Promotions\"\n      button press=close\n        text \"Don't Allow\"\n      button press=close\n        text \"Allow\""),
+        ("from_messages_headline", "      text \"From Messages to Memories\"\n      button press=close\n        text \"Continue\""),
+        ("pay_instructions", "      text \"On the next screen, double-click to pay with Apple Pay.\"\n      button press=close\n        text \"Continue\""),
+        ("alphabet_index", "      for ch in [\"A\", \"B\", \"C\", \"D\", \"E\", \"F\", \"G\", \"H\", \"I\", \"J\", \"K\", \"L\", \"M\", \"N\", \"O\", \"P\", \"Q\", \"R\", \"S\", \"T\", \"U\", \"V\", \"W\", \"X\", \"Y\", \"Z\"] key=ch\n        text ch"),
         ("choice_pills", "      text \"A\"\n      text \"B\"\n      text \"C\"\n      button press=close\n        text \"Continue\""),
     ] {
         let w = compile(body);
         assert!(w.is_empty(), "{label} should emit zero warnings, got {w:#?}");
     }
+
+    // 5. Mutually exclusive branches (if/else) must not combine into a false positive.
+    let exclusive_src = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  state ok = true
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action toggle
+    ok = not ok
+  view
+    for e in stack(nav) key=e.id
+      Home(ok=ok, toggle=toggle)
+component Home
+  props
+    ok: boolean
+    toggle: action
+  view
+    column
+      text \"Notifications\"
+      button press=toggle
+        text (ok ? \"Allow\" : \"Don't Allow\")
+";
+    let exclusive_files = [("main.pr", exclusive_src)];
+    let exclusive_prog = check_in(&exclusive_files, &[], &[], "main").unwrap();
+    let (res, exclusive_w) = emit_with_warnings(&exclusive_prog, &exclusive_files, &HEADER);
+    res.unwrap();
+    assert!(exclusive_w.is_empty(), "mutually exclusive Allow / Don't Allow must stay quiet: {exclusive_w:#?}");
+
+    // 6. Component prop fills carrying fake alert text are detected.
+    let prop_alert_src = "\
+routes nav
+  home \"/\"
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  view
+    column
+      Title(copy=\"Allow Demo to send you notifications?\")
+      button press=close
+        text \"Allow\"
+component Title
+  props
+    copy: string
+  view
+    text copy
+";
+    let prop_files = [("main.pr", prop_alert_src)];
+    let prop_prog = check_in(&prop_files, &[], &[], "main").unwrap();
+    let (res, prop_w) = emit_with_warnings(&prop_prog, &prop_files, &HEADER);
+    res.unwrap();
+    assert!(
+        prop_w.warnings.iter().any(|w| w.id == "system.fake_permission_alert"),
+        "prop-passed fake permission alert must be detected: {prop_w:#?}"
+    );
 }

@@ -5,11 +5,10 @@ use std::borrow::Cow;
 
 use primer_plan::Tables;
 
+use super::system_ui_shared::{CollectedText, collect_visible_branches, contains_whole_word};
 use super::{Example, Kind, Warned};
 use crate::check::meter::Meter;
-use crate::checked::{
-    Checked, ElementDecl, Expr, ExprKind, Part, ViewNode,
-};
+use crate::checked::Checked;
 use crate::refusals::{File, Mark};
 use crate::syntax::Span;
 
@@ -105,7 +104,7 @@ pub(crate) const KIND: Kind = Kind {
     quiet: &[File { path: "main.pr", text: QUIET }],
 };
 
-const DIRECT_PERMISSION_PHRASES: &[&str] = &[
+const IOS_DIRECT_PHRASES: &[&str] = &[
     "would like to send you notifications",
     "ask app not to track",
     "would like to access your camera",
@@ -118,6 +117,9 @@ const DIRECT_PERMISSION_PHRASES: &[&str] = &[
     "would like to access your calendar",
     "would like to access your reminders",
     "would like to use your location",
+];
+
+const ANDROID_ALLOW_SUFFIXES: &[&str] = &[
     "to send you notifications?",
     "to take pictures and record video?",
     "to record audio?",
@@ -125,25 +127,25 @@ const DIRECT_PERMISSION_PHRASES: &[&str] = &[
     "to access photos and videos on this device?",
 ];
 
-const PERMISSION_CONTEXT_KEYWORDS: &[&str] = &[
+const PERMISSION_CONTEXT_WORDS: &[&str] = &[
     "notification",
+    "notifications",
     "tracking",
     "camera",
     "microphone",
     "photo",
+    "photos",
     "location",
     "contact",
+    "contacts",
     "calendar",
+    "calendars",
     "reminder",
+    "reminders",
     "bluetooth",
     "motion",
     "speech",
 ];
-
-struct CollectedText {
-    span: Span,
-    lower: String,
-}
 
 pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Warned> {
     let mut warned = Vec::new();
@@ -151,20 +153,20 @@ pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Wa
         if program.files.get(component.file.0).is_some_and(|file| file.shipped) {
             continue;
         }
-        let mut texts = Vec::new();
-        for node in meter.each(&component.view) {
-            collect_texts(node, meter, &mut texts);
-        }
-        if let Some(hit) = detect_fake_permission_alert(&texts, meter) {
-            warned.push(Warned {
-                file: component.file.0,
-                at: hit,
-                kind: KIND,
-                message: "this view looks like a hand-drawn OS permission alert".to_string(),
-                fix: Cow::Borrowed(KIND.fix),
-                write: None,
-                also: Vec::new(),
-            });
+        let branches = collect_visible_branches(program, component, meter);
+        for branch in meter.each(&branches) {
+            if let Some(hit) = detect_fake_permission_alert(branch, meter) {
+                warned.push(Warned {
+                    file: component.file.0,
+                    at: hit,
+                    kind: KIND,
+                    message: "this view looks like a hand-drawn OS permission alert".to_string(),
+                    fix: Cow::Borrowed(KIND.fix),
+                    write: None,
+                    also: Vec::new(),
+                });
+                break;
+            }
         }
     }
     warned
@@ -177,23 +179,34 @@ fn detect_fake_permission_alert(texts: &[CollectedText], meter: &Meter) -> Optio
 
     for item in meter.each(texts) {
         let trimmed = item.lower.trim();
-        for phrase in DIRECT_PERMISSION_PHRASES {
+        for phrase in IOS_DIRECT_PHRASES {
             // unmetered: fixed compile-time phrase table
             if trimmed.contains(phrase) {
                 return Some(item.span);
             }
         }
-        if trimmed == "don't allow" || trimmed == "dont allow" || trimmed == "don’t allow" {
+        if contains_whole_word(trimmed, "allow") {
+            for suffix in ANDROID_ALLOW_SUFFIXES {
+                // unmetered: fixed compile-time phrase table
+                if trimmed.contains(suffix) {
+                    return Some(item.span);
+                }
+            }
+        }
+        if trimmed == "don't allow" || trimmed == "dont allow" {
             if dont_allow_span.is_none() {
                 dont_allow_span = Some(item.span);
             }
-        } else if trimmed == "allow" || trimmed == "allow while using app" || trimmed == "while using the app" {
+        } else if trimmed == "allow"
+            || trimmed == "allow while using app"
+            || trimmed == "while using the app"
+        {
             has_allow_button = true;
         }
         if context_span.is_none() {
-            for kw in PERMISSION_CONTEXT_KEYWORDS {
-                // unmetered: fixed compile-time keyword table
-                if trimmed.contains(kw) {
+            for kw in PERMISSION_CONTEXT_WORDS {
+                // unmetered: fixed compile-time word table
+                if contains_whole_word(trimmed, kw) {
                     context_span = Some(item.span);
                     break;
                 }
@@ -205,89 +218,4 @@ fn detect_fake_permission_alert(texts: &[CollectedText], meter: &Meter) -> Optio
         return Some(if ctx_span.start <= dont_span.start { ctx_span } else { dont_span });
     }
     None
-}
-
-fn collect_texts(node: &ViewNode, meter: &Meter, out: &mut Vec<CollectedText>) {
-    match node {
-        ViewNode::Element(element) => {
-            collect_element_text(element, meter, out);
-            for child in meter.each(&element.children) {
-                collect_texts(child, meter, out);
-            }
-        }
-        ViewNode::Use(used) => {
-            for child in meter.each(&used.children) {
-                collect_texts(child, meter, out);
-            }
-        }
-        ViewNode::If { then, otherwise, .. } => {
-            collect_texts(then, meter, out);
-            if let Some(other) = otherwise {
-                collect_texts(other, meter, out);
-            }
-        }
-        ViewNode::Match { cases, .. } => {
-            for case in meter.each(cases) {
-                collect_texts(&case.shows, meter, out);
-            }
-        }
-        ViewNode::For(rows) => {
-            for child in meter.each(&rows.body) {
-                collect_texts(child, meter, out);
-            }
-            for child in meter.each(&rows.row.children) {
-                collect_texts(child, meter, out);
-            }
-        }
-        ViewNode::Children { .. } => {}
-    }
-}
-
-fn collect_element_text(element: &ElementDecl, meter: &Meter, out: &mut Vec<CollectedText>) {
-    let Some(content) = &element.content else { return };
-    let mut parts = Vec::new();
-    collect_expr_literals(content.expr(), meter, &mut parts);
-    for text in meter.each(&parts) {
-        let lower = normalize_quotes(&text.to_lowercase());
-        if !lower.trim().is_empty() {
-            out.push(CollectedText { span: element.span, lower });
-        }
-    }
-}
-
-fn collect_expr_literals(expr: &Expr, meter: &Meter, out: &mut Vec<String>) {
-    match &expr.kind {
-        ExprKind::Text(text) => out.push(text.clone()),
-        ExprKind::Template(parts) => {
-            let mut joined = String::new();
-            for part in meter.each(parts) {
-                match part {
-                    Part::Text(s) => joined.push_str(s),
-                    Part::Value(_) => {
-                        if !joined.ends_with(' ') {
-                            joined.push(' ');
-                        }
-                    }
-                }
-            }
-            if !joined.trim().is_empty() {
-                out.push(joined);
-            }
-        }
-        ExprKind::As(inner) | ExprKind::Unwrap(inner) => collect_expr_literals(inner, meter, out),
-        ExprKind::If { then, otherwise, .. } => {
-            collect_expr_literals(then, meter, out);
-            collect_expr_literals(otherwise, meter, out);
-        }
-        ExprKind::Match { cases, .. } => {
-            for case in meter.each(cases) {
-                collect_expr_literals(&case.value, meter, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn normalize_quotes(input: &str) -> String {
-    input.replace(['\u{2018}', '\u{2019}'], "'").replace(['\u{201C}', '\u{201D}'], "\"")
 }
