@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 use primer_plan::{ComponentId, ElementId, Plan};
 
 pub use primer_map::lowering::{
-    ConstantRow, ElementLowering, ElementObjectRow, EngineValue, LoweredElementRows,
+    ConstantRow, ElementLowering, ElementObjectRow, EngineValue, InsertKey, LoweredElementRows,
     LoweredInsertPlan, PrecomputedLowering,
 };
 
@@ -3267,5 +3267,265 @@ component Page
                 assert_eq!(*actual_row, expected, "oracle mismatch at offset {offset} for `{snippet}`");
             }
         }
+    }
+
+    #[test]
+    fn precomputed_lowering_insert_plan_matches_live_lowering_and_runtime_eval() {
+        let src = "\
+theme
+  surface = \"light-dark(#FFFFFF, #111827)\"
+  ink = \"light-dark(#111827, #F9FAFB)\"
+
+style pill
+  padding=\"8 16\"
+  border-radius=999
+  background-color=\"surface\"
+
+routes nav
+  home \"/home\"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        Card(label=\"Continue\", enabled=true)
+
+component Card
+  props
+    label: string
+    enabled: boolean
+
+  state selected: boolean = false
+
+  action toggle
+    selected = not selected
+
+  view
+    column id=\"body\" padding=16 gap=8
+      text \"Static\" id=\"leaf\"
+      stack id=\"layer\"
+        box id=\"overlay\" width=24 height=24
+";
+        let host = compile_folder(&[("main.pr", src)]);
+        let live: Arc<dyn ElementLowering> = Arc::new(Lowering::of(&host));
+        let body = find_element_by_id(&host, "Card", "body");
+        let layer = find_element_by_id(&host, "Card", "layer");
+        let leaf = find_element_by_id(&host, "Card", "leaf");
+
+        let cases: &[(Option<u32>, &str, usize)] = &[
+            // Root-level insert (`parent = None`) with theme + rem sizing.
+            (
+                None,
+                "box id=\"root_box\" background-color=\"surface\" padding=\"1rem\"",
+                1,
+            ),
+            // Child insert with prop text binding + style class.
+            (
+                Some(body.element),
+                "text label id=\"prop_text\" class=pill color=\"ink\" font-size=\"1.25rem\"",
+                1,
+            ),
+            // Nested multi-element subtree with own state, props, `:disabled`, and action binding.
+            (
+                Some(body.element),
+                "box id=\"group\" gap=8 opacity=(selected ? 1 : 0.6)\n  button id=\"cta\" disabled=(not enabled) press=toggle\n    text label id=\"cta_label\"\n  text (selected ? \"On\" : \"Off\") id=\"status\"",
+                4,
+            ),
+            // Stack parent insert testing child placement under `stack`.
+            (
+                Some(layer.element),
+                "box id=\"badge\" width=12 height=12 background-color=\"ink\"",
+                1,
+            ),
+        ];
+
+        let mut precomputed = PrecomputedLowering::new();
+        let mut expected_plans = Vec::new();
+        for &(parent, snippet, expected_count) in cases {
+            let live_plan = live
+                .new_element_plan(body.component, parent, snippet)
+                .unwrap_or_else(|e| panic!("live new_element_plan failed for `{snippet}`: {e}"));
+            let live_rows = live
+                .new_element(body.component, parent, snippet)
+                .unwrap_or_else(|e| panic!("live new_element failed for `{snippet}`: {e}"));
+            assert_eq!(
+                live_plan.rows, live_rows,
+                "live rows mismatch for `{snippet}`"
+            );
+            assert_eq!(
+                live_plan.inserted_elements.len(),
+                expected_count,
+                "element count mismatch for `{snippet}`"
+            );
+            assert_eq!(
+                live_plan.validate(),
+                Ok(()),
+                "live plan failed validate for `{snippet}`"
+            );
+
+            // Simulate the `primer-compiler-wasm` -> wire JSON -> `nux_lowering_json` boundary:
+            // encode only the plan bytes + IDs + component map and reconstruct via `primer-map`.
+            let plan_bytes = live_plan
+                .encode_plan_bytes()
+                .unwrap_or_else(|e| panic!("encode_plan_bytes failed for `{snippet}`: {e:?}"));
+            let limits = if live_plan.is_app_profile() {
+                primer_plan::PlanLimits::app()
+            } else {
+                primer_plan::PlanLimits::experience()
+            };
+            let decoded = LoweredInsertPlan::from_plan_bytes(
+                &plan_bytes,
+                live_plan.target_component,
+                live_plan.inserted_elements.clone(),
+                live_plan.component_map.clone(),
+                limits,
+            )
+            .unwrap_or_else(|e| panic!("from_plan_bytes failed for `{snippet}`: {e}"));
+            assert_eq!(
+                decoded, live_plan,
+                "byte-roundtripped insert plan diverged for `{snippet}`"
+            );
+
+            let decoded_with_rows = LoweredInsertPlan::from_plan_bytes_with_rows(
+                live_plan.rows.clone(),
+                &plan_bytes,
+                live_plan.target_component,
+                live_plan.inserted_elements.clone(),
+                live_plan.component_map.clone(),
+                limits,
+            )
+            .unwrap_or_else(|e| panic!("from_plan_bytes_with_rows failed for `{snippet}`: {e}"));
+            assert_eq!(decoded_with_rows, live_plan);
+
+            precomputed.insert_element_plan(body.component, parent, snippet, decoded);
+            expected_plans.push((parent, snippet, live_plan, live_rows));
+        }
+
+        let precomputed_dyn: Arc<dyn ElementLowering> = Arc::new(precomputed);
+        for (parent, snippet, live_plan, live_rows) in expected_plans {
+            let pre_plan = precomputed_dyn
+                .new_element_plan(body.component, parent, snippet)
+                .unwrap_or_else(|e| {
+                    panic!("precomputed new_element_plan failed for `{snippet}`: {e}")
+                });
+            let pre_rows = precomputed_dyn
+                .new_element(body.component, parent, snippet)
+                .unwrap_or_else(|e| panic!("precomputed new_element failed for `{snippet}`: {e}"));
+            assert_eq!(
+                pre_plan, live_plan,
+                "precomputed vs live LoweredInsertPlan mismatch for `{snippet}`"
+            );
+            assert_eq!(
+                pre_rows, live_rows,
+                "precomputed vs live new_element mismatch for `{snippet}`"
+            );
+
+            // Evaluate runtime bindings (`light-dark`, `rem`, props, own state, `:disabled`)
+            // on BOTH live and roundtripped plans and assert exact `nux_machine::component_view` parity.
+            let card_in_live = *live_plan
+                .component_map
+                .get(&body.component)
+                .expect("Card in live component_map");
+            let card_in_pre = *pre_plan
+                .component_map
+                .get(&body.component)
+                .expect("Card in precomputed component_map");
+            assert_eq!(card_in_pre, card_in_live);
+
+            for (dark, selected, enabled) in [(false, false, true), (true, true, false)] {
+                let props = vec![
+                    (0, primer_plan::Value::Text("Upgrade".to_owned())),
+                    (1, primer_plan::Value::Bool(enabled)),
+                ];
+                let own = vec![(0, primer_plan::Value::Bool(selected))];
+                let env = nux_machine::Environment {
+                    dark,
+                    ..nux_machine::Environment::default()
+                };
+                let place = nux_machine::Place {
+                    width: primer_plan::Number::new(390.0).expect("finite width"),
+                    height: primer_plan::Number::new(844.0).expect("finite height"),
+                    ..nux_machine::Place::default()
+                };
+                let live_eval = nux_machine::component_view(
+                    &live_plan.plan,
+                    card_in_live,
+                    &props,
+                    &own,
+                    env.clone(),
+                    place,
+                )
+                .unwrap_or_else(|e| panic!("live component_view failed for `{snippet}`: {e:?}"));
+                let pre_eval = nux_machine::component_view(
+                    &pre_plan.plan,
+                    card_in_pre,
+                    &props,
+                    &own,
+                    env,
+                    place,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("precomputed component_view failed for `{snippet}`: {e:?}")
+                });
+                assert_eq!(
+                    pre_eval, live_eval,
+                    "component_view runtime parity mismatch for `{snippet}` (dark={dark}, selected={selected})"
+                );
+            }
+        }
+
+        // Edge cases: invalid inserts must fail on both live and precomputed backends.
+        let invalid_cases: &[(ComponentId, Option<u32>, &str)] = &[
+            (ComponentId(999), Some(0), "text \"Unknown component\""),
+            (body.component, Some(999), "text \"Unknown parent\""),
+            (
+                body.component,
+                Some(leaf.element),
+                "text \"Leaf cannot hold children\"",
+            ),
+            (body.component, Some(body.element), "unknown_tag \"Nope\""),
+            (body.component, Some(body.element), "text missing_prop"),
+            (
+                body.component,
+                Some(body.element),
+                "Card(label=\"x\", enabled=true)",
+            ),
+            (
+                body.component,
+                Some(body.element),
+                "if selected\n  text \"branch\"",
+            ),
+        ];
+        for &(comp, parent, snippet) in invalid_cases {
+            assert!(
+                live.new_element_plan(comp, parent, snippet).is_err(),
+                "live lowering must reject invalid insert `{snippet}` under ({comp:?}, {parent:?})"
+            );
+            assert!(
+                precomputed_dyn
+                    .new_element_plan(comp, parent, snippet)
+                    .is_err(),
+                "precomputed lowering must reject missing/invalid insert `{snippet}` under ({comp:?}, {parent:?})"
+            );
+        }
+        // Mismatched lookup keys (wrong parent or wrong source) must miss on `PrecomputedLowering`.
+        assert!(
+            precomputed_dyn
+                .new_element_plan(
+                    body.component,
+                    Some(layer.element),
+                    "text label id=\"prop_text\" class=pill color=\"ink\" font-size=\"1.25rem\""
+                )
+                .is_err()
+        );
+        assert!(
+            precomputed_dyn
+                .new_element_plan(
+                    body.component,
+                    None,
+                    "text label id=\"prop_text\" class=pill color=\"ink\" font-size=\"1.25rem\""
+                )
+                .is_err()
+        );
     }
 }
