@@ -2864,6 +2864,7 @@ impl<'p> Emit<'p> {
                             self.picture_listed(&keys, asset_name_key, asset_key, &mut assets, &mut records, &picture);
                         }
                     }
+                    crate::media::MediaKind::Model3d => {}
                 }
             }
             for picture in self.m().each(&self.program.runtime_folder_pictures) {

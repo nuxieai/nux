@@ -1938,7 +1938,7 @@ impl<'a> Checker<'a> {
             }
             Some(written) if model3d => {
                 given.insert(words::CONTENT_KEY, ());
-                model3d_path = self.model3d_file(file, written);
+                model3d_path = self.model3d_file(file, component, written);
                 refused_shown |= model3d_path.is_none();
                 None
             }
@@ -3753,6 +3753,7 @@ impl<'a> Checker<'a> {
                                         .then(|| step.poster.clone())
                                         .flatten()
                                         .map(|poster| (poster, step.poster_width, step.poster_height, step.poster_bytes)),
+                                    crate::media::MediaKind::Model3d => None,
                                 }
                             }) else {
                                 continue;
@@ -4033,6 +4034,7 @@ impl<'a> Checker<'a> {
                                         .then(|| step.poster.clone())
                                         .flatten()
                                         .map(|poster| (poster, step.poster_width, step.poster_height, step.poster_bytes)),
+                                    crate::media::MediaKind::Model3d => None,
                                 }
                             }) else {
                                 continue;
@@ -5230,28 +5232,84 @@ impl<'a> Checker<'a> {
             return Some(Scene3dInputValue::Video(VideoAsset { path, width, height }));
         }
         if decl.kind == Scene3dInputKind::Model3d {
-            let syn::ExprKind::Text(path) = &value.kind else {
-                let what = match &value.kind {
-                    syn::ExprKind::Template(_) => "a template, worked out as the view runs",
-                    _ => "a value",
-                };
-                let message = format!(
-                    "`{}` takes a `.glb` model path in quotes (`Input<Model3d>` in this scene3d's script), and this is {what}",
-                    decl.name,
-                );
-                self.refuse(file, value.span, ids::SCENE3D_INPUT_VALUE, message, ids::SCENE3D_INPUT_VALUE.remedy());
-                return None;
+            if let syn::ExprKind::Text(path) = &value.kind {
+                let row = self.asset_row(file, value.span, path)?;
+                if row.kind != crate::AssetKind::Model3d {
+                    let message = format!("`{path}` is not a binary glTF (`.glb`) 3D model (`Input<Model3d>`)");
+                    self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                    return None;
+                }
+                if !self.count_shown_asset_bytes(file, value.span, path, row.bytes) {
+                    return None;
+                }
+                return Some(Scene3dInputValue::Model3d(path.clone()));
+            }
+            if !matches!(&value.kind, syn::ExprKind::Template(_)) {
+                let before = self.refusals.len();
+                let mut cx = self.cx(Site::Component(component));
+                let checked = self.expr(&mut cx, value, None);
+                if self.refusals.len() == before {
+                    if self.is_media_model3d_shape(&checked.ty) {
+                        let label = self.written_at(file, value.span).unwrap_or("mesh");
+                        let message = format!(
+                            "`{}` takes a `.glb` model path in quotes or a media model3d address (`Input<Model3d>`). `{label}` is a `Model3D`: write `{}={label}.address`.",
+                            decl.name,
+                            decl.name,
+                        );
+                        self.refuse(file, value.span, ids::SCENE3D_INPUT_VALUE, message, ids::SCENE3D_INPUT_VALUE.remedy());
+                        return None;
+                    }
+                    if let Some(candidates) = self.resolve_media_model3d(component, &checked) {
+                        let mut resolved: Vec<String> = Vec::new();
+                        for candidate in self.meter.each(candidates) {
+                            let path = match candidate {
+                                super::media::ResolvedModel3dCandidate::MediaStep(step_idx) => {
+                                    let Some(step) = self.media_steps.get(step_idx).cloned() else {
+                                        return None;
+                                    };
+                                    if step.chosen.is_some()
+                                        && !self.count_shown_asset_bytes(file, value.span, &step.address, step.bytes)
+                                    {
+                                        return None;
+                                    }
+                                    step.address
+                                }
+                                super::media::ResolvedModel3dCandidate::FolderAsset { path, bytes } => {
+                                    if !self.count_shown_asset_bytes(file, value.span, &path, bytes) {
+                                        return None;
+                                    }
+                                    path
+                                }
+                            };
+                            resolved.push(path);
+                        }
+                        if resolved.len() == 1 {
+                            return resolved.pop().map(Scene3dInputValue::Model3d);
+                        }
+                        if resolved.len() > 1 {
+                            let message = format!(
+                                "`{}` takes a single fixed `.glb` model path (`Input<Model3d>`), and this media expression resolves to {} 3D models",
+                                decl.name,
+                                resolved.len(),
+                            );
+                            self.refuse(file, value.span, ids::SCENE3D_INPUT_VALUE, message, ids::SCENE3D_INPUT_VALUE.remedy());
+                            return None;
+                        }
+                    }
+                } else {
+                    self.refusals.truncate(before);
+                }
+            }
+            let what = match &value.kind {
+                syn::ExprKind::Template(_) => "a template, worked out as the view runs",
+                _ => "a value",
             };
-            let row = self.asset_row(file, value.span, path)?;
-            if row.kind != crate::AssetKind::Model3d {
-                let message = format!("`{path}` is not a binary glTF (`.glb`) 3D model (`Input<Model3d>`)");
-                self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
-                return None;
-            }
-            if !self.count_shown_asset_bytes(file, value.span, path, row.bytes) {
-                return None;
-            }
-            return Some(Scene3dInputValue::Model3d(path.clone()));
+            let message = format!(
+                "`{}` takes a `.glb` model path in quotes (`Input<Model3d>` in this scene3d's script), and this is {what}",
+                decl.name,
+            );
+            self.refuse(file, value.span, ids::SCENE3D_INPUT_VALUE, message, ids::SCENE3D_INPUT_VALUE.remedy());
+            return None;
         }
         if decl.kind == Scene3dInputKind::Material3d {
             let syn::ExprKind::Text(path) = &value.kind else {
@@ -6094,40 +6152,82 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn model3d_file(&mut self, file: usize, written: &'a syn::Expr) -> Option<String> {
-        let syn::ExprKind::Text(path) = &written.kind else {
-            let what = match &written.kind {
-                syn::ExprKind::Template(_) => "a template, worked out as the view runs",
-                _ => "a value",
-            };
-            let message = format!("a `{}` names its `.glb` model in quoted text, and this is {what}", crate::library::MODEL3D);
-            self.refuse(file, written.span, ids::CANVAS_SOURCE, message, ids::CANVAS_SOURCE.remedy());
-            return None;
+    fn model3d_file(&mut self, file: usize, component: usize, written: &'a syn::Expr) -> Option<String> {
+        if let syn::ExprKind::Text(path) = &written.kind {
+            let row = self.asset_row(file, written.span, path)?;
+            if row.kind != crate::AssetKind::Model3d {
+                let message = format!("`{path}` is not a binary glTF (`.glb`) 3D model");
+                self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
+                return None;
+            }
+            if !self.count_shown_asset_bytes(file, written.span, path, row.bytes) {
+                return None;
+            }
+            return Some(path.clone());
+        }
+        if !matches!(&written.kind, syn::ExprKind::Template(_)) {
+            let before = self.refusals.len();
+            let mut cx = self.cx(Site::Component(component));
+            let checked = self.expr(&mut cx, written, None);
+            if self.refusals.len() == before {
+                if self.is_media_model3d_shape(&checked.ty) {
+                    let label = self.written_at(file, written.span).unwrap_or("mesh");
+                    let message = format!(
+                        "a `{}` names its `.glb` model in quoted text or a media model3d address. `{label}` is a `Model3D`: write `{} {label}.address`.",
+                        crate::library::MODEL3D,
+                        crate::library::MODEL3D,
+                    );
+                    self.refuse(file, written.span, ids::CANVAS_SOURCE, message, ids::CANVAS_SOURCE.remedy());
+                    return None;
+                }
+                if let Some(candidates) = self.resolve_media_model3d(component, &checked) {
+                    let mut resolved: Vec<String> = Vec::new();
+                    for candidate in self.meter.each(candidates) {
+                        let path = match candidate {
+                            super::media::ResolvedModel3dCandidate::MediaStep(step_idx) => {
+                                let Some(step) = self.media_steps.get(step_idx).cloned() else {
+                                    return None;
+                                };
+                                if step.chosen.is_some()
+                                    && !self.count_shown_asset_bytes(file, written.span, &step.address, step.bytes)
+                                {
+                                    return None;
+                                }
+                                step.address
+                            }
+                            super::media::ResolvedModel3dCandidate::FolderAsset { path, bytes } => {
+                                if !self.count_shown_asset_bytes(file, written.span, &path, bytes) {
+                                    return None;
+                                }
+                                path
+                            }
+                        };
+                        resolved.push(path);
+                    }
+                    if resolved.len() == 1 {
+                        return resolved.pop();
+                    }
+                    if resolved.len() > 1 {
+                        let message = format!(
+                            "a `{}` takes a single fixed `.glb` model path, and this media expression resolves to {} 3D models",
+                            crate::library::MODEL3D,
+                            resolved.len(),
+                        );
+                        self.refuse(file, written.span, ids::CANVAS_SOURCE, message, ids::CANVAS_SOURCE.remedy());
+                        return None;
+                    }
+                }
+            } else {
+                self.refusals.truncate(before);
+            }
+        }
+        let what = match &written.kind {
+            syn::ExprKind::Template(_) => "a template, worked out as the view runs",
+            _ => "a value",
         };
-        let row = self.asset_row(file, written.span, path)?;
-        if row.kind != crate::AssetKind::Model3d {
-            let message = format!("`{path}` is not a binary glTF (`.glb`) 3D model");
-            self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
-            return None;
-        }
-        let counted = self.shown_paths.contains(path.as_str());
-        let together = if counted { self.shown_bytes } else { self.shown_bytes.saturating_add(row.bytes) };
-        let over = if row.bytes > MAX_ASSET_BYTES {
-            Some(format!("`{path}` holds {} bytes, and a file is at most {MAX_ASSET_MB} MB", row.bytes))
-        } else if together > MAX_ASSETS_BYTES {
-            Some(format!("with `{path}`, the files the views show hold {together} bytes together, and an Experience's files together hold at most {MAX_ASSETS_MB} MB"))
-        } else {
-            None
-        };
-        if let Some(message) = over {
-            self.refuse(file, written.span, ids::ASSET_TOO_LARGE, message, ids::ASSET_TOO_LARGE.remedy());
-            return None;
-        }
-        if !counted {
-            self.shown_paths.insert(path.clone());
-            self.shown_bytes = together;
-        }
-        Some(path.clone())
+        let message = format!("a `{}` names its `.glb` model in quoted text, and this is {what}", crate::library::MODEL3D);
+        self.refuse(file, written.span, ids::CANVAS_SOURCE, message, ids::CANVAS_SOURCE.remedy());
+        None
     }
 
     fn parse_shader_geometry(&mut self, file: usize, value: &'a syn::Expr, allow_custom: bool) -> Option<ShaderGeometry> {

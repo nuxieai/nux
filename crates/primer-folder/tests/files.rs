@@ -321,6 +321,10 @@ fn media_asset_path_and_video_poster_hash_handle_video_types() {
     assert_eq!(primer_folder::media_asset_path(&hash, "video/mp4"), format!(".nuxie/media/{hash}.mp4"));
     assert_eq!(primer_folder::media_asset_path(&hash, "video/quicktime"), format!(".nuxie/media/{hash}.mov"));
     assert_eq!(primer_folder::media_asset_path(&hash, "video/webm"), format!(".nuxie/media/{hash}.webm"));
+    assert_eq!(primer_folder::media_asset_path(&hash, "model/gltf-binary"), format!(".nuxie/media/{hash}.glb"));
+
+    let glb_path = primer_folder::media_asset_path(&hash, "model/gltf-binary");
+    assert_eq!(primer_folder::media_asset_hash(&glb_path), Some(hash.as_str()));
 
     let mp4_path = primer_folder::media_asset_path(&hash, "video/mp4");
     assert_eq!(primer_folder::media_asset_hash(&mp4_path), Some(hash.as_str()));

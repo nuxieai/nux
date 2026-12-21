@@ -3966,3 +3966,247 @@ component Page
         emitted.scene.assets
     );
 }
+
+#[test]
+fn model3d_media_discovery_chaining_and_resolved_views() {
+    let scene_script = r#"
+type Stage = {
+  hero: Input<Model3d>,
+}
+
+function init(self: Stage, world: World3D): boolean
+  local _ = self.hero
+  return true
+end
+
+return function(): Scene3D<Stage>
+  return {
+    init = init,
+  }
+end
+"#;
+    let media_pr = r#"
+use picture, model3d, Model3D from "nuxie/media"
+
+shape TurnaroundRefs
+  front_image_url: string
+
+shape RigRefs
+  model_url: string
+
+shape RigSettings
+  enable_animation: boolean
+
+source server hero_rig(): Model3D
+  let front = picture(model="xai/grok-imagine-image-2.0", prompt="studio front view of a stylized brass compass")
+  let mesh = model3d(model="tripo3d/h3.1/multiview-to-3d", references=TurnaroundRefs(front_image_url=front.address))
+  let rigged = model3d(model="fal-ai/meshy/rigging", settings=RigSettings(enable_animation=true), references=RigRefs(model_url=mesh.address))
+  rigged
+"#;
+    let source = r#"
+use hero_rig from "media"
+use model3d, scene3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource hero = hero_rig()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Page(model=hero.address)
+
+component Page
+  props
+    model: string
+
+  view
+    column gap=12
+      model3d model id="hero-model" width=240 height=240
+      scene3d "scenes/stage.luau" id="hero-scene" width=240 height=240 hero=model
+"#;
+    let files = [("main.pr", source), ("media.pr", media_pr), ("scenes/stage.luau", scene_script)];
+    let discovered = check_in_with_media(&files, &[], &[], &[], "main")
+        .unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    assert_eq!(discovered.media_steps.len(), 3);
+
+    let front = &discovered.media_steps[0];
+    let mesh = &discovered.media_steps[1];
+    let rigged = &discovered.media_steps[2];
+    assert_eq!(front.kind, primer_compile::MediaKind::Picture);
+    assert_eq!(mesh.kind, primer_compile::MediaKind::Model3d);
+    assert_eq!(rigged.kind, primer_compile::MediaKind::Model3d);
+    assert_eq!(mesh.address, "media/hero/mesh.glb");
+    assert_eq!(rigged.address, "media/hero/rigged.glb");
+    assert_eq!(mesh.references.len(), 1);
+    assert_eq!(mesh.references[0].field, "front_image_url");
+    assert_eq!(mesh.references[0].from_step, front.key);
+    assert_eq!(rigged.references.len(), 1);
+    assert_eq!(rigged.references[0].field, "model_url");
+    assert_eq!(rigged.references[0].from_step, mesh.key);
+    assert_eq!(
+        rigged.recipe,
+        primer_compile::model3d_recipe(
+            &rigged.model,
+            &rigged.settings,
+            rigged.prompt.as_deref(),
+            &rigged.references,
+        )
+    );
+
+    // Stand-in compile emits the deterministic `media/*.glb` scene asset cleanly.
+    let standin_host = emit_for_host(&discovered, &files, &HEADER)
+        .unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    assert!(
+        standin_host.scene.assets.iter().any(|asset| matches!(
+            asset,
+            primer_plan::SceneAsset::Model3d { path } if path == "media/hero/rigged.glb"
+        )),
+        "expected stand-in model3d asset in scene.assets: {:?}",
+        standin_host.scene.assets
+    );
+
+    // Mismatched extension (.png for Model3d, .glb for Picture) must be ignored.
+    let front_chosen = format!("sha256:{}", "1".repeat(64));
+    let wrong_ext = [
+        ResolvedMedia {
+            recipe: &front.recipe,
+            chosen: &front_chosen,
+            path: ".nuxie/media/1111111111111111111111111111111111111111111111111111111111111111.glb",
+            width: 0,
+            height: 0,
+            bytes: 1024,
+            poster: None,
+        },
+        ResolvedMedia {
+            recipe: &rigged.recipe,
+            chosen: &front_chosen,
+            path: ".nuxie/media/1111111111111111111111111111111111111111111111111111111111111111.png",
+            width: 512,
+            height: 512,
+            bytes: 1024,
+            poster: None,
+        },
+    ];
+    let ignored = check_in_with_media(&files, &[], &[], &wrong_ext, "main")
+        .unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    assert_eq!(ignored.media_steps[0].chosen, None);
+    assert_eq!(ignored.media_steps[2].chosen, None);
+
+    // Resolving upstream picture changes downstream mesh & rigged recipe hashes,
+    // and resolving the final `.glb` emits `.nuxie/media/<hash>.glb` in scene.assets.
+    let front_ok = [ResolvedMedia {
+        recipe: &front.recipe,
+        chosen: &front_chosen,
+        path: ".nuxie/media/1111111111111111111111111111111111111111111111111111111111111111.png",
+        width: 1024,
+        height: 1024,
+        bytes: 4096,
+        poster: None,
+    }];
+    let after_front = check_in_with_media(&files, &[], &[], &front_ok, "main")
+        .unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    assert_ne!(after_front.media_steps[1].recipe, mesh.recipe);
+
+    let mesh_chosen = format!("sha256:{}", "2".repeat(64));
+    let mesh_ok = [
+        front_ok[0],
+        ResolvedMedia {
+            recipe: &after_front.media_steps[1].recipe,
+            chosen: &mesh_chosen,
+            path: ".nuxie/media/2222222222222222222222222222222222222222222222222222222222222222.glb",
+            width: 0,
+            height: 0,
+            bytes: 20_000,
+            poster: None,
+        },
+    ];
+    let after_mesh = check_in_with_media(&files, &[], &[], &mesh_ok, "main")
+        .unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    assert_ne!(after_mesh.media_steps[2].recipe, rigged.recipe);
+
+    let rigged_chosen = format!("sha256:{}", "3".repeat(64));
+    let rigged_path = ".nuxie/media/3333333333333333333333333333333333333333333333333333333333333333.glb";
+    let all_ok = [
+        mesh_ok[0],
+        mesh_ok[1],
+        ResolvedMedia {
+            recipe: &after_mesh.media_steps[2].recipe,
+            chosen: &rigged_chosen,
+            path: rigged_path,
+            width: 0,
+            height: 0,
+            bytes: 32_000,
+            poster: None,
+        },
+    ];
+    let final_checked = check_in_with_media(&files, &[], &[], &all_ok, "main")
+        .unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    assert_eq!(final_checked.media_steps[2].address, rigged_path);
+    assert_eq!(final_checked.media_steps[2].chosen.as_deref(), Some(rigged_chosen.as_str()));
+    let final_host = emit_for_host(&final_checked, &files, &HEADER)
+        .unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    assert!(
+        final_host.scene.assets.iter().any(|asset| matches!(
+            asset,
+            primer_plan::SceneAsset::Model3d { path } if path == rigged_path
+        )),
+        "expected resolved .glb in scene.assets: {:?}",
+        final_host.scene.assets
+    );
+
+    // Passing a `Model3D` record instead of `.address` must be refused with guidance.
+    let bad_media = r#"
+use model3d, Model3D from "nuxie/media"
+
+source server compass(): Model3D
+  let mesh = model3d(model="tripo3d/h3.1/text-to-3d", prompt="brass compass")
+  mesh
+"#;
+    let bad_source = r#"
+use compass from "media"
+use Model3D from "nuxie/media"
+use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource hero = compass()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      BadPage(hero=hero)
+
+component BadPage
+  props
+    hero: Model3D
+
+  view
+    model3d hero width=240 height=240
+"#;
+    let bad_files = [("main.pr", bad_source), ("media.pr", bad_media)];
+    let refused = check_in_with_media(&bad_files, &[], &[], &[], "main")
+        .expect_err("passing Model3D record directly to model3d tag must be refused");
+    assert!(
+        refused.refusals.iter().any(|r| r.message.contains("hero.address")),
+        "expected hero.address guidance, got: {refused:?}"
+    );
+}

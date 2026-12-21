@@ -2179,6 +2179,8 @@ pub(crate) struct Checker<'a> {
     folder_pictures: HashMap<&'a str, usize>,
     /// Index of folder video assets (`AssetKind::Video`) by path.
     folder_videos: HashMap<&'a str, usize>,
+    /// Index of folder 3D model assets (`AssetKind::Model3d`) by path.
+    folder_model3ds: HashMap<&'a str, usize>,
     /// Production-only folder picture asset indices flowing into `(component, prop)`
     /// keyed by checked field-projection path (used to retain production folder
     /// pictures when an `image <expr>` falls back to runtime `ImageAsset`, without
@@ -2622,6 +2624,7 @@ impl<'a> Checker<'a> {
             fn_proj_summaries: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             folder_pictures: HashMap::new(),
             folder_videos: HashMap::new(),
+            folder_model3ds: HashMap::new(),
             prop_folder_pictures: std::collections::BTreeMap::new(),
             runtime_folder_picture_indices: HashSet::new(),
             runtime_folder_pictures: Vec::new(),

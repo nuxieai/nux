@@ -106,6 +106,7 @@ pub fn media_asset_path(hash: &str, content_type: &str) -> String {
         "video/mp4" => "mp4",
         "video/quicktime" => "mov",
         "video/webm" => "webm",
+        "model/gltf-binary" => "glb",
         _ => "png",
     };
     format!("{MEDIA_ASSET_PREFIX}{hash}.{ext}")
