@@ -1,5 +1,5 @@
 {
-  "checksum": "fb47da1326ade6c51717c85afb4ba5bc76d88d022a76b52949d180387ddd5703",
+  "checksum": "c87086bd8a8300f74c5b53f3ea51930794ec54613f61c909af6233a3f66b0c42",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5448,31 +5448,14 @@
         ]
       },
       "common_attrs": {
-        "crate_features": {
-          "common": [
-            "builtin-shaders-spirv",
-            "default",
-            "raw-shader-fixtures",
-            "software-decoders"
-          ],
-          "selects": {
-            "aarch64-apple-ios": [
-              "builtin-shaders-wgsl"
-            ],
-            "aarch64-apple-ios-sim": [
-              "builtin-shaders-wgsl"
-            ],
-            "aarch64-linux-android": [
-              "builtin-shaders-wgsl"
-            ],
-            "x86_64-apple-ios": [
-              "builtin-shaders-wgsl"
-            ],
-            "x86_64-linux-android": [
-              "builtin-shaders-wgsl"
-            ]
-          }
-        },
+        "crate_features": [
+          "builtin-shaders-glsl",
+          "builtin-shaders-spirv",
+          "builtin-shaders-wgsl",
+          "default",
+          "raw-shader-fixtures",
+          "software-decoders"
+        ],
         "deps": [
           {
             "id": "miniz_oxide 0.8.9",
@@ -5690,6 +5673,7 @@
       "common_attrs": {
         "crate_features": [
           "builtin-shaders-all",
+          "builtin-shaders-glsl",
           "builtin-shaders-spirv",
           "builtin-shaders-wgsl",
           "default",
@@ -5789,10 +5773,6 @@
               "target": "bytemuck"
             },
             {
-              "id": "libc 0.2.186",
-              "target": "libc"
-            },
-            {
               "id": "miniz_oxide 0.8.9",
               "target": "miniz_oxide"
             },
@@ -5814,30 +5794,50 @@
               {
                 "id": "ash 0.38.0+1.3.281",
                 "target": "ash"
+              },
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
               }
             ],
             "aarch64-apple-ios": [
               {
                 "id": "ash 0.38.0+1.3.281",
                 "target": "ash"
+              },
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
               }
             ],
             "aarch64-apple-ios-sim": [
               {
                 "id": "ash 0.38.0+1.3.281",
                 "target": "ash"
+              },
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
               }
             ],
             "aarch64-linux-android": [
               {
                 "id": "ash 0.38.0+1.3.281",
                 "target": "ash"
+              },
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
               }
             ],
             "aarch64-unknown-linux-gnu": [
               {
                 "id": "ash 0.38.0+1.3.281",
                 "target": "ash"
+              },
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
               }
             ],
             "cfg(any(target_os = \"ios\", target_os = \"macos\", target_os = \"tvos\", target_os = \"visionos\"))": [
@@ -5892,30 +5892,50 @@
               {
                 "id": "ash 0.38.0+1.3.281",
                 "target": "ash"
+              },
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
               }
             ],
             "x86_64-apple-ios": [
               {
                 "id": "ash 0.38.0+1.3.281",
                 "target": "ash"
+              },
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
               }
             ],
             "x86_64-linux-android": [
               {
                 "id": "ash 0.38.0+1.3.281",
                 "target": "ash"
+              },
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
               }
             ],
             "x86_64-pc-windows-msvc": [
               {
                 "id": "ash 0.38.0+1.3.281",
                 "target": "ash"
+              },
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
               }
             ],
             "x86_64-unknown-linux-gnu": [
               {
                 "id": "ash 0.38.0+1.3.281",
                 "target": "ash"
+              },
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
               }
             ]
           }
@@ -6204,12 +6224,6 @@
           "luau",
           "luau-host",
           "software-decoders"
-        ],
-        "deps": [
-          {
-            "id": "serde_json 1.0.150",
-            "target": "serde_json"
-          }
         ],
         "deps_dev": [
           {

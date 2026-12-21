@@ -13,10 +13,11 @@ build = "build.rs"
 path = "lib.rs"
 
 [features]
-"default" = ["builtin-shaders-spirv", "raw-shader-fixtures", "software-decoders"]
+"default" = ["builtin-shaders-glsl", "builtin-shaders-spirv", "builtin-shaders-wgsl", "raw-shader-fixtures", "software-decoders"]
 "software-decoders" = ["nux-image-codec/software-decoders"]
 "builtin-shaders-all" = []
 "builtin-shaders-wgsl" = []
+"builtin-shaders-glsl" = []
 "builtin-shaders-spirv" = []
 "raw-shader-fixtures" = []
 

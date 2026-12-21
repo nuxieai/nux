@@ -21,8 +21,9 @@ path = "lib.rs"
 "text-dict-compressed" = []
 "builtin-shaders-all" = []
 "builtin-shaders-wgsl" = []
+"builtin-shaders-glsl" = []
 "builtin-shaders-spirv" = []
-"default" = ["builtin-shaders-all", "builtin-shaders-spirv", "builtin-shaders-wgsl", "tools"]
+"default" = ["builtin-shaders-all", "builtin-shaders-glsl", "builtin-shaders-spirv", "builtin-shaders-wgsl", "tools"]
 
 [dependencies]
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }

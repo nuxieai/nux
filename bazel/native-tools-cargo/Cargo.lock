@@ -1454,7 +1454,6 @@ dependencies = [
  "libc",
  "nux-binary",
  "nux-engine",
- "nux-image-codec",
  "nux-kernels",
  "nux-render-api",
  "nux-render-stream",
@@ -1523,7 +1522,6 @@ dependencies = [
  "nux-script-signature",
  "nux-sriv",
  "runtime-test-support",
- "serde_json",
  "sha2",
 ]
 

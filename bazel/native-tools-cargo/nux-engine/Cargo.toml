@@ -18,6 +18,7 @@ path = "lib.rs"
 "software-decoders" = ["nux-model3d/software-decoders"]
 "builtin-shaders-all" = ["nux-model3d/builtin-shaders-all", "nux-render-api/builtin-shaders-all"]
 "builtin-shaders-wgsl" = ["nux-model3d/builtin-shaders-wgsl", "nux-render-api/builtin-shaders-wgsl"]
+"builtin-shaders-glsl" = ["nux-model3d/builtin-shaders-glsl", "nux-render-api/builtin-shaders-glsl"]
 "builtin-shaders-spirv" = ["nux-model3d/builtin-shaders-spirv", "nux-render-api/builtin-shaders-spirv"]
 
 [dependencies]
