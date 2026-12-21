@@ -43,6 +43,12 @@ pub const MAX_IMAGE_DIMENSION: u32 = 8_192;
 /// Largest canonical RGBA allocation accepted for one imported image.
 pub const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Whether this build includes a built-in encoded-image decoder for
+/// `decode_image_rgba` and `decode_straight_rgba_with_limit` (Apple ImageIO on
+/// Apple targets, or the pure-Rust `software-decoders` feature elsewhere).
+pub const HAS_BUILT_IN_IMAGE_DECODER: bool =
+    cfg!(any(target_vendor = "apple", feature = "software-decoders"));
+
 /// Additional caller-owned limits applied after the baseline decoder accepts
 /// an image.
 ///
@@ -2694,6 +2700,7 @@ mod preflight_tests {
 
         #[cfg(target_vendor = "apple")]
         {
+            assert!(super::HAS_BUILT_IN_IMAGE_DECODER);
             let premul = decode_image_rgba(VALID_1X1_PNG).expect("Apple ImageIO premul PNG decode");
             assert_eq!((premul.width, premul.height), (1, 1));
             assert_eq!(premul.pixels, [120, 60, 30, 128]);
@@ -2709,6 +2716,7 @@ mod preflight_tests {
 
         #[cfg(not(target_vendor = "apple"))]
         {
+            assert!(!super::HAS_BUILT_IN_IMAGE_DECODER);
             assert_eq!(decode_image_rgba(VALID_1X1_PNG), None);
             assert_eq!(decode_image_rgba_unbounded(VALID_1X1_PNG), None);
             assert_eq!(decode_straight_rgba_with_limit(VALID_1X1_PNG, 4), None);

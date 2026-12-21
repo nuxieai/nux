@@ -72,6 +72,7 @@ mod deferred_measure_test;
 mod deferred_mesh_instanced_test;
 #[cfg(all(
     feature = "rive-decoders",
+    any(target_vendor = "apple", feature = "software-decoders"),
     any(
         feature = "native-vulkan-experimental",
         feature = "renderer-vulkan",

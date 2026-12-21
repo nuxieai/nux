@@ -16,6 +16,7 @@ software-decoders = [
     "nux-engine/software-decoders",
     "nux-image-codec/software-decoders",
     "nux-renderer?/software-decoders",
+    "nux-riv-convert/software-decoders",
     "nux-scripting?/software-decoders",
 ]
 js-host-seed = ["nux-runtime/js-host-seed", "nux-scripting?/js-host-seed"]
@@ -52,7 +53,7 @@ scripting = [
 
 [dependencies]
 nux-engine = { path = "../nux-engine", default-features = false }
-nux-riv-convert = { path = "../nux-riv-convert" }
+nux-riv-convert = { path = "../nux-riv-convert", default-features = false }
 nux-binary = { path = "../nux-binary" }
 nux-image-codec = { path = "../nux-image-codec", default-features = false }
 nux-render-api = { path = "../nux-render-api" }

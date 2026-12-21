@@ -12,6 +12,10 @@ build = false
 [lib]
 path = "lib.rs"
 
+[features]
+"default" = ["software-decoders"]
+"software-decoders" = ["nux-engine/software-decoders"]
+
 [dependencies]
 "nux-engine" = { "path" = "../nux-engine", "default-features" = false }
 "nux-kernels" = { "path" = "../nux-kernels" }

@@ -13,7 +13,8 @@ build = "build.rs"
 path = "lib.rs"
 
 [features]
-"default" = ["android-authored-wgsl", "android-vulkan", "apple-authored-msl", "apple-metal", "machine", "scripting", "scripting-luau"]
+"default" = ["android-authored-wgsl", "android-vulkan", "apple-authored-msl", "apple-metal", "machine", "scripting", "scripting-luau", "software-decoders"]
+"software-decoders" = ["nux/software-decoders"]
 "scripting-luau" = ["nux/scripting-luau"]
 "scripting" = ["scripting-luau", "nux/scripting"]
 "apple-metal" = ["nux/renderer-metal", "dep:dispatch2", "dep:nux-image-codec", "dep:nux-renderer", "nux-renderer/renderer-metal", "dep:objc2", "dep:objc2-metal", "dep:objc2-quartz-core"]
