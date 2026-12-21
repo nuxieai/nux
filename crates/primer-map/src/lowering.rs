@@ -10,8 +10,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use primer_plan::{
-    BytesError, ComponentId, ElementId, ObjectId, Place, Plan, PlanKind, PlanLimits, Provides,
-    RowId, StrId,
+    BytesError, ComponentId, ElementAt, ElementId, ObjectId, Place, Plan, PlanKind, PlanLimits,
+    Provides, RowId, StrId,
 };
 
 use crate::map::ElementKey;
@@ -130,8 +130,8 @@ impl LoweredInsertPlan {
     }
 
     /// Extracts the static [`ElementObjectRow`]s for `inserted_elements` inside
-    /// `target_component` of `plan`, validating that every element ID is unique
-    /// and belongs to `target_component`.
+    /// `target_component` of `plan`, validating that `inserted_elements` forms
+    /// a non-empty contiguous preorder subtree range within `target_component`.
     pub fn rows_from_plan(
         plan: &Plan,
         target_component: ComponentId,
@@ -145,32 +145,55 @@ impl LoweredInsertPlan {
                 tables.components.len()
             ));
         }
-        if inserted_elements.is_empty() {
+        let Some(&first_elem) = inserted_elements.first() else {
             return Err("insert plan must contain at least one inserted element".to_owned());
-        }
+        };
         let first = tables
             .elements
             .partition_point(|el| el.component < target_component);
         let end = tables
             .elements
             .partition_point(|el| el.component <= target_component);
-        let mut seen = BTreeSet::new();
+        let start_abs = first_elem.index();
+        let end_abs = start_abs
+            .checked_add(inserted_elements.len())
+            .ok_or_else(|| "insert plan element range overflows usize".to_owned())?;
+        if start_abs < first || end_abs > end {
+            return Err(format!(
+                "insert plan element range [{start_abs}..{end_abs}) does not belong to target component {:?}",
+                target_component
+            ));
+        }
         let mut rows = Vec::with_capacity(inserted_elements.len());
-        for &elem_id in inserted_elements {
-            if !seen.insert(elem_id) {
+        for (offset, &elem_id) in inserted_elements.iter().enumerate() {
+            let expected_abs = start_abs
+                .checked_add(offset)
+                .ok_or_else(|| format!("insert plan element {:?} index overflow", elem_id))?;
+            if elem_id.index() != expected_abs {
                 return Err(format!(
-                    "insert plan contains duplicate element {:?}",
+                    "insert plan elements must form a contiguous preorder range: expected ElementId({expected_abs}) at offset {offset}, found {:?}",
                     elem_id
                 ));
             }
-            let abs_idx = elem_id.index();
-            if abs_idx < first || abs_idx >= end {
-                return Err(format!(
-                    "insert plan element {:?} does not belong to target component {:?}",
-                    elem_id, target_component
-                ));
+            if offset > 0 {
+                let Some(el_row) = tables.elements.get(expected_abs) else {
+                    return Err(format!(
+                        "insert plan element {:?} missing from plan elements table",
+                        elem_id
+                    ));
+                };
+                match el_row.at {
+                    ElementAt::Under { element, .. }
+                        if element.index() >= start_abs && element.index() < expected_abs => {}
+                    _ => {
+                        return Err(format!(
+                            "insert plan element {:?} at offset {offset} is not a preorder descendant of root {:?}",
+                            elem_id, first_elem
+                        ));
+                    }
+                }
             }
-            let rel_idx_usize = abs_idx.checked_sub(first).ok_or_else(|| {
+            let rel_idx_usize = expected_abs.checked_sub(first).ok_or_else(|| {
                 format!("insert plan element {:?} relative index underflow", elem_id)
             })?;
             let rel_idx = u32::try_from(rel_idx_usize).map_err(|_| {
@@ -505,10 +528,21 @@ impl PrecomputedLowering {
 
     /// Merges another precomputed delta batch into `self`, with newer entries
     /// winning for the same key.
+    ///
+    /// Incoming static `inserts` invalidate stale `insert_plans` for the same
+    /// key (and incoming `insert_plans` invalidate stale `inserts`) before
+    /// extending, so a newer static-only delta never stays shadowed by an
+    /// obsolete dynamic plan.
     pub fn merge(&mut self, other: Self) {
         self.looks.extend(other.looks);
         self.removed_looks.extend(other.removed_looks);
         self.words.extend(other.words);
+        for key in other.inserts.keys() {
+            self.insert_plans.remove(key);
+        }
+        for key in other.insert_plans.keys() {
+            self.inserts.remove(key);
+        }
         self.inserts.extend(other.inserts);
         self.insert_plans.extend(other.insert_plans);
     }
@@ -545,7 +579,8 @@ impl PrecomputedLowering {
         self.words.insert((element, words.into()), rows);
     }
 
-    /// Records precomputed static rows for an inserted element subtree.
+    /// Records precomputed static rows for an inserted element subtree,
+    /// invalidating any stale [`LoweredInsertPlan`] for the same key.
     pub fn insert_element(
         &mut self,
         component: ComponentId,
@@ -553,11 +588,13 @@ impl PrecomputedLowering {
         source: impl Into<String>,
         rows: Vec<Vec<ElementObjectRow>>,
     ) {
-        self.inserts
-            .insert((component, parent_element, source.into()), rows);
+        let key = (component, parent_element, source.into());
+        self.insert_plans.remove(&key);
+        self.inserts.insert(key, rows);
     }
 
-    /// Records a precomputed [`LoweredInsertPlan`] for a dynamic element insert.
+    /// Records a precomputed [`LoweredInsertPlan`] for a dynamic element insert,
+    /// invalidating any stale static rows for the same key.
     pub fn insert_element_plan(
         &mut self,
         component: ComponentId,
@@ -565,8 +602,9 @@ impl PrecomputedLowering {
         source: impl Into<String>,
         plan: LoweredInsertPlan,
     ) {
-        self.insert_plans
-            .insert((component, parent_element, source.into()), plan);
+        let key = (component, parent_element, source.into());
+        self.inserts.remove(&key);
+        self.insert_plans.insert(key, plan);
     }
 
     /// Looks up a precomputed [`LoweredInsertPlan`] by `(component, parent_element, source)`.
@@ -675,23 +713,23 @@ impl ElementLowering for PrecomputedLowering {
 
 #[cfg(test)]
 mod tests {
-    use primer_plan::{Builder, ElementAt, MadeObject, Seat, limits::MAX_PROPS};
+    use primer_plan::{Builder, MadeObject, Seat, limits::MAX_PROPS};
 
     use super::*;
 
-    fn build_sample_plan(
-        with_feature_and_extern: bool,
-    ) -> Result<
-        (
-            Plan,
-            ComponentId,
-            ComponentId,
-            ElementId,
-            ElementId,
-            ElementId,
-        ),
-        String,
-    > {
+    #[derive(Debug)]
+    struct SamplePlan {
+        plan: Plan,
+        comp_a: ComponentId,
+        comp_b: ComponentId,
+        a_el: ElementId,
+        b_root: ElementId,
+        b_child: ElementId,
+        b_grandchild: ElementId,
+        b_sibling: ElementId,
+    }
+
+    fn build_sample_plan(with_feature_and_extern: bool) -> Result<SamplePlan, String> {
         let mut b = Builder::new("app", "insert-plan-test", 1);
         let text_ty = b.text();
         if with_feature_and_extern {
@@ -705,6 +743,8 @@ mod tests {
         let comp_b = b.component("CompB");
         let b_root_obj = b.object(comp_b, "b_root");
         let label_str = b.string("Inserted");
+        let leaf_str = b.string("Leaf");
+        let sibling_str = b.string("Sibling");
         let asset_str = b.string("assets/hero.png");
         let a_el = b.element(
             comp_a,
@@ -767,6 +807,35 @@ mod tests {
                 constants: &[(8, primer_plan::EngineValue::Text(label_str))],
             }],
         );
+        let b_grandchild = b.element(
+            comp_b,
+            ElementAt::Under {
+                element: b_child,
+                position: 0,
+            },
+            &[MadeObject {
+                kind: 31,
+                parent: None,
+                object: None,
+                constants: &[(9, primer_plan::EngineValue::Text(leaf_str))],
+            }],
+        );
+        let b_sibling = b.element(
+            comp_b,
+            ElementAt::Instance {
+                holder: ObjectId(0),
+                seat: Seat {
+                    after: None,
+                    order: 1,
+                },
+            },
+            &[MadeObject {
+                kind: 32,
+                parent: None,
+                object: None,
+                constants: &[(10, primer_plan::EngineValue::Text(sibling_str))],
+            }],
+        );
         let tables = b.finish();
         let provides = if with_feature_and_extern {
             Provides::new(["camera"]).performing([
@@ -777,7 +846,16 @@ mod tests {
             Provides::nothing()
         };
         let plan = Plan::load(tables, &provides).map_err(|err| format!("{err:?}"))?;
-        Ok((plan, comp_a, comp_b, a_el, b_root, b_child))
+        Ok(SamplePlan {
+            plan,
+            comp_a,
+            comp_b,
+            a_el,
+            b_root,
+            b_child,
+            b_grandchild,
+            b_sibling,
+        })
     }
 
     #[test]
@@ -800,13 +878,27 @@ mod tests {
             built_sample.is_ok(),
             "sample plan must load: {built_sample:?}"
         );
-        let Ok((plan, comp_a, comp_b, _a_el, b_root, b_child)) = built_sample else {
+        let Ok(SamplePlan {
+            plan,
+            comp_a,
+            comp_b,
+            b_root,
+            b_child,
+            b_grandchild,
+            ..
+        }) = built_sample
+        else {
             return;
         };
         let mut comp_map = BTreeMap::new();
         comp_map.insert(ComponentId(0), comp_a);
         comp_map.insert(ComponentId(1), comp_b);
-        let built = LoweredInsertPlan::from_plan(plan, comp_b, vec![b_root, b_child], comp_map);
+        let built = LoweredInsertPlan::from_plan(
+            plan,
+            comp_b,
+            vec![b_root, b_child, b_grandchild],
+            comp_map,
+        );
         assert!(built.is_ok(), "from_plan failed: {built:?}");
         let Ok(insert_plan) = built else {
             return;
@@ -840,7 +932,8 @@ mod tests {
             "text \"Hi\"",
             vec![vec![row.clone()]],
         );
-        // Stale static insert under same key as `plan_only`: `insert_plans` takes precedence.
+        // Static insert under same key as `plan_only`: merging `plan_only` afterwards
+        // replaces the stale static rows with the newer dynamic plan.
         delta.insert_element(
             comp_b,
             Some(0),
@@ -850,6 +943,11 @@ mod tests {
         lowering.merge(delta);
         lowering.merge(plan_only);
         assert!(!lowering.is_empty());
+        assert!(!lowering.inserts.contains_key(&(
+            comp_b,
+            Some(0),
+            "box\n  text \"Inserted\"".to_owned()
+        )));
 
         let trait_obj: Arc<dyn ElementLowering> = Arc::new(lowering.clone());
         assert_eq!(
@@ -866,7 +964,7 @@ mod tests {
         );
         assert_eq!(
             trait_obj.new_element(ComponentId(0), Some(0), "text \"Hi\""),
-            Ok(vec![vec![row]])
+            Ok(vec![vec![row.clone()]])
         );
         assert_eq!(
             trait_obj.new_element_plan(comp_b, Some(0), "box\n  text \"Inserted\""),
@@ -877,10 +975,77 @@ mod tests {
             Ok(insert_plan.rows.clone())
         );
 
-        let boxed: Box<dyn ElementLowering> = Box::new(lowering);
+        let boxed: Box<dyn ElementLowering> = Box::new(lowering.clone());
         assert_eq!(
             boxed.new_element_plan(comp_b, Some(0), "box\n  text \"Inserted\""),
-            Ok(insert_plan)
+            Ok(insert_plan.clone())
+        );
+
+        // Reverse merge order: a newer static-only delta for the same key must
+        // invalidate the obsolete dynamic plan so newer rows win.
+        let newer_row = ElementObjectRow {
+            kind: 99,
+            parent: None,
+            constants: vec![ConstantRow {
+                property: 1,
+                value: EngineValue::Unsigned(7),
+            }],
+            object: None,
+        };
+        let mut static_override = PrecomputedLowering::new();
+        static_override.insert_element(
+            comp_b,
+            Some(0),
+            "box\n  text \"Inserted\"",
+            vec![vec![newer_row.clone()]],
+        );
+        lowering.merge(static_override);
+        assert_eq!(
+            lowering.new_element(comp_b, Some(0), "box\n  text \"Inserted\""),
+            Ok(vec![vec![newer_row.clone()]])
+        );
+        assert!(
+            lowering
+                .new_element_plan(comp_b, Some(0), "box\n  text \"Inserted\"")
+                .is_err()
+        );
+
+        // Direct mutators keep `inserts` and `insert_plans` mutually consistent.
+        lowering.insert_element_plan(
+            comp_b,
+            Some(0),
+            "box\n  text \"Inserted\"",
+            insert_plan.clone(),
+        );
+        assert_eq!(
+            lowering.new_element_plan(comp_b, Some(0), "box\n  text \"Inserted\""),
+            Ok(insert_plan.clone())
+        );
+        lowering.insert_element(comp_b, Some(0), "box\n  text \"Inserted\"", vec![vec![row]]);
+        assert!(
+            lowering
+                .new_element_plan(comp_b, Some(0), "box\n  text \"Inserted\"")
+                .is_err()
+        );
+
+        // Same-batch merge carrying both `inserts` and `insert_plans` preserves the incoming plan.
+        let mut both_batch = PrecomputedLowering::new();
+        both_batch.inserts.insert(
+            (comp_b, Some(0), "box\n  text \"Inserted\"".to_owned()),
+            insert_plan.rows.clone(),
+        );
+        both_batch.insert_plans.insert(
+            (comp_b, Some(0), "box\n  text \"Inserted\"".to_owned()),
+            insert_plan.clone(),
+        );
+        lowering.merge(both_batch);
+        assert_eq!(
+            lowering.new_element_plan(comp_b, Some(0), "box\n  text \"Inserted\""),
+            Ok(insert_plan.clone())
+        );
+        assert_eq!(
+            lowering.new_element(comp_b, Some(0), "box\n  text \"Inserted\""),
+            Ok(insert_plan.rows)
         );
 
         assert!(trait_obj.with_look(key, "opacity", "1").is_err());
@@ -908,7 +1073,17 @@ mod tests {
             built_sample.is_ok(),
             "sample plan must load: {built_sample:?}"
         );
-        let Ok((plan, comp_a, comp_b, a_el, b_root, b_child)) = built_sample else {
+        let Ok(SamplePlan {
+            plan,
+            comp_a,
+            comp_b,
+            a_el,
+            b_root,
+            b_child,
+            b_grandchild,
+            b_sibling,
+        }) = built_sample
+        else {
             return;
         };
         let mut comp_map = BTreeMap::new();
@@ -918,7 +1093,7 @@ mod tests {
         let built = LoweredInsertPlan::from_plan(
             plan.clone(),
             comp_b,
-            vec![b_root, b_child],
+            vec![b_root, b_child, b_grandchild],
             comp_map.clone(),
         );
         assert!(built.is_ok(), "from_plan failed: {built:?}");
@@ -927,7 +1102,7 @@ mod tests {
         };
         assert!(!original.is_app_profile());
         assert_eq!(original.validate(), Ok(()));
-        assert_eq!(original.rows.len(), 2);
+        assert_eq!(original.rows.len(), 3);
 
         let encoded = original.encode_plan_bytes();
         assert!(encoded.is_ok(), "encode_plan_bytes failed: {encoded:?}");
@@ -938,7 +1113,7 @@ mod tests {
         let decoded = LoweredInsertPlan::from_plan_bytes(
             &plan_bytes,
             comp_b,
-            vec![b_root, b_child],
+            vec![b_root, b_child, b_grandchild],
             comp_map.clone(),
             PlanLimits::experience(),
         );
@@ -948,7 +1123,7 @@ mod tests {
             original.rows.clone(),
             &plan_bytes,
             comp_b,
-            vec![b_root, b_child],
+            vec![b_root, b_child, b_grandchild],
             comp_map.clone(),
             PlanLimits::experience(),
         );
@@ -962,14 +1137,15 @@ mod tests {
                 tampered_rows,
                 &plan_bytes,
                 comp_b,
-                vec![b_root, b_child],
+                vec![b_root, b_child, b_grandchild],
                 comp_map.clone(),
                 PlanLimits::experience(),
             )
             .is_err()
         );
 
-        // Invalid target component, empty elements, duplicate elements, wrong component element,
+        // Invalid target component, empty elements, duplicate elements, reversed order,
+        // non-contiguous gap, unrelated sibling included in range, wrong component element,
         // out-of-range component_map target, and corrupt bytes are all rejected.
         assert!(
             LoweredInsertPlan::from_plan(
@@ -989,6 +1165,33 @@ mod tests {
                 plan.clone(),
                 comp_b,
                 vec![b_root, b_root],
+                comp_map.clone(),
+            )
+            .is_err()
+        );
+        assert!(
+            LoweredInsertPlan::from_plan(
+                plan.clone(),
+                comp_b,
+                vec![b_child, b_root],
+                comp_map.clone(),
+            )
+            .is_err()
+        );
+        assert!(
+            LoweredInsertPlan::from_plan(
+                plan.clone(),
+                comp_b,
+                vec![b_root, b_grandchild],
+                comp_map.clone(),
+            )
+            .is_err()
+        );
+        assert!(
+            LoweredInsertPlan::from_plan(
+                plan.clone(),
+                comp_b,
+                vec![b_root, b_child, b_grandchild, b_sibling],
                 comp_map.clone(),
             )
             .is_err()
