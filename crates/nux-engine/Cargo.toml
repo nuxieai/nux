@@ -15,8 +15,12 @@ scripting-luau = ["dep:nux-luau-vm"]
 software-decoders = ["nux-model3d/software-decoders"]
 # Retain all 4 built-in shader backends regardless of target OS.
 builtin-shaders-all = ["nux-model3d/builtin-shaders-all", "nux-render-api/builtin-shaders-all"]
-# Retain WGSL variants in built-in shaders on native mobile WebGPU builds.
+# Retain WGSL variants in built-in shaders (WGSL-only on wasm32 when GLSL is
+# not also selected; full 4-backend bundle on native mobile WebGPU builds).
 builtin-shaders-wgsl = ["nux-model3d/builtin-shaders-wgsl", "nux-render-api/builtin-shaders-wgsl"]
+# Retain WebGL2 GLSL variants in built-in shaders (GLSL-only on wasm32 when
+# WGSL is not also selected; no-op on native targets).
+builtin-shaders-glsl = ["nux-model3d/builtin-shaders-glsl", "nux-render-api/builtin-shaders-glsl"]
 # Retain SPIR-V variants in built-in shaders on iOS Vulkan builds.
 builtin-shaders-spirv = ["nux-model3d/builtin-shaders-spirv", "nux-render-api/builtin-shaders-spirv"]
 

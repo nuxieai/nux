@@ -45,7 +45,6 @@ luau-host = [
 ]
 
 [dependencies]
-serde_json = "1"
 nux-ore-metal = { path = "../nux-ore-metal", default-features = false, optional = true }
 nux-render-api = { path = "../nux-render-api", optional = true }
 nux-runtime = { path = "../nux-runtime", default-features = false }

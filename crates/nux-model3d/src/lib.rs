@@ -89,7 +89,34 @@ pub const EMBEDDED_SHADER_PROFILE: &str = "all";
 #[cfg(all(
     any(test, feature = "raw-shader-fixtures"),
     not(feature = "builtin-shaders-all"),
-    target_arch = "wasm32"
+    target_arch = "wasm32",
+    feature = "builtin-shaders-wgsl",
+    not(feature = "builtin-shaders-glsl")
+))]
+#[doc(hidden)]
+pub const EMBEDDED_SHADER_PROFILE: &str = "web_wgsl";
+
+#[cfg(all(
+    any(test, feature = "raw-shader-fixtures"),
+    not(feature = "builtin-shaders-all"),
+    target_arch = "wasm32",
+    feature = "builtin-shaders-glsl",
+    not(feature = "builtin-shaders-wgsl")
+))]
+#[doc(hidden)]
+pub const EMBEDDED_SHADER_PROFILE: &str = "web_glsl";
+
+#[cfg(all(
+    any(test, feature = "raw-shader-fixtures"),
+    not(feature = "builtin-shaders-all"),
+    target_arch = "wasm32",
+    any(
+        all(feature = "builtin-shaders-wgsl", feature = "builtin-shaders-glsl"),
+        all(
+            not(feature = "builtin-shaders-wgsl"),
+            not(feature = "builtin-shaders-glsl")
+        )
+    )
 ))]
 #[doc(hidden)]
 pub const EMBEDDED_SHADER_PROFILE: &str = "web";
@@ -215,6 +242,8 @@ mod tests {
             } else {
                 let profile = match EMBEDDED_SHADER_PROFILE {
                     "web" => rstb_slice::TargetProfile::Web,
+                    "web_wgsl" => rstb_slice::TargetProfile::WebWgsl,
+                    "web_glsl" => rstb_slice::TargetProfile::WebGlsl,
                     "apple_metal" => rstb_slice::TargetProfile::AppleMetal,
                     "android_vulkan" => rstb_slice::TargetProfile::AndroidVulkan,
                     other => panic!("unexpected EMBEDDED_SHADER_PROFILE {other}"),
@@ -235,6 +264,8 @@ mod tests {
                     rstb_slice::TargetProfile::Web,
                     &[0u8, 16, 1, 11, 14, 15][..],
                 ),
+                (rstb_slice::TargetProfile::WebWgsl, &[0u8, 16][..]),
+                (rstb_slice::TargetProfile::WebGlsl, &[1u8, 11, 14, 15][..]),
                 (rstb_slice::TargetProfile::AppleMetal, &[2u8, 10][..]),
                 (rstb_slice::TargetProfile::AndroidVulkan, &[5u8, 13][..]),
             ] {
