@@ -5,11 +5,14 @@
 //! inspect baseline rows ([`ElementObjectRow::from_plan`]) and install
 //! worker-computed deltas via [`PrecomputedLowering`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use primer_plan::{ComponentId, ElementId, ObjectId, Plan};
+use primer_plan::{
+    BytesError, ComponentId, ElementId, ObjectId, Place, Plan, PlanKind, PlanLimits, Provides,
+    RowId, StrId,
+};
 
 use crate::map::ElementKey;
 
@@ -45,6 +48,7 @@ pub struct ConstantRow {
 /// A newly lowered element subtree together with the in-memory compiled
 /// [`Plan`] needed to evaluate runtime bindings (`rem`, `light-dark`, props,
 /// state, `:disabled`, expressions) against each live board's current state.
+#[derive(Debug, Clone, PartialEq)]
 pub struct LoweredInsertPlan {
     /// Static object rows for each inserted element in view preorder.
     pub rows: Vec<Vec<ElementObjectRow>>,
@@ -58,6 +62,208 @@ pub struct LoweredInsertPlan {
     /// Mapping from original [`ElementLowering`] [`ComponentId`] to its
     /// [`ComponentId`] inside [`Self::plan`], matched by `(file, name)`.
     pub component_map: BTreeMap<ComponentId, ComponentId>,
+}
+
+fn validate_component_map(
+    plan: &Plan,
+    component_map: &BTreeMap<ComponentId, ComponentId>,
+) -> Result<(), String> {
+    let component_count = plan.tables().components.len();
+    for (&orig, &mapped) in component_map {
+        if mapped.index() >= component_count {
+            return Err(format!(
+                "insert plan component_map entry {:?} -> {:?} is out of range (components: {})",
+                orig, mapped, component_count
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl LoweredInsertPlan {
+    /// Whether [`Self::plan`] was validated under raised `profile = "app"`
+    /// structural limits ([`PlanLimits::app`]).
+    pub fn is_app_profile(&self) -> bool {
+        self.plan.limits() == PlanLimits::app()
+    }
+
+    /// Encodes [`Self::plan`] into canonical PRMP bytes for transport across
+    /// process or Web Worker boundaries.
+    pub fn encode_plan_bytes(&self) -> Result<Vec<u8>, BytesError> {
+        primer_plan::encode_plan(self.plan.tables())
+    }
+
+    /// Decodes canonical PRMP bytes and validates them into a [`Plan`] under
+    /// `limits`, granting the plan's declared features and required externs so
+    /// runtimes without `primer-compile` can evaluate spliced insert plans.
+    pub fn load_plan_bytes(plan_bytes: &[u8], limits: PlanLimits) -> Result<Plan, String> {
+        let tables = primer_plan::decode_plan(plan_bytes)
+            .map_err(|err| format!("failed to decode insert plan bytes: {err:?}"))?;
+        let mut seen_features: BTreeSet<StrId> = BTreeSet::new();
+        let mut features: Vec<String> = Vec::new();
+        for row in &tables.features {
+            if seen_features.insert(row.name)
+                && let Some(name) = tables.string(row.name)
+            {
+                features.push(name.to_owned());
+            }
+        }
+        let mut seen_externs: BTreeSet<(StrId, bool)> = BTreeSet::new();
+        let mut externs: Vec<(String, Place)> = Vec::new();
+        for row in &tables.externs {
+            if row.answer.is_none() && !row.source {
+                continue;
+            }
+            let is_server = matches!(row.place, Place::Server);
+            if seen_externs.insert((row.name, is_server))
+                && let Some(name) = tables.string(row.name)
+            {
+                externs.push((name.to_owned(), row.place));
+            }
+        }
+        let mut provides = Provides::new(features).performing(externs);
+        if tables.header.kind == PlanKind::Server {
+            provides = provides.on_server();
+        }
+        Plan::load_with_limits(tables, &provides, limits)
+            .map_err(|err| format!("failed to load insert plan: {err:?}"))
+    }
+
+    /// Extracts the static [`ElementObjectRow`]s for `inserted_elements` inside
+    /// `target_component` of `plan`, validating that every element ID is unique
+    /// and belongs to `target_component`.
+    pub fn rows_from_plan(
+        plan: &Plan,
+        target_component: ComponentId,
+        inserted_elements: &[ElementId],
+    ) -> Result<Vec<Vec<ElementObjectRow>>, String> {
+        let tables = plan.tables();
+        if target_component.index() >= tables.components.len() {
+            return Err(format!(
+                "insert plan target component {:?} is out of range (components: {})",
+                target_component,
+                tables.components.len()
+            ));
+        }
+        if inserted_elements.is_empty() {
+            return Err("insert plan must contain at least one inserted element".to_owned());
+        }
+        let first = tables
+            .elements
+            .partition_point(|el| el.component < target_component);
+        let end = tables
+            .elements
+            .partition_point(|el| el.component <= target_component);
+        let mut seen = BTreeSet::new();
+        let mut rows = Vec::with_capacity(inserted_elements.len());
+        for &elem_id in inserted_elements {
+            if !seen.insert(elem_id) {
+                return Err(format!(
+                    "insert plan contains duplicate element {:?}",
+                    elem_id
+                ));
+            }
+            let abs_idx = elem_id.index();
+            if abs_idx < first || abs_idx >= end {
+                return Err(format!(
+                    "insert plan element {:?} does not belong to target component {:?}",
+                    elem_id, target_component
+                ));
+            }
+            let rel_idx_usize = abs_idx.checked_sub(first).ok_or_else(|| {
+                format!("insert plan element {:?} relative index underflow", elem_id)
+            })?;
+            let rel_idx = u32::try_from(rel_idx_usize).map_err(|_| {
+                format!("insert plan element {:?} relative index overflow", elem_id)
+            })?;
+            let elem_key = ElementKey {
+                component: target_component,
+                element: rel_idx,
+            };
+            let obj_rows = ElementObjectRow::from_plan(plan, elem_key).ok_or_else(|| {
+                format!(
+                    "insert plan element {:?} missing object rows in target component {:?}",
+                    elem_id, target_component
+                )
+            })?;
+            rows.push(obj_rows);
+        }
+        Ok(rows)
+    }
+
+    /// Constructs a validated [`LoweredInsertPlan`] from a loaded [`Plan`],
+    /// deriving [`Self::rows`] directly from `plan` in `inserted_elements`
+    /// order.
+    pub fn from_plan(
+        plan: Plan,
+        target_component: ComponentId,
+        inserted_elements: Vec<ElementId>,
+        component_map: BTreeMap<ComponentId, ComponentId>,
+    ) -> Result<Self, String> {
+        validate_component_map(&plan, &component_map)?;
+        let rows = Self::rows_from_plan(&plan, target_component, &inserted_elements)?;
+        Ok(Self {
+            rows,
+            plan,
+            target_component,
+            inserted_elements,
+            component_map,
+        })
+    }
+
+    /// Decodes canonical PRMP `plan_bytes` under `limits` and constructs a
+    /// validated [`LoweredInsertPlan`] with [`Self::rows`] derived from the
+    /// loaded plan.
+    pub fn from_plan_bytes(
+        plan_bytes: &[u8],
+        target_component: ComponentId,
+        inserted_elements: Vec<ElementId>,
+        component_map: BTreeMap<ComponentId, ComponentId>,
+        limits: PlanLimits,
+    ) -> Result<Self, String> {
+        let plan = Self::load_plan_bytes(plan_bytes, limits)?;
+        Self::from_plan(plan, target_component, inserted_elements, component_map)
+    }
+
+    /// Decodes canonical PRMP `plan_bytes` under `limits`, constructs a
+    /// [`LoweredInsertPlan`] using caller-supplied `rows`, and verifies that
+    /// `rows` match the plan's actual element rows 1-to-1.
+    pub fn from_plan_bytes_with_rows(
+        rows: Vec<Vec<ElementObjectRow>>,
+        plan_bytes: &[u8],
+        target_component: ComponentId,
+        inserted_elements: Vec<ElementId>,
+        component_map: BTreeMap<ComponentId, ComponentId>,
+        limits: PlanLimits,
+    ) -> Result<Self, String> {
+        let plan = Self::load_plan_bytes(plan_bytes, limits)?;
+        let insert_plan = Self {
+            rows,
+            plan,
+            target_component,
+            inserted_elements,
+            component_map,
+        };
+        insert_plan.validate()?;
+        Ok(insert_plan)
+    }
+
+    /// Verifies internal consistency of [`Self::target_component`],
+    /// [`Self::component_map`], [`Self::inserted_elements`], and [`Self::rows`]
+    /// against [`Self::plan`].
+    pub fn validate(&self) -> Result<(), String> {
+        validate_component_map(&self.plan, &self.component_map)?;
+        let expected_rows =
+            Self::rows_from_plan(&self.plan, self.target_component, &self.inserted_elements)?;
+        if self.rows != expected_rows {
+            return Err(format!(
+                "insert plan rows (len {}) do not match compiled plan elements (len {})",
+                self.rows.len(),
+                expected_rows.len()
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// One lowered engine object of an element, in tree order (parents first),
@@ -263,23 +469,38 @@ impl<T: ElementLowering + ?Sized> ElementLowering for Box<T> {
 /// Updated element rows returned by a single-element lowering operation.
 pub type LoweredElementRows = Vec<(ElementKey, Vec<ElementObjectRow>)>;
 
+/// Lookup key for precomputed element insertions: `(component, parent_element, source)`.
+pub type InsertKey = (ComponentId, Option<u32>, String);
+
 /// Precomputed single-element lowering table supplied via JSON (e.g. from the
 /// lazy `primer-compiler-wasm` Web Worker) so `NuxScene` can apply live edits
 /// without linking `primer-compile` in-process.
+///
+/// Entries in [`Self::insert_plans`] satisfy both
+/// [`ElementLowering::new_element_plan`] and [`ElementLowering::new_element`]
+/// (taking precedence over [`Self::inserts`] so static rows and insert plans
+/// stay consistent for the same [`InsertKey`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PrecomputedLowering {
     pub looks: BTreeMap<(ElementKey, String, String), LoweredElementRows>,
     pub removed_looks: BTreeMap<(ElementKey, String), LoweredElementRows>,
     pub words: BTreeMap<(ElementKey, String), LoweredElementRows>,
-    pub inserts: BTreeMap<(ComponentId, Option<u32>, String), Vec<Vec<ElementObjectRow>>>,
+    pub inserts: BTreeMap<InsertKey, Vec<Vec<ElementObjectRow>>>,
+    pub insert_plans: BTreeMap<InsertKey, LoweredInsertPlan>,
 }
 
 impl PrecomputedLowering {
+    /// Creates an empty precomputed lowering table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.looks.is_empty()
             && self.removed_looks.is_empty()
             && self.words.is_empty()
             && self.inserts.is_empty()
+            && self.insert_plans.is_empty()
     }
 
     /// Merges another precomputed delta batch into `self`, with newer entries
@@ -289,6 +510,79 @@ impl PrecomputedLowering {
         self.removed_looks.extend(other.removed_looks);
         self.words.extend(other.words);
         self.inserts.extend(other.inserts);
+        self.insert_plans.extend(other.insert_plans);
+    }
+
+    /// Records a precomputed look-property edit delta.
+    pub fn insert_look(
+        &mut self,
+        element: ElementKey,
+        property: impl Into<String>,
+        value: impl Into<String>,
+        rows: LoweredElementRows,
+    ) {
+        self.looks
+            .insert((element, property.into(), value.into()), rows);
+    }
+
+    /// Records a precomputed look-property removal delta.
+    pub fn insert_removed_look(
+        &mut self,
+        element: ElementKey,
+        property: impl Into<String>,
+        rows: LoweredElementRows,
+    ) {
+        self.removed_looks.insert((element, property.into()), rows);
+    }
+
+    /// Records a precomputed text-content edit delta.
+    pub fn insert_words(
+        &mut self,
+        element: ElementKey,
+        words: impl Into<String>,
+        rows: LoweredElementRows,
+    ) {
+        self.words.insert((element, words.into()), rows);
+    }
+
+    /// Records precomputed static rows for an inserted element subtree.
+    pub fn insert_element(
+        &mut self,
+        component: ComponentId,
+        parent_element: Option<u32>,
+        source: impl Into<String>,
+        rows: Vec<Vec<ElementObjectRow>>,
+    ) {
+        self.inserts
+            .insert((component, parent_element, source.into()), rows);
+    }
+
+    /// Records a precomputed [`LoweredInsertPlan`] for a dynamic element insert.
+    pub fn insert_element_plan(
+        &mut self,
+        component: ComponentId,
+        parent_element: Option<u32>,
+        source: impl Into<String>,
+        plan: LoweredInsertPlan,
+    ) {
+        self.insert_plans
+            .insert((component, parent_element, source.into()), plan);
+    }
+
+    /// Looks up a precomputed [`LoweredInsertPlan`] by `(component, parent_element, source)`.
+    pub fn insert_plan(
+        &self,
+        component: ComponentId,
+        parent_element: Option<u32>,
+        source: &str,
+    ) -> Option<&LoweredInsertPlan> {
+        self.insert_plans
+            .get(&(component, parent_element, source.to_owned()))
+    }
+
+    /// Returns all precomputed dynamic insert plans keyed by [`InsertKey`].
+    pub fn insert_plans(&self) -> &BTreeMap<InsertKey, LoweredInsertPlan> {
+        &self.insert_plans
     }
 }
 
@@ -348,60 +642,433 @@ impl ElementLowering for PrecomputedLowering {
         parent_element: Option<u32>,
         source: &str,
     ) -> Result<Vec<Vec<ElementObjectRow>>, String> {
-        self.inserts
-            .get(&(component, parent_element, source.to_owned()))
-            .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "precomputed lowering has no insert entry for {:?} under {parent_element:?}",
-                    component
-                )
-            })
+        let key = (component, parent_element, source.to_owned());
+        if let Some(plan) = self.insert_plans.get(&key) {
+            return Ok(plan.rows.clone());
+        }
+        if let Some(rows) = self.inserts.get(&key) {
+            return Ok(rows.clone());
+        }
+        Err(format!(
+            "precomputed lowering has no insert entry for {:?} under {parent_element:?}",
+            component
+        ))
     }
 
     fn new_element_plan(
         &self,
         component: ComponentId,
         parent_element: Option<u32>,
-        _source: &str,
+        source: &str,
     ) -> Result<LoweredInsertPlan, String> {
-        Err(format!(
-            "precomputed lowering does not synthesize dynamic insert plans for {:?} under {parent_element:?}",
-            component
-        ))
+        self.insert_plans
+            .get(&(component, parent_element, source.to_owned()))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "precomputed lowering has no insert plan entry for {:?} under {parent_element:?}",
+                    component
+                )
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use primer_plan::{Builder, ElementAt, MadeObject, Seat, limits::MAX_PROPS};
+
     use super::*;
+
+    fn build_sample_plan(
+        with_feature_and_extern: bool,
+    ) -> Result<
+        (
+            Plan,
+            ComponentId,
+            ComponentId,
+            ElementId,
+            ElementId,
+            ElementId,
+        ),
+        String,
+    > {
+        let mut b = Builder::new("app", "insert-plan-test", 1);
+        let text_ty = b.text();
+        if with_feature_and_extern {
+            let answer_shape = b.shape(&[("status", text_ty)]);
+            b.feature("camera");
+            b.declare_told("log_event", &[], Place::Client);
+            b.declare_answered("check_access", &[], Place::Client, answer_shape);
+            b.declare_source("user_tier", &[], Place::Server, answer_shape);
+        }
+        let comp_a = b.component("CompA");
+        let comp_b = b.component("CompB");
+        let b_root_obj = b.object(comp_b, "b_root");
+        let label_str = b.string("Inserted");
+        let asset_str = b.string("assets/hero.png");
+        let a_el = b.element(
+            comp_a,
+            ElementAt::Instance {
+                holder: ObjectId(0),
+                seat: Seat {
+                    after: None,
+                    order: 0,
+                },
+            },
+            &[MadeObject {
+                kind: 10,
+                parent: None,
+                object: None,
+                constants: &[(1, primer_plan::EngineValue::Unsigned(1))],
+            }],
+        );
+        let b_root = b.element(
+            comp_b,
+            ElementAt::Instance {
+                holder: ObjectId(0),
+                seat: Seat {
+                    after: None,
+                    order: 0,
+                },
+            },
+            &[
+                MadeObject {
+                    kind: 20,
+                    parent: None,
+                    object: Some(b_root_obj),
+                    constants: &[
+                        (2, primer_plan::EngineValue::Number(16.5)),
+                        (3, primer_plan::EngineValue::Bool(true)),
+                        (4, primer_plan::EngineValue::Color(0xFF11_2233)),
+                    ],
+                },
+                MadeObject {
+                    kind: 21,
+                    parent: Some(0),
+                    object: None,
+                    constants: &[
+                        (5, primer_plan::EngineValue::Bytes(vec![1, 2, 3])),
+                        (6, primer_plan::EngineValue::Object(0)),
+                        (7, primer_plan::EngineValue::Asset(asset_str)),
+                    ],
+                },
+            ],
+        );
+        let b_child = b.element(
+            comp_b,
+            ElementAt::Under {
+                element: b_root,
+                position: 1,
+            },
+            &[MadeObject {
+                kind: 30,
+                parent: None,
+                object: None,
+                constants: &[(8, primer_plan::EngineValue::Text(label_str))],
+            }],
+        );
+        let tables = b.finish();
+        let provides = if with_feature_and_extern {
+            Provides::new(["camera"]).performing([
+                ("check_access", Place::Client),
+                ("user_tier", Place::Server),
+            ])
+        } else {
+            Provides::nothing()
+        };
+        let plan = Plan::load(tables, &provides).map_err(|err| format!("{err:?}"))?;
+        Ok((plan, comp_a, comp_b, a_el, b_root, b_child))
+    }
 
     #[test]
     fn precomputed_lowering_dispatches_and_merges_entries() {
-        let key = ElementKey { component: ComponentId(0), element: 1 };
+        let key = ElementKey {
+            component: ComponentId(0),
+            element: 1,
+        };
         let row = ElementObjectRow {
             kind: 42,
             parent: None,
-            constants: vec![ConstantRow { property: 7, value: EngineValue::Number(0.5) }],
+            constants: vec![ConstantRow {
+                property: 7,
+                value: EngineValue::Number(0.5),
+            }],
             object: None,
         };
-        let mut lowering = PrecomputedLowering::default();
+        let built_sample = build_sample_plan(false);
+        assert!(
+            built_sample.is_ok(),
+            "sample plan must load: {built_sample:?}"
+        );
+        let Ok((plan, comp_a, comp_b, _a_el, b_root, b_child)) = built_sample else {
+            return;
+        };
+        let mut comp_map = BTreeMap::new();
+        comp_map.insert(ComponentId(0), comp_a);
+        comp_map.insert(ComponentId(1), comp_b);
+        let built = LoweredInsertPlan::from_plan(plan, comp_b, vec![b_root, b_child], comp_map);
+        assert!(built.is_ok(), "from_plan failed: {built:?}");
+        let Ok(insert_plan) = built else {
+            return;
+        };
+
+        let mut lowering = PrecomputedLowering::new();
         assert!(lowering.is_empty());
 
-        let mut delta = PrecomputedLowering::default();
-        delta.looks.insert((key, "opacity".to_owned(), "0.5".to_owned()), vec![(key, vec![row.clone()])]);
-        delta.removed_looks.insert((key, "opacity".to_owned()), vec![(key, Vec::new())]);
-        delta.words.insert((key, "Hi".to_owned()), vec![(key, vec![row.clone()])]);
-        delta.inserts.insert((ComponentId(0), Some(0), "text \"Hi\"".to_owned()), vec![vec![row.clone()]]);
+        // A table with only `insert_plans` must not report `is_empty()`.
+        let mut plan_only = PrecomputedLowering::new();
+        plan_only.insert_element_plan(
+            comp_b,
+            Some(0),
+            "box\n  text \"Inserted\"",
+            insert_plan.clone(),
+        );
+        assert!(!plan_only.is_empty());
+        assert_eq!(
+            plan_only.insert_plan(comp_b, Some(0), "box\n  text \"Inserted\""),
+            Some(&insert_plan)
+        );
+        assert_eq!(plan_only.insert_plans().len(), 1);
+
+        let mut delta = PrecomputedLowering::new();
+        delta.insert_look(key, "opacity", "0.5", vec![(key, vec![row.clone()])]);
+        delta.insert_removed_look(key, "opacity", vec![(key, Vec::new())]);
+        delta.insert_words(key, "Hi", vec![(key, vec![row.clone()])]);
+        delta.insert_element(
+            ComponentId(0),
+            Some(0),
+            "text \"Hi\"",
+            vec![vec![row.clone()]],
+        );
+        // Stale static insert under same key as `plan_only`: `insert_plans` takes precedence.
+        delta.insert_element(
+            comp_b,
+            Some(0),
+            "box\n  text \"Inserted\"",
+            vec![vec![row.clone()]],
+        );
         lowering.merge(delta);
+        lowering.merge(plan_only);
         assert!(!lowering.is_empty());
 
-        let trait_obj: Arc<dyn ElementLowering> = Arc::new(lowering);
-        assert_eq!(trait_obj.with_look(key, "opacity", "0.5"), Ok(vec![(key, vec![row.clone()])]));
-        assert_eq!(trait_obj.without_look(key, "opacity"), Ok(vec![(key, Vec::new())]));
-        assert_eq!(trait_obj.with_words(key, "Hi"), Ok(vec![(key, vec![row.clone()])]));
-        assert_eq!(trait_obj.new_element(ComponentId(0), Some(0), "text \"Hi\""), Ok(vec![vec![row]]));
+        let trait_obj: Arc<dyn ElementLowering> = Arc::new(lowering.clone());
+        assert_eq!(
+            trait_obj.with_look(key, "opacity", "0.5"),
+            Ok(vec![(key, vec![row.clone()])])
+        );
+        assert_eq!(
+            trait_obj.without_look(key, "opacity"),
+            Ok(vec![(key, Vec::new())])
+        );
+        assert_eq!(
+            trait_obj.with_words(key, "Hi"),
+            Ok(vec![(key, vec![row.clone()])])
+        );
+        assert_eq!(
+            trait_obj.new_element(ComponentId(0), Some(0), "text \"Hi\""),
+            Ok(vec![vec![row]])
+        );
+        assert_eq!(
+            trait_obj.new_element_plan(comp_b, Some(0), "box\n  text \"Inserted\""),
+            Ok(insert_plan.clone())
+        );
+        assert_eq!(
+            trait_obj.new_element(comp_b, Some(0), "box\n  text \"Inserted\""),
+            Ok(insert_plan.rows.clone())
+        );
+
+        let boxed: Box<dyn ElementLowering> = Box::new(lowering);
+        assert_eq!(
+            boxed.new_element_plan(comp_b, Some(0), "box\n  text \"Inserted\""),
+            Ok(insert_plan)
+        );
+
         assert!(trait_obj.with_look(key, "opacity", "1").is_err());
-        assert!(trait_obj.new_element_plan(ComponentId(0), Some(0), "text \"Hi\"").is_err());
+        assert!(
+            trait_obj
+                .new_element_plan(ComponentId(0), Some(0), "text \"Hi\"")
+                .is_err()
+        );
+        assert!(
+            trait_obj
+                .new_element_plan(comp_b, None, "box\n  text \"Inserted\"")
+                .is_err()
+        );
+        assert!(
+            trait_obj
+                .new_element_plan(comp_b, Some(99), "box\n  text \"Inserted\"")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn lowered_insert_plan_roundtrips_bytes_and_validates_invariants() {
+        let built_sample = build_sample_plan(true);
+        assert!(
+            built_sample.is_ok(),
+            "sample plan must load: {built_sample:?}"
+        );
+        let Ok((plan, comp_a, comp_b, a_el, b_root, b_child)) = built_sample else {
+            return;
+        };
+        let mut comp_map = BTreeMap::new();
+        comp_map.insert(ComponentId(4), comp_a);
+        comp_map.insert(ComponentId(9), comp_b);
+
+        let built = LoweredInsertPlan::from_plan(
+            plan.clone(),
+            comp_b,
+            vec![b_root, b_child],
+            comp_map.clone(),
+        );
+        assert!(built.is_ok(), "from_plan failed: {built:?}");
+        let Ok(original) = built else {
+            return;
+        };
+        assert!(!original.is_app_profile());
+        assert_eq!(original.validate(), Ok(()));
+        assert_eq!(original.rows.len(), 2);
+
+        let encoded = original.encode_plan_bytes();
+        assert!(encoded.is_ok(), "encode_plan_bytes failed: {encoded:?}");
+        let Ok(plan_bytes) = encoded else {
+            return;
+        };
+
+        let decoded = LoweredInsertPlan::from_plan_bytes(
+            &plan_bytes,
+            comp_b,
+            vec![b_root, b_child],
+            comp_map.clone(),
+            PlanLimits::experience(),
+        );
+        assert_eq!(decoded, Ok(original.clone()));
+
+        let decoded_with_rows = LoweredInsertPlan::from_plan_bytes_with_rows(
+            original.rows.clone(),
+            &plan_bytes,
+            comp_b,
+            vec![b_root, b_child],
+            comp_map.clone(),
+            PlanLimits::experience(),
+        );
+        assert_eq!(decoded_with_rows, Ok(original.clone()));
+
+        // Tampered rows are rejected.
+        let mut tampered_rows = original.rows.clone();
+        tampered_rows.pop();
+        assert!(
+            LoweredInsertPlan::from_plan_bytes_with_rows(
+                tampered_rows,
+                &plan_bytes,
+                comp_b,
+                vec![b_root, b_child],
+                comp_map.clone(),
+                PlanLimits::experience(),
+            )
+            .is_err()
+        );
+
+        // Invalid target component, empty elements, duplicate elements, wrong component element,
+        // out-of-range component_map target, and corrupt bytes are all rejected.
+        assert!(
+            LoweredInsertPlan::from_plan(
+                plan.clone(),
+                ComponentId(99),
+                vec![b_root],
+                comp_map.clone(),
+            )
+            .is_err()
+        );
+        assert!(
+            LoweredInsertPlan::from_plan(plan.clone(), comp_b, Vec::new(), comp_map.clone())
+                .is_err()
+        );
+        assert!(
+            LoweredInsertPlan::from_plan(
+                plan.clone(),
+                comp_b,
+                vec![b_root, b_root],
+                comp_map.clone(),
+            )
+            .is_err()
+        );
+        assert!(
+            LoweredInsertPlan::from_plan(plan.clone(), comp_b, vec![a_el], comp_map.clone())
+                .is_err()
+        );
+        let mut bad_map = BTreeMap::new();
+        bad_map.insert(ComponentId(0), ComponentId(42));
+        assert!(LoweredInsertPlan::from_plan(plan, comp_b, vec![b_root], bad_map).is_err());
+        assert!(
+            LoweredInsertPlan::from_plan_bytes(
+                b"not-a-plan",
+                comp_b,
+                vec![b_root],
+                comp_map,
+                PlanLimits::experience(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn lowered_insert_plan_roundtrips_app_profile_limits() {
+        let mut b = Builder::new("app", "app-profile-insert", 1);
+        let num_ty = b.number();
+        let root = b.component("AppRoot");
+        for idx in 0..=MAX_PROPS {
+            b.value_prop(root, &format!("p{idx}"), num_ty);
+        }
+        let el = b.element(
+            root,
+            ElementAt::Instance {
+                holder: ObjectId(0),
+                seat: Seat {
+                    after: None,
+                    order: 0,
+                },
+            },
+            &[MadeObject {
+                kind: 12,
+                parent: None,
+                object: None,
+                constants: &[(1, primer_plan::EngineValue::Number(1.0))],
+            }],
+        );
+        let loaded = Plan::load_app(b.finish(), &Provides::nothing());
+        assert!(loaded.is_ok(), "app plan must load: {loaded:?}");
+        let Ok(app_plan) = loaded else {
+            return;
+        };
+        let mut comp_map = BTreeMap::new();
+        comp_map.insert(ComponentId(0), root);
+        let built = LoweredInsertPlan::from_plan(app_plan, root, vec![el], comp_map.clone());
+        assert!(built.is_ok(), "from_plan app failed: {built:?}");
+        let Ok(insert_plan) = built else {
+            return;
+        };
+        assert!(insert_plan.is_app_profile());
+
+        let encoded = insert_plan.encode_plan_bytes();
+        assert!(encoded.is_ok(), "encode app plan failed: {encoded:?}");
+        let Ok(bytes) = encoded else {
+            return;
+        };
+
+        // Standard experience limits reject > MAX_PROPS, while app limits roundtrip identically.
+        assert!(
+            LoweredInsertPlan::from_plan_bytes(
+                &bytes,
+                root,
+                vec![el],
+                comp_map.clone(),
+                PlanLimits::experience(),
+            )
+            .is_err()
+        );
+        let roundtripped =
+            LoweredInsertPlan::from_plan_bytes(&bytes, root, vec![el], comp_map, PlanLimits::app());
+        assert_eq!(roundtripped, Ok(insert_plan));
     }
 }
