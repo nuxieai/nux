@@ -190,6 +190,17 @@ impl HostMemoryCharge {
         Ok(charge)
     }
 
+    /// A charge of `bytes` directly against an existing [`HostMemoryBudget`],
+    /// usable from background worker threads or async completion callbacks.
+    pub(crate) fn from_budget(budget: HostMemoryBudget, bytes: usize) -> Result<Self> {
+        let mut charge = Self {
+            budget: Some(budget),
+            bytes: 0,
+        };
+        charge.reserve_to(bytes)?;
+        Ok(charge)
+    }
+
     /// Gives a detached charge the VM's budget, charging what it records.
     pub(crate) fn attach(&mut self, lua: &Lua) -> Result<()> {
         if self.budget.is_some() {

@@ -1525,6 +1525,7 @@ fn verify_webp_inner_frame_dimensions(
                 let frame_chunks = sub_payload.get(16..)?;
                 let mut f_off = 0usize;
                 let mut frame_expect_vp8 = false;
+                let mut frame_seen_image = false;
                 while f_off < frame_chunks.len() {
                     let fh: &[u8; 8] = frame_chunks.get(f_off..)?.get(..8)?.try_into().ok()?;
                     let [fc0, fc1, fc2, fc3, fn0, fn1, fn2, fn3] = *fh;
@@ -1542,22 +1543,23 @@ fn verify_webp_inner_frame_dimensions(
                             return None;
                         }
                         frame_expect_vp8 = false;
+                        frame_seen_image = true;
                     } else {
                         match &[fc0, fc1, fc2, fc3] {
                             b"ALPH" => {
                                 frame_expect_vp8 = true;
                             }
-                            b"VP8 "
-                                if parse_vp8_keyframe_dimensions(f_payload)?
-                                    != (frame_w, frame_h) =>
-                            {
-                                return None;
+                            b"VP8 " => {
+                                if parse_vp8_keyframe_dimensions(f_payload)? != (frame_w, frame_h) {
+                                    return None;
+                                }
+                                frame_seen_image = true;
                             }
-                            b"VP8L"
-                                if parse_vp8l_header_dimensions(f_payload)?
-                                    != (frame_w, frame_h) =>
-                            {
-                                return None;
+                            b"VP8L" => {
+                                if parse_vp8l_header_dimensions(f_payload)? != (frame_w, frame_h) {
+                                    return None;
+                                }
+                                frame_seen_image = true;
                             }
                             _ => {}
                         }
@@ -1572,7 +1574,7 @@ fn verify_webp_inner_frame_dimensions(
                         next
                     };
                 }
-                if frame_expect_vp8 {
+                if frame_expect_vp8 || !frame_seen_image {
                     return None;
                 }
             }
@@ -1592,6 +1594,86 @@ fn verify_webp_inner_frame_dimensions(
         return None;
     }
     Some(())
+}
+
+fn is_complete_vp8_payload(payload: &[u8]) -> bool {
+    let Some(vp8_head) = payload.get(..10) else {
+        return false;
+    };
+    let Ok(vp8_head): Result<&[u8; 10], _> = vp8_head.try_into() else {
+        return false;
+    };
+    let [ft0, ft1, ft2, sc0, sc1, sc2, _, _, _, _] = *vp8_head;
+    if (ft0 & 1) != 0 || [sc0, sc1, sc2] != [0x9d, 0x01, 0x2a] {
+        return false;
+    }
+    let Ok(first_part_size) = usize::try_from(u32::from_le_bytes([ft0, ft1, ft2, 0]) >> 5) else {
+        return false;
+    };
+    let Some(min_payload) = 10usize.checked_add(first_part_size) else {
+        return false;
+    };
+    payload.len() >= min_payload
+}
+
+fn is_complete_vp8l_payload(payload: &[u8]) -> bool {
+    payload.len() > 5 && payload.first() == Some(&0x2f)
+}
+
+fn is_complete_anmf_payload(payload: &[u8]) -> bool {
+    let Some(frame_chunks) = payload.get(16..) else {
+        return false;
+    };
+    let mut f_off = 0usize;
+    let mut seen_frame_image = false;
+    while f_off < frame_chunks.len() {
+        let Some(fh) = frame_chunks.get(f_off..).and_then(|rest| rest.get(..8)) else {
+            return false;
+        };
+        let Ok(fh): Result<&[u8; 8], _> = fh.try_into() else {
+            return false;
+        };
+        let [fc0, fc1, fc2, fc3, fn0, fn1, fn2, fn3] = *fh;
+        let Ok(f_size) = usize::try_from(u32::from_le_bytes([fn0, fn1, fn2, fn3])) else {
+            return false;
+        };
+        let Some(f_start) = f_off.checked_add(8) else {
+            return false;
+        };
+        let Some(f_end) = f_start.checked_add(f_size) else {
+            return false;
+        };
+        let Some(f_payload) = frame_chunks.get(f_start..f_end) else {
+            return false;
+        };
+        match [fc0, fc1, fc2, fc3] {
+            [b'V', b'P', b'8', b' '] => {
+                if !is_complete_vp8_payload(f_payload) {
+                    return false;
+                }
+                seen_frame_image = true;
+            }
+            [b'V', b'P', b'8', b'L'] => {
+                if !is_complete_vp8l_payload(f_payload) {
+                    return false;
+                }
+                seen_frame_image = true;
+            }
+            _ => {}
+        }
+        f_off = if f_end == frame_chunks.len() {
+            frame_chunks.len()
+        } else {
+            let Some(next) = f_end.checked_add(f_size & 1) else {
+                return false;
+            };
+            if next > frame_chunks.len() {
+                return false;
+            }
+            next
+        };
+    }
+    seen_frame_image
 }
 
 fn is_complete_webp_container(data: &[u8]) -> bool {
@@ -1632,6 +1714,7 @@ fn is_complete_webp_container(data: &[u8]) -> bool {
     }
     let mut offset = 12usize;
     let mut seen_image_chunk = false;
+    let mut vp8x_animated: Option<bool> = None;
     while offset < riff_end {
         let Some(chunk_header) = data.get(offset..).and_then(|rest| rest.get(..8)) else {
             return false;
@@ -1656,41 +1739,38 @@ fn is_complete_webp_container(data: &[u8]) -> bool {
             return false;
         };
         match [c0, c1, c2, c3] {
+            [b'V', b'P', b'8', b'X'] if offset == 12 => {
+                let Some(&flags) = payload.first() else {
+                    return false;
+                };
+                if payload.len() < 10 {
+                    return false;
+                }
+                vp8x_animated = Some((flags & 0x02) != 0);
+            }
             [b'V', b'P', b'8', b' '] => {
-                let Some(vp8_head) = payload.get(..10) else {
-                    return false;
-                };
-                let Ok(vp8_head): Result<&[u8; 10], _> = vp8_head.try_into() else {
-                    return false;
-                };
-                let [ft0, ft1, ft2, sc0, sc1, sc2, _, _, _, _] = *vp8_head;
-                if (ft0 & 1) != 0 || [sc0, sc1, sc2] != [0x9d, 0x01, 0x2a] {
+                if !is_complete_vp8_payload(payload) {
                     return false;
                 }
-                let Ok(first_part_size) =
-                    usize::try_from(u32::from_le_bytes([ft0, ft1, ft2, 0]) >> 5)
-                else {
-                    return false;
-                };
-                let Some(min_payload) = 10usize.checked_add(first_part_size) else {
-                    return false;
-                };
-                if chunk_size < min_payload {
-                    return false;
+                if vp8x_animated != Some(true) {
+                    seen_image_chunk = true;
                 }
-                seen_image_chunk = true;
             }
             [b'V', b'P', b'8', b'L'] => {
-                if payload.len() <= 5 || payload.first() != Some(&0x2f) {
+                if !is_complete_vp8l_payload(payload) {
                     return false;
                 }
-                seen_image_chunk = true;
+                if vp8x_animated != Some(true) {
+                    seen_image_chunk = true;
+                }
             }
             [b'A', b'N', b'M', b'F'] => {
-                if payload.len() < 16 {
+                if !is_complete_anmf_payload(payload) {
                     return false;
                 }
-                seen_image_chunk = true;
+                if vp8x_animated == Some(true) {
+                    seen_image_chunk = true;
+                }
             }
             _ => {}
         }
@@ -2875,6 +2955,55 @@ mod preflight_tests {
             10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0,
         ];
         assert_eq!(validate_encoded_container_complete(vp8x_no_image), None);
+
+        // Animated VP8X WebP with a header-only 16-byte ANMF frame (no inner VP8/VP8L
+        // image subchunk) must be rejected; embedding a complete 2x2 VP8 subchunk passes,
+        // and truncating that inner VP8 subchunk fails.
+        let make_anim_webp = |anmf_subchunks: &[u8]| -> Vec<u8> {
+            let anmf_payload_len = 16 + anmf_subchunks.len();
+            let anmf_pad = anmf_payload_len & 1;
+            let riff_size = u32::try_from(4 + 18 + 8 + anmf_payload_len + anmf_pad)
+                .expect("anim webp fits u32");
+            let mut out = Vec::new();
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&riff_size.to_le_bytes());
+            out.extend_from_slice(b"WEBPVP8X");
+            out.extend_from_slice(&10u32.to_le_bytes());
+            // flags=0x02 (animation), canvas=2x2 (stored as width-1=1, height-1=1)
+            out.extend_from_slice(&[0x02, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+            out.extend_from_slice(b"ANMF");
+            out.extend_from_slice(
+                &u32::try_from(anmf_payload_len)
+                    .expect("anmf len")
+                    .to_le_bytes(),
+            );
+            // x=0, y=0, w-1=1, h-1=1, duration=10ms, flags=0
+            out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 10, 0, 0, 0]);
+            out.extend_from_slice(anmf_subchunks);
+            if anmf_pad == 1 {
+                out.push(0);
+            }
+            out
+        };
+        let header_only_anmf = make_anim_webp(&[]);
+        assert_eq!(validate_encoded_container_complete(&header_only_anmf), None);
+        let valid_vp8_chunk = &VALID_2X2_LOSSY_WEBP[12..];
+        let valid_anim_webp = make_anim_webp(valid_vp8_chunk);
+        assert_eq!(
+            validate_encoded_container_complete(&valid_anim_webp),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 2,
+            })
+        );
+        // Truncated inner VP8 payload inside ANMF (keeps 10-byte keyframe header,
+        // drops partition bytes so `payload.len() < 10 + first_part_size`).
+        let mut short_vp8_chunk = Vec::new();
+        short_vp8_chunk.extend_from_slice(b"VP8 ");
+        short_vp8_chunk.extend_from_slice(&10u32.to_le_bytes());
+        short_vp8_chunk.extend_from_slice(&valid_vp8_chunk[8..18]);
+        let truncated_anmf = make_anim_webp(&short_vp8_chunk);
+        assert_eq!(validate_encoded_container_complete(&truncated_anmf), None);
 
         // Oversized dimensions with complete container framing must still be rejected:
         // - > MAX_IMAGE_DIMENSION (8193x1)

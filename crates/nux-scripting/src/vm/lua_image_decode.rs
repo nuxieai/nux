@@ -14,7 +14,7 @@ use nux_runtime::{
     WorkCallbacks, WorkCancellationHandle, WorkPool, WorkTask, get_global_work_pool,
 };
 
-use super::host_memory_budget::HostMemoryCharge;
+use super::host_memory_budget::{HostMemoryBudget, HostMemoryCharge};
 use super::lua_promise;
 
 const DECODE_ERROR: &str = "failed to decode image data";
@@ -29,18 +29,166 @@ pub(super) fn next_completion_sequence() -> u64 {
     NEXT_COMPLETION_SEQUENCE.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Completion handle handed to an asynchronous
+/// [`ScriptImageDecoder::start_decode`] implementation.
+///
+/// Call [`Self::resolve`] with premultiplied RGBA8 pixels or [`Self::reject`]
+/// once decoding finishes (from a background thread or a later browser
+/// event-loop turn). Dropping an unsettled handle rejects the Luau promise with
+/// `"failed to decode image data"` unless the request was already cancelled.
+pub struct ScriptImageDecodeHandle {
+    request_id: u64,
+    completions: Arc<Mutex<CompletionQueue>>,
+    in_flight: Option<InFlight>,
+    cancelled: Arc<AtomicBool>,
+    budget: HostMemoryBudget,
+    preflight_decoded_bytes: usize,
+    settled: bool,
+}
+
+impl ScriptImageDecodeHandle {
+    /// Returns `true` if the Luau promise was cancelled or its VM was dropped.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Settles the decode with tightly-packed premultiplied RGBA8 pixels.
+    ///
+    /// Dimensions, byte length, and the VM's host memory budget are validated
+    /// before enqueueing the pixels for delivery on the next `poll_async_work`.
+    pub fn resolve(mut self, image: DecodedImageRgba) {
+        self.settled = true;
+        if self.is_cancelled() {
+            return;
+        }
+        match validate_and_charge_decoded_image(image, &self.budget, self.preflight_decoded_bytes) {
+            Ok((image, extra_charge)) => {
+                lock_unpoisoned(&self.completions).push_back(DecodeCompletion::Success {
+                    sequence: next_completion_sequence(),
+                    request_id: self.request_id,
+                    image,
+                    _extra_charge: extra_charge,
+                    _in_flight: self.in_flight.take(),
+                });
+            }
+            Err(message) => {
+                lock_unpoisoned(&self.completions).push_back(DecodeCompletion::Failure {
+                    sequence: next_completion_sequence(),
+                    request_id: self.request_id,
+                    message,
+                    _in_flight: self.in_flight.take(),
+                });
+            }
+        }
+    }
+
+    /// Rejects the Luau promise with `message` (falling back to the canonical
+    /// `"failed to decode image data"` message when `message` is empty).
+    pub fn reject(mut self, message: impl Into<String>) {
+        self.settled = true;
+        if self.is_cancelled() {
+            return;
+        }
+        let msg = message.into();
+        let message = if msg.is_empty() {
+            DECODE_ERROR.to_owned()
+        } else {
+            msg
+        };
+        lock_unpoisoned(&self.completions).push_back(DecodeCompletion::Failure {
+            sequence: next_completion_sequence(),
+            request_id: self.request_id,
+            message,
+            _in_flight: self.in_flight.take(),
+        });
+    }
+
+    fn into_work_parts(mut self) -> (Option<InFlight>, HostMemoryBudget, usize) {
+        self.settled = true;
+        (
+            self.in_flight.take(),
+            self.budget.clone(),
+            self.preflight_decoded_bytes,
+        )
+    }
+}
+
+impl Drop for ScriptImageDecodeHandle {
+    fn drop(&mut self) {
+        if self.settled || self.is_cancelled() {
+            return;
+        }
+        self.settled = true;
+        lock_unpoisoned(&self.completions).push_back(DecodeCompletion::Failure {
+            sequence: next_completion_sequence(),
+            request_id: self.request_id,
+            message: DECODE_ERROR.to_owned(),
+            _in_flight: self.in_flight.take(),
+        });
+    }
+}
+
+/// Validates a host-decoded image against baseline dimension/byte ceilings and
+/// charges any decoded capacity beyond `preflight_decoded_bytes` against the
+/// VM's [`HostMemoryBudget`] before the pixels enter the completion queue.
+fn validate_and_charge_decoded_image(
+    mut image: DecodedImageRgba,
+    budget: &HostMemoryBudget,
+    preflight_decoded_bytes: usize,
+) -> std::result::Result<(DecodedImageRgba, Option<HostMemoryCharge>), String> {
+    let Some(expected_len) = decoded_rgba_len(image.width, image.height) else {
+        return Err(DECODE_ERROR.to_owned());
+    };
+    if image.pixels.len() != expected_len {
+        return Err(DECODE_ERROR.to_owned());
+    }
+    image.pixels.shrink_to_fit();
+    let actual_bytes = image.pixels.capacity().max(expected_len);
+    let extra_bytes = actual_bytes.saturating_sub(preflight_decoded_bytes);
+    let extra_charge = if extra_bytes > 0 {
+        Some(
+            HostMemoryCharge::from_budget(budget.clone(), extra_bytes)
+                .map_err(|err| err.to_string())?,
+        )
+    } else {
+        None
+    };
+    Ok((image, extra_charge))
+}
+
 /// Host-injectable still-image decoder backing Luau `context:decodeImage(buf)`.
 ///
 /// Implementations must return tightly-packed **premultiplied RGBA8** pixels
 /// (`width * height * 4` bytes) within the baseline image import ceilings
 /// (`1..=8192` per side, `<= 64 MiB` decoded). Returning `None` (or pixels
-/// outside those ceilings / with mismatched length) rejects the Luau promise
-/// with `"failed to decode image data"`.
+/// outside those ceilings / with mismatched length / exceeding the VM's host
+/// memory budget) rejects the Luau promise.
+///
+/// Synchronous/cache/native decoders only need to implement [`Self::decode_rgba`],
+/// which runs on the runtime `WorkPool`. Asynchronous platform decoders (such
+/// as browser WASM `createImageBitmap` or WebCodecs `ImageDecoder`) can override
+/// [`Self::start_decode`] to take ownership of [`ScriptImageDecodeHandle`] and
+/// resolve or reject it on a later event-loop turn without blocking the thread.
 ///
 /// May be called from a background `WorkPool` worker thread when `threading`
 /// is enabled, so implementations must be `Send + Sync + 'static`.
 pub trait ScriptImageDecoder: Send + Sync {
     fn decode_rgba(&self, encoded: &[u8]) -> Option<DecodedImageRgba>;
+
+    /// Optional asynchronous decode entry point invoked on the VM thread before
+    /// falling back to the `WorkPool` + [`Self::decode_rgba`].
+    ///
+    /// Return `Ok(())` after taking ownership of `handle` (and later call
+    /// `handle.resolve(...)` or `handle.reject(...)`). Return
+    /// `Err((encoded, handle))` to fall back to [`Self::decode_rgba`] on the
+    /// `WorkPool`.
+    fn start_decode(
+        &self,
+        encoded: Vec<u8>,
+        handle: ScriptImageDecodeHandle,
+    ) -> std::result::Result<(), (Vec<u8>, ScriptImageDecodeHandle)> {
+        Err((encoded, handle))
+    }
 }
 
 struct RustScriptImageDecoder;
@@ -102,6 +250,7 @@ enum DecodeCompletion {
         sequence: u64,
         request_id: u64,
         image: DecodedImageRgba,
+        _extra_charge: Option<HostMemoryCharge>,
         _in_flight: Option<InFlight>,
     },
     Failure {
@@ -150,8 +299,10 @@ struct ImageDecodeTask {
     request_id: u64,
     decoder: Arc<dyn ScriptImageDecoder>,
     encoded: Mutex<Vec<u8>>,
-    decoded: Mutex<Option<DecodedImageRgba>>,
+    decoded: Mutex<Option<(DecodedImageRgba, Option<HostMemoryCharge>)>>,
     completions: Arc<Mutex<CompletionQueue>>,
+    budget: HostMemoryBudget,
+    preflight_decoded_bytes: usize,
     /// Moves into the completion, which then holds the decoded image.
     in_flight: Option<InFlight>,
 }
@@ -162,7 +313,9 @@ impl ImageDecodeTask {
         decoder: Arc<dyn ScriptImageDecoder>,
         encoded: Vec<u8>,
         completions: Arc<Mutex<CompletionQueue>>,
-        in_flight: InFlight,
+        budget: HostMemoryBudget,
+        preflight_decoded_bytes: usize,
+        in_flight: Option<InFlight>,
     ) -> Self {
         Self {
             request_id,
@@ -170,7 +323,9 @@ impl ImageDecodeTask {
             encoded: Mutex::new(encoded),
             decoded: Mutex::new(None),
             completions,
-            in_flight: Some(in_flight),
+            budget,
+            preflight_decoded_bytes,
+            in_flight,
         }
     }
 
@@ -189,24 +344,26 @@ impl WorkCallbacks for ImageDecodeTask {
             *error_message = DECODE_ERROR.to_owned();
             return false;
         };
-        let Some(expected_len) = decoded_rgba_len(decoded.width, decoded.height) else {
-            *error_message = DECODE_ERROR.to_owned();
-            return false;
-        };
-        if decoded.pixels.len() != expected_len {
-            *error_message = DECODE_ERROR.to_owned();
-            return false;
+        match validate_and_charge_decoded_image(decoded, &self.budget, self.preflight_decoded_bytes)
+        {
+            Ok(charged) => {
+                *lock_unpoisoned(&self.decoded) = Some(charged);
+                true
+            }
+            Err(message) => {
+                *error_message = message;
+                false
+            }
         }
-        *lock_unpoisoned(&self.decoded) = Some(decoded);
-        true
     }
 
     fn on_complete(&mut self) {
-        if let Some(image) = lock_unpoisoned(&self.decoded).take() {
+        if let Some((image, extra_charge)) = lock_unpoisoned(&self.decoded).take() {
             lock_unpoisoned(&self.completions).push_back(DecodeCompletion::Success {
                 sequence: next_completion_sequence(),
                 request_id: self.request_id,
                 image,
+                _extra_charge: extra_charge,
                 _in_flight: self.in_flight.take(),
             });
         }
@@ -225,15 +382,17 @@ impl WorkCallbacks for ImageDecodeTask {
 
     fn on_cancel(&mut self) {
         self.release_buffers();
+        let _ = self.in_flight.take();
     }
 }
 
 struct PendingDecode {
     promise: RegistryKey,
-    cancellation: WorkCancellationHandle,
-    /// The encoded copy and the decoded image, until the promise settles;
-    /// the settled image is then the VM's buffer. A cancelled request keeps
-    /// it until its task lets go of the buffers.
+    cancellation: Option<WorkCancellationHandle>,
+    cancelled: Arc<AtomicBool>,
+    /// The encoded copy and the preflight decoded image, until the promise
+    /// settles; the settled image is then the VM's buffer. A cancelled request
+    /// keeps it until its task or async handle lets go of the buffers.
     charge: HostMemoryCharge,
     released: Arc<AtomicBool>,
 }
@@ -293,7 +452,10 @@ impl ImageDecodeRegistry {
             .ok()
             .and_then(|mut pending| pending.remove(&request_id));
         if let Some(pending) = removed {
-            pending.cancellation.cancel();
+            pending.cancelled.store(true, Ordering::Release);
+            if let Some(cancellation) = pending.cancellation {
+                cancellation.cancel();
+            }
             self.release_cancelled();
             if !pending.released.load(Ordering::Acquire)
                 && let Ok(mut cancelled) = self.cancelled.try_borrow_mut()
@@ -317,7 +479,10 @@ impl ImageDecodeRegistry {
     fn cancel_all(&self) {
         if let Ok(mut pending_map) = self.pending.try_borrow_mut() {
             for pending in pending_map.drain().map(|(_, pending)| pending) {
-                pending.cancellation.cancel();
+                pending.cancelled.store(true, Ordering::Release);
+                if let Some(cancellation) = pending.cancellation {
+                    cancellation.cancel();
+                }
             }
         }
     }
@@ -368,8 +533,10 @@ pub(super) fn start(lua: &Lua, encoded: Buffer) -> Result<AnyUserData> {
         ))
     })?;
     // The copy is charged before it is made, the decoded image before it is
-    // submitted, from the header. An image the header check refuses fails
-    // to decode, so only its copy is charged.
+    // submitted, from the header. If a custom host decoder later produces
+    // larger pixels (or decodes bytes without a recognized header), any delta
+    // is charged before the decoded pixels enter the completion queue.
+    let budget = HostMemoryBudget::for_lua(lua)?;
     let mut charge = HostMemoryCharge::for_lua(lua, encoded.len())?;
     let encoded = encoded.to_vec();
     let decoded_bytes = preflight_encoded_image(&encoded)
@@ -377,35 +544,64 @@ pub(super) fn start(lua: &Lua, encoded: Buffer) -> Result<AnyUserData> {
         .unwrap_or(0);
     charge.grow(decoded_bytes)?;
     let released = Arc::clone(&in_flight.released);
+    let cancelled = Arc::new(AtomicBool::new(false));
     let promise = lua_promise::new_pending(lua)?;
     let promise_ref = lua.create_registry_value(promise.clone())?;
     let request_id = registry.next_request_id();
-    let decoder = Arc::clone(&*crate::SafeRefCell::safe_borrow(&registry.decoder)?);
-    let mut task = WorkTask::new(ImageDecodeTask::new(
-        request_id,
-        decoder,
-        encoded,
-        Arc::clone(&registry.completions),
-        in_flight,
-    ));
-    task.set_owner_id(registry.owner_id);
-    crate::SafeRefCell::safe_borrow_mut(&registry.pending)?.insert(
-        request_id,
-        PendingDecode {
-            promise: promise_ref,
-            cancellation: task.cancellation_handle(),
-            charge,
-            released,
-        },
-    );
-
     let cancel_registry = Rc::clone(&registry);
     let on_cancel = lua.create_function(move |_, ()| {
         cancel_registry.cancel(request_id);
         Ok(())
     })?;
     lua_promise::set_on_cancel(lua, promise.clone(), on_cancel)?;
-    get_global_work_pool().submit(Some(Box::new(task)));
+    crate::SafeRefCell::safe_borrow_mut(&registry.pending)?.insert(
+        request_id,
+        PendingDecode {
+            promise: promise_ref,
+            cancellation: None,
+            cancelled: Arc::clone(&cancelled),
+            charge,
+            released,
+        },
+    );
+
+    let decoder = Arc::clone(&*crate::SafeRefCell::safe_borrow(&registry.decoder)?);
+    let handle = ScriptImageDecodeHandle {
+        request_id,
+        completions: Arc::clone(&registry.completions),
+        in_flight: Some(in_flight),
+        cancelled,
+        budget,
+        preflight_decoded_bytes: decoded_bytes,
+        settled: false,
+    };
+    if let Err((encoded, handle)) = decoder.start_decode(encoded, handle) {
+        let (in_flight, budget, preflight_decoded_bytes) = handle.into_work_parts();
+        let mut task = WorkTask::new(ImageDecodeTask::new(
+            request_id,
+            decoder,
+            encoded,
+            Arc::clone(&registry.completions),
+            budget,
+            preflight_decoded_bytes,
+            in_flight,
+        ));
+        task.set_owner_id(registry.owner_id);
+        let cancel_handle = task.cancellation_handle();
+        let still_pending = if let Ok(mut pending) = registry.pending.try_borrow_mut() {
+            if let Some(entry) = pending.get_mut(&request_id) {
+                entry.cancellation = Some(cancel_handle);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if still_pending {
+            get_global_work_pool().submit(Some(Box::new(task)));
+        }
+    }
     Ok(promise)
 }
 
@@ -417,10 +613,14 @@ pub(super) fn installed_registry(lua: &Lua) -> Option<Rc<ImageDecodeRegistry>> {
 }
 
 pub(super) fn registry_has_pending_work(registry: &ImageDecodeRegistry) -> bool {
-    // The wasm32-unknown-unknown lane uses the same Rust decoder and pool;
-    // there are no browser-native requests outside this owner to count.
-    // Pool callbacks hand off to the Lua-thread queue before settling promises.
     if !lock_unpoisoned(&registry.completions).is_empty() {
+        return true;
+    }
+    if registry
+        .pending
+        .try_borrow()
+        .is_ok_and(|pending| !pending.is_empty())
+    {
         return true;
     }
     nux_runtime::get_global_work_pool_if_exists()
@@ -1042,5 +1242,175 @@ mod custom_decoder_tests {
                 .expect("errDefault"),
             DECODE_ERROR
         );
+    }
+
+    #[test]
+    fn async_script_image_decoder_resolves_cancels_and_enforces_host_memory_budget() {
+        type PendingSlot = Arc<Mutex<Vec<(Vec<u8>, ScriptImageDecodeHandle)>>>;
+
+        struct AsyncHostDecoder {
+            pending: PendingSlot,
+        }
+
+        impl ScriptImageDecoder for AsyncHostDecoder {
+            fn decode_rgba(&self, _encoded: &[u8]) -> Option<DecodedImageRgba> {
+                None
+            }
+
+            fn start_decode(
+                &self,
+                encoded: Vec<u8>,
+                handle: ScriptImageDecodeHandle,
+            ) -> std::result::Result<(), (Vec<u8>, ScriptImageDecodeHandle)> {
+                lock_unpoisoned(&self.pending).push((encoded, handle));
+                Ok(())
+            }
+        }
+
+        let pending: PendingSlot = Arc::new(Mutex::new(Vec::new()));
+        let vm = ScriptVm::new();
+        vm.set_image_decoder(Some(Arc::new(AsyncHostDecoder {
+            pending: Arc::clone(&pending),
+        })));
+        vm.install_rive_globals().expect("install globals");
+        let lua = vm.lua();
+        // Tighten the VM's host memory budget to 40 bytes so we verify actual
+        // host-decoded pixel accounting when preflight returns 0 bytes.
+        HostMemoryBudget::install(lua, 40).expect("install budget");
+        let budget = HostMemoryBudget::for_lua(lua).expect("budget");
+
+        let context = create_scripted_context(
+            lua,
+            ScriptedContext::new(
+                lua,
+                Rc::new(RefCell::new(None)),
+                Vec::new(),
+                Rc::new(Cell::new(false)),
+                None,
+            ),
+        )
+        .expect("context");
+        lua.globals().set("context", context).expect("set context");
+        lua.globals()
+            .set("raw", lua.create_buffer(b"ASYNC_8B".to_vec()).expect("buf"))
+            .expect("set raw");
+
+        // 1. Start an async decode; before JS resolves, `has_pending_async_work`
+        //    is true (even though WorkPool has no task), `poll_async_work` is
+        //    false, and encoded bytes (8) are charged.
+        exec_source_via_bytecode(
+            &vm,
+            "async_ok",
+            "asyncVal = nil; asyncErr = nil; \
+             pAsync = context:decodeImage(raw); \
+             pAsync:andThen(function(v) asyncVal = v end, function(e) asyncErr = e end)",
+        );
+        assert!(RuntimeScriptingVm::has_pending_async_work(&vm));
+        assert!(!RuntimeScriptingVm::poll_async_work(&vm).expect("poll pending"));
+        assert_eq!(budget.used(), 8);
+
+        // Resolve asynchronously on a later "event-loop turn" with 2x2 RGBA (16 bytes).
+        let (encoded, handle) = lock_unpoisoned(&pending).pop().expect("queued handle");
+        assert_eq!(encoded, b"ASYNC_8B");
+        assert!(!handle.is_cancelled());
+        handle.resolve(DecodedImageRgba {
+            width: 2,
+            height: 2,
+            pixels: vec![99u8; 16],
+        });
+        // While queued in CompletionQueue before poll, both encoded (8) AND
+        // decoded pixels (16) must be charged against HostMemoryBudget!
+        assert_eq!(budget.used(), 24);
+        assert!(RuntimeScriptingVm::poll_async_work(&vm).expect("poll settled"));
+        assert!(!RuntimeScriptingVm::has_pending_async_work(&vm));
+        assert_eq!(budget.used(), 0);
+        let decoded: Table = lua.globals().get("asyncVal").expect("asyncVal table");
+        assert_eq!(decoded.get::<u32>("width").expect("w"), 2);
+        assert_eq!(decoded.get::<u32>("height").expect("h"), 2);
+        assert_eq!(
+            decoded.get::<Buffer>("data").expect("data").to_vec(),
+            vec![99u8; 16]
+        );
+
+        // 2. Host-decoded pixels exceeding HostMemoryBudget (8 encoded + 36 decoded = 44 > 40)
+        //    must be rejected BEFORE entering the completion queue without leaking budget.
+        exec_source_via_bytecode(
+            &vm,
+            "async_oom",
+            "oomErr = nil; \
+             pOom = context:decodeImage(raw); \
+             pOom:catch(function(e) oomErr = e end)",
+        );
+        let (_, oom_handle) = lock_unpoisoned(&pending).pop().expect("oom handle");
+        oom_handle.resolve(DecodedImageRgba {
+            width: 3,
+            height: 3,
+            pixels: vec![1u8; 36],
+        });
+        assert_eq!(budget.used(), 8);
+        assert!(RuntimeScriptingVm::poll_async_work(&vm).expect("poll oom"));
+        assert_eq!(budget.used(), 0);
+        let oom_err: String = lua.globals().get("oomErr").expect("oomErr");
+        assert!(oom_err.contains("40-byte host memory budget"), "{oom_err}");
+
+        // 3. Cancelling an in-flight async decode sets `handle.is_cancelled()`
+        //    and retains its encoded charge until the handle drops.
+        exec_source_via_bytecode(
+            &vm,
+            "async_cancel",
+            "pCancel = context:decodeImage(raw); pCancel:cancel()",
+        );
+        let (_, cancel_handle) = lock_unpoisoned(&pending).pop().expect("cancel handle");
+        assert!(cancel_handle.is_cancelled());
+        assert_eq!(budget.used(), 8);
+        drop(cancel_handle);
+        assert!(!RuntimeScriptingVm::poll_async_work(&vm).expect("poll cancel"));
+        assert_eq!(budget.used(), 0);
+
+        // 4. Dropping an unsettled async handle without calling resolve/reject
+        //    fails closed with DECODE_ERROR instead of hanging the promise.
+        exec_source_via_bytecode(
+            &vm,
+            "async_drop",
+            "dropErr = nil; \
+             pDrop = context:decodeImage(raw); \
+             pDrop:catch(function(e) dropErr = e end)",
+        );
+        let (_, drop_handle) = lock_unpoisoned(&pending).pop().expect("drop handle");
+        drop(drop_handle);
+        assert!(RuntimeScriptingVm::poll_async_work(&vm).expect("poll drop"));
+        assert_eq!(
+            lua.globals().get::<String>("dropErr").expect("dropErr"),
+            DECODE_ERROR
+        );
+        assert_eq!(budget.used(), 0);
+
+        // 5. Synchronous `decode_rgba` host decoders also enforce HostMemoryBudget
+        //    on actual decoded pixel buffers when preflight returns 0.
+        struct OversizedSyncDecoder;
+        impl ScriptImageDecoder for OversizedSyncDecoder {
+            fn decode_rgba(&self, _encoded: &[u8]) -> Option<DecodedImageRgba> {
+                Some(DecodedImageRgba {
+                    width: 3,
+                    height: 3,
+                    pixels: vec![1u8; 36], // 8 encoded + 36 decoded = 44 > 40
+                })
+            }
+        }
+        vm.set_image_decoder(Some(Arc::new(OversizedSyncDecoder)));
+        exec_source_via_bytecode(
+            &vm,
+            "sync_oom",
+            "syncOomErr = nil; \
+             pSyncOom = context:decodeImage(raw); \
+             pSyncOom:catch(function(e) syncOomErr = e end)",
+        );
+        poll_vm_until_settled(&vm);
+        let sync_oom_err: String = lua.globals().get("syncOomErr").expect("syncOomErr");
+        assert!(
+            sync_oom_err.contains("40-byte host memory budget"),
+            "{sync_oom_err}"
+        );
+        assert_eq!(budget.used(), 0);
     }
 }

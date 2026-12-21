@@ -51,7 +51,7 @@ pub mod vm;
 
 #[cfg(feature = "luau-host")]
 pub use vm::{
-    BytecodeValidationError, DecodedImageRgba, ScriptImageDecoder,
+    BytecodeValidationError, DecodedImageRgba, ScriptImageDecodeHandle, ScriptImageDecoder,
     validate_executable_luau_bytecode,
 };
 
