@@ -596,15 +596,20 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
             w.nl()?;
         }
         if c.system_bars != crate::flow::ComponentSystemBars::default() {
-            writeln!(
-                out,
-                "component_system_bars {i} status={} home={} scheme={:?} light={:08x} dark={:08x}",
-                c.system_bars.status_bar.as_str(),
-                c.system_bars.home_bar.as_str(),
-                c.system_bars.root_color_scheme,
-                c.system_bars.root_backdrop_light,
-                c.system_bars.root_backdrop_dark,
-            )?;
+            w.row("component_system_bars", i)?;
+            w.s(" status=")?;
+            w.s(c.system_bars.status_bar.as_str())?;
+            w.s(" home=")?;
+            w.s(c.system_bars.home_bar.as_str())?;
+            w.s(" scheme=")?;
+            w.s(match c.system_bars.root_color_scheme {
+                crate::flow::RootColorScheme::None => "None",
+                crate::flow::RootColorScheme::Light => "Light",
+                crate::flow::RootColorScheme::Dark => "Dark",
+            })?;
+            w.hex8(" light=", c.system_bars.root_backdrop_light)?;
+            w.hex8(" dark=", c.system_bars.root_backdrop_dark)?;
+            w.nl()?;
         }
     }
     for (i, p) in t.props.iter().enumerate() {
