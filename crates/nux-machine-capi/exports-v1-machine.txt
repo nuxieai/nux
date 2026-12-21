@@ -97,6 +97,7 @@ nux_machine_scene_row_step
 nux_machine_scene_screen_assets
 nux_machine_scene_slide
 nux_machine_scene_swipe
+nux_machine_scene_system_bars
 nux_machine_scene_video_event
 nux_machine_session_free
 nux_machine_session_open

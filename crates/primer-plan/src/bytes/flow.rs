@@ -3,7 +3,7 @@
 
 use super::{BytesError, R, TagTable, W, codes, read_code, read_id, read_rows, write_code, write_id, write_rows};
 use crate::flow::{
-    Answers, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, Detent, DetentRow,
+    Answers, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, ComponentSystemBars, Detent, DetentRow,
     Does, EngineEventRow, EntryRow, EntryWaitReadRow, EventArgumentRow, ExitAnimationRow, ExitObjectRow, ExitRow, ExitTargetRow, Fill, Frequency, HandedRow, HandlerRow, InputRow, On,
     OwnSlotRow, PathParamRow, PlanGoal, PropRow, PropType, RegionRow, RoutePropRow, RouteRow, Router, Shows, SlotFill, StackPropRow,
     StackRouteRow, Swipe, SwipeControlRow, SwipeDisabled, SwipeSideRow, IslandRow, ObjectArmRow,
@@ -27,6 +27,7 @@ pub(super) fn write_component(w: &mut W, row: &ComponentRow) -> Result<(), Bytes
         objects,
         root,
         canvas,
+        system_bars,
     } = row;
     write_id(w, *name);
     write_rows(w, *props);
@@ -39,6 +40,18 @@ pub(super) fn write_component(w: &mut W, row: &ComponentRow) -> Result<(), Bytes
     w.u32(*objects);
     write_id(w, *root);
     w.u32(*canvas);
+    let ComponentSystemBars {
+        status_bar,
+        home_bar,
+        root_color_scheme,
+        root_backdrop_light,
+        root_backdrop_dark,
+    } = system_bars;
+    w.u8(codes::status_bar_appearance(*status_bar));
+    w.u8(codes::home_bar_appearance(*home_bar));
+    w.u8(codes::root_color_scheme(*root_color_scheme));
+    w.u32(*root_backdrop_light);
+    w.u32(*root_backdrop_dark);
     Ok(())
 }
 
@@ -54,6 +67,11 @@ pub(super) fn read_component(r: &mut R<'_>) -> Result<ComponentRow, BytesError> 
     let objects = r.u32()?;
     let root = read_id(r)?;
     let canvas = r.u32()?;
+    let status_bar = codes::status_bar_appearance_of(r.u8()?)?;
+    let home_bar = codes::home_bar_appearance_of(r.u8()?)?;
+    let root_color_scheme = codes::root_color_scheme_of(r.u8()?)?;
+    let root_backdrop_light = r.u32()?;
+    let root_backdrop_dark = r.u32()?;
     Ok(ComponentRow {
         name,
         props,
@@ -66,6 +84,13 @@ pub(super) fn read_component(r: &mut R<'_>) -> Result<ComponentRow, BytesError> 
         objects,
         root,
         canvas,
+        system_bars: ComponentSystemBars {
+            status_bar,
+            home_bar,
+            root_color_scheme,
+            root_backdrop_light,
+            root_backdrop_dark,
+        },
     })
 }
 

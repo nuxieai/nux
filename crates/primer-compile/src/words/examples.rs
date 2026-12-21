@@ -2267,6 +2267,38 @@ test \"the welcome opens in the dark at a larger text size\"
     drawings: &[],
 };
 
+/// A screen that configures device status bar and home indicator appearance.
+pub(super) const SYSTEM_BARS: Program = Program {
+    files: &[File {
+        path: "main.pr",
+        text: "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column status-bar=\"light-content\" home-bar=\"auto-hide\" background-color=\"#101820\"
+      text \"Hello\" color=\"#ffffff\"
+",
+    }],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};
+
 /// A list shown as rows: a `for` with its item, its index and its key,
 /// each row a component handed the item and its place.
 pub(super) const ROWS: Program = Program {

@@ -120,7 +120,7 @@
 //! | `derives` | `name`, a string; `ty`, a type row; `body`, code; `fact`, a yes or no |
 //! | `actions` | `name`, a string; `params`, a type row; `writes`, rows; `body`, code; `home`, a case of [home](#home) |
 //! | `writes` | `action`, an action row; `slot`, a slot row |
-//! | `components` | `name`, a string; `props`, `slots`, `actions`, `bindings`, `regions`, `inputs`, `engine_events`, each rows; `objects`, a `u32`; `root`, an object; `canvas`, a `u32` (0xAARRGGBB) |
+//! | `components` | `name`, a string; `props`, `slots`, `actions`, `bindings`, `regions`, `inputs`, `engine_events`, each rows; `objects`, a `u32`; `root`, an object; `canvas`, a `u32` (0xAARRGGBB); `status_bar`, a case of [status bar appearance]; `home_bar`, a case of [home bar appearance]; `root_color_scheme`, a case of [root color scheme]; `root_backdrop_light`, `root_backdrop_dark`, each a `u32` (0xAARRGGBB) |
 //! | `props` | `component`, a component row; `name`, a string; `ty`, a case of [prop type](#prop-type) |
 //! | `component_slots` | `component`, a component row; `name`, a string; `ty`, a type row; `start`, code |
 //! | `component_actions` | `component`, a component row; `name`, a string; `params`, a type row; `body`, code |
@@ -527,8 +527,10 @@ pub use write::Writer;
 /// (tag 78), `KeyFrameHaptic` (`60010`) motion parts, `LayoutCssStyle.hapticPrepare`
 /// (`61114`), and the 4-field `Device` shape (`supportsHaptics`); version 35
 /// adds `EnvField::KeyboardInsetHeight` (34), `EnvField::BottomInset` (35),
-/// and `IslandRow.{autofocus, autocomplete, return_key}` for `<input>`.
-pub const PLAN_FORMAT_VERSION: u16 = 35;
+/// and `IslandRow.{autofocus, autocomplete, return_key}` for `<input>`;
+/// version 36 adds `ComponentRow.system_bars` (`status_bar`, `home_bar`,
+/// `root_color_scheme`, `root_backdrop_light`, `root_backdrop_dark`).
+pub const PLAN_FORMAT_VERSION: u16 = 36;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";
@@ -623,6 +625,9 @@ pub enum TagTable {
     SharedElementTarget,
     SharedElementKey,
     RouteSurface,
+    StatusBarAppearance,
+    HomeBarAppearance,
+    RootColorScheme,
     EntrySurface,
 }
 

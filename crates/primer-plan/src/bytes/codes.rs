@@ -14,7 +14,10 @@
 //! table.
 
 use super::{BytesError, TagTable};
-use crate::flow::{ArmRoute, EntrySurface, Presentation, RegionKind, RouteSurface, SwipeMode, When};
+use crate::flow::{
+    ArmRoute, EntrySurface, HomeBarAppearance, Presentation, RegionKind, RootColorScheme, RouteSurface,
+    StatusBarAppearance, SwipeMode, When,
+};
 use crate::property::{FilterPart, Keywords, ShadowPart};
 use crate::tables::{Format, Home, Mode, PlanKind, Place};
 
@@ -512,6 +515,67 @@ pub(super) mod on {
     pub(in super::super) const REST: u8 = 5;
 }
 
+/// Static `status-bar=` appearance on a component's root view.
+pub(super) fn status_bar_appearance(value: StatusBarAppearance) -> u8 {
+    // A new case? Give it a number here and below, then see README.md in this folder.
+    match value {
+        StatusBarAppearance::Auto => 1,
+        StatusBarAppearance::LightContent => 2,
+        StatusBarAppearance::DarkContent => 3,
+        StatusBarAppearance::Hidden => 4,
+    }
+}
+
+pub(super) fn status_bar_appearance_of(number: u8) -> Result<StatusBarAppearance, BytesError> {
+    match number {
+        1 => Ok(StatusBarAppearance::Auto),
+        2 => Ok(StatusBarAppearance::LightContent),
+        3 => Ok(StatusBarAppearance::DarkContent),
+        4 => Ok(StatusBarAppearance::Hidden),
+        found => Err(unknown(TagTable::StatusBarAppearance, found)),
+    }
+}
+
+/// Static `home-bar=` appearance on a component's root view.
+pub(super) fn home_bar_appearance(value: HomeBarAppearance) -> u8 {
+    // A new case? Give it a number here and below, then see README.md in this folder.
+    match value {
+        HomeBarAppearance::Auto => 1,
+        HomeBarAppearance::LightContent => 2,
+        HomeBarAppearance::DarkContent => 3,
+        HomeBarAppearance::AutoHide => 4,
+    }
+}
+
+pub(super) fn home_bar_appearance_of(number: u8) -> Result<HomeBarAppearance, BytesError> {
+    match number {
+        1 => Ok(HomeBarAppearance::Auto),
+        2 => Ok(HomeBarAppearance::LightContent),
+        3 => Ok(HomeBarAppearance::DarkContent),
+        4 => Ok(HomeBarAppearance::AutoHide),
+        found => Err(unknown(TagTable::HomeBarAppearance, found)),
+    }
+}
+
+/// Static `color-scheme=` authored on a component's root view.
+pub(super) fn root_color_scheme(value: RootColorScheme) -> u8 {
+    // A new case? Give it a number here and below, then see README.md in this folder.
+    match value {
+        RootColorScheme::None => 1,
+        RootColorScheme::Light => 2,
+        RootColorScheme::Dark => 3,
+    }
+}
+
+pub(super) fn root_color_scheme_of(number: u8) -> Result<RootColorScheme, BytesError> {
+    match number {
+        1 => Ok(RootColorScheme::None),
+        2 => Ok(RootColorScheme::Light),
+        3 => Ok(RootColorScheme::Dark),
+        found => Err(unknown(TagTable::RootColorScheme, found)),
+    }
+}
+
 /// The numbers of how often an entry may start (`flow.rs`).
 pub(super) mod frequency {
     pub(in super::super) const ALWAYS: u8 = 1;
@@ -606,5 +670,8 @@ mod tests {
             shadow_part_of,
         );
         both_ways(&FilterPart::ALL, filter_part, filter_part_of);
+        both_ways(&StatusBarAppearance::ALL, status_bar_appearance, status_bar_appearance_of);
+        both_ways(&HomeBarAppearance::ALL, home_bar_appearance, home_bar_appearance_of);
+        both_ways(&RootColorScheme::ALL, root_color_scheme, root_color_scheme_of);
     }
 }

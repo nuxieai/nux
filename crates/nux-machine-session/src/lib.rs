@@ -58,6 +58,7 @@ pub use adopt::{AdoptRefused, AdoptedComponentView, ElementKey, IdRemap, SlotAdo
 pub use input::HoveredTarget;
 pub use nux_conversation::CopyHeld;
 pub use nux_machine::{WebReturnMode, Write};
+pub use primer_plan::ResolvedSystemBars;
 pub use nux_scene_driver::{
     IslandOption, IslandState, PressTarget, SceneTarget, SwipeTarget, VIDEO_EVENT_DURATIONCHANGE, VIDEO_EVENT_ENDED, VIDEO_EVENT_PAUSE, VIDEO_EVENT_PLAYING, VIDEO_EVENT_TIMEUPDATE, VideoEvent,
 };

@@ -1484,6 +1484,8 @@ impl<'a> Checker<'a> {
             progress: None,
             appearance: None,
             scheme: None,
+            status_bar: None,
+            home_bar: None,
             picture: None,
             picture_placeholder: false,
             picture_choices: None,

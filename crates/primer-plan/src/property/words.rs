@@ -31,6 +31,10 @@ pub const PRESENTATIONEND: &str = "presentationend";
 pub const PRESENTATION_TIMING: &str = "presentation-timing";
 /// `shared-element="hero"`: dynamic shared-element flight key.
 pub const SHARED_ELEMENT: &str = "shared-element";
+/// `status-bar=...`: system status bar appearance on a component's root element.
+pub const STATUS_BAR: &str = "status-bar";
+/// `home-bar=...`: system home/navigation bar appearance on a component's root element.
+pub const HOME_BAR: &str = "home-bar";
 /// `ended=done`: the action a `video` runs when playback reaches the end.
 pub const VIDEO_ENDED: &str = "ended";
 /// `pause=on_pause`: the action a `video` runs when playback pauses.
@@ -93,6 +97,17 @@ pub fn is_control_state_key(key: &str) -> bool {
             | CONTROL_OPTION_LABEL
             | CONTROL_OPTION_DISABLED
     )
+}
+/// System-bar live-state keys (`status-bar`, `home-bar`) evaluated into
+/// `ComponentView::written` and consumed by hosts via `Session::system_bars`.
+pub fn is_system_bar_key(key: &str) -> bool {
+    matches!(key, STATUS_BAR | HOME_BAR)
+}
+
+/// Binding keys evaluated by `nux-machine` into `ComponentView::written`
+/// for host consumption rather than direct engine scene-object writes.
+pub fn is_host_state_key(key: &str) -> bool {
+    is_control_state_key(key) || is_system_bar_key(key)
 }
 /// `italic`: the slant that is not upright, as `font-style` and a font's
 /// file line write it (`400 italic = "assets/brand-italic.ttf"`).

@@ -4734,6 +4734,8 @@ fn covered_element(element: &ElementDecl) {
         progress,
         appearance: _,
         scheme: _,  // the colors in it and in what it holds (`look::inks`)
+        status_bar: _, // emitted as `ComponentRow.system_bars` and optional root binding (`view::emit_system_bars`)
+        home_bar: _,   // emitted as `ComponentRow.system_bars` and optional root binding (`view::emit_system_bars`)
         picture: _,             // the scene's own records, an image under its box and the file's asset (`scene::Scene::assets`)
         picture_placeholder: _, // explicit empty placeholder `image ""`: LayoutComponent box with neutral placeholder fill when unstyled
         picture_choices: _,     // multi-choice publish-time media pictures, one `ImageBase` per choice bound on `display`
@@ -5203,6 +5205,8 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                 progress,
                 appearance: _,
                 scheme: _,
+                status_bar,
+                home_bar,
                 picture: _,
                 picture_placeholder: _,
                 picture_choices,
@@ -5238,6 +5242,8 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
             if content.as_ref().is_some_and(|c| content_uses_device_supports_haptics(c, device_shape, meter))
                 || disabled.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
                 || shared_element.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                || status_bar.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
+                || home_bar.as_ref().is_some_and(|s| shown_uses_device_supports_haptics(s, device_shape, meter))
                 || press.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
                 || swiperight.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
                 || swipeleft.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
