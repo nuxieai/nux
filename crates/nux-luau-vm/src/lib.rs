@@ -79,9 +79,10 @@ pub use bytecode::validate::{
 };
 pub use bytecode::{VERSION_MAX as BYTECODE_VERSION_MAX, VERSION_MIN as BYTECODE_VERSION_MIN};
 pub use embed::{
-    AnyUserData, Buffer, DirectField, FromLua, FromLuaMulti, Function, HostContFn, HostCtx, HostFn,
-    HostValue, InterruptFn, IntoLua, IntoLuaMulti, LightUserData, LuaString, MultiValue,
-    RegistryKey, RunState, StackInfo, Table, Thread, ThreadState, UserDataType, Value, Vm,
+    AnyUserData, Buffer, DirectField, ErasedUserData, FromLua, FromLuaMulti, Function, HostContFn,
+    HostCtx, HostFn, HostValue, InterruptFn, IntoLua, IntoLuaMulti, LightUserData, LuaString,
+    MultiValue, NativeHostFn, RegistryKey, RunState, StackInfo, Table, Thread, ThreadState,
+    UserDataType, Value, Vm,
 };
 /// The bytecode format as plain data: opcode numbers and lengths, the checked
 /// op byte to [`Opcode`](bytecode_format::Opcode) conversion, and the

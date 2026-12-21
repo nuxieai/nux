@@ -296,6 +296,25 @@ impl<H: Host> std::ops::DerefMut for HostedVm<H> {
     }
 }
 
+impl Core {
+    /// C++ `luaL_openlibs`, compiled once across every host.
+    #[inline(never)]
+    pub(crate) fn open_libs(&mut self) -> VmResult<()> {
+        crate::libs::base::open(self)?;
+        crate::libs::coroutine::open(self)?;
+        crate::libs::string::open(self)?;
+        crate::libs::table::open(self)?;
+        crate::libs::math::open(self)?;
+        crate::libs::bit32::open(self)?;
+        crate::libs::buffer::open(self)?;
+        crate::libs::vector::open(self)?;
+        crate::libs::utf8::open(self)?;
+        crate::libs::os::open(self)?;
+        crate::libs::debug::open(self)?;
+        Ok(())
+    }
+}
+
 impl<H: Host> HostedVm<H> {
     pub(crate) fn from_core(core: Core, host: H) -> HostedVm<H> {
         HostedVm {
@@ -330,19 +349,7 @@ impl<H: Host> HostedVm<H> {
 
     /// C++ `luaL_openlibs`.
     pub(crate) fn open_libs(&mut self) -> VmResult<()> {
-        let core = &mut self.core;
-        crate::libs::base::open(core)?;
-        crate::libs::coroutine::open(core)?;
-        crate::libs::string::open(core)?;
-        crate::libs::table::open(core)?;
-        crate::libs::math::open(core)?;
-        crate::libs::bit32::open(core)?;
-        crate::libs::buffer::open(core)?;
-        crate::libs::vector::open(core)?;
-        crate::libs::utf8::open(core)?;
-        crate::libs::os::open(core)?;
-        crate::libs::debug::open(core)?;
-        Ok(())
+        self.core.open_libs()
     }
 
     /// Refuses the API on top of a main thread parked in a yield.

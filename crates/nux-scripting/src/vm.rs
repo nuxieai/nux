@@ -3235,9 +3235,16 @@ impl ScriptVm {
         self.image_decode_absent.set(false);
         view_model::install_property_binding_support(&self.lua)?;
 
-        let late = self
-            .lua
-            .create_function(|_, _: MultiValue| Ok(Value::Nil))?;
+        let late = {
+            let raw = self.lua.with_vm(|vm| {
+                vm.create_fn("luaur-rt-callback", |ctx| {
+                    ctx.push(crate::luau::vm::Value::Nil)?;
+                    Ok(1)
+                })
+                .map_err(Error::from)
+            })?;
+            self.lua.wrap_vm_function(raw)
+        };
         self.lua.globals().set("late", late)?;
 
         // Apply the host's initial sequence before sandboxing or importing scripts.
@@ -3512,7 +3519,7 @@ impl ScriptVm {
         let _ = cache;
         let require = {
             let raw = self.lua.with_vm(|vm| {
-                vm.create_host_function("luaur-rt-c-function", require_registered_module)
+                vm.create_fn("luaur-rt-c-function", require_registered_module)
                     .map_err(Error::from)
             })?;
             self.lua.wrap_vm_function(raw)

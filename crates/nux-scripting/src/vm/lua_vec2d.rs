@@ -22,8 +22,6 @@ const VECTOR_INSTANCE_METHODS: [&str; 9] = [
     "writeVec4",
 ];
 
-type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
-
 // Coarsely translated from nux-runtime/src/lua/math/lua_vec2d.cpp. The C++
 // API is a static-method table; __call retains the constructor shape exposed
 // by the initial Rust scripting seam.
@@ -34,33 +32,33 @@ pub(super) fn install_vector_global(lua: &Lua) -> Result<()> {
     lua.with_vm(|vm| {
         let mut install = || -> std::result::Result<(), vm::Error> {
             let vector = vm.create_table()?;
-            for (name, function) in [
-                ("distance", vec_distance as HostFn),
-                ("distanceSquared", vec_distance_squared),
-                ("dot", vec_dot),
-                ("cross", vec_cross),
-                ("cross3", vec_cross3),
-                ("scaleAndAdd", vec_scale_and_add),
-                ("scaleAndSub", vec_scale_and_sub),
-                ("lerp", vec_lerp),
-                ("xy", vec_xy),
-                ("xyz", vec_xyz),
-                ("origin", vec_origin),
-                ("length", vec_length),
-                ("lengthSquared", vec_length_squared),
-                ("normalized", vec_normalized),
-                ("writeToBuffer", vec_write_to_buffer),
-                ("writeVec4", vec_write_vec4),
-            ] {
-                let f = vm.create_host_function(name, function)?;
-                vector.set(vm, name, f)?;
-            }
+            vm.register_fns(
+                &vector,
+                &[
+                    ("distance", vec_distance),
+                    ("distanceSquared", vec_distance_squared),
+                    ("dot", vec_dot),
+                    ("cross", vec_cross),
+                    ("cross3", vec_cross3),
+                    ("scaleAndAdd", vec_scale_and_add),
+                    ("scaleAndSub", vec_scale_and_sub),
+                    ("lerp", vec_lerp),
+                    ("xy", vec_xy),
+                    ("xyz", vec_xyz),
+                    ("origin", vec_origin),
+                    ("length", vec_length),
+                    ("lengthSquared", vec_length_squared),
+                    ("normalized", vec_normalized),
+                    ("writeToBuffer", vec_write_to_buffer),
+                    ("writeVec4", vec_write_vec4),
+                ],
+            )?;
 
             let metatable = vm.create_table()?;
-            let call = vm.create_host_function("__call", vec_call)?;
+            let call = vm.create_fn("__call", vec_call)?;
             metatable.set(vm, "__call", call)?;
 
-            let fallback = vm.create_host_function("__index", vec_index_fallback)?;
+            let fallback = vm.create_fn("__index", vec_index_fallback)?;
 
             // Register in VM registry for `vec_index_fallback` lookup and to bridge
             // cleanly to `install_vm_constructors` / `methods_first_index`.

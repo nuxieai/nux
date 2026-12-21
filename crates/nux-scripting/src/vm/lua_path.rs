@@ -28,6 +28,7 @@ use nux_runtime::source::{
 use super::host_memory_budget::{HostMemoryCharge, grown_capacity};
 use super::lua_artboards::ScriptedNode as LuaScriptedNode;
 use super::lua_mat2d::{MAT2D_USERDATA_TAG, ScriptedMat2D};
+use super::userdata_tags::HostFn;
 
 const PATH_USERDATA_TAG: u8 = super::userdata_tags::PATH;
 const PATH_COMMAND_USERDATA_TAG: u8 = super::userdata_tags::PATH_COMMAND;
@@ -38,8 +39,6 @@ const PATH_METHODS_KEY: &str = "nuxie.path.methods";
 const CONTOUR_MEASURE_METHODS_KEY: &str = "nuxie.contour_measure.methods";
 const PATH_MEASURE_METHODS_KEY: &str = "nuxie.path_measure.methods";
 
-type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
-
 struct PathTagsInstalled;
 
 fn ensure_path_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
@@ -48,66 +47,60 @@ fn ensure_path_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     }
 
     let path_methods = vm.create_table()?;
-    for (name, function) in [
-        ("moveTo", path_move_to as HostFn),
-        ("lineTo", path_line_to),
-        ("quadTo", path_quad_to),
-        ("cubicTo", path_cubic_to),
-        ("close", path_close),
-        ("reset", path_reset),
-        ("add", path_add),
-        ("contours", path_contours),
-        ("measure", path_measure),
-    ] {
-        let f = vm.create_host_function(name, function)?;
-        path_methods.set(vm, name, f)?;
-    }
+    vm.register_fns(
+        &path_methods,
+        &[
+            ("moveTo", path_move_to),
+            ("lineTo", path_line_to),
+            ("quadTo", path_quad_to),
+            ("cubicTo", path_cubic_to),
+            ("close", path_close),
+            ("reset", path_reset),
+            ("add", path_add),
+            ("contours", path_contours),
+            ("measure", path_measure),
+        ],
+    )?;
     path_methods.set_readonly(vm, true)?;
     vm.set_named_registry_value(PATH_METHODS_KEY, &path_methods)?;
 
     let path_mt = vm.create_table()?;
-    for (name, function) in [
-        ("__index", path_index as HostFn),
-        ("__len", path_len),
-        ("__namecall", path_namecall),
-    ] {
-        let f = vm.create_host_function(name, function)?;
-        path_mt.set(vm, name, f)?;
-    }
+    vm.register_fns(
+        &path_mt,
+        &[
+            ("__index", path_index),
+            ("__len", path_len),
+            ("__namecall", path_namecall),
+        ],
+    )?;
     path_mt.set_readonly(vm, true)?;
     super::userdata_tags::install_builtin_tag_metatable(vm, PATH_USERDATA_TAG, &path_mt)?;
 
     let cmd_mt = vm.create_table()?;
-    for (name, function) in [
-        ("__index", path_command_index as HostFn),
-        ("__len", path_command_len),
-    ] {
-        let f = vm.create_host_function(name, function)?;
-        cmd_mt.set(vm, name, f)?;
-    }
+    vm.register_fns(
+        &cmd_mt,
+        &[("__index", path_command_index), ("__len", path_command_len)],
+    )?;
     cmd_mt.set_readonly(vm, true)?;
     super::userdata_tags::install_builtin_tag_metatable(vm, PATH_COMMAND_USERDATA_TAG, &cmd_mt)?;
 
     let contour_methods = vm.create_table()?;
-    for (name, function) in [
-        ("positionAndTangent", contour_position_and_tangent as HostFn),
-        ("warp", contour_warp),
-        ("extract", contour_extract),
-    ] {
-        let f = vm.create_host_function(name, function)?;
-        contour_methods.set(vm, name, f)?;
-    }
+    vm.register_fns(
+        &contour_methods,
+        &[
+            ("positionAndTangent", contour_position_and_tangent),
+            ("warp", contour_warp),
+            ("extract", contour_extract),
+        ],
+    )?;
     contour_methods.set_readonly(vm, true)?;
     vm.set_named_registry_value(CONTOUR_MEASURE_METHODS_KEY, &contour_methods)?;
 
     let contour_mt = vm.create_table()?;
-    for (name, function) in [
-        ("__index", contour_index as HostFn),
-        ("__namecall", contour_namecall),
-    ] {
-        let f = vm.create_host_function(name, function)?;
-        contour_mt.set(vm, name, f)?;
-    }
+    vm.register_fns(
+        &contour_mt,
+        &[("__index", contour_index), ("__namecall", contour_namecall)],
+    )?;
     contour_mt.set_readonly(vm, true)?;
     super::userdata_tags::install_builtin_tag_metatable(
         vm,
@@ -120,28 +113,25 @@ fn ensure_path_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     )?;
 
     let measure_methods = vm.create_table()?;
-    for (name, function) in [
-        (
-            "positionAndTangent",
-            path_measure_position_and_tangent as HostFn,
-        ),
-        ("warp", path_measure_warp),
-        ("extract", path_measure_extract),
-    ] {
-        let f = vm.create_host_function(name, function)?;
-        measure_methods.set(vm, name, f)?;
-    }
+    vm.register_fns(
+        &measure_methods,
+        &[
+            ("positionAndTangent", path_measure_position_and_tangent),
+            ("warp", path_measure_warp),
+            ("extract", path_measure_extract),
+        ],
+    )?;
     measure_methods.set_readonly(vm, true)?;
     vm.set_named_registry_value(PATH_MEASURE_METHODS_KEY, &measure_methods)?;
 
     let measure_mt = vm.create_table()?;
-    for (name, function) in [
-        ("__index", path_measure_index as HostFn),
-        ("__namecall", path_measure_namecall),
-    ] {
-        let f = vm.create_host_function(name, function)?;
-        measure_mt.set(vm, name, f)?;
-    }
+    vm.register_fns(
+        &measure_mt,
+        &[
+            ("__index", path_measure_index),
+            ("__namecall", path_measure_namecall),
+        ],
+    )?;
     measure_mt.set_readonly(vm, true)?;
     super::userdata_tags::install_builtin_tag_metatable(
         vm,
@@ -1295,7 +1285,7 @@ pub(super) fn install_path_global(lua: &Lua) -> Result<()> {
         let mut install = || -> std::result::Result<(), vm::Error> {
             ensure_path_tags(vm)?;
             let table = vm.create_table()?;
-            let new_fn = vm.create_host_function("new", path_new)?;
+            let new_fn = vm.create_fn("new", path_new)?;
             table.set(vm, "new", new_fn)?;
             table.set_readonly(vm, true)?;
             let globals = vm.globals()?;

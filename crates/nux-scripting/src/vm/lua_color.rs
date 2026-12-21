@@ -7,28 +7,26 @@ use crate::luau::{Error, Lua, Result};
 use nux_render_api::ColorInt;
 use nux_runtime::source::shapes::paint::color::color_lerp;
 
-type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
-
 pub(super) fn install_color_global(lua: &Lua) -> Result<()> {
     lua.with_vm(|vm| install(vm).map_err(Error::from))
 }
 
 fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     let table = vm.create_table()?;
-    for (name, function) in [
-        ("red", color_red as HostFn),
-        ("green", color_green),
-        ("blue", color_blue),
-        ("alpha", color_alpha),
-        ("opacity", color_opacity),
-        ("lerp", color_lerp_fn),
-        ("rgb", color_rgb),
-        ("rgba", color_rgba),
-        ("toFloat", color_to_float),
-    ] {
-        let f = vm.create_host_function(name, function)?;
-        table.set(vm, name, f)?;
-    }
+    vm.register_fns(
+        &table,
+        &[
+            ("red", color_red),
+            ("green", color_green),
+            ("blue", color_blue),
+            ("alpha", color_alpha),
+            ("opacity", color_opacity),
+            ("lerp", color_lerp_fn),
+            ("rgb", color_rgb),
+            ("rgba", color_rgba),
+            ("toFloat", color_to_float),
+        ],
+    )?;
     table.set_readonly(vm, true)?;
     let globals = vm.globals()?;
     globals.set(vm, "Color", table)

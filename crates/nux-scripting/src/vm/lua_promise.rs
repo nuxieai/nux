@@ -142,7 +142,7 @@ fn new_promise_fn(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
 fn new_async_thread_function(lua: &Lua) -> Result<Function> {
     use crate::luau::vm;
     let raw = lua.with_vm(|vm| {
-        vm.create_host_function("luaur-rt-c-function", |ctx| {
+        vm.create_fn("luaur-rt-c-function", |ctx| {
             let body = match ctx.check_any(1)? {
                 vm::Value::Function(f) => f,
                 _ => return Err(ctx.type_error(1, "function")),

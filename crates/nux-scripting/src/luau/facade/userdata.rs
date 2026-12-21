@@ -29,6 +29,7 @@ pub struct AnyUserData {
 }
 
 impl AnyUserData {
+    #[inline(never)]
     pub(crate) fn wrap(lua: &Lua, vm: &vm::Vm, raw: vm::AnyUserData) -> AnyUserData {
         let payload = raw.payload(vm).ok();
         AnyUserData {
