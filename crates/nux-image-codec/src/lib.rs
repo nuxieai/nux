@@ -1610,6 +1610,9 @@ fn is_complete_vp8_payload(payload: &[u8]) -> bool {
     let Ok(first_part_size) = usize::try_from(u32::from_le_bytes([ft0, ft1, ft2, 0]) >> 5) else {
         return false;
     };
+    if first_part_size == 0 {
+        return false;
+    }
     let Some(min_payload) = 10usize.checked_add(first_part_size) else {
         return false;
     };
@@ -3004,6 +3007,14 @@ mod preflight_tests {
         short_vp8_chunk.extend_from_slice(&valid_vp8_chunk[8..18]);
         let truncated_anmf = make_anim_webp(&short_vp8_chunk);
         assert_eq!(validate_encoded_container_complete(&truncated_anmf), None);
+        // Header-only 10-byte VP8 chunk with zeroed first_part_size bits must also be rejected.
+        let mut zero_part_vp8_chunk = Vec::new();
+        zero_part_vp8_chunk.extend_from_slice(b"VP8 ");
+        zero_part_vp8_chunk.extend_from_slice(&10u32.to_le_bytes());
+        zero_part_vp8_chunk.extend_from_slice(&[0x10, 0x00, 0x00]); // keyframe, show=1, first_part_size=0
+        zero_part_vp8_chunk.extend_from_slice(&[0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00]);
+        let zero_part_anmf = make_anim_webp(&zero_part_vp8_chunk);
+        assert_eq!(validate_encoded_container_complete(&zero_part_anmf), None);
 
         // Oversized dimensions with complete container framing must still be rejected:
         // - > MAX_IMAGE_DIMENSION (8193x1)

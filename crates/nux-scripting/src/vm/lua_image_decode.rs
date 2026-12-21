@@ -205,16 +205,17 @@ pub(super) fn default_decoder() -> Arc<dyn ScriptImageDecoder> {
     Arc::new(RustScriptImageDecoder)
 }
 
-/// One request counted in flight, from submit until its task or its
-/// completion is dropped, on whichever thread that is. Dropping it also
-/// marks the request's buffers released.
+/// One request counted in flight, from submit until its task, async handle, or
+/// completion is dropped, on whichever thread that is. Owning the request's
+/// initial [`HostMemoryCharge`] ensures cancelled requests refund immediately
+/// when their buffers are released without waiting for another VM poll.
 struct InFlight {
     count: Arc<AtomicUsize>,
-    released: Arc<AtomicBool>,
+    charge: Option<HostMemoryCharge>,
 }
 
 impl InFlight {
-    fn admit(count: &Arc<AtomicUsize>) -> Option<Self> {
+    fn admit(count: &Arc<AtomicUsize>, charge: HostMemoryCharge) -> Option<Self> {
         count
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < MAX_IMAGE_DECODES_IN_FLIGHT).then(|| current.saturating_add(1))
@@ -222,20 +223,22 @@ impl InFlight {
             .ok()
             .map(|_| Self {
                 count: Arc::clone(count),
-                released: Arc::new(AtomicBool::new(false)),
+                charge: Some(charge),
             })
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
+        // Refund before releasing the in-flight slot so any observer that sees
+        // `in_flight == 0` with Acquire ordering also observes the refunded budget.
+        let _ = self.charge.take();
         // Every token was counted when admitted, so this never goes below 0.
         let _ = self
             .count
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 Some(current.saturating_sub(1))
             });
-        self.released.store(true, Ordering::Release);
     }
 }
 
@@ -390,17 +393,6 @@ struct PendingDecode {
     promise: RegistryKey,
     cancellation: Option<WorkCancellationHandle>,
     cancelled: Arc<AtomicBool>,
-    /// The encoded copy and the preflight decoded image, until the promise
-    /// settles; the settled image is then the VM's buffer. A cancelled request
-    /// keeps it until its task or async handle lets go of the buffers.
-    charge: HostMemoryCharge,
-    released: Arc<AtomicBool>,
-}
-
-/// A cancelled request whose task may still hold its buffers.
-struct CancelledDecode {
-    released: Arc<AtomicBool>,
-    _charge: HostMemoryCharge,
 }
 
 pub(super) struct ImageDecodeRegistry {
@@ -410,8 +402,6 @@ pub(super) struct ImageDecodeRegistry {
     pending: RefCell<HashMap<u64, PendingDecode>>,
     completions: Arc<Mutex<CompletionQueue>>,
     in_flight: Arc<AtomicUsize>,
-    /// At most `MAX_IMAGE_DECODES_IN_FLIGHT`: each holds an in-flight slot.
-    cancelled: RefCell<Vec<CancelledDecode>>,
 }
 
 impl ImageDecodeRegistry {
@@ -423,7 +413,6 @@ impl ImageDecodeRegistry {
             pending: RefCell::new(HashMap::new()),
             completions: Arc::new(Mutex::new(CompletionQueue::default())),
             in_flight: Arc::new(AtomicUsize::new(0)),
-            cancelled: RefCell::new(Vec::new()),
         }
     }
 
@@ -456,23 +445,6 @@ impl ImageDecodeRegistry {
             if let Some(cancellation) = pending.cancellation {
                 cancellation.cancel();
             }
-            self.release_cancelled();
-            if !pending.released.load(Ordering::Acquire)
-                && let Ok(mut cancelled) = self.cancelled.try_borrow_mut()
-            {
-                // Within the in-flight cap the slots were reserved at start.
-                cancelled.push(CancelledDecode {
-                    released: pending.released,
-                    _charge: pending.charge,
-                });
-            }
-        }
-    }
-
-    /// Refunds cancelled requests whose tasks have let go of their buffers.
-    fn release_cancelled(&self) {
-        if let Ok(mut cancelled) = self.cancelled.try_borrow_mut() {
-            cancelled.retain(|cancelled| !cancelled.released.load(Ordering::Acquire));
         }
     }
 
@@ -526,16 +498,17 @@ pub(super) fn start(lua: &Lua, encoded: Buffer) -> Result<AnyUserData> {
     }
 
     let registry = registry(lua)?;
-    registry.release_cancelled();
-    let in_flight = InFlight::admit(&registry.in_flight).ok_or_else(|| {
-        crate::luau::Error::runtime(format!(
-            "decodeImage: at most {MAX_IMAGE_DECODES_IN_FLIGHT} images may be decoding at once"
-        ))
-    })?;
     // The copy is charged before it is made, the decoded image before it is
     // submitted, from the header. If a custom host decoder later produces
     // larger pixels (or decodes bytes without a recognized header), any delta
     // is charged before the decoded pixels enter the completion queue.
+    // Check in-flight cap before charging so rejected 17th requests fail with
+    // the in-flight error even under a tight memory budget.
+    if registry.in_flight.load(Ordering::Acquire) >= MAX_IMAGE_DECODES_IN_FLIGHT {
+        return Err(crate::luau::Error::runtime(format!(
+            "decodeImage: at most {MAX_IMAGE_DECODES_IN_FLIGHT} images may be decoding at once"
+        )));
+    }
     let budget = HostMemoryBudget::for_lua(lua)?;
     let mut charge = HostMemoryCharge::for_lua(lua, encoded.len())?;
     let encoded = encoded.to_vec();
@@ -543,7 +516,11 @@ pub(super) fn start(lua: &Lua, encoded: Buffer) -> Result<AnyUserData> {
         .and_then(|image| decoded_rgba_len(image.width, image.height))
         .unwrap_or(0);
     charge.grow(decoded_bytes)?;
-    let released = Arc::clone(&in_flight.released);
+    let in_flight = InFlight::admit(&registry.in_flight, charge).ok_or_else(|| {
+        crate::luau::Error::runtime(format!(
+            "decodeImage: at most {MAX_IMAGE_DECODES_IN_FLIGHT} images may be decoding at once"
+        ))
+    })?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let promise = lua_promise::new_pending(lua)?;
     let promise_ref = lua.create_registry_value(promise.clone())?;
@@ -560,8 +537,6 @@ pub(super) fn start(lua: &Lua, encoded: Buffer) -> Result<AnyUserData> {
             promise: promise_ref,
             cancellation: None,
             cancelled: Arc::clone(&cancelled),
-            charge,
-            released,
         },
     );
 
@@ -688,7 +663,6 @@ pub(super) fn poll_registry_completed(
             }
         }
     }
-    registry.release_cancelled();
     Ok(settled)
 }
 
@@ -1354,7 +1328,8 @@ mod custom_decoder_tests {
         assert!(oom_err.contains("40-byte host memory budget"), "{oom_err}");
 
         // 3. Cancelling an in-flight async decode sets `handle.is_cancelled()`
-        //    and retains its encoded charge until the handle drops.
+        //    and retains its encoded charge until the handle drops, then refunds
+        //    immediately on drop WITHOUT needing another `poll_async_work`.
         exec_source_via_bytecode(
             &vm,
             "async_cancel",
@@ -1362,10 +1337,14 @@ mod custom_decoder_tests {
         );
         let (_, cancel_handle) = lock_unpoisoned(&pending).pop().expect("cancel handle");
         assert!(cancel_handle.is_cancelled());
+        assert!(!RuntimeScriptingVm::has_pending_async_work(&vm));
         assert_eq!(budget.used(), 8);
         drop(cancel_handle);
-        assert!(!RuntimeScriptingVm::poll_async_work(&vm).expect("poll cancel"));
-        assert_eq!(budget.used(), 0);
+        assert_eq!(
+            budget.used(),
+            0,
+            "dropping a cancelled async handle must refund HostMemoryBudget immediately without polling"
+        );
 
         // 4. Dropping an unsettled async handle without calling resolve/reject
         //    fails closed with DECODE_ERROR instead of hanging the promise.
