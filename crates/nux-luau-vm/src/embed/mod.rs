@@ -33,7 +33,7 @@ mod run;
 #[cfg(test)]
 mod tests;
 
-pub use compat::{HostContFn, HostFn, InterruptFn, Vm};
+pub use compat::{ErasedUserData, HostContFn, HostFn, InterruptFn, NativeHostFn, Vm};
 pub use convert::{FromLua, FromLuaMulti, IntoLua, IntoLuaMulti};
 pub use handle::{
     AnyUserData, Buffer, Function, LightUserData, LuaString, MultiValue, Table, Thread, Value,
@@ -83,12 +83,10 @@ use crate::heap::Function as HeapFunction;
 use crate::host::{CallStatus, HostError, HostErrorKind, HostedCtx};
 use crate::hosted::{Lent, LoanFamily, NoLoan};
 use crate::native::Args;
-use crate::thread::{CoStatus, ThreadStatus};
-use crate::userdata::UTAG_LIMIT;
-use crate::value::{TableId, UdId, Value as RawValue};
+use crate::thread::ThreadStatus;
+use crate::value::{TableId, Value as RawValue};
 use crate::vm::{Core, MIN_STACK, MULTRET};
-use compat::Compat;
-use compat::Payload;
+use compat::{Compat, CompatCore, HostCallable, Payload};
 use convert::conversion;
 use handle::Handle;
 
@@ -132,7 +130,7 @@ impl DirectFields {
     }
 }
 
-type DirectGetter = Rc<dyn Fn(&dyn Any) -> Option<f64>>;
+pub(crate) type DirectGetter = Rc<dyn Fn(&dyn Any) -> Option<f64>>;
 
 /// One direct field: its key and its getter on the payload.
 pub type DirectField<'a, T> = (&'a str, fn(&T) -> f64);
@@ -141,113 +139,69 @@ pub type DirectField<'a, T> = (&'a str, fn(&T) -> f64);
 
 impl<L: LoanFamily> Vm<L> {
     /// The raw value of a handle value; an error for another VM's handle.
+    #[inline]
     pub(crate) fn lower(&self, v: &Value) -> Result<RawValue, Error> {
-        Ok(match v {
-            Value::Nil => RawValue::Nil,
-            Value::Boolean(b) => RawValue::Boolean(*b),
-            Value::Number(n) => RawValue::Number(*n),
-            Value::Integer(i) => RawValue::Integer(*i),
-            Value::Vector(v) => RawValue::Vector(*v),
-            Value::LightUserData(l) => RawValue::LightUserdata(l.ptr, l.tag),
-            Value::String(h) => self.roots.get(h.0.root())?,
-            Value::Table(h) => self.roots.get(h.0.root())?,
-            Value::Function(h) => self.roots.get(h.0.root())?,
-            Value::Thread(h) => self.roots.get(h.0.root())?,
-            Value::UserData(h) => self.roots.get(h.0.root())?,
-            Value::Buffer(h) => self.roots.get(h.0.root())?,
-        })
+        CompatCore::lower(&self.core, v)
     }
-}
 
-impl<L: LoanFamily> Vm<L> {
     /// The handle form of a raw value (objects get a rooted handle).
+    #[inline]
     pub(crate) fn wrap(&mut self, v: RawValue) -> Result<Value, Error> {
-        let object = |vm: &mut Vm<L>, v| vm.new_handle(v);
-        Ok(match v {
-            RawValue::Nil | RawValue::UpRef(_) => Value::Nil,
-            RawValue::Boolean(b) => Value::Boolean(b),
-            RawValue::Number(n) => Value::Number(n),
-            RawValue::Integer(i) => Value::Integer(i),
-            RawValue::Vector(v) => Value::Vector(v),
-            RawValue::LightUserdata(ptr, tag) => Value::LightUserData(LightUserData { ptr, tag }),
-            RawValue::String(_) => Value::String(LuaString(object(self, v)?)),
-            RawValue::Table(_) => Value::Table(Table(object(self, v)?)),
-            RawValue::Function(_) => Value::Function(Function(object(self, v)?)),
-            RawValue::Thread(_) => Value::Thread(Thread(object(self, v)?)),
-            RawValue::Buffer(_) => Value::Buffer(Buffer(object(self, v)?)),
-            RawValue::Userdata(_) => Value::UserData(AnyUserData(object(self, v)?)),
-        })
+        self.host.state.wrap(&mut self.core, v)
     }
 
-    /// Converts and lowers `v`. The returned `Value` holds the handle that
-    /// roots the raw value: keep it alive until the raw value is stored or
-    /// on the stack, since any later conversion or allocation can collect.
-    fn lower_into(&mut self, v: impl IntoLua) -> Result<(RawValue, Value), Error> {
-        let v = v.into_lua(self)?;
-        Ok((self.lower(&v)?, v))
-    }
-
+    #[inline]
     fn table_id(&self, h: &Handle) -> Result<TableId, Error> {
-        match self.handle_value(h)? {
-            RawValue::Table(id) => Ok(id),
-            other => Err(Error::Host(format!(
-                "expected a table, got {}",
-                other.type_name()
-            ))),
-        }
-    }
-
-    fn ud_id(&self, h: &Handle) -> Result<UdId, Error> {
-        match self.handle_value(h)? {
-            RawValue::Userdata(id) => Ok(id),
-            other => Err(Error::Host(format!(
-                "expected a userdata, got {}",
-                other.type_name()
-            ))),
-        }
-    }
-
-    /// The type name of a value, as `typeof` sees it (`__type` honored for
-    /// userdata), for conversion errors.
-    pub(crate) fn value_type_name(&self, v: &Value) -> String {
-        match self.lower(v) {
-            Ok(raw) => self.obj_type_name(raw),
-            Err(_) => v.type_name().to_owned(),
-        }
+        CompatCore::table_id(&self.core, h)
     }
 
     // ---- protection ----------------------------------------------------
 
+    #[inline(never)]
+    fn protect_enter(&mut self) -> Result<(usize, usize, crate::call::Saved), Error> {
+        self.check_entry()?;
+        self.drain_freed();
+        Ok((
+            self.frames_observed().len(),
+            self.exec.top,
+            self.saved_calls(),
+        ))
+    }
+
+    #[inline(never)]
+    fn protect_err(
+        &mut self,
+        (depth, top, saved): (usize, usize, crate::call::Saved),
+        throw: Throw,
+    ) -> Error {
+        let err = self
+            .host
+            .state
+            .protect_err_core(&mut self.core, depth, top, saved, throw);
+        self.drain_freed();
+        err
+    }
+
     /// Runs `op` as a protected call from the host: an error unwinds the
     /// frames and stack it left and is rendered.
+    #[inline]
     pub(crate) fn protect<R>(
         &mut self,
         op: impl FnOnce(&mut Vm<L>) -> VmResult<R>,
     ) -> Result<R, Error> {
-        self.check_entry()?;
-        self.drain_freed();
-        let (depth, top, saved) = (
-            self.frames_observed().len(),
-            self.exec.top,
-            self.saved_calls(),
-        );
-        let result = match op(self) {
-            Ok(r) => Ok(r),
-            Err(throw) => {
-                self.unwind(depth, top, saved);
-                self.exec.top = top;
-                if depth == 0 {
-                    self.request.clear();
-                }
-                Err(self.render_error(throw))
+        let saved = self.protect_enter()?;
+        match op(self) {
+            Ok(r) => {
+                self.drain_freed();
+                Ok(r)
             }
-        };
-        self.drain_freed();
-        result
+            Err(throw) => Err(self.protect_err(saved, throw)),
+        }
     }
 
     /// The safepoint at the end of a top-level operation (nothing on the
     /// stack is live there; handles are roots).
+    #[inline(never)]
     pub(crate) fn settle(&mut self) {
         if self.host_depth == 0 && !self.has_frames() && self.current == self.main_thread {
             self.exec.top = 0;
@@ -256,6 +210,7 @@ impl<L: LoanFamily> Vm<L> {
     }
 
     /// `protect`, then the result as a handle value, then `settle`.
+    #[inline]
     fn protect_value(
         &mut self,
         op: impl FnOnce(&mut Vm<L>) -> VmResult<RawValue>,
@@ -342,8 +297,13 @@ impl<L: LoanFamily> Vm<L> {
     }
 
     /// An interned string (C++ `lua_pushlstring`).
+    #[inline]
     pub fn create_string(&mut self, bytes: impl AsRef<[u8]>) -> Result<LuaString, Error> {
-        let bytes = bytes.as_ref();
+        self.create_string_bytes(bytes.as_ref())
+    }
+
+    #[inline(never)]
+    fn create_string_bytes(&mut self, bytes: &[u8]) -> Result<LuaString, Error> {
         let raw = self.protect(|vm| {
             if bytes.len() > vm.heap.string_limit {
                 return Err(vm.heap.memory_error());
@@ -370,10 +330,11 @@ impl<L: LoanFamily> Vm<L> {
         Ok(buffer)
     }
 
+    #[inline(never)]
     fn new_native(
         &mut self,
         name: &str,
-        f: Rc<HostFn<L>>,
+        f: HostCallable<L>,
         k: Option<Rc<HostContFn<L>>>,
     ) -> Result<Function, Error> {
         let raw = self.protect(|vm| vm.new_host_native(name, f, k).map(RawValue::Function))?;
@@ -382,22 +343,61 @@ impl<L: LoanFamily> Vm<L> {
         out
     }
 
+    /// A stateless host function pointer registered with zero closure
+    /// allocation or per-function generic monomorphization.
+    #[inline(never)]
+    pub fn create_fn(&mut self, name: &str, f: NativeHostFn<L>) -> Result<Function, Error> {
+        self.new_native(name, HostCallable::Fn(f), None)
+    }
+
+    /// Registers a table of `(field_name, fn_ptr)` entries on `table`, using
+    /// each field name as both the table key and the function's debug name.
+    #[inline(never)]
+    pub fn register_fns(
+        &mut self,
+        table: &Table,
+        entries: &[(&str, NativeHostFn<L>)],
+    ) -> Result<(), Error> {
+        for &(name, f) in entries {
+            let func = self.create_fn(name, f)?;
+            table.set_field_value(self, name, Value::Function(func))?;
+        }
+        Ok(())
+    }
+
+    /// Registers a table of `(field_name, debug_name, fn_ptr)` entries on
+    /// `table`.
+    #[inline(never)]
+    pub fn register_named_fns(
+        &mut self,
+        table: &Table,
+        entries: &[(&str, &str, NativeHostFn<L>)],
+    ) -> Result<(), Error> {
+        for &(field, debug_name, f) in entries {
+            let func = self.create_fn(debug_name, f)?;
+            table.set_field_value(self, field, Value::Function(func))?;
+        }
+        Ok(())
+    }
+
     /// A host function working on its stack (C++ `lua_pushcclosurek`
     /// without a continuation). `name` is its debug name, which argument
     /// errors print (`invalid argument #1 to 'name' ...`).
+    #[inline]
     pub fn create_host_function(
         &mut self,
         name: &str,
         f: impl Fn(&mut HostCtx<'_, L>) -> Result<usize, HostError> + 'static,
     ) -> Result<Function, Error> {
         let host: Rc<HostFn<L>> = Rc::new(f);
-        self.new_native(name, host, None)
+        self.new_native(name, HostCallable::Closure(host), None)
     }
 
     /// A host function with a continuation (C++ `lua_pushcclosurek`): `k`
     /// runs when a call it requested with [`HostCtx::call_yieldable`] or
     /// [`HostCtx::pcall_yieldable`] finishes, or when a yield it made with
     /// [`HostCtx::yield_values`] is resumed.
+    #[inline]
     pub fn create_host_function_k(
         &mut self,
         name: &str,
@@ -406,7 +406,7 @@ impl<L: LoanFamily> Vm<L> {
     ) -> Result<Function, Error> {
         let host: Rc<HostFn<L>> = Rc::new(f);
         let cont: Rc<HostContFn<L>> = Rc::new(k);
-        self.new_native(name, host, Some(cont))
+        self.new_native(name, HostCallable::Closure(host), Some(cont))
     }
 
     /// A typed host function: the arguments convert to `A` (a conversion
@@ -491,53 +491,58 @@ impl<L: LoanFamily> Vm<L> {
 
     /// `create_userdata` charging `size` bytes (for a value owning heap
     /// memory the budget should see).
+    #[inline]
     pub fn create_userdata_with_size<T: 'static>(
         &mut self,
         value: T,
         size: usize,
     ) -> Result<AnyUserData, Error> {
+        self.create_userdata_payload(Payload::new(value), size)
+    }
+
+    #[inline(never)]
+    fn create_userdata_payload(
+        &mut self,
+        payload: Payload,
+        size: usize,
+    ) -> Result<AnyUserData, Error> {
         let meta = self
             .host
+            .state
             .type_metas
-            .get(&TypeId::of::<T>())
+            .get(&payload.type_id)
             .map(|&(meta, _)| meta);
-        self.new_userdata_handle(Payload::new(value), size, 0, meta)
+        self.new_userdata_handle(payload, size, 0, meta)
     }
 
     /// A userdata with tag `tag` (C++ `lua_newuserdatatagged`): its
     /// metatable is the tag's ([`Vm::set_tag_metatable`]), else `T`'s.
+    #[inline]
     pub fn create_userdata_tagged<T: 'static>(
         &mut self,
         value: T,
         tag: u8,
     ) -> Result<AnyUserData, Error> {
-        if tag >= UTAG_LIMIT {
-            return Err(Error::Host(format!(
-                "userdata tag {tag} is not below {UTAG_LIMIT}"
-            )));
-        }
+        self.create_userdata_tagged_erased(ErasedUserData::new(value), tag)
+    }
+
+    /// Type-erased counterpart of [`Vm::create_userdata_tagged`], allowing
+    /// wrapper layers to route tagged userdata allocation through a single
+    /// non-generic function.
+    #[inline(never)]
+    pub fn create_userdata_tagged_erased(
+        &mut self,
+        value: ErasedUserData,
+        tag: u8,
+    ) -> Result<AnyUserData, Error> {
         let meta = self
-            .tag_metas
-            .get(usize::from(tag))
-            .copied()
-            .flatten()
-            .or_else(|| {
-                self.host
-                    .type_metas
-                    .get(&TypeId::of::<T>())
-                    .map(|&(meta, _)| meta)
-            });
-        self.new_userdata_handle(Payload::new(value), std::mem::size_of::<T>(), tag, meta)
+            .host
+            .state
+            .resolve_tagged_meta(&self.core, tag, value.payload.type_id)?;
+        self.new_userdata_handle(value.payload, value.size, tag, meta)
     }
 
-    fn mark_tag_used(&mut self, tag: u8) {
-        if tag != 0
-            && let Some(bit) = 1u128.checked_shl(u32::from(tag))
-        {
-            self.host.used_userdata_tags |= bit;
-        }
-    }
-
+    #[inline(never)]
     fn new_userdata_handle(
         &mut self,
         payload: Payload,
@@ -549,7 +554,7 @@ impl<L: LoanFamily> Vm<L> {
             vm.new_userdata(payload, size, tag, meta)
                 .map(RawValue::Userdata)
         })?;
-        self.mark_tag_used(tag);
+        self.host.state.mark_tag_used(tag);
         let out = self.new_handle(raw).map(AnyUserData);
         self.settle();
         out
@@ -567,43 +572,16 @@ impl<L: LoanFamily> Vm<L> {
 
     /// C++ `lua_setuserdatametatable(tag)`: the metatable every later
     /// userdata with `tag` gets.
+    #[inline]
     pub fn set_tag_metatable(&mut self, tag: u8, mt: Option<&Table>) -> Result<(), Error> {
-        if tag >= UTAG_LIMIT {
-            return Err(Error::Host(format!(
-                "userdata tag {tag} is not below {UTAG_LIMIT}"
-            )));
-        }
-        let id = match mt {
-            Some(t) => Some(self.table_id(&t.0)?),
-            None => None,
-        };
-        let index = usize::from(tag);
-        if self.tag_metas.len() <= index {
-            self.tag_metas.resize(index.saturating_add(1), None);
-        }
-        if let Some(slot) = self.tag_metas.get_mut(index) {
-            *slot = id;
-        }
-        if id.is_some() {
-            self.mark_tag_used(tag);
-        }
-        Ok(())
+        self.host.state.set_tag_metatable(&mut self.core, tag, mt)
     }
 
     /// Whether `tag` has already been claimed on this VM by a tag metatable,
     /// direct-field registration, or tagged userdata creation.
+    #[inline]
     pub fn is_tag_in_use(&self, tag: u8) -> bool {
-        let index = usize::from(tag);
-        let marked = 1u128
-            .checked_shl(u32::from(tag))
-            .is_some_and(|bit| (self.host.used_userdata_tags & bit) != 0);
-        marked
-            || self.tag_metas.get(index).is_some_and(Option::is_some)
-            || self
-                .host
-                .direct_fields
-                .get(index)
-                .is_some_and(Option::is_some)
+        self.host.state.is_tag_in_use(&self.core, tag)
     }
 
     /// C++ `lua_registeruserdatadirectfieldget` for every field: `GETTABLEKS`
@@ -615,11 +593,6 @@ impl<L: LoanFamily> Vm<L> {
         tag: u8,
         fields: &[DirectField<T>],
     ) -> Result<(), Error> {
-        if tag >= UTAG_LIMIT {
-            return Err(Error::Host(format!(
-                "userdata tag {tag} is not below {UTAG_LIMIT}"
-            )));
-        }
         let mut getters: HashMap<Vec<u8>, DirectGetter> = HashMap::new();
         for &(key, getter) in fields {
             let read: DirectGetter = Rc::new(move |payload: &dyn Any| {
@@ -627,19 +600,11 @@ impl<L: LoanFamily> Vm<L> {
                 let value = cell.try_borrow().ok()?;
                 Some(getter(&value))
             });
-            getters.insert(key.as_bytes().to_vec(), read);
+            CompatCore::insert_direct_getter(&mut getters, key, read);
         }
-        let index = usize::from(tag);
-        let direct_fields = &mut self.host.direct_fields;
-        if direct_fields.len() <= index {
-            direct_fields.resize(index.saturating_add(1), None);
-        }
-        if let Some(slot) = direct_fields.get_mut(index) {
-            *slot = Some(Rc::new(DirectFields { getters }));
-        }
-        self.mark_direct_field_tag(tag);
-        self.mark_tag_used(tag);
-        Ok(())
+        self.host
+            .state
+            .install_direct_fields(&mut self.core, tag, getters)
     }
 
     /// Builds `spec`'s metatable, makes it `T`'s (every later
@@ -652,11 +617,11 @@ impl<L: LoanFamily> Vm<L> {
         let mt = self.create_table()?;
         let methods = self.create_table()?;
         for (name, f) in spec.methods {
-            let f = self.new_native(&name, f, None)?;
+            let f = self.new_native(&name, HostCallable::Closure(f), None)?;
             methods.raw_set(self, name.as_str(), f)?;
         }
         for (name, f) in spec.meta {
-            let f = self.new_native(&name, f, None)?;
+            let f = self.new_native(&name, HostCallable::Closure(f), None)?;
             mt.raw_set(self, name.as_str(), f)?;
         }
         if let Some(name) = &spec.type_name {
@@ -667,12 +632,12 @@ impl<L: LoanFamily> Vm<L> {
         } else {
             let getters = self.create_table()?;
             for (name, f) in spec.getters {
-                let f = self.new_native(&name, f, None)?;
+                let f = self.new_native(&name, HostCallable::Closure(f), None)?;
                 getters.raw_set(self, name.as_str(), f)?;
             }
             let setters = self.create_table()?;
             for (name, f) in spec.setters {
-                let f = self.new_native(&name, f, None)?;
+                let f = self.new_native(&name, HostCallable::Closure(f), None)?;
                 setters.raw_set(self, name.as_str(), f)?;
             }
             // The handles stay alive (and rooted) across the allocations.
@@ -739,12 +704,19 @@ impl<L: LoanFamily> Vm<L> {
     // ---- registry and app data -------------------------------------------
 
     /// C++ `lua_setfield(LUA_REGISTRYINDEX, name)`.
+    #[inline]
     pub fn set_named_registry_value(
         &mut self,
         name: &str,
         value: impl IntoLua,
     ) -> Result<(), Error> {
-        let (v, _root) = self.lower_into(value)?;
+        let value = value.into_lua(self)?;
+        self.set_named_registry_raw(name, value)
+    }
+
+    #[inline(never)]
+    fn set_named_registry_raw(&mut self, name: &str, value: Value) -> Result<(), Error> {
+        let v = self.lower(&value)?;
         let registry = self.registry;
         let out = self.protect(|vm| vm.raw_set_str(registry, name, v));
         self.settle();
@@ -752,28 +724,37 @@ impl<L: LoanFamily> Vm<L> {
     }
 
     /// C++ `lua_getfield(LUA_REGISTRYINDEX, name)`.
+    #[inline]
     pub fn named_registry_value<T: FromLua>(&mut self, name: &str) -> Result<T, Error> {
-        let registry = self.registry;
-        let v = self.protect_value(|vm| {
-            let key = vm.heap.intern(name.as_bytes())?;
-            Ok(vm.heap.table(registry).get_str(key))
-        })?;
+        let v = self.named_registry_raw(name)?;
         T::from_lua(v, self)
     }
 
+    #[inline(never)]
+    fn named_registry_raw(&mut self, name: &str) -> Result<Value, Error> {
+        let registry = self.registry;
+        self.protect_value(|vm| {
+            let key = vm.heap.intern(name.as_bytes())?;
+            Ok(vm.heap.table(registry).get_str(key))
+        })
+    }
+
     pub fn unset_named_registry_value(&mut self, name: &str) -> Result<(), Error> {
-        self.set_named_registry_value(name, Value::Nil)
+        self.set_named_registry_raw(name, Value::Nil)
     }
 
     /// A reference to `value` that keeps it alive while held (C++
     /// `lua_ref`; seam item 2). Valid from any thread; dropping it never
     /// allocates or enters the VM.
+    #[inline]
     pub fn create_registry_value(&mut self, value: impl IntoLua) -> Result<RegistryKey, Error> {
-        let (v, _root) = self.lower_into(value)?;
+        let value = value.into_lua(self)?;
+        let v = self.lower(&value)?;
         self.new_handle(v).map(RegistryKey)
     }
 
     /// The value a registry key refers to.
+    #[inline]
     pub fn registry_value<T: FromLua>(&mut self, key: &RegistryKey) -> Result<T, Error> {
         let raw = self.handle_value(&key.0)?;
         let v = self.wrap(raw)?;
@@ -789,20 +770,29 @@ impl<L: LoanFamily> Vm<L> {
     /// replacing and returning any earlier one. Values are shared (`Rc`):
     /// reading one does not hold the VM borrowed, so a callback can keep it
     /// across calls into the VM. Use a `RefCell` or `Cell` inside for mutation.
+    #[inline]
     pub fn set_app_data<T: 'static>(&mut self, value: T) -> Option<Rc<T>> {
-        let old = self.host.app_data.insert(TypeId::of::<T>(), Rc::new(value));
-        old.and_then(|old| old.downcast::<T>().ok())
+        self.host
+            .state
+            .set_app_data_any(TypeId::of::<T>(), Rc::new(value))
+            .and_then(|old| old.downcast::<T>().ok())
     }
 
     /// The app data of type `T`.
+    #[inline]
     pub fn app_data<T: 'static>(&self) -> Option<Rc<T>> {
-        let v = self.host.app_data.get(&TypeId::of::<T>())?;
-        Rc::clone(v).downcast::<T>().ok()
+        self.host
+            .state
+            .app_data_any(TypeId::of::<T>())
+            .and_then(|v| v.downcast::<T>().ok())
     }
 
+    #[inline]
     pub fn remove_app_data<T: 'static>(&mut self) -> Option<Rc<T>> {
-        let old = self.host.app_data.remove(&TypeId::of::<T>())?;
-        old.downcast::<T>().ok()
+        self.host
+            .state
+            .remove_app_data_any(TypeId::of::<T>())
+            .and_then(|old| old.downcast::<T>().ok())
     }
 
     // ---- callbacks ---------------------------------------------------------
@@ -828,8 +818,8 @@ impl<L: LoanFamily> Vm<L> {
 
     /// Installs `f` (or none) and returns the previous interrupt.
     pub fn replace_interrupt(&mut self, f: Option<Box<InterruptFn>>) -> Option<Box<InterruptFn>> {
-        let old = std::mem::replace(&mut self.host.interrupt, f);
-        self.core.interrupt_on = self.host.interrupt.is_some();
+        let old = std::mem::replace(&mut self.host.state.interrupt, f);
+        self.core.interrupt_on = self.host.state.interrupt.is_some();
         old
     }
 
@@ -930,40 +920,29 @@ impl<L: LoanFamily> Vm<L> {
     }
 
     /// `lua_tonumberx`: a number, or a string that reads as one.
+    #[inline]
     pub fn coerce_number(&mut self, value: &Value) -> Result<Option<f64>, Error> {
-        Ok(match value {
-            Value::Number(n) => Some(*n),
-            Value::Integer(i) => Some(*i as f64),
-            Value::String(_) => {
-                let raw = self.lower(value)?;
-                self.to_number(raw)
-            }
-            _ => None,
-        })
+        CompatCore::coerce_number(&self.core, value)
     }
 
     /// `lua_objlen`: string and buffer byte length, a table's border,
     /// a userdata's declared size, 0 otherwise (seam row R32).
+    #[inline]
     pub fn objlen(&self, value: &Value) -> Result<usize, Error> {
-        Ok(match self.lower(value)? {
-            RawValue::String(id) => self.heap.str_bytes(id).len(),
-            RawValue::Buffer(id) => self.heap.buffer(id).len(),
-            RawValue::Table(id) => self.heap.table(id).len(),
-            RawValue::Userdata(id) => self.heap.userdata(id).size,
-            _ => 0,
-        })
+        CompatCore::objlen(&self.core, value)
     }
 
     /// `lua_rawequal`.
+    #[inline]
     pub fn raw_equal(&self, a: &Value, b: &Value) -> Result<bool, Error> {
-        Ok(self.lower(a)?.raw_eq(self.lower(b)?))
+        CompatCore::raw_equal(&self.core, a, b)
     }
 
     /// `lua_topointer`: an identity for objects (stable while the object
     /// lives, unique per object kind), 0 for other values.
+    #[inline]
     pub fn to_pointer(&self, value: &Value) -> Result<u64, Error> {
-        let raw = self.lower(value)?;
-        Ok(self.pointer_of(raw))
+        CompatCore::to_pointer(&self.core, value)
     }
 
     /// `tostring(value)` (`__tostring` honored).
@@ -1008,27 +987,9 @@ impl<L: LoanFamily> Vm<L> {
 
     /// C++ `lua_getinfo(level, "sl")`: level 0 is the running function
     /// (inside a callback, the callback), 1 its caller.
+    #[inline]
     pub fn inspect_stack(&mut self, level: usize) -> Option<StackInfo> {
-        let frames = self.frames_observed();
-        let (index, frame) = frames.at_level(level)?;
-        match frame.proto().map(|id| frames.heap.proto(id)) {
-            Some(proto) => {
-                let savedpc = frames.pc_of(index);
-                Some(StackInfo {
-                    source: proto
-                        .source()
-                        .map(|s| frames.heap.str_bytes(s).to_vec())
-                        .unwrap_or_default(),
-                    current_line: proto.line(savedpc.saturating_sub(1)),
-                    is_native: false,
-                })
-            }
-            None => Some(StackInfo {
-                source: b"=[C]".to_vec(),
-                current_line: -1,
-                is_native: true,
-            }),
-        }
+        CompatCore::inspect_stack(&mut self.core, level)
     }
 
     /// The error object of the last error that reached the host as
@@ -1039,17 +1000,14 @@ impl<L: LoanFamily> Vm<L> {
     /// until the next error reaches the host (a string or number error
     /// clears it), so it always belongs to the latest failure.
     pub fn take_error_object(&mut self) -> Option<Value> {
-        self.host.error_object.take()
+        self.host.state.error_object.take()
     }
 
     /// The metatable shared by all vectors (the old binding crate's
     /// `set_type_metatable::<Vector>`).
+    #[inline]
     pub fn set_vector_metatable(&mut self, mt: Option<&Table>) -> Result<(), Error> {
-        self.vector_meta = match mt {
-            Some(t) => Some(self.table_id(&t.0)?),
-            None => None,
-        };
-        Ok(())
+        CompatCore::set_vector_metatable(&mut self.core, mt)
     }
 
     /// Live handles (tests).
@@ -1436,44 +1394,61 @@ impl<L: LoanFamily> HostCtx<'_, L> {
 
     /// The value at index `i` converted to `T`; a failed conversion is
     /// `luaL_typeerror` for argument `i`.
+    #[inline]
     pub fn get<T: FromLua>(&mut self, i: isize) -> Result<T, HostError> {
         let v = self.value(i)?;
-        match T::from_lua(v, self.vm) {
-            Ok(t) => Ok(t),
-            Err(Error::Conversion { to, .. }) => {
+        T::from_lua(v, self.vm).map_err(|err| self.map_slot_conversion_error(i, err))
+    }
+
+    #[inline(never)]
+    fn map_slot_conversion_error(&mut self, i: isize, err: Error) -> HostError {
+        match err {
+            Error::Conversion { to, .. } => {
                 let n = self.slot(i).map_or(i.unsigned_abs(), |s| {
                     s.saturating_sub(self.args.base).saturating_add(1)
                 });
                 let args = self.frame_args();
                 let t = self.vm.arg_type_error(args, n, to);
-                Err(self.throw(t))
+                self.throw(t)
             }
-            Err(e) => Err(e.into()),
+            other => other.into(),
         }
     }
 
-    /// The arguments from position `first` on, converted to `A`.
-    pub fn args_from<A: FromLuaMulti>(&mut self, first: usize) -> Result<A, HostError> {
+    #[inline(never)]
+    fn collect_args_from(&mut self, first: usize) -> Result<MultiValue, HostError> {
         let mut values = Vec::new();
         for n in first..=self.args.nargs {
             let v = self.vm.arg_or_nil(self.args, n);
             values.push(self.vm.wrap(v).map_err(HostError::from)?);
         }
-        match A::from_lua_multi(MultiValue(values), self.vm) {
-            Ok(a) => Ok(a),
-            Err(Error::Conversion { to, position, .. }) => {
+        Ok(MultiValue(values))
+    }
+
+    #[inline(never)]
+    fn map_arg_conversion_error(&mut self, first: usize, err: Error) -> HostError {
+        match err {
+            Error::Conversion { to, position, .. } => {
                 let n = position
                     .unwrap_or(1)
                     .saturating_add(first)
                     .saturating_sub(1);
                 let t = self.vm.arg_type_error(self.args, n, to);
-                Err(self.throw(t))
+                self.throw(t)
             }
-            Err(e) => Err(e.into()),
+            other => other.into(),
         }
     }
 
+    /// The arguments from position `first` on, converted to `A`.
+    #[inline]
+    pub fn args_from<A: FromLuaMulti>(&mut self, first: usize) -> Result<A, HostError> {
+        let values = self.collect_args_from(first)?;
+        A::from_lua_multi(values, self.vm).map_err(|err| self.map_arg_conversion_error(first, err))
+    }
+
     /// Every argument, converted to `A`.
+    #[inline]
     pub fn args<A: FromLuaMulti>(&mut self) -> Result<A, HostError> {
         self.args_from(1)
     }
@@ -1487,49 +1462,52 @@ impl<L: LoanFamily> HostCtx<'_, L> {
         }
     }
 
+    #[inline(never)]
+    fn push_value(&mut self, value: Value) -> Result<(), HostError> {
+        let raw = self.vm.lower(&value).map_err(HostError::from)?;
+        self.vm.push(raw).map_err(|t| self.throw(t))
+    }
+
     /// Pushes a value.
+    #[inline]
     pub fn push(&mut self, value: impl IntoLua) -> Result<(), HostError> {
         let v = value.into_lua(self.vm).map_err(HostError::from)?;
-        let raw = self.vm.lower(&v).map_err(HostError::from)?;
-        self.vm.push(raw).map_err(|t| self.throw(t))
+        self.push_value(v)
     }
 
     /// Allocates a tagged userdata and pushes it directly onto the VM stack
     /// without creating a temporary rooted [`AnyUserData`] handle.
+    #[inline]
     pub fn push_userdata_tagged<T: 'static>(&mut self, value: T, tag: u8) -> Result<(), HostError> {
-        if tag >= UTAG_LIMIT {
-            return Err(HostError::from(Error::Host(format!(
-                "userdata tag {tag} is not below {UTAG_LIMIT}"
-            ))));
-        }
+        self.push_userdata_tagged_erased(ErasedUserData::new(value), tag)
+    }
+
+    /// Type-erased counterpart of [`HostCtx::push_userdata_tagged`].
+    #[inline(never)]
+    pub fn push_userdata_tagged_erased(
+        &mut self,
+        value: ErasedUserData,
+        tag: u8,
+    ) -> Result<(), HostError> {
         let meta = self
             .vm
-            .tag_metas
-            .get(usize::from(tag))
-            .copied()
-            .flatten()
-            .or_else(|| {
-                self.vm
-                    .host
-                    .type_metas
-                    .get(&TypeId::of::<T>())
-                    .map(|&(meta, _)| meta)
-            });
+            .host
+            .state
+            .resolve_tagged_meta(&self.vm.core, tag, value.payload.type_id)
+            .map_err(HostError::from)?;
         let raw = self
             .vm
             .protect(|vm| {
-                vm.new_userdata(Payload::new(value), std::mem::size_of::<T>(), tag, meta)
+                vm.new_userdata(value.payload, value.size, tag, meta)
                     .map(RawValue::Userdata)
             })
             .map_err(HostError::from)?;
-        self.vm.mark_tag_used(tag);
+        self.vm.host.state.mark_tag_used(tag);
         self.vm.push(raw).map_err(|t| self.throw(t))
     }
 
-    /// Pushes several values and returns how many (a host function's
-    /// result count).
-    pub fn push_results(&mut self, values: impl IntoLuaMulti) -> Result<usize, HostError> {
-        let values = values.into_lua_multi(self.vm).map_err(HostError::from)?;
+    #[inline(never)]
+    fn push_multi(&mut self, values: MultiValue) -> Result<usize, HostError> {
         let n = values.len();
         if n > MIN_STACK
             && let Err(t) = {
@@ -1540,9 +1518,17 @@ impl<L: LoanFamily> HostCtx<'_, L> {
             return Err(self.throw(t));
         }
         for v in values.0 {
-            self.push(v)?;
+            self.push_value(v)?;
         }
         Ok(n)
+    }
+
+    /// Pushes several values and returns how many (a host function's
+    /// result count).
+    #[inline]
+    pub fn push_results(&mut self, values: impl IntoLuaMulti) -> Result<usize, HostError> {
+        let values = values.into_lua_multi(self.vm).map_err(HostError::from)?;
+        self.push_multi(values)
     }
 
     /// Pushes a copy of the value at index `i` (C++ `lua_pushvalue`).
@@ -1756,33 +1742,49 @@ impl<L: LoanFamily> HostCtx<'_, L> {
         }
     }
 
+    #[inline(never)]
+    fn userdata_arg_any(&self, n: usize) -> Option<Rc<dyn Any>> {
+        match self.vm.arg(self.frame_args(), n)? {
+            RawValue::Userdata(id) => self.vm.ud_payload(id).map(|p| Rc::clone(&p.value)),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn to_userdata_tagged_any(&self, n: usize, tag: u8) -> Option<Rc<dyn Any>> {
+        match self.vm.arg(self.frame_args(), n)? {
+            RawValue::Userdata(id) if self.vm.heap.userdata(id).tag == tag => {
+                self.vm.ud_payload(id).map(|p| Rc::clone(&p.value))
+            }
+            _ => None,
+        }
+    }
+
     /// Argument `n` as a `T` userdata, else `luaL_typeerror(n, type_name)`.
     /// The cell is the host's: borrowing it does not hold the VM, and a
     /// conflicting borrow is a `try_borrow` error, not a panic.
+    #[inline]
     pub fn check_userdata<T: 'static>(
         &mut self,
         n: usize,
         type_name: &str,
     ) -> Result<Rc<RefCell<T>>, HostError> {
-        let args = self.frame_args();
-        if let Some(RawValue::Userdata(id)) = self.vm.arg(args, n)
-            && let Some(cell) = self.vm.ud_payload(id).and_then(Payload::cell::<T>)
+        if let Some(cell) = self
+            .userdata_arg_any(n)
+            .and_then(|value| value.downcast::<RefCell<T>>().ok())
         {
             return Ok(cell);
         }
-        let t = self.vm.arg_type_error(args, n, type_name);
-        Err(self.throw(t))
+        Err(self.type_error(n, type_name))
     }
 
     /// Argument `n` as a userdata with tag `tag` holding a `T` (C++
     /// `lua_touserdatatagged`), or `None`.
+    #[inline]
     pub fn to_userdata_tagged<T: 'static>(&self, n: usize, tag: u8) -> Option<Rc<RefCell<T>>> {
-        match self.vm.arg(self.frame_args(), n)? {
-            RawValue::Userdata(id) if self.vm.heap.userdata(id).tag == tag => {
-                self.vm.ud_payload(id).and_then(Payload::cell::<T>)
-            }
-            _ => None,
-        }
+        self.to_userdata_tagged_any(n, tag)?
+            .downcast::<RefCell<T>>()
+            .ok()
     }
 
     /// A `luaL_error`: the message prefixed with the calling Lua position.
@@ -1830,23 +1832,36 @@ impl Table {
         self.get_with(vm, Some(L::shorten(loan)), key)
     }
 
+    #[inline(never)]
+    fn get_value_with<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        loan: Lent<'_, Compat<L>>,
+        key: Value,
+    ) -> Result<Value, Error> {
+        let t = self.id(vm)?;
+        let k = vm.lower(&key)?;
+        vm.protect_value(|vm| {
+            let step = vm.get_table_step(RawValue::Table(t), k)?;
+            vm.meta_now(step, loan)
+        })
+    }
+
+    #[inline]
     fn get_with<L: LoanFamily, V: FromLua>(
         &self,
         vm: &mut Vm<L>,
         loan: Lent<'_, Compat<L>>,
         key: impl IntoLua,
     ) -> Result<V, Error> {
-        let t = self.id(vm)?;
-        let (k, _key_root) = vm.lower_into(key)?;
-        let v = vm.protect_value(|vm| {
-            let step = vm.get_table_step(RawValue::Table(t), k)?;
-            vm.meta_now(step, loan)
-        })?;
+        let key = key.into_lua(vm)?;
+        let v = self.get_value_with(vm, loan, key)?;
         V::from_lua(v, vm)
     }
 
     /// `t.name` (the old binding crate's patch `get_field`), avoiding a
     /// temporary rooted string handle for the field name.
+    #[inline]
     pub fn get_field<V: FromLua>(
         &self,
         vm: &mut Vm<impl LoanFamily>,
@@ -1856,6 +1871,7 @@ impl Table {
     }
 
     /// [`Table::get_field`] with `loan` lent to an `__index` it runs.
+    #[inline]
     pub fn get_field_lent<V: FromLua, L: LoanFamily>(
         &self,
         vm: &mut Vm<L>,
@@ -1865,31 +1881,41 @@ impl Table {
         self.get_field_with(vm, Some(L::shorten(loan)), name)
     }
 
+    #[inline(never)]
+    fn get_field_value_with<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        loan: Lent<'_, Compat<L>>,
+        name: &str,
+    ) -> Result<Value, Error> {
+        let t = self.id(vm)?;
+        vm.protect_value(|vm| {
+            let k = RawValue::String(vm.heap.intern(name.as_bytes())?);
+            let step = vm.get_table_step(RawValue::Table(t), k)?;
+            vm.meta_now(step, loan)
+        })
+    }
+
+    #[inline]
     fn get_field_with<L: LoanFamily, V: FromLua>(
         &self,
         vm: &mut Vm<L>,
         loan: Lent<'_, Compat<L>>,
         name: &str,
     ) -> Result<V, Error> {
-        let t = self.id(vm)?;
-        let v = vm.protect_value(|vm| {
-            let k = RawValue::String(vm.heap.intern(name.as_bytes())?);
-            let step = vm.get_table_step(RawValue::Table(t), k)?;
-            vm.meta_now(step, loan)
-        })?;
+        let v = self.get_field_value_with(vm, loan, name)?;
         V::from_lua(v, vm)
     }
 
-    /// `t.name = value` with metamethods, avoiding a temporary rooted string
-    /// handle for the field name.
-    pub fn set_field<L: LoanFamily>(
+    #[inline(never)]
+    pub(crate) fn set_field_value<L: LoanFamily>(
         &self,
         vm: &mut Vm<L>,
         name: &str,
-        value: impl IntoLua,
+        value: Value,
     ) -> Result<(), Error> {
         let t = self.id(vm)?;
-        let (v, _value_root) = vm.lower_into(value)?;
+        let v = vm.lower(&value)?;
         let out = vm.protect(|vm| {
             let k = RawValue::String(vm.heap.intern(name.as_bytes())?);
             let step = vm.set_table_step(RawValue::Table(t), k, v)?;
@@ -1897,6 +1923,19 @@ impl Table {
         });
         vm.settle();
         out
+    }
+
+    /// `t.name = value` with metamethods, avoiding a temporary rooted string
+    /// handle for the field name.
+    #[inline]
+    pub fn set_field<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        name: &str,
+        value: impl IntoLua,
+    ) -> Result<(), Error> {
+        let value = value.into_lua(vm)?;
+        self.set_field_value(vm, name, value)
     }
 
     /// Looks up `self[name]` (honoring `__index`); if it is a function, calls
@@ -1970,16 +2009,16 @@ impl Table {
         out
     }
 
-    /// `t[key] = value` with metamethods (C++ `lua_settable`).
-    pub fn set<L: LoanFamily>(
+    #[inline(never)]
+    fn set_value<L: LoanFamily>(
         &self,
         vm: &mut Vm<L>,
-        key: impl IntoLua,
-        value: impl IntoLua,
+        key: Value,
+        value: Value,
     ) -> Result<(), Error> {
         let t = self.id(vm)?;
-        let (k, _key_root) = vm.lower_into(key)?;
-        let (v, _value_root) = vm.lower_into(value)?;
+        let k = vm.lower(&key)?;
+        let v = vm.lower(&value)?;
         let out = vm.protect(|vm| {
             let step = vm.set_table_step(RawValue::Table(t), k, v)?;
             vm.meta_now(step, None).map(drop)
@@ -1988,29 +2027,48 @@ impl Table {
         out
     }
 
-    /// `rawget(t, key)`.
-    pub fn raw_get<L: LoanFamily, V: FromLua>(
-        &self,
-        vm: &mut Vm<L>,
-        key: impl IntoLua,
-    ) -> Result<V, Error> {
-        let t = self.id(vm)?;
-        let (k, _key_root) = vm.lower_into(key)?;
-        let raw = vm.heap.table(t).get(k);
-        let v = vm.wrap(raw)?;
-        V::from_lua(v, vm)
-    }
-
-    /// `rawset(t, key, value)`; a read-only table refuses.
-    pub fn raw_set<L: LoanFamily>(
+    /// `t[key] = value` with metamethods (C++ `lua_settable`).
+    #[inline]
+    pub fn set<L: LoanFamily>(
         &self,
         vm: &mut Vm<L>,
         key: impl IntoLua,
         value: impl IntoLua,
     ) -> Result<(), Error> {
+        let key = key.into_lua(vm)?;
+        let value = value.into_lua(vm)?;
+        self.set_value(vm, key, value)
+    }
+
+    #[inline]
+    fn raw_get_value<L: LoanFamily>(&self, vm: &mut Vm<L>, key: Value) -> Result<Value, Error> {
+        vm.host
+            .state
+            .table_raw_get_value(&mut vm.core, &self.0, key)
+    }
+
+    /// `rawget(t, key)`.
+    #[inline]
+    pub fn raw_get<L: LoanFamily, V: FromLua>(
+        &self,
+        vm: &mut Vm<L>,
+        key: impl IntoLua,
+    ) -> Result<V, Error> {
+        let key = key.into_lua(vm)?;
+        let v = self.raw_get_value(vm, key)?;
+        V::from_lua(v, vm)
+    }
+
+    #[inline(never)]
+    fn raw_set_value<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        key: Value,
+        value: Value,
+    ) -> Result<(), Error> {
         let t = self.id(vm)?;
-        let (k, _key_root) = vm.lower_into(key)?;
-        let (v, _value_root) = vm.lower_into(value)?;
+        let k = vm.lower(&key)?;
+        let v = vm.lower(&value)?;
         let out = vm.protect(|vm| {
             if vm.heap.table(t).readonly {
                 return Err(vm.runtime_error("attempt to modify a readonly table"));
@@ -2021,9 +2079,23 @@ impl Table {
         out
     }
 
+    /// `rawset(t, key, value)`; a read-only table refuses.
+    #[inline]
+    pub fn raw_set<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        key: impl IntoLua,
+        value: impl IntoLua,
+    ) -> Result<(), Error> {
+        let key = key.into_lua(vm)?;
+        let value = value.into_lua(vm)?;
+        self.raw_set_value(vm, key, value)
+    }
+
     /// The border (`#t` without `__len`, C++ `lua_objlen`).
+    #[inline]
     pub fn raw_len<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<usize, Error> {
-        Ok(vm.heap.table(self.id(vm)?).len())
+        CompatCore::table_raw_len(&vm.core, &self.0)
     }
 
     /// `#t` with `__len`.
@@ -2056,25 +2128,17 @@ impl Table {
         Ok(!v.is_nil())
     }
 
+    #[inline]
+    fn pairs_values<L: LoanFamily>(&self, vm: &mut Vm<L>) -> Result<Vec<(Value, Value)>, Error> {
+        vm.host.state.table_pairs_values(&mut vm.core, &self.0)
+    }
+
     /// Every entry, in `next` order (raw).
     pub fn pairs<K: FromLua, V: FromLua>(
         &self,
         vm: &mut Vm<impl LoanFamily>,
     ) -> Result<Vec<(K, V)>, Error> {
-        let t = self.id(vm)?;
-        let mut raw = Vec::new();
-        let mut cursor = 0usize;
-        while let Some((next, k, v)) = vm.heap.table(t).next_from(cursor) {
-            raw.push((k, v));
-            cursor = next;
-        }
-        // Root the whole snapshot before any conversion: a conversion can
-        // allocate and collect, and a weak table's other entries are held
-        // by nothing else.
-        let mut rooted = Vec::with_capacity(raw.len());
-        for (k, v) in raw {
-            rooted.push((vm.wrap(k)?, vm.wrap(v)?));
-        }
+        let rooted = self.pairs_values(vm)?;
         let mut out = Vec::with_capacity(rooted.len());
         for (k, v) in rooted {
             out.push((K::from_lua(k, vm)?, V::from_lua(v, vm)?));
@@ -2090,11 +2154,13 @@ impl Table {
         let t = self.id(vm)?;
         let mut out = Vec::new();
         for i in 1i64.. {
-            let raw = vm.heap.table(t).get_int(i);
-            if raw.is_nil() {
+            let Some(v) = vm
+                .host
+                .state
+                .table_raw_get_int_non_nil(&mut vm.core, t, i)?
+            else {
                 break;
-            }
-            let v = vm.wrap(raw)?;
+            };
             out.push(V::from_lua(v, vm)?);
         }
         Ok(out)
@@ -2109,48 +2175,36 @@ impl Table {
         Ok(())
     }
 
+    #[inline]
     pub fn metatable<L: LoanFamily>(&self, vm: &mut Vm<L>) -> Result<Option<Table>, Error> {
-        let t = self.id(vm)?;
-        match vm.heap.table(t).meta {
-            Some(mt) => vm.new_handle(RawValue::Table(mt)).map(|h| Some(Table(h))),
-            None => Ok(None),
-        }
+        vm.host.state.table_metatable(&mut vm.core, &self.0)
     }
 
     /// C++ `lua_setmetatable` (no `__metatable` check, as the C API).
+    #[inline]
     pub fn set_metatable<L: LoanFamily>(
         &self,
         vm: &mut Vm<L>,
         mt: Option<&Table>,
     ) -> Result<(), Error> {
-        let t = self.id(vm)?;
-        let mt = match mt {
-            Some(m) => Some(m.id(vm)?),
-            None => None,
-        };
-        if vm.heap.table(t).readonly {
-            return Err(Error::runtime("attempt to modify a readonly table"));
-        }
-        vm.heap.table_mut(t).meta = mt;
-        Ok(())
+        CompatCore::table_set_metatable(&mut vm.core, &self.0, mt)
     }
 
     /// C++ `lua_setreadonly`.
+    #[inline]
     pub fn set_readonly<L: LoanFamily>(&self, vm: &mut Vm<L>, readonly: bool) -> Result<(), Error> {
-        let t = self.id(vm)?;
-        vm.heap.table_mut(t).readonly = readonly;
-        Ok(())
+        CompatCore::table_set_readonly(&mut vm.core, &self.0, readonly)
     }
 
+    #[inline]
     pub fn is_readonly<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<bool, Error> {
-        Ok(vm.heap.table(self.id(vm)?).readonly)
+        CompatCore::table_is_readonly(&vm.core, &self.0)
     }
 
     /// C++ `lua_setsafeenv`.
+    #[inline]
     pub fn set_safeenv<L: LoanFamily>(&self, vm: &mut Vm<L>, safe: bool) -> Result<(), Error> {
-        let t = self.id(vm)?;
-        vm.heap.table_mut(t).safeenv = safe;
-        Ok(())
+        CompatCore::table_set_safeenv(&mut vm.core, &self.0, safe)
     }
 
     pub fn to_pointer<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<u64, Error> {
@@ -2180,19 +2234,30 @@ impl Function {
         self.call_with(vm, Some(L::shorten(loan)), args)
     }
 
+    #[inline(never)]
+    fn call_multi_with<L: LoanFamily>(
+        &self,
+        vm: &mut Vm<L>,
+        loan: Lent<'_, Compat<L>>,
+        args: MultiValue,
+    ) -> Result<MultiValue, Error> {
+        let f = vm.handle_value(&self.0)?;
+        let mut raw = Vec::with_capacity(args.len());
+        for a in &args.0 {
+            raw.push(vm.lower(a)?);
+        }
+        vm.call_raw(f, &raw, loan)
+    }
+
+    #[inline]
     fn call_with<A: IntoLuaMulti, R: FromLuaMulti, L: LoanFamily>(
         &self,
         vm: &mut Vm<L>,
         loan: Lent<'_, Compat<L>>,
         args: A,
     ) -> Result<R, Error> {
-        let f = vm.handle_value(&self.0)?;
         let args = args.into_lua_multi(vm)?;
-        let mut raw = Vec::with_capacity(args.len());
-        for a in &args.0 {
-            raw.push(vm.lower(a)?);
-        }
-        let results = vm.call_raw(f, &raw, loan)?;
+        let results = self.call_multi_with(vm, loan, args)?;
         R::from_lua_multi(results, vm)
     }
 
@@ -2246,37 +2311,19 @@ impl Function {
     }
 
     /// A Lua function's environment (`getfenv`); `None` for a native.
+    #[inline]
     pub fn environment<L: LoanFamily>(&self, vm: &mut Vm<L>) -> Result<Option<Table>, Error> {
-        let RawValue::Function(id) = vm.handle_value(&self.0)? else {
-            return Ok(None);
-        };
-        match vm.heap.function(id) {
-            HeapFunction::Lua(closure) => {
-                let env = closure.env;
-                vm.new_handle(RawValue::Table(env)).map(|h| Some(Table(h)))
-            }
-            HeapFunction::Native(_) => Ok(None),
-        }
+        vm.host.state.fn_environment(&mut vm.core, &self.0)
     }
 
     /// Sets a Lua function's environment (`setfenv`); false for a native.
+    #[inline]
     pub fn set_environment<L: LoanFamily>(
         &self,
         vm: &mut Vm<L>,
         env: &Table,
     ) -> Result<bool, Error> {
-        let env = env.id(vm)?;
-        let RawValue::Function(id) = vm.handle_value(&self.0)? else {
-            return Ok(false);
-        };
-        match vm.heap.function_mut(id) {
-            HeapFunction::Lua(closure) => {
-                closure.env = env;
-                vm.env_changed = true;
-                Ok(true)
-            }
-            HeapFunction::Native(_) => Ok(false),
-        }
+        CompatCore::fn_set_environment(&mut vm.core, &self.0, env)
     }
 
     pub fn to_pointer<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<u64, Error> {
@@ -2292,30 +2339,23 @@ impl LuaString {
         vm: &Vm<L>,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, Error> {
-        match vm.handle_value(&self.0)? {
-            RawValue::String(id) => Ok(f(vm.heap.str_bytes(id))),
-            other => Err(Error::Host(format!(
-                "expected a string, got {}",
-                other.type_name()
-            ))),
-        }
+        Ok(f(CompatCore::str_bytes(&vm.core, &self.0)?))
     }
 
+    #[inline]
     pub fn as_bytes<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<Vec<u8>, Error> {
-        self.with_bytes(vm, <[u8]>::to_vec)
+        CompatCore::str_to_vec(&vm.core, &self.0)
     }
 
     /// The bytes as UTF-8, or a conversion error.
+    #[inline]
     pub fn to_str<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<String, Error> {
-        String::from_utf8(self.as_bytes(vm)?).map_err(|_| Error::Conversion {
-            from: "string".to_owned(),
-            to: "UTF-8 string",
-            position: None,
-        })
+        CompatCore::str_to_utf8(&vm.core, &self.0)
     }
 
+    #[inline]
     pub fn to_string_lossy<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<String, Error> {
-        Ok(String::from_utf8_lossy(&self.as_bytes(vm)?).into_owned())
+        CompatCore::str_to_lossy(&vm.core, &self.0)
     }
 
     pub fn to_pointer<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<u64, Error> {
@@ -2324,93 +2364,73 @@ impl LuaString {
 }
 
 impl Buffer {
-    fn id<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<crate::value::BufId, Error> {
-        match vm.handle_value(&self.0)? {
-            RawValue::Buffer(id) => Ok(id),
-            other => Err(Error::Host(format!(
-                "expected a buffer, got {}",
-                other.type_name()
-            ))),
-        }
-    }
-
+    #[inline]
     pub fn len<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<usize, Error> {
-        Ok(vm.heap.buffer(self.id(vm)?).len())
+        CompatCore::buf_len(&vm.core, &self.0)
     }
 
+    #[inline]
     pub fn is_empty<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<bool, Error> {
         Ok(self.len(vm)? == 0)
     }
 
+    #[inline]
     pub fn to_vec<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<Vec<u8>, Error> {
-        Ok(vm.heap.buffer(self.id(vm)?).to_vec())
+        CompatCore::buf_to_vec(&vm.core, &self.0)
     }
 
     /// `len` bytes from `offset`; out of range is an error.
+    #[inline]
     pub fn read_bytes<L: LoanFamily>(
         &self,
         vm: &Vm<L>,
         offset: usize,
         len: usize,
     ) -> Result<Vec<u8>, Error> {
-        let bytes = vm.heap.buffer(self.id(vm)?);
-        offset
-            .checked_add(len)
-            .and_then(|end| bytes.get(offset..end))
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| Error::Host("buffer access out of bounds".to_owned()))
+        CompatCore::buf_read_bytes(&vm.core, &self.0, offset, len)
     }
 
     /// Copies `data` in at `offset`; out of range is an error.
+    #[inline]
     pub fn write_bytes<L: LoanFamily>(
         &self,
         vm: &mut Vm<L>,
         offset: usize,
         data: &[u8],
     ) -> Result<(), Error> {
-        let id = self.id(vm)?;
-        let bytes = vm.heap.buffer_mut(id);
-        let target = offset
-            .checked_add(data.len())
-            .and_then(|end| bytes.get_mut(offset..end))
-            .ok_or_else(|| Error::Host("buffer access out of bounds".to_owned()))?;
-        target.copy_from_slice(data);
-        Ok(())
+        CompatCore::buf_write_bytes(&mut vm.core, &self.0, offset, data)
     }
 
     /// Copies `dst.len()` bytes starting at `offset` into `dst` without allocating.
+    #[inline]
     pub fn copy_range<L: LoanFamily>(
         &self,
         vm: &Vm<L>,
         offset: usize,
         dst: &mut [u8],
     ) -> Result<(), Error> {
-        let bytes = vm.heap.buffer(self.id(vm)?);
-        let source = offset
-            .checked_add(dst.len())
-            .and_then(|end| bytes.get(offset..end))
-            .ok_or_else(|| Error::Host("buffer access out of bounds".to_owned()))?;
-        dst.copy_from_slice(source);
-        Ok(())
+        CompatCore::buf_copy_range(&vm.core, &self.0, offset, dst)
     }
 
     /// Borrows the bytes in place without copying: `f` cannot reach the VM.
+    #[inline]
     pub fn with_bytes<L: LoanFamily, R>(
         &self,
         vm: &Vm<L>,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, Error> {
-        let id = self.id(vm)?;
+        let id = CompatCore::buf_id(&vm.core, &self.0)?;
         Ok(f(vm.heap.buffer(id)))
     }
 
     /// The bytes in place (seam item 10): `f` cannot reach the VM.
+    #[inline]
     pub fn with_bytes_mut<L: LoanFamily, R>(
         &self,
         vm: &mut Vm<L>,
         f: impl FnOnce(&mut [u8]) -> R,
     ) -> Result<R, Error> {
-        let id = self.id(vm)?;
+        let id = CompatCore::buf_id(&vm.core, &self.0)?;
         Ok(f(vm.heap.buffer_mut(id)))
     }
 
@@ -2421,30 +2441,31 @@ impl Buffer {
 
 impl AnyUserData {
     /// Whether it holds a `T`.
+    #[inline]
     pub fn is<T: 'static>(&self, vm: &Vm<impl LoanFamily>) -> Result<bool, Error> {
-        Ok(vm
-            .ud_payload(vm.ud_id(&self.0)?)
-            .is_some_and(Payload::is::<T>))
+        Ok(vm.host.state.ud_payload_type_id(&vm.core, &self.0)? == Some(TypeId::of::<T>()))
     }
 
     /// The host value's cell. Borrowing it does not hold the VM.
+    #[inline]
     pub fn cell<T: 'static>(&self, vm: &Vm<impl LoanFamily>) -> Result<Rc<RefCell<T>>, Error> {
-        let data = vm.ud_payload(vm.ud_id(&self.0)?);
-        data.and_then(Payload::cell::<T>)
-            .ok_or_else(|| Error::Conversion {
-                from: data.map_or("userdata", |p| p.type_name).to_owned(),
-                to: std::any::type_name::<T>(),
-                position: None,
-            })
+        match vm.host.state.ud_payload_with_type(&vm.core, &self.0)? {
+            Some((value, from)) => value.downcast::<RefCell<T>>().map_err(|_| {
+                CompatCore::userdata_conversion_error(Some(from), std::any::type_name::<T>())
+            }),
+            None => Err(CompatCore::userdata_conversion_error(
+                None,
+                std::any::type_name::<T>(),
+            )),
+        }
     }
 
     /// The host value's cell with its type erased: an `Rc<RefCell<T>>`
     /// as `Rc<dyn Any>`, for a host that keeps the cell beside its own
     /// handle and downcasts it later. Borrowing it does not hold the VM.
+    #[inline]
     pub fn payload<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<Rc<dyn Any>, Error> {
-        vm.ud_payload(vm.ud_id(&self.0)?)
-            .map(|p| Rc::clone(&p.value))
-            .ok_or_else(|| Error::Host("a freed userdata has no payload".to_owned()))
+        vm.host.state.ud_payload_any(&vm.core, &self.0)
     }
 
     /// Runs `f` on a shared borrow; a conflicting borrow is an error.
@@ -2487,31 +2508,24 @@ impl AnyUserData {
         self.borrow_mut(vm, |t: &mut T| *t = value)
     }
 
+    #[inline]
     pub fn tag<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<u8, Error> {
-        Ok(vm.heap.userdata(vm.ud_id(&self.0)?).tag)
+        CompatCore::ud_tag(&vm.core, &self.0)
     }
 
     /// Its metatable, the shared per-type or per-tag one (seam item 3).
+    #[inline]
     pub fn metatable<L: LoanFamily>(&self, vm: &mut Vm<L>) -> Result<Option<Table>, Error> {
-        let id = vm.ud_id(&self.0)?;
-        match vm.heap.userdata(id).meta {
-            Some(mt) => vm.new_handle(RawValue::Table(mt)).map(|h| Some(Table(h))),
-            None => Ok(None),
-        }
+        vm.host.state.ud_metatable(&mut vm.core, &self.0)
     }
 
+    #[inline]
     pub fn set_metatable<L: LoanFamily>(
         &self,
         vm: &mut Vm<L>,
         mt: Option<&Table>,
     ) -> Result<(), Error> {
-        let id = vm.ud_id(&self.0)?;
-        let mt = match mt {
-            Some(m) => Some(m.id(vm)?),
-            None => None,
-        };
-        vm.heap.set_userdata_meta(id, mt);
-        Ok(())
+        CompatCore::ud_set_metatable(&mut vm.core, &self.0, mt)
     }
 
     pub fn to_pointer<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<u64, Error> {
@@ -2520,27 +2534,18 @@ impl AnyUserData {
 }
 
 impl Thread {
+    #[inline]
     fn id<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<crate::value::ThreadId, Error> {
-        match vm.handle_value(&self.0)? {
-            RawValue::Thread(id) => Ok(id),
-            other => Err(Error::Host(format!(
-                "expected a thread, got {}",
-                other.type_name()
-            ))),
-        }
+        CompatCore::thread_id(&vm.core, &self.0)
     }
 
-    /// Resumes the thread with `args` (C++ `lua_resume` from the running
-    /// thread, as `coroutine.resume` does) and returns what it yielded or
-    /// returned. A thread that fails, or cannot be resumed, is an error
-    /// with the thread's error status.
-    pub fn resume<A: IntoLuaMulti, R: FromLuaMulti>(
+    #[inline(never)]
+    fn resume_multi<L: LoanFamily>(
         &self,
-        vm: &mut Vm<impl LoanFamily>,
-        args: A,
-    ) -> Result<R, Error> {
+        vm: &mut Vm<L>,
+        args: MultiValue,
+    ) -> Result<MultiValue, Error> {
         let co = self.id(vm)?;
-        let args = args.into_lua_multi(vm)?;
         let mut raw = Vec::with_capacity(args.len().saturating_add(1));
         raw.push(RawValue::Thread(co));
         for a in &args.0 {
@@ -2550,7 +2555,7 @@ impl Thread {
         let mut results = vm.call_raw(resume, &raw, None)?.0.into_iter();
         let ok = matches!(results.next(), Some(Value::Boolean(true)));
         if ok {
-            return R::from_lua_multi(MultiValue(results.collect()), vm);
+            return Ok(MultiValue(results.collect()));
         }
         let error = results.next().unwrap_or_default();
         let kind = match vm.heap.thread(co).status {
@@ -2559,35 +2564,42 @@ impl Thread {
         };
         let message = match &error {
             Value::String(s) => {
-                vm.host.error_object = None;
+                vm.host.state.error_object = None;
                 s.as_bytes(vm)?
             }
             Value::Number(n) => {
-                vm.host.error_object = None;
+                vm.host.state.error_object = None;
                 crate::num::num2str(*n).into_bytes()
             }
             other => {
                 let message =
                     format!("(error object is a {} value)", other.type_name()).into_bytes();
-                vm.host.error_object = Some(error);
+                vm.host.state.error_object = Some(error);
                 message
             }
         };
         Err(Error::Lua { kind, message })
     }
 
+    /// Resumes the thread with `args` (C++ `lua_resume` from the running
+    /// thread, as `coroutine.resume` does) and returns what it yielded or
+    /// returned. A thread that fails, or cannot be resumed, is an error
+    /// with the thread's error status.
+    #[inline]
+    pub fn resume<A: IntoLuaMulti, R: FromLuaMulti>(
+        &self,
+        vm: &mut Vm<impl LoanFamily>,
+        args: A,
+    ) -> Result<R, Error> {
+        let args = args.into_lua_multi(vm)?;
+        let results = self.resume_multi(vm, args)?;
+        R::from_lua_multi(results, vm)
+    }
+
     /// Its status as the running thread sees it.
+    #[inline]
     pub fn status<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<ThreadState, Error> {
-        let co = self.id(vm)?;
-        Ok(match vm.co_status(co) {
-            CoStatus::Running => ThreadState::Running,
-            CoStatus::Normal => ThreadState::Normal,
-            CoStatus::Suspended => ThreadState::Resumable,
-            CoStatus::Dead => match vm.heap.thread(co).status {
-                ThreadStatus::Failed(_) => ThreadState::Error,
-                _ => ThreadState::Finished,
-            },
-        })
+        CompatCore::thread_status(&vm.core, &self.0)
     }
 
     /// A value on a parked thread's API stack as C++ leaves it there (C++
@@ -2634,13 +2646,9 @@ impl Thread {
     }
 
     /// C++ `lua_resetthread` on a thread that is not running.
+    #[inline]
     pub fn reset<L: LoanFamily>(&self, vm: &mut Vm<L>) -> Result<(), Error> {
-        let co = self.id(vm)?;
-        if matches!(vm.co_status(co), CoStatus::Running | CoStatus::Normal) {
-            return Err(Error::Host("cannot reset a running thread".to_owned()));
-        }
-        vm.reset_thread(co);
-        Ok(())
+        CompatCore::thread_reset(&mut vm.core, &self.0)
     }
 
     pub fn to_pointer<L: LoanFamily>(&self, vm: &Vm<L>) -> Result<u64, Error> {
@@ -3108,6 +3116,75 @@ mod frame_perf_tests {
         check(
             vm.accounting_drift() == 0,
             "zero accounting drift after drop",
+        )
+    }
+
+    #[test]
+    fn native_host_fn_registration_and_erased_userdata() -> TestResult {
+        fn add_one(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+            let x = ctx.check_number(1)?;
+            ctx.push(x + 1.0)?;
+            Ok(1)
+        }
+        fn push_erased(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+            let tag = ctx.check_unsigned(1)? as u8;
+            ctx.push_userdata_tagged_erased(ErasedUserData::new(99u64), tag)?;
+            Ok(1)
+        }
+
+        let mut vm = Vm::new()?;
+        let tbl = vm.create_table()?;
+        vm.register_fns(&tbl, &[("add_one", add_one)])?;
+        vm.register_named_fns(&tbl, &[("make_ud", "Test.make_ud", push_erased)])?;
+
+        let add_fn: Function = tbl.raw_get(&mut vm, "add_one")?;
+        let out: f64 = add_fn.call(&mut vm, 41.0)?;
+        check(out == 42.0, "register_fns invokes NativeHostFn")?;
+
+        let err = add_fn.call::<_, f64>(&mut vm, "not_a_number");
+        check(
+            matches!(err, Err(Error::Lua { ref message, .. }) if String::from_utf8_lossy(message).contains("'add_one'")),
+            "register_fns preserves debug name in type error",
+        )?;
+
+        let make_fn: Function = tbl.raw_get(&mut vm, "make_ud")?;
+        let err_named = make_fn.call::<_, AnyUserData>(&mut vm, "bad");
+        check(
+            matches!(err_named, Err(Error::Lua { ref message, .. }) if String::from_utf8_lossy(message).contains("'Test.make_ud'")),
+            "register_named_fns preserves custom debug name in type error",
+        )?;
+
+        let tag: u8 = 79;
+        let tag_mt = vm.create_table()?;
+        vm.set_tag_metatable(tag, Some(&tag_mt))?;
+        let ud_from_fn: AnyUserData = make_fn.call(&mut vm, f64::from(tag))?;
+        check(
+            ud_from_fn.tag(&vm)? == tag && ud_from_fn.get_copy::<u64>(&vm)? == 99u64,
+            "push_userdata_tagged_erased preserves tag and payload",
+        )?;
+        let ud_direct = vm.create_userdata_tagged_erased(ErasedUserData::new(123u64), tag)?;
+        check(
+            ud_direct.tag(&vm)? == tag && ud_direct.get_copy::<u64>(&vm)? == 123u64,
+            "create_userdata_tagged_erased preserves tag and payload",
+        )?;
+
+        // Verify `Table::sequence_values` converts incrementally (stops on
+        // first conversion failure without rooting trailing elements).
+        let seq = vm.create_table()?;
+        let s1 = vm.create_string(b"bad")?;
+        let s2 = vm.create_string(b"trailing")?;
+        seq.raw_set(&mut vm, 1i64, s1)?;
+        seq.raw_set(&mut vm, 2i64, s2)?;
+        check(
+            seq.sequence_values::<f64>(&mut vm).is_err(),
+            "sequence_values fails on non-number element",
+        )?;
+
+        drop((seq, ud_from_fn, ud_direct, add_fn, make_fn, tbl, tag_mt));
+        vm.collect();
+        check(
+            vm.accounting_drift() == 0,
+            "zero accounting drift after native fn + erased userdata",
         )
     }
 }

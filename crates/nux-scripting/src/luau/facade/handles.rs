@@ -132,10 +132,8 @@ impl Table {
         value::from_vm(&self.lua, vm, v)
     }
 
-    /// `table[key] = value`, metamethods honored.
-    pub fn set<K: IntoLua, V: IntoLua>(&self, key: K, value: V) -> Result<()> {
-        let key = key.into_lua(&self.lua)?;
-        let value = value.into_lua(&self.lua)?;
+    #[inline(never)]
+    fn set_value(&self, key: Value, value: Value) -> Result<()> {
         self.with(|vm, t| {
             let k = value::to_vm(vm, &key)?;
             let v = value::to_vm(vm, &value)?;
@@ -143,16 +141,21 @@ impl Table {
         })
     }
 
+    /// `table[key] = value`, metamethods honored.
+    pub fn set<K: IntoLua, V: IntoLua>(&self, key: K, value: V) -> Result<()> {
+        let key = key.into_lua(&self.lua)?;
+        let value = value.into_lua(&self.lua)?;
+        self.set_value(key, value)
+    }
+
     /// `table[key]`, metamethods honored.
     pub fn get<V: FromLua>(&self, key: impl IntoLua) -> Result<V> {
         self.get_with(None, key)
     }
 
-    /// [`Table::get`] passing `loan` on to an `__index` it runs (a host
-    /// callback forwarding the loan it received).
-    pub fn get_with<V: FromLua>(&self, loan: super::Loan<'_>, key: impl IntoLua) -> Result<V> {
-        let key = key.into_lua(&self.lua)?;
-        let value = self.with(|vm, t| {
+    #[inline(never)]
+    fn get_value_with(&self, loan: super::Loan<'_>, key: Value) -> Result<Value> {
+        self.with(|vm, t| {
             let k = value::to_vm(vm, &key)?;
             let v: vm::Value = match loan {
                 Some(loan) => t.get_lent(vm, loan, k),
@@ -160,21 +163,32 @@ impl Table {
             }
             .map_err(Error::from_vm)?;
             self.lift(vm, v)
-        })?;
+        })
+    }
+
+    /// [`Table::get`] passing `loan` on to an `__index` it runs (a host
+    /// callback forwarding the loan it received).
+    pub fn get_with<V: FromLua>(&self, loan: super::Loan<'_>, key: impl IntoLua) -> Result<V> {
+        let key = key.into_lua(&self.lua)?;
+        let value = self.get_value_with(loan, key)?;
         V::from_lua(value, &self.lua)
+    }
+
+    #[inline(never)]
+    fn get_field_value(&self, field: &str) -> Result<Value> {
+        self.with(|vm, t| {
+            let v: vm::Value = t.get_field(vm, field).map_err(Error::from_vm)?;
+            self.lift(vm, v)
+        })
     }
 
     pub fn get_field<V: FromLua>(&self, field: &str) -> Result<V> {
-        let value = self.with(|vm, t| {
-            let v: vm::Value = t.get_field(vm, field).map_err(Error::from_vm)?;
-            self.lift(vm, v)
-        })?;
+        let value = self.get_field_value(field)?;
         V::from_lua(value, &self.lua)
     }
 
-    pub fn raw_set<K: IntoLua, V: IntoLua>(&self, key: K, value: V) -> Result<()> {
-        let key = key.into_lua(&self.lua)?;
-        let value = value.into_lua(&self.lua)?;
+    #[inline(never)]
+    fn raw_set_value(&self, key: Value, value: Value) -> Result<()> {
         self.with(|vm, t| {
             let k = value::to_vm(vm, &key)?;
             let v = value::to_vm(vm, &value)?;
@@ -182,22 +196,38 @@ impl Table {
         })
     }
 
-    pub fn raw_get<V: FromLua>(&self, key: impl IntoLua) -> Result<V> {
+    pub fn raw_set<K: IntoLua, V: IntoLua>(&self, key: K, value: V) -> Result<()> {
         let key = key.into_lua(&self.lua)?;
-        let value = self.with(|vm, t| {
+        let value = value.into_lua(&self.lua)?;
+        self.raw_set_value(key, value)
+    }
+
+    #[inline(never)]
+    fn raw_get_value(&self, key: Value) -> Result<Value> {
+        self.with(|vm, t| {
             let k = value::to_vm(vm, &key)?;
             let v: vm::Value = t.raw_get(vm, k).map_err(Error::from_vm)?;
             self.lift(vm, v)
-        })?;
+        })
+    }
+
+    pub fn raw_get<V: FromLua>(&self, key: impl IntoLua) -> Result<V> {
+        let key = key.into_lua(&self.lua)?;
+        let value = self.raw_get_value(key)?;
         V::from_lua(value, &self.lua)
     }
 
-    pub fn raw_push<V: IntoLua>(&self, value: V) -> Result<()> {
-        let value = value.into_lua(&self.lua)?;
+    #[inline(never)]
+    fn raw_push_value(&self, value: Value) -> Result<()> {
         self.with(|vm, t| {
             let v = value::to_vm(vm, &value)?;
             t.raw_push(vm, v).map_err(Error::from_vm)
         })
+    }
+
+    pub fn raw_push<V: IntoLua>(&self, value: V) -> Result<()> {
+        let value = value.into_lua(&self.lua)?;
+        self.raw_push_value(value)
     }
 
     /// `table[#table + 1] = value` (the old binding crate's `push`, metamethods
@@ -242,16 +272,21 @@ impl Table {
         })
     }
 
-    /// Every pair, read at the call (the safe VM snapshots a traversal).
-    pub fn pairs<K: FromLua, V: FromLua>(&self) -> TablePairs<K, V> {
-        let snapshot = self.with(|vm, t| {
+    #[inline(never)]
+    fn pairs_snapshot(&self) -> Result<Vec<(Value, Value)>> {
+        self.with(|vm, t| {
             let pairs: Vec<(vm::Value, vm::Value)> = t.pairs(vm).map_err(Error::from_vm)?;
             let mut out = Vec::with_capacity(pairs.len());
             for (k, v) in pairs {
                 out.push((self.lift(vm, k)?, self.lift(vm, v)?));
             }
             Ok(out)
-        });
+        })
+    }
+
+    /// Every pair, read at the call (the safe VM snapshots a traversal).
+    pub fn pairs<K: FromLua, V: FromLua>(&self) -> TablePairs<K, V> {
+        let snapshot = self.pairs_snapshot();
         TablePairs {
             lua: self.lua.clone(),
             pairs: match snapshot {
@@ -472,6 +507,23 @@ impl Function {
         self.call_with(Some(loan), args)
     }
 
+    #[inline(never)]
+    #[cfg_attr(debug_assertions, track_caller)]
+    fn call_multi_with(&self, loan: super::Loan<'_>, args: MultiValue) -> Result<MultiValue> {
+        let raw = self.raw()?;
+        nux_runtime::script_borrow_check::script_entered(std::panic::Location::caller());
+        let lua = self.lua.clone();
+        self.lua.0.with_vm(|vm| {
+            let args = value::many_to_vm(vm, args.iter())?;
+            let results: vm::MultiValue = match loan {
+                Some(loan) => raw.call_lent(vm, loan, args),
+                None => raw.call(vm, args),
+            }
+            .map_err(Error::from_vm)?;
+            value::many_from_vm(&lua, vm, results)
+        })
+    }
+
     /// [`Function::call`] passing on `loan` if there is one (a host
     /// callback forwarding the loan it received).
     #[cfg_attr(debug_assertions, track_caller)]
@@ -481,18 +533,7 @@ impl Function {
         args: impl IntoLuaMulti,
     ) -> Result<R> {
         let args = args.into_lua_multi(&self.lua)?;
-        let raw = self.raw()?;
-        nux_runtime::script_borrow_check::script_entered(std::panic::Location::caller());
-        let lua = self.lua.clone();
-        let results = self.lua.0.with_vm(|vm| {
-            let args = value::many_to_vm(vm, args.iter())?;
-            let results: vm::MultiValue = match loan {
-                Some(loan) => raw.call_lent(vm, loan, args),
-                None => raw.call(vm, args),
-            }
-            .map_err(Error::from_vm)?;
-            value::many_from_vm(&lua, vm, results)
-        })?;
+        let results = self.call_multi_with(loan, args)?;
         R::from_lua_multi(results, &self.lua)
     }
 
@@ -695,21 +736,27 @@ impl Buffer {
         self.len() == 0
     }
 
+    #[inline(never)]
+    fn read_bytes_into(&self, offset: usize, dst: &mut [u8]) {
+        let read = self
+            .raw()
+            .and_then(|raw| {
+                self.lua.0.with_vm(|vm| {
+                    raw.read_bytes(vm, offset, dst.len())
+                        .map_err(Error::from_vm)
+                })
+            })
+            .unwrap_or_default();
+        for (slot, byte) in dst.iter_mut().zip(read) {
+            *slot = byte;
+        }
+    }
+
     /// `N` bytes at `offset`; zeros where the range is out of bounds
     /// (the old binding crate panics there).
     pub fn read_bytes<const N: usize>(&self, offset: usize) -> [u8; N] {
         let mut out = [0u8; N];
-        let read = self
-            .raw()
-            .and_then(|raw| {
-                self.lua
-                    .0
-                    .with_vm(|vm| raw.read_bytes(vm, offset, N).map_err(Error::from_vm))
-            })
-            .unwrap_or_default();
-        for (slot, byte) in out.iter_mut().zip(read) {
-            *slot = byte;
-        }
+        self.read_bytes_into(offset, &mut out);
         out
     }
 

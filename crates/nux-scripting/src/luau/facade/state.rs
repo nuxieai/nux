@@ -71,9 +71,8 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// Runs `f` on the VM. The VM is out of the slot while `f` runs, so a
-    /// host callback `f` reaches can lend it back (see [`lend`]).
-    pub(crate) fn with_vm<R>(&self, f: impl FnOnce(&mut vm::Vm) -> Result<R>) -> Result<R> {
+    #[inline(never)]
+    fn take_vm(&self) -> Result<Taken<'_>> {
         let Some(vm) = self.slot.take() else {
             return Err(Error::RuntimeError(if self.closed.get() {
                 "the Lua VM was dropped".to_owned()
@@ -81,15 +80,76 @@ impl Shared {
                 "the Lua VM is in use by another operation".to_owned()
             }));
         };
-        // The guard puts the VM back when `f` returns or unwinds.
-        let mut taken = Taken {
+        Ok(Taken {
             shared: self,
             vm: Some(vm),
+        })
+    }
+
+    /// Runs `f` on the VM. The VM is out of the slot while `f` runs, so a
+    /// host callback `f` reaches can lend it back (see [`lend`]).
+    pub(crate) fn with_vm<R>(&self, f: impl FnOnce(&mut vm::Vm) -> Result<R>) -> Result<R> {
+        let mut taken = self.take_vm()?;
+        let vm = taken.vm_mut()?;
+        match f(vm) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(taken.recover_error(error)),
+        }
+    }
+
+    #[inline(never)]
+    fn try_set_app_data_any(
+        &self,
+        type_id: TypeId,
+        data: Box<dyn std::any::Any>,
+    ) -> Result<Option<Box<dyn std::any::Any>>> {
+        if self.closed.get() {
+            return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
+        }
+        let old = {
+            let mut map = self
+                .app_data
+                .try_borrow_mut()
+                .map_err(|_| Error::runtime("cannot mutably borrow app data container"))?;
+            map.insert(type_id, data)
         };
-        let Some(vm) = taken.vm.as_mut() else {
-            return Err(Error::RuntimeError("the Lua VM was not taken".to_owned()));
-        };
-        f(vm).map_err(|error| error.recover_error_object(vm))
+        Ok(old)
+    }
+
+    #[inline(never)]
+    fn try_app_data_ref_any(&self, type_id: TypeId) -> Result<Option<Ref<'_, dyn std::any::Any>>> {
+        if self.closed.get() {
+            return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
+        }
+        let map = self
+            .app_data
+            .try_borrow()
+            .map_err(|_| Error::runtime("app data is currently mutably borrowed"))?;
+        Ok(Ref::filter_map(map, |m| m.get(&type_id).map(Box::as_ref)).ok())
+    }
+
+    #[inline(never)]
+    fn try_app_data_mut_any(
+        &self,
+        type_id: TypeId,
+    ) -> Result<Option<RefMut<'_, dyn std::any::Any>>> {
+        if self.closed.get() {
+            return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
+        }
+        let map = self
+            .app_data
+            .try_borrow_mut()
+            .map_err(|_| Error::runtime("cannot mutably borrow app data container"))?;
+        Ok(RefMut::filter_map(map, |m| m.get_mut(&type_id).map(Box::as_mut)).ok())
+    }
+
+    #[inline(never)]
+    fn remove_app_data_any(&self, type_id: TypeId) -> Option<Box<dyn std::any::Any>> {
+        if self.closed.get() {
+            return None;
+        }
+        let mut map = self.app_data.try_borrow_mut().ok()?;
+        map.remove(&type_id)
     }
 
     /// Drops the VM and what the facade keeps for it (the last owning
@@ -144,7 +204,25 @@ struct Taken<'a> {
     vm: Option<vm::Vm>,
 }
 
+impl Taken<'_> {
+    #[inline(never)]
+    fn vm_mut(&mut self) -> Result<&mut vm::Vm> {
+        self.vm
+            .as_mut()
+            .ok_or_else(|| Error::RuntimeError("the Lua VM was not taken".to_owned()))
+    }
+
+    #[inline(never)]
+    fn recover_error(&mut self, error: Error) -> Error {
+        match self.vm.as_mut() {
+            Some(vm) => error.recover_error_object(vm),
+            None => error,
+        }
+    }
+}
+
 impl Drop for Taken<'_> {
+    #[inline(never)]
     fn drop(&mut self) {
         let Some(vm) = self.vm.take() else {
             return;
@@ -165,6 +243,7 @@ struct LendGuard<'a> {
 }
 
 impl LendGuard<'_> {
+    #[inline(never)]
     fn finish(mut self) -> Result<()> {
         self.restored = true;
         match self.shared.slot.take() {
@@ -181,6 +260,7 @@ impl LendGuard<'_> {
 }
 
 impl Drop for LendGuard<'_> {
+    #[inline(never)]
     fn drop(&mut self) {
         if self.restored {
             return;
@@ -192,11 +272,8 @@ impl Drop for LendGuard<'_> {
     }
 }
 
-/// Runs `f` with the VM that `vm` (a host callback's `&mut HostCtx`) points
-/// at parked in the slot, so every handle operation `f` makes reaches it.
-/// The callback frame keeps a spare VM in its place until `f` returns or
-/// unwinds.
-pub(crate) fn lend<R>(shared: &Shared, vm: &mut vm::Vm, f: impl FnOnce() -> R) -> Result<R> {
+#[inline(never)]
+fn lend_enter<'a>(shared: &'a Shared, vm: &'a mut vm::Vm) -> Result<LendGuard<'a>> {
     if let Some(existing) = shared.slot.take() {
         shared.slot.set(Some(existing));
         return Err(Error::RuntimeError(
@@ -206,11 +283,19 @@ pub(crate) fn lend<R>(shared: &Shared, vm: &mut vm::Vm, f: impl FnOnce() -> R) -
     let mut parked = shared.spare()?;
     std::mem::swap(vm, &mut parked);
     shared.slot.set(Some(parked));
-    let guard = LendGuard {
+    Ok(LendGuard {
         shared,
         vm,
         restored: false,
-    };
+    })
+}
+
+/// Runs `f` with the VM that `vm` (a host callback's `&mut HostCtx`) points
+/// at parked in the slot, so every handle operation `f` makes reaches it.
+/// The callback frame keeps a spare VM in its place until `f` returns or
+/// unwinds.
+pub(crate) fn lend<R>(shared: &Shared, vm: &mut vm::Vm, f: impl FnOnce() -> R) -> Result<R> {
+    let guard = lend_enter(shared, vm)?;
     let result = f();
     guard.finish()?;
     Ok(result)
@@ -286,22 +371,36 @@ fn run_in_lua_boundary<R>(f: impl FnOnce() -> Result<R>) -> Result<R> {
     f()
 }
 
+enum FacadeAppDataLookup {
+    Closed,
+    Shared(Rc<Shared>),
+    Detached,
+}
+
+#[inline(never)]
+fn lookup_facade_shared(vm: &vm::Vm) -> FacadeAppDataLookup {
+    match vm.app_data::<FacadeHandle>().and_then(|h| h.0.upgrade()) {
+        Some(shared) if shared.closed.get() => FacadeAppDataLookup::Closed,
+        Some(shared) => FacadeAppDataLookup::Shared(shared),
+        None => FacadeAppDataLookup::Detached,
+    }
+}
+
 /// Reads `T` from the owning `Lua` facade's shared `app_data` store without
 /// borrowing the VM slot, falling back to `vm.app_data::<T>()` when absent
 /// from the facade store, when the facade store is currently mutably borrowed
 /// by a host caller, or on a bare `vm::Vm` with no attached facade.
 pub(crate) fn facade_app_data<T: 'static + Clone>(vm: &vm::Vm) -> Option<T> {
-    if let Some(shared) = vm.app_data::<FacadeHandle>().and_then(|h| h.0.upgrade()) {
-        if shared.closed.get() {
-            return None;
+    match lookup_facade_shared(vm) {
+        FacadeAppDataLookup::Closed => return None,
+        FacadeAppDataLookup::Shared(shared) => {
+            if let Ok(Some(entry)) = shared.try_app_data_ref_any(TypeId::of::<T>())
+                && let Some(typed) = entry.downcast_ref::<T>()
+            {
+                return Some(typed.clone());
+            }
         }
-        if let Ok(map) = shared.app_data.try_borrow()
-            && let Some(typed) = map
-                .get(&TypeId::of::<T>())
-                .and_then(|entry| entry.downcast_ref::<T>())
-        {
-            return Some(typed.clone());
-        }
+        FacadeAppDataLookup::Detached => {}
     }
     vm.app_data::<T>().map(|rc| (*rc).clone())
 }
@@ -598,14 +697,19 @@ impl Lua {
             .map(|t| Table::wrap(self, t))
     }
 
-    pub fn create_string(&self, s: impl AsRef<[u8]>) -> LuaString {
+    #[inline(never)]
+    fn create_string_bytes(&self, bytes: &[u8]) -> LuaString {
         match self
             .0
-            .with_vm(|vm| vm.create_string(s.as_ref()).map_err(Error::from_vm))
+            .with_vm(|vm| vm.create_string(bytes).map_err(Error::from_vm))
         {
             Ok(h) => LuaString::wrap(self, h),
             Err(e) => LuaString::failed(self, e),
         }
+    }
+
+    pub fn create_string(&self, s: impl AsRef<[u8]>) -> LuaString {
+        self.create_string_bytes(s.as_ref())
     }
 
     pub fn create_table_from<K, V, I>(&self, iter: I) -> Result<Table>
@@ -635,10 +739,15 @@ impl Lua {
         Ok(table)
     }
 
-    pub fn create_buffer(&self, data: impl AsRef<[u8]>) -> Result<Buffer> {
+    #[inline(never)]
+    fn create_buffer_bytes(&self, data: &[u8]) -> Result<Buffer> {
         self.0
-            .with_vm(|vm| vm.create_buffer_from(data.as_ref()).map_err(Error::from_vm))
+            .with_vm(|vm| vm.create_buffer_from(data).map_err(Error::from_vm))
             .map(|b| Buffer::wrap(self, b))
+    }
+
+    pub fn create_buffer(&self, data: impl AsRef<[u8]>) -> Result<Buffer> {
+        self.create_buffer_bytes(data.as_ref())
     }
 
     pub fn create_buffer_with_capacity(&self, size: usize) -> Result<Buffer> {
@@ -697,6 +806,7 @@ impl Lua {
     }
 
     /// A host function named `name` (in argument errors) from a callback.
+    #[inline(never)]
     pub(crate) fn create_callback_function(
         &self,
         name: &str,
@@ -712,13 +822,24 @@ impl Lua {
             .map(|f| Function::wrap(self, f))
     }
 
-    pub fn create_tagged_userdata<T: 'static>(&self, data: T, tag: u8) -> Result<AnyUserData> {
+    #[inline(never)]
+    fn create_tagged_userdata_erased(
+        &self,
+        data: vm::ErasedUserData,
+        tag: u8,
+    ) -> Result<AnyUserData> {
         self.0.with_vm(|vm| {
             let raw = run_in_lua_boundary(|| {
-                vm.create_userdata_tagged(data, tag).map_err(Error::from_vm)
+                vm.create_userdata_tagged_erased(data, tag)
+                    .map_err(Error::from_vm)
             })?;
             Ok(AnyUserData::wrap(self, vm, raw))
         })
+    }
+
+    #[inline]
+    pub fn create_tagged_userdata<T: 'static>(&self, data: T, tag: u8) -> Result<AnyUserData> {
+        self.create_tagged_userdata_erased(vm::ErasedUserData::new(data), tag)
     }
 
     pub fn create_thread(&self, func: Function) -> Result<Thread> {
@@ -849,12 +970,8 @@ impl Lua {
         })
     }
 
-    /// The metatable of `value`, as the deleted vendored bindings read it with
-    /// `lua_getmetatable` in a raw hatch (seam rows R10 to R20): a value
-    /// without one is the conversion error that hatch returns for the
-    /// missing result.
-    pub fn getmetatable(&self, value: impl IntoLua) -> Result<Table> {
-        let value = value.into_lua(self)?;
+    #[inline(never)]
+    fn getmetatable_value(&self, value: Value) -> Result<Table> {
         let metatable = match &value {
             Value::UserData(ud) => ud.metatable()?,
             Value::Table(t) => t.try_metatable()?,
@@ -865,6 +982,15 @@ impl Lua {
             to: "Table".to_string(),
             message: None,
         })
+    }
+
+    /// The metatable of `value`, as the deleted vendored bindings read it with
+    /// `lua_getmetatable` in a raw hatch (seam rows R10 to R20): a value
+    /// without one is the conversion error that hatch returns for the
+    /// missing result.
+    pub fn getmetatable(&self, value: impl IntoLua) -> Result<Table> {
+        let value = value.into_lua(self)?;
+        self.getmetatable_value(value)
     }
 
     /// A safe-VM function of this VM as a facade [`Function`].
@@ -1053,8 +1179,8 @@ impl Lua {
 
     // ---- registry --------------------------------------------------------
 
-    pub fn create_registry_value(&self, value: impl IntoLua) -> Result<RegistryKey> {
-        let value = value.into_lua(self)?;
+    #[inline(never)]
+    fn create_registry_value_inner(&self, value: Value) -> Result<RegistryKey> {
         self.0.with_vm(|vm| {
             let raw = value::to_vm(vm, &value)?;
             vm.create_registry_value(raw)
@@ -1063,12 +1189,22 @@ impl Lua {
         })
     }
 
-    pub fn registry_value<T: FromLua>(&self, key: &RegistryKey) -> Result<T> {
+    pub fn create_registry_value(&self, value: impl IntoLua) -> Result<RegistryKey> {
+        let value = value.into_lua(self)?;
+        self.create_registry_value_inner(value)
+    }
+
+    #[inline(never)]
+    fn registry_value_inner(&self, key: &RegistryKey) -> Result<Value> {
         let lua = self.clone();
-        let value = self.0.with_vm(|vm| {
+        self.0.with_vm(|vm| {
             let raw: vm::Value = vm.registry_value(&key.0).map_err(Error::from_vm)?;
             value::from_vm(&lua, vm, raw)
-        })?;
+        })
+    }
+
+    pub fn registry_value<T: FromLua>(&self, key: &RegistryKey) -> Result<T> {
+        let value = self.registry_value_inner(key)?;
         T::from_lua(value, self)
     }
 
@@ -1077,8 +1213,8 @@ impl Lua {
             .with_vm(|vm| vm.remove_registry_value(key.0).map_err(Error::from_vm))
     }
 
-    pub fn set_named_registry_value(&self, name: &str, value: impl IntoLua) -> Result<()> {
-        let value = value.into_lua(self)?;
+    #[inline(never)]
+    fn set_named_registry_value_inner(&self, name: &str, value: Value) -> Result<()> {
         self.0.with_vm(|vm| {
             let raw = value::to_vm(vm, &value)?;
             vm.set_named_registry_value(name, raw)
@@ -1086,12 +1222,22 @@ impl Lua {
         })
     }
 
-    pub fn named_registry_value<T: FromLua>(&self, name: &str) -> Result<T> {
+    pub fn set_named_registry_value(&self, name: &str, value: impl IntoLua) -> Result<()> {
+        let value = value.into_lua(self)?;
+        self.set_named_registry_value_inner(name, value)
+    }
+
+    #[inline(never)]
+    fn named_registry_value_inner(&self, name: &str) -> Result<Value> {
         let lua = self.clone();
-        let value = self.0.with_vm(|vm| {
+        self.0.with_vm(|vm| {
             let raw: vm::Value = vm.named_registry_value(name).map_err(Error::from_vm)?;
             value::from_vm(&lua, vm, raw)
-        })?;
+        })
+    }
+
+    pub fn named_registry_value<T: FromLua>(&self, name: &str) -> Result<T> {
+        let value = self.named_registry_value_inner(name)?;
         T::from_lua(value, self)
     }
 
@@ -1110,19 +1256,11 @@ impl Lua {
     }
 
     pub fn try_set_app_data<T: 'static>(&self, data: T) -> Result<Option<T>> {
-        if self.0.closed.get() {
-            return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
-        }
-        let old = {
-            let mut map = self
-                .0
-                .app_data
-                .try_borrow_mut()
-                .map_err(|_| Error::runtime("cannot mutably borrow app data container"))?;
-            map.insert(TypeId::of::<T>(), Box::new(data))
-        };
         // Unwrap/drop the previous entry outside the `RefCell` borrow in case
         // `T::drop` touches the facade.
+        let old = self
+            .0
+            .try_set_app_data_any(TypeId::of::<T>(), Box::new(data))?;
         Ok(old.and_then(|b| b.downcast::<T>().ok()).map(|b| *b))
     }
 
@@ -1133,19 +1271,10 @@ impl Lua {
     /// `Ok(None)` when absent and an error when the VM was dropped or the
     /// container is mutably borrowed.
     pub fn try_app_data_ref<T: 'static>(&self) -> Result<Option<AppDataRef<'_, T>>> {
-        if self.0.closed.get() {
-            return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
-        }
-        let map = self
-            .0
-            .app_data
-            .try_borrow()
-            .map_err(|_| Error::runtime("app data is currently mutably borrowed"))?;
-        Ok(Ref::filter_map(map, |m| {
-            m.get(&TypeId::of::<T>())
-                .and_then(|b| b.downcast_ref::<T>())
-        })
-        .ok())
+        let Some(entry) = self.0.try_app_data_ref_any(TypeId::of::<T>())? else {
+            return Ok(None);
+        };
+        Ok(Ref::filter_map(entry, |b| b.downcast_ref::<T>()).ok())
     }
 
     pub fn app_data_mut<T: 'static>(&self) -> Option<AppDataRefMut<'_, T>> {
@@ -1155,30 +1284,18 @@ impl Lua {
     /// `Ok(None)` when absent and an error when the VM was dropped or the
     /// container is already borrowed.
     pub fn try_app_data_mut<T: 'static>(&self) -> Result<Option<AppDataRefMut<'_, T>>> {
-        if self.0.closed.get() {
-            return Err(Error::RuntimeError("the Lua VM was dropped".to_owned()));
-        }
-        let map = self
-            .0
-            .app_data
-            .try_borrow_mut()
-            .map_err(|_| Error::runtime("cannot mutably borrow app data container"))?;
-        Ok(RefMut::filter_map(map, |m| {
-            m.get_mut(&TypeId::of::<T>())
-                .and_then(|b| b.downcast_mut::<T>())
-        })
-        .ok())
+        let Some(entry) = self.0.try_app_data_mut_any(TypeId::of::<T>())? else {
+            return Ok(None);
+        };
+        Ok(RefMut::filter_map(entry, |b| b.downcast_mut::<T>()).ok())
     }
 
     pub fn remove_app_data<T: 'static>(&self) -> Option<T> {
-        if self.0.closed.get() {
-            return None;
-        }
-        let old = {
-            let mut map = self.0.app_data.try_borrow_mut().ok()?;
-            map.remove(&TypeId::of::<T>())?
-        };
-        old.downcast::<T>().ok().map(|b| *b)
+        self.0
+            .remove_app_data_any(TypeId::of::<T>())?
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
     }
 }
 
@@ -1262,18 +1379,8 @@ impl Scope {
         self.create_function_lent(move |lua, _loan, args| func(lua, args))
     }
 
-    /// [`Scope::create_function`] for a function that uses, or passes on,
-    /// the loan its call carries ([`Loan`]).
-    pub fn create_function_lent<F, A, R>(&self, func: F) -> Result<Function>
-    where
-        F: Fn(&Lua, Loan<'_>, A) -> Result<R> + 'static,
-        A: FromLuaMulti,
-        R: IntoLuaMulti,
-    {
-        let callback: BoxedCallback = Box::new(move |lua, loan, args| {
-            let a = A::from_lua_multi(args, lua)?;
-            func(lua, loan, a)?.into_lua_multi(lua)
-        });
+    #[inline(never)]
+    fn create_scoped_callback(&self, callback: BoxedCallback) -> Result<Function> {
         let slot: ScopedSlot = Rc::new(RefCell::new(Some(callback)));
         if let Ok(mut callbacks) = self.callbacks.try_borrow_mut() {
             callbacks.push(Rc::clone(&slot));
@@ -1287,6 +1394,21 @@ impl Scope {
                 }
             }),
         )
+    }
+
+    /// [`Scope::create_function`] for a function that uses, or passes on,
+    /// the loan its call carries ([`Loan`]).
+    pub fn create_function_lent<F, A, R>(&self, func: F) -> Result<Function>
+    where
+        F: Fn(&Lua, Loan<'_>, A) -> Result<R> + 'static,
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+    {
+        let callback: BoxedCallback = Box::new(move |lua, loan, args| {
+            let a = A::from_lua_multi(args, lua)?;
+            func(lua, loan, a)?.into_lua_multi(lua)
+        });
+        self.create_scoped_callback(callback)
     }
 }
 

@@ -164,19 +164,30 @@ pub(crate) const GPU_SNAPSHOT_IMAGE: u8 = UserdataTag::GpuSnapshotImage as u8;
 pub(crate) const GPU_CANVAS_CONTEXT_BINDINGS: u8 = UserdataTag::GpuCanvasContextBindings as u8;
 pub(crate) const GPU_RENDER_PASS: u8 = UserdataTag::GpuRenderPass as u8;
 
+#[inline(never)]
+fn create_tagged_userdata_vm_erased(
+    vm: &mut vm::Vm,
+    data: vm::ErasedUserData,
+    tag: u8,
+) -> std::result::Result<vm::AnyUserData, HostError> {
+    crate::luau::run_in_script_boundary(|| Ok(vm.create_userdata_tagged_erased(data, tag)?))
+}
+
 /// Allocates a tagged userdata inside the script panic boundary so any host
 /// payload dropped during GC `settle()` -> `drain_freed()` cannot unwind past
 /// the interpreter frame.
+#[inline]
 pub(crate) fn create_tagged_userdata_vm<T: 'static>(
     vm: &mut vm::Vm,
     data: T,
     tag: u8,
 ) -> std::result::Result<vm::AnyUserData, HostError> {
-    crate::luau::run_in_script_boundary(|| Ok(vm.create_userdata_tagged(data, tag)?))
+    create_tagged_userdata_vm_erased(vm, vm::ErasedUserData::new(data), tag)
 }
 
 /// Allocates a tagged userdata from a `HostCtx` inside the script panic
 /// boundary.
+#[inline]
 pub(crate) fn create_tagged_userdata<T: 'static>(
     ctx: &mut HostCtx<'_>,
     data: T,
@@ -185,15 +196,25 @@ pub(crate) fn create_tagged_userdata<T: 'static>(
     create_tagged_userdata_vm(ctx, data, tag)
 }
 
+#[inline(never)]
+fn push_tagged_userdata_erased(
+    ctx: &mut HostCtx<'_>,
+    data: vm::ErasedUserData,
+    tag: u8,
+) -> std::result::Result<usize, HostError> {
+    crate::luau::run_in_script_boundary(|| ctx.push_userdata_tagged_erased(data, tag))?;
+    Ok(1)
+}
+
 /// Allocates a tagged userdata inside the script panic boundary and pushes it
 /// as a single return value.
+#[inline]
 pub(crate) fn push_tagged_userdata<T: 'static>(
     ctx: &mut HostCtx<'_>,
     data: T,
     tag: u8,
 ) -> std::result::Result<usize, HostError> {
-    crate::luau::run_in_script_boundary(|| ctx.push_userdata_tagged(data, tag))?;
-    Ok(1)
+    push_tagged_userdata_erased(ctx, vm::ErasedUserData::new(data), tag)
 }
 
 /// Validates and extracts a tagged userdata at 1-based argument index `n`.
@@ -209,13 +230,17 @@ pub(crate) fn check_tagged_userdata<T: 'static>(
     }
 }
 
+#[inline(never)]
+fn in_use_error(name: &str) -> HostError {
+    HostError::new(format!("{name} is in use"))
+}
+
 /// Non-panicking shared borrow of a userdata cell.
 pub(crate) fn borrow_tagged<'a, T>(
     cell: &'a RefCell<T>,
     name: &str,
 ) -> std::result::Result<Ref<'a, T>, HostError> {
-    cell.try_borrow()
-        .map_err(|_| HostError::new(format!("{name} is in use")))
+    cell.try_borrow().map_err(|_| in_use_error(name))
 }
 
 /// Non-panicking exclusive borrow of a userdata cell.
@@ -223,8 +248,7 @@ pub(crate) fn borrow_tagged_mut<'a, T>(
     cell: &'a RefCell<T>,
     name: &str,
 ) -> std::result::Result<RefMut<'a, T>, HostError> {
-    cell.try_borrow_mut()
-        .map_err(|_| HostError::new(format!("{name} is in use")))
+    cell.try_borrow_mut().map_err(|_| in_use_error(name))
 }
 
 /// Returns the per-VM shared empty read-only table used as `__index` on marker
@@ -327,9 +351,16 @@ pub(crate) fn create_guarded_host_function(
     name: &str,
     function: HostFn,
 ) -> std::result::Result<vm::Function, vm::Error> {
-    vm.create_host_function(name, move |ctx| {
-        crate::luau::run_in_script_boundary(|| function(ctx))
-    })
+    #[cfg(panic = "unwind")]
+    {
+        vm.create_host_function(name, move |ctx| {
+            crate::luau::run_in_script_boundary(|| function(ctx))
+        })
+    }
+    #[cfg(not(panic = "unwind"))]
+    {
+        vm.create_fn(name, function)
+    }
 }
 
 /// Installs a read-only metatable on `tag` backed by a read-only `__index`
@@ -531,6 +562,62 @@ impl FacadeArg for f32 {
     }
 }
 
+#[inline(never)]
+fn conversion_host_error(
+    from: &'static str,
+    to: &'static str,
+    message: Option<&'static str>,
+) -> HostError {
+    crate::luau::Error::FromLuaConversionError {
+        from,
+        to: to.to_owned(),
+        message: message.map(str::to_owned),
+    }
+    .into_host()
+}
+
+#[inline(never)]
+fn vm_value_to_i128(
+    vm: &mut vm::Vm,
+    value: vm::Value,
+    to: &'static str,
+) -> std::result::Result<(&'static str, i128), HostError> {
+    fn from_float(
+        f: f64,
+        from: &'static str,
+        to: &'static str,
+    ) -> std::result::Result<(&'static str, i128), HostError> {
+        if !f.is_finite() {
+            return Err(conversion_host_error(
+                from,
+                to,
+                Some("number has no integer representation"),
+            ));
+        }
+        let t = f.trunc();
+        if t < (i128::MIN as f64) || t > (i128::MAX as f64) {
+            return Err(conversion_host_error(from, to, Some("out of range")));
+        }
+        Ok((from, t as i128))
+    }
+    match value {
+        vm::Value::Integer(i) => Ok(("number", i128::from(i))),
+        vm::Value::Number(f) => from_float(f, "number", to),
+        vm::Value::String(s) => {
+            let text = s.to_string_lossy(vm)?;
+            let trimmed = text.trim();
+            if let Ok(i) = trimmed.parse::<i64>() {
+                Ok(("string", i128::from(i)))
+            } else if let Ok(f) = trimmed.parse::<f64>() {
+                from_float(f, "string", to)
+            } else {
+                Err(conversion_host_error("string", to, Some("not a number")))
+            }
+        }
+        other => Err(conversion_host_error(other.type_name(), to, None)),
+    }
+}
+
 macro_rules! impl_facade_int_arg {
     ($($ty:ty),*) => {$(
         impl FacadeArg for $ty {
@@ -538,73 +625,10 @@ macro_rules! impl_facade_int_arg {
                 vm: &mut vm::Vm,
                 value: vm::Value,
             ) -> std::result::Result<Self, HostError> {
-                fn from_float(f: f64, from: &'static str) -> std::result::Result<$ty, HostError> {
-                    if !f.is_finite() {
-                        return Err(crate::luau::Error::FromLuaConversionError {
-                            from,
-                            to: stringify!($ty).to_owned(),
-                            message: Some("number has no integer representation".to_owned()),
-                        }
-                        .into_host());
-                    }
-                    let t = f.trunc();
-                    if t < (i128::MIN as f64) || t > (i128::MAX as f64) {
-                        return Err(crate::luau::Error::FromLuaConversionError {
-                            from,
-                            to: stringify!($ty).to_owned(),
-                            message: Some("out of range".to_owned()),
-                        }
-                        .into_host());
-                    }
-                    <$ty>::try_from(t as i128).map_err(|_| {
-                        crate::luau::Error::FromLuaConversionError {
-                            from,
-                            to: stringify!($ty).to_owned(),
-                            message: Some("out of range".to_owned()),
-                        }
-                        .into_host()
-                    })
-                }
-                match value {
-                    vm::Value::Integer(i) => <$ty>::try_from(i).map_err(|_| {
-                        crate::luau::Error::FromLuaConversionError {
-                            from: "number",
-                            to: stringify!($ty).to_owned(),
-                            message: Some("out of range".to_owned()),
-                        }
-                        .into_host()
-                    }),
-                    vm::Value::Number(f) => from_float(f, "number"),
-                    vm::Value::String(s) => {
-                        let text = s.to_string_lossy(vm)?;
-                        let trimmed = text.trim();
-                        if let Ok(i) = trimmed.parse::<i64>() {
-                            <$ty>::try_from(i).map_err(|_| {
-                                crate::luau::Error::FromLuaConversionError {
-                                    from: "string",
-                                    to: stringify!($ty).to_owned(),
-                                    message: Some("out of range".to_owned()),
-                                }
-                                .into_host()
-                            })
-                        } else if let Ok(f) = trimmed.parse::<f64>() {
-                            from_float(f, "string")
-                        } else {
-                            Err(crate::luau::Error::FromLuaConversionError {
-                                from: "string",
-                                to: stringify!($ty).to_owned(),
-                                message: Some("not a number".to_owned()),
-                            }
-                            .into_host())
-                        }
-                    }
-                    other => Err(crate::luau::Error::FromLuaConversionError {
-                        from: other.type_name(),
-                        to: stringify!($ty).to_owned(),
-                        message: None,
-                    }
-                    .into_host()),
-                }
+                let (from, v) = vm_value_to_i128(vm, value, stringify!($ty))?;
+                <$ty>::try_from(v).map_err(|_| {
+                    conversion_host_error(from, stringify!($ty), Some("out of range"))
+                })
             }
         }
     )*};

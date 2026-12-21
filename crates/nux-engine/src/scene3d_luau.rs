@@ -10,7 +10,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use nux_luau_vm::{Function, HostCtx, HostError, LuaString, MultiValue, Table, Value, Vm};
+use nux_luau_vm::{
+    Function, HostCtx, HostError, LuaString, MultiValue, NativeHostFn, Table, Value, Vm,
+};
 use nux_model3d::math::{self as model_math, Matrix};
 use nux_model3d::primitive::{self, MAX_PROCEDURAL_INDICES, MAX_PROCEDURAL_VERTICES};
 use nux_model3d::quat::{self, Quat};
@@ -57,6 +59,7 @@ struct Scene3dKeys {
 }
 
 impl Scene3dKeys {
+    #[inline(never)]
     fn new(vm: &mut Vm) -> Result<Self, ScriptError> {
         Ok(Self {
             kind: vm.create_string(b"_kind").map_err(vm_init_err)?,
@@ -82,6 +85,21 @@ impl Scene3dKeys {
             max_key: vm.create_string(b"max").map_err(vm_init_err)?,
         })
     }
+}
+
+/// Per-VM shared host state stored in `Vm::app_data` so every Scene3D method
+/// and global constructor is a stateless `NativeHostFn` function pointer.
+struct Scene3dHostState {
+    world: Rc<RefCell<Scene3dWorld>>,
+    mts: Scene3dMetatables,
+    camera_table: RefCell<Option<Table>>,
+    scene_methods: RefCell<Option<Table>>,
+}
+
+#[inline(never)]
+fn host_state(ctx: &HostCtx<'_>) -> Result<Rc<Scene3dHostState>, HostError> {
+    ctx.app_data::<Scene3dHostState>()
+        .ok_or_else(|| host_err("scene3d host state unavailable"))
 }
 
 /// Retained handle metatables installed once per `<scene3d>` VM.
@@ -244,10 +262,10 @@ impl Scene3dVmState {
             dummy_registry,
             dummy_mesh_counter,
         )));
-        let Ok(mts) = build_metatables(&mut vm, &dummy_world) else {
+        let Ok(_mts) = build_metatables(&mut vm, &dummy_world) else {
             return false;
         };
-        if install_globals(&mut vm, &dummy_world, &mts).is_err() {
+        if install_globals(&mut vm).is_err() {
             return false;
         }
         let Ok(chunk) = vm.load(name.as_bytes(), bytecode) else {
@@ -323,9 +341,9 @@ impl Scene3dVmState {
         }
 
         let mts = build_metatables(&mut vm, &world)?;
-        install_globals(&mut vm, &world, &mts)?;
-        let camera_table = build_camera_table(&mut vm, &world, &mts)?;
-        let scene_table = build_scene_table(&mut vm, &world, &mts, &camera_table)?;
+        install_globals(&mut vm)?;
+        let camera_table = build_camera_table(&mut vm)?;
+        let scene_table = build_scene_table(&mut vm, &camera_table)?;
 
         let map_err = |err: nux_luau_vm::Error| -> ScriptError {
             if step_counter.get() > step_budget.get() {
@@ -628,9 +646,9 @@ fn build_pointer_event_table(
     ev.set(vm, "dx", f64::from(dx))?;
     ev.set(vm, "dy", f64::from(dy))?;
     let flag = Rc::clone(consumed);
-    let consume_fn = vm.create_function("PointerEvent.consume", move |_ctx, _: MultiValue| {
+    let consume_fn = vm.create_host_function("PointerEvent.consume", move |_ctx| {
         flag.set(true);
-        Ok(())
+        Ok(0)
     })?;
     ev.set(vm, "consume", consume_fn)?;
     Ok(ev)
@@ -1255,17 +1273,28 @@ fn extract_vec3_list_bytes(bytes: &[u8], max_elements: usize) -> Result<Vec<[f32
     Ok(out)
 }
 
+#[inline(never)]
+fn make_handle_table(
+    vm: &mut Vm,
+    kind: &str,
+    slot: u32,
+    generation: u32,
+    mt: &Table,
+) -> Result<Table, nux_luau_vm::Error> {
+    let t = vm.create_table()?;
+    t.set(vm, "_kind", kind)?;
+    t.set(vm, "_slot", f64::from(slot))?;
+    t.set(vm, "_gen", f64::from(generation))?;
+    t.set_metatable(vm, Some(mt))?;
+    Ok(t)
+}
+
 fn make_entity_handle_table(
     vm: &mut Vm,
     h: Entity3dHandle,
     mt: &Table,
 ) -> Result<Table, nux_luau_vm::Error> {
-    let t = vm.create_table()?;
-    t.set(vm, "_kind", "entity")?;
-    t.set(vm, "_slot", f64::from(h.slot))?;
-    t.set(vm, "_gen", f64::from(h.generation))?;
-    t.set_metatable(vm, Some(mt))?;
-    Ok(t)
+    make_handle_table(vm, "entity", h.slot, h.generation, mt)
 }
 
 fn make_mesh_handle_table(
@@ -1273,12 +1302,7 @@ fn make_mesh_handle_table(
     h: Mesh3dHandle,
     mt: &Table,
 ) -> Result<Table, nux_luau_vm::Error> {
-    let t = vm.create_table()?;
-    t.set(vm, "_kind", "mesh")?;
-    t.set(vm, "_slot", f64::from(h.slot))?;
-    t.set(vm, "_gen", f64::from(h.generation))?;
-    t.set_metatable(vm, Some(mt))?;
-    Ok(t)
+    make_handle_table(vm, "mesh", h.slot, h.generation, mt)
 }
 
 fn make_batch_handle_table(
@@ -1286,12 +1310,7 @@ fn make_batch_handle_table(
     h: Batch3dHandle,
     mt: &Table,
 ) -> Result<Table, nux_luau_vm::Error> {
-    let t = vm.create_table()?;
-    t.set(vm, "_kind", "batch")?;
-    t.set(vm, "_slot", f64::from(h.slot))?;
-    t.set(vm, "_gen", f64::from(h.generation))?;
-    t.set_metatable(vm, Some(mt))?;
-    Ok(t)
+    make_handle_table(vm, "batch", h.slot, h.generation, mt)
 }
 
 fn make_material_handle_table(
@@ -1299,12 +1318,7 @@ fn make_material_handle_table(
     h: Material3dHandle,
     mt: &Table,
 ) -> Result<Table, nux_luau_vm::Error> {
-    let t = vm.create_table()?;
-    t.set(vm, "_kind", "material")?;
-    t.set(vm, "_slot", f64::from(h.slot))?;
-    t.set(vm, "_gen", f64::from(h.generation))?;
-    t.set_metatable(vm, Some(mt))?;
-    Ok(t)
+    make_handle_table(vm, "material", h.slot, h.generation, mt)
 }
 
 fn make_light_handle_table(
@@ -1312,12 +1326,7 @@ fn make_light_handle_table(
     h: Light3dHandle,
     mt: &Table,
 ) -> Result<Table, nux_luau_vm::Error> {
-    let t = vm.create_table()?;
-    t.set(vm, "_kind", "light")?;
-    t.set(vm, "_slot", f64::from(h.slot))?;
-    t.set(vm, "_gen", f64::from(h.generation))?;
-    t.set_metatable(vm, Some(mt))?;
-    Ok(t)
+    make_handle_table(vm, "light", h.slot, h.generation, mt)
 }
 
 fn make_model_asset_table(
@@ -1366,78 +1375,44 @@ fn make_audio_clip_table(vm: &mut Vm, path: &str, mt: &Table) -> Result<Table, n
     Ok(t)
 }
 
-fn read_entity_handle(vm: &mut Vm, v: &Value) -> Option<Entity3dHandle> {
+#[inline(never)]
+fn read_handle_table(vm: &mut Vm, v: &Value, expected_kind: &str) -> Option<(u32, u32)> {
     let Value::Table(t) = v else { return None };
     if t.get::<_, Option<String>>(vm, "_kind")
         .ok()
         .flatten()
         .as_deref()
-        != Some("entity")
+        != Some(expected_kind)
     {
         return None;
     }
     let slot = t.get::<_, f64>(vm, "_slot").ok()? as u32;
     let generation = t.get::<_, f64>(vm, "_gen").ok()? as u32;
+    Some((slot, generation))
+}
+
+fn read_entity_handle(vm: &mut Vm, v: &Value) -> Option<Entity3dHandle> {
+    let (slot, generation) = read_handle_table(vm, v, "entity")?;
     Some(Entity3dHandle { slot, generation })
 }
 
 fn read_mesh_handle(vm: &mut Vm, v: &Value) -> Option<Mesh3dHandle> {
-    let Value::Table(t) = v else { return None };
-    if t.get::<_, Option<String>>(vm, "_kind")
-        .ok()
-        .flatten()
-        .as_deref()
-        != Some("mesh")
-    {
-        return None;
-    }
-    let slot = t.get::<_, f64>(vm, "_slot").ok()? as u32;
-    let generation = t.get::<_, f64>(vm, "_gen").ok()? as u32;
+    let (slot, generation) = read_handle_table(vm, v, "mesh")?;
     Some(Mesh3dHandle { slot, generation })
 }
 
 fn read_batch_handle(vm: &mut Vm, v: &Value) -> Option<Batch3dHandle> {
-    let Value::Table(t) = v else { return None };
-    if t.get::<_, Option<String>>(vm, "_kind")
-        .ok()
-        .flatten()
-        .as_deref()
-        != Some("batch")
-    {
-        return None;
-    }
-    let slot = t.get::<_, f64>(vm, "_slot").ok()? as u32;
-    let generation = t.get::<_, f64>(vm, "_gen").ok()? as u32;
+    let (slot, generation) = read_handle_table(vm, v, "batch")?;
     Some(Batch3dHandle { slot, generation })
 }
 
 fn read_material_handle(vm: &mut Vm, v: &Value) -> Option<Material3dHandle> {
-    let Value::Table(t) = v else { return None };
-    if t.get::<_, Option<String>>(vm, "_kind")
-        .ok()
-        .flatten()
-        .as_deref()
-        != Some("material")
-    {
-        return None;
-    }
-    let slot = t.get::<_, f64>(vm, "_slot").ok()? as u32;
-    let generation = t.get::<_, f64>(vm, "_gen").ok()? as u32;
+    let (slot, generation) = read_handle_table(vm, v, "material")?;
     Some(Material3dHandle { slot, generation })
 }
 
 fn read_light_handle(vm: &mut Vm, v: &Value) -> Option<Light3dHandle> {
-    let Value::Table(t) = v else { return None };
-    if t.get::<_, Option<String>>(vm, "_kind")
-        .ok()
-        .flatten()
-        .as_deref()
-        != Some("light")
-    {
-        return None;
-    }
-    let slot = t.get::<_, f64>(vm, "_slot").ok()? as u32;
-    let generation = t.get::<_, f64>(vm, "_gen").ok()? as u32;
+    let (slot, generation) = read_handle_table(vm, v, "light")?;
     Some(Light3dHandle { slot, generation })
 }
 
@@ -1825,23 +1800,41 @@ fn extract_index_list(
 // Shared Metatables (allocated ONCE per VM)
 // =========================================================================
 
+#[inline(never)]
+fn make_methods_metatable(
+    vm: &mut Vm,
+    methods_entries: &[(&str, &str, NativeHostFn)],
+    eq_entry: Option<(&str, NativeHostFn)>,
+) -> Result<Table, ScriptError> {
+    let mt = vm.create_table().map_err(vm_init_err)?;
+    let methods = vm.create_table().map_err(vm_init_err)?;
+    vm.register_named_fns(&methods, methods_entries)
+        .map_err(vm_init_err)?;
+    mt.set(vm, "__index", methods).map_err(vm_init_err)?;
+    if let Some((debug_name, eq_fn)) = eq_entry {
+        let f = vm.create_fn(debug_name, eq_fn).map_err(vm_init_err)?;
+        mt.set(vm, "__eq", f).map_err(vm_init_err)?;
+    }
+    Ok(mt)
+}
+
 fn build_metatables(
     vm: &mut Vm,
     world: &Rc<RefCell<Scene3dWorld>>,
 ) -> Result<Scene3dMetatables, ScriptError> {
     let keys = Rc::new(Scene3dKeys::new(vm)?);
-    let mat4_mt = build_mat4_metatable(vm, &keys)?;
-    let quat_mt = build_quat_metatable(vm, &mat4_mt, &keys)?;
-    let material_mt = build_material_metatable(vm, world, &keys)?;
-    let mesh_mt = build_mesh_metatable(vm, world, &keys)?;
-    let entity_mt = build_entity_metatable(vm, world, &quat_mt, &mat4_mt, &keys)?;
-    let batch_mt = build_batch_metatable(vm, world, &keys)?;
-    let light_mt = build_light_metatable(vm, world)?;
-    let model_asset_mt = build_model_asset_metatable(vm, world)?;
+    let mat4_mt = build_mat4_metatable(vm)?;
+    let quat_mt = build_quat_metatable(vm)?;
+    let material_mt = build_material_metatable(vm)?;
+    let mesh_mt = build_mesh_metatable(vm)?;
+    let entity_mt = build_entity_metatable(vm)?;
+    let batch_mt = build_batch_metatable(vm)?;
+    let light_mt = build_light_metatable(vm)?;
+    let model_asset_mt = build_model_asset_metatable(vm)?;
     let image_asset_mt = vm.create_table().map_err(vm_init_err)?;
-    let audio_mt = build_audio_metatable(vm, world)?;
+    let audio_mt = build_audio_metatable(vm)?;
 
-    Ok(Scene3dMetatables {
+    let mts = Scene3dMetatables {
         keys,
         quat_mt,
         mat4_mt,
@@ -1853,85 +1846,95 @@ fn build_metatables(
         model_asset_mt,
         image_asset_mt,
         audio_mt,
-    })
+    };
+    vm.set_app_data(Scene3dHostState {
+        world: Rc::clone(world),
+        mts: mts.clone(),
+        camera_table: RefCell::new(None),
+        scene_methods: RefCell::new(None),
+    });
+    Ok(mts)
 }
 
-fn build_mat4_metatable(vm: &mut Vm, keys: &Rc<Scene3dKeys>) -> Result<Table, ScriptError> {
+fn mat4_mul(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(a) = extract_mat4_arg(ctx, 1) else {
+        return Err(host_err("Mat4:mul expected Mat4"));
+    };
+    if let Some(b) = extract_mat4_arg(ctx, 2) {
+        let res = model_math::multiply(&a, &b);
+        push_mat4(ctx, res, &state.mts.mat4_mt)?;
+        return Ok(1);
+    }
+    if let Some(p) = extract_vec3_arg(ctx, 2, &state.mts.keys) {
+        ctx.push(Value::Vector(model_math::transform_point(&a, p)))?;
+        return Ok(1);
+    }
+    Err(host_err("Mat4 multiply expected Mat4 or vector"))
+}
+
+fn mat4_invert(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(a) = extract_mat4_arg(ctx, 1) else {
+        ctx.push(Value::Nil)?;
+        return Ok(1);
+    };
+    if let Some(inv) = spatial::invert_mat4(&a) {
+        push_mat4(ctx, inv, &state.mts.mat4_mt)?;
+    } else {
+        ctx.push(Value::Nil)?;
+    }
+    Ok(1)
+}
+
+fn mat4_transform_point(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(a) = extract_mat4_arg(ctx, 1) else {
+        ctx.push(Value::Vector([0.0; 3]))?;
+        return Ok(1);
+    };
+    let Some(p) = extract_vec3_arg(ctx, 2, &state.mts.keys) else {
+        ctx.push(Value::Vector([0.0; 3]))?;
+        return Ok(1);
+    };
+    ctx.push(Value::Vector(model_math::transform_point(&a, p)))?;
+    Ok(1)
+}
+
+fn mat4_transform_dir(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(a) = extract_mat4_arg(ctx, 1) else {
+        ctx.push(Value::Vector([0.0; 3]))?;
+        return Ok(1);
+    };
+    let Some(v) = extract_vec3_arg(ctx, 2, &state.mts.keys) else {
+        ctx.push(Value::Vector([0.0; 3]))?;
+        return Ok(1);
+    };
+    ctx.push(Value::Vector([
+        a[0] * v[0] + a[4] * v[1] + a[8] * v[2],
+        a[1] * v[0] + a[5] * v[1] + a[9] * v[2],
+        a[2] * v[0] + a[6] * v[1] + a[10] * v[2],
+    ]))?;
+    Ok(1)
+}
+
+const MAT4_EXTRA_METHODS: &[(&str, &str, NativeHostFn)] = &[
+    (
+        "transformPoint",
+        "Mat4.transformPoint",
+        mat4_transform_point,
+    ),
+    ("transformDir", "Mat4.transformDir", mat4_transform_dir),
+];
+
+fn build_mat4_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
     let mt = vm.create_table().map_err(vm_init_err)?;
     let methods = vm.create_table().map_err(vm_init_err)?;
-
-    let mt_mul = mt.clone();
-    let k_mul = Rc::clone(keys);
-    let mul_fn = vm
-        .create_host_function("Mat4.mul", move |ctx| {
-            let Some(a) = extract_mat4_arg(ctx, 1) else {
-                return Err(host_err("Mat4:mul expected Mat4"));
-            };
-            if let Some(b) = extract_mat4_arg(ctx, 2) {
-                let res = model_math::multiply(&a, &b);
-                push_mat4(ctx, res, &mt_mul)?;
-                return Ok(1);
-            }
-            if let Some(p) = extract_vec3_arg(ctx, 2, &k_mul) {
-                ctx.push(Value::Vector(model_math::transform_point(&a, p)))?;
-                return Ok(1);
-            }
-            Err(host_err("Mat4 multiply expected Mat4 or vector"))
-        })
-        .map_err(vm_init_err)?;
-
-    let mt_inv = mt.clone();
+    let mul_fn = vm.create_fn("Mat4.mul", mat4_mul).map_err(vm_init_err)?;
     let inv_fn = vm
-        .create_host_function("Mat4.invert", move |ctx| {
-            let Some(a) = extract_mat4_arg(ctx, 1) else {
-                ctx.push(Value::Nil)?;
-                return Ok(1);
-            };
-            if let Some(inv) = spatial::invert_mat4(&a) {
-                push_mat4(ctx, inv, &mt_inv)?;
-            } else {
-                ctx.push(Value::Nil)?;
-            }
-            Ok(1)
-        })
+        .create_fn("Mat4.invert", mat4_invert)
         .map_err(vm_init_err)?;
-
-    let k_pt = Rc::clone(keys);
-    let xform_pt = vm
-        .create_host_function("Mat4.transformPoint", move |ctx| {
-            let Some(a) = extract_mat4_arg(ctx, 1) else {
-                ctx.push(Value::Vector([0.0; 3]))?;
-                return Ok(1);
-            };
-            let Some(p) = extract_vec3_arg(ctx, 2, &k_pt) else {
-                ctx.push(Value::Vector([0.0; 3]))?;
-                return Ok(1);
-            };
-            ctx.push(Value::Vector(model_math::transform_point(&a, p)))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let k_dir = Rc::clone(keys);
-    let xform_dir = vm
-        .create_host_function("Mat4.transformDir", move |ctx| {
-            let Some(a) = extract_mat4_arg(ctx, 1) else {
-                ctx.push(Value::Vector([0.0; 3]))?;
-                return Ok(1);
-            };
-            let Some(v) = extract_vec3_arg(ctx, 2, &k_dir) else {
-                ctx.push(Value::Vector([0.0; 3]))?;
-                return Ok(1);
-            };
-            ctx.push(Value::Vector([
-                a[0] * v[0] + a[4] * v[1] + a[8] * v[2],
-                a[1] * v[0] + a[5] * v[1] + a[9] * v[2],
-                a[2] * v[0] + a[6] * v[1] + a[10] * v[2],
-            ]))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
     methods
         .set(vm, "mul", mul_fn.clone())
         .map_err(vm_init_err)?;
@@ -1942,1599 +1945,1484 @@ fn build_mat4_metatable(vm: &mut Vm, keys: &Rc<Scene3dKeys>) -> Result<Table, Sc
         .set(vm, "invert", inv_fn.clone())
         .map_err(vm_init_err)?;
     methods.set(vm, "inverse", inv_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "transformPoint", xform_pt)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "transformDir", xform_dir)
+    vm.register_named_fns(&methods, MAT4_EXTRA_METHODS)
         .map_err(vm_init_err)?;
     mt.set(vm, "__index", methods).map_err(vm_init_err)?;
     mt.set(vm, "__mul", mul_fn).map_err(vm_init_err)?;
     Ok(mt)
 }
 
-fn build_quat_metatable(
-    vm: &mut Vm,
-    mat4_mt: &Table,
-    keys: &Rc<Scene3dKeys>,
-) -> Result<Table, ScriptError> {
+fn quat_mul(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(a) = extract_quat_arg(ctx, 1, keys) else {
+        return Err(host_err("Quat:mul expected Quat"));
+    };
+    if let Some(b) = extract_quat_arg(ctx, 2, keys) {
+        push_quat(ctx, quat::mul(a, b), keys, &state.mts.quat_mt)?;
+        return Ok(1);
+    }
+    if let Some(p) = extract_vec3_arg(ctx, 2, keys) {
+        ctx.push(Value::Vector(quat::rotate_vec(a, p)))?;
+        return Ok(1);
+    }
+    Err(host_err("Quat multiply expected Quat or vector"))
+}
+
+fn quat_normalize(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let q = extract_quat_arg(ctx, 1, keys).unwrap_or(quat::IDENTITY);
+    push_quat(ctx, quat::normalize(q), keys, &state.mts.quat_mt)?;
+    Ok(1)
+}
+
+fn quat_inverse(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let q = extract_quat_arg(ctx, 1, keys).unwrap_or(quat::IDENTITY);
+    push_quat(ctx, quat::inverse(q), keys, &state.mts.quat_mt)?;
+    Ok(1)
+}
+
+fn quat_rotate(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let q = extract_quat_arg(ctx, 1, keys).unwrap_or(quat::IDENTITY);
+    let v = extract_vec3_arg(ctx, 2, keys).unwrap_or([0.0; 3]);
+    ctx.push(Value::Vector(quat::rotate_vec(q, v)))?;
+    Ok(1)
+}
+
+fn quat_to_euler(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let q = extract_quat_arg(ctx, 1, &state.mts.keys).unwrap_or(quat::IDENTITY);
+    ctx.push(Value::Vector(quat::to_euler_yxz(q)))?;
+    Ok(1)
+}
+
+fn quat_to_matrix(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let q = extract_quat_arg(ctx, 1, &state.mts.keys).unwrap_or(quat::IDENTITY);
+    push_mat4(ctx, quat::to_matrix(q), &state.mts.mat4_mt)?;
+    Ok(1)
+}
+
+const QUAT_EXTRA_METHODS: &[(&str, &str, NativeHostFn)] = &[
+    ("normalize", "Quat.normalize", quat_normalize),
+    ("inverse", "Quat.inverse", quat_inverse),
+    ("rotate", "Quat.rotate", quat_rotate),
+    ("toEuler", "Quat.toEuler", quat_to_euler),
+    ("toMatrix", "Quat.toMatrix", quat_to_matrix),
+];
+
+fn build_quat_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
     let mt = vm.create_table().map_err(vm_init_err)?;
     let methods = vm.create_table().map_err(vm_init_err)?;
-
-    let mt_mul = mt.clone();
-    let k_mul = Rc::clone(keys);
-    let mul_fn = vm
-        .create_host_function("Quat.mul", move |ctx| {
-            let Some(a) = extract_quat_arg(ctx, 1, &k_mul) else {
-                return Err(host_err("Quat:mul expected Quat"));
-            };
-            if let Some(b) = extract_quat_arg(ctx, 2, &k_mul) {
-                push_quat(ctx, quat::mul(a, b), &k_mul, &mt_mul)?;
-                return Ok(1);
-            }
-            if let Some(p) = extract_vec3_arg(ctx, 2, &k_mul) {
-                ctx.push(Value::Vector(quat::rotate_vec(a, p)))?;
-                return Ok(1);
-            }
-            Err(host_err("Quat multiply expected Quat or vector"))
-        })
-        .map_err(vm_init_err)?;
-
-    let mt_norm = mt.clone();
-    let k_norm = Rc::clone(keys);
-    let norm_fn = vm
-        .create_host_function("Quat.normalize", move |ctx| {
-            let q = extract_quat_arg(ctx, 1, &k_norm).unwrap_or(quat::IDENTITY);
-            push_quat(ctx, quat::normalize(q), &k_norm, &mt_norm)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let mt_inv = mt.clone();
-    let k_inv = Rc::clone(keys);
-    let inv_fn = vm
-        .create_host_function("Quat.inverse", move |ctx| {
-            let q = extract_quat_arg(ctx, 1, &k_inv).unwrap_or(quat::IDENTITY);
-            push_quat(ctx, quat::inverse(q), &k_inv, &mt_inv)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let k_rot = Rc::clone(keys);
-    let rot_fn = vm
-        .create_host_function("Quat.rotate", move |ctx| {
-            let q = extract_quat_arg(ctx, 1, &k_rot).unwrap_or(quat::IDENTITY);
-            let v = extract_vec3_arg(ctx, 2, &k_rot).unwrap_or([0.0; 3]);
-            ctx.push(Value::Vector(quat::rotate_vec(q, v)))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let k_euler = Rc::clone(keys);
-    let to_euler_fn = vm
-        .create_host_function("Quat.toEuler", move |ctx| {
-            let q = extract_quat_arg(ctx, 1, &k_euler).unwrap_or(quat::IDENTITY);
-            ctx.push(Value::Vector(quat::to_euler_yxz(q)))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let mat4_mt_c = mat4_mt.clone();
-    let k_mat = Rc::clone(keys);
-    let to_matrix_fn = vm
-        .create_host_function("Quat.toMatrix", move |ctx| {
-            let q = extract_quat_arg(ctx, 1, &k_mat).unwrap_or(quat::IDENTITY);
-            push_mat4(ctx, quat::to_matrix(q), &mat4_mt_c)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
+    let mul_fn = vm.create_fn("Quat.mul", quat_mul).map_err(vm_init_err)?;
     methods
         .set(vm, "mul", mul_fn.clone())
         .map_err(vm_init_err)?;
-    methods.set(vm, "normalize", norm_fn).map_err(vm_init_err)?;
-    methods.set(vm, "inverse", inv_fn).map_err(vm_init_err)?;
-    methods.set(vm, "rotate", rot_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "toEuler", to_euler_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "toMatrix", to_matrix_fn)
+    vm.register_named_fns(&methods, QUAT_EXTRA_METHODS)
         .map_err(vm_init_err)?;
     mt.set(vm, "__index", methods).map_err(vm_init_err)?;
     mt.set(vm, "__mul", mul_fn).map_err(vm_init_err)?;
     Ok(mt)
 }
 
-fn build_material_metatable(
-    vm: &mut Vm,
-    world: &Rc<RefCell<Scene3dWorld>>,
-    keys: &Rc<Scene3dKeys>,
-) -> Result<Table, ScriptError> {
-    let mt = vm.create_table().map_err(vm_init_err)?;
-    let methods = vm.create_table().map_err(vm_init_err)?;
-
-    let w_clone = Rc::clone(world);
-    let mt_clone = mt.clone();
-    let clone_fn = vm
-        .create_function("Material3D.clone", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_material_handle(ctx, v)) else {
-                return Err(host_err("Material3D:clone invalid handle"));
-            };
-            let new_h = w_clone.borrow_mut().clone_material(h).map_err(host_err)?;
-            let t = make_material_handle_table(ctx, new_h, &mt_clone).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_set = Rc::clone(world);
-    let k_set = Rc::clone(keys);
-    let set_fn = vm
-        .create_host_function("Material3D.set", move |ctx| {
-            let Some(h) = read_material_handle_arg(ctx, 1, &k_set) else {
-                return Ok(0);
-            };
-            enum SetOutcome {
-                Done,
-                NeedFallback {
-                    field: String,
-                    kind: nux_render_api::UniformFieldKind,
-                },
-            }
-            let outcome: Result<SetOutcome, HostError> = match ctx.with_string_arg(2, |bytes| {
-                let Ok(field) = std::str::from_utf8(bytes) else {
-                    return Err(host_err("Material3D:set expected string field name"));
-                };
-                if ctx.top() < 3 {
-                    return Err(host_err("Material3D:set missing value"));
-                }
-                let kind = {
-                    let w = w_set.borrow();
-                    if !w.material_alive(h) {
-                        return Ok(SetOutcome::Done);
-                    }
-                    let aid = w.materials[h.slot as usize].shader_asset_id;
-                    let reg = w.registry.borrow();
-                    reg.shaders_by_id
-                        .get(&aid)
-                        .and_then(|a| a.interface.fields.iter().find(|u| u.name == field))
-                        .map(|f| f.kind)
-                };
-                let Some(kind) = kind else {
-                    return Err(host_err(format!(
-                        "Material3D:set unknown uniform '{field}'"
-                    )));
-                };
-                let uniform_val = match kind {
-                    nux_render_api::UniformFieldKind::F32 => {
-                        let f = arg_f32(ctx, 3)
-                            .ok_or_else(|| host_err("Material3D:set expected finite number"))?;
-                        ShaderUniformValue::Float(f)
-                    }
-                    nux_render_api::UniformFieldKind::I32 => {
-                        let f = arg_f64_finite(ctx, 3)
-                            .ok_or_else(|| host_err("Material3D:set expected integer"))?;
-                        ShaderUniformValue::Int(f as i32)
-                    }
-                    nux_render_api::UniformFieldKind::U32 => {
-                        let f = arg_f64_finite(ctx, 3)
-                            .ok_or_else(|| host_err("Material3D:set expected unsigned integer"))?;
-                        ShaderUniformValue::Uint(f.max(0.0) as u32)
-                    }
-                    nux_render_api::UniformFieldKind::Bool => {
-                        let b = if let Some(b) = ctx.arg_bool(3) {
-                            b
-                        } else if let Some(n) = ctx.arg_f64(3) {
-                            n != 0.0
-                        } else {
-                            false
-                        };
-                        ShaderUniformValue::Bool(b)
-                    }
-                    nux_render_api::UniformFieldKind::Vec2 => {
-                        if let Some(v) = extract_vec3_arg_raw(ctx, 3, &k_set) {
-                            ShaderUniformValue::Vec2([v[0], v[1]])
-                        } else if ctx.arg_table_has_metatable(3) {
-                            return Ok(SetOutcome::NeedFallback {
-                                field: field.to_owned(),
-                                kind,
-                            });
-                        } else {
-                            return Err(host_err("Material3D:set expected vec2"));
-                        }
-                    }
-                    nux_render_api::UniformFieldKind::Vec3 => {
-                        if let Some(v) = extract_vec3_arg_raw(ctx, 3, &k_set).or_else(|| {
-                            extract_color_rgba_arg_raw(ctx, 3, &k_set).map(|c| [c[0], c[1], c[2]])
-                        }) {
-                            ShaderUniformValue::Vec3(v)
-                        } else if ctx.arg_is_table(3) {
-                            return Ok(SetOutcome::NeedFallback {
-                                field: field.to_owned(),
-                                kind,
-                            });
-                        } else {
-                            return Err(host_err("Material3D:set expected vector/vec3"));
-                        }
-                    }
-                    nux_render_api::UniformFieldKind::Vec4 => {
-                        if let Some(c) = extract_color_rgba_arg_raw(ctx, 3, &k_set) {
-                            ShaderUniformValue::Vec4(c)
-                        } else if ctx.arg_is_table(3) {
-                            return Ok(SetOutcome::NeedFallback {
-                                field: field.to_owned(),
-                                kind,
-                            });
-                        } else {
-                            return Err(host_err("Material3D:set expected color or vec4"));
-                        }
-                    }
-                    nux_render_api::UniformFieldKind::Color => {
-                        if let Some(c) = extract_color_rgba_arg_raw(ctx, 3, &k_set) {
-                            let packed = (((c[3].clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
-                                | (((c[0].clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
-                                | (((c[1].clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
-                                | ((c[2].clamp(0.0, 1.0) * 255.0).round() as u32);
-                            ShaderUniformValue::Color(packed)
-                        } else if ctx.arg_is_table(3) {
-                            return Ok(SetOutcome::NeedFallback {
-                                field: field.to_owned(),
-                                kind,
-                            });
-                        } else {
-                            return Err(host_err("Material3D:set expected Color"));
-                        }
-                    }
-                };
-                w_set
-                    .borrow_mut()
-                    .set_material_uniform(h, field, uniform_val)
-                    .map_err(host_err)?;
-                Ok(SetOutcome::Done)
-            }) {
-                Some(res) => res,
-                None => Err(host_err("Material3D:set expected string field name")),
-            };
-            if let SetOutcome::NeedFallback { field, kind } = outcome? {
-                let raw_val = ctx.value(3)?;
-                let uniform_val = match kind {
-                    nux_render_api::UniformFieldKind::Vec2 => {
-                        let v = extract_vec3(ctx, &raw_val)
-                            .ok_or_else(|| host_err("Material3D:set expected vec2"))?;
-                        ShaderUniformValue::Vec2([v[0], v[1]])
-                    }
-                    nux_render_api::UniformFieldKind::Vec3 => {
-                        let v = extract_vec3(ctx, &raw_val)
-                            .or_else(|| {
-                                extract_color_rgba(ctx, &raw_val).map(|c| [c[0], c[1], c[2]])
-                            })
-                            .ok_or_else(|| host_err("Material3D:set expected vector/vec3"))?;
-                        ShaderUniformValue::Vec3(v)
-                    }
-                    nux_render_api::UniformFieldKind::Vec4 => {
-                        let c = extract_color_rgba(ctx, &raw_val)
-                            .ok_or_else(|| host_err("Material3D:set expected color or vec4"))?;
-                        ShaderUniformValue::Vec4(c)
-                    }
-                    nux_render_api::UniformFieldKind::Color => {
-                        let c = extract_color_rgba(ctx, &raw_val)
-                            .ok_or_else(|| host_err("Material3D:set expected Color"))?;
-                        let packed = (((c[3].clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
-                            | (((c[0].clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
-                            | (((c[1].clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
-                            | ((c[2].clamp(0.0, 1.0) * 255.0).round() as u32);
-                        ShaderUniformValue::Color(packed)
-                    }
-                    _ => return Ok(0),
-                };
-                w_set
-                    .borrow_mut()
-                    .set_material_uniform(h, &field, uniform_val)
-                    .map_err(host_err)?;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_tex = Rc::clone(world);
-    let set_tex_fn = vm
-        .create_function("Material3D.setTexture", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_material_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let Some(slot_name) = val_string(ctx, args.0.get(1)) else {
-                return Err(host_err("Material3D:setTexture expected slot name string"));
-            };
-            let binding_opt = {
-                let w = w_tex.borrow();
-                if !w.material_alive(h) {
-                    return Ok(());
-                }
-                let aid = w.materials[h.slot as usize].shader_asset_id;
-                let reg = w.registry.borrow();
-                reg.shaders_by_id.get(&aid).and_then(|a| {
-                    a.interface
-                        .textures
-                        .iter()
-                        .find(|t| t.name == slot_name)
-                        .map(|t| t.binding)
-                })
-            };
-            let Some(binding) = binding_opt else {
-                return Err(host_err(format!(
-                    "Material3D:setTexture unknown texture slot '{slot_name}'"
-                )));
-            };
-            // Extract Luau texture fields BEFORE borrowing `world` mutably so
-            // any `__index` metamethod on a proxy table can safely read `scene.*`
-            // without triggering a RefCell re-entrancy panic.
-            enum TexArg {
-                Clear,
-                Video(Option<(VideoId, u64)>),
-                Image(ScriptAssetRef),
-                Ignore,
-            }
-            let parsed_arg = match args.0.get(2) {
-                None | Some(Value::Nil) => TexArg::Clear,
-                Some(Value::Table(t)) => {
-                    let kind = t.get::<_, Option<String>>(ctx, "_kind").ok().flatten();
-                    let path = t.get::<_, Option<String>>(ctx, "_path").ok().flatten();
-                    let asset_id = t
-                        .get::<_, f64>(ctx, "_asset_id")
-                        .ok()
-                        .filter(|v| v.is_finite() && *v >= 0.0 && *v < f64::from(u32::MAX))
-                        .map(|v| v as u32);
-                    if kind.as_deref() == Some("video") {
-                        let vid = t
-                            .get::<_, f64>(ctx, "_video_id")
-                            .ok()
-                            .filter(|v| v.is_finite() && *v >= 0.0 && *v < f64::from(u32::MAX))
-                            .map(|v| VideoId(v as u32))
-                            .filter(|v| v.is_some());
-                        let token = t
-                            .get::<_, f64>(ctx, "_video_token")
-                            .ok()
-                            .filter(|v| v.is_finite() && *v >= 1.0 && *v < ((1u64 << 53) as f64))
-                            .map(|v| v as u64);
-                        TexArg::Video(vid.zip(token))
-                    } else if let Some(aid) = asset_id {
-                        TexArg::Image(ScriptAssetRef::Id(aid))
-                    } else if let Some(path) = path {
-                        TexArg::Image(ScriptAssetRef::Name(path))
-                    } else {
-                        TexArg::Ignore
-                    }
-                }
-                Some(Value::String(s)) => match s.to_str(ctx) {
-                    Ok(path) => TexArg::Image(ScriptAssetRef::Name(path)),
-                    Err(_) => TexArg::Ignore,
-                },
-                _ => TexArg::Ignore,
-            };
-            let mut w = w_tex.borrow_mut();
-            if !w.material_alive(h) {
-                return Ok(());
-            }
-            match parsed_arg {
-                TexArg::Clear => {
-                    let m = &mut w.materials[h.slot as usize];
-                    m.image_bindings.remove(&binding);
-                    m.video_bindings.remove(&binding);
-                    w.dirty_render = true;
-                }
-                TexArg::Video(vid_tok) => {
-                    // Validate cached video handle against live binding generation so a
-                    // retired/reused VideoId from a stale local table can never bind
-                    // an unrelated video stream.
-                    let live_vid = vid_tok.and_then(|(vid, tok)| w.resolve_video_token(tok, vid));
-                    let m = &mut w.materials[h.slot as usize];
-                    m.image_bindings.remove(&binding);
-                    if let Some(vid) = live_vid {
-                        m.video_bindings.insert(binding, (slot_name, vid));
-                    } else {
-                        m.video_bindings.remove(&binding);
-                    }
-                    w.dirty_render = true;
-                }
-                TexArg::Image(path) => {
-                    let m = &mut w.materials[h.slot as usize];
-                    m.video_bindings.remove(&binding);
-                    m.image_bindings.insert(binding, (slot_name, path));
-                    w.dirty_render = true;
-                }
-                TexArg::Ignore => {}
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_alpha = Rc::clone(world);
-    let set_alpha_fn = vm
-        .create_function("Material3D.setAlphaMode", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_material_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let mode = val_string(ctx, args.0.get(1));
-            let mut w = w_alpha.borrow_mut();
-            if !w.material_alive(h) {
-                return Ok(());
-            }
-            w.materials[h.slot as usize].alpha_mode_override = match mode.as_deref() {
-                Some("opaque") => Some(0),
-                Some("mask") => Some(1),
-                Some("blend") => Some(2),
-                Some("add") => Some(3),
-                _ => None,
-            };
-            w.dirty_render = true;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_ds = Rc::clone(world);
-    let k_ds = Rc::clone(keys);
-    let set_ds_fn = vm
-        .create_host_function("Material3D.setDoubleSided", move |ctx| {
-            let Some(h) = read_material_handle_arg(ctx, 1, &k_ds) else {
-                return Ok(0);
-            };
-            let ds = ctx.arg_bool(2);
-            let mut w = w_ds.borrow_mut();
-            if !w.material_alive(h) {
-                return Ok(0);
-            }
-            w.materials[h.slot as usize].double_sided_override = ds;
-            w.dirty_render = true;
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let k_eq = Rc::clone(keys);
-    let eq_fn = vm
-        .create_host_function("Material3D.__eq", move |ctx| {
-            let a = read_material_handle_arg(ctx, 1, &k_eq);
-            let b = read_material_handle_arg(ctx, 2, &k_eq);
-            ctx.push(a.is_some() && a == b)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_alive = Rc::clone(world);
-    let k_alive = Rc::clone(keys);
-    let alive_fn = vm
-        .create_host_function("Material3D.alive", move |ctx| {
-            let Some(h) = read_material_handle_arg(ctx, 1, &k_alive) else {
-                ctx.push(false)?;
-                return Ok(1);
-            };
-            ctx.push(w_alive.borrow().material_alive(h))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_destroy = Rc::clone(world);
-    let destroy_fn = vm
-        .create_function("Material3D.destroy", move |ctx, args: MultiValue| {
-            if let Some(h) = args.0.first().and_then(|v| read_material_handle(ctx, v)) {
-                let mut w = w_destroy.borrow_mut();
-                w.input_owned_materials.retain(|_, v| *v != h);
-                w.destroy_material(h);
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    methods.set(vm, "alive", alive_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "destroy", destroy_fn)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "clone", clone_fn).map_err(vm_init_err)?;
-    methods.set(vm, "set", set_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "setTexture", set_tex_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setAlphaMode", set_alpha_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setDoubleSided", set_ds_fn)
-        .map_err(vm_init_err)?;
-    mt.set(vm, "__index", methods).map_err(vm_init_err)?;
-    mt.set(vm, "__eq", eq_fn).map_err(vm_init_err)?;
-    Ok(mt)
+fn material_clone(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_material_handle(ctx, v)) else {
+        return Err(host_err("Material3D:clone invalid handle"));
+    };
+    let new_h = state
+        .world
+        .borrow_mut()
+        .clone_material(h)
+        .map_err(host_err)?;
+    let t =
+        make_material_handle_table(ctx, new_h, &state.mts.material_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
 }
 
-fn build_mesh_metatable(
-    vm: &mut Vm,
-    world: &Rc<RefCell<Scene3dWorld>>,
-    keys: &Rc<Scene3dKeys>,
-) -> Result<Table, ScriptError> {
-    let mt = vm.create_table().map_err(vm_init_err)?;
-    let methods = vm.create_table().map_err(vm_init_err)?;
-
-    let w_upd = Rc::clone(world);
-    let k_upd = Rc::clone(keys);
-    let upd_pos = vm
-        .create_host_function("Mesh3D.updatePositions", move |ctx| {
-            let Some(h) = read_mesh_handle_arg(ctx, 1, &k_upd) else {
-                return Ok(0);
-            };
-            if ctx.top() < 2 {
-                return Err(host_err("Mesh3D:updatePositions missing positions"));
+fn material_set(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(h) = read_material_handle_arg(ctx, 1, keys) else {
+        return Ok(0);
+    };
+    enum SetOutcome {
+        Done,
+        NeedFallback {
+            field: String,
+            kind: nux_render_api::UniformFieldKind,
+        },
+    }
+    let outcome: Result<SetOutcome, HostError> = match ctx.with_string_arg(2, |bytes| {
+        let Ok(field) = std::str::from_utf8(bytes) else {
+            return Err(host_err("Material3D:set expected string field name"));
+        };
+        if ctx.top() < 3 {
+            return Err(host_err("Material3D:set missing value"));
+        }
+        let kind = {
+            let w = state.world.borrow();
+            if !w.material_alive(h) {
+                return Ok(SetOutcome::Done);
             }
-            let max_verts = {
-                let w = w_upd.borrow();
-                if !w.mesh_alive(h) {
-                    return Ok(0);
-                }
-                w.meshes[h.slot as usize]
-                    .mesh
-                    .vertices
-                    .len()
-                    .min(MAX_PROCEDURAL_VERTICES)
-            };
-            let positions = if let Some(res) =
-                ctx.with_buffer_arg(2, |bytes| extract_vec3_list_bytes(bytes, max_verts))
-            {
-                res?
-            } else {
-                let pos_val = ctx.value(2)?;
-                extract_vec3_list(ctx, &pos_val, max_verts)?
-            };
-            let recompute = ctx.arg_bool(3).unwrap_or(true);
-            w_upd
-                .borrow_mut()
-                .update_mesh_positions(h, &positions, recompute)
-                .map_err(host_err)?;
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_bounds = Rc::clone(world);
-    let k_bounds = Rc::clone(keys);
-    let bounds_fn = vm
-        .create_host_function("Mesh3D.bounds", move |ctx| {
-            let (min_v, max_v) = read_mesh_handle_arg(ctx, 1, &k_bounds)
-                .map(|h| {
-                    let w = w_bounds.borrow();
-                    if w.mesh_alive(h) {
-                        let b = w.meshes[h.slot as usize].bounds;
-                        (b.min, b.max)
-                    } else {
-                        ([0.0; 3], [0.0; 3])
-                    }
-                })
-                .unwrap_or(([0.0; 3], [0.0; 3]));
-            push_bounds(ctx, min_v, max_v, &k_bounds)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_vc = Rc::clone(world);
-    let k_vc = Rc::clone(keys);
-    let vc_fn = vm
-        .create_host_function("Mesh3D.vertexCount", move |ctx| {
-            let count = read_mesh_handle_arg(ctx, 1, &k_vc).map_or(0.0, |h| {
-                let w = w_vc.borrow();
-                if w.mesh_alive(h) {
-                    w.meshes[h.slot as usize].mesh.vertices.len() as f64
-                } else {
-                    0.0
-                }
-            });
-            ctx.push(count)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_tc = Rc::clone(world);
-    let k_tc = Rc::clone(keys);
-    let tc_fn = vm
-        .create_host_function("Mesh3D.triangleCount", move |ctx| {
-            let count = read_mesh_handle_arg(ctx, 1, &k_tc).map_or(0.0, |h| {
-                let w = w_tc.borrow();
-                if w.mesh_alive(h) {
-                    (w.meshes[h.slot as usize].mesh.indices.len() / 3) as f64
-                } else {
-                    0.0
-                }
-            });
-            ctx.push(count)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let k_eq = Rc::clone(keys);
-    let eq_fn = vm
-        .create_host_function("Mesh3D.__eq", move |ctx| {
-            let a = read_mesh_handle_arg(ctx, 1, &k_eq);
-            let b = read_mesh_handle_arg(ctx, 2, &k_eq);
-            ctx.push(a.is_some() && a == b)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_alive = Rc::clone(world);
-    let k_alive = Rc::clone(keys);
-    let alive_fn = vm
-        .create_host_function("Mesh3D.alive", move |ctx| {
-            let alive = read_mesh_handle_arg(ctx, 1, &k_alive)
-                .is_some_and(|h| w_alive.borrow().mesh_alive(h));
-            ctx.push(alive)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_destroy = Rc::clone(world);
-    let destroy_fn = vm
-        .create_function("Mesh3D.destroy", move |ctx, args: MultiValue| {
-            if let Some(h) = args.0.first().and_then(|v| read_mesh_handle(ctx, v)) {
-                w_destroy.borrow_mut().destroy_mesh(h);
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    methods.set(vm, "alive", alive_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "destroy", destroy_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "updatePositions", upd_pos)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "bounds", bounds_fn).map_err(vm_init_err)?;
-    methods.set(vm, "vertexCount", vc_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "triangleCount", tc_fn)
-        .map_err(vm_init_err)?;
-    mt.set(vm, "__index", methods).map_err(vm_init_err)?;
-    mt.set(vm, "__eq", eq_fn).map_err(vm_init_err)?;
-    Ok(mt)
-}
-
-fn build_entity_metatable(
-    vm: &mut Vm,
-    world: &Rc<RefCell<Scene3dWorld>>,
-    quat_mt: &Table,
-    mat4_mt: &Table,
-    keys: &Rc<Scene3dKeys>,
-) -> Result<Table, ScriptError> {
-    let mt = vm.create_table().map_err(vm_init_err)?;
-    let methods = vm.create_table().map_err(vm_init_err)?;
-
-    // Value equality by (slot, generation)
-    let k_eq = Rc::clone(keys);
-    let eq_fn = vm
-        .create_host_function("Entity3D.__eq", move |ctx| {
-            let a = read_entity_handle_arg(ctx, 1, &k_eq);
-            let b = read_entity_handle_arg(ctx, 2, &k_eq);
-            ctx.push(a.is_some() && a == b)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_alive = Rc::clone(world);
-    let k_alive = Rc::clone(keys);
-    let alive_fn = vm
-        .create_host_function("Entity3D.alive", move |ctx| {
-            let alive = read_entity_handle_arg(ctx, 1, &k_alive)
-                .is_some_and(|h| w_alive.borrow().entity_alive(h));
-            ctx.push(alive)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_destroy = Rc::clone(world);
-    let k_destroy = Rc::clone(keys);
-    let destroy_fn = vm
-        .create_host_function("Entity3D.destroy", move |ctx| {
-            if let Some(h) = read_entity_handle_arg(ctx, 1, &k_destroy) {
-                w_destroy.borrow_mut().destroy_entity(h);
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_parent = Rc::clone(world);
-    let k_parent = Rc::clone(keys);
-    let set_parent_fn = vm
-        .create_host_function("Entity3D.setParent", move |ctx| {
-            let Some(child) = read_entity_handle_arg(ctx, 1, &k_parent) else {
-                return Ok(0);
-            };
-            let parent = if ctx.top() < 2 || ctx.arg_is_nil(2) {
-                None
-            } else {
-                Some(
-                    read_entity_handle_arg(ctx, 2, &k_parent)
-                        .ok_or_else(|| host_err("Entity3D:setParent expected Entity3D or nil"))?,
-                )
-            };
-            w_parent
-                .borrow_mut()
-                .set_entity_parent(child, parent)
-                .map_err(host_err)?;
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_set_pos = Rc::clone(world);
-    let k_set_pos = Rc::clone(keys);
-    let set_pos_fn = vm
-        .create_host_function("Entity3D.setPosition", move |ctx| {
-            let Some(h) = read_entity_handle_arg(ctx, 1, &k_set_pos) else {
-                return Ok(0);
-            };
-            let pos = if ctx.top() >= 4 {
-                match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
-                    (Some(x), Some(y), Some(z)) => Some([x, y, z]),
-                    _ => None,
-                }
-            } else {
-                extract_vec3_arg(ctx, 2, &k_set_pos)
-            };
-            let Some(pos) = pos else {
-                return Ok(0);
-            };
-            let mut w = w_set_pos.borrow_mut();
-            if w.entity_alive(h) {
-                let i = h.slot as usize;
-                w.local_pos[i] = pos;
-                w.dirty_world[i] = true;
-                w.dirty_transforms = true;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_get_pos = Rc::clone(world);
-    let k_get_pos = Rc::clone(keys);
-    let get_pos_fn = vm
-        .create_host_function("Entity3D.position", move |ctx| {
-            let pos = read_entity_handle_arg(ctx, 1, &k_get_pos).map_or([0.0; 3], |h| {
-                let w = w_get_pos.borrow();
-                if w.entity_alive(h) {
-                    w.local_pos[h.slot as usize]
-                } else {
-                    [0.0; 3]
-                }
-            });
-            ctx.push(Value::Vector(pos))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_set_rot = Rc::clone(world);
-    let k_set_rot = Rc::clone(keys);
-    let set_rot_fn = vm
-        .create_host_function("Entity3D.setRotation", move |ctx| {
-            let Some(h) = read_entity_handle_arg(ctx, 1, &k_set_rot) else {
-                return Ok(0);
-            };
-            let Some(q) = extract_quat_arg(ctx, 2, &k_set_rot) else {
-                return Ok(0);
-            };
-            let mut w = w_set_rot.borrow_mut();
-            if w.entity_alive(h) {
-                let i = h.slot as usize;
-                w.local_rot[i] = q;
-                w.dirty_world[i] = true;
-                w.dirty_transforms = true;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_get_rot = Rc::clone(world);
-    let qmt_get = quat_mt.clone();
-    let k_get_rot = Rc::clone(keys);
-    let get_rot_fn = vm
-        .create_host_function("Entity3D.rotation", move |ctx| {
-            let q = read_entity_handle_arg(ctx, 1, &k_get_rot)
-                .and_then(|h| {
-                    let w = w_get_rot.borrow();
-                    w.entity_alive(h).then(|| w.local_rot[h.slot as usize])
-                })
-                .unwrap_or(quat::IDENTITY);
-            push_quat(ctx, q, &k_get_rot, &qmt_get)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_set_euler = Rc::clone(world);
-    let k_set_euler = Rc::clone(keys);
-    let set_euler_fn = vm
-        .create_host_function("Entity3D.setEuler", move |ctx| {
-            let Some(h) = read_entity_handle_arg(ctx, 1, &k_set_euler) else {
-                return Ok(0);
-            };
-            let euler = if ctx.top() >= 4 {
-                match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
-                    (Some(rx), Some(ry), Some(rz)) => Some([rx, ry, rz]),
-                    _ => None,
-                }
-            } else {
-                extract_vec3_arg(ctx, 2, &k_set_euler)
-            };
-            let Some([rx, ry, rz]) = euler else {
-                return Ok(0);
-            };
-            let mut w = w_set_euler.borrow_mut();
-            if w.entity_alive(h) {
-                let i = h.slot as usize;
-                w.local_rot[i] = quat::from_euler_yxz(rx, ry, rz);
-                w.dirty_world[i] = true;
-                w.dirty_transforms = true;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_set_scale = Rc::clone(world);
-    let k_set_scale = Rc::clone(keys);
-    let set_scale_fn = vm
-        .create_host_function("Entity3D.setScale", move |ctx| {
-            let Some(h) = read_entity_handle_arg(ctx, 1, &k_set_scale) else {
-                return Ok(0);
-            };
-            let scale = if ctx.top() >= 4 {
-                match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
-                    (Some(x), Some(y), Some(z)) => Some([x, y, z]),
-                    _ => None,
-                }
-            } else {
-                extract_scale_arg(ctx, 2, &k_set_scale)
-            };
-            let Some(scale) = scale else {
-                return Ok(0);
-            };
-            let mut w = w_set_scale.borrow_mut();
-            if w.entity_alive(h) {
-                let i = h.slot as usize;
-                w.local_scale[i] = scale;
-                w.dirty_world[i] = true;
-                w.dirty_transforms = true;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_get_scale = Rc::clone(world);
-    let k_get_scale = Rc::clone(keys);
-    let get_scale_fn = vm
-        .create_host_function("Entity3D.scale", move |ctx| {
-            let scale = read_entity_handle_arg(ctx, 1, &k_get_scale).map_or([1.0; 3], |h| {
-                let w = w_get_scale.borrow();
-                if w.entity_alive(h) {
-                    w.local_scale[h.slot as usize]
-                } else {
-                    [1.0; 3]
-                }
-            });
-            ctx.push(Value::Vector(scale))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_look = Rc::clone(world);
-    let k_look = Rc::clone(keys);
-    let look_fn = vm
-        .create_host_function("Entity3D.lookAt", move |ctx| {
-            let Some(h) = read_entity_handle_arg(ctx, 1, &k_look) else {
-                return Ok(0);
-            };
-            let Some(target) = extract_vec3_arg(ctx, 2, &k_look) else {
-                return Ok(0);
-            };
-            let up = extract_vec3_arg(ctx, 3, &k_look).unwrap_or([0.0, 1.0, 0.0]);
-            let mut w = w_look.borrow_mut();
-            if w.entity_alive(h) {
-                let i = h.slot as usize;
-                let pos = w.local_pos[i];
-                let fwd = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
-                w.local_rot[i] = quat::look_rotation(fwd, up);
-                w.dirty_world[i] = true;
-                w.dirty_transforms = true;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_wpos = Rc::clone(world);
-    let k_wpos = Rc::clone(keys);
-    let wpos_fn = vm
-        .create_host_function("Entity3D.worldPosition", move |ctx| {
-            let pos = read_entity_handle_arg(ctx, 1, &k_wpos).map_or([0.0; 3], |h| {
-                let mut w = w_wpos.borrow_mut();
-                if w.entity_alive(h) {
-                    w.update_world_transforms();
-                    let m = w.world_matrix[h.slot as usize];
-                    [m[12], m[13], m[14]]
-                } else {
-                    [0.0; 3]
-                }
-            });
-            ctx.push(Value::Vector(pos))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_wmat = Rc::clone(world);
-    let mmt_wmat = mat4_mt.clone();
-    let k_wmat = Rc::clone(keys);
-    let wmat_fn = vm
-        .create_host_function("Entity3D.worldMatrix", move |ctx| {
-            let m = read_entity_handle_arg(ctx, 1, &k_wmat)
-                .map(|h| {
-                    let mut w = w_wmat.borrow_mut();
-                    if w.entity_alive(h) {
-                        w.update_world_transforms();
-                        w.world_matrix[h.slot as usize]
-                    } else {
-                        model_math::IDENTITY
-                    }
-                })
-                .unwrap_or(model_math::IDENTITY);
-            push_mat4(ctx, m, &mmt_wmat)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_wb = Rc::clone(world);
-    let k_wb = Rc::clone(keys);
-    let wb_fn = vm
-        .create_host_function("Entity3D.worldBounds", move |ctx| {
-            let (bmin, bmax) = read_entity_handle_arg(ctx, 1, &k_wb)
-                .map(|h| {
-                    let mut w = w_wb.borrow_mut();
-                    if w.entity_alive(h) {
-                        w.entity_world_aabb(h.slot as usize)
-                    } else {
-                        ([0.0; 3], [0.0; 3])
-                    }
-                })
-                .unwrap_or(([0.0; 3], [0.0; 3]));
-            push_bounds(ctx, bmin, bmax, &k_wb)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_vis = Rc::clone(world);
-    let k_vis = Rc::clone(keys);
-    let set_vis_fn = vm
-        .create_host_function("Entity3D.setVisible", move |ctx| {
-            let Some(h) = read_entity_handle_arg(ctx, 1, &k_vis) else {
-                return Ok(0);
-            };
-            let vis = ctx.arg_bool(2).unwrap_or(true);
-            let mut w = w_vis.borrow_mut();
-            if w.entity_alive(h) {
-                w.visible[h.slot as usize] = vis;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_get_vis = Rc::clone(world);
-    let k_get_vis = Rc::clone(keys);
-    let get_vis_fn = vm
-        .create_host_function("Entity3D.visible", move |ctx| {
-            let vis = read_entity_handle_arg(ctx, 1, &k_get_vis).is_some_and(|h| {
-                let w = w_get_vis.borrow();
-                w.entity_alive(h) && w.visible[h.slot as usize]
-            });
-            ctx.push(vis)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_cs = Rc::clone(world);
-    let k_cs = Rc::clone(keys);
-    let set_cs_fn = vm
-        .create_host_function("Entity3D.setCastShadow", move |ctx| {
-            let Some(h) = read_entity_handle_arg(ctx, 1, &k_cs) else {
-                return Ok(0);
-            };
-            let v = ctx.arg_bool(2).unwrap_or(true);
-            let mut w = w_cs.borrow_mut();
-            if w.entity_alive(h) {
-                w.cast_shadow[h.slot as usize] = v;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_rs = Rc::clone(world);
-    let k_rs = Rc::clone(keys);
-    let set_rs_fn = vm
-        .create_host_function("Entity3D.setReceiveShadow", move |ctx| {
-            let Some(h) = read_entity_handle_arg(ctx, 1, &k_rs) else {
-                return Ok(0);
-            };
-            let v = ctx.arg_bool(2).unwrap_or(true);
-            let mut w = w_rs.borrow_mut();
-            if w.entity_alive(h) {
-                w.receive_shadow[h.slot as usize] = v;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_stag = Rc::clone(world);
-    let set_tag_fn = vm
-        .create_function("Entity3D.setTag", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let tag = val_string(ctx, args.0.get(1)).unwrap_or_default();
-            let mut w = w_stag.borrow_mut();
-            w.set_entity_tag(h, tag).map_err(host_err)?;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_gtag = Rc::clone(world);
-    let get_tag_fn = vm
-        .create_function("Entity3D.tag", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(String::new());
-            };
-            let w = w_gtag.borrow();
-            if w.entity_alive(h) {
-                Ok(w.tags[h.slot as usize].clone())
-            } else {
-                Ok(String::new())
-            }
-        })
-        .map_err(vm_init_err)?;
-
-    let w_slayer = Rc::clone(world);
-    let k_slayer = Rc::clone(keys);
-    let set_layer_fn = vm
-        .create_host_function("Entity3D.setLayerMask", move |ctx| {
-            let Some(h) = read_entity_handle_arg(ctx, 1, &k_slayer) else {
-                return Ok(0);
-            };
-            let mask = arg_f64_finite(ctx, 2).unwrap_or(1.0) as u32;
-            let mut w = w_slayer.borrow_mut();
-            if w.entity_alive(h) {
-                w.layer_mask[h.slot as usize] = mask;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_glayer = Rc::clone(world);
-    let k_glayer = Rc::clone(keys);
-    let get_layer_fn = vm
-        .create_host_function("Entity3D.layerMask", move |ctx| {
-            let mask = read_entity_handle_arg(ctx, 1, &k_glayer).map_or(0.0, |h| {
-                let w = w_glayer.borrow();
-                if w.entity_alive(h) {
-                    f64::from(w.layer_mask[h.slot as usize])
-                } else {
-                    0.0
-                }
-            });
-            ctx.push(mask)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_col = Rc::clone(world);
-    let set_col_fn = vm
-        .create_function("Entity3D.setCollider", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let kind = match val_string(ctx, args.0.get(1)).as_deref() {
-                Some("none") => ColliderKind::None,
-                Some("sphere") => ColliderKind::Sphere,
-                Some("mesh") => ColliderKind::Mesh,
-                _ => ColliderKind::Aabb,
-            };
-            let mut w = w_col.borrow_mut();
-            if w.entity_alive(h) {
-                w.collider[h.slot as usize] = kind;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_mat = Rc::clone(world);
-    let set_mat_fn = vm
-        .create_function("Entity3D.setMaterial", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let mh = match args.0.get(1) {
-                None | Some(Value::Nil) => None,
-                Some(v) => read_material_handle(ctx, v),
-            };
-            let slot_arg = args.0.get(2);
-            let mut w = w_mat.borrow_mut();
-            if !w.entity_alive(h) {
-                return Ok(());
-            }
-            let i = h.slot as usize;
-            const MAX_ENTITY_SLOT_OVERRIDES: usize = 64;
-            match slot_arg {
-                None | Some(Value::Nil) => {
-                    w.default_material[i] = mh;
-                }
-                Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 => {
-                    let sidx = *n as usize;
-                    let valid_slot = match w.source[i] {
-                        EntityGeometrySource::Model { asset_id, .. } => {
-                            let reg = w.registry.borrow();
-                            reg.models_by_id
-                                .get(&asset_id)
-                                .is_some_and(|a| sidx < a.model.materials.len().max(1))
-                        }
-                        _ => false,
-                    };
-                    if valid_slot {
-                        if let Some(m) = mh {
-                            if w.slot_materials[i].contains_key(&sidx)
-                                || w.slot_materials[i].len() < MAX_ENTITY_SLOT_OVERRIDES
-                            {
-                                w.named_slot_materials[i]
-                                    .retain(|_, (prev_idx, _)| *prev_idx != Some(sidx));
-                                w.slot_materials[i].insert(sidx, m);
-                            }
-                        } else {
-                            w.named_slot_materials[i]
-                                .retain(|_, (prev_idx, _)| *prev_idx != Some(sidx));
-                            w.slot_materials[i].remove(&sidx);
-                        }
-                    }
-                }
-                Some(Value::Integer(n)) if *n >= 0 => {
-                    let sidx = *n as usize;
-                    let valid_slot = match w.source[i] {
-                        EntityGeometrySource::Model { asset_id, .. } => {
-                            let reg = w.registry.borrow();
-                            reg.models_by_id
-                                .get(&asset_id)
-                                .is_some_and(|a| sidx < a.model.materials.len().max(1))
-                        }
-                        _ => false,
-                    };
-                    if valid_slot {
-                        if let Some(m) = mh {
-                            if w.slot_materials[i].contains_key(&sidx)
-                                || w.slot_materials[i].len() < MAX_ENTITY_SLOT_OVERRIDES
-                            {
-                                w.named_slot_materials[i]
-                                    .retain(|_, (prev_idx, _)| *prev_idx != Some(sidx));
-                                w.slot_materials[i].insert(sidx, m);
-                            }
-                        } else {
-                            w.named_slot_materials[i]
-                                .retain(|_, (prev_idx, _)| *prev_idx != Some(sidx));
-                            w.slot_materials[i].remove(&sidx);
-                        }
-                    }
-                }
-                Some(Value::String(s)) => {
-                    if let Ok(slot_name) = s.to_str(ctx)
-                        && !slot_name.is_empty()
-                        && slot_name.len() <= 256
-                        && let EntityGeometrySource::Model { asset_id, .. } = w.source[i]
-                    {
-                        let resolved_idx = {
-                            let reg = w.registry.borrow();
-                            reg.models_by_id.get(&asset_id).and_then(|a| {
-                                a.model
-                                    .materials
-                                    .iter()
-                                    .position(|m| m.name.as_deref() == Some(slot_name.as_str()))
-                            })
-                        };
-                        if let Some((Some(old_idx), old_m)) =
-                            w.named_slot_materials[i].remove(&slot_name)
-                            && w.slot_materials[i].get(&old_idx) == Some(&old_m)
-                        {
-                            w.slot_materials[i].remove(&old_idx);
-                        }
-                        if let Some(m) = mh {
-                            let named_ok = w.named_slot_materials[i].contains_key(&slot_name)
-                                || w.named_slot_materials[i].len() < MAX_ENTITY_SLOT_OVERRIDES;
-                            let slot_ok = resolved_idx.is_none_or(|sidx| {
-                                w.slot_materials[i].contains_key(&sidx)
-                                    || w.slot_materials[i].len() < MAX_ENTITY_SLOT_OVERRIDES
-                            });
-                            if named_ok && slot_ok {
-                                w.named_slot_materials[i].insert(slot_name, (resolved_idx, m));
-                                if let Some(sidx) = resolved_idx {
-                                    w.slot_materials[i].insert(sidx, m);
-                                }
-                            }
-                        } else if let Some(sidx) = resolved_idx {
-                            w.slot_materials[i].remove(&sidx);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            w.dirty_render = true;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_tint = Rc::clone(world);
-    let k_tint = Rc::clone(keys);
-    let set_tint_fn = vm
-        .create_host_function("Entity3D.setTint", move |ctx| {
-            let Some(h) = read_entity_handle_arg(ctx, 1, &k_tint) else {
-                return Ok(0);
-            };
-            let Some(rgba) = extract_color_linear_rgba_arg(ctx, 2, &k_tint) else {
-                return Ok(0);
-            };
-            let mut w = w_tint.borrow_mut();
-            if w.entity_alive(h) {
-                w.tint[h.slot as usize] = rgba;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_play = Rc::clone(world);
-    let play_clip_fn = vm
-        .create_function("Entity3D.playClip", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let clip_name = val_string(ctx, args.0.get(1)).unwrap_or_default();
-            let mut looping = true;
-            let mut speed = 1.0f32;
-            let mut start_time = 0.0f32;
-            if let Some(Value::Table(opts)) = args.0.get(2) {
-                if let Ok(Value::Boolean(b)) = opts.get::<_, Value>(ctx, "loop") {
-                    looping = b;
-                }
-                if let Ok(n) = opts.get::<_, f64>(ctx, "speed")
-                    && let Some(f) = finite_f32(n)
-                {
-                    speed = f;
-                }
-                if let Ok(n) = opts.get::<_, f64>(ctx, "time")
-                    && let Some(f) = finite_f32(n)
-                {
-                    start_time = f.max(0.0);
-                }
-            }
-            let mut w = w_play.borrow_mut();
-            if !w.entity_alive(h) {
-                return Ok(());
-            }
-            let i = h.slot as usize;
-            let clip_index = match w.source[i] {
-                EntityGeometrySource::Model { asset_id, .. } => {
-                    let reg = w.registry.borrow();
-                    reg.models_by_id
-                        .get(&asset_id)
-                        .and_then(|a| super::resolve_model_clip_index(&a.model, &clip_name))
-                }
-                _ => None,
-            };
-            let existing = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
-            existing.clip_name = Some(clip_name);
-            existing.clip_index = clip_index;
-            existing.time = start_time;
-            existing.speed = speed;
-            existing.looping = looping;
-            existing.playing = clip_index.is_some();
-            w.dirty_world[i] = true;
-            w.dirty_transforms = true;
-            w.dirty_render = true;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_stop = Rc::clone(world);
-    let stop_clip_fn = vm
-        .create_function("Entity3D.stopClip", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let mut w = w_stop.borrow_mut();
-            if w.entity_alive(h)
-                && let Some(anim) = w.anim_state[h.slot as usize].as_mut()
-            {
-                anim.playing = false;
-                w.dirty_render = true;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_ctime = Rc::clone(world);
-    let set_clip_time_fn = vm
-        .create_function("Entity3D.setClipTime", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let Some(t) = val_f32(args.0.get(1)) else {
-                return Ok(());
-            };
-            let mut w = w_ctime.borrow_mut();
-            if w.entity_alive(h) {
-                let i = h.slot as usize;
-                let anim = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
-                anim.time = t.max(0.0);
-                w.dirty_world[i] = true;
-                w.dirty_transforms = true;
-                w.dirty_render = true;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_cspeed = Rc::clone(world);
-    let set_clip_speed_fn = vm
-        .create_function("Entity3D.setClipSpeed", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let Some(s) = val_f32(args.0.get(1)) else {
-                return Ok(());
-            };
-            let mut w = w_cspeed.borrow_mut();
-            if w.entity_alive(h) {
-                let i = h.slot as usize;
-                let anim = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
-                anim.speed = s;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_cdur = Rc::clone(world);
-    let clip_dur_fn = vm
-        .create_function("Entity3D.clipDuration", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(0.0f64);
-            };
-            let clip_name = val_string(ctx, args.0.get(1));
-            let w = w_cdur.borrow();
-            if !w.entity_alive(h) {
-                return Ok(0.0);
-            }
-            let i = h.slot as usize;
-            let EntityGeometrySource::Model { asset_id, .. } = w.source[i] else {
-                return Ok(0.0);
-            };
+            let aid = w.materials[h.slot as usize].shader_asset_id;
             let reg = w.registry.borrow();
-            let Some(asset) = reg.models_by_id.get(&asset_id) else {
-                return Ok(0.0);
-            };
-            let dur = if let Some(name) = clip_name {
-                super::resolve_model_clip_index(&asset.model, &name)
-                    .and_then(|ci| asset.model.animations.get(ci))
-                    .map(|c| c.duration)
-                    .unwrap_or(0.0)
-            } else {
-                w.anim_state[i]
-                    .as_ref()
-                    .and_then(|a| a.clip_index)
-                    .and_then(|ci| asset.model.animations.get(ci))
-                    .map(|c| c.duration)
-                    .unwrap_or(0.0)
-            };
-            Ok(f64::from(dur))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_morph = Rc::clone(world);
-    let set_morph_fn = vm
-        .create_function("Entity3D.setMorphWeight", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let Some(weight) = val_f32(args.0.get(2)) else {
-                return Ok(());
-            };
-            let arg1_idx = match args.0.get(1) {
-                Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 => Some(*n as usize),
-                Some(Value::Integer(n)) if *n >= 0 => Some(*n as usize),
-                _ => None,
-            };
-            let arg1_name = match args.0.get(1) {
-                Some(Value::String(_)) => val_string(ctx, args.0.get(1)),
-                _ => None,
-            };
-            let mut w = w_morph.borrow_mut();
-            if !w.entity_alive(h) {
-                return Ok(());
+            reg.shaders_by_id
+                .get(&aid)
+                .and_then(|a| a.interface.fields.iter().find(|u| u.name == field))
+                .map(|f| f.kind)
+        };
+        let Some(kind) = kind else {
+            return Err(host_err(format!(
+                "Material3D:set unknown uniform '{field}'"
+            )));
+        };
+        let uniform_val = match kind {
+            nux_render_api::UniformFieldKind::F32 => {
+                let f = arg_f32(ctx, 3)
+                    .ok_or_else(|| host_err("Material3D:set expected finite number"))?;
+                ShaderUniformValue::Float(f)
             }
-            let i = h.slot as usize;
-            let ov = if let Some(idx) = arg1_idx {
-                if idx >= nux_model3d::MAX_MORPH_TARGETS_PER_PRIMITIVE {
-                    return Ok(());
-                }
-                nux_model3d::MorphWeightOverride::Index(idx, weight)
-            } else if let Some(name) = arg1_name {
-                if name.is_empty() || name.len() > 256 {
-                    return Ok(());
-                }
-                nux_model3d::MorphWeightOverride::Named(name, weight)
-            } else {
-                return Ok(());
-            };
-            let anim = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
-            match &ov {
-                nux_model3d::MorphWeightOverride::Index(idx, _) => {
-                    anim.morph_overrides
-                        .retain(|e| !matches!(e, nux_model3d::MorphWeightOverride::Index(k, _) if k == idx));
-                }
-                nux_model3d::MorphWeightOverride::Named(name, _) => {
-                    anim.morph_overrides
-                        .retain(|e| !matches!(e, nux_model3d::MorphWeightOverride::Named(n, _) if n == name));
-                }
+            nux_render_api::UniformFieldKind::I32 => {
+                let f = arg_f64_finite(ctx, 3)
+                    .ok_or_else(|| host_err("Material3D:set expected integer"))?;
+                ShaderUniformValue::Int(f as i32)
             }
-            if anim.morph_overrides.len() >= nux_model3d::MAX_MORPH_TARGETS_PER_PRIMITIVE {
-                return Ok(());
+            nux_render_api::UniformFieldKind::U32 => {
+                let f = arg_f64_finite(ctx, 3)
+                    .ok_or_else(|| host_err("Material3D:set expected unsigned integer"))?;
+                ShaderUniformValue::Uint(f.max(0.0) as u32)
             }
-            anim.morph_overrides.push(ov);
-            w.dirty_world[i] = true;
-            w.anim_bounds_dirty[i] = true;
-            w.dirty_transforms = true;
-            w.dirty_render = true;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_brot = Rc::clone(world);
-    let set_bone_rot_fn = vm
-        .create_function("Entity3D.setBoneRotation", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let Some(bone_name) = val_string(ctx, args.0.get(1)) else {
-                return Ok(());
-            };
-            let Some(q) = args.0.get(2).and_then(|v| extract_quat(ctx, v)) else {
-                return Ok(());
-            };
-            set_entity_bone_override(&mut w_brot.borrow_mut(), h, &bone_name, q);
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_beuler = Rc::clone(world);
-    let set_bone_euler_fn = vm
-        .create_function("Entity3D.setBoneEuler", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let Some(bone_name) = val_string(ctx, args.0.get(1)) else {
-                return Ok(());
-            };
-            let euler = if args.0.len() >= 5 {
-                match (
-                    val_f32(args.0.get(2)),
-                    val_f32(args.0.get(3)),
-                    val_f32(args.0.get(4)),
-                ) {
-                    (Some(rx), Some(ry), Some(rz)) => Some([rx, ry, rz]),
-                    _ => None,
-                }
-            } else {
-                args.0.get(2).and_then(|v| extract_vec3(ctx, v))
-            };
-            let Some([rx, ry, rz]) = euler else {
-                return Ok(());
-            };
-            let q = quat::from_euler_yxz(rx, ry, rz);
-            set_entity_bone_override(&mut w_beuler.borrow_mut(), h, &bone_name, q);
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_bclear = Rc::clone(world);
-    let clear_bone_fn = vm
-        .create_function(
-            "Entity3D.clearBoneOverride",
-            move |ctx, args: MultiValue| {
-                let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
-                    return Ok(());
+            nux_render_api::UniformFieldKind::Bool => {
+                let b = if let Some(b) = ctx.arg_bool(3) {
+                    b
+                } else if let Some(n) = ctx.arg_f64(3) {
+                    n != 0.0
+                } else {
+                    false
                 };
-                let bone_name = val_string(ctx, args.0.get(1));
-                let mut w = w_bclear.borrow_mut();
-                if !w.entity_alive(h) {
-                    return Ok(());
+                ShaderUniformValue::Bool(b)
+            }
+            nux_render_api::UniformFieldKind::Vec2 => {
+                if let Some(v) = extract_vec3_arg_raw(ctx, 3, keys) {
+                    ShaderUniformValue::Vec2([v[0], v[1]])
+                } else if ctx.arg_table_has_metatable(3) {
+                    return Ok(SetOutcome::NeedFallback {
+                        field: field.to_owned(),
+                        kind,
+                    });
+                } else {
+                    return Err(host_err("Material3D:set expected vec2"));
                 }
-                let i = h.slot as usize;
-                let node_idx_opt = bone_name.as_deref().and_then(|name| {
-                    if let EntityGeometrySource::Model { asset_id, .. } = w.source[i] {
-                        let reg = w.registry.borrow();
-                        reg.models_by_id
-                            .get(&asset_id)
-                            .and_then(|a| a.model.find_node_by_name(name))
-                    } else {
-                        None
-                    }
-                });
-                if let Some(anim) = w.anim_state[i].as_mut() {
-                    if let Some(name) = bone_name.as_deref() {
-                        anim.named_bone_overrides.retain(|(n, _)| n != name);
-                        if let Some(ni) = node_idx_opt {
-                            anim.bone_overrides.retain(|(k, _)| *k != ni);
-                        }
-                    } else if args.0.get(1).is_none() || matches!(args.0.get(1), Some(Value::Nil)) {
-                        anim.bone_overrides.clear();
-                        anim.named_bone_overrides.clear();
-                    }
-                    w.dirty_world[i] = true;
-                    w.dirty_transforms = true;
-                    w.dirty_render = true;
+            }
+            nux_render_api::UniformFieldKind::Vec3 => {
+                if let Some(v) = extract_vec3_arg_raw(ctx, 3, keys).or_else(|| {
+                    extract_color_rgba_arg_raw(ctx, 3, keys).map(|c| [c[0], c[1], c[2]])
+                }) {
+                    ShaderUniformValue::Vec3(v)
+                } else if ctx.arg_is_table(3) {
+                    return Ok(SetOutcome::NeedFallback {
+                        field: field.to_owned(),
+                        kind,
+                    });
+                } else {
+                    return Err(host_err("Material3D:set expected vector/vec3"));
                 }
-                Ok(())
-            },
+            }
+            nux_render_api::UniformFieldKind::Vec4 => {
+                if let Some(c) = extract_color_rgba_arg_raw(ctx, 3, keys) {
+                    ShaderUniformValue::Vec4(c)
+                } else if ctx.arg_is_table(3) {
+                    return Ok(SetOutcome::NeedFallback {
+                        field: field.to_owned(),
+                        kind,
+                    });
+                } else {
+                    return Err(host_err("Material3D:set expected color or vec4"));
+                }
+            }
+            nux_render_api::UniformFieldKind::Color => {
+                if let Some(c) = extract_color_rgba_arg_raw(ctx, 3, keys) {
+                    let packed = (((c[3].clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
+                        | (((c[0].clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
+                        | (((c[1].clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
+                        | ((c[2].clamp(0.0, 1.0) * 255.0).round() as u32);
+                    ShaderUniformValue::Color(packed)
+                } else if ctx.arg_is_table(3) {
+                    return Ok(SetOutcome::NeedFallback {
+                        field: field.to_owned(),
+                        kind,
+                    });
+                } else {
+                    return Err(host_err("Material3D:set expected Color"));
+                }
+            }
+        };
+        state
+            .world
+            .borrow_mut()
+            .set_material_uniform(h, field, uniform_val)
+            .map_err(host_err)?;
+        Ok(SetOutcome::Done)
+    }) {
+        Some(res) => res,
+        None => Err(host_err("Material3D:set expected string field name")),
+    };
+    if let SetOutcome::NeedFallback { field, kind } = outcome? {
+        let raw_val = ctx.value(3)?;
+        let uniform_val = match kind {
+            nux_render_api::UniformFieldKind::Vec2 => {
+                let v = extract_vec3(ctx, &raw_val)
+                    .ok_or_else(|| host_err("Material3D:set expected vec2"))?;
+                ShaderUniformValue::Vec2([v[0], v[1]])
+            }
+            nux_render_api::UniformFieldKind::Vec3 => {
+                let v = extract_vec3(ctx, &raw_val)
+                    .or_else(|| extract_color_rgba(ctx, &raw_val).map(|c| [c[0], c[1], c[2]]))
+                    .ok_or_else(|| host_err("Material3D:set expected vector/vec3"))?;
+                ShaderUniformValue::Vec3(v)
+            }
+            nux_render_api::UniformFieldKind::Vec4 => {
+                let c = extract_color_rgba(ctx, &raw_val)
+                    .ok_or_else(|| host_err("Material3D:set expected color or vec4"))?;
+                ShaderUniformValue::Vec4(c)
+            }
+            nux_render_api::UniformFieldKind::Color => {
+                let c = extract_color_rgba(ctx, &raw_val)
+                    .ok_or_else(|| host_err("Material3D:set expected Color"))?;
+                let packed = (((c[3].clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
+                    | (((c[0].clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
+                    | (((c[1].clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
+                    | ((c[2].clamp(0.0, 1.0) * 255.0).round() as u32);
+                ShaderUniformValue::Color(packed)
+            }
+            _ => return Ok(0),
+        };
+        state
+            .world
+            .borrow_mut()
+            .set_material_uniform(h, &field, uniform_val)
+            .map_err(host_err)?;
+    }
+    Ok(0)
+}
+
+fn material_set_texture(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_material_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let Some(slot_name) = val_string(ctx, args.0.get(1)) else {
+        return Err(host_err("Material3D:setTexture expected slot name string"));
+    };
+    let binding_opt = {
+        let w = state.world.borrow();
+        if !w.material_alive(h) {
+            return Ok(0);
+        }
+        let aid = w.materials[h.slot as usize].shader_asset_id;
+        let reg = w.registry.borrow();
+        reg.shaders_by_id.get(&aid).and_then(|a| {
+            a.interface
+                .textures
+                .iter()
+                .find(|t| t.name == slot_name)
+                .map(|t| t.binding)
+        })
+    };
+    let Some(binding) = binding_opt else {
+        return Err(host_err(format!(
+            "Material3D:setTexture unknown texture slot '{slot_name}'"
+        )));
+    };
+    // Extract Luau texture fields BEFORE borrowing `world` mutably so
+    // any `__index` metamethod on a proxy table can safely read `scene.*`
+    // without triggering a RefCell re-entrancy panic.
+    enum TexArg {
+        Clear,
+        Video(Option<(VideoId, u64)>),
+        Image(ScriptAssetRef),
+        Ignore,
+    }
+    let parsed_arg = match args.0.get(2) {
+        None | Some(Value::Nil) => TexArg::Clear,
+        Some(Value::Table(t)) => {
+            let kind = t.get::<_, Option<String>>(ctx, "_kind").ok().flatten();
+            let path = t.get::<_, Option<String>>(ctx, "_path").ok().flatten();
+            let asset_id = t
+                .get::<_, f64>(ctx, "_asset_id")
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v < f64::from(u32::MAX))
+                .map(|v| v as u32);
+            if kind.as_deref() == Some("video") {
+                let vid = t
+                    .get::<_, f64>(ctx, "_video_id")
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0 && *v < f64::from(u32::MAX))
+                    .map(|v| VideoId(v as u32))
+                    .filter(|v| v.is_some());
+                let token = t
+                    .get::<_, f64>(ctx, "_video_token")
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 1.0 && *v < ((1u64 << 53) as f64))
+                    .map(|v| v as u64);
+                TexArg::Video(vid.zip(token))
+            } else if let Some(aid) = asset_id {
+                TexArg::Image(ScriptAssetRef::Id(aid))
+            } else if let Some(path) = path {
+                TexArg::Image(ScriptAssetRef::Name(path))
+            } else {
+                TexArg::Ignore
+            }
+        }
+        Some(Value::String(s)) => match s.to_str(ctx) {
+            Ok(path) => TexArg::Image(ScriptAssetRef::Name(path)),
+            Err(_) => TexArg::Ignore,
+        },
+        _ => TexArg::Ignore,
+    };
+    let mut w = state.world.borrow_mut();
+    if !w.material_alive(h) {
+        return Ok(0);
+    }
+    match parsed_arg {
+        TexArg::Clear => {
+            let m = &mut w.materials[h.slot as usize];
+            m.image_bindings.remove(&binding);
+            m.video_bindings.remove(&binding);
+            w.dirty_render = true;
+        }
+        TexArg::Video(vid_tok) => {
+            // Validate cached video handle against live binding generation so a
+            // retired/reused VideoId from a stale local table can never bind
+            // an unrelated video stream.
+            let live_vid = vid_tok.and_then(|(vid, tok)| w.resolve_video_token(tok, vid));
+            let m = &mut w.materials[h.slot as usize];
+            m.image_bindings.remove(&binding);
+            if let Some(vid) = live_vid {
+                m.video_bindings.insert(binding, (slot_name, vid));
+            } else {
+                m.video_bindings.remove(&binding);
+            }
+            w.dirty_render = true;
+        }
+        TexArg::Image(path) => {
+            let m = &mut w.materials[h.slot as usize];
+            m.video_bindings.remove(&binding);
+            m.image_bindings.insert(binding, (slot_name, path));
+            w.dirty_render = true;
+        }
+        TexArg::Ignore => {}
+    }
+    Ok(0)
+}
+
+fn material_set_alpha_mode(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_material_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let mode = val_string(ctx, args.0.get(1));
+    let mut w = state.world.borrow_mut();
+    if !w.material_alive(h) {
+        return Ok(0);
+    }
+    w.materials[h.slot as usize].alpha_mode_override = match mode.as_deref() {
+        Some("opaque") => Some(0),
+        Some("mask") => Some(1),
+        Some("blend") => Some(2),
+        Some("add") => Some(3),
+        _ => None,
+    };
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn material_set_double_sided(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_material_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let ds = ctx.arg_bool(2);
+    let mut w = state.world.borrow_mut();
+    if !w.material_alive(h) {
+        return Ok(0);
+    }
+    w.materials[h.slot as usize].double_sided_override = ds;
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn material_eq(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let a = read_material_handle_arg(ctx, 1, &state.mts.keys);
+    let b = read_material_handle_arg(ctx, 2, &state.mts.keys);
+    ctx.push(a.is_some() && a == b)?;
+    Ok(1)
+}
+
+fn material_alive(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_material_handle_arg(ctx, 1, &state.mts.keys) else {
+        ctx.push(false)?;
+        return Ok(1);
+    };
+    ctx.push(state.world.borrow().material_alive(h))?;
+    Ok(1)
+}
+
+fn material_destroy(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    if let Some(h) = args.0.first().and_then(|v| read_material_handle(ctx, v)) {
+        let mut w = state.world.borrow_mut();
+        w.input_owned_materials.retain(|_, v| *v != h);
+        w.destroy_material(h);
+    }
+    Ok(0)
+}
+
+const MATERIAL_METHODS: &[(&str, &str, NativeHostFn)] = &[
+    ("alive", "Material3D.alive", material_alive),
+    ("destroy", "Material3D.destroy", material_destroy),
+    ("clone", "Material3D.clone", material_clone),
+    ("set", "Material3D.set", material_set),
+    ("setTexture", "Material3D.setTexture", material_set_texture),
+    (
+        "setAlphaMode",
+        "Material3D.setAlphaMode",
+        material_set_alpha_mode,
+    ),
+    (
+        "setDoubleSided",
+        "Material3D.setDoubleSided",
+        material_set_double_sided,
+    ),
+];
+
+fn build_material_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
+    make_methods_metatable(vm, MATERIAL_METHODS, Some(("Material3D.__eq", material_eq)))
+}
+
+fn mesh_update_positions(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_mesh_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    if ctx.top() < 2 {
+        return Err(host_err("Mesh3D:updatePositions missing positions"));
+    }
+    let max_verts = {
+        let w = state.world.borrow();
+        if !w.mesh_alive(h) {
+            return Ok(0);
+        }
+        w.meshes[h.slot as usize]
+            .mesh
+            .vertices
+            .len()
+            .min(MAX_PROCEDURAL_VERTICES)
+    };
+    let positions = if let Some(res) =
+        ctx.with_buffer_arg(2, |bytes| extract_vec3_list_bytes(bytes, max_verts))
+    {
+        res?
+    } else {
+        let pos_val = ctx.value(2)?;
+        extract_vec3_list(ctx, &pos_val, max_verts)?
+    };
+    let recompute = ctx.arg_bool(3).unwrap_or(true);
+    state
+        .world
+        .borrow_mut()
+        .update_mesh_positions(h, &positions, recompute)
+        .map_err(host_err)?;
+    Ok(0)
+}
+
+fn mesh_bounds(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let (min_v, max_v) = read_mesh_handle_arg(ctx, 1, keys)
+        .map(|h| {
+            let w = state.world.borrow();
+            if w.mesh_alive(h) {
+                let b = w.meshes[h.slot as usize].bounds;
+                (b.min, b.max)
+            } else {
+                ([0.0; 3], [0.0; 3])
+            }
+        })
+        .unwrap_or(([0.0; 3], [0.0; 3]));
+    push_bounds(ctx, min_v, max_v, keys)?;
+    Ok(1)
+}
+
+fn mesh_vertex_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let count = read_mesh_handle_arg(ctx, 1, &state.mts.keys).map_or(0.0, |h| {
+        let w = state.world.borrow();
+        if w.mesh_alive(h) {
+            w.meshes[h.slot as usize].mesh.vertices.len() as f64
+        } else {
+            0.0
+        }
+    });
+    ctx.push(count)?;
+    Ok(1)
+}
+
+fn mesh_triangle_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let count = read_mesh_handle_arg(ctx, 1, &state.mts.keys).map_or(0.0, |h| {
+        let w = state.world.borrow();
+        if w.mesh_alive(h) {
+            (w.meshes[h.slot as usize].mesh.indices.len() / 3) as f64
+        } else {
+            0.0
+        }
+    });
+    ctx.push(count)?;
+    Ok(1)
+}
+
+fn mesh_eq(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let a = read_mesh_handle_arg(ctx, 1, &state.mts.keys);
+    let b = read_mesh_handle_arg(ctx, 2, &state.mts.keys);
+    ctx.push(a.is_some() && a == b)?;
+    Ok(1)
+}
+
+fn mesh_alive(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let alive = read_mesh_handle_arg(ctx, 1, &state.mts.keys)
+        .is_some_and(|h| state.world.borrow().mesh_alive(h));
+    ctx.push(alive)?;
+    Ok(1)
+}
+
+fn mesh_destroy(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    if let Some(h) = args.0.first().and_then(|v| read_mesh_handle(ctx, v)) {
+        state.world.borrow_mut().destroy_mesh(h);
+    }
+    Ok(0)
+}
+
+const MESH_METHODS: &[(&str, &str, NativeHostFn)] = &[
+    ("alive", "Mesh3D.alive", mesh_alive),
+    ("destroy", "Mesh3D.destroy", mesh_destroy),
+    (
+        "updatePositions",
+        "Mesh3D.updatePositions",
+        mesh_update_positions,
+    ),
+    ("bounds", "Mesh3D.bounds", mesh_bounds),
+    ("vertexCount", "Mesh3D.vertexCount", mesh_vertex_count),
+    ("triangleCount", "Mesh3D.triangleCount", mesh_triangle_count),
+];
+
+fn build_mesh_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
+    make_methods_metatable(vm, MESH_METHODS, Some(("Mesh3D.__eq", mesh_eq)))
+}
+
+fn entity_eq(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let a = read_entity_handle_arg(ctx, 1, &state.mts.keys);
+    let b = read_entity_handle_arg(ctx, 2, &state.mts.keys);
+    ctx.push(a.is_some() && a == b)?;
+    Ok(1)
+}
+
+fn entity_alive(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let alive = read_entity_handle_arg(ctx, 1, &state.mts.keys)
+        .is_some_and(|h| state.world.borrow().entity_alive(h));
+    ctx.push(alive)?;
+    Ok(1)
+}
+
+fn entity_destroy(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    if let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) {
+        state.world.borrow_mut().destroy_entity(h);
+    }
+    Ok(0)
+}
+
+fn entity_set_parent(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(child) = read_entity_handle_arg(ctx, 1, keys) else {
+        return Ok(0);
+    };
+    let parent = if ctx.top() < 2 || ctx.arg_is_nil(2) {
+        None
+    } else {
+        Some(
+            read_entity_handle_arg(ctx, 2, keys)
+                .ok_or_else(|| host_err("Entity3D:setParent expected Entity3D or nil"))?,
         )
+    };
+    state
+        .world
+        .borrow_mut()
+        .set_entity_parent(child, parent)
+        .map_err(host_err)?;
+    Ok(0)
+}
+
+fn entity_set_position(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(h) = read_entity_handle_arg(ctx, 1, keys) else {
+        return Ok(0);
+    };
+    let pos = if ctx.top() >= 4 {
+        match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
+            (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+            _ => None,
+        }
+    } else {
+        extract_vec3_arg(ctx, 2, keys)
+    };
+    let Some(pos) = pos else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        let i = h.slot as usize;
+        w.local_pos[i] = pos;
+        w.dirty_world[i] = true;
+        w.dirty_transforms = true;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn entity_position(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let pos = read_entity_handle_arg(ctx, 1, &state.mts.keys).map_or([0.0; 3], |h| {
+        let w = state.world.borrow();
+        if w.entity_alive(h) {
+            w.local_pos[h.slot as usize]
+        } else {
+            [0.0; 3]
+        }
+    });
+    ctx.push(Value::Vector(pos))?;
+    Ok(1)
+}
+
+fn entity_set_rotation(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(h) = read_entity_handle_arg(ctx, 1, keys) else {
+        return Ok(0);
+    };
+    let Some(q) = extract_quat_arg(ctx, 2, keys) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        let i = h.slot as usize;
+        w.local_rot[i] = q;
+        w.dirty_world[i] = true;
+        w.dirty_transforms = true;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn entity_rotation(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let q = read_entity_handle_arg(ctx, 1, keys)
+        .and_then(|h| {
+            let w = state.world.borrow();
+            w.entity_alive(h).then(|| w.local_rot[h.slot as usize])
+        })
+        .unwrap_or(quat::IDENTITY);
+    push_quat(ctx, q, keys, &state.mts.quat_mt)?;
+    Ok(1)
+}
+
+fn entity_set_euler(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(h) = read_entity_handle_arg(ctx, 1, keys) else {
+        return Ok(0);
+    };
+    let euler = if ctx.top() >= 4 {
+        match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
+            (Some(rx), Some(ry), Some(rz)) => Some([rx, ry, rz]),
+            _ => None,
+        }
+    } else {
+        extract_vec3_arg(ctx, 2, keys)
+    };
+    let Some([rx, ry, rz]) = euler else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        let i = h.slot as usize;
+        w.local_rot[i] = quat::from_euler_yxz(rx, ry, rz);
+        w.dirty_world[i] = true;
+        w.dirty_transforms = true;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn entity_set_scale(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(h) = read_entity_handle_arg(ctx, 1, keys) else {
+        return Ok(0);
+    };
+    let scale = if ctx.top() >= 4 {
+        match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
+            (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+            _ => None,
+        }
+    } else {
+        extract_scale_arg(ctx, 2, keys)
+    };
+    let Some(scale) = scale else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        let i = h.slot as usize;
+        w.local_scale[i] = scale;
+        w.dirty_world[i] = true;
+        w.dirty_transforms = true;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn entity_scale(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let scale = read_entity_handle_arg(ctx, 1, &state.mts.keys).map_or([1.0; 3], |h| {
+        let w = state.world.borrow();
+        if w.entity_alive(h) {
+            w.local_scale[h.slot as usize]
+        } else {
+            [1.0; 3]
+        }
+    });
+    ctx.push(Value::Vector(scale))?;
+    Ok(1)
+}
+
+fn entity_look_at(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(h) = read_entity_handle_arg(ctx, 1, keys) else {
+        return Ok(0);
+    };
+    let Some(target) = extract_vec3_arg(ctx, 2, keys) else {
+        return Ok(0);
+    };
+    let up = extract_vec3_arg(ctx, 3, keys).unwrap_or([0.0, 1.0, 0.0]);
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        let i = h.slot as usize;
+        let pos = w.local_pos[i];
+        let fwd = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
+        w.local_rot[i] = quat::look_rotation(fwd, up);
+        w.dirty_world[i] = true;
+        w.dirty_transforms = true;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn entity_world_position(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let pos = read_entity_handle_arg(ctx, 1, &state.mts.keys).map_or([0.0; 3], |h| {
+        let mut w = state.world.borrow_mut();
+        if w.entity_alive(h) {
+            w.update_world_transforms();
+            let m = w.world_matrix[h.slot as usize];
+            [m[12], m[13], m[14]]
+        } else {
+            [0.0; 3]
+        }
+    });
+    ctx.push(Value::Vector(pos))?;
+    Ok(1)
+}
+
+fn entity_world_matrix(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let m = read_entity_handle_arg(ctx, 1, &state.mts.keys)
+        .map(|h| {
+            let mut w = state.world.borrow_mut();
+            if w.entity_alive(h) {
+                w.update_world_transforms();
+                w.world_matrix[h.slot as usize]
+            } else {
+                model_math::IDENTITY
+            }
+        })
+        .unwrap_or(model_math::IDENTITY);
+    push_mat4(ctx, m, &state.mts.mat4_mt)?;
+    Ok(1)
+}
+
+fn entity_world_bounds(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let (bmin, bmax) = read_entity_handle_arg(ctx, 1, keys)
+        .map(|h| {
+            let mut w = state.world.borrow_mut();
+            if w.entity_alive(h) {
+                w.entity_world_aabb(h.slot as usize)
+            } else {
+                ([0.0; 3], [0.0; 3])
+            }
+        })
+        .unwrap_or(([0.0; 3], [0.0; 3]));
+    push_bounds(ctx, bmin, bmax, keys)?;
+    Ok(1)
+}
+
+fn entity_set_visible(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let vis = ctx.arg_bool(2).unwrap_or(true);
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        w.visible[h.slot as usize] = vis;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn entity_visible(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let vis = read_entity_handle_arg(ctx, 1, &state.mts.keys).is_some_and(|h| {
+        let w = state.world.borrow();
+        w.entity_alive(h) && w.visible[h.slot as usize]
+    });
+    ctx.push(vis)?;
+    Ok(1)
+}
+
+fn entity_set_cast_shadow(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let v = ctx.arg_bool(2).unwrap_or(true);
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        w.cast_shadow[h.slot as usize] = v;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn entity_set_receive_shadow(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let v = ctx.arg_bool(2).unwrap_or(true);
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        w.receive_shadow[h.slot as usize] = v;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn entity_set_tag(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let tag = val_string(ctx, args.0.get(1)).unwrap_or_default();
+    state
+        .world
+        .borrow_mut()
+        .set_entity_tag(h, tag)
+        .map_err(host_err)?;
+    Ok(0)
+}
+
+fn entity_tag(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let tag = args
+        .0
+        .first()
+        .and_then(|v| read_entity_handle(ctx, v))
+        .map(|h| {
+            let w = state.world.borrow();
+            if w.entity_alive(h) {
+                w.tags[h.slot as usize].clone()
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+    ctx.push(tag)?;
+    Ok(1)
+}
+
+fn entity_set_layer_mask(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let mask = arg_f64_finite(ctx, 2).unwrap_or(1.0) as u32;
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        w.layer_mask[h.slot as usize] = mask;
+    }
+    Ok(0)
+}
+
+fn entity_layer_mask(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let mask = read_entity_handle_arg(ctx, 1, &state.mts.keys).map_or(0.0, |h| {
+        let w = state.world.borrow();
+        if w.entity_alive(h) {
+            f64::from(w.layer_mask[h.slot as usize])
+        } else {
+            0.0
+        }
+    });
+    ctx.push(mask)?;
+    Ok(1)
+}
+
+fn entity_set_collider(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let kind = match val_string(ctx, args.0.get(1)).as_deref() {
+        Some("none") => ColliderKind::None,
+        Some("sphere") => ColliderKind::Sphere,
+        Some("mesh") => ColliderKind::Mesh,
+        _ => ColliderKind::Aabb,
+    };
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        w.collider[h.slot as usize] = kind;
+    }
+    Ok(0)
+}
+
+fn entity_set_material(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let mh = match args.0.get(1) {
+        None | Some(Value::Nil) => None,
+        Some(v) => read_material_handle(ctx, v),
+    };
+    let slot_arg = args.0.get(2);
+    let mut w = state.world.borrow_mut();
+    if !w.entity_alive(h) {
+        return Ok(0);
+    }
+    let i = h.slot as usize;
+    const MAX_ENTITY_SLOT_OVERRIDES: usize = 64;
+    let slot_idx_opt = match slot_arg {
+        Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 => Some(*n as usize),
+        Some(Value::Integer(n)) if *n >= 0 => Some(*n as usize),
+        _ => None,
+    };
+    if let Some(sidx) = slot_idx_opt {
+        let valid_slot = match w.source[i] {
+            EntityGeometrySource::Model { asset_id, .. } => {
+                let reg = w.registry.borrow();
+                reg.models_by_id
+                    .get(&asset_id)
+                    .is_some_and(|a| sidx < a.model.materials.len().max(1))
+            }
+            _ => false,
+        };
+        if valid_slot {
+            if let Some(m) = mh {
+                if w.slot_materials[i].contains_key(&sidx)
+                    || w.slot_materials[i].len() < MAX_ENTITY_SLOT_OVERRIDES
+                {
+                    w.named_slot_materials[i].retain(|_, (prev_idx, _)| *prev_idx != Some(sidx));
+                    w.slot_materials[i].insert(sidx, m);
+                }
+            } else {
+                w.named_slot_materials[i].retain(|_, (prev_idx, _)| *prev_idx != Some(sidx));
+                w.slot_materials[i].remove(&sidx);
+            }
+        }
+    } else {
+        match slot_arg {
+            None | Some(Value::Nil) => {
+                w.default_material[i] = mh;
+            }
+            Some(Value::String(s)) => {
+                if let Ok(slot_name) = s.to_str(ctx)
+                    && !slot_name.is_empty()
+                    && slot_name.len() <= 256
+                    && let EntityGeometrySource::Model { asset_id, .. } = w.source[i]
+                {
+                    let resolved_idx = {
+                        let reg = w.registry.borrow();
+                        reg.models_by_id.get(&asset_id).and_then(|a| {
+                            a.model
+                                .materials
+                                .iter()
+                                .position(|m| m.name.as_deref() == Some(slot_name.as_str()))
+                        })
+                    };
+                    if let Some((Some(old_idx), old_m)) =
+                        w.named_slot_materials[i].remove(&slot_name)
+                        && w.slot_materials[i].get(&old_idx) == Some(&old_m)
+                    {
+                        w.slot_materials[i].remove(&old_idx);
+                    }
+                    if let Some(m) = mh {
+                        let named_ok = w.named_slot_materials[i].contains_key(&slot_name)
+                            || w.named_slot_materials[i].len() < MAX_ENTITY_SLOT_OVERRIDES;
+                        let slot_ok = resolved_idx.is_none_or(|sidx| {
+                            w.slot_materials[i].contains_key(&sidx)
+                                || w.slot_materials[i].len() < MAX_ENTITY_SLOT_OVERRIDES
+                        });
+                        if named_ok && slot_ok {
+                            w.named_slot_materials[i].insert(slot_name, (resolved_idx, m));
+                            if let Some(sidx) = resolved_idx {
+                                w.slot_materials[i].insert(sidx, m);
+                            }
+                        }
+                    } else if let Some(sidx) = resolved_idx {
+                        w.slot_materials[i].remove(&sidx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn entity_set_tint(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(h) = read_entity_handle_arg(ctx, 1, keys) else {
+        return Ok(0);
+    };
+    let Some(rgba) = extract_color_linear_rgba_arg(ctx, 2, keys) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        w.tint[h.slot as usize] = rgba;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn entity_play_clip(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let clip_name = val_string(ctx, args.0.get(1)).unwrap_or_default();
+    let mut looping = true;
+    let mut speed = 1.0f32;
+    let mut start_time = 0.0f32;
+    if let Some(Value::Table(opts)) = args.0.get(2) {
+        if let Ok(Value::Boolean(b)) = opts.get::<_, Value>(ctx, "loop") {
+            looping = b;
+        }
+        if let Ok(n) = opts.get::<_, f64>(ctx, "speed")
+            && let Some(f) = finite_f32(n)
+        {
+            speed = f;
+        }
+        if let Ok(n) = opts.get::<_, f64>(ctx, "time")
+            && let Some(f) = finite_f32(n)
+        {
+            start_time = f.max(0.0);
+        }
+    }
+    let mut w = state.world.borrow_mut();
+    if !w.entity_alive(h) {
+        return Ok(0);
+    }
+    let i = h.slot as usize;
+    let clip_index = match w.source[i] {
+        EntityGeometrySource::Model { asset_id, .. } => {
+            let reg = w.registry.borrow();
+            reg.models_by_id
+                .get(&asset_id)
+                .and_then(|a| super::resolve_model_clip_index(&a.model, &clip_name))
+        }
+        _ => None,
+    };
+    let existing = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
+    existing.clip_name = Some(clip_name);
+    existing.clip_index = clip_index;
+    existing.time = start_time;
+    existing.speed = speed;
+    existing.looping = looping;
+    existing.playing = clip_index.is_some();
+    w.dirty_world[i] = true;
+    w.dirty_transforms = true;
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn entity_stop_clip(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h)
+        && let Some(anim) = w.anim_state[h.slot as usize].as_mut()
+    {
+        anim.playing = false;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn entity_set_clip_time(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let Some(t) = val_f32(args.0.get(1)) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        let i = h.slot as usize;
+        let anim = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
+        anim.time = t.max(0.0);
+        w.dirty_world[i] = true;
+        w.dirty_transforms = true;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn entity_set_clip_speed(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let Some(s) = val_f32(args.0.get(1)) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.entity_alive(h) {
+        let i = h.slot as usize;
+        let anim = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
+        anim.speed = s;
+    }
+    Ok(0)
+}
+
+fn entity_clip_duration(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        ctx.push(0.0f64)?;
+        return Ok(1);
+    };
+    let clip_name = val_string(ctx, args.0.get(1));
+    let dur = {
+        let w = state.world.borrow();
+        if !w.entity_alive(h) {
+            0.0
+        } else {
+            let i = h.slot as usize;
+            if let EntityGeometrySource::Model { asset_id, .. } = w.source[i] {
+                let reg = w.registry.borrow();
+                if let Some(asset) = reg.models_by_id.get(&asset_id) {
+                    if let Some(name) = clip_name {
+                        super::resolve_model_clip_index(&asset.model, &name)
+                            .and_then(|ci| asset.model.animations.get(ci))
+                            .map(|c| c.duration)
+                            .unwrap_or(0.0)
+                    } else {
+                        w.anim_state[i]
+                            .as_ref()
+                            .and_then(|a| a.clip_index)
+                            .and_then(|ci| asset.model.animations.get(ci))
+                            .map(|c| c.duration)
+                            .unwrap_or(0.0)
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        }
+    };
+    ctx.push(f64::from(dur))?;
+    Ok(1)
+}
+
+fn entity_set_morph_weight(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let Some(weight) = val_f32(args.0.get(2)) else {
+        return Ok(0);
+    };
+    let arg1_idx = match args.0.get(1) {
+        Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 => Some(*n as usize),
+        Some(Value::Integer(n)) if *n >= 0 => Some(*n as usize),
+        _ => None,
+    };
+    let arg1_name = match args.0.get(1) {
+        Some(Value::String(_)) => val_string(ctx, args.0.get(1)),
+        _ => None,
+    };
+    let mut w = state.world.borrow_mut();
+    if !w.entity_alive(h) {
+        return Ok(0);
+    }
+    let i = h.slot as usize;
+    let ov = if let Some(idx) = arg1_idx {
+        if idx >= nux_model3d::MAX_MORPH_TARGETS_PER_PRIMITIVE {
+            return Ok(0);
+        }
+        nux_model3d::MorphWeightOverride::Index(idx, weight)
+    } else if let Some(name) = arg1_name {
+        if name.is_empty() || name.len() > 256 {
+            return Ok(0);
+        }
+        nux_model3d::MorphWeightOverride::Named(name, weight)
+    } else {
+        return Ok(0);
+    };
+    let anim = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
+    match &ov {
+        nux_model3d::MorphWeightOverride::Index(idx, _) => {
+            anim.morph_overrides.retain(
+                |e| !matches!(e, nux_model3d::MorphWeightOverride::Index(k, _) if k == idx),
+            );
+        }
+        nux_model3d::MorphWeightOverride::Named(name, _) => {
+            anim.morph_overrides.retain(
+                |e| !matches!(e, nux_model3d::MorphWeightOverride::Named(n, _) if n == name),
+            );
+        }
+    }
+    if anim.morph_overrides.len() >= nux_model3d::MAX_MORPH_TARGETS_PER_PRIMITIVE {
+        return Ok(0);
+    }
+    anim.morph_overrides.push(ov);
+    w.dirty_world[i] = true;
+    w.anim_bounds_dirty[i] = true;
+    w.dirty_transforms = true;
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn entity_set_bone_rotation(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let Some(bone_name) = val_string(ctx, args.0.get(1)) else {
+        return Ok(0);
+    };
+    let Some(q) = args.0.get(2).and_then(|v| extract_quat(ctx, v)) else {
+        return Ok(0);
+    };
+    set_entity_bone_override(&mut state.world.borrow_mut(), h, &bone_name, q);
+    Ok(0)
+}
+
+fn entity_set_bone_euler(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let Some(bone_name) = val_string(ctx, args.0.get(1)) else {
+        return Ok(0);
+    };
+    let euler = if args.0.len() >= 5 {
+        match (
+            val_f32(args.0.get(2)),
+            val_f32(args.0.get(3)),
+            val_f32(args.0.get(4)),
+        ) {
+            (Some(rx), Some(ry), Some(rz)) => Some([rx, ry, rz]),
+            _ => None,
+        }
+    } else {
+        args.0.get(2).and_then(|v| extract_vec3(ctx, v))
+    };
+    let Some([rx, ry, rz]) = euler else {
+        return Ok(0);
+    };
+    let q = quat::from_euler_yxz(rx, ry, rz);
+    set_entity_bone_override(&mut state.world.borrow_mut(), h, &bone_name, q);
+    Ok(0)
+}
+
+fn entity_clear_bone_override(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_entity_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let bone_name = val_string(ctx, args.0.get(1));
+    let mut w = state.world.borrow_mut();
+    if !w.entity_alive(h) {
+        return Ok(0);
+    }
+    let i = h.slot as usize;
+    let node_idx_opt = bone_name.as_deref().and_then(|name| {
+        if let EntityGeometrySource::Model { asset_id, .. } = w.source[i] {
+            let reg = w.registry.borrow();
+            reg.models_by_id
+                .get(&asset_id)
+                .and_then(|a| a.model.find_node_by_name(name))
+        } else {
+            None
+        }
+    });
+    if let Some(anim) = w.anim_state[i].as_mut() {
+        if let Some(name) = bone_name.as_deref() {
+            anim.named_bone_overrides.retain(|(n, _)| n != name);
+            if let Some(ni) = node_idx_opt {
+                anim.bone_overrides.retain(|(k, _)| *k != ni);
+            }
+        } else if args.0.get(1).is_none() || matches!(args.0.get(1), Some(Value::Nil)) {
+            anim.bone_overrides.clear();
+            anim.named_bone_overrides.clear();
+        }
+        w.dirty_world[i] = true;
+        w.dirty_transforms = true;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+const ENTITY_METHODS: &[(&str, &str, NativeHostFn)] = &[
+    ("alive", "Entity3D.alive", entity_alive),
+    ("destroy", "Entity3D.destroy", entity_destroy),
+    ("setParent", "Entity3D.setParent", entity_set_parent),
+    ("setPosition", "Entity3D.setPosition", entity_set_position),
+    ("position", "Entity3D.position", entity_position),
+    ("setRotation", "Entity3D.setRotation", entity_set_rotation),
+    ("rotation", "Entity3D.rotation", entity_rotation),
+    ("setEuler", "Entity3D.setEuler", entity_set_euler),
+    ("setScale", "Entity3D.setScale", entity_set_scale),
+    ("scale", "Entity3D.scale", entity_scale),
+    ("lookAt", "Entity3D.lookAt", entity_look_at),
+    (
+        "worldPosition",
+        "Entity3D.worldPosition",
+        entity_world_position,
+    ),
+    ("worldMatrix", "Entity3D.worldMatrix", entity_world_matrix),
+    ("worldBounds", "Entity3D.worldBounds", entity_world_bounds),
+    ("setVisible", "Entity3D.setVisible", entity_set_visible),
+    ("visible", "Entity3D.visible", entity_visible),
+    (
+        "setCastShadow",
+        "Entity3D.setCastShadow",
+        entity_set_cast_shadow,
+    ),
+    (
+        "setReceiveShadow",
+        "Entity3D.setReceiveShadow",
+        entity_set_receive_shadow,
+    ),
+    ("setTag", "Entity3D.setTag", entity_set_tag),
+    ("tag", "Entity3D.tag", entity_tag),
+    ("setCollider", "Entity3D.setCollider", entity_set_collider),
+    ("setMaterial", "Entity3D.setMaterial", entity_set_material),
+    ("setTint", "Entity3D.setTint", entity_set_tint),
+    ("playClip", "Entity3D.playClip", entity_play_clip),
+    ("stopClip", "Entity3D.stopClip", entity_stop_clip),
+    ("setClipTime", "Entity3D.setClipTime", entity_set_clip_time),
+    (
+        "setClipSpeed",
+        "Entity3D.setClipSpeed",
+        entity_set_clip_speed,
+    ),
+    (
+        "clipDuration",
+        "Entity3D.clipDuration",
+        entity_clip_duration,
+    ),
+    (
+        "setMorphWeight",
+        "Entity3D.setMorphWeight",
+        entity_set_morph_weight,
+    ),
+    (
+        "setBoneRotation",
+        "Entity3D.setBoneRotation",
+        entity_set_bone_rotation,
+    ),
+    (
+        "setBoneEuler",
+        "Entity3D.setBoneEuler",
+        entity_set_bone_euler,
+    ),
+    (
+        "clearBoneOverride",
+        "Entity3D.clearBoneOverride",
+        entity_clear_bone_override,
+    ),
+];
+
+fn build_entity_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
+    let mt = vm.create_table().map_err(vm_init_err)?;
+    let methods = vm.create_table().map_err(vm_init_err)?;
+    vm.register_named_fns(&methods, ENTITY_METHODS)
         .map_err(vm_init_err)?;
 
-    methods.set(vm, "alive", alive_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "destroy", destroy_fn)
+    let set_layer_fn = vm
+        .create_fn("Entity3D.setLayerMask", entity_set_layer_mask)
         .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setParent", set_parent_fn)
+    let get_layer_fn = vm
+        .create_fn("Entity3D.layerMask", entity_layer_mask)
         .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setPosition", set_pos_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "position", get_pos_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setRotation", set_rot_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "rotation", get_rot_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setEuler", set_euler_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setScale", set_scale_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "scale", get_scale_fn)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "lookAt", look_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "worldPosition", wpos_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "worldMatrix", wmat_fn)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "worldBounds", wb_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "setVisible", set_vis_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "visible", get_vis_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setCastShadow", set_cs_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setReceiveShadow", set_rs_fn)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "setTag", set_tag_fn).map_err(vm_init_err)?;
-    methods.set(vm, "tag", get_tag_fn).map_err(vm_init_err)?;
     methods
         .set(vm, "setLayerMask", set_layer_fn.clone())
         .map_err(vm_init_err)?;
@@ -3547,43 +3435,10 @@ fn build_entity_metatable(
     methods
         .set(vm, "layer", get_layer_fn)
         .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setCollider", set_col_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setMaterial", set_mat_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setTint", set_tint_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "playClip", play_clip_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "stopClip", stop_clip_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setClipTime", set_clip_time_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setClipSpeed", set_clip_speed_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "clipDuration", clip_dur_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setMorphWeight", set_morph_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setBoneRotation", set_bone_rot_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setBoneEuler", set_bone_euler_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "clearBoneOverride", clear_bone_fn)
-        .map_err(vm_init_err)?;
 
+    let eq_fn = vm
+        .create_fn("Entity3D.__eq", entity_eq)
+        .map_err(vm_init_err)?;
     mt.set(vm, "__index", methods).map_err(vm_init_err)?;
     mt.set(vm, "__eq", eq_fn).map_err(vm_init_err)?;
     Ok(mt)
@@ -3626,948 +3481,852 @@ fn set_entity_bone_override(w: &mut Scene3dWorld, h: Entity3dHandle, bone_name: 
     w.dirty_render = true;
 }
 
-fn build_batch_metatable(
-    vm: &mut Vm,
-    world: &Rc<RefCell<Scene3dWorld>>,
-    keys: &Rc<Scene3dKeys>,
-) -> Result<Table, ScriptError> {
-    let mt = vm.create_table().map_err(vm_init_err)?;
-    let methods = vm.create_table().map_err(vm_init_err)?;
+fn batch_set_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_batch_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let count = arg_f64_finite(ctx, 2).unwrap_or(0.0).max(0.0) as usize;
+    let mut w = state.world.borrow_mut();
+    if w.batch_alive(h) {
+        let b = &mut w.batches[h.slot as usize];
+        let clamped = count.min(b.max_count);
+        if b.active_count != clamped {
+            b.active_count = clamped;
+            b.mark_mutated();
+            w.dirty_render = true;
+        }
+    }
+    Ok(0)
+}
 
-    let w_sc = Rc::clone(world);
-    let k_sc = Rc::clone(keys);
-    let set_count_fn = vm
-        .create_host_function("InstanceBatch3D.setCount", move |ctx| {
-            let Some(h) = read_batch_handle_arg(ctx, 1, &k_sc) else {
-                return Ok(0);
-            };
-            let count = arg_f64_finite(ctx, 2).unwrap_or(0.0).max(0.0) as usize;
-            let mut w = w_sc.borrow_mut();
-            if w.batch_alive(h) {
-                let b = &mut w.batches[h.slot as usize];
-                let clamped = count.min(b.max_count);
-                if b.active_count != clamped {
-                    b.active_count = clamped;
-                    b.mark_mutated();
-                    w.dirty_render = true;
-                }
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
+fn batch_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let count = read_batch_handle_arg(ctx, 1, &state.mts.keys).map_or(0.0, |h| {
+        let w = state.world.borrow();
+        if w.batch_alive(h) {
+            w.batches[h.slot as usize].active_count as f64
+        } else {
+            0.0
+        }
+    });
+    ctx.push(count)?;
+    Ok(1)
+}
 
-    let w_gc = Rc::clone(world);
-    let k_gc = Rc::clone(keys);
-    let get_count_fn = vm
-        .create_host_function("InstanceBatch3D.count", move |ctx| {
-            let count = read_batch_handle_arg(ctx, 1, &k_gc).map_or(0.0, |h| {
-                let w = w_gc.borrow();
-                if w.batch_alive(h) {
-                    w.batches[h.slot as usize].active_count as f64
-                } else {
-                    0.0
-                }
-            });
-            ctx.push(count)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
+fn batch_max_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let max_c = read_batch_handle_arg(ctx, 1, &state.mts.keys).map_or(0.0, |h| {
+        let w = state.world.borrow();
+        if w.batch_alive(h) {
+            w.batches[h.slot as usize].max_count as f64
+        } else {
+            0.0
+        }
+    });
+    ctx.push(max_c)?;
+    Ok(1)
+}
 
-    let w_mc = Rc::clone(world);
-    let k_mc = Rc::clone(keys);
-    let max_count_fn = vm
-        .create_host_function("InstanceBatch3D.maxCount", move |ctx| {
-            let max_c = read_batch_handle_arg(ctx, 1, &k_mc).map_or(0.0, |h| {
-                let w = w_mc.borrow();
-                if w.batch_alive(h) {
-                    w.batches[h.slot as usize].max_count as f64
-                } else {
-                    0.0
-                }
-            });
-            ctx.push(max_c)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
+fn batch_set_transform(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(h) = read_batch_handle_arg(ctx, 1, keys) else {
+        return Ok(0);
+    };
+    let Some(idx_f) = arg_f64_finite(ctx, 2) else {
+        return Err(host_err("InstanceBatch3D:setTransform invalid index"));
+    };
+    if idx_f < 0.0 {
+        return Err(host_err("InstanceBatch3D:setTransform index out of bounds"));
+    }
+    let idx = idx_f as usize;
+    let pos = extract_vec3_arg(ctx, 3, keys)
+        .ok_or_else(|| host_err("InstanceBatch3D:setTransform expected finite pos"))?;
+    let rot = if ctx.top() < 4 || ctx.arg_is_nil(4) {
+        quat::IDENTITY
+    } else {
+        extract_quat_arg(ctx, 4, keys)
+            .or_else(|| {
+                extract_vec3_arg(ctx, 4, keys).map(|[rx, ry, rz]| quat::from_euler_yxz(rx, ry, rz))
+            })
+            .unwrap_or(quat::IDENTITY)
+    };
+    let scale = if ctx.top() < 5 || ctx.arg_is_nil(5) {
+        [1.0; 3]
+    } else {
+        extract_scale_arg(ctx, 5, keys).unwrap_or([1.0; 3])
+    };
+    let m = model_math::trs(pos, rot, scale);
+    let mut w = state.world.borrow_mut();
+    if w.batch_alive(h) {
+        w.batches[h.slot as usize]
+            .write_matrix(idx, &m)
+            .map_err(host_err)?;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
 
-    let w_st = Rc::clone(world);
-    let k_st = Rc::clone(keys);
-    let set_xform_fn = vm
-        .create_host_function("InstanceBatch3D.setTransform", move |ctx| {
-            let Some(h) = read_batch_handle_arg(ctx, 1, &k_st) else {
-                return Ok(0);
-            };
-            let Some(idx_f) = arg_f64_finite(ctx, 2) else {
-                return Err(host_err("InstanceBatch3D:setTransform invalid index"));
-            };
-            if idx_f < 0.0 {
-                return Err(host_err("InstanceBatch3D:setTransform index out of bounds"));
-            }
-            let idx = idx_f as usize;
-            let pos = extract_vec3_arg(ctx, 3, &k_st)
-                .ok_or_else(|| host_err("InstanceBatch3D:setTransform expected finite pos"))?;
-            let rot = if ctx.top() < 4 || ctx.arg_is_nil(4) {
-                quat::IDENTITY
-            } else {
-                extract_quat_arg(ctx, 4, &k_st)
-                    .or_else(|| {
-                        extract_vec3_arg(ctx, 4, &k_st)
-                            .map(|[rx, ry, rz]| quat::from_euler_yxz(rx, ry, rz))
-                    })
-                    .unwrap_or(quat::IDENTITY)
-            };
-            let scale = if ctx.top() < 5 || ctx.arg_is_nil(5) {
-                [1.0; 3]
-            } else {
-                extract_scale_arg(ctx, 5, &k_st).unwrap_or([1.0; 3])
-            };
-            let m = model_math::trs(pos, rot, scale);
-            let mut w = w_st.borrow_mut();
-            if w.batch_alive(h) {
-                w.batches[h.slot as usize]
-                    .write_matrix(idx, &m)
-                    .map_err(host_err)?;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
+fn batch_set_matrix(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_batch_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let Some(idx_f) = arg_f64_finite(ctx, 2) else {
+        return Err(host_err("InstanceBatch3D:setMatrix invalid index"));
+    };
+    if idx_f < 0.0 {
+        return Err(host_err("InstanceBatch3D:setMatrix index out of bounds"));
+    }
+    let m = extract_mat4_arg(ctx, 3)
+        .ok_or_else(|| host_err("InstanceBatch3D:setMatrix expected finite Mat4"))?;
+    let mut w = state.world.borrow_mut();
+    if w.batch_alive(h) {
+        w.batches[h.slot as usize]
+            .write_matrix(idx_f as usize, &m)
+            .map_err(host_err)?;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
 
-    let w_sm = Rc::clone(world);
-    let k_sm = Rc::clone(keys);
-    let set_mat_fn = vm
-        .create_host_function("InstanceBatch3D.setMatrix", move |ctx| {
-            let Some(h) = read_batch_handle_arg(ctx, 1, &k_sm) else {
-                return Ok(0);
-            };
-            let Some(idx_f) = arg_f64_finite(ctx, 2) else {
-                return Err(host_err("InstanceBatch3D:setMatrix invalid index"));
-            };
-            if idx_f < 0.0 {
-                return Err(host_err("InstanceBatch3D:setMatrix index out of bounds"));
-            }
-            let m = extract_mat4_arg(ctx, 3)
-                .ok_or_else(|| host_err("InstanceBatch3D:setMatrix expected finite Mat4"))?;
-            let mut w = w_sm.borrow_mut();
-            if w.batch_alive(h) {
-                w.batches[h.slot as usize]
-                    .write_matrix(idx_f as usize, &m)
-                    .map_err(host_err)?;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
+fn batch_set_color(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(h) = read_batch_handle_arg(ctx, 1, keys) else {
+        return Ok(0);
+    };
+    let Some(idx_f) = arg_f64_finite(ctx, 2) else {
+        return Err(host_err("InstanceBatch3D:setColor invalid index"));
+    };
+    if idx_f < 0.0 {
+        return Err(host_err("InstanceBatch3D:setColor index out of bounds"));
+    }
+    let rgba = extract_color_linear_rgba_arg(ctx, 3, keys)
+        .ok_or_else(|| host_err("InstanceBatch3D:setColor expected Color"))?;
+    let mut w = state.world.borrow_mut();
+    if w.batch_alive(h) {
+        w.batches[h.slot as usize]
+            .write_color(idx_f as usize, rgba)
+            .map_err(host_err)?;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
 
-    let w_scol = Rc::clone(world);
-    let k_scol = Rc::clone(keys);
-    let set_color_fn = vm
-        .create_host_function("InstanceBatch3D.setColor", move |ctx| {
-            let Some(h) = read_batch_handle_arg(ctx, 1, &k_scol) else {
-                return Ok(0);
-            };
-            let Some(idx_f) = arg_f64_finite(ctx, 2) else {
-                return Err(host_err("InstanceBatch3D:setColor invalid index"));
-            };
-            if idx_f < 0.0 {
-                return Err(host_err("InstanceBatch3D:setColor index out of bounds"));
-            }
-            let rgba = extract_color_linear_rgba_arg(ctx, 3, &k_scol)
-                .ok_or_else(|| host_err("InstanceBatch3D:setColor expected Color"))?;
-            let mut w = w_scol.borrow_mut();
-            if w.batch_alive(h) {
-                w.batches[h.slot as usize]
-                    .write_color(idx_f as usize, rgba)
-                    .map_err(host_err)?;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
+fn batch_set_custom(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_batch_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let Some(idx_f) = arg_f64_finite(ctx, 2) else {
+        return Err(host_err("InstanceBatch3D:setCustom invalid index"));
+    };
+    if idx_f < 0.0 {
+        return Err(host_err("InstanceBatch3D:setCustom index out of bounds"));
+    }
+    let x = arg_f32(ctx, 3).unwrap_or(0.0);
+    let y = arg_f32(ctx, 4).unwrap_or(0.0);
+    let z = arg_f32(ctx, 5).unwrap_or(0.0);
+    let w_val = arg_f32(ctx, 6).unwrap_or(0.0);
+    let mut w = state.world.borrow_mut();
+    if w.batch_alive(h) {
+        w.batches[h.slot as usize]
+            .write_custom(idx_f as usize, [x, y, z, w_val])
+            .map_err(host_err)?;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
 
-    let w_scust = Rc::clone(world);
-    let k_scust = Rc::clone(keys);
-    let set_custom_fn = vm
-        .create_host_function("InstanceBatch3D.setCustom", move |ctx| {
-            let Some(h) = read_batch_handle_arg(ctx, 1, &k_scust) else {
-                return Ok(0);
-            };
-            let Some(idx_f) = arg_f64_finite(ctx, 2) else {
-                return Err(host_err("InstanceBatch3D:setCustom invalid index"));
-            };
-            if idx_f < 0.0 {
-                return Err(host_err("InstanceBatch3D:setCustom index out of bounds"));
+fn batch_write_buffer(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_batch_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let count = arg_f64_finite(ctx, 3)
+        .ok_or_else(|| host_err("InstanceBatch3D:writeBuffer expected count"))?;
+    if count < 0.0 {
+        return Err(host_err(
+            "InstanceBatch3D:writeBuffer count cannot be negative",
+        ));
+    }
+    let count = count as usize;
+    let stride = SCENE3D_INSTANCE_STRIDE as usize;
+    let required = count
+        .checked_mul(stride)
+        .ok_or_else(|| host_err("InstanceBatch3D:writeBuffer byte count overflow"))?;
+    match ctx.with_buffer_arg(2, |bytes| {
+        let max_count = {
+            let w = state.world.borrow();
+            if !w.batch_alive(h) {
+                return Ok(());
             }
-            let x = arg_f32(ctx, 3).unwrap_or(0.0);
-            let y = arg_f32(ctx, 4).unwrap_or(0.0);
-            let z = arg_f32(ctx, 5).unwrap_or(0.0);
-            let w_val = arg_f32(ctx, 6).unwrap_or(0.0);
-            let mut w = w_scust.borrow_mut();
-            if w.batch_alive(h) {
-                w.batches[h.slot as usize]
-                    .write_custom(idx_f as usize, [x, y, z, w_val])
-                    .map_err(host_err)?;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_wb = Rc::clone(world);
-    let k_wb = Rc::clone(keys);
-    let write_buf_fn = vm
-        .create_host_function("InstanceBatch3D.writeBuffer", move |ctx| {
-            let Some(h) = read_batch_handle_arg(ctx, 1, &k_wb) else {
-                return Ok(0);
-            };
-            let count = arg_f64_finite(ctx, 3)
-                .ok_or_else(|| host_err("InstanceBatch3D:writeBuffer expected count"))?;
-            if count < 0.0 {
+            w.batches[h.slot as usize].max_count
+        };
+        if count > max_count {
+            return Err(host_err(format!(
+                "InstanceBatch3D:writeBuffer count {count} exceeds maxCount {max_count}"
+            )));
+        }
+        let buf_len = bytes.len();
+        if buf_len < required {
+            return Err(host_err(format!(
+                "InstanceBatch3D:writeBuffer buffer too small ({buf_len} < {required})"
+            )));
+        }
+        let slice = &bytes[..required];
+        // Validate every float in the copied prefix is finite!
+        for chunk in slice.chunks_exact(4) {
+            let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !f.is_finite() {
                 return Err(host_err(
-                    "InstanceBatch3D:writeBuffer count cannot be negative",
+                    "InstanceBatch3D:writeBuffer contains non-finite float",
                 ));
             }
-            let count = count as usize;
-            let stride = SCENE3D_INSTANCE_STRIDE as usize;
-            let required = count
-                .checked_mul(stride)
-                .ok_or_else(|| host_err("InstanceBatch3D:writeBuffer byte count overflow"))?;
-            match ctx.with_buffer_arg(2, |bytes| {
-                let max_count = {
-                    let w = w_wb.borrow();
-                    if !w.batch_alive(h) {
-                        return Ok(());
-                    }
-                    w.batches[h.slot as usize].max_count
-                };
-                if count > max_count {
-                    return Err(host_err(format!(
-                        "InstanceBatch3D:writeBuffer count {count} exceeds maxCount {max_count}"
-                    )));
-                }
-                let buf_len = bytes.len();
-                if buf_len < required {
-                    return Err(host_err(format!(
-                        "InstanceBatch3D:writeBuffer buffer too small ({buf_len} < {required})"
-                    )));
-                }
-                let slice = &bytes[..required];
-                // Validate every float in the copied prefix is finite!
-                for chunk in slice.chunks_exact(4) {
-                    let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    if !f.is_finite() {
-                        return Err(host_err(
-                            "InstanceBatch3D:writeBuffer contains non-finite float",
-                        ));
-                    }
-                }
-                let mut w = w_wb.borrow_mut();
-                if w.batch_alive(h) {
-                    let b = &mut w.batches[h.slot as usize];
-                    if count > b.max_count {
-                        return Err(host_err(format!(
-                            "InstanceBatch3D:writeBuffer count {count} exceeds maxCount {}",
-                            b.max_count
-                        )));
-                    }
-                    b.data[..required].copy_from_slice(slice);
-                    b.active_count = count;
-                    b.mark_mutated();
-                    w.dirty_render = true;
-                }
-                Ok(())
-            }) {
-                Some(res) => res?,
-                None => return Err(host_err("InstanceBatch3D:writeBuffer expected Luau buffer")),
+        }
+        let mut w = state.world.borrow_mut();
+        if w.batch_alive(h) {
+            let b = &mut w.batches[h.slot as usize];
+            if count > b.max_count {
+                return Err(host_err(format!(
+                    "InstanceBatch3D:writeBuffer count {count} exceeds maxCount {}",
+                    b.max_count
+                )));
             }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_smat = Rc::clone(world);
-    let k_smat = Rc::clone(keys);
-    let set_material_fn = vm
-        .create_host_function("InstanceBatch3D.setMaterial", move |ctx| {
-            let Some(h) = read_batch_handle_arg(ctx, 1, &k_smat) else {
-                return Ok(0);
-            };
-            let mh = if ctx.top() < 2 || ctx.arg_is_nil(2) {
-                None
-            } else {
-                read_material_handle_arg(ctx, 2, &k_smat)
-            };
-            let mut w = w_smat.borrow_mut();
-            if w.batch_alive(h) {
-                w.batches[h.slot as usize].material = mh;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_svis = Rc::clone(world);
-    let k_svis = Rc::clone(keys);
-    let set_vis_fn = vm
-        .create_host_function("InstanceBatch3D.setVisible", move |ctx| {
-            let Some(h) = read_batch_handle_arg(ctx, 1, &k_svis) else {
-                return Ok(0);
-            };
-            let vis = ctx.arg_bool(2).unwrap_or(true);
-            let mut w = w_svis.borrow_mut();
-            if w.batch_alive(h) {
-                w.batches[h.slot as usize].visible = vis;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_scs = Rc::clone(world);
-    let k_scs = Rc::clone(keys);
-    let set_cs_fn = vm
-        .create_host_function("InstanceBatch3D.setCastShadow", move |ctx| {
-            let Some(h) = read_batch_handle_arg(ctx, 1, &k_scs) else {
-                return Ok(0);
-            };
-            let cs = ctx.arg_bool(2).unwrap_or(true);
-            let mut w = w_scs.borrow_mut();
-            if w.batch_alive(h) {
-                w.batches[h.slot as usize].cast_shadow = cs;
-                w.dirty_render = true;
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_dest = Rc::clone(world);
-    let destroy_fn = vm
-        .create_function("InstanceBatch3D.destroy", move |ctx, args: MultiValue| {
-            if let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) {
-                w_dest.borrow_mut().destroy_batch(h);
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    methods
-        .set(vm, "setCount", set_count_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "count", get_count_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "maxCount", max_count_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setTransform", set_xform_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setMatrix", set_mat_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setColor", set_color_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setCustom", set_custom_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "writeBuffer", write_buf_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setMaterial", set_material_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setVisible", set_vis_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setCastShadow", set_cs_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "destroy", destroy_fn)
-        .map_err(vm_init_err)?;
-    mt.set(vm, "__index", methods).map_err(vm_init_err)?;
-    Ok(mt)
+            b.data[..required].copy_from_slice(slice);
+            b.active_count = count;
+            b.mark_mutated();
+            w.dirty_render = true;
+        }
+        Ok(())
+    }) {
+        Some(res) => res?,
+        None => return Err(host_err("InstanceBatch3D:writeBuffer expected Luau buffer")),
+    }
+    Ok(0)
 }
 
-fn build_light_metatable(
-    vm: &mut Vm,
-    world: &Rc<RefCell<Scene3dWorld>>,
-) -> Result<Table, ScriptError> {
-    let mt = vm.create_table().map_err(vm_init_err)?;
-    let methods = vm.create_table().map_err(vm_init_err)?;
-
-    let w_pos = Rc::clone(world);
-    let set_pos = vm
-        .create_function("Light3D.setPosition", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let Some(p) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
-                return Ok(());
-            };
-            let mut w = w_pos.borrow_mut();
-            if w.light_alive(h) {
-                w.lights[h.slot as usize].position = p;
-                w.dirty_render = true;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_dir = Rc::clone(world);
-    let set_dir = vm
-        .create_function("Light3D.setDirection", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let Some(d) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
-                return Ok(());
-            };
-            let mut w = w_dir.borrow_mut();
-            if w.light_alive(h) {
-                w.lights[h.slot as usize].direction = d;
-                w.dirty_render = true;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_col = Rc::clone(world);
-    let set_col = vm
-        .create_function("Light3D.setColor", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let Some(rgb) = args.0.get(1).and_then(|v| extract_color_linear_rgb(ctx, v)) else {
-                return Ok(());
-            };
-            let mut w = w_col.borrow_mut();
-            if w.light_alive(h) {
-                w.lights[h.slot as usize].color = rgb;
-                w.dirty_render = true;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_int = Rc::clone(world);
-    let set_int = vm
-        .create_function("Light3D.setIntensity", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let Some(v) = val_f32(args.0.get(1)) else {
-                return Ok(());
-            };
-            let mut w = w_int.borrow_mut();
-            if w.light_alive(h) {
-                w.lights[h.slot as usize].intensity = v.max(0.0);
-                w.dirty_render = true;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_rng = Rc::clone(world);
-    let set_rng = vm
-        .create_function("Light3D.setRange", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let Some(v) = val_f32(args.0.get(1)) else {
-                return Ok(());
-            };
-            let mut w = w_rng.borrow_mut();
-            if w.light_alive(h) {
-                w.lights[h.slot as usize].range = v.max(0.01);
-                w.dirty_render = true;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_ang = Rc::clone(world);
-    let set_ang = vm
-        .create_function("Light3D.setAngles", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let inner = val_f32(args.0.get(1)).unwrap_or(20.0).clamp(0.1, 89.0);
-            let outer = val_f32(args.0.get(2)).unwrap_or(35.0).clamp(inner, 89.5);
-            let mut w = w_ang.borrow_mut();
-            if w.light_alive(h) {
-                let l = &mut w.lights[h.slot as usize];
-                l.inner_angle_deg = inner;
-                l.outer_angle_deg = outer;
-                w.dirty_render = true;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_cs = Rc::clone(world);
-    let set_cs = vm
-        .create_function("Light3D.setCastShadow", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let v = val_bool(args.0.get(1)).unwrap_or(false);
-            let mut w = w_cs.borrow_mut();
-            if w.light_alive(h) {
-                w.lights[h.slot as usize].cast_shadow = v;
-                w.dirty_render = true;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_en = Rc::clone(world);
-    let set_en = vm
-        .create_function("Light3D.setEnabled", move |ctx, args: MultiValue| {
-            let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
-                return Ok(());
-            };
-            let v = val_bool(args.0.get(1)).unwrap_or(true);
-            let mut w = w_en.borrow_mut();
-            if w.light_alive(h) {
-                w.lights[h.slot as usize].enabled = v;
-                w.dirty_render = true;
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_dest = Rc::clone(world);
-    let dest = vm
-        .create_function("Light3D.destroy", move |ctx, args: MultiValue| {
-            if let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) {
-                w_dest.borrow_mut().destroy_light(h);
-            }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    methods
-        .set(vm, "setPosition", set_pos)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setDirection", set_dir)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "setColor", set_col).map_err(vm_init_err)?;
-    methods
-        .set(vm, "setIntensity", set_int)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "setRange", set_rng).map_err(vm_init_err)?;
-    methods.set(vm, "setAngles", set_ang).map_err(vm_init_err)?;
-    methods
-        .set(vm, "setCastShadow", set_cs)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "setEnabled", set_en).map_err(vm_init_err)?;
-    methods.set(vm, "destroy", dest).map_err(vm_init_err)?;
-    mt.set(vm, "__index", methods).map_err(vm_init_err)?;
-    Ok(mt)
+fn batch_set_material(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(h) = read_batch_handle_arg(ctx, 1, keys) else {
+        return Ok(0);
+    };
+    let mh = if ctx.top() < 2 || ctx.arg_is_nil(2) {
+        None
+    } else {
+        read_material_handle_arg(ctx, 2, keys)
+    };
+    let mut w = state.world.borrow_mut();
+    if w.batch_alive(h) {
+        w.batches[h.slot as usize].material = mh;
+        w.dirty_render = true;
+    }
+    Ok(0)
 }
 
-fn build_model_asset_metatable(
-    vm: &mut Vm,
-    world: &Rc<RefCell<Scene3dWorld>>,
-) -> Result<Table, ScriptError> {
-    let mt = vm.create_table().map_err(vm_init_err)?;
-    let methods = vm.create_table().map_err(vm_init_err)?;
-
-    let w_clips = Rc::clone(world);
-    let clips_fn = vm
-        .create_function("ModelAsset3D.clips", move |ctx, args: MultiValue| {
-            let out = ctx.create_table().map_err(HostError::from)?;
-            let Some(Value::Table(t)) = args.0.first() else {
-                return Ok(Value::Table(out));
-            };
-            let Ok(aid) = t.get::<_, f64>(ctx, "_asset_id") else {
-                return Ok(Value::Table(out));
-            };
-            let names: Vec<String> = {
-                let w = w_clips.borrow();
-                let reg = w.registry.borrow();
-                reg.models_by_id
-                    .get(&(aid as u32))
-                    .map(|a| {
-                        a.model
-                            .animations
-                            .iter()
-                            .enumerate()
-                            .map(|(i, c)| c.name.clone().unwrap_or_else(|| format!("clip_{i}")))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            for (i, name) in names.into_iter().enumerate() {
-                out.set(ctx, (i + 1) as i64, name.as_str())
-                    .map_err(HostError::from)?;
-            }
-            Ok(Value::Table(out))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_bones = Rc::clone(world);
-    let bones_fn = vm
-        .create_function("ModelAsset3D.bones", move |ctx, args: MultiValue| {
-            let out = ctx.create_table().map_err(HostError::from)?;
-            let Some(Value::Table(t)) = args.0.first() else {
-                return Ok(Value::Table(out));
-            };
-            let Ok(aid) = t.get::<_, f64>(ctx, "_asset_id") else {
-                return Ok(Value::Table(out));
-            };
-            let names: Vec<String> = {
-                let w = w_bones.borrow();
-                let reg = w.registry.borrow();
-                reg.models_by_id
-                    .get(&(aid as u32))
-                    .map(|a| a.model.bone_names())
-                    .unwrap_or_default()
-            };
-            for (i, name) in names.into_iter().enumerate() {
-                out.set(ctx, (i + 1) as i64, name.as_str())
-                    .map_err(HostError::from)?;
-            }
-            Ok(Value::Table(out))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_morphs = Rc::clone(world);
-    let morphs_fn = vm
-        .create_function("ModelAsset3D.morphCount", move |ctx, args: MultiValue| {
-            let Some(Value::Table(t)) = args.0.first() else {
-                return Ok(0.0f64);
-            };
-            let Ok(aid) = t.get::<_, f64>(ctx, "_asset_id") else {
-                return Ok(0.0f64);
-            };
-            let count = {
-                let w = w_morphs.borrow();
-                let reg = w.registry.borrow();
-                reg.models_by_id
-                    .get(&(aid as u32))
-                    .and_then(|a| {
-                        a.model
-                            .morph_target_counts()
-                            .into_iter()
-                            .map(|(_, c)| c)
-                            .max()
-                    })
-                    .unwrap_or(0)
-            };
-            Ok(count as f64)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_bounds = Rc::clone(world);
-    let bounds_fn = vm
-        .create_function("ModelAsset3D.bounds", move |ctx, args: MultiValue| {
-            let Some(Value::Table(t)) = args.0.first() else {
-                let b = make_bounds_table(ctx, [0.0; 3], [0.0; 3]).map_err(HostError::from)?;
-                return Ok(Value::Table(b));
-            };
-            let aid = t.get::<_, f64>(ctx, "_asset_id").ok().map(|v| v as u32);
-            let (bmin, bmax) = aid
-                .and_then(|id| {
-                    let w = w_bounds.borrow();
-                    let reg = w.registry.borrow();
-                    reg.models_by_id
-                        .get(&id)
-                        .map(|a| (a.model.bounds.min, a.model.bounds.max))
-                })
-                .unwrap_or(([0.0; 3], [0.0; 3]));
-            let b = make_bounds_table(ctx, bmin, bmax).map_err(HostError::from)?;
-            Ok(Value::Table(b))
-        })
-        .map_err(vm_init_err)?;
-
-    methods.set(vm, "clips", clips_fn).map_err(vm_init_err)?;
-    methods.set(vm, "bones", bones_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "morphCount", morphs_fn)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "bounds", bounds_fn).map_err(vm_init_err)?;
-    mt.set(vm, "__index", methods).map_err(vm_init_err)?;
-    Ok(mt)
+fn batch_set_visible(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_batch_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let vis = ctx.arg_bool(2).unwrap_or(true);
+    let mut w = state.world.borrow_mut();
+    if w.batch_alive(h) {
+        w.batches[h.slot as usize].visible = vis;
+        w.dirty_render = true;
+    }
+    Ok(0)
 }
 
-fn build_audio_metatable(
-    vm: &mut Vm,
-    world: &Rc<RefCell<Scene3dWorld>>,
-) -> Result<Table, ScriptError> {
-    let mt = vm.create_table().map_err(vm_init_err)?;
-    let methods = vm.create_table().map_err(vm_init_err)?;
+fn batch_set_cast_shadow(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_batch_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let cs = ctx.arg_bool(2).unwrap_or(true);
+    let mut w = state.world.borrow_mut();
+    if w.batch_alive(h) {
+        w.batches[h.slot as usize].cast_shadow = cs;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
 
-    let w_play = Rc::clone(world);
-    let play_fn = vm
-        .create_function("AudioClip.play", move |ctx, args: MultiValue| {
-            let Some(Value::Table(t)) = args.0.first() else {
-                return Ok(());
-            };
-            let Some(path) = t.get::<_, Option<String>>(ctx, "_path").ok().flatten() else {
-                return Ok(());
-            };
-            let mut volume = 1.0f32;
-            let mut pitch = 1.0f32;
-            let mut looping = false;
-            if let Some(Value::Table(opts)) = args.0.get(1) {
-                if let Ok(v) = opts.get::<_, f64>(ctx, "volume")
-                    && let Some(f) = finite_f32(v)
-                {
-                    volume = f.clamp(0.0, 2.0);
-                }
-                if let Ok(v) = opts.get::<_, f64>(ctx, "pitch")
-                    && let Some(f) = finite_f32(v)
-                {
-                    pitch = f.clamp(0.1, 4.0);
-                }
-                if let Ok(Value::Boolean(b)) = opts.get::<_, Value>(ctx, "loop") {
-                    looping = b;
-                }
-            }
-            let mut w = w_play.borrow_mut();
-            let node = w.owner_node;
-            let owner_id = w.audio_owner_id;
-            w.queue_audio(Scene3dAudioCommand {
-                node,
-                owner_id,
-                path,
-                stop: false,
-                volume,
-                pitch,
-                looping,
+fn batch_destroy(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    if let Some(h) = args.0.first().and_then(|v| read_batch_handle(ctx, v)) {
+        state.world.borrow_mut().destroy_batch(h);
+    }
+    Ok(0)
+}
+
+const BATCH_METHODS: &[(&str, &str, NativeHostFn)] = &[
+    ("setCount", "InstanceBatch3D.setCount", batch_set_count),
+    ("count", "InstanceBatch3D.count", batch_count),
+    ("maxCount", "InstanceBatch3D.maxCount", batch_max_count),
+    (
+        "setTransform",
+        "InstanceBatch3D.setTransform",
+        batch_set_transform,
+    ),
+    ("setMatrix", "InstanceBatch3D.setMatrix", batch_set_matrix),
+    ("setColor", "InstanceBatch3D.setColor", batch_set_color),
+    ("setCustom", "InstanceBatch3D.setCustom", batch_set_custom),
+    (
+        "writeBuffer",
+        "InstanceBatch3D.writeBuffer",
+        batch_write_buffer,
+    ),
+    (
+        "setMaterial",
+        "InstanceBatch3D.setMaterial",
+        batch_set_material,
+    ),
+    (
+        "setVisible",
+        "InstanceBatch3D.setVisible",
+        batch_set_visible,
+    ),
+    (
+        "setCastShadow",
+        "InstanceBatch3D.setCastShadow",
+        batch_set_cast_shadow,
+    ),
+    ("destroy", "InstanceBatch3D.destroy", batch_destroy),
+];
+
+fn build_batch_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
+    make_methods_metatable(vm, BATCH_METHODS, None)
+}
+
+fn light_set_position(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let Some(p) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.light_alive(h) {
+        w.lights[h.slot as usize].position = p;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn light_set_direction(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let Some(d) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.light_alive(h) {
+        w.lights[h.slot as usize].direction = d;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn light_set_color(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let Some(rgb) = args.0.get(1).and_then(|v| extract_color_linear_rgb(ctx, v)) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.light_alive(h) {
+        w.lights[h.slot as usize].color = rgb;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn light_set_intensity(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let Some(v) = val_f32(args.0.get(1)) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.light_alive(h) {
+        w.lights[h.slot as usize].intensity = v.max(0.0);
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn light_set_range(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let Some(v) = val_f32(args.0.get(1)) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    if w.light_alive(h) {
+        w.lights[h.slot as usize].range = v.max(0.01);
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn light_set_angles(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let inner = val_f32(args.0.get(1)).unwrap_or(20.0).clamp(0.1, 89.0);
+    let outer = val_f32(args.0.get(2)).unwrap_or(35.0).clamp(inner, 89.5);
+    let mut w = state.world.borrow_mut();
+    if w.light_alive(h) {
+        let l = &mut w.lights[h.slot as usize];
+        l.inner_angle_deg = inner;
+        l.outer_angle_deg = outer;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn light_set_cast_shadow(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let v = val_bool(args.0.get(1)).unwrap_or(false);
+    let mut w = state.world.borrow_mut();
+    if w.light_alive(h) {
+        w.lights[h.slot as usize].cast_shadow = v;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn light_set_enabled(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) else {
+        return Ok(0);
+    };
+    let v = val_bool(args.0.get(1)).unwrap_or(true);
+    let mut w = state.world.borrow_mut();
+    if w.light_alive(h) {
+        w.lights[h.slot as usize].enabled = v;
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn light_destroy(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    if let Some(h) = args.0.first().and_then(|v| read_light_handle(ctx, v)) {
+        state.world.borrow_mut().destroy_light(h);
+    }
+    Ok(0)
+}
+
+const LIGHT_METHODS: &[(&str, &str, NativeHostFn)] = &[
+    ("setPosition", "Light3D.setPosition", light_set_position),
+    ("setDirection", "Light3D.setDirection", light_set_direction),
+    ("setColor", "Light3D.setColor", light_set_color),
+    ("setIntensity", "Light3D.setIntensity", light_set_intensity),
+    ("setRange", "Light3D.setRange", light_set_range),
+    ("setAngles", "Light3D.setAngles", light_set_angles),
+    (
+        "setCastShadow",
+        "Light3D.setCastShadow",
+        light_set_cast_shadow,
+    ),
+    ("setEnabled", "Light3D.setEnabled", light_set_enabled),
+    ("destroy", "Light3D.destroy", light_destroy),
+];
+
+fn build_light_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
+    make_methods_metatable(vm, LIGHT_METHODS, None)
+}
+
+fn model_asset_clips(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let out = ctx.create_table().map_err(HostError::from)?;
+    let Some(Value::Table(t)) = args.0.first() else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let Ok(aid) = t.get::<_, f64>(ctx, "_asset_id") else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let names: Vec<String> = {
+        let w = state.world.borrow();
+        let reg = w.registry.borrow();
+        reg.models_by_id
+            .get(&(aid as u32))
+            .map(|a| {
+                a.model
+                    .animations
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| c.name.clone().unwrap_or_else(|| format!("clip_{i}")))
+                    .collect()
             })
-            .map_err(host_err)?;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
+            .unwrap_or_default()
+    };
+    for (i, name) in names.into_iter().enumerate() {
+        out.set(ctx, (i + 1) as i64, name.as_str())
+            .map_err(HostError::from)?;
+    }
+    ctx.push(Value::Table(out))?;
+    Ok(1)
+}
 
-    let w_stop = Rc::clone(world);
-    let stop_fn = vm
-        .create_function("AudioClip.stop", move |ctx, args: MultiValue| {
-            let Some(Value::Table(t)) = args.0.first() else {
-                return Ok(());
-            };
-            let Some(path) = t.get::<_, Option<String>>(ctx, "_path").ok().flatten() else {
-                return Ok(());
-            };
-            let mut w = w_stop.borrow_mut();
-            let node = w.owner_node;
-            let owner_id = w.audio_owner_id;
-            w.queue_audio(Scene3dAudioCommand {
-                node,
-                owner_id,
-                path,
-                stop: true,
-                volume: 0.0,
-                pitch: 1.0,
-                looping: false,
+fn model_asset_bones(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let out = ctx.create_table().map_err(HostError::from)?;
+    let Some(Value::Table(t)) = args.0.first() else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let Ok(aid) = t.get::<_, f64>(ctx, "_asset_id") else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let names: Vec<String> = {
+        let w = state.world.borrow();
+        let reg = w.registry.borrow();
+        reg.models_by_id
+            .get(&(aid as u32))
+            .map(|a| a.model.bone_names())
+            .unwrap_or_default()
+    };
+    for (i, name) in names.into_iter().enumerate() {
+        out.set(ctx, (i + 1) as i64, name.as_str())
+            .map_err(HostError::from)?;
+    }
+    ctx.push(Value::Table(out))?;
+    Ok(1)
+}
+
+fn model_asset_morph_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(Value::Table(t)) = args.0.first() else {
+        ctx.push(0.0f64)?;
+        return Ok(1);
+    };
+    let Ok(aid) = t.get::<_, f64>(ctx, "_asset_id") else {
+        ctx.push(0.0f64)?;
+        return Ok(1);
+    };
+    let count = {
+        let w = state.world.borrow();
+        let reg = w.registry.borrow();
+        reg.models_by_id
+            .get(&(aid as u32))
+            .and_then(|a| {
+                a.model
+                    .morph_target_counts()
+                    .into_iter()
+                    .map(|(_, c)| c)
+                    .max()
             })
-            .map_err(host_err)?;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
+            .unwrap_or(0)
+    };
+    ctx.push(count as f64)?;
+    Ok(1)
+}
 
-    methods.set(vm, "play", play_fn).map_err(vm_init_err)?;
-    methods.set(vm, "stop", stop_fn).map_err(vm_init_err)?;
-    mt.set(vm, "__index", methods).map_err(vm_init_err)?;
-    Ok(mt)
+fn model_asset_bounds(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(Value::Table(t)) = args.0.first() else {
+        let b = make_bounds_table(ctx, [0.0; 3], [0.0; 3]).map_err(HostError::from)?;
+        ctx.push(Value::Table(b))?;
+        return Ok(1);
+    };
+    let aid = t.get::<_, f64>(ctx, "_asset_id").ok().map(|v| v as u32);
+    let (bmin, bmax) = aid
+        .and_then(|id| {
+            let w = state.world.borrow();
+            let reg = w.registry.borrow();
+            reg.models_by_id
+                .get(&id)
+                .map(|a| (a.model.bounds.min, a.model.bounds.max))
+        })
+        .unwrap_or(([0.0; 3], [0.0; 3]));
+    let b = make_bounds_table(ctx, bmin, bmax).map_err(HostError::from)?;
+    ctx.push(Value::Table(b))?;
+    Ok(1)
+}
+
+const MODEL_ASSET_METHODS: &[(&str, &str, NativeHostFn)] = &[
+    ("clips", "ModelAsset3D.clips", model_asset_clips),
+    ("bones", "ModelAsset3D.bones", model_asset_bones),
+    (
+        "morphCount",
+        "ModelAsset3D.morphCount",
+        model_asset_morph_count,
+    ),
+    ("bounds", "ModelAsset3D.bounds", model_asset_bounds),
+];
+
+fn build_model_asset_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
+    make_methods_metatable(vm, MODEL_ASSET_METHODS, None)
+}
+
+fn audio_play(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(Value::Table(t)) = args.0.first() else {
+        return Ok(0);
+    };
+    let Some(path) = t.get::<_, Option<String>>(ctx, "_path").ok().flatten() else {
+        return Ok(0);
+    };
+    let mut volume = 1.0f32;
+    let mut pitch = 1.0f32;
+    let mut looping = false;
+    if let Some(Value::Table(opts)) = args.0.get(1) {
+        if let Ok(v) = opts.get::<_, f64>(ctx, "volume")
+            && let Some(f) = finite_f32(v)
+        {
+            volume = f.clamp(0.0, 2.0);
+        }
+        if let Ok(v) = opts.get::<_, f64>(ctx, "pitch")
+            && let Some(f) = finite_f32(v)
+        {
+            pitch = f.clamp(0.1, 4.0);
+        }
+        if let Ok(Value::Boolean(b)) = opts.get::<_, Value>(ctx, "loop") {
+            looping = b;
+        }
+    }
+    let mut w = state.world.borrow_mut();
+    let node = w.owner_node;
+    let owner_id = w.audio_owner_id;
+    w.queue_audio(Scene3dAudioCommand {
+        node,
+        owner_id,
+        path,
+        stop: false,
+        volume,
+        pitch,
+        looping,
+    })
+    .map_err(host_err)?;
+    Ok(0)
+}
+
+fn audio_stop(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(Value::Table(t)) = args.0.first() else {
+        return Ok(0);
+    };
+    let Some(path) = t.get::<_, Option<String>>(ctx, "_path").ok().flatten() else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    let node = w.owner_node;
+    let owner_id = w.audio_owner_id;
+    w.queue_audio(Scene3dAudioCommand {
+        node,
+        owner_id,
+        path,
+        stop: true,
+        volume: 0.0,
+        pitch: 1.0,
+        looping: false,
+    })
+    .map_err(host_err)?;
+    Ok(0)
+}
+
+const AUDIO_METHODS: &[(&str, &str, NativeHostFn)] = &[
+    ("play", "AudioClip.play", audio_play),
+    ("stop", "AudioClip.stop", audio_stop),
+];
+
+fn build_audio_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
+    make_methods_metatable(vm, AUDIO_METHODS, None)
 }
 
 // =========================================================================
 // Camera3D and Scene3D objects
 // =========================================================================
 
-fn build_camera_table(
-    vm: &mut Vm,
-    world: &Rc<RefCell<Scene3dWorld>>,
-    mts: &Scene3dMetatables,
-) -> Result<Table, ScriptError> {
+fn camera_perspective(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let fov = arg_f32(ctx, 2).unwrap_or(40.0).clamp(1.0, 175.0);
+    let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
+    let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
+    let mut w = state.world.borrow_mut();
+    w.camera.projection = CameraProjection::Perspective {
+        fov_deg: fov,
+        near,
+        far,
+    };
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn camera_ortho(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let height = arg_f32(ctx, 2).unwrap_or(10.0).max(1e-3);
+    let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
+    let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
+    let mut w = state.world.borrow_mut();
+    w.camera.projection = CameraProjection::Ortho { height, near, far };
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn camera_set_position(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let pos = if ctx.top() >= 4 {
+        match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
+            (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+            _ => None,
+        }
+    } else {
+        extract_vec3_arg(ctx, 2, &state.mts.keys)
+    };
+    let Some(pos) = pos else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    w.camera.position = pos;
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn camera_position(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    ctx.push(Value::Vector(state.world.borrow().camera.position))?;
+    Ok(1)
+}
+
+fn camera_set_rotation(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(q) = extract_quat_arg(ctx, 2, &state.mts.keys) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    w.camera.rotation = q;
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn camera_rotation(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let q = state.world.borrow().camera.rotation;
+    push_quat(ctx, q, &state.mts.keys, &state.mts.quat_mt)?;
+    Ok(1)
+}
+
+fn camera_look_at(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(target) = extract_vec3_arg(ctx, 2, keys) else {
+        return Ok(0);
+    };
+    let up = extract_vec3_arg(ctx, 3, keys).unwrap_or([0.0, 1.0, 0.0]);
+    let mut w = state.world.borrow_mut();
+    let pos = w.camera.position;
+    let fwd = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
+    w.camera.rotation = quat::look_rotation(fwd, up);
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn camera_screen_to_ray(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let x = arg_f32(ctx, 2).unwrap_or(0.0);
+    let y = arg_f32(ctx, 3).unwrap_or(0.0);
+    let (origin, dir) = {
+        let w = state.world.borrow();
+        let vw = w.width.max(1.0);
+        let vh = w.height.max(1.0);
+        let vp = w.camera.view_proj(vw / vh);
+        spatial::invert_mat4(&vp)
+            .and_then(|inv_vp| spatial::screen_to_ray(x, y, vw, vh, &inv_vp))
+            .unwrap_or((w.camera.position, [0.0, 0.0, -1.0]))
+    };
+    let keys = &state.mts.keys;
+    ctx.push_table_fields(
+        &[
+            (&keys.origin, Value::Vector(origin)),
+            (&keys.dir, Value::Vector(dir)),
+        ],
+        None,
+    )?;
+    Ok(1)
+}
+
+fn camera_world_to_screen(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let pos = extract_vec3_arg(ctx, 2, keys).unwrap_or([0.0; 3]);
+    let (sx, sy, depth, visible) = {
+        let w = state.world.borrow();
+        let vw = w.width.max(1.0);
+        let vh = w.height.max(1.0);
+        let vp = w.camera.view_proj(vw / vh);
+        let ([px, py], d, vis) = spatial::world_to_screen(pos, vw, vh, &vp);
+        (px, py, d, vis)
+    };
+    ctx.push_table_fields(
+        &[
+            (&keys.x, Value::Number(f64::from(sx))),
+            (&keys.y, Value::Number(f64::from(sy))),
+            (&keys.depth, Value::Number(f64::from(depth))),
+            (&keys.visible, Value::Boolean(visible)),
+        ],
+        None,
+    )?;
+    Ok(1)
+}
+
+const CAMERA_METHODS: &[(&str, &str, NativeHostFn)] = &[
+    ("perspective", "Camera3D.perspective", camera_perspective),
+    ("ortho", "Camera3D.ortho", camera_ortho),
+    ("setPosition", "Camera3D.setPosition", camera_set_position),
+    ("position", "Camera3D.position", camera_position),
+    ("setRotation", "Camera3D.setRotation", camera_set_rotation),
+    ("rotation", "Camera3D.rotation", camera_rotation),
+    ("lookAt", "Camera3D.lookAt", camera_look_at),
+    ("screenToRay", "Camera3D.screenToRay", camera_screen_to_ray),
+    (
+        "worldToScreen",
+        "Camera3D.worldToScreen",
+        camera_world_to_screen,
+    ),
+];
+
+fn build_camera_table(vm: &mut Vm) -> Result<Table, ScriptError> {
     let cam = vm.create_table().map_err(vm_init_err)?;
-    let mt = vm.create_table().map_err(vm_init_err)?;
-    let methods = vm.create_table().map_err(vm_init_err)?;
-
-    let w_persp = Rc::clone(world);
-    let persp_fn = vm
-        .create_host_function("Camera3D.perspective", move |ctx| {
-            let fov = arg_f32(ctx, 2).unwrap_or(40.0).clamp(1.0, 175.0);
-            let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
-            let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
-            let mut w = w_persp.borrow_mut();
-            w.camera.projection = CameraProjection::Perspective {
-                fov_deg: fov,
-                near,
-                far,
-            };
-            w.dirty_render = true;
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_ortho = Rc::clone(world);
-    let ortho_fn = vm
-        .create_host_function("Camera3D.ortho", move |ctx| {
-            let height = arg_f32(ctx, 2).unwrap_or(10.0).max(1e-3);
-            let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
-            let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
-            let mut w = w_ortho.borrow_mut();
-            w.camera.projection = CameraProjection::Ortho { height, near, far };
-            w.dirty_render = true;
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_spos = Rc::clone(world);
-    let k_spos = Rc::clone(&mts.keys);
-    let set_pos_fn = vm
-        .create_host_function("Camera3D.setPosition", move |ctx| {
-            let pos = if ctx.top() >= 4 {
-                match (arg_f32(ctx, 2), arg_f32(ctx, 3), arg_f32(ctx, 4)) {
-                    (Some(x), Some(y), Some(z)) => Some([x, y, z]),
-                    _ => None,
-                }
-            } else {
-                extract_vec3_arg(ctx, 2, &k_spos)
-            };
-            let Some(pos) = pos else {
-                return Ok(0);
-            };
-            let mut w = w_spos.borrow_mut();
-            w.camera.position = pos;
-            w.dirty_render = true;
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_gpos = Rc::clone(world);
-    let get_pos_fn = vm
-        .create_host_function("Camera3D.position", move |ctx| {
-            ctx.push(Value::Vector(w_gpos.borrow().camera.position))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_srot = Rc::clone(world);
-    let k_srot = Rc::clone(&mts.keys);
-    let set_rot_fn = vm
-        .create_host_function("Camera3D.setRotation", move |ctx| {
-            let Some(q) = extract_quat_arg(ctx, 2, &k_srot) else {
-                return Ok(0);
-            };
-            let mut w = w_srot.borrow_mut();
-            w.camera.rotation = q;
-            w.dirty_render = true;
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_grot = Rc::clone(world);
-    let qmt_c = mts.quat_mt.clone();
-    let k_grot = Rc::clone(&mts.keys);
-    let get_rot_fn = vm
-        .create_host_function("Camera3D.rotation", move |ctx| {
-            let q = w_grot.borrow().camera.rotation;
-            push_quat(ctx, q, &k_grot, &qmt_c)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_look = Rc::clone(world);
-    let k_look = Rc::clone(&mts.keys);
-    let look_at_fn = vm
-        .create_host_function("Camera3D.lookAt", move |ctx| {
-            let Some(target) = extract_vec3_arg(ctx, 2, &k_look) else {
-                return Ok(0);
-            };
-            let up = extract_vec3_arg(ctx, 3, &k_look).unwrap_or([0.0, 1.0, 0.0]);
-            let mut w = w_look.borrow_mut();
-            let pos = w.camera.position;
-            let fwd = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
-            w.camera.rotation = quat::look_rotation(fwd, up);
-            w.dirty_render = true;
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_ray = Rc::clone(world);
-    let k_ray = Rc::clone(&mts.keys);
-    let screen_to_ray_fn = vm
-        .create_host_function("Camera3D.screenToRay", move |ctx| {
-            let x = arg_f32(ctx, 2).unwrap_or(0.0);
-            let y = arg_f32(ctx, 3).unwrap_or(0.0);
-            let (origin, dir) = {
-                let w = w_ray.borrow();
-                let vw = w.width.max(1.0);
-                let vh = w.height.max(1.0);
-                let vp = w.camera.view_proj(vw / vh);
-                spatial::invert_mat4(&vp)
-                    .and_then(|inv_vp| spatial::screen_to_ray(x, y, vw, vh, &inv_vp))
-                    .unwrap_or((w.camera.position, [0.0, 0.0, -1.0]))
-            };
-            ctx.push_table_fields(
-                &[
-                    (&k_ray.origin, Value::Vector(origin)),
-                    (&k_ray.dir, Value::Vector(dir)),
-                ],
-                None,
-            )?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_proj = Rc::clone(world);
-    let k_proj = Rc::clone(&mts.keys);
-    let world_to_screen_fn = vm
-        .create_host_function("Camera3D.worldToScreen", move |ctx| {
-            let pos = extract_vec3_arg(ctx, 2, &k_proj).unwrap_or([0.0; 3]);
-            let (sx, sy, depth, visible) = {
-                let w = w_proj.borrow();
-                let vw = w.width.max(1.0);
-                let vh = w.height.max(1.0);
-                let vp = w.camera.view_proj(vw / vh);
-                let ([px, py], d, vis) = spatial::world_to_screen(pos, vw, vh, &vp);
-                (px, py, d, vis)
-            };
-            ctx.push_table_fields(
-                &[
-                    (&k_proj.x, Value::Number(f64::from(sx))),
-                    (&k_proj.y, Value::Number(f64::from(sy))),
-                    (&k_proj.depth, Value::Number(f64::from(depth))),
-                    (&k_proj.visible, Value::Boolean(visible)),
-                ],
-                None,
-            )?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    methods
-        .set(vm, "perspective", persp_fn)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "ortho", ortho_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "setPosition", set_pos_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "position", get_pos_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setRotation", set_rot_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "rotation", get_rot_fn)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "lookAt", look_at_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "screenToRay", screen_to_ray_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "worldToScreen", world_to_screen_fn)
-        .map_err(vm_init_err)?;
-
-    mt.set(vm, "__index", methods).map_err(vm_init_err)?;
+    let mt = make_methods_metatable(vm, CAMERA_METHODS, None)?;
     cam.set_metatable(vm, Some(&mt)).map_err(vm_init_err)?;
     Ok(cam)
 }
@@ -4590,726 +4349,733 @@ fn is_scene3d_receiver(ctx: &mut HostCtx<'_>, index: isize) -> bool {
     }
 }
 
-fn build_scene_table(
-    vm: &mut Vm,
-    world: &Rc<RefCell<Scene3dWorld>>,
-    mts: &Scene3dMetatables,
-    camera_table: &Table,
-) -> Result<Table, ScriptError> {
-    let scene = vm.create_table().map_err(vm_init_err)?;
-    let methods = vm.create_table().map_err(vm_init_err)?;
+fn scene_model(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(path) = val_string(ctx, args.0.get(1)) else {
+        return Err(host_err("scene:model expected asset path string"));
+    };
+    let asset_ref = crate::script::ScriptAssetRef::Name(path.clone());
+    let aid = {
+        let w = state.world.borrow();
+        let reg = w.registry.borrow();
+        reg.resolve_model(&asset_ref)
+    };
+    let Some(asset_id) = aid else {
+        state.world.borrow_mut().record_missing_model(&asset_ref);
+        return Err(host_err(format!("unknown Model3d asset '{path}'")));
+    };
+    let t = make_model_asset_table(ctx, asset_id, &path, &state.mts.model_asset_mt)
+        .map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
 
-    let w_model = Rc::clone(world);
-    let mmt_model = mts.model_asset_mt.clone();
-    let model_fn = vm
-        .create_function("Scene3D.model", move |ctx, args: MultiValue| {
-            let Some(path) = val_string(ctx, args.0.get(1)) else {
-                return Err(host_err("scene:model expected asset path string"));
-            };
-            let asset_ref = crate::script::ScriptAssetRef::Name(path.clone());
-            let aid = {
-                let w = w_model.borrow();
-                let reg = w.registry.borrow();
-                reg.resolve_model(&asset_ref)
-            };
-            let Some(asset_id) = aid else {
-                w_model.borrow_mut().record_missing_model(&asset_ref);
-                return Err(host_err(format!("unknown Model3d asset '{path}'")));
-            };
-            let t = make_model_asset_table(ctx, asset_id, &path, &mmt_model)
-                .map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
+fn scene_material(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(path) = val_string(ctx, args.0.get(1)) else {
+        return Err(host_err("scene:material expected shader path string"));
+    };
+    let asset_ref = crate::script::ScriptAssetRef::Name(path);
+    let h = state
+        .world
+        .borrow_mut()
+        .create_material(&asset_ref)
+        .map_err(host_err)?;
+    let t = make_material_handle_table(ctx, h, &state.mts.material_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
 
-    let w_mat = Rc::clone(world);
-    let mat_mt = mts.material_mt.clone();
-    let material_fn = vm
-        .create_function("Scene3D.material", move |ctx, args: MultiValue| {
-            let Some(path) = val_string(ctx, args.0.get(1)) else {
-                return Err(host_err("scene:material expected shader path string"));
-            };
-            let asset_ref = crate::script::ScriptAssetRef::Name(path);
-            let h = w_mat
-                .borrow_mut()
-                .create_material(&asset_ref)
-                .map_err(host_err)?;
-            let t = make_material_handle_table(ctx, h, &mat_mt).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
+fn scene_image(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(path) = val_string(ctx, args.0.get(1)) else {
+        return Err(host_err("scene:image expected asset path string"));
+    };
+    let t = make_image_asset_table(ctx, "image", None, &path, None, &state.mts.image_asset_mt)
+        .map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
 
-    let imt = mts.image_asset_mt.clone();
-    let image_fn = vm
-        .create_function("Scene3D.image", move |ctx, args: MultiValue| {
-            let Some(path) = val_string(ctx, args.0.get(1)) else {
-                return Err(host_err("scene:image expected asset path string"));
-            };
-            let t = make_image_asset_table(ctx, "image", None, &path, None, &imt)
-                .map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
+fn scene_audio(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(path) = val_string(ctx, args.0.get(1)) else {
+        return Err(host_err("scene:audio expected asset path string"));
+    };
+    let t = make_audio_clip_table(ctx, &path, &state.mts.audio_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
 
-    let amt = mts.audio_mt.clone();
-    let audio_fn = vm
-        .create_function("Scene3D.audio", move |ctx, args: MultiValue| {
-            let Some(path) = val_string(ctx, args.0.get(1)) else {
-                return Err(host_err("scene:audio expected asset path string"));
-            };
-            let t = make_audio_clip_table(ctx, &path, &amt).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_spawn = Rc::clone(world);
-    let emt_spawn = mts.entity_mt.clone();
-    let spawn_fn = vm
-        .create_function("Scene3D.spawn", move |ctx, args: MultiValue| {
-            // Support `scene:spawn()`, `scene:spawn(opts)`, `scene:spawn(source)`, `scene:spawn(source, opts)`
-            let (source_val, opts_val) = match (args.0.get(1), args.0.get(2)) {
-                (Some(Value::Table(t)), None) => {
-                    let is_src = matches!(
-                        t.get::<_, Option<String>>(ctx, "_kind")
-                            .ok()
-                            .flatten()
-                            .as_deref(),
-                        Some("model" | "mesh")
-                    );
-                    if is_src {
-                        (args.0.get(1), None)
-                    } else {
-                        (None, args.0.get(1))
-                    }
-                }
-                (src, opts) => (src, opts),
-            };
-            let mut normalize = false;
-            if let Some(Value::Table(opts)) = opts_val
-                && let Ok(Value::Boolean(b)) = opts.get::<_, Value>(ctx, "normalize")
-            {
-                normalize = b;
+fn scene_spawn(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    // Support `scene:spawn()`, `scene:spawn(opts)`, `scene:spawn(source)`, `scene:spawn(source, opts)`
+    let (source_val, opts_val) = match (args.0.get(1), args.0.get(2)) {
+        (Some(Value::Table(t)), None) => {
+            let is_src = matches!(
+                t.get::<_, Option<String>>(ctx, "_kind")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                Some("model" | "mesh")
+            );
+            if is_src {
+                (args.0.get(1), None)
+            } else {
+                (None, args.0.get(1))
             }
-            let source = read_geometry_source(ctx, source_val, normalize);
-            let h = w_spawn
-                .borrow_mut()
-                .spawn_entity(source)
-                .map_err(host_err)?;
+        }
+        (src, opts) => (src, opts),
+    };
+    let mut normalize = false;
+    if let Some(Value::Table(opts)) = opts_val
+        && let Ok(Value::Boolean(b)) = opts.get::<_, Value>(ctx, "normalize")
+    {
+        normalize = b;
+    }
+    let source = read_geometry_source(ctx, source_val, normalize);
+    let h = state
+        .world
+        .borrow_mut()
+        .spawn_entity(source)
+        .map_err(host_err)?;
 
-            if let Some(Value::Table(opts)) = opts_val {
-                let mut parent_to_set: Option<Entity3dHandle> = None;
-                let pos_opt = opts
-                    .get::<_, Value>(ctx, "position")
-                    .ok()
-                    .and_then(|v| extract_vec3(ctx, &v));
-                let rot_opt = opts
-                    .get::<_, Value>(ctx, "rotation")
-                    .ok()
-                    .and_then(|v| extract_quat(ctx, &v));
-                let euler_opt = opts
-                    .get::<_, Value>(ctx, "euler")
-                    .ok()
-                    .and_then(|v| extract_vec3(ctx, &v));
-                let scale_opt = opts
-                    .get::<_, Value>(ctx, "scale")
-                    .ok()
-                    .and_then(|v| extract_scale(ctx, &v));
-                let mat_opt = opts
-                    .get::<_, Value>(ctx, "material")
-                    .ok()
-                    .and_then(|v| read_material_handle(ctx, &v));
-                let tint_opt = opts
-                    .get::<_, Value>(ctx, "tint")
-                    .ok()
-                    .and_then(|v| extract_color_linear_rgba(ctx, &v));
-                let vis_opt = opts
-                    .get::<_, Value>(ctx, "visible")
-                    .ok()
-                    .and_then(|v| match v {
-                        Value::Boolean(b) => Some(b),
-                        _ => None,
-                    });
-                let cs_opt = opts
-                    .get::<_, Value>(ctx, "castShadow")
-                    .ok()
-                    .and_then(|v| match v {
-                        Value::Boolean(b) => Some(b),
-                        _ => None,
-                    });
-                let rs_opt =
-                    opts.get::<_, Value>(ctx, "receiveShadow")
-                        .ok()
-                        .and_then(|v| match v {
-                            Value::Boolean(b) => Some(b),
-                            _ => None,
-                        });
-                let col_opt = opts
-                    .get::<_, Option<String>>(ctx, "collider")
-                    .ok()
-                    .flatten();
-                let layer_opt = opts
-                    .get::<_, Value>(ctx, "layerMask")
+    if let Some(Value::Table(opts)) = opts_val {
+        let mut parent_to_set: Option<Entity3dHandle> = None;
+        let pos_opt = opts
+            .get::<_, Value>(ctx, "position")
+            .ok()
+            .and_then(|v| extract_vec3(ctx, &v));
+        let rot_opt = opts
+            .get::<_, Value>(ctx, "rotation")
+            .ok()
+            .and_then(|v| extract_quat(ctx, &v));
+        let euler_opt = opts
+            .get::<_, Value>(ctx, "euler")
+            .ok()
+            .and_then(|v| extract_vec3(ctx, &v));
+        let scale_opt = opts
+            .get::<_, Value>(ctx, "scale")
+            .ok()
+            .and_then(|v| extract_scale(ctx, &v));
+        let mat_opt = opts
+            .get::<_, Value>(ctx, "material")
+            .ok()
+            .and_then(|v| read_material_handle(ctx, &v));
+        let tint_opt = opts
+            .get::<_, Value>(ctx, "tint")
+            .ok()
+            .and_then(|v| extract_color_linear_rgba(ctx, &v));
+        let vis_opt = opts
+            .get::<_, Value>(ctx, "visible")
+            .ok()
+            .and_then(|v| match v {
+                Value::Boolean(b) => Some(b),
+                _ => None,
+            });
+        let cs_opt = opts
+            .get::<_, Value>(ctx, "castShadow")
+            .ok()
+            .and_then(|v| match v {
+                Value::Boolean(b) => Some(b),
+                _ => None,
+            });
+        let rs_opt = opts
+            .get::<_, Value>(ctx, "receiveShadow")
+            .ok()
+            .and_then(|v| match v {
+                Value::Boolean(b) => Some(b),
+                _ => None,
+            });
+        let col_opt = opts
+            .get::<_, Option<String>>(ctx, "collider")
+            .ok()
+            .flatten();
+        let layer_opt = opts
+            .get::<_, Value>(ctx, "layerMask")
+            .ok()
+            .and_then(|v| val_f64(Some(&v)))
+            .or_else(|| {
+                opts.get::<_, Value>(ctx, "layer")
                     .ok()
                     .and_then(|v| val_f64(Some(&v)))
-                    .or_else(|| {
-                        opts.get::<_, Value>(ctx, "layer")
-                            .ok()
-                            .and_then(|v| val_f64(Some(&v)))
-                    });
-                let tag_opt = opts.get::<_, Option<String>>(ctx, "tag").ok().flatten();
-                if let Ok(pv) = opts.get::<_, Value>(ctx, "parent") {
-                    parent_to_set = read_entity_handle(ctx, &pv);
-                }
+            });
+        let tag_opt = opts.get::<_, Option<String>>(ctx, "tag").ok().flatten();
+        if let Ok(pv) = opts.get::<_, Value>(ctx, "parent") {
+            parent_to_set = read_entity_handle(ctx, &pv);
+        }
 
-                {
-                    let mut w = w_spawn.borrow_mut();
-                    let i = h.slot as usize;
-                    if let Some(p) = pos_opt {
-                        w.local_pos[i] = p;
-                    }
-                    if let Some(q) = rot_opt {
-                        w.local_rot[i] = q;
-                    } else if let Some([rx, ry, rz]) = euler_opt {
-                        w.local_rot[i] = quat::from_euler_yxz(rx, ry, rz);
-                    }
-                    if let Some(s) = scale_opt {
-                        w.local_scale[i] = s;
-                    }
-                    if let Some(m) = mat_opt {
-                        w.default_material[i] = Some(m);
-                    }
-                    if let Some(c) = tint_opt {
-                        w.tint[i] = c;
-                    }
-                    if let Some(v) = vis_opt {
-                        w.visible[i] = v;
-                    }
-                    if let Some(cs) = cs_opt {
-                        w.cast_shadow[i] = cs;
-                    }
-                    if let Some(rs) = rs_opt {
-                        w.receive_shadow[i] = rs;
-                    }
-                    if let Some(col) = col_opt {
-                        w.collider[i] = match col.as_str() {
-                            "none" => ColliderKind::None,
-                            "sphere" => ColliderKind::Sphere,
-                            "mesh" => ColliderKind::Mesh,
-                            _ => ColliderKind::Aabb,
-                        };
-                    }
-                    if let Some(mask) = layer_opt {
-                        w.layer_mask[i] = mask as u32;
-                    }
-                    if let Some(tag) = tag_opt
-                        && let Err(err) = w.set_entity_tag(h, tag)
-                    {
-                        w.destroy_entity(h);
-                        return Err(host_err(err));
-                    }
-                    w.dirty_world[i] = true;
-                    w.dirty_transforms = true;
-                    w.dirty_render = true;
-                }
-                if let Some(parent) = parent_to_set {
-                    let mut w = w_spawn.borrow_mut();
-                    if let Err(err) = w.set_entity_parent(h, Some(parent)) {
-                        w.destroy_entity(h);
-                        return Err(host_err(err));
-                    }
-                }
+        {
+            let mut w = state.world.borrow_mut();
+            let i = h.slot as usize;
+            if let Some(p) = pos_opt {
+                w.local_pos[i] = p;
             }
-
-            let t = make_entity_handle_table(ctx, h, &emt_spawn).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_batch = Rc::clone(world);
-    let bmt_spawn = mts.batch_mt.clone();
-    let spawn_batch_fn = vm
-        .create_function("Scene3D.spawnBatch", move |ctx, args: MultiValue| {
-            let source = read_geometry_source(ctx, args.0.get(1), false);
-            if matches!(source, EntityGeometrySource::Empty) {
-                return Err(host_err("scene:spawnBatch expected ModelAsset3D or Mesh3D"));
+            if let Some(q) = rot_opt {
+                w.local_rot[i] = q;
+            } else if let Some([rx, ry, rz]) = euler_opt {
+                w.local_rot[i] = quat::from_euler_yxz(rx, ry, rz);
             }
-            let max_count = val_f64(args.0.get(2))
-                .ok_or_else(|| host_err("scene:spawnBatch expected maxCount"))?;
-            if max_count <= 0.0 {
-                return Err(host_err("scene:spawnBatch maxCount must be positive"));
+            if let Some(s) = scale_opt {
+                w.local_scale[i] = s;
             }
-            let mut mat = None;
-            let mut cast_shadow = true;
-            let mut visible = true;
-            if let Some(opt_val) = args.0.get(3) {
-                if let Some(mh) = read_material_handle(ctx, opt_val) {
-                    mat = Some(mh);
-                } else if let Value::Table(opts) = opt_val {
-                    if let Ok(mv) = opts.get::<_, Value>(ctx, "material") {
-                        mat = read_material_handle(ctx, &mv);
-                    }
-                    if let Ok(Value::Boolean(b)) = opts.get::<_, Value>(ctx, "castShadow") {
-                        cast_shadow = b;
-                    }
-                    if let Ok(Value::Boolean(b)) = opts.get::<_, Value>(ctx, "visible") {
-                        visible = b;
-                    }
-                }
+            if let Some(m) = mat_opt {
+                w.default_material[i] = Some(m);
             }
-            let h = {
-                let mut w = w_batch.borrow_mut();
-                let h = w
-                    .spawn_batch(source, max_count as usize, mat)
-                    .map_err(host_err)?;
-                w.batches[h.slot as usize].cast_shadow = cast_shadow;
-                w.batches[h.slot as usize].visible = visible;
-                h
-            };
-            let t = make_batch_handle_table(ctx, h, &bmt_spawn).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_light = Rc::clone(world);
-    let lmt = mts.light_mt.clone();
-    let add_light_fn = vm
-        .create_function("Scene3D.addLight", move |ctx, args: MultiValue| {
-            let mut entry = Light3dEntry {
-                generation: 1,
-                alive: true,
-                enabled: true,
-                kind: Light3dKind::Directional,
-                position: [0.0, 5.0, 5.0],
-                direction: [-0.5, -1.0, -0.4],
-                color: [1.0, 1.0, 1.0],
-                intensity: 2.0,
-                range: 20.0,
-                inner_angle_deg: 20.0,
-                outer_angle_deg: 35.0,
-                cast_shadow: false,
-            };
-            if let Some(Value::Table(desc)) = args.0.get(1) {
-                if let Ok(Some(kind)) = desc.get::<_, Option<String>>(ctx, "kind") {
-                    entry.kind = match kind.as_str() {
-                        "point" => Light3dKind::Point,
-                        "spot" => Light3dKind::Spot,
-                        "off" => Light3dKind::Off,
-                        _ => Light3dKind::Directional,
-                    };
-                }
-                if let Ok(v) = desc.get::<_, Value>(ctx, "position")
-                    && let Some(p) = extract_vec3(ctx, &v)
-                {
-                    entry.position = p;
-                }
-                if let Ok(v) = desc.get::<_, Value>(ctx, "direction")
-                    && let Some(d) = extract_vec3(ctx, &v)
-                {
-                    entry.direction = d;
-                }
-                if let Ok(v) = desc.get::<_, Value>(ctx, "color")
-                    && let Some(rgb) = extract_color_linear_rgb(ctx, &v)
-                {
-                    entry.color = rgb;
-                }
-                if let Ok(v) = desc.get::<_, f64>(ctx, "intensity")
-                    && let Some(f) = finite_f32(v)
-                {
-                    entry.intensity = f.max(0.0);
-                }
-                if let Ok(v) = desc.get::<_, f64>(ctx, "range")
-                    && let Some(f) = finite_f32(v)
-                {
-                    entry.range = f.max(0.01);
-                }
-                if let Ok(v) = desc.get::<_, f64>(ctx, "innerAngle")
-                    && let Some(f) = finite_f32(v)
-                {
-                    entry.inner_angle_deg = f.clamp(0.1, 89.0);
-                }
-                if let Ok(v) = desc.get::<_, f64>(ctx, "outerAngle")
-                    && let Some(f) = finite_f32(v)
-                {
-                    entry.outer_angle_deg = f.clamp(entry.inner_angle_deg, 89.5);
-                }
-                if let Ok(Value::Boolean(b)) = desc.get::<_, Value>(ctx, "castShadow") {
-                    entry.cast_shadow = b;
-                }
-                if let Ok(Value::Boolean(b)) = desc.get::<_, Value>(ctx, "enabled") {
-                    entry.enabled = b;
-                }
+            if let Some(c) = tint_opt {
+                w.tint[i] = c;
             }
-            let h = w_light.borrow_mut().add_light(entry).map_err(host_err)?;
-            let t = make_light_handle_table(ctx, h, &lmt).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_env = Rc::clone(world);
-    let set_env_fn = vm
-        .create_function("Scene3D.setEnvironment", move |ctx, args: MultiValue| {
-            let preset = match val_string(ctx, args.0.get(1)).as_deref() {
-                Some("warm") => Model3dEnvironmentPreset::Warm,
-                Some("cool") => Model3dEnvironmentPreset::Cool,
-                Some("dark") => Model3dEnvironmentPreset::Dark,
-                Some("sunset") => Model3dEnvironmentPreset::Sunset,
-                Some("neon") => Model3dEnvironmentPreset::Neon,
-                _ => Model3dEnvironmentPreset::Studio,
-            };
-            let mut w = w_env.borrow_mut();
-            w.environment = preset;
+            if let Some(v) = vis_opt {
+                w.visible[i] = v;
+            }
+            if let Some(cs) = cs_opt {
+                w.cast_shadow[i] = cs;
+            }
+            if let Some(rs) = rs_opt {
+                w.receive_shadow[i] = rs;
+            }
+            if let Some(col) = col_opt {
+                w.collider[i] = match col.as_str() {
+                    "none" => ColliderKind::None,
+                    "sphere" => ColliderKind::Sphere,
+                    "mesh" => ColliderKind::Mesh,
+                    _ => ColliderKind::Aabb,
+                };
+            }
+            if let Some(mask) = layer_opt {
+                w.layer_mask[i] = mask as u32;
+            }
+            if let Some(tag) = tag_opt
+                && let Err(err) = w.set_entity_tag(h, tag)
+            {
+                w.destroy_entity(h);
+                return Err(host_err(err));
+            }
+            w.dirty_world[i] = true;
+            w.dirty_transforms = true;
             w.dirty_render = true;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
-
-    let w_exp = Rc::clone(world);
-    let set_exp_fn = vm
-        .create_function("Scene3D.setExposure", move |_ctx, args: MultiValue| {
-            if let Some(v) = val_f32(args.0.get(1)) {
-                let mut w = w_exp.borrow_mut();
-                w.exposure = v.clamp(0.05, 8.0);
-                w.dirty_render = true;
+        }
+        if let Some(parent) = parent_to_set {
+            let mut w = state.world.borrow_mut();
+            if let Err(err) = w.set_entity_parent(h, Some(parent)) {
+                w.destroy_entity(h);
+                return Err(host_err(err));
             }
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
+        }
+    }
 
-    let w_tm = Rc::clone(world);
-    let set_tm_fn = vm
-        .create_function("Scene3D.setToneMapping", move |ctx, args: MultiValue| {
-            let mode = match val_string(ctx, args.0.get(1)).as_deref() {
-                Some("aces") => Model3dToneMapping::Aces,
-                Some("linear") => Model3dToneMapping::Linear,
-                _ => Model3dToneMapping::AgX,
-            };
-            let mut w = w_tm.borrow_mut();
-            w.tone_mapping = mode;
-            w.dirty_render = true;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
+    let t = make_entity_handle_table(ctx, h, &state.mts.entity_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
 
-    let w_bg = Rc::clone(world);
-    let set_bg_fn = vm
-        .create_function("Scene3D.setBackground", move |ctx, args: MultiValue| {
-            let bg = match args.0.get(1) {
-                None | Some(Value::Nil) => None,
-                Some(v) => extract_color_rgba(ctx, v),
-            };
-            let mut w = w_bg.borrow_mut();
-            w.background = bg;
-            w.dirty_render = true;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
+fn scene_spawn_batch(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let source = read_geometry_source(ctx, args.0.get(1), false);
+    if matches!(source, EntityGeometrySource::Empty) {
+        return Err(host_err("scene:spawnBatch expected ModelAsset3D or Mesh3D"));
+    }
+    let max_count =
+        val_f64(args.0.get(2)).ok_or_else(|| host_err("scene:spawnBatch expected maxCount"))?;
+    if max_count <= 0.0 {
+        return Err(host_err("scene:spawnBatch maxCount must be positive"));
+    }
+    let mut mat = None;
+    let mut cast_shadow = true;
+    let mut visible = true;
+    if let Some(opt_val) = args.0.get(3) {
+        if let Some(mh) = read_material_handle(ctx, opt_val) {
+            mat = Some(mh);
+        } else if let Value::Table(opts) = opt_val {
+            if let Ok(mv) = opts.get::<_, Value>(ctx, "material") {
+                mat = read_material_handle(ctx, &mv);
+            }
+            if let Ok(Value::Boolean(b)) = opts.get::<_, Value>(ctx, "castShadow") {
+                cast_shadow = b;
+            }
+            if let Ok(Value::Boolean(b)) = opts.get::<_, Value>(ctx, "visible") {
+                visible = b;
+            }
+        }
+    }
+    let h = {
+        let mut w = state.world.borrow_mut();
+        let h = w
+            .spawn_batch(source, max_count as usize, mat)
+            .map_err(host_err)?;
+        w.batches[h.slot as usize].cast_shadow = cast_shadow;
+        w.batches[h.slot as usize].visible = visible;
+        h
+    };
+    let t = make_batch_handle_table(ctx, h, &state.mts.batch_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
 
-    let w_sh = Rc::clone(world);
-    let set_sh_fn = vm
-        .create_function("Scene3D.setShadows", move |ctx, args: MultiValue| {
-            let mode = match val_string(ctx, args.0.get(1)).as_deref() {
-                Some("contact") => Scene3dShadowMode::Contact,
-                Some("directional") => Scene3dShadowMode::Directional,
-                _ => Scene3dShadowMode::None,
+fn scene_add_light(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let mut entry = Light3dEntry {
+        generation: 1,
+        alive: true,
+        enabled: true,
+        kind: Light3dKind::Directional,
+        position: [0.0, 5.0, 5.0],
+        direction: [-0.5, -1.0, -0.4],
+        color: [1.0, 1.0, 1.0],
+        intensity: 2.0,
+        range: 20.0,
+        inner_angle_deg: 20.0,
+        outer_angle_deg: 35.0,
+        cast_shadow: false,
+    };
+    if let Some(Value::Table(desc)) = args.0.get(1) {
+        if let Ok(Some(kind)) = desc.get::<_, Option<String>>(ctx, "kind") {
+            entry.kind = match kind.as_str() {
+                "point" => Light3dKind::Point,
+                "spot" => Light3dKind::Spot,
+                "off" => Light3dKind::Off,
+                _ => Light3dKind::Directional,
             };
-            let mut w = w_sh.borrow_mut();
-            w.shadow_mode = mode;
-            w.dirty_render = true;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
+        }
+        if let Ok(v) = desc.get::<_, Value>(ctx, "position")
+            && let Some(p) = extract_vec3(ctx, &v)
+        {
+            entry.position = p;
+        }
+        if let Ok(v) = desc.get::<_, Value>(ctx, "direction")
+            && let Some(d) = extract_vec3(ctx, &v)
+        {
+            entry.direction = d;
+        }
+        if let Ok(v) = desc.get::<_, Value>(ctx, "color")
+            && let Some(rgb) = extract_color_linear_rgb(ctx, &v)
+        {
+            entry.color = rgb;
+        }
+        if let Ok(v) = desc.get::<_, f64>(ctx, "intensity")
+            && let Some(f) = finite_f32(v)
+        {
+            entry.intensity = f.max(0.0);
+        }
+        if let Ok(v) = desc.get::<_, f64>(ctx, "range")
+            && let Some(f) = finite_f32(v)
+        {
+            entry.range = f.max(0.01);
+        }
+        if let Ok(v) = desc.get::<_, f64>(ctx, "innerAngle")
+            && let Some(f) = finite_f32(v)
+        {
+            entry.inner_angle_deg = f.clamp(0.1, 89.0);
+        }
+        if let Ok(v) = desc.get::<_, f64>(ctx, "outerAngle")
+            && let Some(f) = finite_f32(v)
+        {
+            entry.outer_angle_deg = f.clamp(entry.inner_angle_deg, 89.5);
+        }
+        if let Ok(Value::Boolean(b)) = desc.get::<_, Value>(ctx, "castShadow") {
+            entry.cast_shadow = b;
+        }
+        if let Ok(Value::Boolean(b)) = desc.get::<_, Value>(ctx, "enabled") {
+            entry.enabled = b;
+        }
+    }
+    let h = state
+        .world
+        .borrow_mut()
+        .add_light(entry)
+        .map_err(host_err)?;
+    let t = make_light_handle_table(ctx, h, &state.mts.light_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
 
-    let w_emit = Rc::clone(world);
-    let emit_fn = vm
-        .create_function("Scene3D.emit", move |ctx, args: MultiValue| {
-            let Some(name) = val_string(ctx, args.0.get(1)) else {
-                return Err(host_err("scene:emit expected event name string"));
-            };
-            let payload = match args.0.get(2) {
-                None | Some(Value::Nil) => ScriptEventPayload::None,
-                Some(Value::Number(n)) => {
-                    let Some(f) = finite_f32(*n) else {
-                        return Err(host_err(
-                            "scene:emit numeric payload must be finite and representable as f32",
-                        ));
-                    };
-                    ScriptEventPayload::Number(f64::from(f))
-                }
-                Some(Value::Integer(i)) => {
-                    let Some(f) = finite_f32(*i as f64) else {
-                        return Err(host_err(
-                            "scene:emit numeric payload must be finite and representable as f32",
-                        ));
-                    };
-                    ScriptEventPayload::Number(f64::from(f))
-                }
-                Some(Value::Boolean(b)) => ScriptEventPayload::Bool(*b),
-                Some(Value::String(s)) => {
-                    ScriptEventPayload::String(s.to_str(ctx).map_err(HostError::from)?)
-                }
-                _ => {
-                    return Err(host_err(
-                        "scene:emit payload must be nil, number, boolean, or string",
-                    ));
-                }
-            };
-            w_emit
-                .borrow_mut()
-                .emit_event(name, payload)
-                .map_err(host_err)?;
-            Ok(())
-        })
-        .map_err(vm_init_err)?;
+fn scene_set_environment(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let preset = match val_string(ctx, args.0.get(1)).as_deref() {
+        Some("warm") => Model3dEnvironmentPreset::Warm,
+        Some("cool") => Model3dEnvironmentPreset::Cool,
+        Some("dark") => Model3dEnvironmentPreset::Dark,
+        Some("sunset") => Model3dEnvironmentPreset::Sunset,
+        Some("neon") => Model3dEnvironmentPreset::Neon,
+        _ => Model3dEnvironmentPreset::Studio,
+    };
+    let mut w = state.world.borrow_mut();
+    w.environment = preset;
+    w.dirty_render = true;
+    Ok(0)
+}
 
-    let w_ray = Rc::clone(world);
-    let emt_ray = mts.entity_mt.clone();
-    let raycast_fn = vm
-        .create_function("Scene3D.raycast", move |ctx, args: MultiValue| {
-            let hit = (|| {
-                let origin = args.0.get(1).and_then(|v| extract_vec3(ctx, v))?;
-                let dir = args.0.get(2).and_then(|v| extract_vec3(ctx, v))?;
-                let max_dist = parse_opt_non_neg_f32(args.0.get(3), 1_000.0)?;
-                let mask = parse_opt_mask(args.0.get(4))?;
-                w_ray
-                    .borrow_mut()
-                    .raycast_all(origin, dir, max_dist, mask)
-                    .into_iter()
-                    .next()
-            })();
-            let t = ctx.create_table().map_err(HostError::from)?;
-            if let Some(h) = hit {
-                let ent =
-                    make_entity_handle_table(ctx, h.entity, &emt_ray).map_err(HostError::from)?;
-                t.set(ctx, "hit", true).map_err(HostError::from)?;
-                t.set(ctx, "entity", ent).map_err(HostError::from)?;
-                t.set(ctx, "point", Value::Vector(h.point))
-                    .map_err(HostError::from)?;
-                t.set(ctx, "normal", Value::Vector(h.normal))
-                    .map_err(HostError::from)?;
-                t.set(ctx, "distance", f64::from(h.distance))
-                    .map_err(HostError::from)?;
-                t.set(ctx, "tag", h.tag.as_str()).map_err(HostError::from)?;
+fn scene_set_exposure(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    if let Some(v) = val_f32(args.0.get(1)) {
+        let mut w = state.world.borrow_mut();
+        w.exposure = v.clamp(0.05, 8.0);
+        w.dirty_render = true;
+    }
+    Ok(0)
+}
+
+fn scene_set_tone_mapping(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let mode = match val_string(ctx, args.0.get(1)).as_deref() {
+        Some("aces") => Model3dToneMapping::Aces,
+        Some("linear") => Model3dToneMapping::Linear,
+        _ => Model3dToneMapping::AgX,
+    };
+    let mut w = state.world.borrow_mut();
+    w.tone_mapping = mode;
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn scene_set_background(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let bg = match args.0.get(1) {
+        None | Some(Value::Nil) => None,
+        Some(v) => extract_color_rgba(ctx, v),
+    };
+    let mut w = state.world.borrow_mut();
+    w.background = bg;
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn scene_set_shadows(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let mode = match val_string(ctx, args.0.get(1)).as_deref() {
+        Some("contact") => Scene3dShadowMode::Contact,
+        Some("directional") => Scene3dShadowMode::Directional,
+        _ => Scene3dShadowMode::None,
+    };
+    let mut w = state.world.borrow_mut();
+    w.shadow_mode = mode;
+    w.dirty_render = true;
+    Ok(0)
+}
+
+fn scene_emit(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(name) = val_string(ctx, args.0.get(1)) else {
+        return Err(host_err("scene:emit expected event name string"));
+    };
+    let payload = match args.0.get(2) {
+        None | Some(Value::Nil) => ScriptEventPayload::None,
+        Some(Value::Number(n)) => {
+            let Some(f) = finite_f32(*n) else {
+                return Err(host_err(
+                    "scene:emit numeric payload must be finite and representable as f32",
+                ));
+            };
+            ScriptEventPayload::Number(f64::from(f))
+        }
+        Some(Value::Integer(i)) => {
+            let Some(f) = finite_f32(*i as f64) else {
+                return Err(host_err(
+                    "scene:emit numeric payload must be finite and representable as f32",
+                ));
+            };
+            ScriptEventPayload::Number(f64::from(f))
+        }
+        Some(Value::Boolean(b)) => ScriptEventPayload::Bool(*b),
+        Some(Value::String(s)) => {
+            ScriptEventPayload::String(s.to_str(ctx).map_err(HostError::from)?)
+        }
+        _ => {
+            return Err(host_err(
+                "scene:emit payload must be nil, number, boolean, or string",
+            ));
+        }
+    };
+    state
+        .world
+        .borrow_mut()
+        .emit_event(name, payload)
+        .map_err(host_err)?;
+    Ok(0)
+}
+
+fn scene_raycast(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let hit = (|| {
+        let origin = args.0.get(1).and_then(|v| extract_vec3(ctx, v))?;
+        let dir = args.0.get(2).and_then(|v| extract_vec3(ctx, v))?;
+        let max_dist = parse_opt_non_neg_f32(args.0.get(3), 1_000.0)?;
+        let mask = parse_opt_mask(args.0.get(4))?;
+        state
+            .world
+            .borrow_mut()
+            .raycast_all(origin, dir, max_dist, mask)
+            .into_iter()
+            .next()
+    })();
+    let t = ctx.create_table().map_err(HostError::from)?;
+    if let Some(h) = hit {
+        let ent = make_entity_handle_table(ctx, h.entity, &state.mts.entity_mt)
+            .map_err(HostError::from)?;
+        t.set(ctx, "hit", true).map_err(HostError::from)?;
+        t.set(ctx, "entity", ent).map_err(HostError::from)?;
+        t.set(ctx, "point", Value::Vector(h.point))
+            .map_err(HostError::from)?;
+        t.set(ctx, "normal", Value::Vector(h.normal))
+            .map_err(HostError::from)?;
+        t.set(ctx, "distance", f64::from(h.distance))
+            .map_err(HostError::from)?;
+        t.set(ctx, "tag", h.tag.as_str()).map_err(HostError::from)?;
+    } else {
+        t.set(ctx, "hit", false).map_err(HostError::from)?;
+        t.set(ctx, "entity", Value::Nil).map_err(HostError::from)?;
+        t.set(ctx, "point", Value::Vector([0.0; 3]))
+            .map_err(HostError::from)?;
+        t.set(ctx, "normal", Value::Vector([0.0, 1.0, 0.0]))
+            .map_err(HostError::from)?;
+        t.set(ctx, "distance", 0.0f64).map_err(HostError::from)?;
+        t.set(ctx, "tag", "").map_err(HostError::from)?;
+    }
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
+
+fn scene_raycast_all(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let out = ctx.create_table().map_err(HostError::from)?;
+    let Some(origin) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let Some(dir) = args.0.get(2).and_then(|v| extract_vec3(ctx, v)) else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let Some(max_dist) = parse_opt_non_neg_f32(args.0.get(3), 1_000.0) else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let Some(mask) = parse_opt_mask(args.0.get(4)) else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let hits = state
+        .world
+        .borrow_mut()
+        .raycast_all(origin, dir, max_dist, mask);
+    for (i, h) in hits.into_iter().enumerate() {
+        let row = ctx.create_table().map_err(HostError::from)?;
+        let ent = make_entity_handle_table(ctx, h.entity, &state.mts.entity_mt)
+            .map_err(HostError::from)?;
+        row.set(ctx, "hit", true).map_err(HostError::from)?;
+        row.set(ctx, "entity", ent).map_err(HostError::from)?;
+        row.set(ctx, "point", Value::Vector(h.point))
+            .map_err(HostError::from)?;
+        row.set(ctx, "normal", Value::Vector(h.normal))
+            .map_err(HostError::from)?;
+        row.set(ctx, "distance", f64::from(h.distance))
+            .map_err(HostError::from)?;
+        row.set(ctx, "tag", h.tag.as_str())
+            .map_err(HostError::from)?;
+        out.set(ctx, (i + 1) as i64, row).map_err(HostError::from)?;
+    }
+    ctx.push(Value::Table(out))?;
+    Ok(1)
+}
+
+fn scene_overlap_sphere(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let out = ctx.create_table().map_err(HostError::from)?;
+    let Some(center) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let Some(radius) = val_f32(args.0.get(2)).filter(|&r| r >= 0.0) else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let Some(mask) = parse_opt_mask(args.0.get(3)) else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let ents = state
+        .world
+        .borrow_mut()
+        .overlap_sphere(center, radius, mask);
+    for (i, eh) in ents.into_iter().enumerate() {
+        let t = make_entity_handle_table(ctx, eh, &state.mts.entity_mt).map_err(HostError::from)?;
+        out.set(ctx, (i + 1) as i64, t).map_err(HostError::from)?;
+    }
+    ctx.push(Value::Table(out))?;
+    Ok(1)
+}
+
+fn scene_overlap_aabb(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let out = ctx.create_table().map_err(HostError::from)?;
+    let Some(min_v) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let Some(max_v) = args.0.get(2).and_then(|v| extract_vec3(ctx, v)) else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let Some(mask) = parse_opt_mask(args.0.get(3)) else {
+        ctx.push(Value::Table(out))?;
+        return Ok(1);
+    };
+    let ents = state.world.borrow_mut().overlap_aabb(min_v, max_v, mask);
+    for (i, eh) in ents.into_iter().enumerate() {
+        let t = make_entity_handle_table(ctx, eh, &state.mts.entity_mt).map_err(HostError::from)?;
+        out.set(ctx, (i + 1) as i64, t).map_err(HostError::from)?;
+    }
+    ctx.push(Value::Table(out))?;
+    Ok(1)
+}
+
+fn scene_haptic(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let first_arg: isize = if is_scene3d_receiver(ctx, 1) { 2 } else { 1 };
+    // Parse Luau arguments before borrowing `world` so any `__index`
+    // metamethod re-entering `scene:*` cannot trip a RefCell borrow panic.
+    if let Some(req) = crate::haptic::parse_luau_haptic_args(ctx, first_arg)? {
+        state.world.borrow_mut().queue_haptic(req);
+    }
+    Ok(0)
+}
+
+fn scene_stop_haptics(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    state
+        .world
+        .borrow_mut()
+        .queue_haptic(crate::haptic::ScriptHapticRequest::Stop);
+    Ok(0)
+}
+
+fn scene_index(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    enum SceneField {
+        Width,
+        Height,
+        PixelRatio,
+        ReducedMotion,
+        Time,
+        Dt,
+        Camera,
+        Other,
+    }
+    let state = host_state(ctx)?;
+    let Some(field) = ctx.with_string_arg(2, |bytes| match bytes {
+        b"width" => SceneField::Width,
+        b"height" => SceneField::Height,
+        b"pixelRatio" => SceneField::PixelRatio,
+        b"reducedMotion" => SceneField::ReducedMotion,
+        b"time" => SceneField::Time,
+        b"dt" => SceneField::Dt,
+        b"camera" => SceneField::Camera,
+        _ => SceneField::Other,
+    }) else {
+        ctx.push(Value::Nil)?;
+        return Ok(1);
+    };
+    match field {
+        SceneField::Width => ctx.push(f64::from(state.world.borrow().width))?,
+        SceneField::Height => ctx.push(f64::from(state.world.borrow().height))?,
+        SceneField::PixelRatio => ctx.push(f64::from(state.world.borrow().pixel_ratio))?,
+        SceneField::ReducedMotion => ctx.push(state.world.borrow().reduced_motion)?,
+        SceneField::Time => ctx.push(f64::from(state.world.borrow().elapsed_time))?,
+        SceneField::Dt => ctx.push(f64::from(state.world.borrow().last_dt))?,
+        SceneField::Camera => {
+            let cam = state.camera_table.borrow().clone();
+            match cam {
+                Some(cam) => ctx.push(cam)?,
+                None => ctx.push(Value::Nil)?,
+            }
+        }
+        SceneField::Other => {
+            let methods = state.scene_methods.borrow().clone();
+            if let Some(methods) = methods {
+                let key = ctx.value(2)?;
+                let val: Value = methods.raw_get(ctx, key).map_err(HostError::from)?;
+                ctx.push(val)?;
             } else {
-                t.set(ctx, "hit", false).map_err(HostError::from)?;
-                t.set(ctx, "entity", Value::Nil).map_err(HostError::from)?;
-                t.set(ctx, "point", Value::Vector([0.0; 3]))
-                    .map_err(HostError::from)?;
-                t.set(ctx, "normal", Value::Vector([0.0, 1.0, 0.0]))
-                    .map_err(HostError::from)?;
-                t.set(ctx, "distance", 0.0f64).map_err(HostError::from)?;
-                t.set(ctx, "tag", "").map_err(HostError::from)?;
-            }
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_rayall = Rc::clone(world);
-    let emt_rayall = mts.entity_mt.clone();
-    let raycast_all_fn = vm
-        .create_function("Scene3D.raycastAll", move |ctx, args: MultiValue| {
-            let out = ctx.create_table().map_err(HostError::from)?;
-            let Some(origin) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
-                return Ok(Value::Table(out));
-            };
-            let Some(dir) = args.0.get(2).and_then(|v| extract_vec3(ctx, v)) else {
-                return Ok(Value::Table(out));
-            };
-            let Some(max_dist) = parse_opt_non_neg_f32(args.0.get(3), 1_000.0) else {
-                return Ok(Value::Table(out));
-            };
-            let Some(mask) = parse_opt_mask(args.0.get(4)) else {
-                return Ok(Value::Table(out));
-            };
-            let hits = w_rayall
-                .borrow_mut()
-                .raycast_all(origin, dir, max_dist, mask);
-            for (i, h) in hits.into_iter().enumerate() {
-                let row = ctx.create_table().map_err(HostError::from)?;
-                let ent = make_entity_handle_table(ctx, h.entity, &emt_rayall)
-                    .map_err(HostError::from)?;
-                row.set(ctx, "hit", true).map_err(HostError::from)?;
-                row.set(ctx, "entity", ent).map_err(HostError::from)?;
-                row.set(ctx, "point", Value::Vector(h.point))
-                    .map_err(HostError::from)?;
-                row.set(ctx, "normal", Value::Vector(h.normal))
-                    .map_err(HostError::from)?;
-                row.set(ctx, "distance", f64::from(h.distance))
-                    .map_err(HostError::from)?;
-                row.set(ctx, "tag", h.tag.as_str())
-                    .map_err(HostError::from)?;
-                out.set(ctx, (i + 1) as i64, row).map_err(HostError::from)?;
-            }
-            Ok(Value::Table(out))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_osp = Rc::clone(world);
-    let emt_osp = mts.entity_mt.clone();
-    let overlap_sphere_fn = vm
-        .create_function("Scene3D.overlapSphere", move |ctx, args: MultiValue| {
-            let out = ctx.create_table().map_err(HostError::from)?;
-            let Some(center) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
-                return Ok(Value::Table(out));
-            };
-            let Some(radius) = val_f32(args.0.get(2)).filter(|&r| r >= 0.0) else {
-                return Ok(Value::Table(out));
-            };
-            let Some(mask) = parse_opt_mask(args.0.get(3)) else {
-                return Ok(Value::Table(out));
-            };
-            let ents = w_osp.borrow_mut().overlap_sphere(center, radius, mask);
-            for (i, eh) in ents.into_iter().enumerate() {
-                let t = make_entity_handle_table(ctx, eh, &emt_osp).map_err(HostError::from)?;
-                out.set(ctx, (i + 1) as i64, t).map_err(HostError::from)?;
-            }
-            Ok(Value::Table(out))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_oaabb = Rc::clone(world);
-    let emt_oaabb = mts.entity_mt.clone();
-    let overlap_aabb_fn = vm
-        .create_function("Scene3D.overlapAabb", move |ctx, args: MultiValue| {
-            let out = ctx.create_table().map_err(HostError::from)?;
-            let Some(min_v) = args.0.get(1).and_then(|v| extract_vec3(ctx, v)) else {
-                return Ok(Value::Table(out));
-            };
-            let Some(max_v) = args.0.get(2).and_then(|v| extract_vec3(ctx, v)) else {
-                return Ok(Value::Table(out));
-            };
-            let Some(mask) = parse_opt_mask(args.0.get(3)) else {
-                return Ok(Value::Table(out));
-            };
-            let ents = w_oaabb.borrow_mut().overlap_aabb(min_v, max_v, mask);
-            for (i, eh) in ents.into_iter().enumerate() {
-                let t = make_entity_handle_table(ctx, eh, &emt_oaabb).map_err(HostError::from)?;
-                out.set(ctx, (i + 1) as i64, t).map_err(HostError::from)?;
-            }
-            Ok(Value::Table(out))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_haptic = Rc::clone(world);
-    let haptic_fn = vm
-        .create_host_function("Scene3D.haptic", move |ctx| {
-            let first_arg: isize = if is_scene3d_receiver(ctx, 1) { 2 } else { 1 };
-            // Parse Luau arguments before borrowing `w_haptic` so any `__index`
-            // metamethod re-entering `scene:*` cannot trip a RefCell borrow panic.
-            if let Some(req) = crate::haptic::parse_luau_haptic_args(ctx, first_arg)? {
-                w_haptic.borrow_mut().queue_haptic(req);
-            }
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    let w_stop_haptics = Rc::clone(world);
-    let stop_haptics_fn = vm
-        .create_host_function("Scene3D.stopHaptics", move |_ctx| {
-            w_stop_haptics
-                .borrow_mut()
-                .queue_haptic(crate::haptic::ScriptHapticRequest::Stop);
-            Ok(0)
-        })
-        .map_err(vm_init_err)?;
-
-    methods.set(vm, "model", model_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "material", material_fn)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "image", image_fn).map_err(vm_init_err)?;
-    methods.set(vm, "audio", audio_fn).map_err(vm_init_err)?;
-    methods.set(vm, "spawn", spawn_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "spawnBatch", spawn_batch_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "addLight", add_light_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setEnvironment", set_env_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setExposure", set_exp_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setToneMapping", set_tm_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setBackground", set_bg_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "setShadows", set_sh_fn)
-        .map_err(vm_init_err)?;
-    methods.set(vm, "emit", emit_fn).map_err(vm_init_err)?;
-    methods.set(vm, "haptic", haptic_fn).map_err(vm_init_err)?;
-    methods
-        .set(vm, "stopHaptics", stop_haptics_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "raycast", raycast_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "raycastAll", raycast_all_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "overlapSphere", overlap_sphere_fn)
-        .map_err(vm_init_err)?;
-    methods
-        .set(vm, "overlapAabb", overlap_aabb_fn)
-        .map_err(vm_init_err)?;
-
-    // Dynamic property lookup (`width`, `height`, `pixelRatio`, `reducedMotion`, `time`, `dt`, `camera`)
-    let w_idx = Rc::clone(world);
-    let cam_idx = camera_table.clone();
-    let methods_idx = methods.clone();
-    let index_fn = vm
-        .create_host_function("Scene3D.__index", move |ctx| {
-            enum SceneField {
-                Width,
-                Height,
-                PixelRatio,
-                ReducedMotion,
-                Time,
-                Dt,
-                Camera,
-                Other,
-            }
-            let Some(field) = ctx.with_string_arg(2, |bytes| match bytes {
-                b"width" => SceneField::Width,
-                b"height" => SceneField::Height,
-                b"pixelRatio" => SceneField::PixelRatio,
-                b"reducedMotion" => SceneField::ReducedMotion,
-                b"time" => SceneField::Time,
-                b"dt" => SceneField::Dt,
-                b"camera" => SceneField::Camera,
-                _ => SceneField::Other,
-            }) else {
                 ctx.push(Value::Nil)?;
-                return Ok(1);
-            };
-            match field {
-                SceneField::Width => ctx.push(f64::from(w_idx.borrow().width))?,
-                SceneField::Height => ctx.push(f64::from(w_idx.borrow().height))?,
-                SceneField::PixelRatio => ctx.push(f64::from(w_idx.borrow().pixel_ratio))?,
-                SceneField::ReducedMotion => ctx.push(w_idx.borrow().reduced_motion)?,
-                SceneField::Time => ctx.push(f64::from(w_idx.borrow().elapsed_time))?,
-                SceneField::Dt => ctx.push(f64::from(w_idx.borrow().last_dt))?,
-                SceneField::Camera => ctx.push(cam_idx.clone())?,
-                SceneField::Other => {
-                    let key = ctx.value(2)?;
-                    let val: Value = methods_idx.raw_get(ctx, key).map_err(HostError::from)?;
-                    ctx.push(val)?;
-                }
             }
-            Ok(1)
-        })
+        }
+    }
+    Ok(1)
+}
+
+const SCENE_METHODS: &[(&str, &str, NativeHostFn)] = &[
+    ("model", "Scene3D.model", scene_model),
+    ("material", "Scene3D.material", scene_material),
+    ("image", "Scene3D.image", scene_image),
+    ("audio", "Scene3D.audio", scene_audio),
+    ("spawn", "Scene3D.spawn", scene_spawn),
+    ("spawnBatch", "Scene3D.spawnBatch", scene_spawn_batch),
+    ("addLight", "Scene3D.addLight", scene_add_light),
+    (
+        "setEnvironment",
+        "Scene3D.setEnvironment",
+        scene_set_environment,
+    ),
+    ("setExposure", "Scene3D.setExposure", scene_set_exposure),
+    (
+        "setToneMapping",
+        "Scene3D.setToneMapping",
+        scene_set_tone_mapping,
+    ),
+    (
+        "setBackground",
+        "Scene3D.setBackground",
+        scene_set_background,
+    ),
+    ("setShadows", "Scene3D.setShadows", scene_set_shadows),
+    ("emit", "Scene3D.emit", scene_emit),
+    ("haptic", "Scene3D.haptic", scene_haptic),
+    ("stopHaptics", "Scene3D.stopHaptics", scene_stop_haptics),
+    ("raycast", "Scene3D.raycast", scene_raycast),
+    ("raycastAll", "Scene3D.raycastAll", scene_raycast_all),
+    (
+        "overlapSphere",
+        "Scene3D.overlapSphere",
+        scene_overlap_sphere,
+    ),
+    ("overlapAabb", "Scene3D.overlapAabb", scene_overlap_aabb),
+];
+
+fn build_scene_table(vm: &mut Vm, camera_table: &Table) -> Result<Table, ScriptError> {
+    let scene = vm.create_table().map_err(vm_init_err)?;
+    let methods = vm.create_table().map_err(vm_init_err)?;
+    vm.register_named_fns(&methods, SCENE_METHODS)
         .map_err(vm_init_err)?;
+
+    if let Some(state) = vm.app_data::<Scene3dHostState>() {
+        *state.camera_table.borrow_mut() = Some(camera_table.clone());
+        *state.scene_methods.borrow_mut() = Some(methods);
+    }
 
     let mt = vm.create_table().map_err(vm_init_err)?;
     let receiver_marker = vm
         .create_userdata(Scene3dReceiverMarker)
         .map_err(vm_init_err)?;
     mt.set(vm, "__nux_scene3d", receiver_marker)
+        .map_err(vm_init_err)?;
+    let index_fn = vm
+        .create_fn("Scene3D.__index", scene_index)
         .map_err(vm_init_err)?;
     mt.set(vm, "__index", index_fn).map_err(vm_init_err)?;
     scene.set_metatable(vm, Some(&mt)).map_err(vm_init_err)?;
@@ -5320,488 +5086,509 @@ fn build_scene_table(
 // Global Constructors (`late`, `Vector`, `Color`, `Quat`, `Mat4`, `Mesh3D`)
 // =========================================================================
 
-fn install_globals(
+fn global_late(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    ctx.push(Value::Nil)?;
+    Ok(1)
+}
+
+fn global_vector_xy(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let x: f64 = ctx.get(1)?;
+    let y: f64 = ctx.get(2)?;
+    let t = ctx.create_table().map_err(HostError::from)?;
+    t.set(ctx, "x", x).map_err(HostError::from)?;
+    t.set(ctx, "y", y).map_err(HostError::from)?;
+    ctx.push(t)?;
+    Ok(1)
+}
+
+fn global_color_rgb(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let r = match ctx.arg_f64(1) {
+        Some(v) => v,
+        None => ctx.get::<f64>(1)?,
+    };
+    let g = match ctx.arg_f64(2) {
+        Some(v) => v,
+        None => ctx.get::<f64>(2)?,
+    };
+    let b = match ctx.arg_f64(3) {
+        Some(v) => v,
+        None => ctx.get::<f64>(3)?,
+    };
+    let c: ColorInt = 0xff00_0000u32
+        | (((r.clamp(0.0, 255.0) as u32) & 0xff) << 16)
+        | (((g.clamp(0.0, 255.0) as u32) & 0xff) << 8)
+        | ((b.clamp(0.0, 255.0) as u32) & 0xff);
+    ctx.push(f64::from(c))?;
+    Ok(1)
+}
+
+fn global_color_rgba(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let r = match ctx.arg_f64(1) {
+        Some(v) => v,
+        None => ctx.get::<f64>(1)?,
+    };
+    let g = match ctx.arg_f64(2) {
+        Some(v) => v,
+        None => ctx.get::<f64>(2)?,
+    };
+    let b = match ctx.arg_f64(3) {
+        Some(v) => v,
+        None => ctx.get::<f64>(3)?,
+    };
+    let a = match ctx.arg_f64(4) {
+        Some(v) => v,
+        None => ctx.get::<f64>(4)?,
+    };
+    let c: ColorInt = (((a.clamp(0.0, 255.0) as u32) & 0xff) << 24)
+        | (((r.clamp(0.0, 255.0) as u32) & 0xff) << 16)
+        | (((g.clamp(0.0, 255.0) as u32) & 0xff) << 8)
+        | ((b.clamp(0.0, 255.0) as u32) & 0xff);
+    ctx.push(f64::from(c))?;
+    Ok(1)
+}
+
+fn global_color_hex(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let parse_hex = |s: &str| -> ColorInt {
+        let hex = s.trim().trim_start_matches('#');
+        match hex.len() {
+            6 => u32::from_str_radix(hex, 16)
+                .map(|rgb| 0xff00_0000 | rgb)
+                .unwrap_or(0xffff_ffff),
+            8 => u32::from_str_radix(hex, 16)
+                .map(|rgba| {
+                    let r = (rgba >> 24) & 0xff;
+                    let g = (rgba >> 16) & 0xff;
+                    let b = (rgba >> 8) & 0xff;
+                    let a = rgba & 0xff;
+                    (a << 24) | (r << 16) | (g << 8) | b
+                })
+                .unwrap_or(0xffff_ffff),
+            _ => 0xffff_ffff,
+        }
+    };
+    let c = ctx
+        .with_string_arg(1, |bytes| {
+            std::str::from_utf8(bytes)
+                .ok()
+                .map(parse_hex)
+                .unwrap_or(0xffff_ffff)
+        })
+        .unwrap_or(0xffff_ffff);
+    ctx.push(f64::from(c))?;
+    Ok(1)
+}
+
+fn global_quat_identity(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    push_quat(ctx, quat::IDENTITY, &state.mts.keys, &state.mts.quat_mt)?;
+    Ok(1)
+}
+
+fn global_quat_from_euler(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let [rx, ry, rz] = if ctx.top() >= 3 {
+        [
+            arg_f32(ctx, 1).unwrap_or(0.0),
+            arg_f32(ctx, 2).unwrap_or(0.0),
+            arg_f32(ctx, 3).unwrap_or(0.0),
+        ]
+    } else {
+        extract_vec3_arg(ctx, 1, keys).unwrap_or([0.0; 3])
+    };
+    push_quat(
+        ctx,
+        quat::from_euler_yxz(rx, ry, rz),
+        keys,
+        &state.mts.quat_mt,
+    )?;
+    Ok(1)
+}
+
+fn global_quat_from_axis_angle(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let axis = extract_vec3_arg(ctx, 1, keys).unwrap_or([0.0, 1.0, 0.0]);
+    let angle = arg_f32(ctx, 2).unwrap_or(0.0);
+    push_quat(
+        ctx,
+        quat::from_axis_angle(axis, angle),
+        keys,
+        &state.mts.quat_mt,
+    )?;
+    Ok(1)
+}
+
+fn global_quat_look_rotation(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let fwd = extract_vec3_arg(ctx, 1, keys).unwrap_or([0.0, 0.0, -1.0]);
+    let up = extract_vec3_arg(ctx, 2, keys).unwrap_or([0.0, 1.0, 0.0]);
+    push_quat(ctx, quat::look_rotation(fwd, up), keys, &state.mts.quat_mt)?;
+    Ok(1)
+}
+
+fn global_quat_slerp(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let a = extract_quat_arg(ctx, 1, keys).unwrap_or(quat::IDENTITY);
+    let b = extract_quat_arg(ctx, 2, keys).unwrap_or(quat::IDENTITY);
+    let t_val = arg_f32(ctx, 3).unwrap_or(0.0);
+    push_quat(ctx, quat::slerp(a, b, t_val), keys, &state.mts.quat_mt)?;
+    Ok(1)
+}
+
+fn global_mat4_identity(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    push_mat4(ctx, model_math::IDENTITY, &state.mts.mat4_mt)?;
+    Ok(1)
+}
+
+fn global_mat4_trs(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let pos = extract_vec3_arg(ctx, 1, keys).unwrap_or([0.0; 3]);
+    let rot = extract_quat_arg(ctx, 2, keys).unwrap_or(quat::IDENTITY);
+    let scale = extract_scale_arg(ctx, 3, keys).unwrap_or([1.0; 3]);
+    push_mat4(ctx, model_math::trs(pos, rot, scale), &state.mts.mat4_mt)?;
+    Ok(1)
+}
+
+fn global_mat4_from_translation(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let p = extract_vec3_arg(ctx, 1, &state.mts.keys).unwrap_or([0.0; 3]);
+    push_mat4(
+        ctx,
+        model_math::trs(p, quat::IDENTITY, [1.0; 3]),
+        &state.mts.mat4_mt,
+    )?;
+    Ok(1)
+}
+
+fn global_mat4_from_scale(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let s = extract_scale_arg(ctx, 1, &state.mts.keys).unwrap_or([1.0; 3]);
+    push_mat4(
+        ctx,
+        model_math::trs([0.0; 3], quat::IDENTITY, s),
+        &state.mts.mat4_mt,
+    )?;
+    Ok(1)
+}
+
+fn global_mat4_from_rotation_x(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let a = arg_f32(ctx, 1).unwrap_or(0.0);
+    let q = quat::from_axis_angle([1.0, 0.0, 0.0], a);
+    push_mat4(ctx, quat::to_matrix(q), &state.mts.mat4_mt)?;
+    Ok(1)
+}
+
+fn global_mat4_from_rotation_y(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let a = arg_f32(ctx, 1).unwrap_or(0.0);
+    let q = quat::from_axis_angle([0.0, 1.0, 0.0], a);
+    push_mat4(ctx, quat::to_matrix(q), &state.mts.mat4_mt)?;
+    Ok(1)
+}
+
+fn global_mat4_from_rotation_z(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let a = arg_f32(ctx, 1).unwrap_or(0.0);
+    let q = quat::from_axis_angle([0.0, 0.0, 1.0], a);
+    push_mat4(ctx, quat::to_matrix(q), &state.mts.mat4_mt)?;
+    Ok(1)
+}
+
+fn global_mat4_look_at(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let eye = extract_vec3_arg(ctx, 1, keys).unwrap_or([0.0, 0.0, 4.0]);
+    let target = extract_vec3_arg(ctx, 2, keys).unwrap_or([0.0; 3]);
+    let up = extract_vec3_arg(ctx, 3, keys).unwrap_or([0.0, 1.0, 0.0]);
+    push_mat4(
+        ctx,
+        spatial::look_at_matrix(eye, target, up),
+        &state.mts.mat4_mt,
+    )?;
+    Ok(1)
+}
+
+fn global_mat4_perspective(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let fov = arg_f32(ctx, 1).unwrap_or(40.0).clamp(1.0, 175.0);
+    let aspect = arg_f32(ctx, 2).unwrap_or(1.0).max(1e-4);
+    let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
+    let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
+    push_mat4(
+        ctx,
+        spatial::perspective_matrix(fov.to_radians(), aspect, near, far),
+        &state.mts.mat4_mt,
+    )?;
+    Ok(1)
+}
+
+fn global_mat4_ortho(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let hw = arg_f32(ctx, 1).unwrap_or(5.0).max(1e-3);
+    let hh = arg_f32(ctx, 2).unwrap_or(5.0).max(1e-3);
+    let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
+    let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
+    push_mat4(
+        ctx,
+        spatial::ortho_matrix(hw, hh, near, far),
+        &state.mts.mat4_mt,
+    )?;
+    Ok(1)
+}
+
+fn global_mesh_box(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let w = val_f32(args.0.first()).unwrap_or(1.0);
+    let h = val_f32(args.0.get(1)).unwrap_or(w);
+    let d = val_f32(args.0.get(2)).unwrap_or(w);
+    let (mesh, bounds) = primitive::build_box(w, h, d);
+    let handle = state
+        .world
+        .borrow_mut()
+        .alloc_procedural_mesh(mesh, bounds, false)
+        .map_err(host_err)?;
+    let t = make_mesh_handle_table(ctx, handle, &state.mts.mesh_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
+
+fn global_mesh_sphere(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let radius = val_f32(args.0.first()).unwrap_or(0.5);
+    let segs = val_f64(args.0.get(1)).unwrap_or(24.0).clamp(3.0, 128.0) as u32;
+    let rings = val_f64(args.0.get(2)).unwrap_or(16.0).clamp(2.0, 64.0) as u32;
+    let (mesh, bounds) = primitive::build_sphere(radius, segs, rings);
+    let handle = state
+        .world
+        .borrow_mut()
+        .alloc_procedural_mesh(mesh, bounds, false)
+        .map_err(host_err)?;
+    let t = make_mesh_handle_table(ctx, handle, &state.mts.mesh_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
+
+fn global_mesh_plane(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let w = val_f32(args.0.first()).unwrap_or(1.0);
+    let d = val_f32(args.0.get(1)).unwrap_or(w);
+    let sx = val_f64(args.0.get(2)).unwrap_or(1.0).clamp(1.0, 255.0) as u32;
+    let sz = val_f64(args.0.get(3)).unwrap_or(1.0).clamp(1.0, 255.0) as u32;
+    let (mesh, bounds) = primitive::build_plane(w, d, sx, sz);
+    let handle = state
+        .world
+        .borrow_mut()
+        .alloc_procedural_mesh(mesh, bounds, false)
+        .map_err(host_err)?;
+    let t = make_mesh_handle_table(ctx, handle, &state.mts.mesh_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
+
+fn global_mesh_cylinder(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let rt = val_f32(args.0.first()).unwrap_or(0.5);
+    let rb = val_f32(args.0.get(1)).unwrap_or(rt);
+    let h = val_f32(args.0.get(2)).unwrap_or(1.0);
+    let segs = val_f64(args.0.get(3)).unwrap_or(24.0).clamp(3.0, 128.0) as u32;
+    let (mesh, bounds) = primitive::build_cylinder(rt, rb, h, segs);
+    let handle = state
+        .world
+        .borrow_mut()
+        .alloc_procedural_mesh(mesh, bounds, false)
+        .map_err(host_err)?;
+    let t = make_mesh_handle_table(ctx, handle, &state.mts.mesh_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
+
+fn global_mesh_capsule(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let r = val_f32(args.0.first()).unwrap_or(0.25);
+    let h = val_f32(args.0.get(1)).unwrap_or(1.0);
+    let segs = val_f64(args.0.get(2)).unwrap_or(24.0).clamp(3.0, 128.0) as u32;
+    let (mesh, bounds) = primitive::build_capsule(r, h, segs);
+    let handle = state
+        .world
+        .borrow_mut()
+        .alloc_procedural_mesh(mesh, bounds, false)
+        .map_err(host_err)?;
+    let t = make_mesh_handle_table(ctx, handle, &state.mts.mesh_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
+
+fn global_mesh_from_data(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let args: MultiValue = ctx.args()?;
+    let Some(Value::Table(desc)) = args.0.first() else {
+        return Err(host_err("Mesh3D.fromData expected descriptor table"));
+    };
+    let pos_val: Value = desc.get(ctx, "positions").map_err(HostError::from)?;
+    let positions = extract_vec3_list(ctx, &pos_val, MAX_PROCEDURAL_VERTICES)?;
+    let idx_fmt = match desc.get::<_, Value>(ctx, "indexFormat") {
+        Ok(v) if !v.is_nil() => {
+            let fmt = val_string(ctx, Some(&v))
+                .ok_or_else(|| host_err("Mesh3D.fromData indexFormat must be 'u16' or 'u32'"))?;
+            match fmt.to_ascii_lowercase().as_str() {
+                "u16" | "uint16" => IndexBufferFormat::U16,
+                "u32" | "uint32" => IndexBufferFormat::U32,
+                _ => {
+                    return Err(host_err(
+                        "Mesh3D.fromData indexFormat must be 'u16' or 'u32'",
+                    ));
+                }
+            }
+        }
+        _ => IndexBufferFormat::Auto,
+    };
+    let idx_val: Value = desc.get(ctx, "indices").map_err(HostError::from)?;
+    let indices = extract_index_list(
+        ctx,
+        &idx_val,
+        idx_fmt,
+        positions.len(),
+        MAX_PROCEDURAL_INDICES,
+    )?;
+    let normals = match desc.get::<_, Value>(ctx, "normals") {
+        Ok(v) if !v.is_nil() => Some(extract_vec3_list(ctx, &v, MAX_PROCEDURAL_VERTICES)?),
+        _ => None,
+    };
+    let uvs = match desc.get::<_, Value>(ctx, "uvs") {
+        Ok(v) if !v.is_nil() => Some(extract_vec2_list(ctx, &v, MAX_PROCEDURAL_VERTICES)?),
+        _ => None,
+    };
+    let colors = match desc.get::<_, Value>(ctx, "colors") {
+        Ok(v) if !v.is_nil() => Some(extract_color_list(ctx, &v, MAX_PROCEDURAL_VERTICES)?),
+        _ => None,
+    };
+    let dynamic = matches!(
+        desc.get::<_, Value>(ctx, "dynamic"),
+        Ok(Value::Boolean(true))
+    );
+    let (mesh, bounds) = primitive::build_from_data(
+        &positions,
+        normals.as_deref(),
+        uvs.as_deref(),
+        colors.as_deref(),
+        &indices,
+    )
+    .map_err(host_err)?;
+    let handle = state
+        .world
+        .borrow_mut()
+        .alloc_procedural_mesh(mesh, bounds, dynamic)
+        .map_err(host_err)?;
+    let t = make_mesh_handle_table(ctx, handle, &state.mts.mesh_mt).map_err(HostError::from)?;
+    ctx.push(Value::Table(t))?;
+    Ok(1)
+}
+
+#[inline(never)]
+fn install_global_table(
     vm: &mut Vm,
-    world: &Rc<RefCell<Scene3dWorld>>,
-    mts: &Scene3dMetatables,
+    globals: &Table,
+    global_name: &str,
+    entries: &[(&str, &str, NativeHostFn)],
 ) -> Result<(), ScriptError> {
+    let tbl = vm.create_table().map_err(vm_init_err)?;
+    vm.register_named_fns(&tbl, entries).map_err(vm_init_err)?;
+    globals.set(vm, global_name, tbl).map_err(vm_init_err)?;
+    Ok(())
+}
+
+const GLOBAL_TABLES: &[(&str, &[(&str, &str, NativeHostFn)])] = &[
+    ("Vector", &[("xy", "Vector.xy", global_vector_xy)]),
+    (
+        "Color",
+        &[
+            ("rgb", "Color.rgb", global_color_rgb),
+            ("rgba", "Color.rgba", global_color_rgba),
+            ("hex", "Color.hex", global_color_hex),
+        ],
+    ),
+    (
+        "Quat",
+        &[
+            ("identity", "Quat.identity", global_quat_identity),
+            ("fromEuler", "Quat.fromEuler", global_quat_from_euler),
+            (
+                "fromAxisAngle",
+                "Quat.fromAxisAngle",
+                global_quat_from_axis_angle,
+            ),
+            (
+                "lookRotation",
+                "Quat.lookRotation",
+                global_quat_look_rotation,
+            ),
+            ("slerp", "Quat.slerp", global_quat_slerp),
+        ],
+    ),
+    (
+        "Mat4",
+        &[
+            ("identity", "Mat4.identity", global_mat4_identity),
+            ("trs", "Mat4.trs", global_mat4_trs),
+            (
+                "fromTranslation",
+                "Mat4.fromTranslation",
+                global_mat4_from_translation,
+            ),
+            ("fromScale", "Mat4.fromScale", global_mat4_from_scale),
+            (
+                "fromRotationX",
+                "Mat4.fromRotationX",
+                global_mat4_from_rotation_x,
+            ),
+            (
+                "fromRotationY",
+                "Mat4.fromRotationY",
+                global_mat4_from_rotation_y,
+            ),
+            (
+                "fromRotationZ",
+                "Mat4.fromRotationZ",
+                global_mat4_from_rotation_z,
+            ),
+            ("lookAt", "Mat4.lookAt", global_mat4_look_at),
+            ("perspective", "Mat4.perspective", global_mat4_perspective),
+            ("ortho", "Mat4.ortho", global_mat4_ortho),
+        ],
+    ),
+    (
+        "Mesh3D",
+        &[
+            ("box", "Mesh3D.box", global_mesh_box),
+            ("sphere", "Mesh3D.sphere", global_mesh_sphere),
+            ("plane", "Mesh3D.plane", global_mesh_plane),
+            ("cylinder", "Mesh3D.cylinder", global_mesh_cylinder),
+            ("capsule", "Mesh3D.capsule", global_mesh_capsule),
+            ("fromData", "Mesh3D.fromData", global_mesh_from_data),
+        ],
+    ),
+];
+
+fn install_globals(vm: &mut Vm) -> Result<(), ScriptError> {
     let globals = vm.globals().map_err(vm_init_err)?;
 
-    let late_fn = vm
-        .create_function("late", |_ctx, ()| Ok(Value::Nil))
-        .map_err(vm_init_err)?;
+    let late_fn = vm.create_fn("late", global_late).map_err(vm_init_err)?;
     globals.set(vm, "late", late_fn).map_err(vm_init_err)?;
 
-    // Vector.xy compatibility helper
-    let vector_tbl = vm.create_table().map_err(vm_init_err)?;
-    let vec_xy = vm
-        .create_function("Vector.xy", |ctx, (x, y): (f64, f64)| {
-            let t = ctx.create_table().map_err(HostError::from)?;
-            t.set(ctx, "x", x).map_err(HostError::from)?;
-            t.set(ctx, "y", y).map_err(HostError::from)?;
-            Ok(t)
-        })
-        .map_err(vm_init_err)?;
-    vector_tbl.set(vm, "xy", vec_xy).map_err(vm_init_err)?;
-    globals.set(vm, "Vector", vector_tbl).map_err(vm_init_err)?;
-
-    // Color.rgb / Color.rgba / Color.hex
-    let color_tbl = vm.create_table().map_err(vm_init_err)?;
-    let color_rgb = vm
-        .create_host_function("Color.rgb", |ctx| {
-            let r = match ctx.arg_f64(1) {
-                Some(v) => v,
-                None => ctx.get::<f64>(1)?,
-            };
-            let g = match ctx.arg_f64(2) {
-                Some(v) => v,
-                None => ctx.get::<f64>(2)?,
-            };
-            let b = match ctx.arg_f64(3) {
-                Some(v) => v,
-                None => ctx.get::<f64>(3)?,
-            };
-            let c: ColorInt = 0xff00_0000u32
-                | (((r.clamp(0.0, 255.0) as u32) & 0xff) << 16)
-                | (((g.clamp(0.0, 255.0) as u32) & 0xff) << 8)
-                | ((b.clamp(0.0, 255.0) as u32) & 0xff);
-            ctx.push(f64::from(c))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let color_rgba = vm
-        .create_host_function("Color.rgba", |ctx| {
-            let r = match ctx.arg_f64(1) {
-                Some(v) => v,
-                None => ctx.get::<f64>(1)?,
-            };
-            let g = match ctx.arg_f64(2) {
-                Some(v) => v,
-                None => ctx.get::<f64>(2)?,
-            };
-            let b = match ctx.arg_f64(3) {
-                Some(v) => v,
-                None => ctx.get::<f64>(3)?,
-            };
-            let a = match ctx.arg_f64(4) {
-                Some(v) => v,
-                None => ctx.get::<f64>(4)?,
-            };
-            let c: ColorInt = (((a.clamp(0.0, 255.0) as u32) & 0xff) << 24)
-                | (((r.clamp(0.0, 255.0) as u32) & 0xff) << 16)
-                | (((g.clamp(0.0, 255.0) as u32) & 0xff) << 8)
-                | ((b.clamp(0.0, 255.0) as u32) & 0xff);
-            ctx.push(f64::from(c))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let color_hex = vm
-        .create_host_function("Color.hex", |ctx| {
-            let parse_hex = |s: &str| -> ColorInt {
-                let hex = s.trim().trim_start_matches('#');
-                match hex.len() {
-                    6 => u32::from_str_radix(hex, 16)
-                        .map(|rgb| 0xff00_0000 | rgb)
-                        .unwrap_or(0xffff_ffff),
-                    8 => u32::from_str_radix(hex, 16)
-                        .map(|rgba| {
-                            let r = (rgba >> 24) & 0xff;
-                            let g = (rgba >> 16) & 0xff;
-                            let b = (rgba >> 8) & 0xff;
-                            let a = rgba & 0xff;
-                            (a << 24) | (r << 16) | (g << 8) | b
-                        })
-                        .unwrap_or(0xffff_ffff),
-                    _ => 0xffff_ffff,
-                }
-            };
-            let c = ctx
-                .with_string_arg(1, |bytes| {
-                    std::str::from_utf8(bytes)
-                        .ok()
-                        .map(parse_hex)
-                        .unwrap_or(0xffff_ffff)
-                })
-                .unwrap_or(0xffff_ffff);
-            ctx.push(f64::from(c))?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    color_tbl.set(vm, "rgb", color_rgb).map_err(vm_init_err)?;
-    color_tbl.set(vm, "rgba", color_rgba).map_err(vm_init_err)?;
-    color_tbl.set(vm, "hex", color_hex).map_err(vm_init_err)?;
-    globals.set(vm, "Color", color_tbl).map_err(vm_init_err)?;
-
-    // Quat global constructors
-    let quat_tbl = vm.create_table().map_err(vm_init_err)?;
-    let qmt_id = mts.quat_mt.clone();
-    let k_qid = Rc::clone(&mts.keys);
-    let q_id = vm
-        .create_host_function("Quat.identity", move |ctx| {
-            push_quat(ctx, quat::IDENTITY, &k_qid, &qmt_id)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let qmt_eul = mts.quat_mt.clone();
-    let k_qeul = Rc::clone(&mts.keys);
-    let q_eul = vm
-        .create_host_function("Quat.fromEuler", move |ctx| {
-            let [rx, ry, rz] = if ctx.top() >= 3 {
-                [
-                    arg_f32(ctx, 1).unwrap_or(0.0),
-                    arg_f32(ctx, 2).unwrap_or(0.0),
-                    arg_f32(ctx, 3).unwrap_or(0.0),
-                ]
-            } else {
-                extract_vec3_arg(ctx, 1, &k_qeul).unwrap_or([0.0; 3])
-            };
-            push_quat(ctx, quat::from_euler_yxz(rx, ry, rz), &k_qeul, &qmt_eul)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let qmt_aa = mts.quat_mt.clone();
-    let k_qaa = Rc::clone(&mts.keys);
-    let q_aa = vm
-        .create_host_function("Quat.fromAxisAngle", move |ctx| {
-            let axis = extract_vec3_arg(ctx, 1, &k_qaa).unwrap_or([0.0, 1.0, 0.0]);
-            let angle = arg_f32(ctx, 2).unwrap_or(0.0);
-            push_quat(ctx, quat::from_axis_angle(axis, angle), &k_qaa, &qmt_aa)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let qmt_look = mts.quat_mt.clone();
-    let k_qlook = Rc::clone(&mts.keys);
-    let q_look = vm
-        .create_host_function("Quat.lookRotation", move |ctx| {
-            let fwd = extract_vec3_arg(ctx, 1, &k_qlook).unwrap_or([0.0, 0.0, -1.0]);
-            let up = extract_vec3_arg(ctx, 2, &k_qlook).unwrap_or([0.0, 1.0, 0.0]);
-            push_quat(ctx, quat::look_rotation(fwd, up), &k_qlook, &qmt_look)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let qmt_slerp = mts.quat_mt.clone();
-    let k_qslerp = Rc::clone(&mts.keys);
-    let q_slerp = vm
-        .create_host_function("Quat.slerp", move |ctx| {
-            let a = extract_quat_arg(ctx, 1, &k_qslerp).unwrap_or(quat::IDENTITY);
-            let b = extract_quat_arg(ctx, 2, &k_qslerp).unwrap_or(quat::IDENTITY);
-            let t_val = arg_f32(ctx, 3).unwrap_or(0.0);
-            push_quat(ctx, quat::slerp(a, b, t_val), &k_qslerp, &qmt_slerp)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    quat_tbl.set(vm, "identity", q_id).map_err(vm_init_err)?;
-    quat_tbl.set(vm, "fromEuler", q_eul).map_err(vm_init_err)?;
-    quat_tbl
-        .set(vm, "fromAxisAngle", q_aa)
-        .map_err(vm_init_err)?;
-    quat_tbl
-        .set(vm, "lookRotation", q_look)
-        .map_err(vm_init_err)?;
-    quat_tbl.set(vm, "slerp", q_slerp).map_err(vm_init_err)?;
-    globals.set(vm, "Quat", quat_tbl).map_err(vm_init_err)?;
-
-    // Mat4 global constructors
-    let mat4_tbl = vm.create_table().map_err(vm_init_err)?;
-    let mmt_id = mts.mat4_mt.clone();
-    let m_id = vm
-        .create_host_function("Mat4.identity", move |ctx| {
-            push_mat4(ctx, model_math::IDENTITY, &mmt_id)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let mmt_trs = mts.mat4_mt.clone();
-    let k_mtrs = Rc::clone(&mts.keys);
-    let m_trs = vm
-        .create_host_function("Mat4.trs", move |ctx| {
-            let pos = extract_vec3_arg(ctx, 1, &k_mtrs).unwrap_or([0.0; 3]);
-            let rot = extract_quat_arg(ctx, 2, &k_mtrs).unwrap_or(quat::IDENTITY);
-            let scale = extract_scale_arg(ctx, 3, &k_mtrs).unwrap_or([1.0; 3]);
-            push_mat4(ctx, model_math::trs(pos, rot, scale), &mmt_trs)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let mmt_trans = mts.mat4_mt.clone();
-    let k_mtrans = Rc::clone(&mts.keys);
-    let m_trans = vm
-        .create_host_function("Mat4.fromTranslation", move |ctx| {
-            let p = extract_vec3_arg(ctx, 1, &k_mtrans).unwrap_or([0.0; 3]);
-            push_mat4(
-                ctx,
-                model_math::trs(p, quat::IDENTITY, [1.0; 3]),
-                &mmt_trans,
-            )?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let mmt_scale = mts.mat4_mt.clone();
-    let k_mscale = Rc::clone(&mts.keys);
-    let m_scale = vm
-        .create_host_function("Mat4.fromScale", move |ctx| {
-            let s = extract_scale_arg(ctx, 1, &k_mscale).unwrap_or([1.0; 3]);
-            push_mat4(
-                ctx,
-                model_math::trs([0.0; 3], quat::IDENTITY, s),
-                &mmt_scale,
-            )?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let mmt_rx = mts.mat4_mt.clone();
-    let m_rx = vm
-        .create_host_function("Mat4.fromRotationX", move |ctx| {
-            let a = arg_f32(ctx, 1).unwrap_or(0.0);
-            let q = quat::from_axis_angle([1.0, 0.0, 0.0], a);
-            push_mat4(ctx, quat::to_matrix(q), &mmt_rx)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let mmt_ry = mts.mat4_mt.clone();
-    let m_ry = vm
-        .create_host_function("Mat4.fromRotationY", move |ctx| {
-            let a = arg_f32(ctx, 1).unwrap_or(0.0);
-            let q = quat::from_axis_angle([0.0, 1.0, 0.0], a);
-            push_mat4(ctx, quat::to_matrix(q), &mmt_ry)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let mmt_rz = mts.mat4_mt.clone();
-    let m_rz = vm
-        .create_host_function("Mat4.fromRotationZ", move |ctx| {
-            let a = arg_f32(ctx, 1).unwrap_or(0.0);
-            let q = quat::from_axis_angle([0.0, 0.0, 1.0], a);
-            push_mat4(ctx, quat::to_matrix(q), &mmt_rz)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let mmt_la = mts.mat4_mt.clone();
-    let k_mla = Rc::clone(&mts.keys);
-    let m_la = vm
-        .create_host_function("Mat4.lookAt", move |ctx| {
-            let eye = extract_vec3_arg(ctx, 1, &k_mla).unwrap_or([0.0, 0.0, 4.0]);
-            let target = extract_vec3_arg(ctx, 2, &k_mla).unwrap_or([0.0; 3]);
-            let up = extract_vec3_arg(ctx, 3, &k_mla).unwrap_or([0.0, 1.0, 0.0]);
-            push_mat4(ctx, spatial::look_at_matrix(eye, target, up), &mmt_la)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let mmt_persp = mts.mat4_mt.clone();
-    let m_persp = vm
-        .create_host_function("Mat4.perspective", move |ctx| {
-            let fov = arg_f32(ctx, 1).unwrap_or(40.0).clamp(1.0, 175.0);
-            let aspect = arg_f32(ctx, 2).unwrap_or(1.0).max(1e-4);
-            let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
-            let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
-            push_mat4(
-                ctx,
-                spatial::perspective_matrix(fov.to_radians(), aspect, near, far),
-                &mmt_persp,
-            )?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-    let mmt_ortho = mts.mat4_mt.clone();
-    let m_ortho = vm
-        .create_host_function("Mat4.ortho", move |ctx| {
-            let hw = arg_f32(ctx, 1).unwrap_or(5.0).max(1e-3);
-            let hh = arg_f32(ctx, 2).unwrap_or(5.0).max(1e-3);
-            let near = arg_f32(ctx, 3).unwrap_or(0.05).max(1e-4);
-            let far = arg_f32(ctx, 4).unwrap_or(200.0).max(near + 0.01);
-            push_mat4(ctx, spatial::ortho_matrix(hw, hh, near, far), &mmt_ortho)?;
-            Ok(1)
-        })
-        .map_err(vm_init_err)?;
-
-    mat4_tbl.set(vm, "identity", m_id).map_err(vm_init_err)?;
-    mat4_tbl.set(vm, "trs", m_trs).map_err(vm_init_err)?;
-    mat4_tbl
-        .set(vm, "fromTranslation", m_trans)
-        .map_err(vm_init_err)?;
-    mat4_tbl
-        .set(vm, "fromScale", m_scale)
-        .map_err(vm_init_err)?;
-    mat4_tbl
-        .set(vm, "fromRotationX", m_rx)
-        .map_err(vm_init_err)?;
-    mat4_tbl
-        .set(vm, "fromRotationY", m_ry)
-        .map_err(vm_init_err)?;
-    mat4_tbl
-        .set(vm, "fromRotationZ", m_rz)
-        .map_err(vm_init_err)?;
-    mat4_tbl.set(vm, "lookAt", m_la).map_err(vm_init_err)?;
-    mat4_tbl
-        .set(vm, "perspective", m_persp)
-        .map_err(vm_init_err)?;
-    mat4_tbl.set(vm, "ortho", m_ortho).map_err(vm_init_err)?;
-    globals.set(vm, "Mat4", mat4_tbl).map_err(vm_init_err)?;
-
-    // Mesh3D global builders
-    let mesh_tbl = vm.create_table().map_err(vm_init_err)?;
-
-    let w_box = Rc::clone(world);
-    let mmt_box = mts.mesh_mt.clone();
-    let box_fn = vm
-        .create_function("Mesh3D.box", move |ctx, args: MultiValue| {
-            let w = val_f32(args.0.first()).unwrap_or(1.0);
-            let h = val_f32(args.0.get(1)).unwrap_or(w);
-            let d = val_f32(args.0.get(2)).unwrap_or(w);
-            let (mesh, bounds) = primitive::build_box(w, h, d);
-            let handle = w_box
-                .borrow_mut()
-                .alloc_procedural_mesh(mesh, bounds, false)
-                .map_err(host_err)?;
-            let t = make_mesh_handle_table(ctx, handle, &mmt_box).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_sph = Rc::clone(world);
-    let mmt_sph = mts.mesh_mt.clone();
-    let sph_fn = vm
-        .create_function("Mesh3D.sphere", move |ctx, args: MultiValue| {
-            let radius = val_f32(args.0.first()).unwrap_or(0.5);
-            let segs = val_f64(args.0.get(1)).unwrap_or(24.0).clamp(3.0, 128.0) as u32;
-            let rings = val_f64(args.0.get(2)).unwrap_or(16.0).clamp(2.0, 64.0) as u32;
-            let (mesh, bounds) = primitive::build_sphere(radius, segs, rings);
-            let handle = w_sph
-                .borrow_mut()
-                .alloc_procedural_mesh(mesh, bounds, false)
-                .map_err(host_err)?;
-            let t = make_mesh_handle_table(ctx, handle, &mmt_sph).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_pln = Rc::clone(world);
-    let mmt_pln = mts.mesh_mt.clone();
-    let pln_fn = vm
-        .create_function("Mesh3D.plane", move |ctx, args: MultiValue| {
-            let w = val_f32(args.0.first()).unwrap_or(1.0);
-            let d = val_f32(args.0.get(1)).unwrap_or(w);
-            let sx = val_f64(args.0.get(2)).unwrap_or(1.0).clamp(1.0, 255.0) as u32;
-            let sz = val_f64(args.0.get(3)).unwrap_or(1.0).clamp(1.0, 255.0) as u32;
-            let (mesh, bounds) = primitive::build_plane(w, d, sx, sz);
-            let handle = w_pln
-                .borrow_mut()
-                .alloc_procedural_mesh(mesh, bounds, false)
-                .map_err(host_err)?;
-            let t = make_mesh_handle_table(ctx, handle, &mmt_pln).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_cyl = Rc::clone(world);
-    let mmt_cyl = mts.mesh_mt.clone();
-    let cyl_fn = vm
-        .create_function("Mesh3D.cylinder", move |ctx, args: MultiValue| {
-            let rt = val_f32(args.0.first()).unwrap_or(0.5);
-            let rb = val_f32(args.0.get(1)).unwrap_or(rt);
-            let h = val_f32(args.0.get(2)).unwrap_or(1.0);
-            let segs = val_f64(args.0.get(3)).unwrap_or(24.0).clamp(3.0, 128.0) as u32;
-            let (mesh, bounds) = primitive::build_cylinder(rt, rb, h, segs);
-            let handle = w_cyl
-                .borrow_mut()
-                .alloc_procedural_mesh(mesh, bounds, false)
-                .map_err(host_err)?;
-            let t = make_mesh_handle_table(ctx, handle, &mmt_cyl).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_cap = Rc::clone(world);
-    let mmt_cap = mts.mesh_mt.clone();
-    let cap_fn = vm
-        .create_function("Mesh3D.capsule", move |ctx, args: MultiValue| {
-            let r = val_f32(args.0.first()).unwrap_or(0.25);
-            let h = val_f32(args.0.get(1)).unwrap_or(1.0);
-            let segs = val_f64(args.0.get(2)).unwrap_or(24.0).clamp(3.0, 128.0) as u32;
-            let (mesh, bounds) = primitive::build_capsule(r, h, segs);
-            let handle = w_cap
-                .borrow_mut()
-                .alloc_procedural_mesh(mesh, bounds, false)
-                .map_err(host_err)?;
-            let t = make_mesh_handle_table(ctx, handle, &mmt_cap).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    let w_data = Rc::clone(world);
-    let mmt_data = mts.mesh_mt.clone();
-    let from_data_fn = vm
-        .create_function("Mesh3D.fromData", move |ctx, args: MultiValue| {
-            let Some(Value::Table(desc)) = args.0.first() else {
-                return Err(host_err("Mesh3D.fromData expected descriptor table"));
-            };
-            let pos_val: Value = desc.get(ctx, "positions").map_err(HostError::from)?;
-            let positions = extract_vec3_list(ctx, &pos_val, MAX_PROCEDURAL_VERTICES)?;
-            let idx_fmt = match desc.get::<_, Value>(ctx, "indexFormat") {
-                Ok(v) if !v.is_nil() => {
-                    let fmt = val_string(ctx, Some(&v)).ok_or_else(|| {
-                        host_err("Mesh3D.fromData indexFormat must be 'u16' or 'u32'")
-                    })?;
-                    match fmt.to_ascii_lowercase().as_str() {
-                        "u16" | "uint16" => IndexBufferFormat::U16,
-                        "u32" | "uint32" => IndexBufferFormat::U32,
-                        _ => {
-                            return Err(host_err(
-                                "Mesh3D.fromData indexFormat must be 'u16' or 'u32'",
-                            ));
-                        }
-                    }
-                }
-                _ => IndexBufferFormat::Auto,
-            };
-            let idx_val: Value = desc.get(ctx, "indices").map_err(HostError::from)?;
-            let indices = extract_index_list(
-                ctx,
-                &idx_val,
-                idx_fmt,
-                positions.len(),
-                MAX_PROCEDURAL_INDICES,
-            )?;
-            let normals = match desc.get::<_, Value>(ctx, "normals") {
-                Ok(v) if !v.is_nil() => Some(extract_vec3_list(ctx, &v, MAX_PROCEDURAL_VERTICES)?),
-                _ => None,
-            };
-            let uvs = match desc.get::<_, Value>(ctx, "uvs") {
-                Ok(v) if !v.is_nil() => Some(extract_vec2_list(ctx, &v, MAX_PROCEDURAL_VERTICES)?),
-                _ => None,
-            };
-            let colors = match desc.get::<_, Value>(ctx, "colors") {
-                Ok(v) if !v.is_nil() => Some(extract_color_list(ctx, &v, MAX_PROCEDURAL_VERTICES)?),
-                _ => None,
-            };
-            let dynamic = matches!(
-                desc.get::<_, Value>(ctx, "dynamic"),
-                Ok(Value::Boolean(true))
-            );
-            let (mesh, bounds) = primitive::build_from_data(
-                &positions,
-                normals.as_deref(),
-                uvs.as_deref(),
-                colors.as_deref(),
-                &indices,
-            )
-            .map_err(host_err)?;
-            let handle = w_data
-                .borrow_mut()
-                .alloc_procedural_mesh(mesh, bounds, dynamic)
-                .map_err(host_err)?;
-            let t = make_mesh_handle_table(ctx, handle, &mmt_data).map_err(HostError::from)?;
-            Ok(Value::Table(t))
-        })
-        .map_err(vm_init_err)?;
-
-    mesh_tbl.set(vm, "box", box_fn).map_err(vm_init_err)?;
-    mesh_tbl.set(vm, "sphere", sph_fn).map_err(vm_init_err)?;
-    mesh_tbl.set(vm, "plane", pln_fn).map_err(vm_init_err)?;
-    mesh_tbl.set(vm, "cylinder", cyl_fn).map_err(vm_init_err)?;
-    mesh_tbl.set(vm, "capsule", cap_fn).map_err(vm_init_err)?;
-    mesh_tbl
-        .set(vm, "fromData", from_data_fn)
-        .map_err(vm_init_err)?;
-    globals.set(vm, "Mesh3D", mesh_tbl).map_err(vm_init_err)?;
+    for &(name, entries) in GLOBAL_TABLES {
+        install_global_table(vm, &globals, name, entries)?;
+    }
 
     Ok(())
 }

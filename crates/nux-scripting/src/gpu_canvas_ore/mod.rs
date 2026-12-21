@@ -32,8 +32,14 @@ pub(super) fn ensure_ore_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Er
     Ok(())
 }
 
+#[inline(never)]
+fn ensure_ore_tags_lua(lua: &Lua) -> Result<()> {
+    lua.with_vm(|vm| ensure_ore_tags(vm).map_err(Error::from))
+}
+
+#[inline]
 pub(super) fn create_ore_userdata<T: 'static>(lua: &Lua, value: T, tag: u8) -> Result<AnyUserData> {
-    lua.with_vm(|vm| ensure_ore_tags(vm).map_err(Error::from))?;
+    ensure_ore_tags_lua(lua)?;
     lua.create_tagged_userdata(value, tag)
 }
 
@@ -294,7 +300,7 @@ fn check_guard(guard: impl FnOnce(&mut String) -> bool) -> Result<()> {
 fn constructor(
     lua: &Lua,
     name: &str,
-    function: impl Fn(&Lua, &mut Loan<'_>, Table) -> Result<AnyUserData> + 'static,
+    function: fn(&Lua, &mut Loan<'_>, Table) -> Result<AnyUserData>,
 ) -> Result<()> {
     let table = lua.create_table();
     table.set(

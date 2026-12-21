@@ -13,7 +13,7 @@
 use std::rc::Rc;
 
 use super::HostCtx;
-use super::compat::{Compat, HostFn, Vm};
+use super::compat::{Compat, HostCallable, HostFn, Vm};
 use crate::call::{CallMode, Exit, Saved};
 use crate::error::{Error, LoadError, Throw};
 use crate::heap::{CollectStats, Function};
@@ -280,7 +280,7 @@ impl<L: LoanFamily> Vm<L> {
     ) -> Result<(), Error> {
         let host: Rc<HostFn<L>> = Rc::new(f);
         let result = (|| {
-            let id = self.new_host_native(name, host, None)?;
+            let id = self.new_host_native(name, HostCallable::Closure(host), None)?;
             let globals = self.exec.globals;
             self.raw_set_str(globals, name, Value::Function(id))
         })();
@@ -546,31 +546,9 @@ impl<L: LoanFamily> Vm<L> {
 
     /// The host-facing form of a Lua error: strings and numbers as text,
     /// anything else as C++ `lua_tostring` would fail on it.
+    #[inline]
     pub(crate) fn render_error(&mut self, throw: Throw) -> Error {
-        let message = match throw.value {
-            Value::String(id) => {
-                self.host.error_object = None;
-                self.heap.str_bytes(id).to_vec()
-            }
-            Value::Number(n) => {
-                self.host.error_object = None;
-                crate::num::num2str(n).into_bytes()
-            }
-            other => {
-                self.keep_error_object(other);
-                format!("(error object is a {} value)", other.type_name()).into_bytes()
-            }
-        };
-        Error::Lua {
-            kind: throw.kind,
-            message,
-        }
-    }
-
-    /// Holds a non-string error object for [`Vm::take_error_object`]. A
-    /// failure to take a handle loses only the object, not the error.
-    fn keep_error_object(&mut self, value: Value) {
-        self.host.error_object = self.wrap(value).ok();
+        self.host.state.render_error(&mut self.core, throw)
     }
 
     pub(crate) fn host_result<T>(&mut self, result: crate::error::VmResult<T>) -> Result<T, Error> {

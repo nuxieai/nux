@@ -13,7 +13,7 @@
 //! numeric strings convert. Strings follow `lua_tolstring`: numbers convert
 //! with `%.14g` (seam row R31).
 
-use super::compat::Vm;
+use super::compat::{CompatCore, Vm};
 use super::handle::{
     AnyUserData, Buffer, Function, LightUserData, LuaString, MultiValue, Table, Thread, Value,
 };
@@ -42,11 +42,30 @@ pub trait FromLuaMulti: Sized {
     fn from_lua_multi<L: LoanFamily>(values: MultiValue, vm: &mut Vm<L>) -> Result<Self, Error>;
 }
 
+#[inline]
 pub(crate) fn conversion<L: LoanFamily>(value: &Value, vm: &Vm<L>, to: &'static str) -> Error {
-    Error::Conversion {
-        from: vm.value_type_name(value),
-        to,
-        position: None,
+    CompatCore::conversion_error(&vm.core, value, to)
+}
+
+#[inline(never)]
+fn from_lua_f64_core(core: &crate::vm::Core, value: &Value) -> Result<f64, Error> {
+    CompatCore::coerce_number(core, value)?
+        .ok_or_else(|| CompatCore::conversion_error(core, value, "number"))
+}
+
+#[inline(never)]
+fn from_lua_integer_f64(
+    core: &crate::vm::Core,
+    value: &Value,
+    low: f64,
+    high: f64,
+    to: &'static str,
+) -> Result<f64, Error> {
+    let t = from_lua_f64_core(core, value)?.trunc();
+    if t >= low && t < high {
+        Ok(t)
+    } else {
+        Err(CompatCore::conversion_error(core, value, to))
     }
 }
 
@@ -96,15 +115,16 @@ impl IntoLua for f32 {
 }
 
 impl FromLua for f64 {
+    #[inline]
     fn from_lua<L: LoanFamily>(value: Value, vm: &mut Vm<L>) -> Result<f64, Error> {
-        vm.coerce_number(&value)?
-            .ok_or_else(|| conversion(&value, vm, "number"))
+        from_lua_f64_core(&vm.core, &value)
     }
 }
 
 impl FromLua for f32 {
+    #[inline]
     fn from_lua<L: LoanFamily>(value: Value, vm: &mut Vm<L>) -> Result<f32, Error> {
-        f64::from_lua(value, vm).map(|n| n as f32)
+        from_lua_f64_core(&vm.core, &value).map(|n| n as f32)
     }
 }
 
@@ -124,7 +144,6 @@ macro_rules! integer {
                 if let Value::Integer(i) = value {
                     return <$t>::try_from(i).map_err(|_| conversion(&value, vm, stringify!($t)));
                 }
-                let t = f64::from_lua(value.clone(), vm)?.trunc();
                 // Both bounds are powers of two, so exact in `f64`; `MAX as
                 // f64` would round up to the excluded bound.
                 let low = <$t>::MIN as f64;
@@ -133,11 +152,7 @@ macro_rules! integer {
                 } else {
                     -low
                 };
-                if t >= low && t < high {
-                    Ok(t as $t)
-                } else {
-                    Err(conversion(&value, vm, stringify!($t)))
-                }
+                from_lua_integer_f64(&vm.core, &value, low, high, stringify!($t)).map(|t| t as $t)
             }
         }
     )*};

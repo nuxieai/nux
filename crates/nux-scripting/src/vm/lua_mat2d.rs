@@ -13,8 +13,6 @@ use nux_render_api::Mat2D;
 pub(super) const MAT2D_USERDATA_TAG: u8 = super::userdata_tags::MAT2D;
 const MAT2D_METHODS_KEY: &str = "nuxie.mat2d.methods";
 
-type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
-
 struct Mat2DTagInstalled;
 
 #[derive(Clone, Copy)]
@@ -25,24 +23,27 @@ pub(super) fn ensure_mat2d_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::E
         return Ok(());
     }
     let methods = vm.create_table()?;
-    let invert_fn = vm.create_host_function("invert", mat2d_method_invert)?;
-    let is_identity_fn = vm.create_host_function("isIdentity", mat2d_method_is_identity)?;
-    methods.set(vm, "invert", invert_fn)?;
-    methods.set(vm, "isIdentity", is_identity_fn)?;
+    vm.register_fns(
+        &methods,
+        &[
+            ("invert", mat2d_method_invert),
+            ("isIdentity", mat2d_method_is_identity),
+        ],
+    )?;
     methods.set_readonly(vm, true)?;
     vm.set_named_registry_value(MAT2D_METHODS_KEY, &methods)?;
 
     let metatable = vm.create_table()?;
-    for (name, function) in [
-        ("__index", mat2d_index as HostFn),
-        ("__newindex", mat2d_newindex),
-        ("__mul", mat2d_mul),
-        ("__eq", mat2d_eq),
-        ("__namecall", mat2d_namecall),
-    ] {
-        let f = vm.create_host_function(name, function)?;
-        metatable.set(vm, name, f)?;
-    }
+    vm.register_fns(
+        &metatable,
+        &[
+            ("__index", mat2d_index),
+            ("__newindex", mat2d_newindex),
+            ("__mul", mat2d_mul),
+            ("__eq", mat2d_eq),
+            ("__namecall", mat2d_namecall),
+        ],
+    )?;
     metatable.set_readonly(vm, true)?;
     super::userdata_tags::install_builtin_tag_metatable(vm, MAT2D_USERDATA_TAG, &metatable)?;
     vm.register_direct_fields::<ScriptedMat2D>(
@@ -67,18 +68,18 @@ pub(super) fn install_mat2d_global(lua: &Lua) -> Result<()> {
 fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     ensure_mat2d_tag(vm)?;
     let table = vm.create_table()?;
-    for (name, function) in [
-        ("identity", mat2d_identity as HostFn),
-        ("values", mat2d_values),
-        ("invert", mat2d_static_invert),
-        ("withTranslation", mat2d_with_translation),
-        ("withScale", mat2d_with_scale),
-        ("withScaleAndTranslation", mat2d_with_scale_and_translation),
-        ("withRotation", mat2d_with_rotation),
-    ] {
-        let f = vm.create_host_function(name, function)?;
-        table.set(vm, name, f)?;
-    }
+    vm.register_fns(
+        &table,
+        &[
+            ("identity", mat2d_identity),
+            ("values", mat2d_values),
+            ("invert", mat2d_static_invert),
+            ("withTranslation", mat2d_with_translation),
+            ("withScale", mat2d_with_scale),
+            ("withScaleAndTranslation", mat2d_with_scale_and_translation),
+            ("withRotation", mat2d_with_rotation),
+        ],
+    )?;
     table.set_readonly(vm, true)?;
     let globals = vm.globals()?;
     globals.set(vm, "Mat2D", table)

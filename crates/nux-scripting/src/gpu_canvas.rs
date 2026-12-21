@@ -239,8 +239,14 @@ fn ensure_gpu_canvas_tags(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error>
     Ok(())
 }
 
+#[inline(never)]
+fn ensure_gpu_canvas_tags_lua(lua: &Lua) -> Result<()> {
+    lua.with_vm(|vm| ensure_gpu_canvas_tags(vm).map_err(Error::from))
+}
+
+#[inline]
 fn create_gpu_userdata<T: 'static>(lua: &Lua, value: T, tag: u8) -> Result<AnyUserData> {
-    lua.with_vm(|vm| ensure_gpu_canvas_tags(vm).map_err(Error::from))?;
+    ensure_gpu_canvas_tags_lua(lua)?;
     lua.create_tagged_userdata(value, tag)
 }
 
@@ -3035,7 +3041,12 @@ impl GpuCanvasBytecodeProgram {
             "drawImageMesh",
             "drawImageMeshInstanced",
         ] {
-            renderer.set(method, vm.lua().create_function(|_, _: MultiValue| Ok(()))?)?;
+            let raw = vm.lua().with_vm(|raw_vm| {
+                raw_vm
+                    .create_fn("luaur-rt-callback", |_| Ok(0))
+                    .map_err(Error::from)
+            })?;
+            renderer.set(method, vm.lua().wrap_vm_function(raw))?;
         }
         let canvases = Rc::new(RefCell::new(Vec::new()));
         let bindings = GpuCanvasContextBindings {
@@ -3323,69 +3334,73 @@ fn install_gpu_canvas_globals_with_budget(
     lua.globals().set("buffer", buffer)?;
 
     let gpu_buffer_budget = Rc::clone(&resource_budget);
-    install_constructor(lua, "GPUBuffer", move |lua, descriptor| {
-        reject_unknown_fields(
-            &descriptor,
-            &["size", "usage", "data", "immutable", "label"],
-            "GPUBuffer",
-        )?;
-        let size: usize = descriptor.get("size")?;
-        let usage_name = decode_buffer_usage(&descriptor)?;
-        let usage = match usage_name.as_str() {
-            "uniform" => GpuBufferUsage::Uniform,
-            "vertex" => GpuBufferUsage::Vertex,
-            "index" => GpuBufferUsage::Index,
-            usage => {
+    install_constructor_table(
+        lua,
+        "GPUBuffer",
+        lua.create_function(move |lua, descriptor: Table| {
+            reject_unknown_fields(
+                &descriptor,
+                &["size", "usage", "data", "immutable", "label"],
+                "GPUBuffer",
+            )?;
+            let size: usize = descriptor.get("size")?;
+            let usage_name = decode_buffer_usage(&descriptor)?;
+            let usage = match usage_name.as_str() {
+                "uniform" => GpuBufferUsage::Uniform,
+                "vertex" => GpuBufferUsage::Vertex,
+                "index" => GpuBufferUsage::Index,
+                usage => {
+                    return Err(Error::runtime(format!(
+                        "unsupported GPUBuffer usage '{usage}'"
+                    )));
+                }
+            };
+            let max_size = match usage {
+                GpuBufferUsage::Uniform => MAX_UNIFORM_BUFFER_BYTES,
+                GpuBufferUsage::Vertex | GpuBufferUsage::Index => MAX_VERTEX_BUFFER_BYTES,
+            };
+            if size == 0 || size > max_size {
                 return Err(Error::runtime(format!(
-                    "unsupported GPUBuffer usage '{usage}'"
+                    "GPUBuffer {usage:?} size must be between 1 and {max_size} bytes"
                 )));
             }
-        };
-        let max_size = match usage {
-            GpuBufferUsage::Uniform => MAX_UNIFORM_BUFFER_BYTES,
-            GpuBufferUsage::Vertex | GpuBufferUsage::Index => MAX_VERTEX_BUFFER_BYTES,
-        };
-        if size == 0 || size > max_size {
-            return Err(Error::runtime(format!(
-                "GPUBuffer {usage:?} size must be between 1 and {max_size} bytes"
-            )));
-        }
-        let immutable = descriptor
-            .get::<Option<bool>>("immutable")?
-            .unwrap_or(false);
-        let source: Option<LuaBuffer> = descriptor.get("data")?;
-        if immutable && source.is_none() {
-            return Err(Error::runtime(
-                "GPUBuffer immutable=true requires initial data",
-            ));
-        }
-        if let Some(source) = &source
-            && source.len() != size
-        {
-            return Err(Error::runtime(format!(
-                "GPUBuffer size {size} does not match {} source bytes",
-                source.len()
-            )));
-        }
-        let charge = ore::charge_gpu_bytes(lua, size as u64)?;
-        gpu_buffer_budget
-            .try_borrow_mut()
-            .map_err(|_| Error::runtime("GPUBuffer: buffer budget is busy"))?
-            .reserve(size)?;
-        // Validate both the descriptor and aggregate budget before copying
-        // Luau-owned bytes into the retained host buffer.
-        let source = source.map_or_else(|| vec![0; size], |source| source.to_vec());
-        create_gpu_userdata(
-            lua,
-            GpuBuffer {
-                usage,
-                immutable,
-                bytes: Rc::new(RefCell::new(source)),
-                _charge: charge,
-            },
-            userdata_tags::GPU_BUFFER,
-        )
-    })?;
+            let immutable = descriptor
+                .get::<Option<bool>>("immutable")?
+                .unwrap_or(false);
+            let source: Option<LuaBuffer> = descriptor.get("data")?;
+            if immutable && source.is_none() {
+                return Err(Error::runtime(
+                    "GPUBuffer immutable=true requires initial data",
+                ));
+            }
+            if let Some(source) = &source
+                && source.len() != size
+            {
+                return Err(Error::runtime(format!(
+                    "GPUBuffer size {size} does not match {} source bytes",
+                    source.len()
+                )));
+            }
+            let charge = ore::charge_gpu_bytes(lua, size as u64)?;
+            gpu_buffer_budget
+                .try_borrow_mut()
+                .map_err(|_| Error::runtime("GPUBuffer: buffer budget is busy"))?
+                .reserve(size)?;
+            // Validate both the descriptor and aggregate budget before copying
+            // Luau-owned bytes into the retained host buffer.
+            let source = source.map_or_else(|| vec![0; size], |source| source.to_vec());
+            create_gpu_userdata(
+                lua,
+                GpuBuffer {
+                    usage,
+                    immutable,
+                    bytes: Rc::new(RefCell::new(source)),
+                    _charge: charge,
+                },
+                userdata_tags::GPU_BUFFER,
+            )
+        })?,
+    )?;
     install_constructor(lua, "GPUTexture", |lua, descriptor| {
         reject_unknown_fields(
             &descriptor,
@@ -3782,14 +3797,28 @@ fn install_gpu_canvas_globals_with_budget(
     Ok(())
 }
 
+#[inline(never)]
+fn install_constructor_table(
+    lua: &crate::luau::Lua,
+    name: &str,
+    constructor: crate::luau::Function,
+) -> Result<()> {
+    let table = lua.create_table();
+    table.set("new", constructor)?;
+    lua.globals().set(name, table)
+}
+
+#[inline(never)]
 fn install_constructor(
     lua: &crate::luau::Lua,
     name: &str,
-    constructor: impl Fn(&crate::luau::Lua, Table) -> Result<AnyUserData> + 'static,
+    constructor: fn(&crate::luau::Lua, Table) -> Result<AnyUserData>,
 ) -> Result<()> {
-    let table = lua.create_table();
-    table.set("new", lua.create_function(constructor)?)?;
-    lua.globals().set(name, table)
+    install_constructor_table(
+        lua,
+        name,
+        lua.create_function(move |lua, descriptor: Table| constructor(lua, descriptor))?,
+    )
 }
 
 fn decode_buffer_usage(descriptor: &Table) -> Result<String> {

@@ -23,8 +23,6 @@ const PAINT_USERDATA_TAG: u8 = super::userdata_tags::PAINT;
 const PAINT_DATA_USERDATA_TAG: u8 = super::userdata_tags::PAINT_DATA;
 const PAINT_METHODS_KEY: &str = "nuxie.paint.methods";
 
-type HostFn = fn(&mut HostCtx<'_>) -> std::result::Result<usize, HostError>;
-
 struct PaintTagInstalled;
 struct PaintDataTagInstalled;
 
@@ -36,20 +34,20 @@ fn ensure_paint_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
     ensure_gradient_tag(vm)?;
 
     let methods = vm.create_table()?;
-    let copy_fn = vm.create_host_function("copy", paint_copy)?;
+    let copy_fn = vm.create_fn("copy", paint_copy)?;
     methods.set(vm, "copy", copy_fn)?;
     methods.set_readonly(vm, true)?;
     vm.set_named_registry_value(PAINT_METHODS_KEY, &methods)?;
 
     let metatable = vm.create_table()?;
-    for (name, function) in [
-        ("__index", paint_index as HostFn),
-        ("__newindex", paint_newindex),
-        ("__namecall", paint_namecall),
-    ] {
-        let f = vm.create_host_function(name, function)?;
-        metatable.set(vm, name, f)?;
-    }
+    vm.register_fns(
+        &metatable,
+        &[
+            ("__index", paint_index),
+            ("__newindex", paint_newindex),
+            ("__namecall", paint_namecall),
+        ],
+    )?;
     metatable.set_readonly(vm, true)?;
     super::userdata_tags::install_builtin_tag_metatable(vm, PAINT_USERDATA_TAG, &metatable)?;
     vm.register_direct_fields::<ScriptedPaint>(
@@ -71,7 +69,7 @@ fn ensure_paint_data_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> 
     ensure_mat2d_tag(vm)?;
 
     let metatable = vm.create_table()?;
-    let index_fn = vm.create_host_function("__index", paint_data_index)?;
+    let index_fn = vm.create_fn("__index", paint_data_index)?;
     metatable.set(vm, "__index", index_fn)?;
     metatable.set_readonly(vm, true)?;
     super::userdata_tags::install_builtin_tag_metatable(vm, PAINT_DATA_USERDATA_TAG, &metatable)?;
@@ -117,10 +115,7 @@ impl RendererBindings {
                 vm.set_app_data(bindings);
 
                 let table = vm.create_table()?;
-                for (name, function) in [("new", paint_new as HostFn), ("with", paint_with)] {
-                    let f = vm.create_host_function(name, function)?;
-                    table.set(vm, name, f)?;
-                }
+                vm.register_fns(&table, &[("new", paint_new), ("with", paint_with)])?;
                 table.set_readonly(vm, true)?;
                 let globals = vm.globals()?;
                 globals.set(vm, "Paint", table)

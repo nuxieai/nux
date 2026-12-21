@@ -42,7 +42,7 @@ fn ensure_mat4_tag(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         ("__eq", mat4_eq),
         ("__namecall", mat4_namecall),
     ] {
-        let f = vm.create_host_function(FUNCTION_NAME, function)?;
+        let f = vm.create_fn(FUNCTION_NAME, function)?;
         metatable.set(vm, name, f)?;
     }
     metatable.set_readonly(vm, true)?;
@@ -73,7 +73,7 @@ fn install(vm: &mut vm::Vm) -> std::result::Result<(), vm::Error> {
         ("invert", mat4_static_invert),
         ("invertAffine", mat4_static_invert_affine),
     ] {
-        let f = vm.create_host_function(FUNCTION_NAME, function)?;
+        let f = vm.create_fn(FUNCTION_NAME, function)?;
         table.set(vm, name, f)?;
     }
     table.set_readonly(vm, true)?;
