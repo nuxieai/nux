@@ -33,7 +33,6 @@ path = "lib.rs"
 "nux-kernels" = { "path" = "../nux-kernels" }
 "nux-script-signature" = { "path" = "../nux-script-signature" }
 "nux-binary" = { "path" = "../nux-binary" }
-"nux-image-codec" = { "path" = "../nux-image-codec", "default-features" = false }
 "nux-render-api" = { "path" = "../nux-render-api" }
 "nux-schema" = { "path" = "../nux-schema", "default-features" = false }
 "skrifa" = { "version" = "0.45.1", "default-features" = false, "features" = ["std"], "path" = "../skrifa" }

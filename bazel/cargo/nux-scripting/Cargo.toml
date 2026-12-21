@@ -24,7 +24,6 @@ path = "lib.rs"
 "luau-host" = ["dep:nux-image-codec", "dep:nux-render-api", "dep:nux-ore-metal"]
 
 [dependencies]
-"serde_json" = { "version" = "1" }
 "nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false, "optional" = true }
 "nux-render-api" = { "path" = "../nux-render-api", "optional" = true }
 "nux-runtime" = { "path" = "../nux-runtime", "default-features" = false }
