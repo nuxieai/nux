@@ -23,7 +23,7 @@ js-host-seed = ["nux-runtime/js-host-seed", "nux-scripting?/js-host-seed"]
 renderer-metal = ["dep:nux-renderer", "nux-renderer/renderer-metal"]
 renderer-vulkan = ["dep:nux-renderer", "nux-renderer/renderer-vulkan", "nux-engine/builtin-shaders-spirv", "nux-render-api/builtin-shaders-spirv", "software-decoders"]
 renderer-webgpu = ["dep:nux-renderer", "nux-renderer/renderer-webgpu", "nux-engine/builtin-shaders-wgsl", "nux-render-api/builtin-shaders-wgsl"]
-renderer-webgl2 = ["dep:nux-renderer", "nux-renderer/renderer-webgl2"]
+renderer-webgl2 = ["dep:nux-renderer", "nux-renderer/renderer-webgl2", "nux-engine/builtin-shaders-glsl", "nux-render-api/builtin-shaders-glsl"]
 ore-metal-authored-msl = [
     "scripting",
     "nux-scripting/apple-authored-msl",

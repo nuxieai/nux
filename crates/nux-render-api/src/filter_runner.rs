@@ -79,10 +79,49 @@ const BUILTIN_CSS_FILTER_FULL_SHA256: [u8; 32] = [
     0x22, 0xce, 0xd7, 0xfe, 0x83, 0x75, 0xa3, 0x80, 0xb2, 0xaa, 0xe4, 0xb1, 0x50, 0x8b, 0xe9, 0x4a,
     0x29, 0x4e, 0x90, 0x3c, 0x4d, 0x83, 0xbe, 0x90, 0xa0, 0x5b, 0x94, 0x6b, 0x60, 0x0b, 0xdc, 0x2d,
 ];
-#[cfg(any(test, all(not(feature = "builtin-shaders-all"), target_arch = "wasm32")))]
+#[cfg(any(
+    test,
+    all(
+        not(feature = "builtin-shaders-all"),
+        target_arch = "wasm32",
+        any(
+            all(feature = "builtin-shaders-wgsl", feature = "builtin-shaders-glsl"),
+            all(
+                not(feature = "builtin-shaders-wgsl"),
+                not(feature = "builtin-shaders-glsl")
+            )
+        )
+    )
+))]
 const BUILTIN_CSS_FILTER_WEB_SHA256: [u8; 32] = [
     0xaa, 0xf9, 0x6f, 0x6f, 0xb6, 0x6f, 0xe6, 0x43, 0xd4, 0x55, 0x9f, 0xf4, 0xcf, 0xf8, 0xac, 0x4a,
     0xb7, 0xee, 0x53, 0x98, 0xe3, 0x7a, 0xcc, 0x07, 0x1c, 0x8f, 0x91, 0x02, 0x83, 0x68, 0x96, 0x60,
+];
+#[cfg(any(
+    test,
+    all(
+        not(feature = "builtin-shaders-all"),
+        target_arch = "wasm32",
+        feature = "builtin-shaders-wgsl",
+        not(feature = "builtin-shaders-glsl")
+    )
+))]
+const BUILTIN_CSS_FILTER_WEB_WGSL_SHA256: [u8; 32] = [
+    0x06, 0x67, 0x4b, 0x2f, 0x73, 0x64, 0xab, 0xaa, 0xce, 0x3e, 0x2c, 0x06, 0xf4, 0x37, 0x93, 0x6e,
+    0x7c, 0xaf, 0x7c, 0x37, 0xbc, 0xc7, 0xa5, 0xc5, 0x7b, 0x1d, 0x16, 0xee, 0x08, 0xb4, 0xac, 0x2e,
+];
+#[cfg(any(
+    test,
+    all(
+        not(feature = "builtin-shaders-all"),
+        target_arch = "wasm32",
+        feature = "builtin-shaders-glsl",
+        not(feature = "builtin-shaders-wgsl")
+    )
+))]
+const BUILTIN_CSS_FILTER_WEB_GLSL_SHA256: [u8; 32] = [
+    0x84, 0x0d, 0x20, 0xde, 0xdc, 0x6b, 0x52, 0xcf, 0xbe, 0x34, 0x5c, 0xdb, 0x35, 0xbc, 0x8b, 0xa5,
+    0x1b, 0x92, 0xbb, 0x5b, 0x82, 0xe1, 0xce, 0xb1, 0x62, 0x97, 0xb3, 0x9a, 0x99, 0x3c, 0xfc, 0x5a,
 ];
 const BUILTIN_CSS_FILTER_APPLE_METAL_SHA256: [u8; 32] = [
     0x72, 0xfd, 0x34, 0x70, 0x18, 0xc7, 0x25, 0xc2, 0x4c, 0x90, 0xb2, 0x76, 0xbb, 0xbe, 0x82, 0xe3,
@@ -94,8 +133,8 @@ const BUILTIN_CSS_FILTER_ANDROID_VULKAN_SHA256: [u8; 32] = [
 ];
 
 /// SHA-256 of the exact `builtin_css_filter_rstb()` binary embedded for the
-/// current target and feature configuration (`All`, `Web`, `AppleMetal`, or
-/// `AndroidVulkan` canonical slice).
+/// current target and feature configuration (`All`, `Web`, `WebWgsl`, `WebGlsl`,
+/// `AppleMetal`, or `AndroidVulkan` canonical slice).
 #[cfg(any(
     feature = "builtin-shaders-all",
     all(
@@ -110,8 +149,38 @@ const BUILTIN_CSS_FILTER_ANDROID_VULKAN_SHA256: [u8; 32] = [
 pub const BUILTIN_CSS_FILTER_SHA256: [u8; 32] = BUILTIN_CSS_FILTER_FULL_SHA256;
 
 /// SHA-256 of the exact `builtin_css_filter_rstb()` binary embedded for the
+/// current target and feature configuration (`WebWgsl` canonical slice).
+#[cfg(all(
+    not(feature = "builtin-shaders-all"),
+    target_arch = "wasm32",
+    feature = "builtin-shaders-wgsl",
+    not(feature = "builtin-shaders-glsl")
+))]
+pub const BUILTIN_CSS_FILTER_SHA256: [u8; 32] = BUILTIN_CSS_FILTER_WEB_WGSL_SHA256;
+
+/// SHA-256 of the exact `builtin_css_filter_rstb()` binary embedded for the
+/// current target and feature configuration (`WebGlsl` canonical slice).
+#[cfg(all(
+    not(feature = "builtin-shaders-all"),
+    target_arch = "wasm32",
+    feature = "builtin-shaders-glsl",
+    not(feature = "builtin-shaders-wgsl")
+))]
+pub const BUILTIN_CSS_FILTER_SHA256: [u8; 32] = BUILTIN_CSS_FILTER_WEB_GLSL_SHA256;
+
+/// SHA-256 of the exact `builtin_css_filter_rstb()` binary embedded for the
 /// current target and feature configuration (`Web` canonical slice).
-#[cfg(all(not(feature = "builtin-shaders-all"), target_arch = "wasm32"))]
+#[cfg(all(
+    not(feature = "builtin-shaders-all"),
+    target_arch = "wasm32",
+    any(
+        all(feature = "builtin-shaders-wgsl", feature = "builtin-shaders-glsl"),
+        all(
+            not(feature = "builtin-shaders-wgsl"),
+            not(feature = "builtin-shaders-glsl")
+        )
+    )
+))]
 pub const BUILTIN_CSS_FILTER_SHA256: [u8; 32] = BUILTIN_CSS_FILTER_WEB_SHA256;
 
 /// SHA-256 of the exact `builtin_css_filter_rstb()` binary embedded for the
@@ -1638,7 +1707,49 @@ mod tests {
                 ],
             )
         }
-        #[cfg(all(not(feature = "builtin-shaders-all"), target_arch = "wasm32"))]
+        #[cfg(all(
+            not(feature = "builtin-shaders-all"),
+            target_arch = "wasm32",
+            feature = "builtin-shaders-wgsl",
+            not(feature = "builtin-shaders-glsl")
+        ))]
+        {
+            (
+                crate::rstb_slice::slice_enveloped_rstb(
+                    RAW_CSS_FILTER_RSTB,
+                    crate::rstb_slice::TargetProfile::WebWgsl,
+                    "css_filter.rstb",
+                ),
+                &[GpuCanvasShaderProfile::WebGpu],
+            )
+        }
+        #[cfg(all(
+            not(feature = "builtin-shaders-all"),
+            target_arch = "wasm32",
+            feature = "builtin-shaders-glsl",
+            not(feature = "builtin-shaders-wgsl")
+        ))]
+        {
+            (
+                crate::rstb_slice::slice_enveloped_rstb(
+                    RAW_CSS_FILTER_RSTB,
+                    crate::rstb_slice::TargetProfile::WebGlsl,
+                    "css_filter.rstb",
+                ),
+                &[GpuCanvasShaderProfile::WebGl2],
+            )
+        }
+        #[cfg(all(
+            not(feature = "builtin-shaders-all"),
+            target_arch = "wasm32",
+            any(
+                all(feature = "builtin-shaders-wgsl", feature = "builtin-shaders-glsl"),
+                all(
+                    not(feature = "builtin-shaders-wgsl"),
+                    not(feature = "builtin-shaders-glsl")
+                )
+            )
+        ))]
         {
             (
                 make_enveloped_slice(
@@ -1738,6 +1849,44 @@ mod tests {
         );
         assert!(
             decode_builtin_filter_artifact(&web, GpuCanvasShaderProfile::TrustedVulkanSpirV)
+                .is_err()
+        );
+        let web_wgsl = crate::rstb_slice::slice_enveloped_rstb(
+            RAW_CSS_FILTER_RSTB,
+            crate::rstb_slice::TargetProfile::WebWgsl,
+            "css_filter.rstb",
+        );
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&web_wgsl)),
+            BUILTIN_CSS_FILTER_WEB_WGSL_SHA256
+        );
+        assert!(decode_builtin_filter_artifact(&web_wgsl, GpuCanvasShaderProfile::WebGpu).is_ok());
+        assert!(decode_builtin_filter_artifact(&web_wgsl, GpuCanvasShaderProfile::WebGl2).is_err());
+        assert!(
+            decode_builtin_filter_artifact(&web_wgsl, GpuCanvasShaderProfile::TrustedAppleMetal)
+                .is_err()
+        );
+        assert!(
+            decode_builtin_filter_artifact(&web_wgsl, GpuCanvasShaderProfile::TrustedVulkanSpirV)
+                .is_err()
+        );
+        let web_glsl = crate::rstb_slice::slice_enveloped_rstb(
+            RAW_CSS_FILTER_RSTB,
+            crate::rstb_slice::TargetProfile::WebGlsl,
+            "css_filter.rstb",
+        );
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&web_glsl)),
+            BUILTIN_CSS_FILTER_WEB_GLSL_SHA256
+        );
+        assert!(decode_builtin_filter_artifact(&web_glsl, GpuCanvasShaderProfile::WebGl2).is_ok());
+        assert!(decode_builtin_filter_artifact(&web_glsl, GpuCanvasShaderProfile::WebGpu).is_err());
+        assert!(
+            decode_builtin_filter_artifact(&web_glsl, GpuCanvasShaderProfile::TrustedAppleMetal)
+                .is_err()
+        );
+        assert!(
+            decode_builtin_filter_artifact(&web_glsl, GpuCanvasShaderProfile::TrustedVulkanSpirV)
                 .is_err()
         );
         let apple = make_enveloped_slice(

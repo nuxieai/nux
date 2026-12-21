@@ -1469,6 +1469,22 @@ mod tests {
                         GpuCanvasShaderProfile::WebGl2,
                     ],
                 ),
+                "web_wgsl" => (
+                    crate::rstb_slice::slice_enveloped_rstb(
+                        nux_model3d::RAW_MODEL3D_PBR_RSTB,
+                        crate::rstb_slice::TargetProfile::WebWgsl,
+                        "model3d_pbr.rstb",
+                    ),
+                    &[GpuCanvasShaderProfile::WebGpu],
+                ),
+                "web_glsl" => (
+                    crate::rstb_slice::slice_enveloped_rstb(
+                        nux_model3d::RAW_MODEL3D_PBR_RSTB,
+                        crate::rstb_slice::TargetProfile::WebGlsl,
+                        "model3d_pbr.rstb",
+                    ),
+                    &[GpuCanvasShaderProfile::WebGl2],
+                ),
                 "apple_metal" => (
                     make_enveloped_slice(
                         nux_model3d::RAW_MODEL3D_PBR_RSTB,
@@ -1506,6 +1522,20 @@ mod tests {
         assert!(
             decode_builtin_pbr_artifact(&web, GpuCanvasShaderProfile::TrustedAppleMetal).is_err()
         );
+        let web_wgsl = crate::rstb_slice::slice_enveloped_rstb(
+            full,
+            crate::rstb_slice::TargetProfile::WebWgsl,
+            "model3d_pbr.rstb",
+        );
+        assert!(decode_builtin_pbr_artifact(&web_wgsl, GpuCanvasShaderProfile::WebGpu).is_ok());
+        assert!(decode_builtin_pbr_artifact(&web_wgsl, GpuCanvasShaderProfile::WebGl2).is_err());
+        let web_glsl = crate::rstb_slice::slice_enveloped_rstb(
+            full,
+            crate::rstb_slice::TargetProfile::WebGlsl,
+            "model3d_pbr.rstb",
+        );
+        assert!(decode_builtin_pbr_artifact(&web_glsl, GpuCanvasShaderProfile::WebGl2).is_ok());
+        assert!(decode_builtin_pbr_artifact(&web_glsl, GpuCanvasShaderProfile::WebGpu).is_err());
         let apple = make_enveloped_slice(full, crate::shader_asset::RstbTargetProfile::AppleMetal);
         assert_eq!(
             <[u8; 32]>::from(Sha256::digest(&apple)),

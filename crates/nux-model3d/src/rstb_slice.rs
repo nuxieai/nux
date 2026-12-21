@@ -21,6 +21,8 @@ const NUX_INTERFACE_SECTION: u8 = 129;
 pub(crate) enum TargetProfile {
     All,
     Web,
+    WebWgsl,
+    WebGlsl,
     AppleMetal,
     AndroidVulkan,
 }
@@ -32,11 +34,16 @@ impl TargetProfile {
         let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
         let force_all = env::var_os("CARGO_FEATURE_BUILTIN_SHADERS_ALL").is_some();
         let need_wgsl = env::var_os("CARGO_FEATURE_BUILTIN_SHADERS_WGSL").is_some();
+        let need_glsl = env::var_os("CARGO_FEATURE_BUILTIN_SHADERS_GLSL").is_some();
         let need_spirv = env::var_os("CARGO_FEATURE_BUILTIN_SHADERS_SPIRV").is_some();
         if force_all {
             Self::All
         } else if arch == "wasm32" {
-            Self::Web
+            match (need_wgsl, need_glsl) {
+                (true, false) => Self::WebWgsl,
+                (false, true) => Self::WebGlsl,
+                (true, true) | (false, false) => Self::Web,
+            }
         } else if need_wgsl {
             Self::All
         } else if os == "ios" {
@@ -60,6 +67,14 @@ impl TargetProfile {
                 WGSL_SOURCE_TARGET
                     | WGSL_BINDING_MAP_TARGET
                     | WEBGL2_SOURCE_TARGET
+                    | WEBGL2_BINDING_MAP_TARGET
+                    | WEBGL2_VERTEX_FIXUP_TARGET
+                    | WEBGL2_FRAGMENT_FIXUP_TARGET
+            ),
+            Self::WebWgsl => matches!(target, WGSL_SOURCE_TARGET | WGSL_BINDING_MAP_TARGET),
+            Self::WebGlsl => matches!(
+                target,
+                WEBGL2_SOURCE_TARGET
                     | WEBGL2_BINDING_MAP_TARGET
                     | WEBGL2_VERTEX_FIXUP_TARGET
                     | WEBGL2_FRAGMENT_FIXUP_TARGET
@@ -89,7 +104,7 @@ impl TargetProfile {
                     | SUPPLEMENTAL_REFLECTION_SECTION
                     | NUX_INTERFACE_SECTION
             ),
-            Self::Web | Self::AndroidVulkan => matches!(
+            Self::Web | Self::WebWgsl | Self::WebGlsl | Self::AndroidVulkan => matches!(
                 tag,
                 TEXTURE_SAMPLER_PAIR_SECTION | ENTRY_BINDINGS_SECTION | NUX_INTERFACE_SECTION
             ),

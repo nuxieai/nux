@@ -22,6 +22,10 @@ fn main() {
         generate_vulkan_spirv_module()
             .unwrap_or_else(|error| panic!("materialize frozen Vulkan SPIR-V module: {error}"));
     }
+    if env::var_os("CARGO_FEATURE_NATIVE_WEBGPU_EXPERIMENTAL").is_some() {
+        generate_webgpu_wgsl_sources()
+            .unwrap_or_else(|error| panic!("materialize minified WebGPU WGSL modules: {error}"));
+    }
     if env::var_os("CARGO_FEATURE_NATIVE_METAL_EXPERIMENTAL").is_none() {
         return;
     }
@@ -319,6 +323,92 @@ fn generate_vulkan_spirv_module() -> io::Result<()> {
     }
 
     fs::write(output.join("vulkan_spirv_embedded.rs"), generated)
+}
+
+const WEBGPU_WGSL_SHADERS: &[&str] = &[
+    "atomic_draw_atlas_blit.webgpu_fixedcolor_frag.wgsl",
+    "atomic_draw_atlas_blit.webgpu_frag.wgsl",
+    "atomic_draw_atlas_blit.webgpu_vert.wgsl",
+    "atomic_draw_image_mesh.webgpu_fixedcolor_frag.wgsl",
+    "atomic_draw_image_mesh.webgpu_frag.wgsl",
+    "atomic_draw_image_mesh.webgpu_vert.wgsl",
+    "atomic_draw_image_rect.webgpu_fixedcolor_frag.wgsl",
+    "atomic_draw_image_rect.webgpu_frag.wgsl",
+    "atomic_draw_image_rect.webgpu_vert.wgsl",
+    "atomic_draw_interior_triangles.webgpu_fixedcolor_frag.wgsl",
+    "atomic_draw_interior_triangles.webgpu_frag.wgsl",
+    "atomic_draw_interior_triangles.webgpu_vert.wgsl",
+    "atomic_draw_path.webgpu_fixedcolor_frag.wgsl",
+    "atomic_draw_path.webgpu_frag.wgsl",
+    "atomic_draw_path.webgpu_vert.wgsl",
+    "atomic_init.webgpu_fixedcolor_frag.wgsl",
+    "atomic_init.webgpu_frag.wgsl",
+    "atomic_init.webgpu_vert.wgsl",
+    "atomic_resolve.webgpu_fixedcolor_frag.wgsl",
+    "atomic_resolve.webgpu_vert.wgsl",
+    "atomic_resolve_coalesced.webgpu_frag.wgsl",
+    "atomic_resolve_coalesced.webgpu_vert.wgsl",
+    "blit_texture_as_draw_filtered.webgpu_frag.wgsl",
+    "blit_texture_as_draw_filtered.webgpu_vert.wgsl",
+    "color_ramp.frag.wgsl",
+    "color_ramp.vert.wgsl",
+    "draw_depthstencil_atlas_blit.webgpu_fixedcolor_frag.wgsl",
+    "draw_depthstencil_atlas_blit.webgpu_frag.wgsl",
+    "draw_depthstencil_atlas_blit.webgpu_noclipdistance_vert.wgsl",
+    "draw_depthstencil_atlas_blit.webgpu_nossbo_noclipdistance_vert.wgsl",
+    "draw_depthstencil_atlas_blit.webgpu_nossbo_vert.wgsl",
+    "draw_depthstencil_atlas_blit.webgpu_vert.wgsl",
+    "draw_depthstencil_image_mesh.webgpu_fixedcolor_frag.wgsl",
+    "draw_depthstencil_image_mesh.webgpu_frag.wgsl",
+    "draw_depthstencil_image_mesh.webgpu_noclipdistance_vert.wgsl",
+    "draw_depthstencil_image_mesh.webgpu_vert.wgsl",
+    "draw_depthstencil_path.webgpu_fixedcolor_frag.wgsl",
+    "draw_depthstencil_path.webgpu_frag.wgsl",
+    "draw_depthstencil_path.webgpu_noclipdistance_vert.wgsl",
+    "draw_depthstencil_path.webgpu_nossbo_noclipdistance_vert.wgsl",
+    "draw_depthstencil_path.webgpu_nossbo_vert.wgsl",
+    "draw_depthstencil_path.webgpu_vert.wgsl",
+    "draw_depthstencil_triangles_nocolor.frag.wgsl",
+    "draw_depthstencil_triangles_nocolor.vert.wgsl",
+    "render_atlas.webgpu_nossbo_vert.wgsl",
+    "render_atlas.webgpu_vert.wgsl",
+    "render_atlas_fill.webgpu_frag.wgsl",
+    "render_atlas_stroke.webgpu_frag.wgsl",
+    "tessellate.webgpu_frag.wgsl",
+    "tessellate.webgpu_nossbo_vert.wgsl",
+    "tessellate.webgpu_vert.wgsl",
+];
+
+/// Strip leading/trailing indentation and blank lines from precompiled WGSL
+/// modules without altering any token, newline boundary, or `@id(N) override`
+/// declaration. Checked-in `src/generated/*.wgsl` remain untouched for
+/// `renderer-shaders-check`.
+fn strip_wgsl_whitespace(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(trimmed);
+    }
+    out
+}
+
+fn generate_webgpu_wgsl_sources() -> io::Result<()> {
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("webgpu_wgsl");
+    fs::create_dir_all(&output)?;
+    for name in WEBGPU_WGSL_SHADERS {
+        let rel = format!("src/generated/{name}");
+        println!("cargo:rerun-if-changed={rel}");
+        let raw = fs::read_to_string(&rel)?;
+        let stripped = strip_wgsl_whitespace(&raw);
+        fs::write(output.join(name), stripped)?;
+    }
+    Ok(())
 }
 
 fn shader_batch_inputs(shader_dir: &std::path::Path) -> io::Result<Vec<PathBuf>> {

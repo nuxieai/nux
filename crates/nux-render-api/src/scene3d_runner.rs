@@ -3299,12 +3299,14 @@ mod tests {
 
     #[test]
     fn embedded_scene3d_builtins_match_target_slice_and_decode() {
-        let (slice_target, expected_profiles): (
-            Option<crate::shader_asset::RstbTargetProfile>,
+        let (expected_pbr, expected_shadow, expected_profiles): (
+            Vec<u8>,
+            Vec<u8>,
             &[GpuCanvasShaderProfile],
         ) = match nux_model3d::EMBEDDED_SHADER_PROFILE {
             "all" => (
-                None,
+                nux_model3d::RAW_SCENE3D_PBR_RSTB.to_vec(),
+                nux_model3d::RAW_SCENE3D_SHADOW_RSTB.to_vec(),
                 &[
                     GpuCanvasShaderProfile::WebGpu,
                     GpuCanvasShaderProfile::WebGl2,
@@ -3313,29 +3315,68 @@ mod tests {
                 ],
             ),
             "web" => (
-                Some(crate::shader_asset::RstbTargetProfile::Web),
+                make_enveloped_slice(
+                    nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    crate::shader_asset::RstbTargetProfile::Web,
+                ),
+                make_enveloped_slice(
+                    nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
+                    crate::shader_asset::RstbTargetProfile::Web,
+                ),
                 &[
                     GpuCanvasShaderProfile::WebGpu,
                     GpuCanvasShaderProfile::WebGl2,
                 ],
             ),
+            "web_wgsl" => (
+                crate::rstb_slice::slice_enveloped_rstb(
+                    nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    crate::rstb_slice::TargetProfile::WebWgsl,
+                    "scene3d_pbr.rstb",
+                ),
+                crate::rstb_slice::slice_enveloped_rstb(
+                    nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
+                    crate::rstb_slice::TargetProfile::WebWgsl,
+                    "scene3d_shadow.rstb",
+                ),
+                &[GpuCanvasShaderProfile::WebGpu],
+            ),
+            "web_glsl" => (
+                crate::rstb_slice::slice_enveloped_rstb(
+                    nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    crate::rstb_slice::TargetProfile::WebGlsl,
+                    "scene3d_pbr.rstb",
+                ),
+                crate::rstb_slice::slice_enveloped_rstb(
+                    nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
+                    crate::rstb_slice::TargetProfile::WebGlsl,
+                    "scene3d_shadow.rstb",
+                ),
+                &[GpuCanvasShaderProfile::WebGl2],
+            ),
             "apple_metal" => (
-                Some(crate::shader_asset::RstbTargetProfile::AppleMetal),
+                make_enveloped_slice(
+                    nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    crate::shader_asset::RstbTargetProfile::AppleMetal,
+                ),
+                make_enveloped_slice(
+                    nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
+                    crate::shader_asset::RstbTargetProfile::AppleMetal,
+                ),
                 &[GpuCanvasShaderProfile::TrustedAppleMetal],
             ),
             "android_vulkan" => (
-                Some(crate::shader_asset::RstbTargetProfile::AndroidVulkan),
+                make_enveloped_slice(
+                    nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    crate::shader_asset::RstbTargetProfile::AndroidVulkan,
+                ),
+                make_enveloped_slice(
+                    nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
+                    crate::shader_asset::RstbTargetProfile::AndroidVulkan,
+                ),
                 &[GpuCanvasShaderProfile::TrustedVulkanSpirV],
             ),
             other => panic!("unexpected EMBEDDED_SHADER_PROFILE {other}"),
-        };
-        let expected_pbr = match slice_target {
-            None => nux_model3d::RAW_SCENE3D_PBR_RSTB.to_vec(),
-            Some(target) => make_enveloped_slice(nux_model3d::RAW_SCENE3D_PBR_RSTB, target),
-        };
-        let expected_shadow = match slice_target {
-            None => nux_model3d::RAW_SCENE3D_SHADOW_RSTB.to_vec(),
-            Some(target) => make_enveloped_slice(nux_model3d::RAW_SCENE3D_SHADOW_RSTB, target),
         };
         let embedded_pbr = nux_model3d::scene3d_pbr_shader_rstb();
         let embedded_shadow = nux_model3d::scene3d_shadow_shader_rstb();
@@ -3369,6 +3410,20 @@ mod tests {
         let pbr_web = make_enveloped_slice(pbr, crate::shader_asset::RstbTargetProfile::Web);
         assert!(decode_builtin_scene3d_pbr_artifact(&pbr_web, GpuCanvasShaderProfile::WebGpu).is_ok());
         assert!(decode_builtin_scene3d_pbr_artifact(&pbr_web, GpuCanvasShaderProfile::WebGl2).is_ok());
+        let pbr_wgsl = crate::rstb_slice::slice_enveloped_rstb(
+            pbr,
+            crate::rstb_slice::TargetProfile::WebWgsl,
+            "scene3d_pbr.rstb",
+        );
+        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_wgsl, GpuCanvasShaderProfile::WebGpu).is_ok());
+        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_wgsl, GpuCanvasShaderProfile::WebGl2).is_err());
+        let pbr_glsl = crate::rstb_slice::slice_enveloped_rstb(
+            pbr,
+            crate::rstb_slice::TargetProfile::WebGlsl,
+            "scene3d_pbr.rstb",
+        );
+        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_glsl, GpuCanvasShaderProfile::WebGl2).is_ok());
+        assert!(decode_builtin_scene3d_pbr_artifact(&pbr_glsl, GpuCanvasShaderProfile::WebGpu).is_err());
         let pbr_apple =
             make_enveloped_slice(pbr, crate::shader_asset::RstbTargetProfile::AppleMetal);
         assert_eq!(
@@ -3405,6 +3460,32 @@ mod tests {
         assert!(
             decode_builtin_scene3d_shadow_artifact(&shadow_web, GpuCanvasShaderProfile::WebGl2)
                 .is_ok()
+        );
+        let shadow_wgsl = crate::rstb_slice::slice_enveloped_rstb(
+            shadow,
+            crate::rstb_slice::TargetProfile::WebWgsl,
+            "scene3d_shadow.rstb",
+        );
+        assert!(
+            decode_builtin_scene3d_shadow_artifact(&shadow_wgsl, GpuCanvasShaderProfile::WebGpu)
+                .is_ok()
+        );
+        assert!(
+            decode_builtin_scene3d_shadow_artifact(&shadow_wgsl, GpuCanvasShaderProfile::WebGl2)
+                .is_err()
+        );
+        let shadow_glsl = crate::rstb_slice::slice_enveloped_rstb(
+            shadow,
+            crate::rstb_slice::TargetProfile::WebGlsl,
+            "scene3d_shadow.rstb",
+        );
+        assert!(
+            decode_builtin_scene3d_shadow_artifact(&shadow_glsl, GpuCanvasShaderProfile::WebGl2)
+                .is_ok()
+        );
+        assert!(
+            decode_builtin_scene3d_shadow_artifact(&shadow_glsl, GpuCanvasShaderProfile::WebGpu)
+                .is_err()
         );
         let shadow_apple =
             make_enveloped_slice(shadow, crate::shader_asset::RstbTargetProfile::AppleMetal);

@@ -61,11 +61,13 @@ pub(crate) mod backend_port_spirv_header_generator;
 #[path = "mechanical_port/shader-build-authority/renderer_src_shaders_wgsl_to_header_py__generator.rs"]
 pub(crate) mod backend_port_wgsl_header_generator;
 
-// The pinned WebGPU product compiles GL's load_store_actions_ext.cpp as a
-// direct source dependency. Keep its exclusive WebGL2 owner in the assigned
-// target and compile that prerequisite for WebGPU as well.
+// The pinned WebGPU product compiles GL's load_store_actions_ext.cpp only for
+// the Wagyu extension (`#ifdef RIVE_WAGYU`, feature `native-wagyu-experimental`).
+// Keep its exclusive WebGL2 owner in the assigned target and compile that
+// prerequisite for Wagyu (and WebGPU unit tests) as well.
 #[cfg(any(
-    feature = "native-webgpu-experimental",
+    all(test, feature = "native-webgpu-experimental"),
+    feature = "native-wagyu-experimental",
     feature = "native-webgl2-experimental"
 ))]
 pub(crate) mod webgl2 {

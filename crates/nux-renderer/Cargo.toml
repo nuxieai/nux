@@ -54,6 +54,9 @@ native-webgl2-experimental = [
     "dep:wasm-bindgen",
     "dep:web-time",
     "dep:web-sys",
+    "dep:nux-model3d",
+    "nux-model3d/builtin-shaders-glsl",
+    "nux-render-api/builtin-shaders-glsl",
 ]
 # Retains the pinned vendor-Wagyu conditional branches independently from the
 # native Dawn/WebGPU product selection.
@@ -79,7 +82,6 @@ ore-gl = []
 
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
-libc = { version = "0.2", optional = true }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
 nux-image-codec = { path = "../nux-image-codec", default-features = false }
 nux-render-api = { path = "../nux-render-api" }
@@ -91,6 +93,9 @@ sha2 = "0.10"
 [build-dependencies]
 flate2 = "1"
 regex = "1"
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ash = { version = "=0.38.0", optional = true }
@@ -121,6 +126,10 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { version = "0.3", optional = true }
+# Single-backend browser WebGPU / WebGL2 builds slice `nux-model3d`'s embedded
+# PBR/shadow RSTBs to WGSL-only or GLSL-only even when a consumer enables
+# `nux-renderer/renderer-{webgpu,webgl2}` directly.
+nux-model3d = { path = "../nux-model3d", default-features = false, optional = true }
 raw-window-handle = "0.6"
 wasm-bindgen = { version = "0.2.126", optional = true }
 web-time = { version = "1.1.0", optional = true }

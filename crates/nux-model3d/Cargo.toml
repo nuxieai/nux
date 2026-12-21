@@ -15,11 +15,18 @@ software-decoders = ["nux-image-codec/software-decoders"]
 # Android Vulkan SPIR-V) in embedded built-in RSTBs regardless of target OS.
 builtin-shaders-all = []
 # Ensure WGSL variants are retained in embedded built-in RSTBs. On `wasm32`,
-# the Web slice already includes WGSL + WebGL2; on native mobile targets
-# (iOS/Android using native Dawn WebGPU), this retains the canonical full
-# 4-backend bundle so both WGSL and pinned native Metal/Vulkan provenance
-# digests stay intact.
+# enabling this without `builtin-shaders-glsl` slices built-in RSTBs to
+# WGSL-only (`targets = [0, 16]`); enabling both or neither retains both Web
+# backends (`Web`). On native mobile targets (iOS/Android using native Dawn
+# WebGPU), this retains the canonical full 4-backend bundle so both WGSL and
+# pinned native Metal/Vulkan provenance digests stay intact.
 builtin-shaders-wgsl = []
+# Ensure WebGL2 GLSL variants are retained in embedded built-in RSTBs. On
+# `wasm32`, enabling this without `builtin-shaders-wgsl` slices built-in RSTBs
+# to WebGL2 GLSL-only (`targets = [1, 11, 14, 15]`); enabling both or neither
+# retains both Web backends (`Web`). On native targets this feature is a no-op
+# (use `builtin-shaders-all` to force all 4 backends on mobile).
+builtin-shaders-glsl = []
 # Ensure Vulkan SPIR-V variants are retained in embedded built-in RSTBs. On
 # `android`, the AndroidVulkan slice already includes SPIR-V; on `ios`
 # (MoltenVK / native Vulkan), this retains the canonical full 4-backend bundle

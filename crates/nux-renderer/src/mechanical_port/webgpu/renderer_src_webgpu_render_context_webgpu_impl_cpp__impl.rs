@@ -41,7 +41,9 @@ use super::webgpu_wagyu_decl::{
     WGPUTextureUsage_WagyuInputAttachment, WGPUTextureUsage_WagyuMSAAResolveSource,
     WGPUTextureUsage_WagyuTransientAttachment,
 };
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 use crate::mechanical_port::webgl2::load_store_actions_ext_decl::LoadStoreActionsEXT;
+#[cfg(feature = "native-wagyu-experimental")]
 use crate::mechanical_port::webgl2::load_store_actions_ext_impl::{
     BuildLoadActionsEXT, BuildLoadStoreEXTGLSL,
 };
@@ -109,6 +111,66 @@ fn stringView(value: &str) -> WGPUStringView {
     }
 }
 
+#[allow(clippy::panic)]
+const fn wgsl_utf8(bytes: &'static [u8]) -> &'static str {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => panic!("build.rs emitted non-UTF-8 WGSL"),
+    }
+}
+
+const WGSL_ATOMIC_DRAW_ATLAS_BLIT_WEBGPU_FIXEDCOLOR_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_atlas_blit.webgpu_fixedcolor_frag.wgsl")));
+const WGSL_ATOMIC_DRAW_ATLAS_BLIT_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_atlas_blit.webgpu_frag.wgsl")));
+const WGSL_ATOMIC_DRAW_ATLAS_BLIT_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_atlas_blit.webgpu_vert.wgsl")));
+const WGSL_ATOMIC_DRAW_IMAGE_MESH_WEBGPU_FIXEDCOLOR_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_image_mesh.webgpu_fixedcolor_frag.wgsl")));
+const WGSL_ATOMIC_DRAW_IMAGE_MESH_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_image_mesh.webgpu_frag.wgsl")));
+const WGSL_ATOMIC_DRAW_IMAGE_MESH_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_image_mesh.webgpu_vert.wgsl")));
+const WGSL_ATOMIC_DRAW_IMAGE_RECT_WEBGPU_FIXEDCOLOR_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_image_rect.webgpu_fixedcolor_frag.wgsl")));
+const WGSL_ATOMIC_DRAW_IMAGE_RECT_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_image_rect.webgpu_frag.wgsl")));
+const WGSL_ATOMIC_DRAW_IMAGE_RECT_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_image_rect.webgpu_vert.wgsl")));
+const WGSL_ATOMIC_DRAW_INTERIOR_TRIANGLES_WEBGPU_FIXEDCOLOR_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_interior_triangles.webgpu_fixedcolor_frag.wgsl")));
+const WGSL_ATOMIC_DRAW_INTERIOR_TRIANGLES_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_interior_triangles.webgpu_frag.wgsl")));
+const WGSL_ATOMIC_DRAW_INTERIOR_TRIANGLES_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_interior_triangles.webgpu_vert.wgsl")));
+const WGSL_ATOMIC_DRAW_PATH_WEBGPU_FIXEDCOLOR_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_path.webgpu_fixedcolor_frag.wgsl")));
+const WGSL_ATOMIC_DRAW_PATH_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_path.webgpu_frag.wgsl")));
+const WGSL_ATOMIC_DRAW_PATH_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_draw_path.webgpu_vert.wgsl")));
+const WGSL_ATOMIC_INIT_WEBGPU_FIXEDCOLOR_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_init.webgpu_fixedcolor_frag.wgsl")));
+const WGSL_ATOMIC_INIT_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_init.webgpu_frag.wgsl")));
+const WGSL_ATOMIC_INIT_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_init.webgpu_vert.wgsl")));
+const WGSL_ATOMIC_RESOLVE_WEBGPU_FIXEDCOLOR_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_resolve.webgpu_fixedcolor_frag.wgsl")));
+const WGSL_ATOMIC_RESOLVE_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_resolve.webgpu_vert.wgsl")));
+const WGSL_ATOMIC_RESOLVE_COALESCED_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_resolve_coalesced.webgpu_frag.wgsl")));
+const WGSL_ATOMIC_RESOLVE_COALESCED_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/atomic_resolve_coalesced.webgpu_vert.wgsl")));
+const WGSL_BLIT_TEXTURE_AS_DRAW_FILTERED_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/blit_texture_as_draw_filtered.webgpu_frag.wgsl")));
+const WGSL_BLIT_TEXTURE_AS_DRAW_FILTERED_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/blit_texture_as_draw_filtered.webgpu_vert.wgsl")));
+const WGSL_COLOR_RAMP_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/color_ramp.frag.wgsl")));
+const WGSL_COLOR_RAMP_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/color_ramp.vert.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_FIXEDCOLOR_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_atlas_blit.webgpu_fixedcolor_frag.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_atlas_blit.webgpu_frag.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_NOCLIPDISTANCE_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_atlas_blit.webgpu_noclipdistance_vert.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_NOSSBO_NOCLIPDISTANCE_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_atlas_blit.webgpu_nossbo_noclipdistance_vert.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_NOSSBO_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_atlas_blit.webgpu_nossbo_vert.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_atlas_blit.webgpu_vert.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_IMAGE_MESH_WEBGPU_FIXEDCOLOR_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_image_mesh.webgpu_fixedcolor_frag.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_IMAGE_MESH_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_image_mesh.webgpu_frag.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_IMAGE_MESH_WEBGPU_NOCLIPDISTANCE_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_image_mesh.webgpu_noclipdistance_vert.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_IMAGE_MESH_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_image_mesh.webgpu_vert.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_FIXEDCOLOR_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_path.webgpu_fixedcolor_frag.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_path.webgpu_frag.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_NOCLIPDISTANCE_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_path.webgpu_noclipdistance_vert.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_NOSSBO_NOCLIPDISTANCE_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_path.webgpu_nossbo_noclipdistance_vert.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_NOSSBO_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_path.webgpu_nossbo_vert.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_path.webgpu_vert.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_TRIANGLES_NOCOLOR_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_triangles_nocolor.frag.wgsl")));
+const WGSL_DRAW_DEPTHSTENCIL_TRIANGLES_NOCOLOR_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/draw_depthstencil_triangles_nocolor.vert.wgsl")));
+const WGSL_RENDER_ATLAS_WEBGPU_NOSSBO_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/render_atlas.webgpu_nossbo_vert.wgsl")));
+const WGSL_RENDER_ATLAS_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/render_atlas.webgpu_vert.wgsl")));
+const WGSL_RENDER_ATLAS_FILL_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/render_atlas_fill.webgpu_frag.wgsl")));
+const WGSL_RENDER_ATLAS_STROKE_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/render_atlas_stroke.webgpu_frag.wgsl")));
+const WGSL_TESSELLATE_WEBGPU_FRAG: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/tessellate.webgpu_frag.wgsl")));
+const WGSL_TESSELLATE_WEBGPU_NOSSBO_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/tessellate.webgpu_nossbo_vert.wgsl")));
+const WGSL_TESSELLATE_WEBGPU_VERT: &str = wgsl_utf8(include_bytes!(concat!(env!("OUT_DIR"), "/webgpu_wgsl/tessellate.webgpu_vert.wgsl")));
+
 fn compileShaderModuleWGSL(device: &Device, source: &str, label: &str) -> ShaderModule {
     let mut shaderSource = WGPUShaderSourceWGSL::default();
     shaderSource.code = stringView(source);
@@ -118,6 +180,7 @@ fn compileShaderModuleWGSL(device: &Device, source: &str, label: &str) -> Shader
     unsafe { device.CreateShaderModule(&descriptor) }
 }
 
+#[cfg(feature = "native-wagyu-experimental")]
 fn compileShaderModuleWagyu(
     device: &Device,
     source: &str,
@@ -140,6 +203,7 @@ fn compileShaderModuleWagyu(
     unsafe { device.CreateShaderModule(&descriptor) }
 }
 
+#[cfg(feature = "native-wagyu-experimental")]
 fn compileShaderModuleWagyuRaw(device: &Device, source: &str) -> ShaderModule {
     compileShaderModuleWagyu(
         device,
@@ -148,85 +212,143 @@ fn compileShaderModuleWagyuRaw(device: &Device, source: &str) -> ShaderModule {
     )
 }
 
-// Exact identifiers emitted by the pinned shader minifier. The accompanying
-// `*.exports.h` names match the header-embedded GLSL payloads shared with WebGL2; tests below
-// pin these values back to those generated outputs.
+// Exact identifiers emitted by the pinned shader minifier (upstream `#ifdef RIVE_WAGYU`).
+// The accompanying `*.exports.h` names match the header-embedded GLSL payloads shared
+// with WebGL2; tests below pin these values back to those generated outputs.
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_VERTEX: &str = "BB";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_FRAGMENT: &str = "EB";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_POST_INVERT_Y: &str = "OC";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_DISABLE_SHADER_STORAGE_BUFFERS: &str = "WF";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_DRAW_PATH: &str = "SD";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ENABLE_FEATHER: &str = "IB";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ENABLE_INSTANCE_INDEX: &str = "HE";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_BASE_INSTANCE_UNIFORM_NAME: &str = "IE";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ATLAS_FEATHERED_FILL: &str = "PC";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ATLAS_FEATHERED_STROKE: &str = "TC";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_CLEAR_COLOR: &str = "DF";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_LOAD_COLOR: &str = "FF";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_STORE_COLOR: &str = "KE";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_CLEAR_COVERAGE: &str = "LE";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_CLEAR_CLIP: &str = "DG";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ENABLE_CLIPPING: &str = "N";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ENABLE_CLIP_RECT: &str = "AB";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ENABLE_ADVANCED_BLEND: &str = "H";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ENABLE_EVEN_ODD: &str = "XC";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ENABLE_NESTED_CLIPPING: &str = "DD";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ENABLE_HSL_BLEND_MODES: &str = "GC";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ENABLE_DITHER: &str = "PB";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ENABLE_ANGULAR_GRADIENT: &str = "JE";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_ENABLE_MODULATED_IMAGE: &str = "GB";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_TARGET_SPIRV: &str = "EC";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_USE_WEBGPU_SAMPLERS: &str = "VF";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_PLS_IMPL_EXT_NATIVE: &str = "YF";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_PLS_IMPL_NONE: &str = "AG";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_PLS_IMPL_SUBPASS_LOAD: &str = "ZF";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_DRAW_INTERIOR_TRIANGLES: &str = "DB";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_FEATHER_ATLAS_BLIT: &str = "FB";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_DRAW_IMAGE: &str = "SE";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_DRAW_IMAGE_RECT: &str = "ED";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_DRAW_IMAGE_MESH: &str = "OB";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_FIXED_FUNCTION_COLOR_OUTPUT: &str = "Q";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_CLOCKWISE_FILL: &str = "ME";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_BORROWED_COVERAGE_PASS: &str = "FC";
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_OPTIONALLY_FLAT: &str = "NB";
+#[cfg(feature = "native-wagyu-experimental")]
 const BASE_INSTANCE_UNIFORM_NAME: &str = "nrdp_BaseInstance";
 
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 const GLSL_GLSL: &str = include_str!("../webgl2/source/generated_glsl_embedded/glsl.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_CONSTANTS: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/constants.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_FLUSH_UNIFORMS: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/flush_uniforms.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_COMMON: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/common.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_COLOR_RAMP: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/color_ramp.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_BEZIER_UTILS: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/bezier_utils.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_TESSELLATE: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/tessellate.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_RENDER_ATLAS: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/render_atlas.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_PLS_LOAD_STORE_EXT: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/pls_load_store_ext.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_ADVANCED_BLEND: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/advanced_blend.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_DRAW_PATH_COMMON: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/draw_path_common.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_GRADIENT_PACKING_COMMON: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/gradient_packing_common.minified.glsl");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_DRAW_PATH_VERT: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/draw_path.minified.vert");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_DRAW_RASTER_ORDER_PATH_FRAG: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/draw_raster_order_path.minified.frag");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_DRAW_CLOCKWISE_PATH_FRAG: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/draw_clockwise_path.minified.frag");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_DRAW_CLOCKWISE_CLIP_FRAG: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/draw_clockwise_clip.minified.frag");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_DRAW_IMAGE_MESH_VERT: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/draw_image_mesh.minified.vert");
+#[cfg(feature = "native-wagyu-experimental")]
 const GLSL_DRAW_MESH_FRAG: &str =
     include_str!("../webgl2/source/generated_glsl_embedded/draw_mesh.minified.frag");
 
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 fn appendGlslParts(output: &mut String, parts: &[&str]) {
     for part in parts {
         output.push_str(part);
@@ -234,6 +356,7 @@ fn appendGlslParts(output: &mut String, parts: &[&str]) {
     }
 }
 
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 fn loadStoreEXTPipelineKey(actions: LoadStoreActionsEXT, format: TextureFormat) -> u32 {
     const ACTION_BITS: u32 = 5;
     assert_eq!(format.0 << ACTION_BITS >> ACTION_BITS, format.0);
@@ -457,6 +580,7 @@ fn checkedScissorRect(bounds: &IAABB) -> [u32; 4] {
     [left, top, width, height]
 }
 
+#[cfg(feature = "native-wagyu-experimental")]
 fn newLoadStoreEXTPipeline(
     context: &RenderContextWebGPUImpl,
     actions: LoadStoreActionsEXT,
@@ -908,12 +1032,12 @@ fn newBlitTextureAsDrawPipeline(context: &RenderContextWebGPUImpl) -> BlitTextur
 
     let vertex = compileShaderModuleWGSL(
         &device,
-        include_str!("../../generated/blit_texture_as_draw_filtered.webgpu_vert.wgsl"),
+        WGSL_BLIT_TEXTURE_AS_DRAW_FILTERED_WEBGPU_VERT,
         "blit_texture_as_draw_filtered.webgpu.vert",
     );
     let fragment = compileShaderModuleWGSL(
         &device,
-        include_str!("../../generated/blit_texture_as_draw_filtered.webgpu_frag.wgsl"),
+        WGSL_BLIT_TEXTURE_AS_DRAW_FILTERED_WEBGPU_FRAG,
         "blit_texture_as_draw_filtered.webgpu.frag",
     );
     let mut colorTarget = WGPUColorTargetState::default();
@@ -1927,12 +2051,14 @@ pub(crate) fn makeDrawPipeline(
     unsafe { context.m_device.CreateRenderPipeline(&descriptor) }
 }
 
+#[cfg(any(test, feature = "native-wagyu-experimental"))]
 fn addGlslDefine(output: &mut String, name: &str) {
     output.push_str("#define ");
     output.push_str(name);
     output.push_str(" true\n");
 }
 
+#[cfg(feature = "native-wagyu-experimental")]
 #[allow(clippy::too_many_arguments)]
 fn compilePLSDrawShaders(
     context: &RenderContextWebGPUImpl,
@@ -2252,106 +2378,108 @@ pub(crate) fn newDrawPipeline(
         .collect();
 
     let fixedColor = shaderMiscFlags.has(ShaderMiscFlags::fixedFunctionColorOutput);
-    let (_ownedPlsModules, vertexModule, fragmentModule, vertexSource, fragmentSource) =
-        match interlockMode {
+    let (_ownedPlsModules, vertexModule, fragmentModule, vertexSource, fragmentSource): (
+        Option<(ShaderModule, ShaderModule)>,
+        super::webgpu_decl::WGPUShaderModule,
+        super::webgpu_decl::WGPUShaderModule,
+        Option<&'static str>,
+        Option<&'static str>,
+    ) = match interlockMode {
             InterlockMode::rasterOrdering | InterlockMode::clockwise => {
-                let (vertex, fragment) = compilePLSDrawShaders(
-                    context,
-                    drawType,
-                    shaderFeatures,
-                    interlockMode,
-                    shaderMiscFlags,
-                    targetIsGLFBO0,
-                );
-                let vertexRaw = vertex.Get();
-                let fragmentRaw = fragment.Get();
-                (Some((vertex, fragment)), vertexRaw, fragmentRaw, None, None)
+                #[cfg(feature = "native-wagyu-experimental")]
+                {
+                    let (vertex, fragment) = compilePLSDrawShaders(
+                        context,
+                        drawType,
+                        shaderFeatures,
+                        interlockMode,
+                        shaderMiscFlags,
+                        targetIsGLFBO0,
+                    );
+                    let vertexRaw = vertex.Get();
+                    let fragmentRaw = fragment.Get();
+                    (Some((vertex, fragment)), vertexRaw, fragmentRaw, None, None)
+                }
+                #[cfg(not(feature = "native-wagyu-experimental"))]
+                {
+                    unreachable!("PLS interlock modes require RIVE_WAGYU")
+                }
             }
         InterlockMode::atomics => {
             let (vertex, fragment, vertexLabel, fragmentLabel) = match drawType {
                 DrawType::midpointFanPatches
                 | DrawType::midpointFanCenterAAPatches
                 | DrawType::outerCurvePatches => (
-                    include_str!("../../generated/atomic_draw_path.webgpu_vert.wgsl"),
+                    WGSL_ATOMIC_DRAW_PATH_WEBGPU_VERT,
                     if fixedColor {
-                        include_str!("../../generated/atomic_draw_path.webgpu_fixedcolor_frag.wgsl")
+                        WGSL_ATOMIC_DRAW_PATH_WEBGPU_FIXEDCOLOR_FRAG
                     } else {
-                        include_str!("../../generated/atomic_draw_path.webgpu_frag.wgsl")
+                        WGSL_ATOMIC_DRAW_PATH_WEBGPU_FRAG
                     },
                     "atomic_draw_path.webgpu.vert",
                     "atomic_draw_path.webgpu.frag",
                 ),
                 DrawType::interiorTriangulation => (
-                    include_str!("../../generated/atomic_draw_interior_triangles.webgpu_vert.wgsl"),
+                    WGSL_ATOMIC_DRAW_INTERIOR_TRIANGLES_WEBGPU_VERT,
                     if fixedColor {
-                        include_str!(
-                            "../../generated/atomic_draw_interior_triangles.webgpu_fixedcolor_frag.wgsl"
-                        )
+                        WGSL_ATOMIC_DRAW_INTERIOR_TRIANGLES_WEBGPU_FIXEDCOLOR_FRAG
                     } else {
-                        include_str!(
-                            "../../generated/atomic_draw_interior_triangles.webgpu_frag.wgsl"
-                        )
+                        WGSL_ATOMIC_DRAW_INTERIOR_TRIANGLES_WEBGPU_FRAG
                     },
                     "atomic_draw_interior_triangles.webgpu.vert",
                     "atomic_draw_interior_triangles.webgpu.frag",
                 ),
                 DrawType::featherAtlasBlit => (
-                    include_str!("../../generated/atomic_draw_atlas_blit.webgpu_vert.wgsl"),
+                    WGSL_ATOMIC_DRAW_ATLAS_BLIT_WEBGPU_VERT,
                     if fixedColor {
-                        include_str!(
-                            "../../generated/atomic_draw_atlas_blit.webgpu_fixedcolor_frag.wgsl"
-                        )
+                        WGSL_ATOMIC_DRAW_ATLAS_BLIT_WEBGPU_FIXEDCOLOR_FRAG
                     } else {
-                        include_str!("../../generated/atomic_draw_atlas_blit.webgpu_frag.wgsl")
+                        WGSL_ATOMIC_DRAW_ATLAS_BLIT_WEBGPU_FRAG
                     },
                     "atomic_draw_atlas_blit.webgpu.vert",
                     "atomic_draw_atlas_blit.webgpu.frag",
                 ),
                 DrawType::imageRect => (
-                    include_str!("../../generated/atomic_draw_image_rect.webgpu_vert.wgsl"),
+                    WGSL_ATOMIC_DRAW_IMAGE_RECT_WEBGPU_VERT,
                     if fixedColor {
-                        include_str!(
-                            "../../generated/atomic_draw_image_rect.webgpu_fixedcolor_frag.wgsl"
-                        )
+                        WGSL_ATOMIC_DRAW_IMAGE_RECT_WEBGPU_FIXEDCOLOR_FRAG
                     } else {
-                        include_str!("../../generated/atomic_draw_image_rect.webgpu_frag.wgsl")
+                        WGSL_ATOMIC_DRAW_IMAGE_RECT_WEBGPU_FRAG
                     },
                     "atomic_draw_image_rect.webgpu.vert",
                     "atomic_draw_image_rect.webgpu.frag",
                 ),
                 DrawType::imageMesh => (
-                    include_str!("../../generated/atomic_draw_image_mesh.webgpu_vert.wgsl"),
+                    WGSL_ATOMIC_DRAW_IMAGE_MESH_WEBGPU_VERT,
                     if fixedColor {
-                        include_str!(
-                            "../../generated/atomic_draw_image_mesh.webgpu_fixedcolor_frag.wgsl"
-                        )
+                        WGSL_ATOMIC_DRAW_IMAGE_MESH_WEBGPU_FIXEDCOLOR_FRAG
                     } else {
-                        include_str!("../../generated/atomic_draw_image_mesh.webgpu_frag.wgsl")
+                        WGSL_ATOMIC_DRAW_IMAGE_MESH_WEBGPU_FRAG
                     },
                     "atomic_draw_image_mesh.webgpu.vert",
                     "atomic_draw_image_mesh.webgpu.frag",
                 ),
                 DrawType::renderPassResolve if fixedColor => (
-                    include_str!("../../generated/atomic_resolve.webgpu_vert.wgsl"),
-                    include_str!("../../generated/atomic_resolve.webgpu_fixedcolor_frag.wgsl"),
+                    WGSL_ATOMIC_RESOLVE_WEBGPU_VERT,
+                    WGSL_ATOMIC_RESOLVE_WEBGPU_FIXEDCOLOR_FRAG,
                     "atomic_resolve.webgpu.vert",
                     "atomic_resolve.webgpu.frag",
                 ),
                 DrawType::renderPassResolve => {
                     assert!(shaderMiscFlags.has(ShaderMiscFlags::coalescedResolveAndTransfer));
                     (
-                        include_str!("../../generated/atomic_resolve_coalesced.webgpu_vert.wgsl"),
-                        include_str!("../../generated/atomic_resolve_coalesced.webgpu_frag.wgsl"),
+                        WGSL_ATOMIC_RESOLVE_COALESCED_WEBGPU_VERT,
+                        WGSL_ATOMIC_RESOLVE_COALESCED_WEBGPU_FRAG,
                         "atomic_resolve_coalesced.webgpu.vert",
                         "atomic_resolve_coalesced.webgpu.frag",
                     )
                 }
                 DrawType::renderPassInitialize => (
-                    include_str!("../../generated/atomic_init.webgpu_vert.wgsl"),
+                    WGSL_ATOMIC_INIT_WEBGPU_VERT,
                     if fixedColor {
-                        include_str!("../../generated/atomic_init.webgpu_fixedcolor_frag.wgsl")
+                        WGSL_ATOMIC_INIT_WEBGPU_FIXEDCOLOR_FRAG
                     } else {
-                        include_str!("../../generated/atomic_init.webgpu_frag.wgsl")
+                        WGSL_ATOMIC_INIT_WEBGPU_FRAG
                     },
                     "atomic_init.webgpu.vert",
                     "atomic_init.webgpu.frag",
@@ -2389,36 +2517,28 @@ pub(crate) fn newDrawPipeline(
                         clipRect,
                     ) {
                         (true, true) => {
-                            include_str!(
-                                "../../generated/draw_depthstencil_path.webgpu_nossbo_vert.wgsl"
-                            )
+                            WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_NOSSBO_VERT
                         }
-                        (true, false) => include_str!(
-                            "../../generated/draw_depthstencil_path.webgpu_nossbo_noclipdistance_vert.wgsl"
-                        ),
+                        (true, false) => WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_NOSSBO_NOCLIPDISTANCE_VERT,
                         (false, true) => {
-                            include_str!("../../generated/draw_depthstencil_path.webgpu_vert.wgsl")
+                            WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_VERT
                         }
-                        (false, false) => include_str!(
-                            "../../generated/draw_depthstencil_path.webgpu_noclipdistance_vert.wgsl"
-                        ),
+                        (false, false) => WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_NOCLIPDISTANCE_VERT,
                     };
                     (
                         vertex,
                         if fixedColor {
-                            include_str!(
-                                "../../generated/draw_depthstencil_path.webgpu_fixedcolor_frag.wgsl"
-                            )
+                            WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_FIXEDCOLOR_FRAG
                         } else {
-                            include_str!("../../generated/draw_depthstencil_path.webgpu_frag.wgsl")
+                            WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_FRAG
                         },
                         "draw_depthstencil_path.webgpu.vert",
                         "draw_depthstencil_path.webgpu.frag",
                     )
                 }
                 DrawType::clipReset => (
-                    include_str!("../../generated/draw_depthstencil_triangles_nocolor.vert.wgsl"),
-                    include_str!("../../generated/draw_depthstencil_triangles_nocolor.frag.wgsl"),
+                    WGSL_DRAW_DEPTHSTENCIL_TRIANGLES_NOCOLOR_VERT,
+                    WGSL_DRAW_DEPTHSTENCIL_TRIANGLES_NOCOLOR_FRAG,
                     "draw_depthstencil_triangles_nocolor.vert",
                     "draw_depthstencil_triangles_nocolor.frag",
                 ),
@@ -2427,31 +2547,19 @@ pub(crate) fn newDrawPipeline(
                         context.m_capabilities.polyfillVertexStorageBuffers,
                         clipRect,
                     ) {
-                        (true, true) => include_str!(
-                            "../../generated/draw_depthstencil_atlas_blit.webgpu_nossbo_vert.wgsl"
-                        ),
-                        (true, false) => include_str!(
-                            "../../generated/draw_depthstencil_atlas_blit.webgpu_nossbo_noclipdistance_vert.wgsl"
-                        ),
+                        (true, true) => WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_NOSSBO_VERT,
+                        (true, false) => WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_NOSSBO_NOCLIPDISTANCE_VERT,
                         (false, true) => {
-                            include_str!(
-                                "../../generated/draw_depthstencil_atlas_blit.webgpu_vert.wgsl"
-                            )
+                            WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_VERT
                         }
-                        (false, false) => include_str!(
-                            "../../generated/draw_depthstencil_atlas_blit.webgpu_noclipdistance_vert.wgsl"
-                        ),
+                        (false, false) => WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_NOCLIPDISTANCE_VERT,
                     };
                     (
                         vertex,
                         if fixedColor {
-                            include_str!(
-                                "../../generated/draw_depthstencil_atlas_blit.webgpu_fixedcolor_frag.wgsl"
-                            )
+                            WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_FIXEDCOLOR_FRAG
                         } else {
-                            include_str!(
-                                "../../generated/draw_depthstencil_atlas_blit.webgpu_frag.wgsl"
-                            )
+                            WGSL_DRAW_DEPTHSTENCIL_ATLAS_BLIT_WEBGPU_FRAG
                         },
                         "draw_depthstencil_atlas_blit.webgpu.vert",
                         "draw_depthstencil_atlas_blit.webgpu.frag",
@@ -2459,29 +2567,21 @@ pub(crate) fn newDrawPipeline(
                 }
                 DrawType::imageMesh => (
                     if clipRect {
-                        include_str!(
-                            "../../generated/draw_depthstencil_image_mesh.webgpu_vert.wgsl"
-                        )
+                        WGSL_DRAW_DEPTHSTENCIL_IMAGE_MESH_WEBGPU_VERT
                     } else {
-                        include_str!(
-                            "../../generated/draw_depthstencil_image_mesh.webgpu_noclipdistance_vert.wgsl"
-                        )
+                        WGSL_DRAW_DEPTHSTENCIL_IMAGE_MESH_WEBGPU_NOCLIPDISTANCE_VERT
                     },
                     if fixedColor {
-                        include_str!(
-                            "../../generated/draw_depthstencil_image_mesh.webgpu_fixedcolor_frag.wgsl"
-                        )
+                        WGSL_DRAW_DEPTHSTENCIL_IMAGE_MESH_WEBGPU_FIXEDCOLOR_FRAG
                     } else {
-                        include_str!(
-                            "../../generated/draw_depthstencil_image_mesh.webgpu_frag.wgsl"
-                        )
+                        WGSL_DRAW_DEPTHSTENCIL_IMAGE_MESH_WEBGPU_FRAG
                     },
                     "draw_depthstencil_image_mesh.webgpu.vert",
                     "draw_depthstencil_image_mesh.webgpu.frag",
                 ),
                 DrawType::renderPassInitialize => (
-                    include_str!("../../generated/blit_texture_as_draw_filtered.webgpu_vert.wgsl"),
-                    include_str!("../../generated/blit_texture_as_draw_filtered.webgpu_frag.wgsl"),
+                    WGSL_BLIT_TEXTURE_AS_DRAW_FILTERED_WEBGPU_VERT,
+                    WGSL_BLIT_TEXTURE_AS_DRAW_FILTERED_WEBGPU_FRAG,
                     "blit_texture_as_draw_filtered.webgpu.vert",
                     "blit_texture_as_draw_filtered.webgpu.frag",
                 ),
@@ -3214,7 +3314,8 @@ pub(crate) fn newColorRampPipeline(
     pipelineLayoutDescriptor.bindGroupLayouts = &rawLayout;
     let pipelineLayout = unsafe { device.CreatePipelineLayout(&pipelineLayoutDescriptor) };
 
-    let (vertexModule, fragmentModule) =
+    let (vertexModule, fragmentModule) = {
+        #[cfg(feature = "native-wagyu-experimental")]
         if context.m_capabilities.backendType == BackendType::OpenGLES {
             let mut common = format!("#define {GLSL_POST_INVERT_Y} true\n");
             appendGlslParts(
@@ -3237,16 +3338,30 @@ pub(crate) fn newColorRampPipeline(
             (
                 compileShaderModuleWGSL(
                     &device,
-                    include_str!("../../generated/color_ramp.vert.wgsl"),
+                    WGSL_COLOR_RAMP_VERT,
                     "color_ramp.vert",
                 ),
                 compileShaderModuleWGSL(
                     &device,
-                    include_str!("../../generated/color_ramp.frag.wgsl"),
+                    WGSL_COLOR_RAMP_FRAG,
                     "color_ramp.frag",
                 ),
             )
-        };
+        }
+        #[cfg(not(feature = "native-wagyu-experimental"))]
+        (
+            compileShaderModuleWGSL(
+                &device,
+                WGSL_COLOR_RAMP_VERT,
+                "color_ramp.vert",
+            ),
+            compileShaderModuleWGSL(
+                &device,
+                WGSL_COLOR_RAMP_FRAG,
+                "color_ramp.frag",
+            ),
+        )
+    };
     let mut attribute = WGPUVertexAttribute::default();
     attribute.format = super::webgpu_cpp_decl::VertexFormat::Uint32x4.into();
     attribute.shaderLocation = 0;
@@ -3311,7 +3426,8 @@ pub(crate) fn newTessellatePipeline(
     pipelineLayoutDescriptor.bindGroupLayouts = rawLayouts.as_ptr();
     let pipelineLayout = unsafe { device.CreatePipelineLayout(&pipelineLayoutDescriptor) };
 
-    let (vertexModule, fragmentModule) =
+    let (vertexModule, fragmentModule) = {
+        #[cfg(feature = "native-wagyu-experimental")]
         if context.m_capabilities.backendType == BackendType::OpenGLES {
             let mut common = String::new();
             if context.m_capabilities.polyfillVertexStorageBuffers {
@@ -3339,19 +3455,36 @@ pub(crate) fn newTessellatePipeline(
             )
         } else {
             let vertexSource = if context.m_capabilities.polyfillVertexStorageBuffers {
-                include_str!("../../generated/tessellate.webgpu_nossbo_vert.wgsl")
+                WGSL_TESSELLATE_WEBGPU_NOSSBO_VERT
             } else {
-                include_str!("../../generated/tessellate.webgpu_vert.wgsl")
+                WGSL_TESSELLATE_WEBGPU_VERT
             };
             (
                 compileShaderModuleWGSL(&device, vertexSource, "tessellate.vert"),
                 compileShaderModuleWGSL(
                     &device,
-                    include_str!("../../generated/tessellate.webgpu_frag.wgsl"),
+                    WGSL_TESSELLATE_WEBGPU_FRAG,
                     "tessellate.frag",
                 ),
             )
-        };
+        }
+        #[cfg(not(feature = "native-wagyu-experimental"))]
+        {
+            let vertexSource = if context.m_capabilities.polyfillVertexStorageBuffers {
+                WGSL_TESSELLATE_WEBGPU_NOSSBO_VERT
+            } else {
+                WGSL_TESSELLATE_WEBGPU_VERT
+            };
+            (
+                compileShaderModuleWGSL(&device, vertexSource, "tessellate.vert"),
+                compileShaderModuleWGSL(
+                    &device,
+                    WGSL_TESSELLATE_WEBGPU_FRAG,
+                    "tessellate.frag",
+                ),
+            )
+        }
+    };
     let mut attributes: [WGPUVertexAttribute; 4] =
         std::array::from_fn(|_| WGPUVertexAttribute::default());
     for (index, attribute) in attributes.iter_mut().enumerate() {
@@ -3424,65 +3557,83 @@ pub(crate) fn newFeatherAtlasPipeline(
     pipelineLayoutDescriptor.bindGroupLayouts = rawLayouts.as_ptr();
     let pipelineLayout = unsafe { device.CreatePipelineLayout(&pipelineLayoutDescriptor) };
 
-    let (vertexModule, fillFragmentModule, strokeFragmentModule) = if context
-        .m_capabilities
-        .backendType
-        == BackendType::OpenGLES
-    {
-        let mut common = format!(
-            "#define {GLSL_DRAW_PATH} true\n#define {GLSL_ENABLE_FEATHER} true\n#define {GLSL_ENABLE_INSTANCE_INDEX} true\n#define {GLSL_BASE_INSTANCE_UNIFORM_NAME} {BASE_INSTANCE_UNIFORM_NAME}\n#define {GLSL_POST_INVERT_Y} true\n"
-        );
-        if context.m_capabilities.polyfillVertexStorageBuffers {
-            common.push_str(&format!(
-                "#define {GLSL_DISABLE_SHADER_STORAGE_BUFFERS} true\n"
-            ));
-        }
-        appendGlslParts(
-            &mut common,
-            &[
-                GLSL_GLSL,
-                GLSL_CONSTANTS,
-                GLSL_FLUSH_UNIFORMS,
-                GLSL_COMMON,
-                include_str!(
-                    "../webgl2/source/generated_glsl_embedded/draw_path_common.minified.glsl"
-                ),
-                GLSL_RENDER_ATLAS,
-            ],
-        );
-        let vertex = format!(
-            "#version 310 es\n#pragma shader_stage(vertex)\n#define {GLSL_VERTEX} true\n{common}"
-        );
-        let fill = format!(
-            "#version 310 es\n#pragma shader_stage(fragment)\n#define {GLSL_FRAGMENT} true\n#define {GLSL_ATLAS_FEATHERED_FILL} true\n{common}"
-        );
-        let stroke = format!(
-            "#version 310 es\n#pragma shader_stage(fragment)\n#define {GLSL_FRAGMENT} true\n#define {GLSL_ATLAS_FEATHERED_STROKE} true\n{common}"
-        );
-        (
-            compileShaderModuleWagyuRaw(&device, &vertex),
-            compileShaderModuleWagyuRaw(&device, &fill),
-            compileShaderModuleWagyuRaw(&device, &stroke),
-        )
-    } else {
-        let vertexSource = if context.m_capabilities.polyfillVertexStorageBuffers {
-            include_str!("../../generated/render_atlas.webgpu_nossbo_vert.wgsl")
+    let (vertexModule, fillFragmentModule, strokeFragmentModule) = {
+        #[cfg(feature = "native-wagyu-experimental")]
+        if context.m_capabilities.backendType == BackendType::OpenGLES {
+            let mut common = format!(
+                "#define {GLSL_DRAW_PATH} true\n#define {GLSL_ENABLE_FEATHER} true\n#define {GLSL_ENABLE_INSTANCE_INDEX} true\n#define {GLSL_BASE_INSTANCE_UNIFORM_NAME} {BASE_INSTANCE_UNIFORM_NAME}\n#define {GLSL_POST_INVERT_Y} true\n"
+            );
+            if context.m_capabilities.polyfillVertexStorageBuffers {
+                common.push_str(&format!(
+                    "#define {GLSL_DISABLE_SHADER_STORAGE_BUFFERS} true\n"
+                ));
+            }
+            appendGlslParts(
+                &mut common,
+                &[
+                    GLSL_GLSL,
+                    GLSL_CONSTANTS,
+                    GLSL_FLUSH_UNIFORMS,
+                    GLSL_COMMON,
+                    GLSL_DRAW_PATH_COMMON,
+                    GLSL_RENDER_ATLAS,
+                ],
+            );
+            let vertex = format!(
+                "#version 310 es\n#pragma shader_stage(vertex)\n#define {GLSL_VERTEX} true\n{common}"
+            );
+            let fill = format!(
+                "#version 310 es\n#pragma shader_stage(fragment)\n#define {GLSL_FRAGMENT} true\n#define {GLSL_ATLAS_FEATHERED_FILL} true\n{common}"
+            );
+            let stroke = format!(
+                "#version 310 es\n#pragma shader_stage(fragment)\n#define {GLSL_FRAGMENT} true\n#define {GLSL_ATLAS_FEATHERED_STROKE} true\n{common}"
+            );
+            (
+                compileShaderModuleWagyuRaw(&device, &vertex),
+                compileShaderModuleWagyuRaw(&device, &fill),
+                compileShaderModuleWagyuRaw(&device, &stroke),
+            )
         } else {
-            include_str!("../../generated/render_atlas.webgpu_vert.wgsl")
-        };
-        (
-            compileShaderModuleWGSL(&device, vertexSource, "render_atlas.vert"),
-            compileShaderModuleWGSL(
-                &device,
-                include_str!("../../generated/render_atlas_fill.webgpu_frag.wgsl"),
-                "render_atlas_fill.frag",
-            ),
-            compileShaderModuleWGSL(
-                &device,
-                include_str!("../../generated/render_atlas_stroke.webgpu_frag.wgsl"),
-                "render_atlas_stroke.frag",
-            ),
-        )
+            let vertexSource = if context.m_capabilities.polyfillVertexStorageBuffers {
+                WGSL_RENDER_ATLAS_WEBGPU_NOSSBO_VERT
+            } else {
+                WGSL_RENDER_ATLAS_WEBGPU_VERT
+            };
+            (
+                compileShaderModuleWGSL(&device, vertexSource, "render_atlas.vert"),
+                compileShaderModuleWGSL(
+                    &device,
+                    WGSL_RENDER_ATLAS_FILL_WEBGPU_FRAG,
+                    "render_atlas_fill.frag",
+                ),
+                compileShaderModuleWGSL(
+                    &device,
+                    WGSL_RENDER_ATLAS_STROKE_WEBGPU_FRAG,
+                    "render_atlas_stroke.frag",
+                ),
+            )
+        }
+        #[cfg(not(feature = "native-wagyu-experimental"))]
+        {
+            let vertexSource = if context.m_capabilities.polyfillVertexStorageBuffers {
+                WGSL_RENDER_ATLAS_WEBGPU_NOSSBO_VERT
+            } else {
+                WGSL_RENDER_ATLAS_WEBGPU_VERT
+            };
+            (
+                compileShaderModuleWGSL(&device, vertexSource, "render_atlas.vert"),
+                compileShaderModuleWGSL(
+                    &device,
+                    WGSL_RENDER_ATLAS_FILL_WEBGPU_FRAG,
+                    "render_atlas_fill.frag",
+                ),
+                compileShaderModuleWGSL(
+                    &device,
+                    WGSL_RENDER_ATLAS_STROKE_WEBGPU_FRAG,
+                    "render_atlas_stroke.frag",
+                ),
+            )
+        }
     };
     let mut attributes: [WGPUVertexAttribute; 2] =
         std::array::from_fn(|_| WGPUVertexAttribute::default());
@@ -3612,6 +3763,7 @@ pub(crate) fn initGPUObjects(context: &mut RenderContextWebGPUImpl) {
     samplerGroupDesc.entries = samplerEntries.as_ptr();
     *context.m_samplerBindings = unsafe { device.CreateBindGroup(&samplerGroupDesc) };
 
+    #[cfg(feature = "native-wagyu-experimental")]
     if context.m_capabilities.plsType == PixelLocalStorageType::GL_EXT_shader_pixel_local_storage {
         let mut source = format!(
             "#version 310 es\n#define {GLSL_VERTEX} true\n#ifndef GL_EXT_shader_pixel_local_storage\n#define gl_VertexID gl_VertexIndex\n#endif\n#define {GLSL_ENABLE_CLIPPING} true\n"
@@ -5394,6 +5546,51 @@ mod tests {
         let key = loadStoreEXTPipelineKey(actions, TextureFormat::RGBA8Unorm);
         assert_eq!(key & 0x1f, 0x1f);
         assert_eq!(key >> 5, TextureFormat::RGBA8Unorm.0);
+    }
+
+    #[test]
+    fn webgpu_wgsl_stripped_sources_preserve_overrides_and_shrink_size() {
+        let samples = [
+            (
+                "atomic_draw_path.webgpu_frag.wgsl",
+                include_str!("../../generated/atomic_draw_path.webgpu_frag.wgsl"),
+                WGSL_ATOMIC_DRAW_PATH_WEBGPU_FRAG,
+            ),
+            (
+                "draw_depthstencil_path.webgpu_vert.wgsl",
+                include_str!("../../generated/draw_depthstencil_path.webgpu_vert.wgsl"),
+                WGSL_DRAW_DEPTHSTENCIL_PATH_WEBGPU_VERT,
+            ),
+            (
+                "tessellate.webgpu_vert.wgsl",
+                include_str!("../../generated/tessellate.webgpu_vert.wgsl"),
+                WGSL_TESSELLATE_WEBGPU_VERT,
+            ),
+            (
+                "color_ramp.frag.wgsl",
+                include_str!("../../generated/color_ramp.frag.wgsl"),
+                WGSL_COLOR_RAMP_FRAG,
+            ),
+        ];
+        for (name, raw, stripped) in samples {
+            assert!(
+                stripped.len() < raw.len(),
+                "{name}: expected stripped WGSL ({}) to be smaller than raw ({})",
+                stripped.len(),
+                raw.len()
+            );
+            for line in stripped.lines() {
+                assert!(!line.is_empty(), "{name}: unexpected blank line in stripped WGSL");
+                assert_eq!(line, line.trim(), "{name}: unexpected leading/trailing whitespace");
+            }
+            for index in 0..SPECIALIZATION_COUNT {
+                assert_eq!(
+                    shaderUsesOverride(raw, index),
+                    shaderUsesOverride(stripped, index),
+                    "{name}: @id({index}) override detection diverged after stripping"
+                );
+            }
+        }
     }
 
     #[test]
