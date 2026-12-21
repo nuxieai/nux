@@ -104,7 +104,10 @@ mod script_import;
 #[cfg(feature = "scripting")]
 pub use nux_scripting::host_commands::{HostCommand, HostCommandLimits, HostValue};
 #[cfg(feature = "scripting")]
-pub use nux_scripting::vm::{ScriptExecutionLimits, ScriptVm, ScriptingLogLevel, ScriptingLogSink};
+pub use nux_scripting::vm::{
+    DecodedImageRgba, ScriptExecutionLimits, ScriptImageDecoder, ScriptVm, ScriptingLogLevel,
+    ScriptingLogSink,
+};
 #[cfg(feature = "scripting")]
 pub use script_import::*;
 

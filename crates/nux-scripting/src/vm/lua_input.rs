@@ -236,7 +236,7 @@ mod tests {
     fn scroll_event_rejects_short_and_long_unknown_fields() {
         let vm = ScriptVm::new();
         let (ev, _) =
-            scroll_event_argument(vm.lua(), 1, 10.0, 20.0, ScrollEvent::default(), 0.5).unwrap();
+            scroll_event_argument(vm.lua(), 1, 10.0, 20.0, ScrollEvent::default(), 0.5, 0).unwrap();
         vm.lua().globals().set("ev", ev).unwrap();
         let (ts, short_ok, long_ok, long_err): (f32, bool, bool, String) = vm
             .lua()

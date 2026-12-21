@@ -12,8 +12,8 @@ default = ["software-decoders"]
 # callers. Browser WASM hosts (which decode via browser `createImageBitmap` /
 # `WebImageDecoder`) and Apple-only hosts (which decode via ImageIO/CoreGraphics)
 # can disable default features to omit software codec crates while retaining
-# header preflight (`preflight_encoded_image`, `peek_png_or_jpeg_dimensions`,
-# `decoded_rgba_len`) and Apple native decoding.
+# header preflight (`preflight_encoded_image`, `validate_encoded_container_complete`,
+# `peek_png_or_jpeg_dimensions`, `decoded_rgba_len`) and Apple native decoding.
 software-decoders = ["dep:image-webp", "dep:jpeg-decoder", "dep:png"]
 # Optional software ICC-to-sRGB conversion via moxcms on non-Apple targets.
 # Apple targets (macOS and iOS) decode through ImageIO/CoreGraphics with native

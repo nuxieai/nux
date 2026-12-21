@@ -428,7 +428,8 @@ end
     let s0 = player.step(&EngineStepInput::default()).expect("step 0");
     assert!(
         s0.script_events.iter().any(|ev| {
-            ev.name == "dpr" && matches!(ev.payload, ScriptEventPayload::Number(v) if (v - 2.0).abs() < 1e-3)
+            ev.name == "dpr"
+                && matches!(ev.payload, ScriptEventPayload::Number(v) if (v - 2.0).abs() < 1e-3)
         }),
         "outer init must succeed without RefCell panic and observe DPR 2: {:?}",
         s0.script_events
@@ -446,7 +447,8 @@ end
         .expect("pointer down");
     assert!(
         s_down.script_events.iter().any(|ev| {
-            ev.name == "dpr" && matches!(ev.payload, ScriptEventPayload::Number(v) if (v - 2.0).abs() < 1e-3)
+            ev.name == "dpr"
+                && matches!(ev.payload, ScriptEventPayload::Number(v) if (v - 2.0).abs() < 1e-3)
         }),
         "outer pointerDown must remain responsive and observe DPR 2: {:?}",
         s_down.script_events
@@ -604,7 +606,11 @@ end
         Some(nux::engine::ObjectRef::Id(3)),
         None,
     );
-    b.set_text(nux::engine::ObjectRef::Id(4), PROP_COMPONENT_NAME, "plain_card");
+    b.set_text(
+        nux::engine::ObjectRef::Id(4),
+        PROP_COMPONENT_NAME,
+        "plain_card",
+    );
     b.set_asset(
         nux::engine::ObjectRef::Id(4),
         nux::engine::script::PROP_SCRIPT_INPUT_ARTBOARD_ID,
@@ -616,7 +622,11 @@ end
         Some(nux::engine::ObjectRef::Id(3)),
         None,
     );
-    b.set_text(nux::engine::ObjectRef::Id(5), PROP_COMPONENT_NAME, "scripted_card");
+    b.set_text(
+        nux::engine::ObjectRef::Id(5),
+        PROP_COMPONENT_NAME,
+        "scripted_card",
+    );
     b.set_asset(
         nux::engine::ObjectRef::Id(5),
         nux::engine::script::PROP_SCRIPT_INPUT_ARTBOARD_ID,
@@ -723,7 +733,11 @@ end
         Some(nux::engine::ObjectRef::Id(3)),
         None,
     );
-    init_b.set_text(nux::engine::ObjectRef::Id(4), PROP_COMPONENT_NAME, "progress");
+    init_b.set_text(
+        nux::engine::ObjectRef::Id(4),
+        PROP_COMPONENT_NAME,
+        "progress",
+    );
     init_b.set_number(
         nux::engine::ObjectRef::Id(4),
         nux::engine::script::PROP_CUSTOM_NUMBER_VALUE,
@@ -735,7 +749,11 @@ end
         Some(nux::engine::ObjectRef::Id(3)),
         None,
     );
-    init_b.set_text(nux::engine::ObjectRef::Id(5), PROP_COMPONENT_NAME, "activate");
+    init_b.set_text(
+        nux::engine::ObjectRef::Id(5),
+        PROP_COMPONENT_NAME,
+        "activate",
+    );
     init_b.set_unsigned(
         nux::engine::ObjectRef::Id(5),
         PROP_SCENE3D_EVENT_PAYLOAD_KIND,
@@ -799,7 +817,10 @@ end
 
     // Initial step installs script -> schedules follow-up frame since it has advance().
     let s0 = player.step(&EngineStepInput::default()).expect("step 0");
-    assert!(s0.owes_time, "newly instantiated script with advance() must schedule a frame");
+    assert!(
+        s0.owes_time,
+        "newly instantiated script with advance() must schedule a frame"
+    );
     // Idle frame: progress == 0 -> advance returns false -> settles idle.
     let s1 = player
         .step(&EngineStepInput {
@@ -850,9 +871,7 @@ end
 
 #[test]
 fn pointer_modifiers_forward_shift_ctrl_alt_meta_into_luau_pointer_event() {
-    use nux::engine::{
-        POINTER_MOD_ALT, POINTER_MOD_CTRL, POINTER_MOD_META, POINTER_MOD_SHIFT,
-    };
+    use nux::engine::{POINTER_MOD_ALT, POINTER_MOD_CTRL, POINTER_MOD_META, POINTER_MOD_SHIFT};
 
     let script_bytes = compile_luau_envelope(
         br#"
@@ -1118,8 +1137,14 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
 
         // Invalid bytecode and truncated signed envelopes must fail without booting
         // the `<canvas>` ScriptVm or clobbering existing registrations.
-        assert!(h.register_script("bad.luau", &bad_bytecode, f.as_mut()).is_err());
-        assert!(h.register_script("trunc.luau", &trunc_signed, f.as_mut()).is_err());
+        assert!(
+            h.register_script("bad.luau", &bad_bytecode, f.as_mut())
+                .is_err()
+        );
+        assert!(
+            h.register_script("trunc.luau", &trunc_signed, f.as_mut())
+                .is_err()
+        );
         assert!(
             !h.has_canvas_vm(),
             "invalid bytecode refusals must not boot the <canvas> ScriptVm"
@@ -1203,7 +1228,10 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
             f.as_mut(),
         )
         .expect("register module-scope canvas script referencing optional Quat + Path");
-        assert!(h.register_script("pure.luau", &throwing_s3d, f.as_mut()).is_err());
+        assert!(
+            h.register_script("pure.luau", &throwing_s3d, f.as_mut())
+                .is_err()
+        );
         assert!(
             h.register_script("broken.luau", &throwing_canvas, f.as_mut())
                 .is_err()
@@ -1245,16 +1273,14 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
         .expect("step canvas scripts");
     assert!(
         canvas_out.script_events.iter().any(|e| {
-            e.name == "canvas_mode"
-                && e.payload == ScriptEventPayload::String("2d".to_owned())
+            e.name == "canvas_mode" && e.payload == ScriptEventPayload::String("2d".to_owned())
         }),
         "pure canvas factory referencing optional Quat must instantiate on <canvas>: {:?}",
         canvas_out.script_events
     );
     assert!(
         canvas_out.script_events.iter().any(|e| {
-            e.name == "canvas_mod_mode"
-                && e.payload == ScriptEventPayload::String("2d".to_owned())
+            e.name == "canvas_mod_mode" && e.payload == ScriptEventPayload::String("2d".to_owned())
         }),
         "module-scope canvas script referencing optional Quat + Path must instantiate on <canvas>: {:?}",
         canvas_out.script_events
@@ -1389,10 +1415,8 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
         h.register_script("swap.luau", &scene3d_only_module, f.as_mut())
             .expect("replace with Scene3D-only module");
     }
-    let mut replace_backend = EngineScriptBackend::new(
-        Rc::clone(&replace_host),
-        Rc::clone(&replace_factory),
-    );
+    let mut replace_backend =
+        EngineScriptBackend::new(Rc::clone(&replace_host), Rc::clone(&replace_factory));
     // Hold an active mutable borrow on `replace_factory` (simulating `draw_with_renderer`)!
     let _active_draw_borrow = replace_factory.borrow_mut();
     assert!(
@@ -1432,7 +1456,8 @@ fn scene3d_script_registration_avoids_canvas_vm_boot_and_preserves_refusals() {
             .register_script("ctx_swap.luau", &init_canvas, f.as_mut())
             .expect("register ctx_swap.luau");
     }
-    let mut swap_backend = EngineScriptBackend::new(Rc::clone(&swap_host), Rc::clone(&swap_factory));
+    let mut swap_backend =
+        EngineScriptBackend::new(Rc::clone(&swap_host), Rc::clone(&swap_factory));
     // First instantiate under factory A so the program is already compiled.
     let mut inst_a = nux::engine::ExternalScriptBackend::instantiate(
         &mut swap_backend,
@@ -2320,5 +2345,226 @@ fn nested_canvas_preserves_play_order_independently_of_forwarded_stops() {
         ),
         "A's heavy preset must follow B's light preset: {:?}",
         r1.haptic_commands
+    );
+}
+
+#[test]
+fn engine_script_host_custom_image_decoder_services_decode_image_before_and_after_vm_boot() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use nux::engine::id::ObjectRef;
+    use nux::{DecodedImageRgba, ScriptImageDecoder};
+
+    struct StubDecoder {
+        tag: Vec<u8>,
+        pixel: [u8; 4],
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ScriptImageDecoder for StubDecoder {
+        fn decode_rgba(&self, encoded: &[u8]) -> Option<DecodedImageRgba> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            (encoded == self.tag.as_slice()).then(|| DecodedImageRgba {
+                width: 2,
+                height: 1,
+                pixels: [self.pixel, [1, 2, 3, 255]].concat(),
+            })
+        }
+    }
+
+    let script_bytes = compile_luau_envelope(
+        br#"
+return function()
+    local ctx = nil
+    local lastResult = "pending"
+    return {
+        init = function(self, context)
+            ctx = context
+            local b = buffer.create(8)
+            buffer.writestring(b, 0, "PRE_BOOT")
+            local p = context:decodeImage(b)
+            p:andThen(
+                function(img)
+                    lastResult = tostring(img.width) .. "x" .. tostring(img.height) .. ":" .. tostring(buffer.readu8(img.data, 0))
+                end,
+                function(err)
+                    lastResult = "err:" .. tostring(err)
+                end
+            )
+            return true
+        end,
+        advance = function(self, dt)
+            if ctx ~= nil and lastResult ~= "pending" then
+                ctx:emit("decode_result", lastResult)
+                lastResult = "pending"
+            end
+            return true
+        end,
+        draw = function() end,
+    }
+end
+"#,
+    );
+
+    let script2_bytes = compile_luau_envelope(
+        br#"
+return function()
+    local ctx = nil
+    local lastResult = "pending"
+    return {
+        init = function(self, context)
+            ctx = context
+            local b = buffer.create(9)
+            buffer.writestring(b, 0, "POST_BOOT")
+            local p = context:decodeImage(b)
+            p:andThen(
+                function(img)
+                    lastResult = tostring(img.width) .. "x" .. tostring(img.height) .. ":" .. tostring(buffer.readu8(img.data, 0))
+                end,
+                function(err)
+                    lastResult = "err:" .. tostring(err)
+                end
+            )
+            return true
+        end,
+        advance = function(self, dt)
+            if ctx ~= nil and lastResult ~= "pending" then
+                ctx:emit("decode_result_2", lastResult)
+                lastResult = "pending"
+            end
+            return true
+        end,
+        draw = function() end,
+    }
+end
+"#,
+    );
+
+    let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        PersistentFactory::new(RecordingFactory::new()),
+    )));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+
+    // 1. Install custom decoder BEFORE the ScriptVm lazily boots.
+    let calls_before = Arc::new(AtomicUsize::new(0));
+    host.borrow().set_image_decoder(Some(Arc::new(StubDecoder {
+        tag: b"PRE_BOOT".to_vec(),
+        pixel: [77, 88, 99, 255],
+        calls: Arc::clone(&calls_before),
+    })));
+    assert!(!host.borrow().has_canvas_vm());
+
+    {
+        let mut f = factory.borrow_mut();
+        host.borrow_mut()
+            .register_script("decode1.luau", &script_bytes, f.as_mut())
+            .expect("register decode1");
+        host.borrow_mut()
+            .register_script("decode2.luau", &script2_bytes, f.as_mut())
+            .expect("register decode2");
+    }
+
+    let mut file = EngineFile::new_empty(100.0, 100.0).expect("file");
+    file.register_script("decode1.luau", script_bytes);
+    file.register_script("decode2.luau", script2_bytes);
+
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("instantiate");
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_asset(
+            ObjectRef::Id(2),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "decode1.luau",
+        )
+        .create(3, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(2)), None)
+        .set_text(ObjectRef::Id(3), PROP_COMPONENT_NAME, "decode_result")
+        .set_unsigned(ObjectRef::Id(3), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 3);
+    player.apply_command_buffer(&b.finish()).expect("mount");
+    let _ = player.step(&EngineStepInput::default()).expect("init step");
+    assert!(host.borrow().has_canvas_vm());
+    assert!(host.borrow().has_pending_async_work());
+
+    let start = Instant::now();
+    while !host.borrow().poll_async_work().expect("poll_async_work") {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "decode1 timed out"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(calls_before.load(Ordering::Acquire), 1);
+
+    let r1 = player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("step after decode1");
+    assert!(
+        r1.script_events.iter().any(|e| {
+            e.name == "decode_result"
+                && e.payload == ScriptEventPayload::String("2x1:77".to_owned())
+        }),
+        "expected decode_result=2x1:77, got {:?}",
+        r1.script_events
+    );
+
+    // 2. Swap custom decoder AFTER VM boot and verify subsequent decode uses the new one.
+    let calls_after = Arc::new(AtomicUsize::new(0));
+    host.borrow().set_image_decoder(Some(Arc::new(StubDecoder {
+        tag: b"POST_BOOT".to_vec(),
+        pixel: [42, 10, 20, 255],
+        calls: Arc::clone(&calls_after),
+    })));
+    let mut b2 = NxcbBuilder::new();
+    b2.create(4, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(5, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(4)), None)
+        .set_asset(
+            ObjectRef::Id(5),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "decode2.luau",
+        )
+        .create(6, TYPE_SCENE3D_EVENT_SLOT, Some(ObjectRef::Id(5)), None)
+        .set_text(ObjectRef::Id(6), PROP_COMPONENT_NAME, "decode_result_2")
+        .set_unsigned(ObjectRef::Id(6), PROP_SCENE3D_EVENT_PAYLOAD_KIND, 3);
+    player.apply_command_buffer(&b2.finish()).expect("mount 2");
+    let _ = player
+        .step(&EngineStepInput::default())
+        .expect("init step 2");
+    assert!(host.borrow().has_pending_async_work());
+
+    let start2 = Instant::now();
+    while !host.borrow().poll_async_work().expect("poll_async_work 2") {
+        assert!(
+            start2.elapsed() < Duration::from_secs(5),
+            "decode2 timed out"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(calls_after.load(Ordering::Acquire), 1);
+
+    let r2 = player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("step after decode2");
+    assert!(
+        r2.script_events.iter().any(|e| {
+            e.name == "decode_result_2"
+                && e.payload == ScriptEventPayload::String("2x1:42".to_owned())
+        }),
+        "expected decode_result_2=2x1:42, got {:?}",
+        r2.script_events
     );
 }

@@ -75,8 +75,8 @@ pub use input::{InputTable, PointerOutcome, PressedLook, TextInputEntry};
 pub use layout::{CursorStyle, LayoutRect, LayoutSolveStats, LayoutTable, LeavingLayoutState};
 pub use media::{ImageFit, MediaTable};
 pub use model3d::{
-    BakedModel3d, Model3dAdvanceStats, Model3dEntry, Model3dEnvironmentPreset, Model3dTable,
-    Model3dToneMapping, RegisteredModel3dAsset,
+    BakedModel3d, DecodedTextureImage, Model3dAdvanceStats, Model3dEntry, Model3dEnvironmentPreset,
+    Model3dTable, Model3dToneMapping, RegisteredModel3dAsset,
 };
 pub use motion::{
     ActiveStateMachineState, FOLLOW_AXIS_PRESENTATION, InterpolatorDef, LoopMode,

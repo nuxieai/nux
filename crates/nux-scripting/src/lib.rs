@@ -50,7 +50,10 @@ pub mod luau;
 pub mod vm;
 
 #[cfg(feature = "luau-host")]
-pub use vm::{BytecodeValidationError, validate_executable_luau_bytecode};
+pub use vm::{
+    BytecodeValidationError, DecodedImageRgba, ScriptImageDecoder,
+    validate_executable_luau_bytecode,
+};
 
 /// The Luau handle types a host extension names when it reads script
 /// arguments or builds return values (`vm::ScriptVm::lua` returns this `Lua`).

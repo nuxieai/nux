@@ -597,7 +597,7 @@ fn decode_image_rgba_internal(
     #[cfg(target_vendor = "apple")]
     {
         let expected = preflight_encoded_image_with_limit(data, max_decoded_bytes)?;
-        if !is_complete_apple_image_container(data) {
+        if !is_complete_image_container(data) {
             return None;
         }
         let (width, height, pixels) = decode_apple_image_rgba(data, max_decoded_bytes, true)?;
@@ -659,13 +659,39 @@ fn decode_image_rgba_portable(
 /// policy without allocating a decoded pixel buffer.
 ///
 /// This does not prove that the complete payload is valid. Call
-/// [`validate_encoded_image`] when complete decoding is required.
+/// [`validate_encoded_container_complete`] for feature-independent container
+/// framing validation, or [`validate_encoded_image`] when complete software
+/// decoding is required.
 #[must_use]
 pub fn preflight_encoded_image(data: &[u8]) -> Option<DecodedImageDimensions> {
     if data.len() > MAX_ENCODED_IMAGE_BYTES {
         return None;
     }
     preflight_encoded_image_with_limit(data, Some(MAX_DECODED_IMAGE_BYTES))
+}
+
+/// Validate that `data` is a supported PNG, JPEG, or WebP whose header
+/// satisfies baseline resource ceilings (`1..=8192` per side, `<= 64 MiB`
+/// encoded and decoded RGBA) and whose container framing is structurally
+/// complete without running any software pixel decoder.
+///
+/// Specifically verifies:
+/// - PNG: signature, valid `IHDR` CRC and fields, at least one non-empty
+///   `IDAT` chunk, and a zero-length `IEND` chunk with valid CRC.
+/// - JPEG: `SOI`, marker-aware segment traversal skipping length-delimited
+///   metadata segments (so an embedded EXIF thumbnail's `FF D9` cannot satisfy
+///   the outer image's `EOI`), outer `SOF`, non-empty `SOS` entropy scan, and
+///   outer `EOI` (`FF D9`).
+/// - WebP: bounded `RIFF....WEBP` container with valid `VP8 `, `VP8L`, or
+///   `VP8X` inner frame dimensions and complete chunk traversal to `riff_end`.
+///
+/// Works identically with or without the `software-decoders` feature. Unlike
+/// [`validate_encoded_image`], this does not decompress pixel streams; browser
+/// WASM hosts pair it with native `createImageBitmap` decoding.
+#[must_use]
+pub fn validate_encoded_container_complete(data: &[u8]) -> Option<DecodedImageDimensions> {
+    let dimensions = preflight_encoded_image(data)?;
+    is_complete_image_container(data).then_some(dimensions)
 }
 
 fn preflight_encoded_image_with_limit(
@@ -854,7 +880,6 @@ unsafe extern "C" {
     fn CGContextRelease(context: *mut c_void);
 }
 
-#[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
 fn is_complete_png_container(data: &[u8]) -> bool {
     const IEND_CRC: [u8; 4] = [0xae, 0x42, 0x60, 0x82];
     if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -1155,7 +1180,8 @@ fn validate_portable_png(
                         | png::chunk::cLLI
                         | png::chunk::bKGD
                         | png::chunk::eXIf
-                ) || (cfg!(feature = "icc") && chunk_type == png::chunk::iCCP);
+                ) || (cfg!(feature = "icc")
+                    && chunk_type == png::chunk::iCCP);
                 if processed_metadata {
                     let needed = usize::try_from(chunk_len).ok()?;
                     while raw_bytes_cap < needed {
@@ -1247,7 +1273,6 @@ fn validate_portable_png(
     (saw_idat_chunk && saw_idat_flushed && saw_iend).then_some(expected?)
 }
 
-#[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
 fn is_complete_jpeg_container(data: &[u8]) -> bool {
     if !data.starts_with(&[0xff, 0xd8]) {
         return false;
@@ -1569,7 +1594,6 @@ fn verify_webp_inner_frame_dimensions(
     Some(())
 }
 
-#[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
 fn is_complete_webp_container(data: &[u8]) -> bool {
     let Some(header) = data.get(..12) else {
         return false;
@@ -1682,8 +1706,7 @@ fn is_complete_webp_container(data: &[u8]) -> bool {
     seen_image_chunk && offset == riff_end
 }
 
-#[cfg(target_vendor = "apple")]
-fn is_complete_apple_image_container(data: &[u8]) -> bool {
+fn is_complete_image_container(data: &[u8]) -> bool {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         is_complete_png_container(data)
     } else if data.starts_with(&[0xff, 0xd8]) {
@@ -2471,8 +2494,8 @@ fn decode_apple_straight_image_rgba(
                     let row_start = y.checked_mul(bytes_per_row)?;
                     let row = raw.get(row_start..row_start.checked_add(w_usize)?)?;
                     let out_start = y.checked_mul(w_usize)?.checked_mul(4)?;
-                    let out_row =
-                        pixels.get_mut(out_start..out_start.checked_add(w_usize.checked_mul(4)?)?)?;
+                    let out_row = pixels
+                        .get_mut(out_start..out_start.checked_add(w_usize.checked_mul(4)?)?)?;
                     for (idx, dst) in row.iter().zip(out_row.chunks_exact_mut(4)) {
                         let base = usize::from(*idx).checked_mul(3)?;
                         let rgb = table.get(base..base.checked_add(3)?)?;
@@ -2622,8 +2645,8 @@ fn decoded_sample_len(width: u32, height: u32, samples_per_pixel: usize) -> Opti
 #[cfg(test)]
 mod preflight_tests {
     use super::{
-        DecodedImageDimensions, MAX_IMAGE_DIMENSION, decoded_rgba_len, peek_png_or_jpeg_dimensions,
-        preflight_encoded_image,
+        DecodedImageDimensions, MAX_IMAGE_DIMENSION, crc32_ieee, decoded_rgba_len,
+        peek_png_or_jpeg_dimensions, preflight_encoded_image, validate_encoded_container_complete,
     };
 
     // Valid 1x1 straight-alpha RGBA PNG `[240, 120, 60, 128]` with valid chunk CRCs and zlib stream.
@@ -2678,6 +2701,202 @@ mod preflight_tests {
         assert_eq!(decoded_rgba_len(MAX_IMAGE_DIMENSION + 1, 1), None);
         assert_eq!(preflight_encoded_image(b"not an image"), None);
         assert_eq!(preflight_encoded_image(&[]), None);
+    }
+
+    fn make_png_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        let mut crc_in = Vec::with_capacity(4 + payload.len());
+        crc_in.extend_from_slice(tag);
+        crc_in.extend_from_slice(payload);
+        out.extend_from_slice(&crc32_ieee(&crc_in).to_be_bytes());
+        out
+    }
+
+    fn make_minimal_png_container(
+        width: u32,
+        height: u32,
+        idat: &[u8],
+        with_iend: bool,
+    ) -> Vec<u8> {
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        out.extend_from_slice(&make_png_chunk(b"IHDR", &ihdr));
+        if !idat.is_empty() {
+            out.extend_from_slice(&make_png_chunk(b"IDAT", idat));
+        }
+        if with_iend {
+            out.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+        }
+        out
+    }
+
+    fn make_minimal_jpeg_container(
+        width: u16,
+        height: u16,
+        app1_payload: Option<&[u8]>,
+        scan_bytes: &[u8],
+        with_eoi: bool,
+    ) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8];
+        if let Some(payload) = app1_payload {
+            let seg_len = u16::try_from(payload.len() + 2).expect("APP1 length fits u16");
+            out.extend_from_slice(&[0xff, 0xe1]);
+            out.extend_from_slice(&seg_len.to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+        // SOF0: length=11 (8-bit, height, width, 1 component)
+        out.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        // SOS: length=8 (1 component)
+        out.extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
+        out.extend_from_slice(scan_bytes);
+        if with_eoi {
+            out.extend_from_slice(&[0xff, 0xd9]);
+        }
+        out
+    }
+
+    #[test]
+    fn validate_encoded_container_complete_works_without_software_decoders() {
+        // Valid PNG
+        assert_eq!(
+            validate_encoded_container_complete(VALID_1X1_PNG),
+            Some(DecodedImageDimensions {
+                width: 1,
+                height: 1,
+            })
+        );
+        // Truncated PNG (missing final IEND CRC byte, missing IEND, missing IDAT, empty IDAT, bad IHDR CRC)
+        assert_eq!(
+            validate_encoded_container_complete(&VALID_1X1_PNG[..VALID_1X1_PNG.len() - 1]),
+            None
+        );
+        assert_eq!(
+            validate_encoded_container_complete(&make_minimal_png_container(
+                2,
+                2,
+                &[0x78, 0x01],
+                false
+            )),
+            None
+        );
+        assert_eq!(
+            validate_encoded_container_complete(&make_minimal_png_container(2, 2, &[], true)),
+            None
+        );
+        let mut empty_idat_png = make_minimal_png_container(1, 1, &[], false);
+        empty_idat_png.extend_from_slice(&make_png_chunk(b"IDAT", &[]));
+        empty_idat_png.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+        assert_eq!(validate_encoded_container_complete(&empty_idat_png), None);
+        let mut bad_ihdr_crc_png = VALID_1X1_PNG.to_vec();
+        bad_ihdr_crc_png[32] ^= 0x01;
+        assert_eq!(validate_encoded_container_complete(&bad_ihdr_crc_png), None);
+
+        // Valid JPEG
+        let valid_jpeg = make_minimal_jpeg_container(3, 2, None, &[0x7f, 0x00], true);
+        assert_eq!(
+            validate_encoded_container_complete(&valid_jpeg),
+            Some(DecodedImageDimensions {
+                width: 3,
+                height: 2,
+            })
+        );
+        // Truncated JPEG (missing EOI) & empty SOS immediately followed by EOI
+        assert_eq!(
+            validate_encoded_container_complete(&make_minimal_jpeg_container(
+                3,
+                2,
+                None,
+                &[0x7f, 0x00],
+                false
+            )),
+            None
+        );
+        assert_eq!(
+            validate_encoded_container_complete(&make_minimal_jpeg_container(
+                3,
+                2,
+                None,
+                &[],
+                true
+            )),
+            None
+        );
+
+        // JPEG with an embedded EXIF thumbnail carrying its own SOI + SOF0 (160x120) + SOS + EOI:
+        // - must be rejected when outer EOI is missing (thumbnail EOI cannot satisfy outer EOI),
+        // - must return outer dimensions (3x2, not thumbnail 160x120) once outer EOI is appended.
+        let mut exif_with_thumb = b"Exif\0\0".to_vec();
+        exif_with_thumb.extend_from_slice(&make_minimal_jpeg_container(
+            160,
+            120,
+            None,
+            &[0x55],
+            true,
+        ));
+        let mut jpeg_with_thumb =
+            make_minimal_jpeg_container(3, 2, Some(&exif_with_thumb), &[0x7f, 0x00], false);
+        assert_eq!(validate_encoded_container_complete(&jpeg_with_thumb), None);
+        jpeg_with_thumb.extend_from_slice(&[0xff, 0xd9]);
+        assert_eq!(
+            validate_encoded_container_complete(&jpeg_with_thumb),
+            Some(DecodedImageDimensions {
+                width: 3,
+                height: 2,
+            })
+        );
+
+        // Valid WebP & truncated WebP
+        assert_eq!(
+            validate_encoded_container_complete(VALID_2X2_LOSSY_WEBP),
+            Some(DecodedImageDimensions {
+                width: 2,
+                height: 2,
+            })
+        );
+        assert_eq!(
+            validate_encoded_container_complete(
+                &VALID_2X2_LOSSY_WEBP[..VALID_2X2_LOSSY_WEBP.len() - 1]
+            ),
+            None
+        );
+        // VP8X WebP with no image chunk must be rejected.
+        let vp8x_no_image: &[u8] = &[
+            b'R', b'I', b'F', b'F', 22, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'X',
+            10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0,
+        ];
+        assert_eq!(validate_encoded_container_complete(vp8x_no_image), None);
+
+        // Oversized dimensions with complete container framing must still be rejected:
+        // - > MAX_IMAGE_DIMENSION (8193x1)
+        // - > MAX_DECODED_IMAGE_BYTES (4097x4097 = ~67.1 MiB > 64 MiB)
+        let wide_png = make_minimal_png_container(MAX_IMAGE_DIMENSION + 1, 1, &[0x78, 0x01], true);
+        assert_eq!(validate_encoded_container_complete(&wide_png), None);
+        let bomb_png = make_minimal_png_container(4097, 4097, &[0x78, 0x01], true);
+        assert_eq!(validate_encoded_container_complete(&bomb_png), None);
+        let wide_jpeg = make_minimal_jpeg_container(
+            u16::try_from(MAX_IMAGE_DIMENSION + 1).expect("8193 fits u16"),
+            1,
+            None,
+            &[0x7f, 0x00],
+            true,
+        );
+        assert_eq!(validate_encoded_container_complete(&wide_jpeg), None);
+        let bomb_jpeg = make_minimal_jpeg_container(4097, 4097, None, &[0x7f, 0x00], true);
+        assert_eq!(validate_encoded_container_complete(&bomb_jpeg), None);
+
+        // Unknown / empty bytes
+        assert_eq!(validate_encoded_container_complete(b"not an image"), None);
+        assert_eq!(validate_encoded_container_complete(&[]), None);
     }
 
     #[cfg(not(feature = "software-decoders"))]
@@ -3118,7 +3337,9 @@ mod tests {
         assert!(super::decode_apple_image_rgba(&encoded, None, true).is_none());
         assert!(decode_image_rgba(&encoded).is_none());
         assert!(validate_encoded_image(&encoded).is_none());
-        assert!(validate_encoded_image_with_policy(&encoded, ImageAdmissionPolicy::BASELINE).is_none());
+        assert!(
+            validate_encoded_image_with_policy(&encoded, ImageAdmissionPolicy::BASELINE).is_none()
+        );
     }
 
     #[test]
@@ -3223,7 +3444,8 @@ mod tests {
         // 2. Corrupt first IDAT zlib header byte AND recompute a valid chunk CRC so
         //    only compressed-payload decoding catches the corruption.
         let mut corrupt_header_valid_crc = corrupt_header_bad_crc;
-        let recomputed_crc = test_png_crc32(&corrupt_header_valid_crc[idat_type_pos..idat_crc_start]);
+        let recomputed_crc =
+            test_png_crc32(&corrupt_header_valid_crc[idat_type_pos..idat_crc_start]);
         corrupt_header_valid_crc[idat_crc_start..idat_crc_start + 4]
             .copy_from_slice(&recomputed_crc.to_be_bytes());
         assert!(preflight_encoded_image(&corrupt_header_valid_crc).is_some());
@@ -3489,7 +3711,10 @@ mod tests {
         );
         let decoded_empty_idat =
             decode_image_rgba(&empty_idat_wrapped).expect("zero-length IDAT PNG decodes");
-        assert_eq!((decoded_empty_idat.width, decoded_empty_idat.height), (2, 1));
+        assert_eq!(
+            (decoded_empty_idat.width, decoded_empty_idat.height),
+            (2, 1)
+        );
 
         // Ancillary chunk (`tRNS`) with corrupted CRC must be rejected by strict admission.
         let mut bad_trns_crc_png = Vec::new();
@@ -3639,11 +3864,9 @@ mod tests {
             .windows(4)
             .position(|window| window == b"fdAT")
             .expect("APNG fdAT chunk");
-        let fdat_len = u32::from_be_bytes(
-            bad_fdat_apng[fdat_type - 4..fdat_type]
-                .try_into()
-                .unwrap(),
-        ) as usize;
+        let fdat_len =
+            u32::from_be_bytes(bad_fdat_apng[fdat_type - 4..fdat_type].try_into().unwrap())
+                as usize;
         let fdat_crc = fdat_type + 4 + fdat_len;
         bad_fdat_apng[fdat_crc - 1] ^= 0x01; // flip last Adler-32 byte of frame 2
         let fixed_fdat_crc = test_png_crc32(&bad_fdat_apng[fdat_type..fdat_crc]);
@@ -3929,7 +4152,8 @@ mod tests {
         }
         let big_exif_idat = test_zlib_stored(&big_exif_raw);
         let big_exif_payload = vec![0u8; 32 * 1024 * 1024 + 8];
-        let mut big_exif_png = Vec::with_capacity(big_exif_payload.len() + big_exif_idat.len() + 64);
+        let mut big_exif_png =
+            Vec::with_capacity(big_exif_payload.len() + big_exif_idat.len() + 64);
         big_exif_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| {
             out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -3982,7 +4206,10 @@ mod tests {
         );
         let decoded_small_idat =
             decode_image_rgba(&small_idat_png).expect("small-IDAT PNG decodes");
-        assert_eq!((decoded_small_idat.width, decoded_small_idat.height), (256, 100));
+        assert_eq!(
+            (decoded_small_idat.width, decoded_small_idat.height),
+            (256, 100)
+        );
 
         // Valid VP8X WebP with trailing bytes outside the RIFF extent (e.g. an
         // incomplete ICCP header after `riff_end`) must be inspected identically
@@ -4058,7 +4285,10 @@ mod tests {
                 let mut enc = png::Encoder::new(&mut buf, 2, 1);
                 enc.set_color(png::ColorType::Rgb);
                 enc.set_depth(png::BitDepth::Eight);
-                enc.write_header().unwrap().write_image_data(&[10, 20, 30, 200, 150, 100]).unwrap();
+                enc.write_header()
+                    .unwrap()
+                    .write_image_data(&[10, 20, 30, 200, 150, 100])
+                    .unwrap();
                 buf
             }),
             ("gray8", {
@@ -4066,7 +4296,10 @@ mod tests {
                 let mut enc = png::Encoder::new(&mut buf, 2, 1);
                 enc.set_color(png::ColorType::Grayscale);
                 enc.set_depth(png::BitDepth::Eight);
-                enc.write_header().unwrap().write_image_data(&[42, 210]).unwrap();
+                enc.write_header()
+                    .unwrap()
+                    .write_image_data(&[42, 210])
+                    .unwrap();
                 buf
             }),
             ("gray_alpha8", {
@@ -4074,7 +4307,10 @@ mod tests {
                 let mut enc = png::Encoder::new(&mut buf, 2, 1);
                 enc.set_color(png::ColorType::GrayscaleAlpha);
                 enc.set_depth(png::BitDepth::Eight);
-                enc.write_header().unwrap().write_image_data(&[90, 0, 180, 128]).unwrap();
+                enc.write_header()
+                    .unwrap()
+                    .write_image_data(&[90, 0, 180, 128])
+                    .unwrap();
                 buf
             }),
             ("indexed_trns", {
@@ -4084,7 +4320,10 @@ mod tests {
                 enc.set_depth(png::BitDepth::Eight);
                 enc.set_palette(vec![200, 100, 50, 10, 20, 30]);
                 enc.set_trns(vec![0, 128]);
-                enc.write_header().unwrap().write_image_data(&[0, 1]).unwrap();
+                enc.write_header()
+                    .unwrap()
+                    .write_image_data(&[0, 1])
+                    .unwrap();
                 buf
             }),
             ("indexed_opaque", {
@@ -4093,7 +4332,10 @@ mod tests {
                 enc.set_color(png::ColorType::Indexed);
                 enc.set_depth(png::BitDepth::Eight);
                 enc.set_palette(vec![12, 34, 56, 200, 150, 100]);
-                enc.write_header().unwrap().write_image_data(&[0, 1]).unwrap();
+                enc.write_header()
+                    .unwrap()
+                    .write_image_data(&[0, 1])
+                    .unwrap();
                 buf
             }),
             ("rgba16", {
@@ -4101,7 +4343,10 @@ mod tests {
                 let mut enc = png::Encoder::new(&mut buf, 1, 1);
                 enc.set_color(png::ColorType::Rgba);
                 enc.set_depth(png::BitDepth::Sixteen);
-                enc.write_header().unwrap().write_image_data(&[0xab, 0x12, 0xcd, 0x34, 0xef, 0x56, 0x80, 0x00]).unwrap();
+                enc.write_header()
+                    .unwrap()
+                    .write_image_data(&[0xab, 0x12, 0xcd, 0x34, 0xef, 0x56, 0x80, 0x00])
+                    .unwrap();
                 buf
             }),
         ];
@@ -4122,7 +4367,10 @@ mod tests {
         if let Some(idat_pos) = corrupt_idat.windows(4).position(|w| w == b"IDAT") {
             let payload_idx = idat_pos + 6;
             corrupt_idat[payload_idx] ^= 0x55;
-            assert_eq!(super::decode_straight_rgba_with_limit(&corrupt_idat, 1024), None);
+            assert_eq!(
+                super::decode_straight_rgba_with_limit(&corrupt_idat, 1024),
+                None
+            );
         }
 
         // APNG with a separate default image must decode the static default image.
@@ -4193,7 +4441,8 @@ mod tests {
                 stripped_jpeg.extend_from_slice(&corpus_jpeg[jpos..]);
                 break;
             }
-            let seg_len = u16::from_be_bytes([corpus_jpeg[jpos + 2], corpus_jpeg[jpos + 3]]) as usize;
+            let seg_len =
+                u16::from_be_bytes([corpus_jpeg[jpos + 2], corpus_jpeg[jpos + 3]]) as usize;
             let seg_end = jpos + 2 + seg_len;
             if marker == 0xe2 && corpus_jpeg[jpos + 4..seg_end].starts_with(b"ICC_PROFILE\0") {
                 removed_icc = true;
@@ -4202,7 +4451,10 @@ mod tests {
             }
             jpos = seg_end;
         }
-        assert!(removed_icc, "corpus JPEG fixture must carry an ICC_PROFILE segment");
+        assert!(
+            removed_icc,
+            "corpus JPEG fixture must carry an ICC_PROFILE segment"
+        );
 
         let profiled_straight = super::decode_straight_rgba_with_limit(&corpus_jpeg, 1024 * 1024)
             .expect("straight profiled JPEG decode");
@@ -4236,12 +4488,9 @@ mod tests {
         }
         let decoded = decode_image_rgba(&with_trns).expect("indexed tRNS PNG decode");
         assert_eq!((decoded.width, decoded.height), (3, 1));
-        let portable = super::decode_portable_png_rgba(
-            &with_trns,
-            Some(super::MAX_DECODED_IMAGE_BYTES),
-            None,
-        )
-        .expect("portable indexed tRNS PNG decode");
+        let portable =
+            super::decode_portable_png_rgba(&with_trns, Some(super::MAX_DECODED_IMAGE_BYTES), None)
+                .expect("portable indexed tRNS PNG decode");
         assert_eq!((portable.0, portable.1), (3, 1));
         assert_eq!(
             decoded.pixels,
