@@ -1125,14 +1125,14 @@ impl<'a> Checker<'a> {
                 syn::Node::Element(element) if held == Held::Paragraph => {
                     if element.tag.text == words::TEXT {
                         self.run_of = self.paragraph.clone();
-                        self.element(component, element, stack, false, named, &mut out);
+                        self.element(component, element, stack, false, false, named, &mut out);
                     } else if words::TAGS.contains(&element.tag.text.as_str()) || self.library_tag_of(component, element).is_some() { // unmetered: a fixed list of words
                         let file = self.site_file(Site::Component(component));
                         self.paragraph_holds(file, node);
                         self.refused_tag_id(element, named);
                     } else {
                         let mut probe = Vec::new();
-                        self.element(component, element, stack, false, named, &mut probe);
+                        self.element(component, element, stack, false, false, named, &mut probe);
                         if !probe.is_empty() {
                             let file = self.site_file(Site::Component(component));
                             self.paragraph_holds(file, node);
@@ -1146,7 +1146,9 @@ impl<'a> Checker<'a> {
                     self.refused_tag_id(element, named);
                 }
                 syn::Node::Element(element) => {
-                    self.element(component, element, stack, held == Held::Top && self.view_parents.is_empty(), named, &mut out);
+                    let top_level = held == Held::Top && self.view_parents.is_empty();
+                    let is_root = top_level && nodes.len() == 1;
+                    self.element(component, element, stack, is_root, top_level && nodes.len() > 1, named, &mut out);
                 }
                 syn::Node::If { .. } if held == Held::Paragraph => {
                     let file = self.site_file(Site::Component(component));
@@ -1651,9 +1653,9 @@ impl<'a> Checker<'a> {
     /// says ([`crate::foreign::attribute`]), and what it is given is not
     /// read. A pin on an element whose parent is not a `stack` is refused
     /// (`pin.outside_stack`).
-    fn element(&mut self, component: usize, element: &'a syn::Element, stack: bool, is_root: bool, named: &mut Named<'a>, out: &mut Vec<ViewNode>) {
+    fn element(&mut self, component: usize, element: &'a syn::Element, stack: bool, is_root: bool, multi_root: bool, named: &mut Named<'a>, out: &mut Vec<ViewNode>) {
         let Some(CheckedElement { file, tag, is_run, paragraph, words_and_runs, mut refused_shown, inherited, mut decl }) =
-            self.element_before_children(component, element, stack, is_root, named, out)
+            self.element_before_children(component, element, stack, is_root, multi_root, named, out)
         else {
             return;
         };
@@ -1718,6 +1720,7 @@ impl<'a> Checker<'a> {
         element: &'a syn::Element,
         stack: bool,
         is_root: bool,
+        multi_root: bool,
         named: &mut Named<'a>,
         out: &mut Vec<ViewNode>,
     ) -> Option<CheckedElement> {
@@ -2234,7 +2237,11 @@ impl<'a> Checker<'a> {
                 scheme = self.color_scheme(component, file, attribute).map(|scheme| (scheme, attribute.name.span));
             } else if name == words::STATUS_BAR || name == words::HOME_BAR {
                 if !is_root {
-                    let message = format!("`{name}` may only be set on a component's root element");
+                    let message = if multi_root {
+                        format!("`{name}` requires a single root element in the component's view")
+                    } else {
+                        format!("`{name}` may only be set on a component's root element")
+                    };
                     self.refuse(file, attribute.name.span, ids::VIEW_UNKNOWN_ATTRIBUTE, message, ids::VIEW_UNKNOWN_ATTRIBUTE.remedy());
                 } else {
                     let worded = if name == words::STATUS_BAR { words::STATUS_BAR_WORDS } else { words::HOME_BAR_WORDS };
@@ -3404,18 +3411,43 @@ impl<'a> Checker<'a> {
             }
         } else {
             let shown = self.label(component, &attribute.value);
-            if let Shown::Fixed(out::Expr { kind: out::ExprKind::Text(ref word), span, .. }) = shown
-                && !worded.words.contains(&word.as_str())
+            if let Shown::Fixed(ref expr) = shown
+                && let Some(word) = self.fixed_plain_text(expr)
             {
-                let message = format!(
-                    "`{}` does not take `\"{word}\"`: write {}",
-                    worded.name,
-                    worded.listed("or")
-                );
-                self.refuse(file, span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
-                return None;
+                if !worded.words.contains(&word.as_str()) {
+                    let message = format!(
+                        "`{}` does not take `\"{word}\"`: write {}",
+                        worded.name,
+                        worded.listed("or")
+                    );
+                    self.refuse(file, expr.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                    return None;
+                }
+                return Some(Shown::Fixed(out::Expr {
+                    span: expr.span,
+                    ty: Ty::Text,
+                    kind: out::ExprKind::Text(word),
+                }));
             }
             Some(shown)
+        }
+    }
+
+    /// Extracts plain static text from a fixed `Text` or interpolation-free `Template` expression.
+    fn fixed_plain_text(&self, expr: &out::Expr) -> Option<String> {
+        match &expr.kind {
+            out::ExprKind::Text(text) => Some(text.clone()),
+            out::ExprKind::Template(parts) => {
+                let mut joined = String::new();
+                for part in self.meter.each(parts) {
+                    match part {
+                        out::Part::Text(text) => joined.push_str(text),
+                        out::Part::Value(_) => return None,
+                    }
+                }
+                Some(joined)
+            }
+            _ => None,
         }
     }
 

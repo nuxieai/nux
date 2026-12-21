@@ -56,6 +56,21 @@ rust_test(
     proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nux-machine-session"),
 )
 
+rust_test(
+    name = "nux-machine-session__test_system_bars",
+    crate_name = "system_bars",
+    crate_root = "tests/system_bars.rs",
+    srcs = _test_sources,
+    compile_data = _compile_data,
+    data = _compile_data + [],
+    edition = "2024",
+    version = "0.16.0",
+    crate_features = ["default"],
+    deps = [":nux-machine-session__test"] + ["//crates/nux-client-host:nux-client-host__test", "//crates/nux-conversation:nux-conversation__test", "//crates/nux-engine:nux-engine__test", "//crates/nux-machine:nux-machine__test", "//crates/nux-scene-driver:nux-scene-driver__test", "//crates/primer-compile:primer-compile__test", "//crates/primer-folder:primer-folder__test", "//crates/primer-plan:primer-plan__test"],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-machine-session"),
+    rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-machine-session"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+)
+
 rust_library(
     name = "nux-machine-session__host",
     crate_name = "nux_machine_session",

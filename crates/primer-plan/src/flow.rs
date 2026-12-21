@@ -206,19 +206,33 @@ impl ComponentSystemBars {
             RootColorScheme::Light => return false,
             RootColorScheme::None => {}
         }
-        let backdrop = if env_dark {
-            if (self.root_backdrop_dark >> 24) >= 128 { self.root_backdrop_dark } else { self.root_backdrop_light }
-        } else {
-            self.root_backdrop_light
-        };
-        if (backdrop >> 24) >= 128 {
+        let backdrop = if env_dark { self.root_backdrop_dark } else { self.root_backdrop_light };
+        let backdrop_alpha = (backdrop >> 24) & 0xff;
+        let canvas_alpha = (canvas >> 24) & 0xff;
+        if backdrop_alpha == 255 {
             return prefers_light_ink_on_argb(backdrop);
         }
-        if (canvas >> 24) >= 128 {
+        if backdrop_alpha > 0 && canvas_alpha == 255 {
+            let composited = composite_over_opaque_argb(backdrop, canvas);
+            return prefers_light_ink_on_argb(composited);
+        }
+        if backdrop_alpha == 0 && canvas_alpha == 255 {
             return prefers_light_ink_on_argb(canvas);
         }
         env_dark
     }
+}
+
+/// Source-over composites `src` (`0xAARRGGBB`) over an opaque `dst` (`0xFFRRGGBB`).
+fn composite_over_opaque_argb(src: u32, dst: u32) -> u32 {
+    let a = (src >> 24) & 0xff;
+    let inv = 255 - a;
+    let blend = |shift: u32| -> u32 {
+        let s = (src >> shift) & 0xff;
+        let d = (dst >> shift) & 0xff;
+        (s * a + d * inv + 127) / 255
+    };
+    0xff00_0000 | (blend(16) << 16) | (blend(8) << 8) | blend(0)
 }
 
 /// A row of `components`: one component. Its props, own slots, own actions,
@@ -1465,11 +1479,32 @@ mod system_bars_tests {
         // Dark backdrop in light mode resolves to light ink even when env_dark is false.
         let dark_paywall = ComponentSystemBars {
             root_backdrop_light: 0xff0d_0e14,
+            root_backdrop_dark: 0xff0d_0e14,
             ..Default::default()
         };
         let resolved = dark_paywall.resolve(None, None, 0xffff_ffff, false, false);
         assert!(resolved.status_light_ink);
         assert!(resolved.home_light_ink);
+
+        // Transparent dark variant in `light-dark(#000000, #00000000)` must NOT
+        // borrow the opaque light black backdrop; it exposes the white canvas.
+        let transparent_dark = ComponentSystemBars {
+            root_backdrop_light: 0xff00_0000,
+            root_backdrop_dark: 0x0000_0000,
+            ..Default::default()
+        };
+        assert!(transparent_dark.resolve(None, None, 0xffff_ffff, false, false).status_light_ink);
+        assert!(!transparent_dark.resolve(None, None, 0xffff_ffff, true, false).status_light_ink);
+
+        // Semi-transparent `#70707080` composited over opaque white canvas renders
+        // ~#b7b7b7 (light surface -> dark ink), not raw #707070 (dark surface).
+        let translucent = ComponentSystemBars {
+            root_backdrop_light: 0x8070_7070,
+            root_backdrop_dark: 0x8070_7070,
+            ..Default::default()
+        };
+        assert!(!translucent.resolve(None, None, 0xffff_ffff, false, false).status_light_ink);
+        assert!(translucent.resolve(None, None, 0xff00_0000, false, false).status_light_ink);
 
         // Adaptive light-dark backdrop flips cleanly with env_dark.
         let adaptive = ComponentSystemBars {

@@ -213,3 +213,128 @@ component Home
 "##;
     assert!(compile_main(bad_type).is_err(), "numeric status-bar must be refused");
 }
+
+#[test]
+fn reused_component_with_reactive_system_bars_loads_cleanly() {
+    let src = r##"
+routes nav
+  home "/"
+  host "/host"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Card
+      if e.name == "host"
+        Host
+
+component Host
+  view
+    column
+      Card
+
+component Card
+  state mode = "hidden"
+  view
+    column status-bar=mode home-bar=mode
+      text "Reused"
+"##;
+    let plan = compile_main(src).expect("reused component with reactive system-bar bindings must load");
+    assert!(plan.tables().components.len() >= 2);
+}
+
+#[test]
+fn refuses_system_bars_on_multi_root_views() {
+    let src = r##"
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Multi
+
+component Multi
+  view
+    column status-bar="hidden"
+      text "A"
+    text "Sibling"
+"##;
+    let err = compile_main(src).expect_err("multi-root status-bar must be refused");
+    assert!(err.contains("single root element"), "expected single-root error, got: {err}");
+}
+
+#[test]
+fn fixed_string_templates_and_root_opacity_and_static_disabled_backdrop_work() {
+    let src = r##"
+style DarkBtn
+  background-color = "#0d0e14"
+  :disabled
+    background-color = "#ffffff"
+
+routes nav
+  a "/"
+  b "/b"
+  c "/c"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("a"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "a"
+        TemplateBars
+      if e.name == "b"
+        HalfOpaque
+      if e.name == "c"
+        StaticDisabled
+
+component TemplateBars
+  view
+    column status-bar=`hidden` home-bar=`auto-hide`
+      text "Template"
+
+component HalfOpaque
+  view
+    column background-color="#111111" opacity=0.5
+      text "Translucent"
+
+component StaticDisabled
+  state tapped = false
+  action noop
+    tapped = true
+  view
+    button class=DarkBtn disabled=false press=noop
+      text "Go"
+"##;
+    let plan = compile_main(src).expect("should compile");
+    let t = plan.tables();
+    let tpl = t.components.iter().find(|c| t.string(c.name) == Some("TemplateBars")).unwrap();
+    assert_eq!(tpl.system_bars.status_bar, StatusBarAppearance::Hidden);
+    assert_eq!(tpl.system_bars.home_bar, HomeBarAppearance::AutoHide);
+
+    let half = t.components.iter().find(|c| t.string(c.name) == Some("HalfOpaque")).unwrap();
+    assert_eq!(half.system_bars.root_backdrop_light, 0);
+    assert_eq!(half.system_bars.root_backdrop_dark, 0);
+
+    let btn = t.components.iter().find(|c| t.string(c.name) == Some("StaticDisabled")).unwrap();
+    assert_eq!(btn.system_bars.root_backdrop_light, 0xff0d_0e14);
+}
+
