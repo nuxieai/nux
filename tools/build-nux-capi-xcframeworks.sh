@@ -84,15 +84,6 @@ if [[ "${profile}" != "release-apple" || "${rust_toolchain}" != "1.94.1" ]]; the
     echo "Apple distribution requires release-apple and Rust 1.94.1" >&2
     exit 3
 fi
-selected_toolchain="$(python3 "${script_dir}/bazel_runtime_build.py" toolchain \
-    --repo-root "${repo_root}" \
-    --label //crates/nux-apple-product-extension:nux-apple-product-extension__apple__staticlib \
-    --target aarch64-apple-ios \
-    --output "${output_root}/build/toolchain/llvm-objcopy" \
-    --minimum-ios-version "${deployment_target}" \
-    --minimum-macos-version "${macos_deployment_target}")"
-rust_llvm_objcopy="$(printf '%s' "${selected_toolchain}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["objcopy"])')"
-rustc_version="$(printf '%s' "${selected_toolchain}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
 xcodebuild_path="$(command -v xcodebuild)"
 lipo_path="$(command -v lipo)"
 ditto_path="$(command -v ditto)"
@@ -109,10 +100,6 @@ luau_bytecode_version_max="$(printf '%s' "${luau_bytecode_bounds_json}" | python
 if [[ -n "$(git -C "${repo_root}" status --porcelain --untracked-files=all)" ]]; then
     echo "refusing to package a dirty runtime tree" >&2
     exit 4
-fi
-if [[ ! -x "${rust_llvm_objcopy}" ]]; then
-    echo "missing pinned llvm-objcopy for Rust ${rust_toolchain}" >&2
-    exit 3
 fi
 
 build_root="${output_root}/build"
@@ -175,48 +162,54 @@ contract_fingerprint="$({
         "${repo_root}/crates/nux-machine-capi/exports-v1-machine.txt"
 } | shasum -a 256 | awk '{ print $1 }')"
 
-xcode_version="$(xcodebuild -version | sed -n 's/^Xcode //p')"
-xcode_build="$(xcodebuild -version | sed -n 's/^Build version //p')"
+xcode_info="$(xcodebuild -version)"
+xcode_version="$(printf '%s\n' "${xcode_info}" | sed -n 's/^Xcode //p')"
+xcode_build="$(printf '%s\n' "${xcode_info}" | sed -n 's/^Build version //p')"
 iphoneos_sdk="$(xcrun --sdk iphoneos --show-sdk-version) ($(xcrun --sdk iphoneos --show-sdk-build-version))"
 iphonesimulator_sdk="$(xcrun --sdk iphonesimulator --show-sdk-version) ($(xcrun --sdk iphonesimulator --show-sdk-build-version))"
 macos_sdk="$(xcrun --sdk macosx --show-sdk-version) ($(xcrun --sdk macosx --show-sdk-build-version))"
-build_inputs_hash="$(
-    python3 "${script_dir}/apple_runtime_input_digest.py" \
-        write "${build_inputs_path}" \
-        --repo-root "${repo_root}" \
-        --build-profile "${profile}" \
-        --rust-toolchain "${rust_toolchain}" \
-        --xcode-version "${xcode_version}" \
-        --xcode-build "${xcode_build}" \
-        --iphoneos-sdk "${iphoneos_sdk}" \
-        --iphonesimulator-sdk "${iphonesimulator_sdk}" \
-        --macos-sdk "${macos_sdk}" \
-        --minimum-ios-version "${deployment_target}" \
-        --minimum-macos-version "${macos_deployment_target}" \
-        --tool "llvm-objcopy=${rust_llvm_objcopy}" \
-        --tool "strip=${strip_path}" \
-        --tool "xcodebuild=${xcodebuild_path}" \
-        --tool "lipo=${lipo_path}" \
-        --tool "ditto=${ditto_path}" \
-        --tool "swift=${swift_path}" \
-        --tool "clang=${clang_path}"
-)"
 
+slice_args=()
 for target in "${targets[@]}"; do
     mkdir -p "${stripped_root}/${target}"
-    NUX_RUNTIME_BUILD_INPUTS_HASH="${build_inputs_hash}" \
-    NUX_RUNTIME_BUILD_PROFILE="${profile}" \
-    NUX_RUNTIME_CONTRACT_FINGERPRINT="${contract_fingerprint}" \
-    NUX_RUNTIME_RUSTC_VERSION="${rustc_version}" \
-    NUX_RUNTIME_SOURCE_REVISION="${source_revision}" \
+    slice_args+=(--slice "${target}=${stripped_root}/${target}/libnux_apple_product_extension.a")
+done
+
+apple_build_json="$(
     NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE="nux-apple-product-extension" \
-        python3 "${script_dir}/bazel_runtime_build.py" build \
+        python3 "${script_dir}/bazel_runtime_build.py" apple-build \
             --repo-root "${repo_root}" \
             --label //crates/nux-apple-product-extension:nux-apple-product-extension__apple__staticlib \
-            --target "${target}" \
+            --objcopy-output "${output_root}/build/toolchain/llvm-objcopy" \
+            --manifest-output "${build_inputs_path}" \
+            --build-profile "${profile}" \
+            --rust-toolchain "${rust_toolchain}" \
+            --xcode-version "${xcode_version}" \
+            --xcode-build "${xcode_build}" \
+            --iphoneos-sdk "${iphoneos_sdk}" \
+            --iphonesimulator-sdk "${iphonesimulator_sdk}" \
+            --macos-sdk "${macos_sdk}" \
             --minimum-ios-version "${deployment_target}" \
             --minimum-macos-version "${macos_deployment_target}" \
-            --output "${stripped_root}/${target}/libnux_apple_product_extension.a"
+            --contract-fingerprint "${contract_fingerprint}" \
+            --source-revision "${source_revision}" \
+            --tool "strip=${strip_path}" \
+            --tool "xcodebuild=${xcodebuild_path}" \
+            --tool "lipo=${lipo_path}" \
+            --tool "ditto=${ditto_path}" \
+            --tool "swift=${swift_path}" \
+            --tool "clang=${clang_path}" \
+            "${slice_args[@]}"
+)"
+rust_llvm_objcopy="$(printf '%s' "${apple_build_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["objcopy"])')"
+rustc_version="$(printf '%s' "${apple_build_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+build_inputs_hash="$(printf '%s' "${apple_build_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["buildInputsHash"])')"
+if [[ ! -x "${rust_llvm_objcopy}" ]]; then
+    echo "missing pinned llvm-objcopy for Rust ${rust_toolchain}" >&2
+    exit 3
+fi
+
+for target in "${targets[@]}"; do
     "${rust_llvm_objcopy}" \
         --remove-section=__LLVM,__bitcode \
         --remove-section=__LLVM,__cmdline \

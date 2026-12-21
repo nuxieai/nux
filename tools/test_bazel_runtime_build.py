@@ -81,14 +81,31 @@ class CacheFrontendTests(unittest.TestCase):
             root = Path(directory).resolve()
             executable = root / "bazel"
             executable.touch()
+            info_output = (
+                f"release: release 9.3.0\n"
+                f"execution_root: {root}\n"
+                f"output_base: {root}\n"
+                f"install_base: {root}\n"
+            )
             with patch.dict(os.environ, {"NUXIE_BAZEL_BIN": str(executable),
                                          "NUXIE_BAZEL_CACHE_DIR": str(root / "shared cache")}, clear=True), \
-                    patch.object(BazelRuntime, "run", side_effect=["release 9.3.0", str(root), str(root), str(root)]):
+                    patch.object(BazelRuntime, "run", return_value=info_output) as mock_run:
                 selected = BazelRuntime(root)
+            mock_run.assert_called_once_with("info", "release", "execution_root", "output_base", "install_base")
             self.assertEqual(selected.startup, ["--nosystem_rc", "--nohome_rc",
                                                "--bazelrc=" + str(root / ".bazel-cache.local.bazelrc")])
             self.assertIn(str(root / "shared cache/actions"),
                           (root / ".bazel-cache.local.bazelrc").read_text())
+
+    def test_init_rejects_incomplete_bazel_info_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            executable = root / "bazel"
+            executable.touch()
+            with patch.dict(os.environ, {"NUXIE_BAZEL_BIN": str(executable)}, clear=True), \
+                    patch.object(BazelRuntime, "run", return_value="release: release 9.3.0\n"):
+                with self.assertRaisesRegex(ValueError, "missing required keys"):
+                    BazelRuntime(root)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -979,8 +996,14 @@ class NestedModalFlagsTests(unittest.TestCase):
                 startup, command = _load_nested_modal_flags()
                 self.assertEqual(startup, allowed_startup)
                 self.assertEqual(command, allowed_command)
+                info_output = (
+                    f"release: release 9.3.0\n"
+                    f"execution_root: {root}\n"
+                    f"output_base: {root}\n"
+                    f"install_base: {root}\n"
+                )
                 with patch.object(
-                    BazelRuntime, "run", side_effect=["release 9.3.0", str(root), str(root), str(root)]
+                    BazelRuntime, "run", return_value=info_output
                 ):
                     runtime = BazelRuntime(root)
                 self.assertEqual(runtime.executable, executable)
@@ -1871,6 +1894,144 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                     (extracted / rel).read_bytes(),
                     f"payload:{rel}\n".encode("utf-8"),
                 )
+
+    def test_apple_build_reuses_single_runtime_session_and_sets_provenance(self):
+        from tools.bazel_runtime_build import APPLE_LABEL, run_apple_build
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            compiler = root / "toolchain/bin/rustc"
+            compiler.parent.mkdir(parents=True)
+            compiler.write_text("#!/bin/sh\n")
+            compiler.chmod(0o755)
+            objcopy = root / "toolchain/lib/rustlib/aarch64-apple-darwin/bin/llvm-objcopy"
+            objcopy.parent.mkdir(parents=True)
+            objcopy.write_text("#!/bin/sh\n")
+            objcopy.chmod(0o755)
+            strip_tool = root / "tools/strip"
+            strip_tool.parent.mkdir(parents=True)
+            strip_tool.write_bytes(b"strip-bin")
+
+            class FakeAppleRuntime:
+                def __init__(self):
+                    self.toolchain_calls = []
+                    self.evidence_calls = []
+                    self.build_calls = []
+
+                def toolchain(self, label, target, **versions):
+                    self.toolchain_calls.append((label, target, versions))
+                    return (
+                        compiler.parent.parent,
+                        compiler,
+                        "rustc 1.94.1 (hash) host: aarch64-apple-darwin",
+                    )
+
+                def evidence(self, label, targets, packaging_inputs, **versions):
+                    self.evidence_calls.append((label, tuple(targets), versions))
+                    return {
+                        "bazel": "bazel 9.3.0",
+                        "rustc": "rustc 1.94.1 (hash) host: aarch64-apple-darwin",
+                        "platforms": {t: f"//bazel/platforms:{t}" for t in targets},
+                        "rustLibraries": {t: "a" * 64 for t in targets},
+                        "toolBinaries": {"bazel-server": "b" * 64},
+                        "files": [{"kind": "bazel-input", "path": "Cargo.toml", "sha256": "c" * 64}],
+                        "packages": [],
+                    }
+
+                def build(self, label, target, output, **versions):
+                    self.build_calls.append((
+                        label,
+                        target,
+                        Path(output),
+                        os.environ.get("NUX_RUNTIME_BUILD_INPUTS_HASH"),
+                        os.environ.get("NUX_RUNTIME_CONTRACT_FINGERPRINT"),
+                        os.environ.get("NUX_RUNTIME_SOURCE_REVISION"),
+                        os.environ.get("NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE"),
+                    ))
+                    Path(output).parent.mkdir(parents=True, exist_ok=True)
+                    Path(output).write_bytes(f"lib:{target}".encode())
+
+            fake = FakeAppleRuntime()
+            manifest_out = root / "out/BUILD_INPUTS.json"
+            objcopy_out = root / "out/toolchain/llvm-objcopy"
+            slice_a = root / "out/stripped/aarch64-apple-ios-sim/libnux.a"
+            with patch("tools.apple_runtime_input_digest.luau_bytecode_version_bounds", return_value=(3, 11)):
+                summary = run_apple_build(
+                    repo_root=root,
+                    label=APPLE_LABEL,
+                    objcopy_output=objcopy_out,
+                    manifest_output=manifest_out,
+                    build_profile="release-apple",
+                    rust_toolchain="1.94.1",
+                    xcode_version="16.2",
+                    xcode_build="16C5032a",
+                    iphoneos_sdk="18.2 (22C146)",
+                    iphonesimulator_sdk="18.2 (22C146)",
+                    macos_sdk="15.2 (24C94)",
+                    minimum_ios_version="15.0",
+                    minimum_macos_version="12.0",
+                    tools=[f"strip={strip_tool}"],
+                    contract_fingerprint="d" * 64,
+                    source_revision="e" * 40,
+                    slices=[f"aarch64-apple-ios-sim={slice_a}"],
+                    runtime=fake,
+                )
+
+            self.assertEqual(summary["objcopy"], str(objcopy_out.absolute()))
+            self.assertEqual(len(summary["buildInputsHash"]), 64)
+            self.assertTrue(manifest_out.is_file())
+            self.assertEqual(len(fake.toolchain_calls), 1)
+            self.assertEqual(len(fake.evidence_calls), 1)
+            self.assertEqual(len(fake.build_calls), 1)
+            self.assertEqual(fake.build_calls[0][1], "aarch64-apple-ios-sim")
+            self.assertEqual(fake.build_calls[0][3], summary["buildInputsHash"])
+            self.assertEqual(fake.build_calls[0][4], "d" * 64)
+            self.assertEqual(fake.build_calls[0][5], "e" * 40)
+            self.assertEqual(fake.build_calls[0][6], "nux-apple-product-extension")
+            self.assertNotIn("NUX_RUNTIME_BUILD_INPUTS_HASH", os.environ)
+
+    def test_toolchain_caches_host_tools_and_target_queries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            compiler = root / "downloaded/host_tools/bin/rustc"
+            compiler.parent.mkdir(parents=True)
+            compiler.write_text("#!/bin/sh\n")
+            runtime = object.__new__(BazelRuntime)
+            runtime.root = root
+            runtime.execroot = root
+            runtime.external_root = root / "downloaded"
+            calls = []
+
+            def fake_run(command, *args, **kwargs):
+                calls.append((command, args))
+                if command == "aquery":
+                    target = next(a.split(":")[-1] for a in args if a.startswith("--platforms="))
+                    return (
+                        '{"actions":[{"arguments":["wrapper","--",'
+                        f'"external/nux_immediate_abort_macos_aarch64/rust_toolchain_{target}/bin/rustc"'
+                        ']}]}'
+                    )
+                if command == "cquery":
+                    return "external/host_tools/bin/rustc\n"
+                raise AssertionError(f"unexpected call: {command} {args}")
+
+            runtime.run = fake_run
+            with patch.object(
+                BazelRuntime,
+                "options",
+                side_effect=lambda target, **_: [f"--platforms=//bazel/platforms:{target}"],
+            ), patch(
+                "tools.bazel_runtime_build.subprocess.check_output",
+                return_value="rustc 1.94.1 selected host: aarch64-apple-darwin\n",
+            ):
+                runtime.toolchain("//a:b", "aarch64-apple-ios")
+                runtime.toolchain("//a:b", "aarch64-apple-ios")
+                runtime.toolchain("//a:b", "aarch64-apple-ios-sim")
+
+            aquery_calls = [c for c in calls if c[0] == "aquery"]
+            cquery_calls = [c for c in calls if c[0] == "cquery"]
+            self.assertEqual(len(aquery_calls), 2)
+            self.assertEqual(len(cquery_calls), 1)
 
 
 if __name__ == "__main__":

@@ -377,10 +377,24 @@ def tree_digest(root):
     return hashlib.sha256(canonical(records)).hexdigest()
 
 
+def _parse_bazel_info(output, expected_keys):
+    values = {}
+    for line in output.splitlines():
+        key, separator, value = line.partition(": ")
+        if separator and key in expected_keys:
+            values[key] = value.strip()
+    missing = [key for key in expected_keys if key not in values]
+    if missing:
+        raise ValueError(f"Bazel info output missing required keys: {', '.join(missing)}")
+    return values
+
+
 class BazelRuntime:
     def __init__(self, repo_root):
         self.root = Path(repo_root).resolve()
         self.pool_invocation = str(uuid.uuid4())
+        self._host_tools_repositories = {}
+        self._toolchain_cache = {}
         if os.environ.get("NUXIE_CI_RUNNER_POLICY_VERSION") == "2" and os.environ.get("NUXIE_BAZEL_OUTPUT_BASE"):
             raise ValueError("Output isolation is constrained by installed runner policy")
         configured = os.environ.get("NUXIE_BAZEL_BIN")
@@ -410,11 +424,13 @@ class BazelRuntime:
             self.startup.append("--batch")
         self.startup.extend(nested_startup)
         self.nested_command_flags = list(nested_command)
-        if self.run("info", "release").strip() != f"release {BAZEL_VERSION}":
+        info_keys = ("release", "execution_root", "output_base", "install_base")
+        info = _parse_bazel_info(self.run("info", *info_keys), info_keys)
+        if info["release"] != f"release {BAZEL_VERSION}":
             raise ValueError(f"runtime distributions require Bazel {BAZEL_VERSION}")
-        self.execroot = Path(self.run("info", "execution_root").strip())
-        self.external_root = Path(self.run("info", "output_base").strip()) / "external"
-        self.installbase = Path(self.run("info", "install_base").strip())
+        self.execroot = Path(info["execution_root"])
+        self.external_root = Path(info["output_base"]) / "external"
+        self.installbase = Path(info["install_base"])
 
     def pool_build_enabled(self, target, *, flags=None, provenance_env=None):
         if target not in ANDROID_TARGETS:
@@ -547,6 +563,14 @@ class BazelRuntime:
         return flags
 
     def toolchain(self, label, target, **versions):
+        cache = getattr(self, "_toolchain_cache", None)
+        if cache is None:
+            cache = {}
+            self._toolchain_cache = cache
+        cache_key = (label, target, tuple(sorted(versions.items())))
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
         graph = json.loads(self.run("aquery", f'mnemonic("Rustc", {label})',
                                    *self.options(target, **versions), "--output=jsonproto"))
         actions = graph.get("actions", [])
@@ -572,17 +596,24 @@ class BazelRuntime:
                     f"selected immediate-abort toolchain target {toolchain_target!r} does not match {target!r}"
                 )
             host_tools_repo = _IMMEDIATE_ABORT_HOST_TOOL_REPOS[host_key]
-            rustc_files = [
-                line.strip()
-                for line in self.run("cquery", f"@{host_tools_repo}//:rustc", "--output=files").splitlines()
-                if line.strip()
-            ]
-            if len(rustc_files) != 1:
-                raise ValueError(f"cannot resolve host rustc repository for {host_tools_repo}: {rustc_files}")
-            host_match = _EXTERNAL_RUSTC_FILE_PATTERN.match(rustc_files[0])
-            if host_match is None:
-                raise ValueError(f"unexpected host rustc path for {host_tools_repo}: {rustc_files[0]}")
-            repository = self.external_root / host_match.group(1)
+            host_cache = getattr(self, "_host_tools_repositories", None)
+            if host_cache is None:
+                host_cache = {}
+                self._host_tools_repositories = host_cache
+            repository = host_cache.get(host_tools_repo)
+            if repository is None:
+                rustc_files = [
+                    line.strip()
+                    for line in self.run("cquery", f"@{host_tools_repo}//:rustc", "--output=files").splitlines()
+                    if line.strip()
+                ]
+                if len(rustc_files) != 1:
+                    raise ValueError(f"cannot resolve host rustc repository for {host_tools_repo}: {rustc_files}")
+                host_match = _EXTERNAL_RUSTC_FILE_PATTERN.match(rustc_files[0])
+                if host_match is None:
+                    raise ValueError(f"unexpected host rustc path for {host_tools_repo}: {rustc_files[0]}")
+                repository = self.external_root / host_match.group(1)
+                host_cache[host_tools_repo] = repository
             stdlib_targets[target] = f"@nux_immediate_abort_{host_key}//:rust_std-{target}"
         else:
             raise ValueError(f"cannot resolve selected Rust toolchain: {rustc_argument}")
@@ -590,7 +621,9 @@ class BazelRuntime:
         version = subprocess.check_output([rustc, "-vV"], text=True).strip().replace("\n", " ")
         if not version.startswith(f"rustc {RUST_VERSION} "):
             raise ValueError(f"selected Rust compiler must be {RUST_VERSION}: {version}")
-        return repository, rustc, version
+        result = (repository, rustc, version)
+        cache[cache_key] = result
+        return result
 
     def rust_stdlib_digest(self, repository, target, **versions):
         stdlib_target = getattr(self, "_immediate_abort_stdlib_targets", {}).get(target)
@@ -636,20 +669,39 @@ class BazelRuntime:
                       "tools/bazel_runtime_build.py", "tools/bazel_runtime_query.bzl"])
         packages = {}
         libraries = {}
+        file_digests = {}
+        tree_digests = {}
+
+        def cached_digest(path):
+            key = Path(path)
+            value = file_digests.get(key)
+            if value is None:
+                value = digest(key)
+                file_digests[key] = value
+            return value
+
+        def cached_tree_digest(path):
+            key = Path(path)
+            value = tree_digests.get(key)
+            if value is None:
+                value = tree_digest(key)
+                tree_digests[key] = value
+            return value
+
         compiler = None
         rustc_version = None
-        tools = {"bazel-launcher": digest(self.executable),
-                 "bazel-server": digest(self.installbase / "A-server.jar")}
+        tools = {"bazel-launcher": cached_digest(self.executable),
+                 "bazel-server": cached_digest(self.installbase / "A-server.jar")}
         workspace = tomllib.loads((self.root / "Cargo.toml").read_text())
         locked = {(item["name"], item["version"]): item for item in
                   tomllib.loads((self.root / "Cargo.lock").read_text()).get("package", [])}
         for target in targets:
             repository, compiler, rustc_version = self.toolchain(label, target, **versions)
             libraries[target] = self.rust_stdlib_digest(repository, target, **versions)
-            tools[f"rustc:{target}"] = digest(compiler)
+            tools[f"rustc:{target}"] = cached_digest(compiler)
             if getattr(self, "_immediate_abort_stdlib_targets", {}).get(target) is not None:
-                tools[f"cargo:{target}"] = digest(repository / "bin/cargo")
-            tools[f"rustc-libraries:{target}"] = tree_digest(repository / "lib")
+                tools[f"cargo:{target}"] = cached_digest(repository / "bin/cargo")
+            tools[f"rustc-libraries:{target}"] = cached_tree_digest(repository / "lib")
             for crate in self.closure(label, target, **versions):
                 if crate["root"].startswith("external/") and "runtime_crates__" not in crate["root"].split("/")[1]:
                     continue
@@ -1348,9 +1400,124 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
             shutil.rmtree(local_staging_root)
 
 
+def _parse_apple_slices(encoded_slices):
+    if not encoded_slices:
+        raise ValueError("apple-build requires at least one --slice target=output")
+    slices = []
+    seen = set()
+    for item in encoded_slices:
+        target, separator, output = item.partition("=")
+        if not separator or not target or not output:
+            raise ValueError(f"invalid --slice argument (expected target=output): {item!r}")
+        if target in seen:
+            raise ValueError(f"duplicate --slice target: {target}")
+        seen.add(target)
+        slices.append((target, Path(output)))
+    return slices
+
+
+def run_apple_build(
+    *,
+    repo_root,
+    label,
+    objcopy_output,
+    manifest_output,
+    build_profile,
+    rust_toolchain,
+    xcode_version,
+    xcode_build,
+    iphoneos_sdk,
+    iphonesimulator_sdk,
+    macos_sdk,
+    minimum_ios_version,
+    minimum_macos_version,
+    tools,
+    contract_fingerprint,
+    source_revision,
+    slices,
+    runtime=None,
+):
+    try:
+        from . import apple_runtime_input_digest
+    except ImportError:
+        import apple_runtime_input_digest
+
+    parsed_slices = _parse_apple_slices(slices)
+    runtime = runtime or BazelRuntime(repo_root)
+    versions = {"ios": minimum_ios_version, "macos": minimum_macos_version}
+    _, compiler, version = runtime.toolchain(label, "aarch64-apple-ios", **versions)
+    host_match = re.search(r" host: (\S+)", version)
+    if host_match is None:
+        raise ValueError(f"cannot determine rustc host triple: {version}")
+    host = host_match.group(1)
+    objcopy = compiler.parent.parent / "lib/rustlib" / host / "bin/llvm-objcopy"
+    if objcopy_output is not None:
+        objcopy = retain_packaging_tool(objcopy, Path(objcopy_output).absolute())
+    elif not objcopy.is_file() or not os.access(objcopy, os.X_OK):
+        raise ValueError(f"missing pinned llvm-objcopy for Rust {rust_toolchain}: {objcopy}")
+
+    packaging_tools = apple_runtime_input_digest._tool_identities(
+        [f"llvm-objcopy={objcopy}", *tools]
+    )
+    configuration = {
+        "buildEnvironment": {},
+        "buildProfile": build_profile,
+        "rustToolchain": rust_toolchain,
+        "minimumIOSVersion": minimum_ios_version,
+        "minimumMacOSVersion": minimum_macos_version,
+        "packagingTools": packaging_tools,
+        "sdk": {
+            "iphoneOS": iphoneos_sdk,
+            "iphoneSimulator": iphonesimulator_sdk,
+            "macOS": macos_sdk,
+        },
+        "xcode": {"version": xcode_version, "build": xcode_build},
+    }
+    manifest = apple_runtime_input_digest.build_manifest(
+        repo_root, configuration, bazel=runtime
+    )
+    encoded = canonical(manifest)
+    manifest_path = Path(manifest_output)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_bytes(encoded)
+    build_inputs_hash = hashlib.sha256(encoded).hexdigest()
+
+    provenance_env = {
+        "NUX_RUNTIME_BUILD_INPUTS_HASH": build_inputs_hash,
+        "NUX_RUNTIME_BUILD_PROFILE": build_profile,
+        "NUX_RUNTIME_CONTRACT_FINGERPRINT": contract_fingerprint,
+        "NUX_RUNTIME_RUSTC_VERSION": version,
+        "NUX_RUNTIME_SOURCE_REVISION": source_revision,
+        "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE": os.environ.get(
+            "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE", "nux-apple-product-extension"
+        ),
+    }
+    previous_env = {key: os.environ.get(key) for key in provenance_env}
+    os.environ.update(provenance_env)
+    try:
+        for target, slice_output in parsed_slices:
+            runtime.build(label, target, slice_output, **versions)
+    finally:
+        for key, previous in previous_env.items():
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+
+    return {
+        "rustc": str(compiler),
+        "version": version,
+        "objcopy": str(objcopy),
+        "buildInputsHash": build_inputs_hash,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("build", "toolchain", "android-distribution"))
+    parser.add_argument(
+        "command",
+        choices=("build", "toolchain", "android-distribution", "apple-build"),
+    )
     parser.add_argument("--repo-root", default=Path(__file__).resolve().parents[1], type=Path)
     parser.add_argument("--label")
     parser.add_argument("--target")
@@ -1361,6 +1528,18 @@ def main():
     parser.add_argument("--ndk-root", type=Path)
     parser.add_argument("--minimum-ios-version", default="15.0")
     parser.add_argument("--minimum-macos-version", default="12.0")
+    parser.add_argument("--objcopy-output", type=Path)
+    parser.add_argument("--manifest-output", type=Path)
+    parser.add_argument("--build-profile", default="release-apple")
+    parser.add_argument("--rust-toolchain", default=RUST_VERSION)
+    parser.add_argument("--xcode-version")
+    parser.add_argument("--xcode-build")
+    parser.add_argument("--iphoneos-sdk")
+    parser.add_argument("--iphonesimulator-sdk")
+    parser.add_argument("--macos-sdk")
+    parser.add_argument("--contract-fingerprint")
+    parser.add_argument("--tool", action="append", default=[])
+    parser.add_argument("--slice", action="append", default=[])
     args = parser.parse_args()
     if args.command == "android-distribution":
         for flag_name, value in (
@@ -1380,6 +1559,42 @@ def main():
         )
         if status != 0:
             raise SystemExit(status)
+        return
+    if args.command == "apple-build":
+        for flag_name, value in (
+            ("--label", args.label),
+            ("--objcopy-output", args.objcopy_output),
+            ("--manifest-output", args.manifest_output),
+            ("--xcode-version", args.xcode_version),
+            ("--xcode-build", args.xcode_build),
+            ("--iphoneos-sdk", args.iphoneos_sdk),
+            ("--iphonesimulator-sdk", args.iphonesimulator_sdk),
+            ("--macos-sdk", args.macos_sdk),
+            ("--contract-fingerprint", args.contract_fingerprint),
+            ("--source-revision", args.source_revision),
+        ):
+            if not value:
+                parser.error(f"apple-build requires {flag_name}")
+        summary = run_apple_build(
+            repo_root=args.repo_root,
+            label=args.label,
+            objcopy_output=args.objcopy_output,
+            manifest_output=args.manifest_output,
+            build_profile=args.build_profile,
+            rust_toolchain=args.rust_toolchain,
+            xcode_version=args.xcode_version,
+            xcode_build=args.xcode_build,
+            iphoneos_sdk=args.iphoneos_sdk,
+            iphonesimulator_sdk=args.iphonesimulator_sdk,
+            macos_sdk=args.macos_sdk,
+            minimum_ios_version=args.minimum_ios_version,
+            minimum_macos_version=args.minimum_macos_version,
+            tools=args.tool,
+            contract_fingerprint=args.contract_fingerprint,
+            source_revision=args.source_revision,
+            slices=args.slice,
+        )
+        print(json.dumps(summary))
         return
     if not args.label or not args.target:
         parser.error(f"{args.command} requires --label and --target")
