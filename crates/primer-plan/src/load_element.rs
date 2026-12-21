@@ -627,7 +627,9 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
         meter.charge(steps, Table::Bindings, row)?;
         let site = has_site.get(row).copied().unwrap_or(false);
         let root_made = binding.object == ObjectId(0) && has_targets.get(row).copied().unwrap_or(false);
-        if made.element_of(binding.component, binding.object).is_none() && !site && !root_made {
+        let root_system_bar = binding.object == ObjectId(0)
+            && t.string(binding.key).is_some_and(crate::property::words::is_system_bar_key);
+        if made.element_of(binding.component, binding.object).is_none() && !site && !root_made && !root_system_bar {
             return Err(malformed(Table::Bindings, row, "object", Problem::WrongKind));
         }
     }

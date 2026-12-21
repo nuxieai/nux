@@ -2595,7 +2595,7 @@ impl<'p> Emit<'p> {
                     bars.status_bar = parsed;
                 }
             }
-            Some(Shown::Bound(expr)) => {
+            Some(Shown::Fixed(expr) | Shown::Bound(expr)) => {
                 self.binding(id, root, words::STATUS_BAR, expr, cx);
             }
             _ => {}
@@ -2606,7 +2606,7 @@ impl<'p> Emit<'p> {
                     bars.home_bar = parsed;
                 }
             }
-            Some(Shown::Bound(expr)) => {
+            Some(Shown::Fixed(expr) | Shown::Bound(expr)) => {
                 self.binding(id, root, words::HOME_BAR, expr, cx);
             }
             _ => {}
@@ -2617,13 +2617,27 @@ impl<'p> Emit<'p> {
             None => primer_plan::RootColorScheme::None,
         };
         let has_gradient = self.m().each(&el.attributes).any(|attr| {
-            attr.name.text == words::BACKGROUND_IMAGE && !matches!(attr.value, Shown::Unset)
+            if attr.name.text != words::BACKGROUND_IMAGE {
+                return false;
+            }
+            match attr.held(el.disabled.as_ref()) {
+                (value, None) => !matches!(value, Shown::Unset),
+                (value, Some((_, part))) => !matches!(value, Shown::Unset) || !matches!(part, Shown::Unset),
+            }
+        });
+        let root_fully_opaque = self.m().each(&el.attributes).find(|attr| attr.name.text == "opacity").is_none_or(|attr| {
+            match attr.held(el.disabled.as_ref()) {
+                (Shown::Fixed(Expr { kind: ExprKind::Number(n), .. }), None) => *n >= 1.0,
+                (Shown::Unset, None) => true,
+                _ => false,
+            }
         });
         if !has_gradient
+            && root_fully_opaque
             && let Some(bg) = self.m().each(&el.attributes).find(|attr| attr.name.text == "background-color")
-            && bg.disabled.is_none()
+            && let (bg_value, None) = bg.held(el.disabled.as_ref())
         {
-            let colors = match &bg.value {
+            let colors = match bg_value {
                 Shown::Color(colors) => Some(colors),
                 Shown::Token(token_id) => self.program.tokens.get(token_id.0).map(|token| &token.colors),
                 _ => None,
