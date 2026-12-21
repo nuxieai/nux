@@ -2299,6 +2299,48 @@ class PureRuntimeBoundaryCliTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_allows_exact_software_decoders_feature_forwarding(self) -> None:
+        self.create_portable_abi_facade()
+        self.create_package(
+            "crates/nux-capi",
+            "nux-capi",
+            """
+            [features]
+            default = ["software-decoders"]
+            software-decoders = ["nux/software-decoders"]
+
+            [dependencies]
+            nux = { path = "../nux", default-features = false }
+            """,
+        )
+
+        result = self.run_check()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rejects_software_decoders_forwarding_under_an_alias(self) -> None:
+        self.create_portable_abi_facade()
+        self.create_package(
+            "crates/nux-capi",
+            "nux-capi",
+            """
+            [features]
+            helper = ["nux/software-decoders"]
+
+            [dependencies]
+            nux = { path = "../nux", default-features = false }
+            """,
+        )
+
+        result = self.run_check()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "feature 'helper' forwards forbidden portable ABI facade feature "
+            "'software-decoders'",
+            result.stderr,
+        )
+
     def test_rejects_workspace_inherited_aliased_product_dependency(self) -> None:
         self.write_manifest(
             """

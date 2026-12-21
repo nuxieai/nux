@@ -9,7 +9,12 @@ repository.workspace = true
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
-default = []
+default = ["software-decoders"]
+# Pure-Rust software PNG/JPEG/WebP decoders for portable/non-Apple C API
+# builds. Enabled by default (and implicitly via `android-vulkan`); Apple
+# (native ImageIO) and browser WASM builds using `--no-default-features` omit
+# bundled software codecs.
+software-decoders = ["nux/software-decoders"]
 # Optional Luau VM backend (`nux-luau-vm`) for Tier 2 scripted nodes.
 # Enabled automatically by `scripting`; omit both for slim Tier 1 mobile
 # builds (declarative shaders and `Model3d` without linking Luau).

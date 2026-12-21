@@ -6,6 +6,12 @@ license.workspace = true
 repository.workspace = true
 description = "Offline/import-time .riv to NXCB command-tree converter for nux-engine."
 
+[features]
+default = ["software-decoders"]
+# Pure-Rust software PNG/JPEG decoding for embedded Model3d textures when
+# baking converted files on non-Apple hosts.
+software-decoders = ["nux-engine/software-decoders"]
+
 [dependencies]
 nux-engine = { path = "../nux-engine", default-features = false }
 nux-kernels = { path = "../nux-kernels" }

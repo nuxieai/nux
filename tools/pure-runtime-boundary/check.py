@@ -151,6 +151,7 @@ PORTABLE_ABI_FACADE_ALLOWED_FEATURE_FORWARDINGS = {
     ("android-vulkan", "renderer-vulkan"),
     ("android-authored-wgsl", "android-authored-wgsl"),
     ("apple-authored-msl", "ore-metal-authored-msl"),
+    ("software-decoders", "software-decoders"),
 }
 PORTABLE_ABI_FACADE_ALLOWED_SYMBOLS = {
     "AudioAsset",
