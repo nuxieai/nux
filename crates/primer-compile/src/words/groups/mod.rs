@@ -42,8 +42,6 @@ pub mod public {
     pub use super::style::PRESS_SCALE;
     pub use super::top::CALC;
     pub use super::top::COLOR_SCHEME;
-    pub use super::top::HOME_BAR;
-    pub use super::top::STATUS_BAR;
     pub use super::top::ENV;
     pub use super::top::ENV_BOTTOM_INSET;
     pub use super::top::ENV_HEIGHT;
@@ -51,9 +49,11 @@ pub mod public {
     pub use super::top::ENV_LOCALE;
     pub use super::top::ENV_PLATFORM;
     pub use super::top::ENV_WIDTH;
+    pub use super::top::HOME_BAR;
     pub use super::top::LIGHT_DARK;
     pub use super::top::REM;
     pub use super::top::SAFE_AREA_INSETS;
+    pub use super::top::STATUS_BAR;
 }
 
 #[allow(unused_imports)]
