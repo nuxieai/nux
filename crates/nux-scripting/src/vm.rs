@@ -114,7 +114,7 @@ use crate::gpu_canvas::{
 
 pub use crate::luau::{Error, Result};
 pub use logging_scripting_context::{ScriptingLogLevel, ScriptingLogSink};
-pub use lua_image_decode::ScriptImageDecoder;
+pub use lua_image_decode::{ScriptImageDecodeHandle, ScriptImageDecoder};
 pub use nux_image_codec::DecodedImageRgba;
 pub use resource_limits::{ScriptResourceGuard, ScriptResourceLimit};
 
