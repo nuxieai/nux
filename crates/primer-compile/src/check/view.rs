@@ -5264,15 +5264,23 @@ impl<'a> Checker<'a> {
                         for candidate in self.meter.each(candidates) {
                             let path = match candidate {
                                 super::media::ResolvedModel3dCandidate::MediaStep(step_idx) => {
-                                    let Some(step) = self.media_steps.get(step_idx).cloned() else {
+                                    let Some((address, is_chosen, bytes)) = self
+                                        .media_steps
+                                        .get(step_idx)
+                                        .and_then(|step| {
+                                            self.meter
+                                                .charge(step.address.len().max(1))
+                                                .then(|| (step.address.clone(), step.chosen.is_some(), step.bytes))
+                                        })
+                                    else {
                                         return None;
                                     };
-                                    if step.chosen.is_some()
-                                        && !self.count_shown_asset_bytes(file, value.span, &step.address, step.bytes)
+                                    if is_chosen
+                                        && !self.count_shown_asset_bytes(file, value.span, &address, bytes)
                                     {
                                         return None;
                                     }
-                                    step.address
+                                    address
                                 }
                                 super::media::ResolvedModel3dCandidate::FolderAsset { path, bytes } => {
                                     if !self.count_shown_asset_bytes(file, value.span, &path, bytes) {
@@ -6185,15 +6193,23 @@ impl<'a> Checker<'a> {
                     for candidate in self.meter.each(candidates) {
                         let path = match candidate {
                             super::media::ResolvedModel3dCandidate::MediaStep(step_idx) => {
-                                let Some(step) = self.media_steps.get(step_idx).cloned() else {
+                                let Some((address, is_chosen, bytes)) = self
+                                    .media_steps
+                                    .get(step_idx)
+                                    .and_then(|step| {
+                                        self.meter
+                                            .charge(step.address.len().max(1))
+                                            .then(|| (step.address.clone(), step.chosen.is_some(), step.bytes))
+                                    })
+                                else {
                                     return None;
                                 };
-                                if step.chosen.is_some()
-                                    && !self.count_shown_asset_bytes(file, written.span, &step.address, step.bytes)
+                                if is_chosen
+                                    && !self.count_shown_asset_bytes(file, written.span, &address, bytes)
                                 {
                                     return None;
                                 }
-                                step.address
+                                address
                             }
                             super::media::ResolvedModel3dCandidate::FolderAsset { path, bytes } => {
                                 if !self.count_shown_asset_bytes(file, written.span, &path, bytes) {

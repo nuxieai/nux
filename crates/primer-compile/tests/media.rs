@@ -4209,4 +4209,51 @@ component BadPage
         refused.refusals.iter().any(|r| r.message.contains("hero.address")),
         "expected hero.address guidance, got: {refused:?}"
     );
+
+    // GLB-only project with no pictures/videos/generated media still resolves
+    // static folder `.glb` paths forwarded through component props.
+    let glb_only_source = r#"
+use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Page(model="models/car.glb")
+
+component Page
+  props
+    model: string
+
+  view
+    model3d model width=240 height=240
+"#;
+    let glb_only_files = [("main.pr", glb_only_source)];
+    let glb_only_assets = [Asset {
+        path: "models/car.glb",
+        kind: AssetKind::Model3d,
+        bytes: 4096,
+    }];
+    let glb_only_checked = check_in(&glb_only_files, &glb_only_assets, &[], "main")
+        .unwrap_or_else(|refused| panic!("{}", refused.text(&glb_only_files)));
+    let glb_only_host = emit_for_host(&glb_only_checked, &glb_only_files, &HEADER)
+        .unwrap_or_else(|refused| panic!("{}", refused.text(&glb_only_files)));
+    assert!(
+        glb_only_host.scene.assets.iter().any(|asset| matches!(
+            asset,
+            primer_plan::SceneAsset::Model3d { path } if path == "models/car.glb"
+        )),
+        "expected models/car.glb in GLB-only prop forwarding scene.assets: {:?}",
+        glb_only_host.scene.assets
+    );
 }

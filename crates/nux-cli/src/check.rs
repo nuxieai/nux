@@ -1035,6 +1035,12 @@ fn validate_model3d_assets(folder: &Path, built: &primer_folder::Built) -> Optio
     use primer_folder::SceneAsset;
 
     let mut seen = std::collections::BTreeSet::new();
+    let unresolved_model3d_standins: std::collections::BTreeSet<&str> = built
+        .media_steps
+        .iter()
+        .filter(|step| step.kind == primer_compile::MediaKind::Model3d && step.chosen.is_none())
+        .map(|step| step.address.as_str())
+        .collect();
     let mut refusals = Vec::new();
     let all_assets = built
         .scene_assets
@@ -1044,7 +1050,7 @@ fn validate_model3d_assets(folder: &Path, built: &primer_folder::Built) -> Optio
         let SceneAsset::Model3d { path } = asset else {
             continue;
         };
-        if path.starts_with(primer_compile::MEDIA_STANDIN_PREFIX) {
+        if unresolved_model3d_standins.contains(path.as_str()) {
             continue;
         }
         if !seen.insert(path.as_str()) {
@@ -1553,6 +1559,55 @@ component Page
         let strict_text = String::from_utf8(strict_out).unwrap();
         assert_ne!(strict_code, CLEAN, "unresolved model3d must fail --strict-media");
         assert!(strict_text.contains("model3d"), "strict-media report should name model3d:\n{strict_text}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_still_validates_user_supplied_glb_under_media_prefix() {
+        let dir = std::env::temp_dir().join(format!("nux-cli-media-prefix-glb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("media")).unwrap();
+        // Structurally valid GLB header with invalid glTF JSON so asset_kind accepts it as Model3d
+        // but validate_model3d_assets rejects it during full glTF parsing.
+        let bad_json = b"{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[999]}]}   ";
+        let mut corrupt_glb = Vec::new();
+        corrupt_glb.extend_from_slice(b"glTF");
+        corrupt_glb.extend_from_slice(&2u32.to_le_bytes());
+        corrupt_glb.extend_from_slice(&(20u32 + bad_json.len() as u32).to_le_bytes());
+        corrupt_glb.extend_from_slice(&(bad_json.len() as u32).to_le_bytes());
+        corrupt_glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        corrupt_glb.extend_from_slice(bad_json);
+        fs::write(dir.join("media/car.glb"), &corrupt_glb).unwrap();
+        let main = r#"use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Page()
+
+component Page
+  view
+    model3d "media/car.glb" width=240 height=240
+"#;
+        fs::write(dir.join("main.pr"), main).unwrap();
+
+        let mut out = Vec::new();
+        let code = run(&[dir.as_os_str().to_os_string()], &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert_ne!(code, CLEAN, "corrupt user-supplied media/car.glb must not bypass validation:\n{text}");
+        assert!(text.contains("media/car.glb"), "expected error for media/car.glb:\n{text}");
 
         let _ = fs::remove_dir_all(&dir);
     }
