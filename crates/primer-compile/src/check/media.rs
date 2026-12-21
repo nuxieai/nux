@@ -296,7 +296,7 @@ impl<'a> Checker<'a> {
     /// The `ShapeId` of `nuxie/media`'s `Model3D` shape, if loaded.
     fn media_model3d_shape_id(&self) -> Option<crate::checked::ShapeId> {
         let (path, name) = MEDIA_MODEL3D_SHAPE;
-        self.shapes.iter().enumerate().find_map(|(index, info)| {
+        self.meter.each(self.shapes.iter().enumerate()).find_map(|(index, info)| {
             (info.syntax.name.text == name
                 && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path))
             .then_some(crate::checked::ShapeId(index))
@@ -4850,7 +4850,7 @@ impl<'a> Checker<'a> {
     /// reachability and folder pictures strictly isolated from preview-only
     /// callers (`UNIV-8020` Level 3, `UNIV-8327`).
     fn collect_media_props(&mut self) {
-        if self.media_steps.is_empty() && !self.has_folder_media() {
+        if self.media_steps.is_empty() && !self.has_folder_media() && self.folder_model3ds.is_empty() {
             return;
         }
         const PREVIEW_CALLER: usize = usize::MAX;
