@@ -3792,6 +3792,53 @@ pub unsafe extern "C" fn nux_machine_scene_artboard(
     })
 }
 
+/// Resolved system status bar and home/navigation bar appearance for a
+/// presented screen.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NuxMachineSystemBars {
+    pub status_light_ink: bool,
+    pub status_visible: bool,
+    pub home_light_ink: bool,
+    pub home_auto_hide: bool,
+}
+
+/// # Safety
+/// `session` must be NULL or a live session; `out_bars` valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_scene_system_bars(
+    session: *const NuxMachineSession,
+    journey: u64,
+    instance: u64,
+    out_bars: *mut NuxMachineSystemBars,
+) -> u32 {
+    ffi_guard(|| {
+        reading(session, |s| {
+            if out_bars.is_null() {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            match s.system_bars(session::Presentation { journey, instance }) {
+                Ok(bars) => {
+                    // SAFETY: checked non-NULL; the caller promises it is valid.
+                    unsafe {
+                        put(
+                            out_bars,
+                            NuxMachineSystemBars {
+                                status_light_ink: bars.status_light_ink,
+                                status_visible: bars.status_visible,
+                                home_light_ink: bars.home_light_ink,
+                                home_auto_hide: bars.home_auto_hide,
+                            },
+                        )
+                    };
+                    NUX_MACHINE_OK
+                }
+                Err(found) => status(found),
+            }
+        })
+    })
+}
+
 /// # Safety
 /// `session` must be NULL or a live session; `out_argb` valid for a
 /// write.

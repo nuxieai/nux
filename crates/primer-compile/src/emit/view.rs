@@ -1357,6 +1357,7 @@ impl<'p> Emit<'p> {
         if self.place(id, &component.view, root, None, &inks, &heard, &mut walk).is_err() {
             return;
         }
+        self.emit_system_bars(component, id, root, cx);
         // Unconditional `1rem` sizer binding(s) for texts that omit
         // `font-size`. Made texts always bind on `ObjectId(0)` (root-anchored
         // made binding with `binding_targets`); file-held texts bind on
@@ -2579,6 +2580,68 @@ impl<'p> Emit<'p> {
         self.names(&[key]);
         let (strings, meter) = (&self.strings, self.meter);
         self.b.bind(id, object, key, |e| done.replay(e, strings, meter));
+    }
+
+    /// Emits `ComponentRow.system_bars` metadata from a component's root element
+    /// and any reactive `status-bar=` / `home-bar=` host-state bindings on `root`.
+    fn emit_system_bars(&mut self, component: &'p ComponentDecl, id: ComponentId, root: ObjectId, cx: &Cx<'p>) {
+        let Some(el) = super::scene::alone(&component.view) else {
+            return;
+        };
+        let mut bars = primer_plan::ComponentSystemBars::default();
+        match &el.status_bar {
+            Some(Shown::Fixed(Expr { kind: ExprKind::Text(word), .. })) => {
+                if let Some(parsed) = primer_plan::StatusBarAppearance::parse(word) {
+                    bars.status_bar = parsed;
+                }
+            }
+            Some(Shown::Bound(expr)) => {
+                self.binding(id, root, words::STATUS_BAR, expr, cx);
+            }
+            _ => {}
+        }
+        match &el.home_bar {
+            Some(Shown::Fixed(Expr { kind: ExprKind::Text(word), .. })) => {
+                if let Some(parsed) = primer_plan::HomeBarAppearance::parse(word) {
+                    bars.home_bar = parsed;
+                }
+            }
+            Some(Shown::Bound(expr)) => {
+                self.binding(id, root, words::HOME_BAR, expr, cx);
+            }
+            _ => {}
+        }
+        bars.root_color_scheme = match el.scheme {
+            Some(Scheme::Light) => primer_plan::RootColorScheme::Light,
+            Some(Scheme::Dark) => primer_plan::RootColorScheme::Dark,
+            None => primer_plan::RootColorScheme::None,
+        };
+        let has_gradient = self.m().each(&el.attributes).any(|attr| {
+            attr.name.text == words::BACKGROUND_IMAGE && !matches!(attr.value, Shown::Unset)
+        });
+        if !has_gradient
+            && let Some(bg) = self.m().each(&el.attributes).find(|attr| attr.name.text == "background-color")
+            && bg.disabled.is_none()
+        {
+            let colors = match &bg.value {
+                Shown::Color(colors) => Some(colors),
+                Shown::Token(token_id) => self.program.tokens.get(token_id.0).map(|token| &token.colors),
+                _ => None,
+            };
+            if let Some(colors) = colors {
+                let light = primer_plan::property::look::color(&colors.light).unwrap_or(0);
+                let dark = colors
+                    .dark
+                    .as_deref()
+                    .and_then(primer_plan::property::look::color)
+                    .unwrap_or(light);
+                bars.root_backdrop_light = light;
+                bars.root_backdrop_dark = dark;
+            }
+        }
+        if bars != primer_plan::ComponentSystemBars::default() {
+            self.b.system_bars(id, bars);
+        }
     }
 
     /// `key` of `object`, a text's label the machine writes, set to what

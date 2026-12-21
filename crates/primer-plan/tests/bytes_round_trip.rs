@@ -263,6 +263,13 @@ fn every_case() -> Tables {
         objects: 12,
         root: ObjectId(13),
         canvas: 0xff12_3456,
+        system_bars: primer_plan::ComponentSystemBars {
+            status_bar: primer_plan::StatusBarAppearance::LightContent,
+            home_bar: primer_plan::HomeBarAppearance::AutoHide,
+            root_color_scheme: primer_plan::RootColorScheme::Dark,
+            root_backdrop_light: 0xff11_1827,
+            root_backdrop_dark: 0xff05_060a,
+        },
     }];
     t.props = vec![
         PropRow { component: ComponentId(0), name: StrId(0), ty: PropType::Value(TypeId(1)) },

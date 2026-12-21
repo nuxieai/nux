@@ -1125,14 +1125,14 @@ impl<'a> Checker<'a> {
                 syn::Node::Element(element) if held == Held::Paragraph => {
                     if element.tag.text == words::TEXT {
                         self.run_of = self.paragraph.clone();
-                        self.element(component, element, stack, named, &mut out);
+                        self.element(component, element, stack, false, named, &mut out);
                     } else if words::TAGS.contains(&element.tag.text.as_str()) || self.library_tag_of(component, element).is_some() { // unmetered: a fixed list of words
                         let file = self.site_file(Site::Component(component));
                         self.paragraph_holds(file, node);
                         self.refused_tag_id(element, named);
                     } else {
                         let mut probe = Vec::new();
-                        self.element(component, element, stack, named, &mut probe);
+                        self.element(component, element, stack, false, named, &mut probe);
                         if !probe.is_empty() {
                             let file = self.site_file(Site::Component(component));
                             self.paragraph_holds(file, node);
@@ -1146,7 +1146,7 @@ impl<'a> Checker<'a> {
                     self.refused_tag_id(element, named);
                 }
                 syn::Node::Element(element) => {
-                    self.element(component, element, stack, named, &mut out);
+                    self.element(component, element, stack, held == Held::Top && self.view_parents.is_empty(), named, &mut out);
                 }
                 syn::Node::If { .. } if held == Held::Paragraph => {
                     let file = self.site_file(Site::Component(component));
@@ -1651,9 +1651,9 @@ impl<'a> Checker<'a> {
     /// says ([`crate::foreign::attribute`]), and what it is given is not
     /// read. A pin on an element whose parent is not a `stack` is refused
     /// (`pin.outside_stack`).
-    fn element(&mut self, component: usize, element: &'a syn::Element, stack: bool, named: &mut Named<'a>, out: &mut Vec<ViewNode>) {
+    fn element(&mut self, component: usize, element: &'a syn::Element, stack: bool, is_root: bool, named: &mut Named<'a>, out: &mut Vec<ViewNode>) {
         let Some(CheckedElement { file, tag, is_run, paragraph, words_and_runs, mut refused_shown, inherited, mut decl }) =
-            self.element_before_children(component, element, stack, named, out)
+            self.element_before_children(component, element, stack, is_root, named, out)
         else {
             return;
         };
@@ -1717,6 +1717,7 @@ impl<'a> Checker<'a> {
         component: usize,
         element: &'a syn::Element,
         stack: bool,
+        is_root: bool,
         named: &mut Named<'a>,
         out: &mut Vec<ViewNode>,
     ) -> Option<CheckedElement> {
@@ -1997,6 +1998,8 @@ impl<'a> Checker<'a> {
         let mut class = None;
         let mut class_at = None;
         let mut scheme = None;
+        let mut status_bar: Option<Shown> = None;
+        let mut home_bar: Option<Shown> = None;
         let mut fit = None;
         let mut poster: Option<VideoPoster> = None;
         let mut autoplay = false;
@@ -2229,6 +2232,19 @@ impl<'a> Checker<'a> {
                 animation_range_at = Some(attribute);
             } else if name == words::COLOR_SCHEME {
                 scheme = self.color_scheme(component, file, attribute).map(|scheme| (scheme, attribute.name.span));
+            } else if name == words::STATUS_BAR || name == words::HOME_BAR {
+                if !is_root {
+                    let message = format!("`{name}` may only be set on a component's root element");
+                    self.refuse(file, attribute.name.span, ids::VIEW_UNKNOWN_ATTRIBUTE, message, ids::VIEW_UNKNOWN_ATTRIBUTE.remedy());
+                } else {
+                    let worded = if name == words::STATUS_BAR { words::STATUS_BAR_WORDS } else { words::HOME_BAR_WORDS };
+                    let checked = self.system_bar_attr(component, file, worded, attribute);
+                    if name == words::STATUS_BAR {
+                        status_bar = checked;
+                    } else {
+                        home_bar = checked;
+                    }
+                }
             } else if name == words::FIT && (image || video) {
                 fit = self.image_fit(component, file, attribute);
             } else if name == words::FIT && symbol {
@@ -3206,6 +3222,8 @@ impl<'a> Checker<'a> {
             progress: progress_decl,
             appearance: resolved_appearance,
             scheme,
+            status_bar,
+            home_bar,
             picture,
             picture_placeholder,
             picture_choices,
@@ -3367,6 +3385,37 @@ impl<'a> Checker<'a> {
                 self.refuse(file, value.span, ids::COLOR_SCHEME_VALUE, message, ids::COLOR_SCHEME_VALUE.remedy());
                 None
             }
+        }
+    }
+
+    /// Checks a root `status-bar=` or `home-bar=` attribute: either one of its
+    /// quoted words (`"auto"`, `"light-content"`, `"dark-content"`, `"hidden"` /
+    /// `"auto-hide"`) or a reactive `string` expression.
+    fn system_bar_attr(&mut self, component: usize, file: usize, worded: words::Worded, attribute: &'a syn::Attribute) -> Option<Shown> {
+        if let syn::ExprKind::Text(_) = &attribute.value.kind {
+            let mut cx = self.cx(Site::Component(component));
+            match self.attribute_word(file, Some(&mut cx), worded, &attribute.value) {
+                Ok(word) => Some(Shown::Fixed(out::Expr {
+                    span: attribute.value.span,
+                    ty: Ty::Text,
+                    kind: out::ExprKind::Text(word.to_owned()),
+                })),
+                Err(_) => None,
+            }
+        } else {
+            let shown = self.label(component, &attribute.value);
+            if let Shown::Fixed(out::Expr { kind: out::ExprKind::Text(ref word), span, .. }) = shown
+                && !worded.words.contains(&word.as_str())
+            {
+                let message = format!(
+                    "`{}` does not take `\"{word}\"`: write {}",
+                    worded.name,
+                    worded.listed("or")
+                );
+                self.refuse(file, span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                return None;
+            }
+            Some(shown)
         }
     }
 

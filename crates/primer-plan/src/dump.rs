@@ -238,6 +238,17 @@ fn write_dump(out: &mut impl Write, t: &Tables) -> fmt::Result {
         if c.canvas != 0 {
             writeln!(out, "component_canvas {i} argb={:08x}", c.canvas)?;
         }
+        if c.system_bars != crate::flow::ComponentSystemBars::default() {
+            writeln!(
+                out,
+                "component_system_bars {i} status={} home={} scheme={:?} light={:08x} dark={:08x}",
+                c.system_bars.status_bar.as_str(),
+                c.system_bars.home_bar.as_str(),
+                c.system_bars.root_color_scheme,
+                c.system_bars.root_backdrop_light,
+                c.system_bars.root_backdrop_dark,
+            )?;
+        }
     }
     for (i, p) in t.props.iter().enumerate() {
         let ty = match p.ty {

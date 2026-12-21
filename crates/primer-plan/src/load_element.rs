@@ -840,8 +840,8 @@ fn check_binding_targets(t: &Tables, made: &Made, has_site: &[bool], meter: &mut
             count = count.saturating_add(1);
         }
         let site = has_site.get(row).copied().unwrap_or(false);
-        let control_state = t.string(binding.key).is_some_and(crate::property::words::is_control_state_key);
-        if count == 0 && !site && !control_state && made.element_of(binding.component, binding.object).is_some() {
+        let host_state = t.string(binding.key).is_some_and(crate::property::words::is_host_state_key);
+        if count == 0 && !site && !host_state && made.element_of(binding.component, binding.object).is_some() {
             return Err(malformed(Table::Bindings, row, "object", Problem::WrongCount));
         }
     }

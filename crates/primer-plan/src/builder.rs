@@ -898,6 +898,7 @@ impl Builder {
             objects: 1,
             root: ObjectId(0),
             canvas: 0,
+            system_bars: crate::flow::ComponentSystemBars::default(),
         });
         self.parts.push(Part {
             objects: vec!["root".to_owned()],
@@ -910,6 +911,14 @@ impl Builder {
     pub fn canvas(&mut self, component: ComponentId, argb: u32) -> &mut Builder {
         if let Some(row) = self.t.components.get_mut(component.index()) {
             row.canvas = argb;
+        }
+        self
+    }
+
+    /// System bar appearance metadata for `component`'s root element.
+    pub fn system_bars(&mut self, component: ComponentId, bars: crate::flow::ComponentSystemBars) -> &mut Builder {
+        if let Some(row) = self.t.components.get_mut(component.index()) {
+            row.system_bars = bars;
         }
         self
     }

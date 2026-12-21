@@ -19,6 +19,208 @@ use crate::property::ValueKind;
 use crate::scene::PresentationTiming;
 use crate::tables::Place;
 
+/// Authored static `status-bar=` appearance on a component's root view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatusBarAppearance {
+    /// Automatic contrast ink derived from root `color-scheme`, opaque backdrop
+    /// luminance, or device `env(dark)`.
+    #[default]
+    Auto,
+    /// White/light ink, visible.
+    LightContent,
+    /// Dark/black ink, visible.
+    DarkContent,
+    /// Status bar hidden (fade-out on iOS & Play; transient swipe-reveal on Android).
+    Hidden,
+}
+
+impl StatusBarAppearance {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::LightContent, Self::DarkContent, Self::Hidden];
+
+    /// Parses the authored Primer word (`"auto"`, `"light-content"`,
+    /// `"dark-content"`, `"hidden"`), returning `None` for unrecognized text.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "auto" => Some(Self::Auto),
+            "light-content" => Some(Self::LightContent),
+            "dark-content" => Some(Self::DarkContent),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::LightContent => "light-content",
+            Self::DarkContent => "dark-content",
+            Self::Hidden => "hidden",
+        }
+    }
+}
+
+/// Authored static `home-bar=` appearance on a component's root view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HomeBarAppearance {
+    /// Automatic contrast ink (Android & Editor/Play; dynamic on iOS), visible.
+    #[default]
+    Auto,
+    /// White/light pill ink (Android & Editor/Play; no-op on iOS), visible.
+    LightContent,
+    /// Dark/black pill ink (Android & Editor/Play; no-op on iOS), visible.
+    DarkContent,
+    /// iOS `prefersHomeIndicatorAutoHidden = true`; Android transient nav bar hide;
+    /// Editor/Play hides/dims the home indicator pill.
+    AutoHide,
+}
+
+impl HomeBarAppearance {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::LightContent, Self::DarkContent, Self::AutoHide];
+
+    /// Parses the authored Primer word (`"auto"`, `"light-content"`,
+    /// `"dark-content"`, `"auto-hide"`), returning `None` for unrecognized text.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "auto" => Some(Self::Auto),
+            "light-content" => Some(Self::LightContent),
+            "dark-content" => Some(Self::DarkContent),
+            "auto-hide" => Some(Self::AutoHide),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::LightContent => "light-content",
+            Self::DarkContent => "dark-content",
+            Self::AutoHide => "auto-hide",
+        }
+    }
+}
+
+/// Static `color-scheme=` authored on a component's root element, if any.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RootColorScheme {
+    #[default]
+    None,
+    Light,
+    Dark,
+}
+
+impl RootColorScheme {
+    pub const ALL: [Self; 3] = [Self::None, Self::Light, Self::Dark];
+}
+
+/// Static system-bar metadata emitted for a component's root element.
+/// Dynamic `status-bar=` / `home-bar=` expressions additionally emit host-state
+/// `BindingRow` entries on the component's root object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ComponentSystemBars {
+    pub status_bar: StatusBarAppearance,
+    pub home_bar: HomeBarAppearance,
+    pub root_color_scheme: RootColorScheme,
+    /// Solid root `background-color` in light mode (`0xAARRGGBB`, `0` = none).
+    pub root_backdrop_light: u32,
+    /// Solid root `background-color` in dark mode (`0xAARRGGBB`, `0` = none).
+    pub root_backdrop_dark: u32,
+}
+
+/// Effective per-presentation status bar and home/navigation bar appearance
+/// consumed identically by Editor Canvas, Play, Recordings, iOS, and Android.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedSystemBars {
+    /// `true` => white/light ink; `false` => dark/black ink.
+    pub status_light_ink: bool,
+    /// `true` => status bar shown; `false` => status bar hidden.
+    pub status_visible: bool,
+    /// `true` => white/light pill ink; `false` => dark/black pill ink (no-op on iOS).
+    pub home_light_ink: bool,
+    /// `true` => iOS `prefersHomeIndicatorAutoHidden` / Android transient nav bar / Editor hidden pill.
+    pub home_auto_hide: bool,
+}
+
+/// Returns `true` when white ink achieves higher or equal WCAG 2.1 contrast
+/// against `argb` (`0xAARRGGBB`) than black ink (relative luminance <= ~0.1791).
+/// Matches `ExperienceShellPalette.swift` (`nuxieContrastWithWhite >= nuxieContrastWithBlack`).
+pub fn prefers_light_ink_on_argb(argb: u32) -> bool {
+    fn linearize(channel: u8) -> f64 {
+        let s = f64::from(channel) / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    }
+    let r = ((argb >> 16) & 0xff) as u8;
+    let g = ((argb >> 8) & 0xff) as u8;
+    let b = (argb & 0xff) as u8;
+    let lum = 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b);
+    let contrast_white = 1.05 / (lum + 0.05);
+    let contrast_black = (lum + 0.05) / 0.05;
+    contrast_white >= contrast_black
+}
+
+impl ComponentSystemBars {
+    /// Resolves effective system bar appearance from static metadata, optional
+    /// runtime-bound `status-bar` / `home-bar` strings, component `canvas`,
+    /// device `env_dark`, and sheet presentation state.
+    pub fn resolve(
+        &self,
+        status_override: Option<&str>,
+        home_override: Option<&str>,
+        canvas: u32,
+        env_dark: bool,
+        is_sheet: bool,
+    ) -> ResolvedSystemBars {
+        let auto_light_ink = self.auto_light_ink(canvas, env_dark);
+        let status_spec = status_override
+            .map(|word| StatusBarAppearance::parse(word).unwrap_or(StatusBarAppearance::Auto))
+            .unwrap_or(self.status_bar);
+        let home_spec = home_override
+            .map(|word| HomeBarAppearance::parse(word).unwrap_or(HomeBarAppearance::Auto))
+            .unwrap_or(self.home_bar);
+
+        let (status_light_ink, status_visible) = if is_sheet {
+            // Sheet presentations sit below a dimmed backing card; the host
+            // owns the top status bar in light ink and sheets never hide it.
+            (true, true)
+        } else {
+            match status_spec {
+                StatusBarAppearance::Auto => (auto_light_ink, true),
+                StatusBarAppearance::LightContent => (true, true),
+                StatusBarAppearance::DarkContent => (false, true),
+                StatusBarAppearance::Hidden => (auto_light_ink, false),
+            }
+        };
+
+        let (home_light_ink, home_auto_hide) = match home_spec {
+            HomeBarAppearance::Auto => (auto_light_ink, false),
+            HomeBarAppearance::LightContent => (true, false),
+            HomeBarAppearance::DarkContent => (false, false),
+            HomeBarAppearance::AutoHide => (auto_light_ink, true),
+        };
+
+        ResolvedSystemBars { status_light_ink, status_visible, home_light_ink, home_auto_hide }
+    }
+
+    fn auto_light_ink(&self, canvas: u32, env_dark: bool) -> bool {
+        match self.root_color_scheme {
+            RootColorScheme::Dark => return true,
+            RootColorScheme::Light => return false,
+            RootColorScheme::None => {}
+        }
+        let backdrop = if env_dark {
+            if (self.root_backdrop_dark >> 24) >= 128 { self.root_backdrop_dark } else { self.root_backdrop_light }
+        } else {
+            self.root_backdrop_light
+        };
+        if (backdrop >> 24) >= 128 {
+            return prefers_light_ink_on_argb(backdrop);
+        }
+        if (canvas >> 24) >= 128 {
+            return prefers_light_ink_on_argb(canvas);
+        }
+        env_dark
+    }
+}
+
 /// A row of `components`: one component. Its props, own slots, own actions,
 /// bindings, regions, inputs and engine events are ranges of their tables,
 /// each row of which names it back.
@@ -42,6 +244,9 @@ pub struct ComponentRow {
     /// component inside another's view paints nothing behind it. 0, a
     /// clear surface, when the plan gives none.
     pub canvas: u32,
+    /// System status-bar and home-bar appearance metadata authored on this
+    /// component's root element.
+    pub system_bars: ComponentSystemBars,
 }
 
 /// A prop's type: a value of a type, or an action taking the fields of a
@@ -1224,4 +1429,100 @@ pub struct ExitRow {
     pub entry: EntryId,
     /// Gives a boolean. Reads state; stores and requests nothing.
     pub condition: Code,
+}
+
+#[cfg(test)]
+mod system_bars_tests {
+    use super::*;
+
+    #[test]
+    fn wcag_contrast_matches_ios_shell_palette_threshold() {
+        assert!(prefers_light_ink_on_argb(0xff00_0000));
+        assert!(prefers_light_ink_on_argb(0xff11_1827));
+        assert!(prefers_light_ink_on_argb(0xff75_7575)); // L ≈ 0.1779 <= 0.1791
+        assert!(!prefers_light_ink_on_argb(0xff76_7676)); // L ≈ 0.1812 > 0.1791
+        assert!(!prefers_light_ink_on_argb(0xffff_ffff));
+        assert!(!prefers_light_ink_on_argb(0xfff5_f5f7));
+    }
+
+    #[test]
+    fn auto_precedence_and_sheet_override() {
+        // Explicit root color-scheme overrides backdrop and env_dark.
+        let bars = ComponentSystemBars {
+            root_color_scheme: RootColorScheme::Dark,
+            root_backdrop_light: 0xffff_ffff,
+            root_backdrop_dark: 0xffff_ffff,
+            ..Default::default()
+        };
+        let resolved = bars.resolve(None, None, 0xffff_ffff, false, false);
+        assert_eq!(resolved, ResolvedSystemBars {
+            status_light_ink: true,
+            status_visible: true,
+            home_light_ink: true,
+            home_auto_hide: false,
+        });
+
+        // Dark backdrop in light mode resolves to light ink even when env_dark is false.
+        let dark_paywall = ComponentSystemBars {
+            root_backdrop_light: 0xff0d_0e14,
+            ..Default::default()
+        };
+        let resolved = dark_paywall.resolve(None, None, 0xffff_ffff, false, false);
+        assert!(resolved.status_light_ink);
+        assert!(resolved.home_light_ink);
+
+        // Adaptive light-dark backdrop flips cleanly with env_dark.
+        let adaptive = ComponentSystemBars {
+            root_backdrop_light: 0xfff8_f9fa,
+            root_backdrop_dark: 0xff0b_0c10,
+            ..Default::default()
+        };
+        assert!(!adaptive.resolve(None, None, 0, false, false).status_light_ink);
+        assert!(adaptive.resolve(None, None, 0, true, false).status_light_ink);
+
+        // Split hero: explicit light-content top, dark-content bottom.
+        let split = ComponentSystemBars {
+            status_bar: StatusBarAppearance::LightContent,
+            home_bar: HomeBarAppearance::DarkContent,
+            ..Default::default()
+        };
+        let resolved = split.resolve(None, None, 0, false, false);
+        assert_eq!(resolved, ResolvedSystemBars {
+            status_light_ink: true,
+            status_visible: true,
+            home_light_ink: false,
+            home_auto_hide: false,
+        });
+
+        // Sheet forces visible light status bar while preserving sheet home-bar.
+        let hidden_sheet = ComponentSystemBars {
+            status_bar: StatusBarAppearance::Hidden,
+            home_bar: HomeBarAppearance::AutoHide,
+            root_backdrop_light: 0xffff_ffff,
+            ..Default::default()
+        };
+        let resolved = hidden_sheet.resolve(None, None, 0, false, true);
+        assert_eq!(resolved, ResolvedSystemBars {
+            status_light_ink: true,
+            status_visible: true,
+            home_light_ink: false,
+            home_auto_hide: true,
+        });
+
+        // Dynamic overrides supersede static values; unrecognized strings fall back to auto.
+        let resolved = dark_paywall.resolve(Some("hidden"), Some("auto-hide"), 0, false, false);
+        assert_eq!(resolved, ResolvedSystemBars {
+            status_light_ink: true,
+            status_visible: false,
+            home_light_ink: true,
+            home_auto_hide: true,
+        });
+        let fallback = dark_paywall.resolve(Some("bogus"), Some("bogus"), 0, false, false);
+        assert_eq!(fallback, ResolvedSystemBars {
+            status_light_ink: true,
+            status_visible: true,
+            home_light_ink: true,
+            home_auto_hide: false,
+        });
+    }
 }

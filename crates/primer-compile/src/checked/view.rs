@@ -223,6 +223,12 @@ pub struct ElementDecl {
     /// in; with none it follows what holds it, and a view's top follows
     /// the environment.
     pub scheme: Option<Scheme>,
+    /// `status-bar=...`: system status bar appearance authored on a
+    /// component's root element (static literal or dynamic `string` expression).
+    pub status_bar: Option<Shown>,
+    /// `home-bar=...`: system home/navigation bar appearance authored on a
+    /// component's root element (static literal or dynamic `string` expression).
+    pub home_bar: Option<Shown>,
     /// `image "assets/hero.jpg"`: the picture an `image` shows, and how it
     /// fills its box. Only an `image` has one, and an `image` has no
     /// [`Self::content`].

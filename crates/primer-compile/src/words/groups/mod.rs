@@ -42,6 +42,8 @@ pub mod public {
     pub use super::style::PRESS_SCALE;
     pub use super::top::CALC;
     pub use super::top::COLOR_SCHEME;
+    pub use super::top::HOME_BAR;
+    pub use super::top::STATUS_BAR;
     pub use super::top::ENV;
     pub use super::top::ENV_BOTTOM_INSET;
     pub use super::top::ENV_HEIGHT;

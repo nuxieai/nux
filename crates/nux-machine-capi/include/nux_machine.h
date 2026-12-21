@@ -1781,6 +1781,24 @@ uint32_t nux_machine_scene_artboard(const NuxMachineSession *session, uint64_t j
 uint32_t nux_machine_scene_canvas(const NuxMachineSession *session, uint64_t journey,
                                   uint64_t instance, uint32_t *out_argb);
 
+// Resolved system status bar and home/navigation bar appearance for a presented
+// screen: ink polarity (true = white/light ink, false = dark ink), status bar
+// visibility, and home indicator auto-hide preference.
+typedef struct NuxMachineSystemBars {
+    bool status_light_ink;
+    bool status_visible;
+    bool home_light_ink;
+    bool home_auto_hide;
+} NuxMachineSystemBars;
+
+// Resolves the effective system status bar and home/navigation bar appearance
+// for the presentation of `instance` by `journey`. Combines authored
+// `status-bar=` / `home-bar=` attributes (static or reactive), root
+// `color-scheme`, opaque backdrop WCAG contrast, device `env(dark)`, and sheet
+// presentation rules. NUX_MACHINE_UNKNOWN_INSTANCE when not shown.
+uint32_t nux_machine_scene_system_bars(const NuxMachineSession *session, uint64_t journey,
+                                       uint64_t instance, NuxMachineSystemBars *out_bars);
+
 // How many assets the records hold: 0 when no view shows text or a
 // picture.
 uint32_t nux_machine_scene_asset_count(const NuxMachineSession *session, size_t *out_count);

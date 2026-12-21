@@ -6421,8 +6421,8 @@ impl Bindings<'_> {
             // The file's objects through the scene's addresses, and made
             // objects by their ids: a binding of a made object or of use-site
             // targets writes its targets alone.
-            let is_control_state = t.string(binding.key).is_some_and(primer_plan::property::words::is_control_state_key);
-            if !is_made && !is_control_state {
+            let is_host_state = t.string(binding.key).is_some_and(primer_plan::property::words::is_host_state_key);
+            if !is_made && !is_host_state {
                 sets.push(Write::Set {
                     at: path.to_vec(),
                     object: binding.object,

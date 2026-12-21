@@ -58,6 +58,10 @@ pub const LIGHT_DARK: &str = "light-dark";
 /// `color-scheme="dark"`: the scheme an element and everything in it is
 /// drawn in.
 pub const COLOR_SCHEME: &str = "color-scheme";
+/// `status-bar=...`: system status bar appearance on a component's root element.
+pub const STATUS_BAR: &str = primer_plan::property::words::STATUS_BAR;
+/// `home-bar=...`: system home/navigation bar appearance on a component's root element.
+pub const HOME_BAR: &str = primer_plan::property::words::HOME_BAR;
 
 /// `env(safe-area-inset-top)`: a length the client gives, the room one
 /// side of the screen keeps clear.
