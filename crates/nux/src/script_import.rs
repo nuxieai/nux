@@ -439,6 +439,7 @@ pub struct EngineScriptHost {
     /// the outer `Rc<RefCell<Box<dyn Factory>>>`.
     active_draw_contexts: Rc<RefCell<Vec<Option<nux_render_api::PersistentFactoryContext>>>>,
     pixel_ratio: std::cell::Cell<f32>,
+    image_decoder: RefCell<Option<Arc<dyn nux_scripting::ScriptImageDecoder>>>,
     shaders: HashMap<String, (Vec<u8>, Option<GpuCanvasShaderProvenance>)>,
     programs: HashMap<String, nux_scripting::vm::ScriptProgram>,
     pending_scripts: HashMap<String, Vec<u8>>,
@@ -461,6 +462,7 @@ impl EngineScriptHost {
             bound_render_context: None,
             active_draw_contexts: Rc::new(RefCell::new(Vec::new())),
             pixel_ratio: std::cell::Cell::new(1.0),
+            image_decoder: RefCell::new(None),
             shaders: HashMap::new(),
             programs: HashMap::new(),
             pending_scripts: HashMap::new(),
@@ -504,6 +506,40 @@ impl EngineScriptHost {
         }
     }
 
+    /// Install or clear a host-provided [`nux_scripting::ScriptImageDecoder`]
+    /// backing Luau `context:decodeImage(buf)` on this host's script VM.
+    ///
+    /// Passing `None` restores the default built-in decoder
+    /// (`nux_image_codec::decode_image_rgba`). May be called before or after
+    /// the script VM is lazily initialized.
+    pub fn set_image_decoder(&self, decoder: Option<Arc<dyn nux_scripting::ScriptImageDecoder>>) {
+        if let Ok(mut slot) = self.image_decoder.try_borrow_mut() {
+            *slot = decoder.clone();
+        }
+        if let Some(vm) = self.vm.as_ref() {
+            vm.set_image_decoder(decoder);
+        }
+    }
+
+    /// Returns `true` when this host's script VM has pending async work (such as
+    /// in-flight `context:decodeImage` promises).
+    pub fn has_pending_async_work(&self) -> bool {
+        self.vm
+            .as_ref()
+            .is_some_and(|vm| nux_runtime::ScriptingVm::has_pending_async_work(vm.as_ref()))
+    }
+
+    /// Drives the global async work pool (up to 32 callbacks) and settles any
+    /// completed promises (such as `context:decodeImage`) on this host's script
+    /// VM. Returns `true` if any promise settled.
+    pub fn poll_async_work(&self) -> std::result::Result<bool, ScriptError> {
+        let Some(vm) = self.vm.as_ref() else {
+            return Ok(false);
+        };
+        let _ = nux_runtime::rive_poll_async_work(32);
+        nux_runtime::ScriptingVm::poll_async_work(vm.as_ref())
+    }
+
     /// Validate and register or replace a shader asset by exact `name`.
     /// When `authorize_native_shader` is `true`, the caller asserts exporter
     /// provenance for these exact enveloped RSTB bytes; when `false`, any
@@ -539,6 +575,11 @@ impl EngineScriptHost {
         let vm = ScriptVm::new_with_execution_limits(ScriptExecutionLimits::new())
             .map_err(|e| ScriptError::new(e.to_string()))?;
         vm.set_pixel_ratio(self.pixel_ratio.get());
+        if let Ok(slot) = self.image_decoder.try_borrow()
+            && let Some(decoder) = slot.as_ref()
+        {
+            vm.set_image_decoder(Some(Arc::clone(decoder)));
+        }
         vm.install_render_factory(factory)?;
         for (shader_name, (shader_bytes, provenance)) in &self.shaders {
             vm.upsert_gpu_canvas_shader_asset(shader_name, shader_bytes, provenance.clone())?;
@@ -1157,9 +1198,9 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
     }
 
     fn take_cursor_override(&mut self) -> Option<Option<nux_engine::CursorStyle>> {
-        self.inner.take_cursor_override().map(|opt| {
-            opt.and_then(|kw| nux_engine::CursorStyle::from_css_keyword(&kw))
-        })
+        self.inner
+            .take_cursor_override()
+            .map(|opt| opt.and_then(|kw| nux_engine::CursorStyle::from_css_keyword(&kw)))
     }
 
     fn drain_haptic_requests(&mut self) -> Vec<nux_engine::ScriptHapticRequest> {
@@ -1179,9 +1220,7 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
 
     fn take_callback_faulted(&mut self) -> bool {
         let faulted = self.inner.take_callback_faulted();
-        if faulted
-            && let Ok(mut sink) = self.nested_haptics.try_borrow_mut()
-        {
+        if faulted && let Ok(mut sink) = self.nested_haptics.try_borrow_mut() {
             sink.discard_unpublished_plays();
         }
         faulted

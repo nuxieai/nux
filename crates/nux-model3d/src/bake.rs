@@ -564,6 +564,59 @@ pub fn bake_primitive_deformed(
     Ok((vertices, indices, local_center))
 }
 
+/// Validates caller-supplied pre-decoded straight-alpha RGBA8 texture images
+/// against `model.images` and `max_total_bytes`.
+fn validate_predecoded_model_images(
+    model: &Model,
+    images: &[Option<DecodedTextureImage>],
+    max_total_bytes: usize,
+) -> Result<(), ReadError> {
+    if images.len() != model.images.len() {
+        return Err(ReadError::damaged(format!(
+            "pre-decoded texture count ({}) does not match model image count ({})",
+            images.len(),
+            model.images.len()
+        )));
+    }
+    let mut remaining = max_total_bytes;
+    for (idx, maybe_img) in images.iter().enumerate() {
+        let Some(img) = maybe_img else {
+            continue;
+        };
+        if img.width == 0 || img.height == 0 {
+            return Err(ReadError::damaged(format!(
+                "pre-decoded texture {idx} has zero dimension ({}x{})",
+                img.width, img.height
+            )));
+        }
+        if img.width > nux_image_codec::MAX_IMAGE_DIMENSION
+            || img.height > nux_image_codec::MAX_IMAGE_DIMENSION
+        {
+            return Err(ReadError::TooLarge);
+        }
+        let expected_len = usize::try_from(img.width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(img.height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h)?.checked_mul(4))
+            })
+            .ok_or(ReadError::TooLarge)?;
+        if img.pixels.len() != expected_len {
+            return Err(ReadError::damaged(format!(
+                "pre-decoded texture {idx} buffer length ({}) does not match {}x{} RGBA8 ({expected_len} bytes)",
+                img.pixels.len(),
+                img.width,
+                img.height
+            )));
+        }
+        remaining = remaining
+            .checked_sub(expected_len)
+            .ok_or(ReadError::TooLarge)?;
+    }
+    Ok(())
+}
+
 /// Bakes all unique `(mesh, primitive, skin)` geometry streams and decodes all
 /// unique model images once under hard vertex/index/texture-memory budgets,
 /// producing lightweight per-node [`BakedDraw`] records.
@@ -577,6 +630,40 @@ pub fn try_bake_model_with_texture_budget(
     max_decoded_texture_bytes: usize,
 ) -> Result<BakedScene, ReadError> {
     let images = decode_model_images(model, max_decoded_texture_bytes)?;
+    try_bake_model_with_validated_images(model, images)
+}
+
+/// Bakes all unique `(mesh, primitive, skin)` geometry streams using
+/// caller-supplied pre-decoded straight-alpha RGBA8 textures (indexed 1:1 with
+/// `model.images`) under [`MAX_DECODED_TEXTURE_BYTES`], without invoking any
+/// software image decoder.
+///
+/// Each `Some(image)` must have non-zero dimensions within
+/// [`nux_image_codec::MAX_IMAGE_DIMENSION`], `pixels.len() == width * height * 4`,
+/// and aggregate decoded bytes within [`MAX_DECODED_TEXTURE_BYTES`].
+/// `images.len()` must equal `model.images.len()`.
+pub fn try_bake_model_with_images(
+    model: &Model,
+    images: Vec<Option<DecodedTextureImage>>,
+) -> Result<BakedScene, ReadError> {
+    try_bake_model_with_images_and_budget(model, images, MAX_DECODED_TEXTURE_BYTES)
+}
+
+/// Same as [`try_bake_model_with_images`] with a caller-specified aggregate
+/// decoded texture byte budget.
+pub fn try_bake_model_with_images_and_budget(
+    model: &Model,
+    images: Vec<Option<DecodedTextureImage>>,
+    max_decoded_texture_bytes: usize,
+) -> Result<BakedScene, ReadError> {
+    validate_predecoded_model_images(model, &images, max_decoded_texture_bytes)?;
+    try_bake_model_with_validated_images(model, images)
+}
+
+fn try_bake_model_with_validated_images(
+    model: &Model,
+    images: Vec<Option<DecodedTextureImage>>,
+) -> Result<BakedScene, ReadError> {
     let rest_worlds = if model.skins.is_empty() {
         Vec::new()
     } else {
@@ -1651,6 +1738,149 @@ mod tests {
         // Tighter budget (7 bytes) rejects with ReadError::TooLarge.
         assert_eq!(
             try_bake_model_with_texture_budget(&model, 7).unwrap_err(),
+            ReadError::TooLarge
+        );
+    }
+
+    #[test]
+    fn extract_encoded_images_and_try_bake_model_with_images_work_without_software_decoders() {
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let straight_pixels = [240u8, 120, 60, 128, 128, 128, 255, 0];
+        let png0 = encode_rgba_png(2, 1, &straight_pixels);
+        let unused_png = encode_rgba_png(1, 1, &[1, 2, 3, 255]);
+        let png0_offset = bin.len();
+        bin.extend_from_slice(&png0);
+        let unused_offset = bin.len();
+        bin.extend_from_slice(&unused_png);
+
+        // Two textures share image 0; image 1 is unreferenced and must be excluded
+        // identically by both `read()` and `extract_encoded_images()`.
+        let json_str = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "buffers":[{{"byteLength":{}}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":{png0_offset},"byteLength":{}}},
+                {{"buffer":0,"byteOffset":{unused_offset},"byteLength":{}}}
+              ],
+              "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+              "images":[
+                {{"name":"albedo","bufferView":1,"mimeType":"image/png"}},
+                {{"name":"unused","bufferView":2,"mimeType":"image/png"}}
+              ],
+              "textures":[
+                {{"source":0}},
+                {{"source":0}}
+              ],
+              "materials":[{{
+                "pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}},
+                "occlusionTexture":{{"index":1}}
+              }}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],
+              "nodes":[{{"mesh":0}}],
+              "scenes":[{{"nodes":[0]}}],
+              "scene":0
+            }}"#,
+            bin.len(),
+            png0.len(),
+            unused_png.len()
+        );
+        let glb = wrap_glb(&json_str, &bin);
+
+        let extracted = crate::extract_encoded_images(&glb).expect("extract encoded images");
+        let model = crate::read(&glb).expect("read glb");
+        assert_eq!(extracted, model.images);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].name.as_deref(), Some("albedo"));
+        assert_eq!(extracted[0].format, crate::ImageFormat::Png);
+        assert_eq!(extracted[0].bytes, png0);
+
+        let predecoded = DecodedTextureImage {
+            width: 2,
+            height: 1,
+            pixels: straight_pixels.to_vec(),
+        };
+        let baked_injected = try_bake_model_with_images(&model, vec![Some(predecoded.clone())])
+            .expect("bake with predecoded images");
+        assert_eq!(baked_injected.images, vec![Some(predecoded.clone())]);
+
+        // Geometry, draws, and framing match `try_bake_model` identically; when a
+        // built-in decoder is present, decoded images also match bit-for-bit.
+        let baked_builtin = try_bake_model(&model).expect("builtin bake");
+        assert_eq!(baked_injected.meshes.len(), baked_builtin.meshes.len());
+        assert_eq!(
+            baked_injected.meshes[0].vertex_bytes(),
+            baked_builtin.meshes[0].vertex_bytes()
+        );
+        assert_eq!(
+            baked_injected.meshes[0].index_bytes(),
+            baked_builtin.meshes[0].index_bytes()
+        );
+        assert_eq!(baked_injected.draws.len(), baked_builtin.draws.len());
+        assert_eq!(baked_injected.center, baked_builtin.center);
+        assert_eq!(baked_injected.radius, baked_builtin.radius);
+        assert_eq!(baked_injected.norm_scale, baked_builtin.norm_scale);
+        assert_eq!(baked_injected.norm_min, baked_builtin.norm_min);
+        assert_eq!(baked_injected.norm_max, baked_builtin.norm_max);
+        if nux_image_codec::HAS_BUILT_IN_IMAGE_DECODER {
+            assert_eq!(baked_injected.images, baked_builtin.images);
+        }
+
+        // `None` slot degrades cleanly to fallback texture.
+        let baked_none =
+            try_bake_model_with_images(&model, vec![None]).expect("None slot succeeds");
+        assert_eq!(baked_none.images, vec![None]);
+
+        // Validation rejects mismatched image counts, zero dimensions, wrong byte
+        // length, oversized dimensions, and budget exhaustion.
+        assert!(matches!(
+            try_bake_model_with_images(&model, vec![]),
+            Err(ReadError::Damaged { .. })
+        ));
+        assert!(matches!(
+            try_bake_model_with_images(&model, vec![None, None]),
+            Err(ReadError::Damaged { .. })
+        ));
+        assert!(matches!(
+            try_bake_model_with_images(
+                &model,
+                vec![Some(DecodedTextureImage {
+                    width: 0,
+                    height: 1,
+                    pixels: vec![],
+                })]
+            ),
+            Err(ReadError::Damaged { .. })
+        ));
+        assert!(matches!(
+            try_bake_model_with_images(
+                &model,
+                vec![Some(DecodedTextureImage {
+                    width: 2,
+                    height: 1,
+                    pixels: vec![0; 4],
+                })]
+            ),
+            Err(ReadError::Damaged { .. })
+        ));
+        assert_eq!(
+            try_bake_model_with_images(
+                &model,
+                vec![Some(DecodedTextureImage {
+                    width: nux_image_codec::MAX_IMAGE_DIMENSION + 1,
+                    height: 1,
+                    pixels: vec![],
+                })]
+            )
+            .unwrap_err(),
+            ReadError::TooLarge
+        );
+        assert_eq!(
+            try_bake_model_with_images_and_budget(&model, vec![Some(predecoded)], 7).unwrap_err(),
             ReadError::TooLarge
         );
     }

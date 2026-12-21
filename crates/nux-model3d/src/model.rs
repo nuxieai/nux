@@ -689,7 +689,7 @@ pub(super) fn build(
 
 /// Every texture with its image and sampler. Images no texture uses are not
 /// read, and the kept ones are renumbered in the order textures use them.
-fn textures(
+pub(super) fn textures(
     document: &Document,
     accessors: &Accessors<'_, '_>,
 ) -> Result<(Vec<Texture>, Vec<Image>), ReadError> {

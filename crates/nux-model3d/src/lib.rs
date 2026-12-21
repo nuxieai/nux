@@ -142,7 +142,10 @@ pub const EMBEDDED_SHADER_PROFILE: &str = "apple_metal";
 #[doc(hidden)]
 pub const EMBEDDED_SHADER_PROFILE: &str = "android_vulkan";
 
-fn inflate_builtin_rstb(cache: &'static std::sync::OnceLock<Box<[u8]>>, compressed: &[u8]) -> &'static [u8] {
+fn inflate_builtin_rstb(
+    cache: &'static std::sync::OnceLock<Box<[u8]>>,
+    compressed: &[u8],
+) -> &'static [u8] {
     cache
         .get_or_init(|| {
             miniz_oxide::inflate::decompress_to_vec(compressed)
@@ -176,6 +179,34 @@ pub fn scene3d_shadow_shader_rstb() -> &'static [u8] {
 /// Reads a binary glTF (`.glb`) or self-contained `.gltf` (with embedded `data:` URIs).
 pub fn read(bytes: &[u8]) -> Result<Model, ReadError> {
     read_within(bytes, &Budget::for_file(bytes.len()))
+}
+
+/// Extracts the deduplicated raw encoded texture images (`PNG` / `JPEG`)
+/// referenced by a binary glTF (`.glb`) or self-contained `.gltf` payload in
+/// the exact index order used by [`Model::images`] and
+/// [`bake::try_bake_model_with_images`], without decoding pixel data or
+/// unpacking mesh geometry/animation accessors.
+///
+/// Browser WASM hosts can pass each returned [`Image::bytes`] slice to
+/// `createImageBitmap`, then supply the resulting straight-alpha RGBA8
+/// [`bake::DecodedTextureImage`] list to [`bake::try_bake_model_with_images`]
+/// or `BakedModel3d::from_glb_with_images` even when `software-decoders` is
+/// disabled.
+pub fn extract_encoded_images(bytes: &[u8]) -> Result<Vec<Image>, ReadError> {
+    extract_encoded_images_within(bytes, &Budget::for_file(bytes.len()))
+}
+
+fn extract_encoded_images_within(bytes: &[u8], budget: &Budget) -> Result<Vec<Image>, ReadError> {
+    let container = container::open(bytes)?;
+    let head: schema::Head = parse(container.json, budget)?;
+    model::check_asset(head.asset.as_ref())?;
+    budget.charge(Some(container.json.len()))?;
+    let document: schema::Document = parse(container.json, budget)?;
+    model::check_required_extensions(&document)?;
+    let buffers = container::buffers(&document, container.bin, budget)?;
+    let accessors = accessor::Accessors::new(&document, &buffers, budget);
+    let (_textures, images) = model::textures(&document, &accessors)?;
+    Ok(images)
 }
 
 fn read_within(bytes: &[u8], budget: &Budget) -> Result<Model, ReadError> {
@@ -238,7 +269,10 @@ mod tests {
         ];
         for (name, embedded, raw) in bundles {
             if EMBEDDED_SHADER_PROFILE == "all" {
-                assert_eq!(embedded, raw, "{name} should inflate identically to raw RSTB");
+                assert_eq!(
+                    embedded, raw,
+                    "{name} should inflate identically to raw RSTB"
+                );
             } else {
                 let profile = match EMBEDDED_SHADER_PROFILE {
                     "web" => rstb_slice::TargetProfile::Web,

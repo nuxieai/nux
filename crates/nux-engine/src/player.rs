@@ -150,7 +150,7 @@ struct StoredShader {
 struct StoredModel3d {
     asset_id: u32,
     name: String,
-    bytes: Vec<u8>,
+    bytes: Option<Vec<u8>>,
     baked: Rc<RefCell<Option<Result<Arc<BakedModel3d>, String>>>>,
     revision: u64,
 }
@@ -158,7 +158,12 @@ struct StoredModel3d {
 impl StoredModel3d {
     fn baked_or_bake(&self) -> Option<Arc<BakedModel3d>> {
         let mut slot = self.baked.borrow_mut();
-        let entry = slot.get_or_insert_with(|| Model3dTable::bake_glb(&self.bytes));
+        let entry = slot.get_or_insert_with(|| {
+            let Some(bytes) = self.bytes.as_deref() else {
+                return Err("missing raw GLB bytes".to_owned());
+            };
+            Model3dTable::bake_glb(bytes)
+        });
         entry.as_ref().ok().map(Arc::clone)
     }
 }
@@ -351,7 +356,7 @@ impl EngineAssetStore {
         &mut self,
         explicit_id: Option<u32>,
         name: &str,
-        bytes: Vec<u8>,
+        bytes: Option<Vec<u8>>,
         prebaked: Option<Arc<BakedModel3d>>,
     ) -> (u32, bool) {
         self.revision = self.revision.saturating_add(1);
@@ -367,7 +372,10 @@ impl EngineAssetStore {
                     self.model3d_by_name.remove(&prev_name);
                 }
                 let entry = &mut self.models3d[slot];
-                let same_bytes = entry.bytes == bytes;
+                let same_bytes = entry
+                    .bytes
+                    .as_ref()
+                    .is_some_and(|prev| bytes.as_ref() == Some(prev));
                 entry.bytes = bytes;
                 if let Some(baked) = prebaked {
                     entry.baked = Rc::new(RefCell::new(Some(Ok(baked))));
@@ -398,7 +406,10 @@ impl EngineAssetStore {
             && let Some(&slot) = self.model3d_by_name.get(name)
         {
             let entry = &mut self.models3d[slot];
-            let same_bytes = entry.bytes == bytes;
+            let same_bytes = entry
+                .bytes
+                .as_ref()
+                .is_some_and(|prev| bytes.as_ref() == Some(prev));
             entry.bytes = bytes;
             if let Some(baked) = prebaked {
                 entry.baked = Rc::new(RefCell::new(Some(Ok(baked))));
@@ -437,7 +448,7 @@ impl EngineAssetStore {
             None
         }?;
         let entry = self.models3d.get(slot)?;
-        if entry.bytes.as_slice() != bytes {
+        if entry.bytes.as_deref() != Some(bytes) {
             return None;
         }
         entry
@@ -458,7 +469,7 @@ impl EngineAssetStore {
         } else {
             Model3dTable::bake_glb(bytes)?
         };
-        Ok(self.register_model3d(explicit_id, name, bytes.to_vec(), Some(baked)))
+        Ok(self.register_model3d(explicit_id, name, Some(bytes.to_vec()), Some(baked)))
     }
 
     fn register_artboard_template(&mut self, template: ScriptArtboardTemplate) {
@@ -839,7 +850,7 @@ impl EngineFile {
     pub fn register_model3d(&mut self, name: &str, bytes: Vec<u8>) -> (u32, bool) {
         self.assets
             .borrow_mut()
-            .register_model3d(None, name, bytes, None)
+            .register_model3d(None, name, Some(bytes), None)
     }
 
     /// Validate, bake once, and register or update a binary glTF (`.glb`) 3D model
@@ -854,6 +865,15 @@ impl EngineFile {
             .register_model3d_validated(None, name, bytes.as_ref())
     }
 
+    /// Register or update a pre-baked [`Arc<BakedModel3d>`] 3D model asset by
+    /// name without re-parsing `.glb` bytes or invoking software image decoders.
+    /// Returns `(asset_id, is_new)`.
+    pub fn register_model3d_baked(&mut self, name: &str, baked: Arc<BakedModel3d>) -> (u32, bool) {
+        self.assets
+            .borrow_mut()
+            .register_model3d(None, name, None, Some(baked))
+    }
+
     /// Register or update a binary glTF (`.glb`) 3D model asset with an explicit
     /// numeric `asset_id` and `name`. Returns `(asset_id, is_new)`.
     pub fn register_model3d_with_id(
@@ -864,7 +884,7 @@ impl EngineFile {
     ) -> (u32, bool) {
         self.assets
             .borrow_mut()
-            .register_model3d(Some(asset_id), name, bytes, None)
+            .register_model3d(Some(asset_id), name, Some(bytes), None)
     }
 
     /// Validate, bake once, and register or update a binary glTF (`.glb`) 3D model
@@ -880,13 +900,29 @@ impl EngineFile {
             .register_model3d_validated(Some(asset_id), name, bytes.as_ref())
     }
 
+    /// Register or update a pre-baked [`Arc<BakedModel3d>`] 3D model asset with
+    /// an explicit numeric `asset_id` and `name` without re-parsing `.glb`
+    /// bytes or invoking software image decoders. Returns `(asset_id, is_new)`.
+    pub fn register_model3d_baked_with_id(
+        &mut self,
+        asset_id: u32,
+        name: &str,
+        baked: Arc<BakedModel3d>,
+    ) -> (u32, bool) {
+        self.assets
+            .borrow_mut()
+            .register_model3d(Some(asset_id), name, None, Some(baked))
+    }
+
     /// Look up registered `.glb` model payload bytes by name.
+    /// Returns `None` when the asset is unregistered or was registered pre-baked
+    /// via [`Self::register_model3d_baked`] / [`Self::register_model3d_baked_with_id`].
     pub fn model3d(&self, name: &str) -> Option<Vec<u8>> {
         let store = self.assets.borrow();
         let &slot = store.model3d_by_name.get(name)?;
         let entry = store.models3d.get(slot)?;
         debug_assert_eq!(entry.name, name);
-        Some(entry.bytes.clone())
+        entry.bytes.clone()
     }
 
     /// Commit an artboard template's command buffers at `artboard_index` so future
@@ -3969,5 +4005,128 @@ end
             player.scene.haptics.take_pending().is_empty(),
             "driver fault must discard pending haptic commands cleanly"
         );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn register_model3d_baked_preserves_predecoded_textures_without_rebaking() {
+        use crate::model3d::{
+            DecodedTextureImage, PROP_MODEL3D_ASSET_ID, TYPE_MODEL3D, glb_bake_count,
+            reset_glb_bake_count,
+        };
+
+        // Valid 1x1 straight-alpha RGBA PNG `[240, 120, 60, 128]`.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x10, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, 0x00, 0xf0, 0x78, 0x3c, 0x80, 0x06, 0x25, 0x02,
+            0x25, 0x95, 0xd9, 0xf7, 0x15, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+            0x42, 0x60, 0x82,
+        ];
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let img_offset = bin.len();
+        bin.extend_from_slice(PNG_1X1);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":{img_offset},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],"images":[{{"bufferView":1,"mimeType":"image/png"}}],"textures":[{{"source":0}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len(),
+            PNG_1X1.len()
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let extracted = nux_model3d::extract_encoded_images(&glb).expect("extract GLB images");
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].bytes, PNG_1X1);
+
+        let predecoded = DecodedTextureImage {
+            width: 1,
+            height: 1,
+            pixels: vec![240, 120, 60, 128],
+        };
+        reset_glb_bake_count();
+        let baked = BakedModel3d::from_glb_with_images(&glb, vec![Some(predecoded.clone())])
+            .expect("bake GLB with predecoded images");
+        assert_eq!(glb_bake_count(), 1);
+        assert_eq!(baked.baked.images, vec![Some(predecoded.clone())]);
+
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("empty file");
+        let (id_by_name, is_new) = file.register_model3d_baked("hero.glb", Arc::clone(&baked));
+        assert!(is_new);
+        assert!(file.has_model3d("hero.glb"));
+        assert_eq!(file.model3d("hero.glb"), None);
+
+        // Registering invalid empty bytes via `register_model3d_validated` must not
+        // falsely hit the pre-baked entry's cache (so it invokes `from_glb` and fails).
+        assert!(file.register_model3d_validated("hero.glb", &[]).is_err());
+        assert_eq!(glb_bake_count(), 2);
+
+        let (id_explicit, is_new_explicit) =
+            file.register_model3d_baked_with_id(77, "explicit.glb", Arc::clone(&baked));
+        assert_eq!((id_explicit, is_new_explicit), (77, true));
+
+        let bakes_before_sync = glb_bake_count();
+        let mut player = file.instantiate(0).expect("instantiate");
+        let mut b = NxcbBuilder::new();
+        b.create(
+            1,
+            crate::scene::TYPE_LAYOUT_COMPONENT,
+            Some(ObjectRef::Loaded(0)),
+            None,
+        )
+        .create(2, TYPE_MODEL3D, Some(ObjectRef::Id(1)), None)
+        .set_asset(ObjectRef::Id(2), PROP_MODEL3D_ASSET_ID, "hero.glb");
+        player.apply_command_buffer(&b.finish()).expect("apply");
+        let _ = player.step(&EngineStepInput::default()).expect("step");
+
+        // Syncing into Scene must reuse the pre-baked `Arc<BakedModel3d>` with zero re-bakes.
+        assert_eq!(glb_bake_count(), bakes_before_sync);
+        let registered = player
+            .scene
+            .models
+            .registered_asset(id_by_name)
+            .expect("registered hero.glb");
+        assert!(Arc::ptr_eq(&registered.baked, &baked.baked));
+        assert_eq!(registered.baked.images, vec![Some(predecoded.clone())]);
+        let registered_explicit = player
+            .scene
+            .models
+            .registered_asset(77)
+            .expect("registered explicit.glb");
+        assert!(Arc::ptr_eq(&registered_explicit.baked, &baked.baked));
+
+        // Replacing an explicit baked asset updates cleanly without re-baking.
+        let replacement = BakedModel3d::from_glb_with_images(&glb, vec![None])
+            .expect("bake replacement with None texture");
+        let (id_replaced, is_new_replaced) =
+            file.register_model3d_baked_with_id(77, "explicit.glb", Arc::clone(&replacement));
+        assert_eq!((id_replaced, is_new_replaced), (77, false));
+        let _ = player.step(&EngineStepInput::default()).expect("step");
+        let registered_after = player
+            .scene
+            .models
+            .registered_asset(77)
+            .expect("replaced explicit.glb");
+        assert!(Arc::ptr_eq(&registered_after.baked, &replacement.baked));
+        assert_eq!(registered_after.baked.images, vec![None]);
     }
 }

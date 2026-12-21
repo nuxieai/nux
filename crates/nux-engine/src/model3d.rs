@@ -10,15 +10,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nux_kernels::math::mat2d::Mat2D;
+pub use nux_model3d::bake::DecodedTextureImage;
 use nux_model3d::bake::{
-    BakedScene, DecodedTextureImage, MAX_BAKED_INDICES, MAX_BAKED_VERTICES, MODEL3D_UBO_BYTE_SIZE,
+    BakedScene, MAX_BAKED_INDICES, MAX_BAKED_VERTICES, MODEL3D_UBO_BYTE_SIZE,
     bake_primitive_deformed, contact_shadow_quad, contact_shadow_texture_rgba,
     orbit_camera_matrices, pack_contact_shadow_ubo, pack_draw_globals_ubo, skin_matrices,
-    try_bake_model, view_space_depth,
+    try_bake_model, try_bake_model_with_images, view_space_depth,
 };
 use nux_model3d::{
-    AnimationPath, Filter as GlFilter, Model, Wrap as GlWrap, math as model_math,
-    pbr_shader_rstb, pose,
+    AnimationPath, Filter as GlFilter, Model, Wrap as GlWrap, math as model_math, pbr_shader_rstb,
+    pose,
 };
 use nux_render_api::{
     BlendMode, Factory, ImageSampler, Mat2D as RenderMat2D, Model3dAddressMode, Model3dFilterMode,
@@ -138,6 +139,36 @@ impl BakedModel3d {
         GLB_BAKE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
         let model = Arc::new(nux_model3d::read(glb_bytes).map_err(|e| e.to_string())?);
         let baked = Arc::new(try_bake_model(&model).map_err(|e| e.to_string())?);
+        Ok(Self::finish_bake(model, baked))
+    }
+
+    /// Parses binary glTF (`.glb`) bytes and bakes them using caller-supplied
+    /// pre-decoded straight-alpha RGBA8 textures (indexed 1:1 with
+    /// `nux_model3d::extract_encoded_images`), without invoking software image
+    /// decoders.
+    pub fn from_glb_with_images(
+        glb_bytes: &[u8],
+        images: Vec<Option<DecodedTextureImage>>,
+    ) -> Result<Arc<Self>, String> {
+        #[cfg(test)]
+        GLB_BAKE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+        let model = Arc::new(nux_model3d::read(glb_bytes).map_err(|e| e.to_string())?);
+        Self::from_model_with_images(model, images)
+    }
+
+    /// Bakes an already-parsed [`Model`] using caller-supplied pre-decoded
+    /// straight-alpha RGBA8 textures (indexed 1:1 with `model.images`), without
+    /// invoking software image decoders.
+    pub fn from_model_with_images(
+        model: Arc<Model>,
+        images: Vec<Option<DecodedTextureImage>>,
+    ) -> Result<Arc<Self>, String> {
+        let baked =
+            Arc::new(try_bake_model_with_images(&model, images).map_err(|e| e.to_string())?);
+        Ok(Self::finish_bake(model, baked))
+    }
+
+    fn finish_bake(model: Arc<Model>, baked: Arc<BakedScene>) -> Arc<Self> {
         let baked_bytes = Arc::new(
             baked
                 .meshes
@@ -166,14 +197,14 @@ impl BakedModel3d {
             index_count: shadow_idxs.len() as u32,
         });
         let shadow_image = Arc::new(contact_shadow_texture_rgba());
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             model,
             baked,
             baked_bytes,
             shadow_prim,
             shadow_image,
             shadow_center,
-        }))
+        })
     }
 }
 
@@ -327,6 +358,16 @@ impl Model3dTable {
     /// Parses, validates, and bakes `glb_bytes` into a reusable [`Arc<BakedModel3d>`].
     pub fn bake_glb(glb_bytes: &[u8]) -> Result<Arc<BakedModel3d>, String> {
         BakedModel3d::from_glb(glb_bytes)
+    }
+
+    /// Parses, validates, and bakes `glb_bytes` with caller-supplied pre-decoded
+    /// straight-alpha RGBA8 textures into a reusable [`Arc<BakedModel3d>`],
+    /// without invoking software image decoders.
+    pub fn bake_glb_with_images(
+        glb_bytes: &[u8],
+        images: Vec<Option<DecodedTextureImage>>,
+    ) -> Result<Arc<BakedModel3d>, String> {
+        BakedModel3d::from_glb_with_images(glb_bytes, images)
     }
 
     /// Registers a pre-baked [`Arc<BakedModel3d>`] with a monotonic `revision` tag

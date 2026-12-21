@@ -29,7 +29,17 @@ pub(super) fn next_completion_sequence() -> u64 {
     NEXT_COMPLETION_SEQUENCE.fetch_add(1, Ordering::Relaxed)
 }
 
-trait ScriptImageDecoder: Send + Sync {
+/// Host-injectable still-image decoder backing Luau `context:decodeImage(buf)`.
+///
+/// Implementations must return tightly-packed **premultiplied RGBA8** pixels
+/// (`width * height * 4` bytes) within the baseline image import ceilings
+/// (`1..=8192` per side, `<= 64 MiB` decoded). Returning `None` (or pixels
+/// outside those ceilings / with mismatched length) rejects the Luau promise
+/// with `"failed to decode image data"`.
+///
+/// May be called from a background `WorkPool` worker thread when `threading`
+/// is enabled, so implementations must be `Send + Sync + 'static`.
+pub trait ScriptImageDecoder: Send + Sync {
     fn decode_rgba(&self, encoded: &[u8]) -> Option<DecodedImageRgba>;
 }
 
@@ -41,6 +51,10 @@ impl ScriptImageDecoder for RustScriptImageDecoder {
     fn decode_rgba(&self, encoded: &[u8]) -> Option<DecodedImageRgba> {
         decode_image_rgba(encoded)
     }
+}
+
+pub(super) fn default_decoder() -> Arc<dyn ScriptImageDecoder> {
+    Arc::new(RustScriptImageDecoder)
 }
 
 /// One request counted in flight, from submit until its task or its
@@ -175,6 +189,14 @@ impl WorkCallbacks for ImageDecodeTask {
             *error_message = DECODE_ERROR.to_owned();
             return false;
         };
+        let Some(expected_len) = decoded_rgba_len(decoded.width, decoded.height) else {
+            *error_message = DECODE_ERROR.to_owned();
+            return false;
+        };
+        if decoded.pixels.len() != expected_len {
+            *error_message = DECODE_ERROR.to_owned();
+            return false;
+        }
         *lock_unpoisoned(&self.decoded) = Some(decoded);
         true
     }
@@ -225,7 +247,7 @@ struct CancelledDecode {
 pub(super) struct ImageDecodeRegistry {
     next_request_id: Cell<u64>,
     owner_id: u64,
-    decoder: Arc<dyn ScriptImageDecoder>,
+    decoder: RefCell<Arc<dyn ScriptImageDecoder>>,
     pending: RefCell<HashMap<u64, PendingDecode>>,
     completions: Arc<Mutex<CompletionQueue>>,
     in_flight: Arc<AtomicUsize>,
@@ -238,11 +260,17 @@ impl ImageDecodeRegistry {
         Self {
             next_request_id: Cell::new(1),
             owner_id: WorkPool::next_owner_id(),
-            decoder,
+            decoder: RefCell::new(decoder),
             pending: RefCell::new(HashMap::new()),
             completions: Arc::new(Mutex::new(CompletionQueue::default())),
             in_flight: Arc::new(AtomicUsize::new(0)),
             cancelled: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn set_decoder(&self, decoder: Arc<dyn ScriptImageDecoder>) {
+        if let Ok(mut slot) = self.decoder.try_borrow_mut() {
+            *slot = decoder;
         }
     }
 
@@ -306,9 +334,19 @@ impl Drop for ImageDecodeRegistryOwner {
 pub(super) fn install(lua: &Lua) {
     if lua.app_data_ref::<ImageDecodeRegistryOwner>().is_none() {
         lua.set_app_data(ImageDecodeRegistryOwner(Rc::new(ImageDecodeRegistry::new(
-            Arc::new(RustScriptImageDecoder),
+            default_decoder(),
         ))));
     }
+}
+
+pub(super) fn set_decoder(lua: &Lua, decoder: Arc<dyn ScriptImageDecoder>) {
+    if let Some(owner) = lua.app_data_ref::<ImageDecodeRegistryOwner>() {
+        owner.0.set_decoder(decoder);
+        return;
+    }
+    lua.set_app_data(ImageDecodeRegistryOwner(Rc::new(ImageDecodeRegistry::new(
+        decoder,
+    ))));
 }
 
 fn registry(lua: &Lua) -> Result<Rc<ImageDecodeRegistry>> {
@@ -342,9 +380,10 @@ pub(super) fn start(lua: &Lua, encoded: Buffer) -> Result<AnyUserData> {
     let promise = lua_promise::new_pending(lua)?;
     let promise_ref = lua.create_registry_value(promise.clone())?;
     let request_id = registry.next_request_id();
+    let decoder = Arc::clone(&*crate::SafeRefCell::safe_borrow(&registry.decoder)?);
     let mut task = WorkTask::new(ImageDecodeTask::new(
         request_id,
-        Arc::clone(&registry.decoder),
+        decoder,
         encoded,
         Arc::clone(&registry.completions),
         in_flight,
@@ -818,6 +857,189 @@ mod tests {
         );
         assert_eq!(
             lua.globals().get::<String>("decodeError").unwrap(),
+            DECODE_ERROR
+        );
+    }
+}
+
+#[cfg(test)]
+mod custom_decoder_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    use crate::luau::Table;
+    use crate::vm::ScriptVm;
+    use crate::vm::view_model::{ScriptedContext, create_scripted_context};
+    use nux_runtime::ScriptingVm as RuntimeScriptingVm;
+
+    fn exec_source_via_bytecode(vm: &ScriptVm, name: &str, source: &str) {
+        let bytecode = nux_luau_compiler::compile_source_bytes(
+            source.as_bytes(),
+            &nux_luau_compiler::SafeCompileOptions::default(),
+        )
+        .expect("compile Luau source via dev-dep compiler");
+        let func = vm.load_bytecode(name, &bytecode).expect("load bytecode");
+        func.call::<()>(()).expect("exec bytecode");
+    }
+
+    fn poll_vm_until_settled(vm: &ScriptVm) {
+        let start = Instant::now();
+        loop {
+            get_global_work_pool().poll_completed_work(16);
+            if RuntimeScriptingVm::poll_async_work(vm).expect("poll_async_work") {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "custom ScriptImageDecoder decode did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    struct StubScriptImageDecoder {
+        expected_magic: Vec<u8>,
+        output: DecodedImageRgba,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ScriptImageDecoder for StubScriptImageDecoder {
+        fn decode_rgba(&self, encoded: &[u8]) -> Option<DecodedImageRgba> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            (encoded == self.expected_magic.as_slice()).then(|| self.output.clone())
+        }
+    }
+
+    #[test]
+    fn custom_script_image_decoder_services_context_decode_image_without_software_decoders() {
+        let calls_first = Arc::new(AtomicUsize::new(0));
+        let first_decoder = Arc::new(StubScriptImageDecoder {
+            expected_magic: b"HOST_IMG_1".to_vec(),
+            output: DecodedImageRgba {
+                width: 2,
+                height: 1,
+                pixels: vec![120, 60, 30, 128, 10, 20, 30, 255],
+            },
+            calls: Arc::clone(&calls_first),
+        });
+
+        // Setting the custom decoder BEFORE `install_rive_globals()` must be
+        // preserved when globals are installed.
+        let vm = ScriptVm::new();
+        vm.set_image_decoder(Some(first_decoder));
+        vm.install_rive_globals().expect("install globals");
+        let lua = vm.lua();
+        let context = create_scripted_context(
+            lua,
+            ScriptedContext::new(
+                lua,
+                Rc::new(RefCell::new(None)),
+                Vec::new(),
+                Rc::new(Cell::new(false)),
+                None,
+            ),
+        )
+        .expect("context");
+        lua.globals().set("context", context).expect("set context");
+        lua.globals()
+            .set(
+                "encoded1",
+                lua.create_buffer(b"HOST_IMG_1".to_vec()).expect("buf1"),
+            )
+            .expect("set encoded1");
+
+        exec_source_via_bytecode(
+            &vm,
+            "decode_first",
+            "decoded1 = nil; err1 = nil; \
+             p1 = context:decodeImage(encoded1); \
+             p1:andThen(function(v) decoded1 = v end, function(e) err1 = e end)",
+        );
+        poll_vm_until_settled(&vm);
+
+        assert_eq!(calls_first.load(Ordering::Acquire), 1);
+        assert!(matches!(lua.globals().get::<Value>("err1"), Ok(Value::Nil)));
+        let decoded1: Table = lua.globals().get("decoded1").expect("decoded1 table");
+        let pixels1: Buffer = decoded1.get("data").expect("data buffer");
+        assert_eq!(decoded1.get::<u32>("width").expect("width"), 2);
+        assert_eq!(decoded1.get::<u32>("height").expect("height"), 1);
+        assert_eq!(pixels1.to_vec(), [120, 60, 30, 128, 10, 20, 30, 255]);
+
+        // Replacing the decoder AFTER `install_rive_globals()` updates the
+        // live registry in place for subsequent `context:decodeImage` calls.
+        let calls_second = Arc::new(AtomicUsize::new(0));
+        let second_decoder = Arc::new(StubScriptImageDecoder {
+            expected_magic: b"HOST_IMG_2".to_vec(),
+            output: DecodedImageRgba {
+                width: 1,
+                height: 1,
+                pixels: vec![9, 8, 7, 255],
+            },
+            calls: Arc::clone(&calls_second),
+        });
+        vm.set_image_decoder(Some(second_decoder));
+        lua.globals()
+            .set(
+                "encoded2",
+                lua.create_buffer(b"HOST_IMG_2".to_vec()).expect("buf2"),
+            )
+            .expect("set encoded2");
+        exec_source_via_bytecode(
+            &vm,
+            "decode_second",
+            "decoded2 = nil; err2 = nil; \
+             p2 = context:decodeImage(encoded2); \
+             p2:andThen(function(v) decoded2 = v end, function(e) err2 = e end)",
+        );
+        poll_vm_until_settled(&vm);
+        assert_eq!(calls_second.load(Ordering::Acquire), 1);
+        let decoded2: Table = lua.globals().get("decoded2").expect("decoded2 table");
+        let pixels2: Buffer = decoded2.get("data").expect("data buffer");
+        assert_eq!(decoded2.get::<u32>("width").expect("width"), 1);
+        assert_eq!(decoded2.get::<u32>("height").expect("height"), 1);
+        assert_eq!(pixels2.to_vec(), [9, 8, 7, 255]);
+
+        // A buggy custom decoder returning mismatched pixel length must fail
+        // closed with the canonical decode error string.
+        struct BadLenDecoder;
+        impl ScriptImageDecoder for BadLenDecoder {
+            fn decode_rgba(&self, _encoded: &[u8]) -> Option<DecodedImageRgba> {
+                Some(DecodedImageRgba {
+                    width: 2,
+                    height: 2,
+                    pixels: vec![0; 4], // expected 16 bytes
+                })
+            }
+        }
+        vm.set_image_decoder(Some(Arc::new(BadLenDecoder)));
+        exec_source_via_bytecode(
+            &vm,
+            "decode_bad_len",
+            "errBad = nil; \
+             pBad = context:decodeImage(encoded2); \
+             pBad:catch(function(e) errBad = e end)",
+        );
+        poll_vm_until_settled(&vm);
+        assert_eq!(
+            lua.globals().get::<String>("errBad").expect("errBad"),
+            DECODE_ERROR
+        );
+
+        // Passing `None` restores the default built-in decoder (which rejects
+        // our synthetic non-image bytes).
+        vm.set_image_decoder(None);
+        exec_source_via_bytecode(
+            &vm,
+            "decode_default",
+            "errDefault = nil; \
+             pDefault = context:decodeImage(encoded2); \
+             pDefault:catch(function(e) errDefault = e end)",
+        );
+        poll_vm_until_settled(&vm);
+        assert_eq!(
+            lua.globals()
+                .get::<String>("errDefault")
+                .expect("errDefault"),
             DECODE_ERROR
         );
     }

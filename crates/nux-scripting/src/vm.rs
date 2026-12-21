@@ -114,6 +114,8 @@ use crate::gpu_canvas::{
 
 pub use crate::luau::{Error, Result};
 pub use logging_scripting_context::{ScriptingLogLevel, ScriptingLogSink};
+pub use lua_image_decode::ScriptImageDecoder;
+pub use nux_image_codec::DecodedImageRgba;
 pub use resource_limits::{ScriptResourceGuard, ScriptResourceLimit};
 
 /// The view model behind a script's view-model table, such as the one
@@ -3172,6 +3174,19 @@ impl ScriptVm {
             1.0
         };
         self.pixel_ratio.0.set(ratio);
+    }
+
+    /// Install or clear a host-provided [`ScriptImageDecoder`] for Luau
+    /// `context:decodeImage(buf)` calls on this VM.
+    ///
+    /// Passing `None` restores the default built-in decoder
+    /// (`nux_image_codec::decode_image_rgba`). May be called either before or
+    /// after [`Self::install_rive_globals`]; existing in-flight decodes keep
+    /// the decoder snapshot they were submitted with.
+    pub fn set_image_decoder(&self, decoder: Option<Arc<dyn ScriptImageDecoder>>) {
+        let resolved = decoder.unwrap_or_else(lua_image_decode::default_decoder);
+        lua_image_decode::set_decoder(&self.lua, resolved);
+        self.image_decode_absent.set(false);
     }
 
     /// Install proof for exact original bytes before native File import.
