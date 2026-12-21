@@ -2625,15 +2625,16 @@ impl<'p> Emit<'p> {
                 (value, Some((_, part))) => !matches!(value, Shown::Unset) || !matches!(part, Shown::Unset),
             }
         });
-        let root_fully_opaque = self.m().each(&el.attributes).find(|attr| attr.name.text == "opacity").is_none_or(|attr| {
-            match attr.held(el.disabled.as_ref()) {
-                (Shown::Fixed(Expr { kind: ExprKind::Number(n), .. }), None) => *n >= 1.0,
-                (Shown::Unset, None) => true,
-                _ => false,
-            }
-        });
+        let root_opacity: Option<f64> = match self.m().each(&el.attributes).find(|attr| attr.name.text == "opacity") {
+            None => Some(1.0),
+            Some(attr) => match attr.held(el.disabled.as_ref()) {
+                (Shown::Fixed(Expr { kind: ExprKind::Number(n), .. }), None) => Some(n.clamp(0.0, 1.0)),
+                (Shown::Unset, None) => Some(1.0),
+                _ => None,
+            },
+        };
         if !has_gradient
-            && root_fully_opaque
+            && let Some(opacity) = root_opacity
             && let Some(bg) = self.m().each(&el.attributes).find(|attr| attr.name.text == "background-color")
             && let (bg_value, None) = bg.held(el.disabled.as_ref())
         {
@@ -2643,11 +2644,17 @@ impl<'p> Emit<'p> {
                 _ => None,
             };
             if let Some(colors) = colors {
-                let light = primer_plan::property::look::color(&colors.light).unwrap_or(0);
+                let scale_alpha = |argb: u32| -> u32 {
+                    let a = ((argb >> 24) & 0xff) as f64;
+                    let scaled = (a * opacity).round().clamp(0.0, 255.0) as u32;
+                    (scaled << 24) | (argb & 0x00ff_ffff)
+                };
+                let light = primer_plan::property::look::color(&colors.light).map(scale_alpha).unwrap_or(0);
                 let dark = colors
                     .dark
                     .as_deref()
                     .and_then(primer_plan::property::look::color)
+                    .map(scale_alpha)
                     .unwrap_or(light);
                 bars.root_backdrop_light = light;
                 bars.root_backdrop_dark = dark;
