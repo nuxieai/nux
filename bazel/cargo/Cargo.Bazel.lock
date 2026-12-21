@@ -1,5 +1,5 @@
 {
-  "checksum": "ec91dedcc5f95cf0cd42399a43b26d2f3f2d92db469d18a72bbecb8145c9cb86",
+  "checksum": "78d03c272d6b2132a340dcef1b4fb83636261c9e8c6d7e8a48b690d097beecd7",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4922,7 +4922,8 @@
           "default",
           "machine",
           "scripting",
-          "scripting-luau"
+          "scripting-luau",
+          "software-decoders"
         ],
         "deps": {
           "common": [],
@@ -6008,6 +6009,10 @@
     },
     "nux-riv-convert 0.16.0": {
       "common_attrs": {
+        "crate_features": [
+          "default",
+          "software-decoders"
+        ],
         "edition": "2024"
       },
       "library_target_name": "nux_riv_convert",
