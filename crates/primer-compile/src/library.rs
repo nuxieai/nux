@@ -365,6 +365,14 @@ pub const MEDIA_VIDEO: (&str, &str) = ("nuxie/media", "video");
 /// its name.
 pub const MEDIA_VIDEO_SHAPE: (&str, &str) = ("nuxie/media", "Video");
 
+/// `nuxie/media`'s 3D model maker: the path of the library that declares it,
+/// and its name.
+pub const MEDIA_MODEL3D: (&str, &str) = ("nuxie/media", "model3d");
+
+/// `nuxie/media`'s `Model3D` shape: the path of the library that declares it,
+/// and its name.
+pub const MEDIA_MODEL3D_SHAPE: (&str, &str) = ("nuxie/media", "Model3D");
+
 /// `nux/store`'s `Product` shape: the path of the library that declares
 /// it and its name. Reading `TRIAL_DAYS` on it is refused with a fix that
 /// teaches the introductory offer fields to read for a free trial.

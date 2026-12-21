@@ -709,6 +709,7 @@ fn bytes_match_media_extension(path: &str, bytes: &[u8]) -> bool {
         "webp" => bytes.get(0..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
         "mp4" | "mov" => bytes.get(4..8) == Some(b"ftyp"),
         "webm" => bytes.get(0..4) == Some(&[0x1A, 0x45, 0xDF, 0xA3]),
+        "glb" => bytes.get(0..4) == Some(b"glTF"),
         _ => false,
     }
 }
@@ -790,14 +791,20 @@ pub(crate) fn load_resolved_media(folder: &Path, assets: &[(String, AssetKind, u
             .and_then(|preferred| {
                 assets.iter().find(|(path, kind, _)| {
                     path == preferred
-                        && matches!(kind, AssetKind::Picture { .. } | AssetKind::Video { .. })
+                        && matches!(
+                            kind,
+                            AssetKind::Picture { .. } | AssetKind::Video { .. } | AssetKind::Model3d
+                        )
                         && verify_media_asset(folder, path, Some(chosen_hash), &mut verified_cache)
                 })
             })
             .or_else(|| {
                 assets.iter().find(|(path, kind, _)| {
                     media_asset_hash(path) == Some(chosen_hash)
-                        && matches!(kind, AssetKind::Picture { .. } | AssetKind::Video { .. })
+                        && matches!(
+                            kind,
+                            AssetKind::Picture { .. } | AssetKind::Video { .. } | AssetKind::Model3d
+                        )
                         && verify_media_asset(folder, path, Some(chosen_hash), &mut verified_cache)
                 })
             });
@@ -807,6 +814,7 @@ pub(crate) fn load_resolved_media(folder: &Path, assets: &[(String, AssetKind, u
         let (width, height, is_video) = match *asset_kind {
             AssetKind::Picture { width, height } => (width, height, false),
             AssetKind::Video { width, height } => (width, height, true),
+            AssetKind::Model3d => (0, 0, false),
             _ => continue,
         };
         let poster = if is_video {
@@ -917,6 +925,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             let kind = match step.kind {
                                 primer_compile::MediaKind::Picture => "picture",
                                 primer_compile::MediaKind::Video => "video",
+                                primer_compile::MediaKind::Model3d => "model3d",
                             };
                             tested::MissingMedia {
                                 key: step.key.clone(),
@@ -1035,6 +1044,9 @@ fn validate_model3d_assets(folder: &Path, built: &primer_folder::Built) -> Optio
         let SceneAsset::Model3d { path } = asset else {
             continue;
         };
+        if path.starts_with(primer_compile::MEDIA_STANDIN_PREFIX) {
+            continue;
+        }
         if !seen.insert(path.as_str()) {
             continue;
         }
@@ -1477,5 +1489,71 @@ main.pr:2:9 warning example.made_up
         let checked = checked(Warnings::default());
         assert_eq!(said_of(&checked, false), ("1 file read; the program compiles, and its 1 test passes.\n".to_string(), CLEAN));
         assert!(said_of(&checked, true).0.contains(",\"faults\":[],\"warnings\":[],\"more_warnings\":0,\"tests\":["));
+    }
+
+    #[test]
+    fn glb_extension_verification_matches_magic_bytes() {
+        assert!(bytes_match_media_extension(".nuxie/media/abc.glb", b"glTF\x02\x00\x00\x00"));
+        assert!(!bytes_match_media_extension(".nuxie/media/abc.glb", b"\x89PNG\r\n\x1a\n"));
+        assert!(!bytes_match_media_extension(".nuxie/media/abc.png", b"glTF\x02\x00\x00\x00"));
+    }
+
+    #[test]
+    fn check_accepts_model3d_standin_and_strict_media_flags_it() {
+        let dir = std::env::temp_dir().join(format!("nux-cli-model3d-media-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let media = r#"use model3d, Model3D from "nuxie/media"
+
+source server compass(): Model3D
+  let mesh = model3d(model="tripo3d/h3.1/text-to-3d", prompt="brass compass")
+  mesh
+"#;
+        let main = r#"use compass from "media"
+use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource hero = compass()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Page(model=hero.address)
+
+component Page
+  props
+    model: string
+
+  view
+    model3d model width=240 height=240
+"#;
+        fs::write(dir.join("media.pr"), media).unwrap();
+        fs::write(dir.join("main.pr"), main).unwrap();
+
+        let mut out = Vec::new();
+        let code = run(&[dir.as_os_str().to_os_string()], &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, CLEAN, "stand-in model3d must pass nux check:\n{text}");
+
+        let mut strict_out = Vec::new();
+        let strict_code = run(
+            &[dir.as_os_str().to_os_string(), OsString::from("--strict-media")],
+            &mut strict_out,
+        );
+        let strict_text = String::from_utf8(strict_out).unwrap();
+        assert_ne!(strict_code, CLEAN, "unresolved model3d must fail --strict-media");
+        assert!(strict_text.contains("model3d"), "strict-media report should name model3d:\n{strict_text}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

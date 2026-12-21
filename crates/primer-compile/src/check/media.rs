@@ -18,12 +18,15 @@ use super::{Checker, Member, Site};
 use crate::checked::{
     Argument, Call, Expr, ExprKind, Field, Part, Pattern, Read, Step, StepsOf, To, Ty,
 };
-use crate::library::{MEDIA_PICTURE, MEDIA_PICTURE_SHAPE, MEDIA_VIDEO, MEDIA_VIDEO_SHAPE};
+use crate::library::{
+    MEDIA_MODEL3D, MEDIA_MODEL3D_SHAPE, MEDIA_PICTURE, MEDIA_PICTURE_SHAPE, MEDIA_VIDEO,
+    MEDIA_VIDEO_SHAPE,
+};
 use crate::limits::MAX_EMIT_DEPTH;
 use crate::media::{
     MEDIA_STANDIN_PREFIX, MediaAsset, MediaCase, MediaFiniteTy, MediaKind, MediaReference,
     MediaSelector, MediaSetting, MediaStep, MediaSummaryRow, MediaValue, MediaWhen, ResolvedMedia,
-    picture_recipe, picture_revision, video_recipe,
+    model3d_recipe, picture_recipe, picture_revision, video_recipe,
 };
 use crate::refusals as ids;
 use crate::syntax::{self as syn, Operator, Span};
@@ -53,6 +56,15 @@ pub(in crate::check) enum ResolvedPictureCandidate {
 pub(in crate::check) enum ResolvedVideoCandidate {
     MediaStep(usize),
     FolderAsset { path: String, width: u32, height: u32, bytes: u64 },
+}
+
+/// One static 3D model candidate resolved by [`Checker::resolve_media_model3d`]:
+/// either a discovered publish-time [`MediaStep`] (`MediaKind::Model3d`) or a
+/// `.glb` model file present in the Experience folder's `assets`.
+#[derive(Debug, Clone)]
+pub(in crate::check) enum ResolvedModel3dCandidate {
+    MediaStep(usize),
+    FolderAsset { path: String, bytes: u64 },
 }
 
 /// Precomputed lookup tables for `source server` and `send server` bodies,
@@ -216,9 +228,19 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// Whether `ext` is any `nuxie/media` maker (`picture` or `video`).
+    /// Whether `ext` is `nuxie/media`'s `model3d` source.
+    pub(in crate::check) fn is_media_model3d(&self, ext: usize) -> bool {
+        let (path, name) = MEDIA_MODEL3D;
+        self.externs.get(ext).is_some_and(|info| {
+            info.source
+                && info.syntax.name.text == name
+                && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path)
+        })
+    }
+
+    /// Whether `ext` is any `nuxie/media` maker (`picture`, `video`, or `model3d`).
     pub(in crate::check) fn is_media_maker(&self, ext: usize) -> bool {
-        self.is_media_picture(ext) || self.is_media_video(ext)
+        self.is_media_picture(ext) || self.is_media_video(ext) || self.is_media_model3d(ext)
     }
 
     /// Whether `ty` is `nuxie/media`'s `Picture` shape.
@@ -241,6 +263,16 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// Whether `ty` is `nuxie/media`'s `Model3D` shape.
+    pub(in crate::check) fn is_media_model3d_shape(&self, ty: &Ty) -> bool {
+        let Ty::Shape(shape) = ty else { return false };
+        let (path, name) = MEDIA_MODEL3D_SHAPE;
+        self.shapes.get(shape.0).is_some_and(|info| {
+            info.syntax.name.text == name
+                && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path)
+        })
+    }
+
     /// The `ShapeId` of `nuxie/media`'s `Picture` shape, if loaded.
     fn media_picture_shape_id(&self) -> Option<crate::checked::ShapeId> {
         let (path, name) = MEDIA_PICTURE_SHAPE;
@@ -254,6 +286,16 @@ impl<'a> Checker<'a> {
     /// The `ShapeId` of `nuxie/media`'s `Video` shape, if loaded.
     fn media_video_shape_id(&self) -> Option<crate::checked::ShapeId> {
         let (path, name) = MEDIA_VIDEO_SHAPE;
+        self.shapes.iter().enumerate().find_map(|(index, info)| {
+            (info.syntax.name.text == name
+                && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path))
+            .then_some(crate::checked::ShapeId(index))
+        })
+    }
+
+    /// The `ShapeId` of `nuxie/media`'s `Model3D` shape, if loaded.
+    fn media_model3d_shape_id(&self) -> Option<crate::checked::ShapeId> {
+        let (path, name) = MEDIA_MODEL3D_SHAPE;
         self.shapes.iter().enumerate().find_map(|(index, info)| {
             (info.syntax.name.text == name
                 && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path))
@@ -1302,6 +1344,19 @@ impl<'a> Checker<'a> {
                 dedup_from,
             );
         }
+        if self.is_media_model3d(ext) {
+            return self.eval_media_maker_step(
+                MediaKind::Model3d,
+                &evaluated_args,
+                key_prefix,
+                resource_name,
+                let_name,
+                call_text,
+                call_file,
+                call_span,
+                dedup_from,
+            );
+        }
 
         let Some(body_idx) = body_cache.by_extern.get(&ext).copied() else {
             let info = self.externs.get(ext);
@@ -1511,6 +1566,7 @@ impl<'a> Checker<'a> {
         let recipe = match kind {
             MediaKind::Picture => picture_recipe(&model, &settings, prompt.as_deref(), &references),
             MediaKind::Video => video_recipe(&model, &settings, prompt.as_deref(), &references),
+            MediaKind::Model3d => model3d_recipe(&model, &settings, prompt.as_deref(), &references),
         };
         if !self.meter.charge(recipe.len().max(1)) {
             return Err(EvalError::Refused);
@@ -1518,6 +1574,7 @@ impl<'a> Checker<'a> {
         let shape = match kind {
             MediaKind::Picture => self.media_picture_shape_id(),
             MediaKind::Video => self.media_video_shape_id(),
+            MediaKind::Model3d => self.media_model3d_shape_id(),
         };
         let Some(shape) = shape else {
             return Err(EvalError::Refused);
@@ -1540,6 +1597,12 @@ impl<'a> Checker<'a> {
                         MediaValue::Number(f64::from(width)),
                         MediaValue::Number(f64::from(height)),
                         MediaValue::Number(seconds),
+                    ],
+                },
+                MediaKind::Model3d => MediaValue::Record {
+                    shape,
+                    fields: vec![
+                        MediaValue::Text { value: address, media_step: Some(step_index) },
                     ],
                 },
             }
@@ -1571,8 +1634,10 @@ impl<'a> Checker<'a> {
                 }
                 let ext = entry.path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
                 match (kind, ext.as_deref()) {
-                    (MediaKind::Picture, Some("mp4" | "mov" | "webm")) => false,
-                    (MediaKind::Video, Some("png" | "jpg" | "jpeg" | "webp")) => false,
+                    (MediaKind::Picture, Some("mp4" | "mov" | "webm" | "glb")) => false,
+                    (MediaKind::Video, Some("png" | "jpg" | "jpeg" | "webp" | "glb")) => false,
+                    (MediaKind::Model3d, Some("glb")) => true,
+                    (MediaKind::Model3d, _) => false,
                     _ => true,
                 }
             })
@@ -1615,6 +1680,7 @@ impl<'a> Checker<'a> {
                         None,
                         0,
                     ),
+                    MediaKind::Model3d => (format!("{MEDIA_STANDIN_PREFIX}{key}.glb"), None, 0, 0, 0, 0, 0, 0.0, None, 0),
                 },
             };
         let revision = picture_revision(&recipe, chosen.as_deref());
@@ -2414,6 +2480,7 @@ impl<'a> Checker<'a> {
     pub(super) fn index_folder_pictures(&mut self) {
         self.folder_pictures = crate::hashed::HashMap::new();
         self.folder_videos = crate::hashed::HashMap::new();
+        self.folder_model3ds = crate::hashed::HashMap::new();
         self.fn_proj_summaries.borrow_mut().clear();
         for (idx, asset) in self.meter.each(self.assets.iter().enumerate()) {
             match asset.kind {
@@ -2428,6 +2495,12 @@ impl<'a> Checker<'a> {
                         return;
                     }
                     self.folder_videos.entry(asset.path).or_insert(idx);
+                }
+                crate::AssetKind::Model3d => {
+                    if !self.meter.charge(asset.path.len().max(1)) {
+                        return;
+                    }
+                    self.folder_model3ds.entry(asset.path).or_insert(idx);
                 }
                 _ => {}
             }
@@ -6392,6 +6465,7 @@ impl<'a> Checker<'a> {
                                 return None;
                             }
                         }
+                        MediaKind::Model3d => return None,
                     }
                 }
                 MediaValue::Text { value, media_step: None } => {
@@ -6464,6 +6538,59 @@ impl<'a> Checker<'a> {
                             path: value,
                             width,
                             height,
+                            bytes: asset.bytes,
+                        });
+                    }
+                }
+                _ => return None,
+            }
+        }
+        (!resolved.is_empty()).then_some(resolved)
+    }
+
+    /// Resolves a checked `model3d <expr>` or `scene3d` `Input<Model3d>`
+    /// expression in `component` to every distinct discovered publish-time
+    /// [`MediaStep`] (`MediaKind::Model3d`) or folder `.glb` asset it can
+    /// evaluate to at compile time.
+    pub(in crate::check) fn resolve_media_model3d(
+        &self,
+        component: usize,
+        expr: &Expr,
+    ) -> Option<Vec<ResolvedModel3dCandidate>> {
+        if self.media_steps.is_empty() && self.folder_model3ds.is_empty() {
+            return None;
+        }
+        let file = self.components.get(component).map_or(0, |info| info.file);
+        let candidates = self.eval_media_candidates(component, expr, file)?;
+        let mut resolved: Vec<ResolvedModel3dCandidate> = Vec::new();
+        let mut seen_addresses: HashSet<String> = HashSet::new();
+        for val in candidates {
+            if !self.meter.charge(1) {
+                return None;
+            }
+            match val {
+                MediaValue::Text { value, media_step: Some(step_idx) } => {
+                    let step = self.media_steps.get(step_idx)?;
+                    if step.kind == MediaKind::Model3d && step.address == value {
+                        if seen_addresses.insert(step.address.clone()) {
+                            resolved.push(ResolvedModel3dCandidate::MediaStep(step_idx));
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                MediaValue::Text { value, media_step: None } => {
+                    if !self.meter.charge(value.len().max(1)) {
+                        return None;
+                    }
+                    let &idx = self.folder_model3ds.get(value.as_str())?;
+                    let asset = self.assets.get(idx)?;
+                    if asset.kind != crate::AssetKind::Model3d {
+                        return None;
+                    }
+                    if seen_addresses.insert(value.clone()) {
+                        resolved.push(ResolvedModel3dCandidate::FolderAsset {
+                            path: value,
                             bytes: asset.bytes,
                         });
                     }

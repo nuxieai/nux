@@ -113,12 +113,14 @@ pub struct MediaReference {
     pub from_revision: String,
 }
 
-/// Whether a publish-time [`MediaStep`] generates a still picture or a video clip.
+/// Whether a publish-time [`MediaStep`] generates a still picture, a video clip,
+/// or a binary glTF 3D model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MediaKind {
     #[default]
     Picture,
     Video,
+    Model3d,
 }
 
 /// One publish-time media generation step discovered by compiling the folder.
@@ -302,6 +304,12 @@ pub fn picture_recipe(model: &str, settings: &BTreeMap<String, MediaSetting>, pr
 /// `["video", model, settings, prompt, [[field, from_revision], ...]]`.
 pub fn video_recipe(model: &str, settings: &BTreeMap<String, MediaSetting>, prompt: Option<&str>, references: &[MediaReference]) -> String {
     media_recipe("video", model, settings, prompt, references)
+}
+
+/// Canonical recipe hash for a 3D model step: SHA-256 of
+/// `["model3d", model, settings, prompt, [[field, from_revision], ...]]`.
+pub fn model3d_recipe(model: &str, settings: &BTreeMap<String, MediaSetting>, prompt: Option<&str>, references: &[MediaReference]) -> String {
+    media_recipe("model3d", model, settings, prompt, references)
 }
 
 fn media_recipe(kind: &str, model: &str, settings: &BTreeMap<String, MediaSetting>, prompt: Option<&str>, references: &[MediaReference]) -> String {
