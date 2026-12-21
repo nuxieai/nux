@@ -15,4 +15,4 @@ path = "lib.rs"
 [target."cfg(target_arch = \"wasm32\")".dependencies]
 "nux-render-stream" = { "path" = "../nux-render-stream" }
 "wasm-bindgen" = { "version" = "0.2" }
-"nux-renderer" = { "path" = "../nux-renderer", "default-features" = false, "features" = ["renderer-webgpu", "rive-decoders"] }
+"nux-renderer" = { "path" = "../nux-renderer", "default-features" = false, "features" = ["renderer-webgpu", "rive-decoders", "software-decoders"] }

@@ -1637,12 +1637,19 @@ mod tests {
         let baked = try_bake_model_with_texture_budget(&model, 8)
             .expect("deduplicated image fits in 8-byte budget");
         assert_eq!(baked.images.len(), 1);
-        let decoded = baked.images[0].as_ref().expect("decoded image");
-        assert_eq!((decoded.width, decoded.height), (2, 1));
-        assert_eq!(
-            decoded.pixels, straight_pixels,
-            "straight-alpha RGB must not be premultiplied"
-        );
+        #[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
+        {
+            let decoded = baked.images[0].as_ref().expect("decoded image");
+            assert_eq!((decoded.width, decoded.height), (2, 1));
+            assert_eq!(
+                decoded.pixels, straight_pixels,
+                "straight-alpha RGB must not be premultiplied"
+            );
+        }
+        #[cfg(all(not(target_vendor = "apple"), not(feature = "software-decoders")))]
+        {
+            assert_eq!(baked.images[0], None);
+        }
 
         // Tighter budget (7 bytes) rejects with ReadError::TooLarge.
         assert_eq!(

@@ -6,11 +6,13 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["scripting-luau"]
+default = ["scripting-luau", "software-decoders"]
 # Optional built-in Luau VM (`nux-luau-vm`) for Tier 2 scripted nodes.
 # Omit via `--no-default-features` for slim Tier 1 builds (declarative shaders
 # and `Model3d` without linking `nux-luau-vm`).
 scripting-luau = ["dep:nux-luau-vm"]
+# Enable pure-Rust software image decoding for 3D glTF texture baking.
+software-decoders = ["nux-model3d/software-decoders"]
 # Retain all 4 built-in shader backends regardless of target OS.
 builtin-shaders-all = ["nux-model3d/builtin-shaders-all", "nux-render-api/builtin-shaders-all"]
 # Retain WGSL variants in built-in shaders on native mobile WebGPU builds.
@@ -21,7 +23,7 @@ builtin-shaders-spirv = ["nux-model3d/builtin-shaders-spirv", "nux-render-api/bu
 [dependencies]
 nux-kernels = { path = "../nux-kernels" }
 nux-luau-vm = { path = "../nux-luau-vm", optional = true }
-nux-model3d = { path = "../nux-model3d" }
+nux-model3d = { path = "../nux-model3d", default-features = false }
 nux-render-api = { path = "../nux-render-api" }
 nux-schema = { path = "../nux-schema", default-features = false }
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }

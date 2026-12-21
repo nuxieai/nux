@@ -18,4 +18,4 @@ wasm-bindgen = "0.2"
 [target.'cfg(target_arch = "wasm32")'.dependencies.nux-renderer]
 path = "../../crates/nux-renderer"
 default-features = false
-features = ["renderer-webgpu", "rive-decoders"]
+features = ["renderer-webgpu", "rive-decoders", "software-decoders"]

@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+default = ["software-decoders"]
+# Enable pure-Rust software PNG/JPEG texture decoding via `nux-image-codec`.
+# Omit via `default-features = false` on browser WASM / Apple-only hosts that
+# decode textures externally or via native ImageIO.
+software-decoders = ["nux-image-codec/software-decoders"]
 # Retain all 4 shader backends (WebGPU WGSL, WebGL2 GLSL, Apple Metal MSL,
 # Android Vulkan SPIR-V) in embedded built-in RSTBs regardless of target OS.
 builtin-shaders-all = []
@@ -26,7 +31,7 @@ raw-shader-fixtures = []
 
 [dependencies]
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
-nux-image-codec = { path = "../nux-image-codec" }
+nux-image-codec = { path = "../nux-image-codec", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 

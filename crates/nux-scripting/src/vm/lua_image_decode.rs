@@ -459,10 +459,13 @@ mod tests {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
+    #[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
     use crate::luau::Table;
+    #[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
     use nux_runtime::{ScriptInstance, ScriptingVm as RuntimeScriptingVm};
 
     use crate::vm::view_model::{ScriptedContext, create_scripted_context};
+    #[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
     use crate::vm::{LuaScriptInstance, ScriptVm};
 
     fn lua_with_context() -> Lua {
@@ -620,6 +623,7 @@ mod tests {
         assert!(fired);
     }
 
+    #[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
     #[test]
     fn decode_image_resolves_premultiplied_rgba_after_work_pool_poll() {
         let lua = lua_with_context();
@@ -674,6 +678,7 @@ mod tests {
         ));
     }
 
+    #[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
     #[test]
     fn parked_script_settles_decode_from_root_async_poll_without_lua_reentry() {
         let lua = lua_with_context();
@@ -698,6 +703,7 @@ mod tests {
         assert!(lua.globals().get::<bool>("settled").unwrap());
     }
 
+    #[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
     #[test]
     fn script_callbacks_leave_async_completion_for_the_root_poll_boundary() {
         let lua = lua_with_context();
@@ -745,6 +751,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
     #[test]
     fn vm_callbacks_leave_async_completion_for_the_artboard_poll_boundary() {
         let vm = ScriptVm::new();

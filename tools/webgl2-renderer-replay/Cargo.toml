@@ -17,4 +17,4 @@ web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
 [dependencies.nux-renderer]
 path = "../../crates/nux-renderer"
 default-features = false
-features = ["renderer-webgl2", "rive-decoders", "webgl2-test-support"]
+features = ["renderer-webgl2", "rive-decoders", "software-decoders", "webgl2-test-support"]

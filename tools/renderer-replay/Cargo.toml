@@ -35,6 +35,7 @@ webgpu-exact = [
   "dep:nux-renderer",
   "nux-renderer/renderer-webgpu",
   "nux-renderer/rive-decoders",
+  "nux-renderer/software-decoders",
 ]
 browser-webgpu-exact = ["webgpu-exact"]
 ffi = ["dep:nux-renderer-ffi"]

@@ -6,11 +6,19 @@ license = "MIT"
 publish = false
 
 [features]
-default = []
+default = ["software-decoders"]
+# Pure-Rust software PNG/JPEG/WebP decoding for `ExactBitmapDecoder` on
+# non-Apple targets (`nux-image-codec/software-decoders` + `png`). Enabled by
+# default and by `renderer-vulkan`. Browser WASM hosts using `renderer-webgpu`
+# or `renderer-webgl2` with `default-features = false` (and Apple hosts using
+# `renderer-metal`) can omit this feature to avoid bundling software codecs
+# when images are decoded by the browser (`createImageBitmap` +
+# `copy_external_image` / `upload_canonical_rgba8_premul_srgb`) or Apple ImageIO.
+software-decoders = ["nux-image-codec/software-decoders", "dep:png"]
 # Stable product roots for the three exact-source renderer ports. Their
 # internal campaign feature names remain aliases for source-shaped cfg owners;
 # none of these roots selects another renderer or an automatic fallback.
-renderer-vulkan = ["native-ore-vulkan-experimental", "rive-decoders"]
+renderer-vulkan = ["native-ore-vulkan-experimental", "rive-decoders", "software-decoders"]
 renderer-webgpu = ["native-webgpu-experimental", "rive-decoders"]
 renderer-webgl2 = ["native-webgl2-experimental", "rive-decoders"]
 # Browser regression entry points; never enabled by a product renderer root.
@@ -73,10 +81,10 @@ ore-gl = []
 bytemuck = { version = "1.24", features = ["derive"] }
 libc = { version = "0.2", optional = true }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
-nux-image-codec = { path = "../nux-image-codec" }
+nux-image-codec = { path = "../nux-image-codec", default-features = false }
 nux-render-api = { path = "../nux-render-api" }
 nux-ore-metal = { path = "../nux-ore-metal", default-features = false }
-png = "0.18"
+png = { version = "0.18", optional = true }
 smallvec = "1.15.2"
 sha2 = "0.10"
 
@@ -92,12 +100,12 @@ vk-mem = { version = "=0.5.0", path = "../../vendor/vk-mem-0.5.0", optional = tr
 # Native mobile WebGPU (Dawn) and Vulkan (MoltenVK) builds on iOS need WGSL /
 # SPIR-V retained in `nux-model3d`'s embedded PBR/shadow RSTBs even when a
 # consumer enables `nux-renderer/renderer-{webgpu,vulkan}` directly.
-nux-model3d = { path = "../nux-model3d", optional = true }
+nux-model3d = { path = "../nux-model3d", default-features = false, optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Native Android WebGPU (Dawn) builds need WGSL retained in `nux-model3d`'s
 # embedded PBR/shadow RSTBs.
-nux-model3d = { path = "../nux-model3d", optional = true }
+nux-model3d = { path = "../nux-model3d", default-features = false, optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6.4"
@@ -123,6 +131,7 @@ nux-render-api = { path = "../nux-render-api", features = ["builtin-shaders-all"
 nux-render-stream = { path = "../nux-render-stream" }
 nux-runtime = { path = "../nux-runtime", default-features = false, features = ["tools"] }
 pixel-compare = { path = "../../tools/pixel-compare" }
+png = "0.18"
 regex = "1"
 
 [[example]]

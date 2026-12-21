@@ -13,8 +13,9 @@ build = "build.rs"
 path = "lib.rs"
 
 [features]
-"default" = ["native-metal-experimental", "native-ore-metal-experimental", "native-ore-vulkan-experimental", "native-vulkan-experimental", "native-webgl2-experimental", "native-webgpu-experimental", "ore-gl", "renderer-metal", "renderer-vulkan", "renderer-webgl2", "renderer-webgpu", "rive-decoders", "webgl2-test-support", "with-rive-tools"]
-"renderer-vulkan" = ["native-ore-vulkan-experimental", "rive-decoders"]
+"default" = ["native-metal-experimental", "native-ore-metal-experimental", "native-ore-vulkan-experimental", "native-vulkan-experimental", "native-webgl2-experimental", "native-webgpu-experimental", "ore-gl", "renderer-metal", "renderer-vulkan", "renderer-webgl2", "renderer-webgpu", "rive-decoders", "software-decoders", "webgl2-test-support", "with-rive-tools"]
+"software-decoders" = ["nux-image-codec/software-decoders", "dep:png"]
+"renderer-vulkan" = ["native-ore-vulkan-experimental", "rive-decoders", "software-decoders"]
 "renderer-webgpu" = ["native-webgpu-experimental", "rive-decoders"]
 "renderer-webgl2" = ["native-webgl2-experimental", "rive-decoders"]
 "webgl2-test-support" = ["renderer-webgl2", "with-rive-tools"]
@@ -39,10 +40,10 @@ path = "lib.rs"
 "bytemuck" = { "version" = "1.24", "features" = ["derive"] }
 "libc" = { "version" = "0.2", "optional" = true }
 "miniz_oxide" = { "version" = "0.8", "default-features" = false, "features" = ["with-alloc"], "optional" = true }
-"nux-image-codec" = { "path" = "../nux-image-codec" }
+"nux-image-codec" = { "path" = "../nux-image-codec", "default-features" = false }
 "nux-render-api" = { "path" = "../nux-render-api" }
 "nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false }
-"png" = { "version" = "0.18" }
+"png" = { "version" = "0.18", "optional" = true }
 "smallvec" = { "version" = "1.15.2" }
 "sha2" = { "version" = "0.10" }
 
@@ -51,6 +52,7 @@ path = "lib.rs"
 "nux-render-stream" = { "path" = "../nux-render-stream" }
 "nux-runtime" = { "path" = "../nux-runtime", "default-features" = false, "features" = ["tools"] }
 "pixel-compare" = { "path" = "../pixel-compare" }
+"png" = { "version" = "0.18" }
 "regex" = { "version" = "1" }
 
 [build-dependencies]
@@ -62,10 +64,10 @@ path = "lib.rs"
 "vk-mem" = { "version" = "=0.5.0", "path" = "../vk-mem", "optional" = true, "default-features" = false, "features" = ["__bazel_dependency_default"] }
 
 [target."cfg(target_os = \"ios\")".dependencies]
-"nux-model3d" = { "path" = "../nux-model3d", "optional" = true }
+"nux-model3d" = { "path" = "../nux-model3d", "default-features" = false, "optional" = true }
 
 [target."cfg(target_os = \"android\")".dependencies]
-"nux-model3d" = { "path" = "../nux-model3d", "optional" = true }
+"nux-model3d" = { "path" = "../nux-model3d", "default-features" = false, "optional" = true }
 
 [target."cfg(target_vendor = \"apple\")".dependencies]
 "objc2" = { "version" = "0.6.4" }

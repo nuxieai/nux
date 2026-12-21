@@ -436,6 +436,8 @@ lint-gate-android:
 feature-compile-gate-portable:
 	@tools/report-all.sh "feature-compile-gate (portable)" \
 		"nux-image-codec --features icc" "$(RUST_BUILD) test -p nux-image-codec --features icc --lib" \
+		"nux-image-codec --no-default-features" "$(RUST_BUILD) test -p nux-image-codec --no-default-features --lib" \
+		"nux-model3d --no-default-features" "$(RUST_BUILD) test -p nux-model3d --no-default-features --lib" \
 		"nux-runtime --features editor" "$(RUST_BUILD) test -p nux-runtime --features editor --lib --test editor_stroke_invalidation" \
 		"nux-runtime --features threading" "$(RUST_BUILD) check -p nux-runtime --features threading --lib --test work_pool" \
 		"nux-runtime --features tools" "$(RUST_BUILD) check -p nux-runtime --features tools --lib --tests" \

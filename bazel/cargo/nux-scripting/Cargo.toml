@@ -13,7 +13,8 @@ build = false
 path = "lib.rs"
 
 [features]
-"default" = ["android-authored-wgsl", "apple-authored-msl", "compiler", "js-host-seed", "luau", "luau-host"]
+"default" = ["android-authored-wgsl", "apple-authored-msl", "compiler", "js-host-seed", "luau", "luau-host", "software-decoders"]
+"software-decoders" = ["nux-image-codec?/software-decoders"]
 "strict-fp" = ["nux-runtime/strict-fp"]
 "compiler" = ["luau", "dep:nux-luau-common", "dep:nux-luau-ast", "dep:nux-luau-bytecode", "dep:nux-luau-compiler"]
 "js-host-seed" = ["nux-runtime/js-host-seed"]
@@ -33,7 +34,7 @@ path = "lib.rs"
 "nux-luau-ast" = { "path" = "../nux-luau-ast", "optional" = true }
 "nux-luau-bytecode" = { "path" = "../nux-luau-bytecode", "optional" = true }
 "nux-luau-compiler" = { "path" = "../nux-luau-compiler", "optional" = true }
-"nux-image-codec" = { "path" = "../nux-image-codec", "optional" = true }
+"nux-image-codec" = { "path" = "../nux-image-codec", "default-features" = false, "optional" = true }
 
 [dev-dependencies]
 "nux-ore-metal" = { "path" = "../nux-ore-metal", "default-features" = false }

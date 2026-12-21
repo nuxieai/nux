@@ -6,19 +6,27 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = []
+default = ["software-decoders"]
+# Pure-Rust software PNG, JPEG, and WebP decoders (`png`, `jpeg-decoder`,
+# `image-webp`). Enabled by default for native, desktop, Android, and tooling
+# callers. Browser WASM hosts (which decode via browser `createImageBitmap` /
+# `WebImageDecoder`) and Apple-only hosts (which decode via ImageIO/CoreGraphics)
+# can disable default features to omit software codec crates while retaining
+# header preflight (`preflight_encoded_image`, `peek_png_or_jpeg_dimensions`,
+# `decoded_rgba_len`) and Apple native decoding.
+software-decoders = ["dep:image-webp", "dep:jpeg-decoder", "dep:png"]
 # Optional software ICC-to-sRGB conversion via moxcms on non-Apple targets.
 # Apple targets (macOS and iOS) decode through ImageIO/CoreGraphics with native
 # system color management, while SDK builds on Android/Wasm omit moxcms
 # (~225 KB) by default, matching the pinned C++ runtime which ships no CMS
 # (UNIV-1647).
-icc = ["dep:moxcms"]
+icc = ["software-decoders", "dep:moxcms"]
 
 [dependencies]
-image-webp = "0.2.4"
-jpeg-decoder = { version = "0.3", default-features = false, features = ["rive_v9f"] }
+image-webp = { version = "0.2.4", optional = true }
+jpeg-decoder = { version = "0.3", default-features = false, features = ["rive_v9f"], optional = true }
 moxcms = { version = "0.8.1", optional = true }
-png = "0.18"
+png = { version = "0.18", optional = true }
 
 [dev-dependencies]
 nux-render-stream = { path = "../nux-render-stream" }
