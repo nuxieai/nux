@@ -211,6 +211,17 @@ impl LoweredInsertPlan {
             })?;
             rows.push(obj_rows);
         }
+        for trailing_idx in end_abs..end {
+            if let Some(next_row) = tables.elements.get(trailing_idx)
+                && let ElementAt::Under { element, .. } = next_row.at
+                && element.index() >= start_abs
+                && element.index() < end_abs
+            {
+                return Err(format!(
+                    "insert plan element range [{start_abs}..{end_abs}) truncates subtree before descendant ElementId({trailing_idx})"
+                ));
+            }
+        }
         Ok(rows)
     }
 
@@ -1144,14 +1155,21 @@ mod tests {
             .is_err()
         );
 
+        // A complete single-leaf subtree (`b_sibling`) is valid on its own.
+        assert!(
+            LoweredInsertPlan::from_plan(plan.clone(), comp_b, vec![b_sibling], comp_map.clone())
+                .is_ok()
+        );
+
         // Invalid target component, empty elements, duplicate elements, reversed order,
-        // non-contiguous gap, unrelated sibling included in range, wrong component element,
-        // out-of-range component_map target, and corrupt bytes are all rejected.
+        // non-contiguous gap, truncated subtree, unrelated sibling included in range,
+        // wrong component element, out-of-range component_map target, and corrupt bytes
+        // are all rejected.
         assert!(
             LoweredInsertPlan::from_plan(
                 plan.clone(),
                 ComponentId(99),
-                vec![b_root],
+                vec![b_sibling],
                 comp_map.clone(),
             )
             .is_err()
@@ -1187,6 +1205,17 @@ mod tests {
             )
             .is_err()
         );
+        // Truncated subtree (omitting `b_grandchild`) must be rejected.
+        let truncated = LoweredInsertPlan::from_plan(
+            plan.clone(),
+            comp_b,
+            vec![b_root, b_child],
+            comp_map.clone(),
+        );
+        assert!(
+            matches!(&truncated, Err(msg) if msg.contains("truncates subtree")),
+            "expected truncation error, got: {truncated:?}"
+        );
         assert!(
             LoweredInsertPlan::from_plan(
                 plan.clone(),
@@ -1202,12 +1231,12 @@ mod tests {
         );
         let mut bad_map = BTreeMap::new();
         bad_map.insert(ComponentId(0), ComponentId(42));
-        assert!(LoweredInsertPlan::from_plan(plan, comp_b, vec![b_root], bad_map).is_err());
+        assert!(LoweredInsertPlan::from_plan(plan, comp_b, vec![b_sibling], bad_map).is_err());
         assert!(
             LoweredInsertPlan::from_plan_bytes(
                 b"not-a-plan",
                 comp_b,
-                vec![b_root],
+                vec![b_sibling],
                 comp_map,
                 PlanLimits::experience(),
             )
