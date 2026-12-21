@@ -331,8 +331,9 @@ component StaticDisabled
     assert_eq!(tpl.system_bars.home_bar, HomeBarAppearance::AutoHide);
 
     let half = t.components.iter().find(|c| t.string(c.name) == Some("HalfOpaque")).unwrap();
-    assert_eq!(half.system_bars.root_backdrop_light, 0);
-    assert_eq!(half.system_bars.root_backdrop_dark, 0);
+    // 0xff * 0.5 rounded = 128 (0x80), preserving effective alpha for composited contrast.
+    assert_eq!(half.system_bars.root_backdrop_light, 0x8011_1111);
+    assert_eq!(half.system_bars.root_backdrop_dark, 0x8011_1111);
 
     let btn = t.components.iter().find(|c| t.string(c.name) == Some("StaticDisabled")).unwrap();
     assert_eq!(btn.system_bars.root_backdrop_light, 0xff0d_0e14);
