@@ -13,7 +13,11 @@ description = "Scripting for the Rive Rust runtime on the safe Luau VM (nux-luau
 # `--no-default-features` for the envelope-parsing target/runtime subset.
 # Embedded Luau helpers are committed as precompiled bytecode under
 # `src/vm/embedded/` so builds without `compiler` never compile `nux-luau-{common,ast,bytecode,compiler}`.
-default = ["luau", "compiler", "js-host-seed"]
+default = ["luau", "compiler", "js-host-seed", "software-decoders"]
+# Enable pure-Rust software PNG/JPEG/WebP decoding for `context:decodeImage`
+# on non-Apple targets. Omit via `default-features = false` on browser WASM
+# and Apple-only hosts that decode images via browser APIs or Apple ImageIO.
+software-decoders = ["nux-image-codec?/software-decoders"]
 # Explicit upstream --no_ffp_contract mode for shared native Color arithmetic.
 strict-fp = ["nux-runtime/strict-fp"]
 # Source compilation for tests and tooling: the in-workspace compiler (a
@@ -54,7 +58,7 @@ nux-luau-vm = { path = "../nux-luau-vm", optional = true }
 nux-luau-ast = { path = "../nux-luau-ast", optional = true }
 nux-luau-bytecode = { path = "../nux-luau-bytecode", optional = true }
 nux-luau-compiler = { path = "../nux-luau-compiler", optional = true }
-nux-image-codec = { path = "../nux-image-codec", optional = true }
+nux-image-codec = { path = "../nux-image-codec", default-features = false, optional = true }
 
 [dev-dependencies]
 nux-ore-metal = { path = "../nux-ore-metal", default-features = false }

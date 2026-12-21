@@ -17,4 +17,4 @@ path = "lib.rs"
 "png" = { "version" = "0.18.1" }
 "wasm-bindgen" = { "version" = "0.2" }
 "web-sys" = { "version" = "0.3", "features" = ["HtmlCanvasElement"] }
-"nux-renderer" = { "path" = "../nux-renderer", "default-features" = false, "features" = ["renderer-webgl2", "rive-decoders", "webgl2-test-support"] }
+"nux-renderer" = { "path" = "../nux-renderer", "default-features" = false, "features" = ["renderer-webgl2", "rive-decoders", "software-decoders", "webgl2-test-support"] }

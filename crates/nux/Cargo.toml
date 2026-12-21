@@ -7,10 +7,20 @@ repository.workspace = true
 publish = false
 
 [features]
-default = ["js-host-seed", "scripting-luau"]
+default = ["js-host-seed", "scripting-luau", "software-decoders"]
+# Pure-Rust software PNG/JPEG/WebP decoders across engine, image-codec,
+# renderer, and scripting. Enabled by default and by `renderer-vulkan`.
+# Browser WASM and Apple-only hosts using `default-features = false` can omit
+# this feature to avoid bundling software codecs.
+software-decoders = [
+    "nux-engine/software-decoders",
+    "nux-image-codec/software-decoders",
+    "nux-renderer?/software-decoders",
+    "nux-scripting?/software-decoders",
+]
 js-host-seed = ["nux-runtime/js-host-seed", "nux-scripting?/js-host-seed"]
 renderer-metal = ["dep:nux-renderer", "nux-renderer/renderer-metal"]
-renderer-vulkan = ["dep:nux-renderer", "nux-renderer/renderer-vulkan", "nux-engine/builtin-shaders-spirv", "nux-render-api/builtin-shaders-spirv"]
+renderer-vulkan = ["dep:nux-renderer", "nux-renderer/renderer-vulkan", "nux-engine/builtin-shaders-spirv", "nux-render-api/builtin-shaders-spirv", "software-decoders"]
 renderer-webgpu = ["dep:nux-renderer", "nux-renderer/renderer-webgpu", "nux-engine/builtin-shaders-wgsl", "nux-render-api/builtin-shaders-wgsl"]
 renderer-webgl2 = ["dep:nux-renderer", "nux-renderer/renderer-webgl2"]
 ore-metal-authored-msl = [
@@ -44,7 +54,7 @@ scripting = [
 nux-engine = { path = "../nux-engine", default-features = false }
 nux-riv-convert = { path = "../nux-riv-convert" }
 nux-binary = { path = "../nux-binary" }
-nux-image-codec = { path = "../nux-image-codec" }
+nux-image-codec = { path = "../nux-image-codec", default-features = false }
 nux-render-api = { path = "../nux-render-api" }
 nux-renderer = { path = "../nux-renderer", optional = true, default-features = false }
 nux-runtime = { path = "../nux-runtime", default-features = false }

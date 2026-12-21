@@ -7,7 +7,11 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-#[cfg(feature = "rive-decoders")]
+#[cfg(all(
+    feature = "rive-decoders",
+    feature = "software-decoders",
+    not(target_vendor = "apple")
+))]
 use std::io::Cursor;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -407,7 +411,11 @@ use crate::mechanical_port::source::renderer::include::rive::renderer::render_co
 #[cfg(feature = "rive-decoders")]
 struct ExactBitmapDecoder;
 
-#[cfg(all(feature = "rive-decoders", not(target_vendor = "apple")))]
+#[cfg(all(
+    feature = "rive-decoders",
+    feature = "software-decoders",
+    not(target_vendor = "apple")
+))]
 fn decode_source_png(encoded: &[u8]) -> Option<BitmapDecodeResult> {
     let mut decoder = png::Decoder::new(Cursor::new(encoded));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -448,7 +456,7 @@ fn decode_source_png(encoded: &[u8]) -> Option<BitmapDecodeResult> {
 #[cfg(feature = "rive-decoders")]
 impl BitmapDecoderContract for ExactBitmapDecoder {
     fn decodeBitmap(&mut self, encoded: &[u8]) -> Option<BitmapDecodeResult> {
-        #[cfg(not(target_vendor = "apple"))]
+        #[cfg(all(feature = "software-decoders", not(target_vendor = "apple")))]
         if encoded.starts_with(b"\x89PNG\r\n\x1a\n") {
             return decode_source_png(encoded);
         }

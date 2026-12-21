@@ -13,8 +13,9 @@ build = false
 path = "lib.rs"
 
 [features]
-"default" = ["builtin-shaders-spirv", "scripting-luau"]
+"default" = ["builtin-shaders-spirv", "scripting-luau", "software-decoders"]
 "scripting-luau" = ["dep:nux-luau-vm"]
+"software-decoders" = ["nux-model3d/software-decoders"]
 "builtin-shaders-all" = ["nux-model3d/builtin-shaders-all", "nux-render-api/builtin-shaders-all"]
 "builtin-shaders-wgsl" = ["nux-model3d/builtin-shaders-wgsl", "nux-render-api/builtin-shaders-wgsl"]
 "builtin-shaders-spirv" = ["nux-model3d/builtin-shaders-spirv", "nux-render-api/builtin-shaders-spirv"]
@@ -22,7 +23,7 @@ path = "lib.rs"
 [dependencies]
 "nux-kernels" = { "path" = "../nux-kernels" }
 "nux-luau-vm" = { "path" = "../nux-luau-vm", "optional" = true }
-"nux-model3d" = { "path" = "../nux-model3d" }
+"nux-model3d" = { "path" = "../nux-model3d", "default-features" = false }
 "nux-render-api" = { "path" = "../nux-render-api" }
 "nux-schema" = { "path" = "../nux-schema", "default-features" = false }
 "taffy" = { "version" = "=0.15.0", "default-features" = false, "features" = ["block_layout", "content_size", "detailed_layout_info", "flexbox", "grid", "std", "taffy_tree"], "path" = "../taffy" }

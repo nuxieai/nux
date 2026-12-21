@@ -1,5 +1,5 @@
 {
-  "checksum": "ff1814d40595088794dbbbe111d78def6f518f5b2f9c069c7510d97ec4359f14",
+  "checksum": "6a1fdf7185343071daab72efc141ce032a82755ed7cd422e49742600ec5ceeff",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -4697,7 +4697,8 @@
           "renderer-metal",
           "renderer-vulkan",
           "scripting",
-          "scripting-luau"
+          "scripting-luau",
+          "software-decoders"
         ],
         "deps": {
           "common": [
@@ -5155,7 +5156,8 @@
         "crate_features": [
           "builtin-shaders-spirv",
           "default",
-          "scripting-luau"
+          "scripting-luau",
+          "software-decoders"
         ],
         "edition": "2024"
       },
@@ -5176,7 +5178,8 @@
       "common_attrs": {
         "crate_features": [
           "default",
-          "icc"
+          "icc",
+          "software-decoders"
         ],
         "deps": [
           {
@@ -5448,7 +5451,8 @@
           "common": [
             "builtin-shaders-spirv",
             "default",
-            "raw-shader-fixtures"
+            "raw-shader-fixtures",
+            "software-decoders"
           ],
           "selects": {
             "aarch64-apple-ios": [
@@ -5773,6 +5777,7 @@
           "renderer-webgl2",
           "renderer-webgpu",
           "rive-decoders",
+          "software-decoders",
           "webgl2-test-support",
           "with-rive-tools"
         ],
@@ -6192,7 +6197,8 @@
           "default",
           "js-host-seed",
           "luau",
-          "luau-host"
+          "luau-host",
+          "software-decoders"
         ],
         "deps": [
           {

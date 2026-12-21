@@ -31,9 +31,9 @@ def main():
     workspace_names = {package.name for package in packages.values() if package.directory.relative_to(ROOT).parts[0] != "vendor"}
     defaults = {name: ["default"] for name in workspace_names}
     authoring = {
-        "nux": ["scripting"], "nux-scripting": ["luau"],
+        "nux": ["scripting", "software-decoders"], "nux-scripting": ["luau", "software-decoders"],
         "nux-binary": ["test-support"], "nux-ore-metal": ["with-rive-tools"],
-        "nux-renderer": [], "nux-render-stream": [], "nux-sriv": [],
+        "nux-renderer": ["software-decoders"], "nux-render-stream": [], "nux-sriv": [],
         "nux-project-data": [], "nux-project-data-scripting": [],
         "nux-luau-compiler": ["default"], "nux-luau-ast": ["default"],
         "nux-luau-bytecode": ["default"], "nux-luau-common": ["default"],

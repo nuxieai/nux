@@ -24,7 +24,7 @@ machine = ["dep:nux-machine-capi"]
 [dependencies]
 nux = { path = "../nux", default-features = false }
 nux-binary = { path = "../nux-binary" }
-nux-image-codec = { path = "../nux-image-codec", optional = true }
+nux-image-codec = { path = "../nux-image-codec", default-features = false, optional = true }
 nux-machine-capi = { path = "../nux-machine-capi", optional = true }
 nux-project-data-scripting = { path = "../nux-project-data-scripting", optional = true }
 nux-renderer = { path = "../nux-renderer", optional = true, default-features = false }
