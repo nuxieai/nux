@@ -904,7 +904,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
         },
     ) {
         Compiled::Built(built) => {
-            if let Some(refused) = validate_model3d_assets(folder, &built) {
+            if let Some(refused) = validate_model3d_assets(folder, &built, &assets) {
                 Outcome::Refused(refused)
             } else {
                 // Capture unresolved `nuxie/media` steps AND missing drawn video posters
@@ -1029,7 +1029,11 @@ pub(crate) fn compiled_with_libraries_and_runner(
 /// and recording artboards) using the full `nux_model3d::read` parser so
 /// structurally valid `.glb` containers with corrupt glTF JSON, accessors, or
 /// buffers fail `nux check` immediately.
-fn validate_model3d_assets(folder: &Path, built: &primer_folder::Built) -> Option<Refused> {
+fn validate_model3d_assets(
+    folder: &Path,
+    built: &primer_folder::Built,
+    folder_assets: &[(String, AssetKind, u64)],
+) -> Option<Refused> {
     use primer_compile::refusals::{Refusal, Stage};
     use primer_compile::syntax::{Pos, Span};
     use primer_folder::SceneAsset;
@@ -1041,6 +1045,10 @@ fn validate_model3d_assets(folder: &Path, built: &primer_folder::Built) -> Optio
         .filter(|step| step.kind == primer_compile::MediaKind::Model3d && step.chosen.is_none())
         .map(|step| step.address.as_str())
         .collect();
+    let folder_asset_paths: std::collections::BTreeSet<&str> = folder_assets
+        .iter()
+        .map(|(path, _, _)| path.as_str())
+        .collect();
     let mut refusals = Vec::new();
     let all_assets = built
         .scene_assets
@@ -1050,7 +1058,9 @@ fn validate_model3d_assets(folder: &Path, built: &primer_folder::Built) -> Optio
         let SceneAsset::Model3d { path } = asset else {
             continue;
         };
-        if unresolved_model3d_standins.contains(path.as_str()) {
+        if unresolved_model3d_standins.contains(path.as_str())
+            && !folder_asset_paths.contains(path.as_str())
+        {
             continue;
         }
         if !seen.insert(path.as_str()) {
