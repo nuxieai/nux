@@ -426,28 +426,7 @@ impl<'a> Checker<'a> {
             }
             syn::ExprKind::Lambda { .. } => self.refused(cx, span, ids::VALUE_MISPLACED, "a value with `=>` is read only in a view"),
             syn::ExprKind::Template(parts) => self.template(cx, span, parts),
-            syn::ExprKind::None => match want {
-                Some(want) if matches!(want.ty(), Ty::Optional(_)) || is_poison(want.ty()) => typed(want.ty().clone(), ExprKind::None),
-                Some(Want::Need(need)) => {
-                    let shown = self.show(need.ty);
-                    let a = super::article(&shown);
-                    let message = format!("`{}` stands only where a value may be none, and {a} `{shown}` is needed here", words::NONE);
-                    let fix = Remedy::written(Written::NoneNever, format!("Write {a} `{shown}` here: this place is never `{}`.", words::NONE));
-                    let mut found = Raised::new(cx.file(), span, ids::TYPE_MISMATCH, message, fix);
-                    found.also.extend(self.declared_also(&need.expected)); // unmetered: at most one
-                    found.path = need.expected.path().collect();
-                    self.raise(found);
-                    super::poisoned(span)
-                }
-                // A hint of a type that is never `none`: `none` is the
-                // optional of it, and the form around it says whether a
-                // value that may be `none` stands there.
-                Some(Want::Hint(ty)) => typed(optional(ty.clone()), ExprKind::None),
-                None => {
-                    let message = format!("write the type where this is declared: `{}` takes the type of its place, and this place gives none", words::NONE);
-                    self.refused(cx, span, ids::TYPE_NEEDED, &message)
-                }
-            },
+            syn::ExprKind::None => self.none_expr(cx, span, want),
             syn::ExprKind::Name(name) => self.read_name(cx, span, name, want, None),
             syn::ExprKind::List(items) => self.list(cx, span, items, want),
             syn::ExprKind::Field { of, name, optional } => self.field(cx, expr, of, name, *optional),
@@ -469,78 +448,113 @@ impl<'a> Checker<'a> {
                 let inner = self.condition(cx, inner, Condition::Not);
                 typed(Ty::Boolean, ExprKind::Not(Box::new(inner)))
             }
-            syn::ExprKind::Negative(inner) => {
-                let inner = self.expr(cx, inner, want.map(Want::hint));
-                let ty = match &inner.ty {
-                    Ty::Number | Ty::Duration => inner.ty.clone(),
-                    ty if is_poison(ty) => poison(),
-                    Ty::Optional(_) => {
-                        self.fit(cx, bare(&inner.ty), &inner, None, &Expected::by(Plain::Operand(Operand::Negative)));
-                        poison()
-                    }
-                    ty => {
-                        let shown = self.show(ty);
-                        let message = format!("`-` goes before a number or a duration, and this is {} `{shown}`", super::article(&shown));
-                        let fix = Remedy::one_of(Written::NegativeType, "Put `-` before ", &[format!("a `{}`", words::NUMBER), format!("a `{}`", words::DURATION)], &format!("; a `{shown}` has no negative."));
-                        self.refuse(cx.file(), inner.span, ids::TYPE_MISMATCH, message, fix);
-                        poison()
-                    }
-                };
-                typed(ty, ExprKind::Negative(Box::new(inner)))
-            }
+            syn::ExprKind::Negative(inner) => self.negative_expr(cx, span, inner, want),
             syn::ExprKind::Binary { operator, left, right } => self.binary(cx, span, *operator, left, right, want),
-            syn::ExprKind::If { condition, then, otherwise } => {
-                let condition_expr = self.condition(cx, condition, Condition::Value);
-                let branches: [&'a syn::Expr; 2] = [&**then, &**otherwise];
-                // Each branch is the value of the place, held to what it
-                // expects; one that does not fit leaves the `if` refused.
-                let mut fit = true;
-                let mut branches_typed = match want {
-                    Some(Want::Need(need)) => {
-                        let mut out = Vec::new();
-                        for branch in self.meter.each(branches) {
-                            let (value, fits) = self.branch_value(cx, branch, need.within(Part::Branch));
-                            fit &= fits;
-                            out.push(value);
-                        }
-                        out
-                    }
-                    Some(hint @ Want::Hint(_)) => {
-                        let mut out = Vec::new();
-                        for branch in self.meter.each(branches) {
-                            out.push(self.expr(cx, branch, Some(hint)));
-                        }
-                        out
-                    }
-                    None => self.agree(cx, &branches, &[], |checker, cx, index, want| match branches.get(index) {
-                        Some(branch) => checker.expr(cx, branch, want),
-                        None => super::poisoned(span),
-                    }),
-                };
-                let ty = if !fit {
-                    poison()
-                } else {
-                    self.joined(cx.file(), &branches_typed, |checker, so_far, this| {
-                        let (so_far, this) = (checker.show(so_far), checker.show(this));
-                        let (a_so_far, a_this) = (super::article(&so_far), super::article(&this));
-                        let message = format!("the two branches give {a_so_far} `{so_far}` and {a_this} `{this}`, and an `if` gives one type");
-                        (message, Remedy::one_of(Written::BranchesOneType, "Give both branches one type: ", &[format!("make this `{this}` {a_so_far} `{so_far}`"), format!("make the other {a_this} `{this}`")], "."))
-                    })
-                };
-                if !matches!(want, Some(Want::Need(_))) {
-                    self.plain_beside_option(cx.file(), &branches_typed, &ty);
-                }
-                // Each branch turned to the one type the `if` gives.
-                let otherwise = turned(&ty, branches_typed.pop().unwrap_or_else(|| super::poisoned(span)));
-                let then = turned(&ty, branches_typed.pop().unwrap_or_else(|| super::poisoned(span)));
-                let kind = ExprKind::If {
-                    condition: Box::new(condition_expr),
-                    then: Box::new(then),
-                    otherwise: Box::new(otherwise),
-                };
-                typed(ty, kind)
-            }
+            syn::ExprKind::If { condition, then, otherwise } => self.if_expr(cx, span, condition, then, otherwise, want),
             syn::ExprKind::Match { value, cases, chooser } => self.matching(cx, span, value, cases, chooser, want),
+        }
+    }
+
+    #[inline(never)]
+    fn none_expr(&mut self, cx: &mut Cx<'a>, span: Span, want: Option<Want<'_, 'a>>) -> Expr {
+        match want {
+            Some(want) if matches!(want.ty(), Ty::Optional(_)) || is_poison(want.ty()) => Expr { span, ty: want.ty().clone(), kind: ExprKind::None },
+            Some(Want::Need(need)) => {
+                let shown = self.show(need.ty);
+                let a = super::article(&shown);
+                let message = format!("`{}` stands only where a value may be none, and {a} `{shown}` is needed here", words::NONE);
+                let fix = Remedy::written(Written::NoneNever, format!("Write {a} `{shown}` here: this place is never `{}`.", words::NONE));
+                let mut found = Raised::new(cx.file(), span, ids::TYPE_MISMATCH, message, fix);
+                found.also.extend(self.declared_also(&need.expected)); // unmetered: at most one
+                found.path = need.expected.path().collect();
+                self.raise(found);
+                super::poisoned(span)
+            }
+            // A hint of a type that is never `none`: `none` is the
+            // optional of it, and the form around it says whether a
+            // value that may be `none` stands there.
+            Some(Want::Hint(ty)) => Expr { span, ty: optional(ty.clone()), kind: ExprKind::None },
+            None => {
+                let message = format!("write the type where this is declared: `{}` takes the type of its place, and this place gives none", words::NONE);
+                self.refused(cx, span, ids::TYPE_NEEDED, &message)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn negative_expr(&mut self, cx: &mut Cx<'a>, span: Span, inner: &'a syn::Expr, want: Option<Want<'_, 'a>>) -> Expr {
+        let inner = self.expr(cx, inner, want.map(Want::hint));
+        let ty = match &inner.ty {
+            Ty::Number | Ty::Duration => inner.ty.clone(),
+            ty if is_poison(ty) => poison(),
+            Ty::Optional(_) => {
+                self.fit(cx, bare(&inner.ty), &inner, None, &Expected::by(Plain::Operand(Operand::Negative)));
+                poison()
+            }
+            ty => {
+                let shown = self.show(ty);
+                let message = format!("`-` goes before a number or a duration, and this is {} `{shown}`", super::article(&shown));
+                let fix = Remedy::one_of(Written::NegativeType, "Put `-` before ", &[format!("a `{}`", words::NUMBER), format!("a `{}`", words::DURATION)], &format!("; a `{shown}` has no negative."));
+                self.refuse(cx.file(), inner.span, ids::TYPE_MISMATCH, message, fix);
+                poison()
+            }
+        };
+        Expr { span, ty, kind: ExprKind::Negative(Box::new(inner)) }
+    }
+
+    #[inline(never)]
+    fn if_expr(&mut self, cx: &mut Cx<'a>, span: Span, condition: &'a syn::Expr, then: &'a syn::Expr, otherwise: &'a syn::Expr, want: Option<Want<'_, 'a>>) -> Expr {
+        let condition_expr = self.condition(cx, condition, Condition::Value);
+        let branches: [&'a syn::Expr; 2] = [then, otherwise];
+        // Each branch is the value of the place, held to what it
+        // expects; one that does not fit leaves the `if` refused.
+        let mut fit = true;
+        let mut branches_typed = match want {
+            Some(Want::Need(need)) => {
+                let mut out = Vec::new();
+                for branch in self.meter.each(branches) {
+                    let (value, fits) = self.branch_value(cx, branch, need.within(Part::Branch));
+                    fit &= fits;
+                    out.push(value);
+                }
+                out
+            }
+            Some(hint @ Want::Hint(_)) => {
+                let mut out = Vec::new();
+                for branch in self.meter.each(branches) {
+                    out.push(self.expr(cx, branch, Some(hint)));
+                }
+                out
+            }
+            None => self.agree(cx, &branches, &[], |checker, cx, index, want| match branches.get(index) {
+                Some(branch) => checker.expr(cx, branch, want),
+                None => super::poisoned(span),
+            }),
+        };
+        let ty = if !fit {
+            poison()
+        } else {
+            self.joined(cx.file(), &branches_typed, |checker, so_far, this| {
+                let (so_far, this) = (checker.show(so_far), checker.show(this));
+                let (a_so_far, a_this) = (super::article(&so_far), super::article(&this));
+                let message = format!("the two branches give {a_so_far} `{so_far}` and {a_this} `{this}`, and an `if` gives one type");
+                (message, Remedy::one_of(Written::BranchesOneType, "Give both branches one type: ", &[format!("make this `{this}` {a_so_far} `{so_far}`"), format!("make the other {a_this} `{this}`")], "."))
+            })
+        };
+        if !matches!(want, Some(Want::Need(_))) {
+            self.plain_beside_option(cx.file(), &branches_typed, &ty);
+        }
+        // Each branch turned to the one type the `if` gives.
+        let otherwise = turned(&ty, branches_typed.pop().unwrap_or_else(|| super::poisoned(span)));
+        let then = turned(&ty, branches_typed.pop().unwrap_or_else(|| super::poisoned(span)));
+        Expr {
+            span,
+            ty,
+            kind: ExprKind::If {
+                condition: Box::new(condition_expr),
+                then: Box::new(then),
+                otherwise: Box::new(otherwise),
+            },
         }
     }
 
@@ -3714,271 +3728,317 @@ impl<'a> Checker<'a> {
         right: &'a syn::Expr,
         want: Option<Want<'_, 'a>>,
     ) -> Expr {
-        let make = |ty: Ty, left: Expr, right: Expr| Expr {
-            span,
-            ty,
-            kind: ExprKind::Binary { operator, left: Box::new(left), right: Box::new(right) },
-        };
         match operator {
             Operator::And | Operator::Or => {
                 let asker = if operator == Operator::And { Condition::And } else { Condition::Or };
                 let left_expr = self.condition(cx, left, asker);
                 let right_expr = self.condition(cx, right, asker);
-                make(Ty::Boolean, left_expr, right_expr)
+                Expr {
+                    span,
+                    ty: Ty::Boolean,
+                    kind: ExprKind::Binary { operator, left: Box::new(left_expr), right: Box::new(right_expr) },
+                }
             }
-            Operator::Equal | Operator::NotEqual => {
-                let before = self.refusals.len();
-                let (left_expr, right_expr) = self.pair(cx, left, right, Use::Compared);
-                // An option is compared with `some(…)` or `none`, never with
-                // a plain value it may hold. `none` beside a value that is
-                // never `none` is refused below, and so is an entry or a
-                // router compared at all, which `some(…)` would not mend.
-                // A side already refused (a field read of an option outside
-                // a `match`) is mended by its own fix, after which the two
-                // may be plain, so it is not refused again here.
-                let sides_refused = self.refusals.len() != before;
-                for (option, plain, option_written, plain_written) in [(&left_expr, &right_expr, left, right), (&right_expr, &left_expr, right, left)] { // unmetered: the two sides
-                    let Ty::Optional(inner) = &option.ty else { continue };
-                    if sides_refused
-                        || matches!(plain.ty, Ty::Optional(_))
-                        || self.holds_entry(inner)
-                        || holds_router(inner)
-                        || is_poison(&plain.ty)
-                        || is_poison(inner)
-                        || self.written_none(plain_written)
-                        || self.written_none(option_written)
-                        // Quoted text that is not a member of the option's
-                        // enum is refused as `enum.not_member` below, with
-                        // `some("…")` as its edit.
-                        || matches!((&plain_written.kind, &plain.ty, inner.as_ref()), (syn::ExprKind::Text(_), Ty::Text, Ty::Enum(_)))
-                        // Two types no comparison joins are refused below for
-                        // their types; two enums join, as their union.
-                        || (self.fits_value(inner, &plain.ty) == Fit::No && self.fits_value(&plain.ty, inner) == Fit::No && super::types::enums_of(inner, &plain.ty).is_none())
-                    {
-                        continue;
-                    }
-                    let want = option.ty.clone();
-                    self.value_needed(cx.file(), plain.span, &want, true);
-                    return super::poisoned(span);
-                }
-                // `some(v)` compared with a value is `v` compared: an option
-                // and a value it may hold are compared as they are today, and
-                // quoted text `some("…")` holds is held to an enum as quoted
-                // text is. Compared with `none`, it is the option it makes,
-                // which is never `none`.
-                let ((left_held, left_expr), (right_held, right_expr)) = if self.written_none(left) || self.written_none(right) {
-                    ((left, left_expr), (right, right_expr))
-                } else {
-                    (unsome(left, left_expr), unsome(right, right_expr))
-                };
-                // Quoted text compared with a value of an enum is one of its
-                // values: any other text is never equal to it.
-                for (orig, written, typed, other_written, other) in [(left, left_held, &left_expr, right, &right_expr), (right, right_held, &right_expr, left, &left_expr)] { // unmetered: the two sides
-                    if let (syn::ExprKind::Text(text), Ty::Text, &Ty::Enum(of)) = (&written.kind, &typed.ty, bare(&other.ty)) {
-                        let place = match &other_written.kind {
-                            syn::ExprKind::Name(name) => format!("`{name}`"),
-                            _ => "the value it is compared with".to_string(),
-                        };
-                        // If the other side is an option and this side was not
-                        // already wrapped in `some(…)`, the edit writes `some("…")`.
-                        let wrap = matches!(other.ty, Ty::Optional(_)) && std::ptr::eq(orig, written);
-                        self.not_member(cx.file(), typed.span, NotMember::Compared(text), of, Some(place), wrap);
-                        return super::poisoned(span);
-                    }
-                }
-                // A side written `none` asks whether the other is given,
-                // which a value that is never `none` always is.
-                let never = |ty: &Ty| !matches!(ty, Ty::Optional(_)) && !is_poison(ty);
-                let against = if self.written_none(left) && never(&right_expr.ty) {
-                    Some((left_expr.span, &right_expr.ty))
-                } else if self.written_none(right) && never(&left_expr.ty) {
-                    Some((right_expr.span, &left_expr.ty))
-                } else {
-                    None
-                };
-                // A router is compared with nothing: what it shows is.
-                let routers = holds_router(&left_expr.ty) || holds_router(&right_expr.ty);
-                if routers && !is_poison(&left_expr.ty) && !is_poison(&right_expr.ty) {
-                    self.handed_refused(cx.file(), span, true, Handed::Compared);
-                    return super::poisoned(span);
-                }
-                // An entry, or its `params`, is compared with nothing but a
-                // `none` written as a side: what identifies it is compared.
-                let entries = (self.holds_entry(&left_expr.ty) || self.holds_entry(&right_expr.ty)) && !self.written_none(left) && !self.written_none(right);
-                if entries {
-                    self.ruled(cx.file(), span, ids::ENTRY_COMPARED, ids::ENTRY_COMPARED.remedy());
-                    return super::poisoned(span);
-                }
-                // Two values of one type are compared, an enum's value as
-                // text beside text and as a value of the two enums' union
-                // beside another enum's ([`Checker::join_value`]).
-                let both = self.join_value(&left_expr.ty, &right_expr.ty);
-                if let Some((at, ty)) = against {
-                    let shown = self.show(ty);
-                    let message = format!("`{}` stands only where a value may be none, and this is compared with {} `{shown}`, which never is", words::NONE, super::article(&shown));
-                    let fix = Remedy::written(Written::CompareNever, format!("Compare the `{shown}` with another `{shown}`: it is never `{}`.", words::NONE));
-                    self.refuse(cx.file(), at, ids::TYPE_MISMATCH, message, fix);
-                } else if both.is_none() {
-                    let (left_shown, right_shown) = (self.show(&left_expr.ty), self.show(&right_expr.ty));
-                    let mark = if operator == Operator::Equal { "==" } else { "!=" };
-                    let (a_left, a_right) = (super::article(&left_shown), super::article(&right_shown));
-                    let message = format!("`{mark}` compares two values of one type, and these are {a_left} `{left_shown}` and {a_right} `{right_shown}`");
-                    // A side written bare that is a value of the other
-                    // side's enum is the name in reach it reads: quoted, it
-                    // is the value.
-                    let named = self.bare_member(right, &left_expr.ty).or_else(|| self.bare_member(left, &right_expr.ty));
-                    let fix = match named {
-                        Some(word) => Remedy::written(
-                            Written::CompareNamesMember,
-                            format!("Write `{}` in quotes for the value: bare, `{word}` is the name in reach, not the value.", words::quoted(word).unwrap_or_default()),
-                        ),
-                        None => Remedy::one_of(
-                            Written::CompareTypes,
-                            "Compare ",
-                            &[format!("the `{left_shown}` with another `{left_shown}`"), format!("the `{right_shown}` with {a_right} `{right_shown}`")],
-                            ".",
-                        ),
-                    };
-                    self.refuse(cx.file(), span, ids::TYPE_MISMATCH, message, fix);
-                }
-                self.problem_compared(cx.file(), span, &left_expr, &right_expr);
-                let (left_expr, right_expr) = match &both {
-                    Some(both) => (turned(both, left_expr), turned(both, right_expr)),
-                    None => (left_expr, right_expr),
-                };
-                // What the machine does not compare, against a side that is
-                // `none` as written, asks whether it is given: decided here
-                // once, the side that is `none` kept no further.
-                let asked = |checker: &Self, side: &Expr| !is_poison(&side.ty) && checker.asked_given(&side.ty);
-                let value = if self.written_none(right) && asked(self, &left_expr) {
-                    left_expr
-                } else if self.written_none(left) && asked(self, &right_expr) {
-                    right_expr
-                } else {
-                    return make(Ty::Boolean, left_expr, right_expr);
-                };
-                Expr { span, ty: Ty::Boolean, kind: ExprKind::Given { value: Box::new(value), equal: operator == Operator::Equal } }
-            }
+            Operator::Equal | Operator::NotEqual => self.binary_equality(cx, span, operator, left, right),
             Operator::Otherwise => {
                 self.fallback(cx, span, left, right, want);
                 super::poisoned(span)
             }
             Operator::Less | Operator::AtMost | Operator::Greater | Operator::AtLeast => {
-                let (left_expr, right_expr) = self.pair(cx, left, right, Use::Value);
-                let left_ty = self.operand(cx, &left_expr);
-                let right_ty = self.operand(cx, &right_expr);
-                // Two enums' values are ordered by their text, as values of
-                // the two enums' union ([`Checker::join_value`]).
-                let enums = match (&left_ty, &right_ty) {
-                    (Ty::Enum(_), Ty::Enum(_)) => self.join_value(&left_ty, &right_ty),
-                    _ => None,
-                };
-                let ordered = enums.is_some() || (matches!(left_ty, Ty::Number | Ty::Duration | Ty::Moment) && left_ty == right_ty);
-                // A number written out where the other side is a length of
-                // time is that length without its unit.
-                let unitless = match (&left_ty, &right_ty) {
-                    (Ty::Duration, Ty::Number) if matches!(right_expr.kind, ExprKind::Number(_)) => Some(right_expr.span),
-                    (Ty::Number, Ty::Duration) if matches!(left_expr.kind, ExprKind::Number(_)) => Some(left_expr.span),
-                    _ => None,
-                };
-                if let Some(at) = unitless {
-                    let message = "a comparison orders a length of time with a length of time, and this number has no unit".to_string();
-                    let fix = Remedy::here(
-                        Written::NumberAsLength,
-                        "Write the number with its unit after it, as a length of time: `3d` is three days, `2h` two hours, `30m` thirty minutes.",
-                    );
-                    self.refuse(cx.file(), at, ids::TYPE_MISMATCH, message, fix);
-                } else if !ordered && !is_poison(&left_ty) && !is_poison(&right_ty) {
-                    let (left_shown, right_shown) = (self.show(&left_ty), self.show(&right_ty));
-                    let message = format!(
-                        "a comparison orders two numbers, two durations, two moments or two values of an `enum<…>`, by their text, and these are {} `{left_shown}` and {} `{right_shown}`",
-                        super::article(&left_shown),
-                        super::article(&right_shown)
-                    );
-                    // The pairs it orders that keep one side as written,
-                    // and `==` where the two compare.
-                    let mark = words::spelled(operator);
-                    let mut ways: Vec<String> =
-                        kept(ORDERED, &left_ty, &right_ty).into_iter().map(|(left, right)| format!("write `{} {mark} {}`", left.word(), right.word())).collect(); // unmetered: at most three pairs
-                    if self.join_value(&left_ty, &right_ty).is_some() {
-                        ways.push("ask whether the two are the same with `==`".to_string());
-                    }
-                    let fix = Remedy::one_of(Written::OrderTypes, "", &ways, ".");
-                    self.refuse(cx.file(), span, ids::TYPE_MISMATCH, message, fix);
-                }
-                let (left_expr, right_expr) = match &enums {
-                    Some(both) => (turned(both, left_expr), turned(both, right_expr)),
-                    None => (left_expr, right_expr),
-                };
-                make(Ty::Boolean, left_expr, right_expr)
+                self.binary_order(cx, span, operator, left, right)
             }
             Operator::Add | Operator::Subtract | Operator::Multiply | Operator::Divide | Operator::Remainder => {
-                // The result is another type than the parts' where the
-                // table below says so, so the place's want reaches a part
-                // only as a hint.
-                let hint = want.map(Want::hint);
-                let (left_expr, right_expr) = if self.rank(cx, left) > self.rank(cx, right) {
-                    let right_expr = self.expr(cx, right, hint);
-                    let left_expr = self.expr(cx, left, Some(Want::Hint(&right_expr.ty)));
-                    (left_expr, right_expr)
-                } else {
-                    let left_expr = self.expr(cx, left, hint);
-                    let right_want = match (&left_expr.ty, operator) {
-                        (Ty::Duration, Operator::Multiply | Operator::Divide) | (Ty::Moment, _) => None,
-                        (ty, _) => Some(ty.clone()),
-                    };
-                    let right_expr = self.expr(cx, right, right_want.as_ref().map(Want::Hint));
-                    (left_expr, right_expr)
-                };
-                // Beside a refused side, the sum is rewritten whole (`now -
-                // last_seen` is `since(last_seen)`), so the other side is
-                // not refused for being `none`.
-                let refused_side = is_poison(&left_expr.ty) || is_poison(&right_expr.ty);
-                let left_ty = if refused_side { poison() } else { self.operand(cx, &left_expr) };
-                let right_ty = if refused_side { poison() } else { self.operand(cx, &right_expr) };
-                let ty = arithmetic(operator, &left_ty, &right_ty);
-                let ty = match ty {
-                    Some(ty) => ty,
-                    None if is_poison(&left_ty) || is_poison(&right_ty) => poison(),
-                    None => {
-                        if operator == Operator::Add && left_ty == Ty::Text {
-                            let message = "text is joined with a template, not `+`: `${a} ${b}`".to_string();
-                            // A template shows text, numbers and enum values
-                            // alone (`template.not_text`): any other value
-                            // is shown by what it stands for.
-                            let sentence = match right_ty {
-                                Ty::Text | Ty::Number | Ty::Enum(_) => {
-                                    "Write the text and the value as one template, the value in `${ }`: `` `Hello ${name}` ``.".to_string()
-                                }
-                                Ty::Boolean => {
-                                    "Write the text and the value as one template, with the words for each value of the `boolean` in `${ }`: `` `Saved ${done ? \"yes\" : \"no\"}` ``.".to_string()
-                                }
-                                _ => format!(
-                                    "Write the text as one template, and show in `${{ }}` the text or the number this `{}` stands for, held in a `{}` of its own.",
-                                    self.show(&right_ty),
-                                    words::STATE
-                                ),
-                            };
-                            let fix = Remedy::written(Written::TextPlus, sentence);
-                            self.refuse(cx.file(), span, ids::TYPE_MISMATCH, message, fix);
-                        } else {
-                            // The pairs the operator works out with a plan,
-                            // keeping one side as written where one does.
-                            let mark = words::spelled(operator);
-                            let taken: Vec<(Base, Base)> = ARITHMETIC.iter().filter(|row| row.operator == operator && row.planned).map(|row| (row.left, row.right)).collect(); // unmetered: a fixed table
-                            let all: Vec<String> = taken.iter().map(|(left, right)| format!("`{} {mark} {}`", left.word(), right.word())).collect(); // unmetered: at most four pairs
-                            let (left_shown, right_shown) = (self.show(&left_ty), self.show(&right_ty));
-                            let (a_left, a_right) = (super::article(&left_shown), super::article(&right_shown));
-                            let message = format!("`{mark}` works out {}, and these are {a_left} `{left_shown}` and {a_right} `{right_shown}`", crate::refusals::joined(&all));
-                            let ways: Vec<String> = kept(&taken, &left_ty, &right_ty).into_iter().map(|(left, right)| format!("`{} {mark} {}`", left.word(), right.word())).collect(); // unmetered: at most four pairs
-                            let fix = Remedy::one_of(Written::ArithmeticTypes, "Write ", &ways, " here.");
-                            self.refuse(cx.file(), span, ids::TYPE_MISMATCH, message, fix);
-                        }
-                        poison()
-                    }
-                };
-                make(ty, left_expr, right_expr)
+                self.binary_arithmetic(cx, span, operator, left, right, want)
             }
+        }
+    }
+
+    #[inline(never)]
+    fn binary_equality(
+        &mut self,
+        cx: &mut Cx<'a>,
+        span: Span,
+        operator: Operator,
+        left: &'a syn::Expr,
+        right: &'a syn::Expr,
+    ) -> Expr {
+        let before = self.refusals.len();
+        let (left_expr, right_expr) = self.pair(cx, left, right, Use::Compared);
+        // An option is compared with `some(…)` or `none`, never with
+        // a plain value it may hold. `none` beside a value that is
+        // never `none` is refused below, and so is an entry or a
+        // router compared at all, which `some(…)` would not mend.
+        // A side already refused (a field read of an option outside
+        // a `match`) is mended by its own fix, after which the two
+        // may be plain, so it is not refused again here.
+        let sides_refused = self.refusals.len() != before;
+        for (option, plain, option_written, plain_written) in [(&left_expr, &right_expr, left, right), (&right_expr, &left_expr, right, left)] { // unmetered: the two sides
+            let Ty::Optional(inner) = &option.ty else { continue };
+            if sides_refused
+                || matches!(plain.ty, Ty::Optional(_))
+                || self.holds_entry(inner)
+                || holds_router(inner)
+                || is_poison(&plain.ty)
+                || is_poison(inner)
+                || self.written_none(plain_written)
+                || self.written_none(option_written)
+                // Quoted text that is not a member of the option's
+                // enum is refused as `enum.not_member` below, with
+                // `some("…")` as its edit.
+                || matches!((&plain_written.kind, &plain.ty, inner.as_ref()), (syn::ExprKind::Text(_), Ty::Text, Ty::Enum(_)))
+                // Two types no comparison joins are refused below for
+                // their types; two enums join, as their union.
+                || (self.fits_value(inner, &plain.ty) == Fit::No && self.fits_value(&plain.ty, inner) == Fit::No && super::types::enums_of(inner, &plain.ty).is_none())
+            {
+                continue;
+            }
+            let want = option.ty.clone();
+            self.value_needed(cx.file(), plain.span, &want, true);
+            return super::poisoned(span);
+        }
+        // `some(v)` compared with a value is `v` compared: an option
+        // and a value it may hold are compared as they are today, and
+        // quoted text `some("…")` holds is held to an enum as quoted
+        // text is. Compared with `none`, it is the option it makes,
+        // which is never `none`.
+        let ((left_held, left_expr), (right_held, right_expr)) = if self.written_none(left) || self.written_none(right) {
+            ((left, left_expr), (right, right_expr))
+        } else {
+            (unsome(left, left_expr), unsome(right, right_expr))
+        };
+        // Quoted text compared with a value of an enum is one of its
+        // values: any other text is never equal to it.
+        for (orig, written, typed, other_written, other) in [(left, left_held, &left_expr, right, &right_expr), (right, right_held, &right_expr, left, &left_expr)] { // unmetered: the two sides
+            if let (syn::ExprKind::Text(text), Ty::Text, &Ty::Enum(of)) = (&written.kind, &typed.ty, bare(&other.ty)) {
+                let place = match &other_written.kind {
+                    syn::ExprKind::Name(name) => format!("`{name}`"),
+                    _ => "the value it is compared with".to_string(),
+                };
+                // If the other side is an option and this side was not
+                // already wrapped in `some(…)`, the edit writes `some("…")`.
+                let wrap = matches!(other.ty, Ty::Optional(_)) && std::ptr::eq(orig, written);
+                self.not_member(cx.file(), typed.span, NotMember::Compared(text), of, Some(place), wrap);
+                return super::poisoned(span);
+            }
+        }
+        // A side written `none` asks whether the other is given,
+        // which a value that is never `none` always is.
+        let never = |ty: &Ty| !matches!(ty, Ty::Optional(_)) && !is_poison(ty);
+        let against = if self.written_none(left) && never(&right_expr.ty) {
+            Some((left_expr.span, &right_expr.ty))
+        } else if self.written_none(right) && never(&left_expr.ty) {
+            Some((right_expr.span, &left_expr.ty))
+        } else {
+            None
+        };
+        // A router is compared with nothing: what it shows is.
+        let routers = holds_router(&left_expr.ty) || holds_router(&right_expr.ty);
+        if routers && !is_poison(&left_expr.ty) && !is_poison(&right_expr.ty) {
+            self.handed_refused(cx.file(), span, true, Handed::Compared);
+            return super::poisoned(span);
+        }
+        // An entry, or its `params`, is compared with nothing but a
+        // `none` written as a side: what identifies it is compared.
+        let entries = (self.holds_entry(&left_expr.ty) || self.holds_entry(&right_expr.ty)) && !self.written_none(left) && !self.written_none(right);
+        if entries {
+            self.ruled(cx.file(), span, ids::ENTRY_COMPARED, ids::ENTRY_COMPARED.remedy());
+            return super::poisoned(span);
+        }
+        // Two values of one type are compared, an enum's value as
+        // text beside text and as a value of the two enums' union
+        // beside another enum's ([`Checker::join_value`]).
+        let both = self.join_value(&left_expr.ty, &right_expr.ty);
+        if let Some((at, ty)) = against {
+            let shown = self.show(ty);
+            let message = format!("`{}` stands only where a value may be none, and this is compared with {} `{shown}`, which never is", words::NONE, super::article(&shown));
+            let fix = Remedy::written(Written::CompareNever, format!("Compare the `{shown}` with another `{shown}`: it is never `{}`.", words::NONE));
+            self.refuse(cx.file(), at, ids::TYPE_MISMATCH, message, fix);
+        } else if both.is_none() {
+            let (left_shown, right_shown) = (self.show(&left_expr.ty), self.show(&right_expr.ty));
+            let mark = if operator == Operator::Equal { "==" } else { "!=" };
+            let (a_left, a_right) = (super::article(&left_shown), super::article(&right_shown));
+            let message = format!("`{mark}` compares two values of one type, and these are {a_left} `{left_shown}` and {a_right} `{right_shown}`");
+            // A side written bare that is a value of the other
+            // side's enum is the name in reach it reads: quoted, it
+            // is the value.
+            let named = self.bare_member(right, &left_expr.ty).or_else(|| self.bare_member(left, &right_expr.ty));
+            let fix = match named {
+                Some(word) => Remedy::written(
+                    Written::CompareNamesMember,
+                    format!("Write `{}` in quotes for the value: bare, `{word}` is the name in reach, not the value.", words::quoted(word).unwrap_or_default()),
+                ),
+                None => Remedy::one_of(
+                    Written::CompareTypes,
+                    "Compare ",
+                    &[format!("the `{left_shown}` with another `{left_shown}`"), format!("the `{right_shown}` with {a_right} `{right_shown}`")],
+                    ".",
+                ),
+            };
+            self.refuse(cx.file(), span, ids::TYPE_MISMATCH, message, fix);
+        }
+        self.problem_compared(cx.file(), span, &left_expr, &right_expr);
+        let (left_expr, right_expr) = match &both {
+            Some(both) => (turned(both, left_expr), turned(both, right_expr)),
+            None => (left_expr, right_expr),
+        };
+        // What the machine does not compare, against a side that is
+        // `none` as written, asks whether it is given: decided here
+        // once, the side that is `none` kept no further.
+        let asked = |checker: &Self, side: &Expr| !is_poison(&side.ty) && checker.asked_given(&side.ty);
+        let value = if self.written_none(right) && asked(self, &left_expr) {
+            left_expr
+        } else if self.written_none(left) && asked(self, &right_expr) {
+            right_expr
+        } else {
+            return Expr {
+                span,
+                ty: Ty::Boolean,
+                kind: ExprKind::Binary { operator, left: Box::new(left_expr), right: Box::new(right_expr) },
+            };
+        };
+        Expr { span, ty: Ty::Boolean, kind: ExprKind::Given { value: Box::new(value), equal: operator == Operator::Equal } }
+    }
+
+    #[inline(never)]
+    fn binary_order(
+        &mut self,
+        cx: &mut Cx<'a>,
+        span: Span,
+        operator: Operator,
+        left: &'a syn::Expr,
+        right: &'a syn::Expr,
+    ) -> Expr {
+        let (left_expr, right_expr) = self.pair(cx, left, right, Use::Value);
+        let left_ty = self.operand(cx, &left_expr);
+        let right_ty = self.operand(cx, &right_expr);
+        // Two enums' values are ordered by their text, as values of
+        // the two enums' union ([`Checker::join_value`]).
+        let enums = match (&left_ty, &right_ty) {
+            (Ty::Enum(_), Ty::Enum(_)) => self.join_value(&left_ty, &right_ty),
+            _ => None,
+        };
+        let ordered = enums.is_some() || (matches!(left_ty, Ty::Number | Ty::Duration | Ty::Moment) && left_ty == right_ty);
+        // A number written out where the other side is a length of
+        // time is that length without its unit.
+        let unitless = match (&left_ty, &right_ty) {
+            (Ty::Duration, Ty::Number) if matches!(right_expr.kind, ExprKind::Number(_)) => Some(right_expr.span),
+            (Ty::Number, Ty::Duration) if matches!(left_expr.kind, ExprKind::Number(_)) => Some(left_expr.span),
+            _ => None,
+        };
+        if let Some(at) = unitless {
+            let message = "a comparison orders a length of time with a length of time, and this number has no unit".to_string();
+            let fix = Remedy::here(
+                Written::NumberAsLength,
+                "Write the number with its unit after it, as a length of time: `3d` is three days, `2h` two hours, `30m` thirty minutes.",
+            );
+            self.refuse(cx.file(), at, ids::TYPE_MISMATCH, message, fix);
+        } else if !ordered && !is_poison(&left_ty) && !is_poison(&right_ty) {
+            let (left_shown, right_shown) = (self.show(&left_ty), self.show(&right_ty));
+            let message = format!(
+                "a comparison orders two numbers, two durations, two moments or two values of an `enum<…>`, by their text, and these are {} `{left_shown}` and {} `{right_shown}`",
+                super::article(&left_shown),
+                super::article(&right_shown)
+            );
+            // The pairs it orders that keep one side as written,
+            // and `==` where the two compare.
+            let mark = words::spelled(operator);
+            let mut ways: Vec<String> =
+                kept(ORDERED, &left_ty, &right_ty).into_iter().map(|(left, right)| format!("write `{} {mark} {}`", left.word(), right.word())).collect(); // unmetered: at most three pairs
+            if self.join_value(&left_ty, &right_ty).is_some() {
+                ways.push("ask whether the two are the same with `==`".to_string());
+            }
+            let fix = Remedy::one_of(Written::OrderTypes, "", &ways, ".");
+            self.refuse(cx.file(), span, ids::TYPE_MISMATCH, message, fix);
+        }
+        let (left_expr, right_expr) = match &enums {
+            Some(both) => (turned(both, left_expr), turned(both, right_expr)),
+            None => (left_expr, right_expr),
+        };
+        Expr {
+            span,
+            ty: Ty::Boolean,
+            kind: ExprKind::Binary { operator, left: Box::new(left_expr), right: Box::new(right_expr) },
+        }
+    }
+
+    #[inline(never)]
+    fn binary_arithmetic(
+        &mut self,
+        cx: &mut Cx<'a>,
+        span: Span,
+        operator: Operator,
+        left: &'a syn::Expr,
+        right: &'a syn::Expr,
+        want: Option<Want<'_, 'a>>,
+    ) -> Expr {
+        // The result is another type than the parts' where the
+        // table below says so, so the place's want reaches a part
+        // only as a hint.
+        let hint = want.map(Want::hint);
+        let (left_expr, right_expr) = if self.rank(cx, left) > self.rank(cx, right) {
+            let right_expr = self.expr(cx, right, hint);
+            let left_expr = self.expr(cx, left, Some(Want::Hint(&right_expr.ty)));
+            (left_expr, right_expr)
+        } else {
+            let left_expr = self.expr(cx, left, hint);
+            let right_want = match (&left_expr.ty, operator) {
+                (Ty::Duration, Operator::Multiply | Operator::Divide) | (Ty::Moment, _) => None,
+                (ty, _) => Some(ty.clone()),
+            };
+            let right_expr = self.expr(cx, right, right_want.as_ref().map(Want::Hint));
+            (left_expr, right_expr)
+        };
+        // Beside a refused side, the sum is rewritten whole (`now -
+        // last_seen` is `since(last_seen)`), so the other side is
+        // not refused for being `none`.
+        let refused_side = is_poison(&left_expr.ty) || is_poison(&right_expr.ty);
+        let left_ty = if refused_side { poison() } else { self.operand(cx, &left_expr) };
+        let right_ty = if refused_side { poison() } else { self.operand(cx, &right_expr) };
+        let ty = arithmetic(operator, &left_ty, &right_ty);
+        let ty = match ty {
+            Some(ty) => ty,
+            None if is_poison(&left_ty) || is_poison(&right_ty) => poison(),
+            None => {
+                if operator == Operator::Add && left_ty == Ty::Text {
+                    let message = "text is joined with a template, not `+`: `${a} ${b}`".to_string();
+                    // A template shows text, numbers and enum values
+                    // alone (`template.not_text`): any other value
+                    // is shown by what it stands for.
+                    let sentence = match right_ty {
+                        Ty::Text | Ty::Number | Ty::Enum(_) => {
+                            "Write the text and the value as one template, the value in `${ }`: `` `Hello ${name}` ``.".to_string()
+                        }
+                        Ty::Boolean => {
+                            "Write the text and the value as one template, with the words for each value of the `boolean` in `${ }`: `` `Saved ${done ? \"yes\" : \"no\"}` ``.".to_string()
+                        }
+                        _ => format!(
+                            "Write the text as one template, and show in `${{ }}` the text or the number this `{}` stands for, held in a `{}` of its own.",
+                            self.show(&right_ty),
+                            words::STATE
+                        ),
+                    };
+                    let fix = Remedy::written(Written::TextPlus, sentence);
+                    self.refuse(cx.file(), span, ids::TYPE_MISMATCH, message, fix);
+                } else {
+                    // The pairs the operator works out with a plan,
+                    // keeping one side as written where one does.
+                    let mark = words::spelled(operator);
+                    let taken: Vec<(Base, Base)> = ARITHMETIC.iter().filter(|row| row.operator == operator && row.planned).map(|row| (row.left, row.right)).collect(); // unmetered: a fixed table
+                    let all: Vec<String> = taken.iter().map(|(left, right)| format!("`{} {mark} {}`", left.word(), right.word())).collect(); // unmetered: at most four pairs
+                    let (left_shown, right_shown) = (self.show(&left_ty), self.show(&right_ty));
+                    let (a_left, a_right) = (super::article(&left_shown), super::article(&right_shown));
+                    let message = format!("`{mark}` works out {}, and these are {a_left} `{left_shown}` and {a_right} `{right_shown}`", crate::refusals::joined(&all));
+                    let ways: Vec<String> = kept(&taken, &left_ty, &right_ty).into_iter().map(|(left, right)| format!("`{} {mark} {}`", left.word(), right.word())).collect(); // unmetered: at most four pairs
+                    let fix = Remedy::one_of(Written::ArithmeticTypes, "Write ", &ways, " here.");
+                    self.refuse(cx.file(), span, ids::TYPE_MISMATCH, message, fix);
+                }
+                poison()
+            }
+        };
+        Expr {
+            span,
+            ty,
+            kind: ExprKind::Binary { operator, left: Box::new(left_expr), right: Box::new(right_expr) },
         }
     }
 
