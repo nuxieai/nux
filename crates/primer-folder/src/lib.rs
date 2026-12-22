@@ -2120,11 +2120,172 @@ component App
             Compiled::Refused(r) => {
                 let text = r.text(&[("main.pr", huge_schema_src)]);
                 assert!(
-                    text.contains("operation.declaration") && text.contains("maximum size"),
-                    "expected schema size refusal, got:\n{text}"
+                    text.contains("operation.declaration") && text.contains("maximum"),
+                    "expected schema size/node refusal, got:\n{text}"
                 );
             }
             Compiled::Built(_) => panic!("oversized schema must be refused at compile time"),
         }
+
+        // 6. Duplicating a large string literal across many list elements via helper fn
+        // must fail the IR byte cap during compilation.
+        let big_str = "A".repeat(4_096);
+        let repeat_80 = (0..80).map(|_| "s").collect::<Vec<_>>().join(", ");
+        let dup_lit_src = format!(
+            r#"shape Out
+  xs: string[]
+
+fn repeat(s: string): string[] = [{repeat_80}]
+
+export operation bloat(): Out
+  Out(xs=repeat(s="{big_str}"))
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#
+        );
+        match compile_main(&dup_lit_src) {
+            Compiled::Refused(r) => {
+                let text = r.text(&[("main.pr", &dup_lit_src)]);
+                assert!(text.contains("operation.body"), "expected IR byte cap refusal, got:\n{text}");
+            }
+            Compiled::Built(_) => panic!("literal duplication past 256 KiB IR cap must be refused"),
+        }
+
+        // 7. Passing a closed `length(filter(xs, x => x > 0))` into a helper that filters another
+        // list must NOT be falsely rejected as an outer-item capture.
+        let closed_filter_src = r#"shape Out
+  count: number
+
+fn below(ys: number[], cutoff: number): number = length(filter(ys, y => y < cutoff))
+
+export operation ok_closed(xs: number[], ys: number[]): Out
+  Out(count=below(ys=ys, cutoff=length(filter(xs, x => x > 0))))
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#;
+        match compile_main(closed_filter_src) {
+            Compiled::Built(built) => {
+                let prog = &built.exported_operations.programs[0];
+                let input = op_obj(vec![
+                    (
+                        "xs",
+                        OpValue::Array(vec![OpValue::Number(1.0), OpValue::Number(2.0), OpValue::Number(-1.0)]),
+                    ),
+                    (
+                        "ys",
+                        OpValue::Array(vec![OpValue::Number(0.0), OpValue::Number(1.0), OpValue::Number(5.0)]),
+                    ),
+                ]);
+                match OperationMachine::start(prog, input, BTreeMap::new(), OperationLimits::default()) {
+                    OperationOutcome::Returned { canonical_json, .. } => {
+                        assert_eq!(canonical_json, "{\"count\":2}");
+                    }
+                    other => panic!("expected Returned, got {other:?}"),
+                }
+            }
+            Compiled::Refused(r) => {
+                panic!("closed filter arg must compile, got:\n{}", r.text(&[("main.pr", closed_filter_src)]));
+            }
+        }
+
+        // 8. Exhaustive 18-member enum match lowers flat (depth 1) and runs cleanly in OperationMachine.
+        let members = (0..18).map(|i| format!("\"m{i}\"")).collect::<Vec<_>>().join(", ");
+        let cases = (0..18)
+            .map(|i| format!("    case \"m{i}\"\n      Out(idx={i})"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let enum18_src = format!(
+            r#"shape Out
+  idx: number
+
+export operation map_enum(k: enum<{members}>): Out
+  match k
+{cases}
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#
+        );
+        match compile_main(&enum18_src) {
+            Compiled::Built(built) => {
+                let prog = &built.exported_operations.programs[0];
+                let input = op_obj(vec![("k", OpValue::String("m17".to_owned()))]);
+                match OperationMachine::start(prog, input, BTreeMap::new(), OperationLimits::default()) {
+                    OperationOutcome::Returned { canonical_json, .. } => {
+                        assert_eq!(canonical_json, "{\"idx\":17}");
+                    }
+                    other => panic!("expected Returned, got {other:?}"),
+                }
+            }
+            Compiled::Refused(r) => {
+                panic!("18-member enum match must compile flat, got:\n{}", r.text(&[("main.pr", &enum18_src)]));
+            }
+        }
+
+        // 9. 129-item array literal, `toString` field, and 65-char parameter must all be refused at compile time.
+        let list_129 = (0..129).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        let arr129_src = format!(
+            r#"shape Out
+  xs: number[]
+
+export operation big_lit(): Out
+  Out(xs=[{list_129}])
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#
+        );
+        assert!(matches!(compile_main(&arr129_src), Compiled::Refused(_)));
+
+        let to_string_src = r#"shape Out
+  toString: string
+
+export operation bad_field(): Out
+  Out(toString="x")
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#;
+        assert!(matches!(compile_main(to_string_src), Compiled::Refused(_)));
+
+        let long_param = "a".repeat(65);
+        let long_param_src = format!(
+            r#"shape Out
+  ok: boolean
+
+export operation bad_param({long_param}: string): Out
+  Out(ok=true)
+
+event client started()
+component App
+  on started
+    done
+  action done
+    exit
+"#
+        );
+        assert!(matches!(compile_main(&long_param_src), Compiled::Refused(_)));
     }
 }

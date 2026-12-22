@@ -16,11 +16,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use primer_plan::operations::write_json_string;
 use primer_plan::{
-    MAX_OPERATION_DEPTH, MAX_OPERATION_DESCRIPTION_BYTES, MAX_OPERATION_HOST_CALLS,
-    MAX_OPERATION_INSTRUCTIONS, MAX_OPERATION_SCHEMA_BYTES, MAX_OPERATION_STEPS,
-    MAX_OPERATIONS_PER_BUNDLE, OperationBinOp, OperationCallKind, OperationDescriptor,
-    OperationExpr, OperationLogicOp, OperationMode, OperationProgram, OperationSortDir,
-    OperationStep, is_forbidden_operation_key, is_valid_operation_name, is_valid_operation_path,
+    MAX_OPERATION_ARRAY_LITERAL_ITEMS, MAX_OPERATION_DEPTH, MAX_OPERATION_DESCRIPTION_BYTES,
+    MAX_OPERATION_HOST_CALLS, MAX_OPERATION_INSTRUCTIONS, MAX_OPERATION_IR_BYTES,
+    MAX_OPERATION_NAME_BYTES, MAX_OPERATION_SCHEMA_BYTES, MAX_OPERATION_SCHEMA_ENUM_VALUES,
+    MAX_OPERATION_SCHEMA_NODES, MAX_OPERATION_STEPS, MAX_OPERATIONS_PER_BUNDLE, OperationBinOp,
+    OperationCallKind, OperationDescriptor, OperationExpr, OperationLogicOp, OperationMode,
+    OperationProgram, OperationSortDir, OperationStep, is_forbidden_operation_key,
+    is_valid_operation_name, is_valid_operation_path,
 };
 
 use crate::capabilities::CapabilityEffect;
@@ -98,6 +100,7 @@ struct LowerState<'c, 'a> {
     steps_emitted: usize,
     host_calls_emitted: usize,
     expr_nodes_emitted: usize,
+    expr_bytes_emitted: usize,
     failed: bool,
 }
 
@@ -144,8 +147,9 @@ impl<'c, 'a> LowerState<'c, 'a> {
         );
     }
 
-    fn charge_expr_nodes(&mut self, span: Span, count: usize) -> bool {
-        if !self.checker.meter.charge(count.max(1)) {
+    fn charge_expr_budget(&mut self, span: Span, count: usize, bytes: usize) -> bool {
+        let meter_units = count.max(1).saturating_add(bytes / 64);
+        if !self.checker.meter.charge(meter_units) {
             self.failed = true;
             return false;
         }
@@ -159,12 +163,23 @@ impl<'c, 'a> LowerState<'c, 'a> {
             );
             return false;
         }
+        self.expr_bytes_emitted = self.expr_bytes_emitted.saturating_add(bytes);
+        if self.expr_bytes_emitted > MAX_OPERATION_IR_BYTES {
+            self.fail(
+                span,
+                format!(
+                    "operation expression exceeds maximum of {MAX_OPERATION_IR_BYTES} IR bytes"
+                ),
+            );
+            return false;
+        }
         true
     }
 
-    fn measure_op_expr(&self, expr: &OperationExpr) -> Option<(usize, usize)> {
+    fn measure_op_expr(&self, expr: &OperationExpr) -> Option<(usize, usize, usize)> {
         let mut nodes = 0usize;
         let mut max_depth = 0usize;
+        let mut bytes = 0usize;
         let mut stack: Vec<(&OperationExpr, usize)> = vec![(expr, 0)];
         while let Some((node, depth)) = stack.pop() {
             if !self.checker.meter.charge(1) {
@@ -174,8 +189,38 @@ impl<'c, 'a> LowerState<'c, 'a> {
             if depth > max_depth {
                 max_depth = depth;
             }
-            if nodes > MAX_OPERATION_INSTRUCTIONS || depth > MAX_OPERATION_DEPTH {
-                return Some((nodes, depth));
+            let node_bytes: usize = match node {
+                OperationExpr::Null => 4,
+                OperationExpr::Bool(_) => 5,
+                OperationExpr::Number(_) => 16,
+                OperationExpr::String(s) => s.len().saturating_add(4),
+                OperationExpr::Input { path } | OperationExpr::Item { path } => {
+                    24usize.saturating_add(path.as_ref().map_or(0, String::len))
+                }
+                OperationExpr::Var { name, path } => 28usize
+                    .saturating_add(name.len())
+                    .saturating_add(path.as_ref().map_or(0, String::len)),
+                OperationExpr::Sum { field, .. } => {
+                    32usize.saturating_add(field.as_ref().map_or(0, String::len))
+                }
+                OperationExpr::CountWhere { field, .. } | OperationExpr::SortBy { field, .. } => {
+                    40usize.saturating_add(field.len())
+                }
+                OperationExpr::Project { fields, .. } | OperationExpr::Object(fields) => {
+                    let mut sum = 24usize;
+                    for (k, _) in self.checker.meter.each(fields) {
+                        sum = sum.saturating_add(k.len().saturating_add(4));
+                    }
+                    sum
+                }
+                _ => 24,
+            };
+            bytes = bytes.saturating_add(node_bytes);
+            if nodes > MAX_OPERATION_INSTRUCTIONS
+                || depth > MAX_OPERATION_DEPTH
+                || bytes > MAX_OPERATION_IR_BYTES
+            {
+                return Some((nodes, depth, bytes));
             }
             let next = depth.saturating_add(1);
             match node {
@@ -234,10 +279,12 @@ impl<'c, 'a> LowerState<'c, 'a> {
                 }
             }
         }
-        Some((nodes, max_depth))
+        Some((nodes, max_depth, bytes))
     }
 
-    fn op_expr_contains_item(&self, expr: &OperationExpr) -> bool {
+    /// Returns `true` if `expr` contains a **free** `OperationExpr::Item`
+    /// reference (i.e. not bound by an inner `Filter` or `Project` operator).
+    fn op_expr_has_free_item(&self, expr: &OperationExpr) -> bool {
         let mut stack: Vec<&OperationExpr> = vec![expr];
         while let Some(node) = stack.pop() {
             if !self.checker.meter.charge(1) {
@@ -277,18 +324,17 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     stack.push(else_expr);
                 }
                 OperationExpr::CountWhere { items, equals, .. } => {
+                    // Both `items` and `equals` evaluate in the enclosing item scope.
                     stack.push(items);
                     stack.push(equals);
                 }
-                OperationExpr::Filter { items, where_expr } => {
+                OperationExpr::Filter { items, where_expr: _ } => {
+                    // `where_expr` binds its own inner item; only `items` is free.
                     stack.push(items);
-                    stack.push(where_expr);
                 }
-                OperationExpr::Project { items, fields } => {
+                OperationExpr::Project { items, fields: _ } => {
+                    // `fields` bind their own inner item; only `items` is free.
                     stack.push(items);
-                    for (_, val) in self.checker.meter.each(fields) {
-                        stack.push(val);
-                    }
                 }
                 OperationExpr::Object(fields) => {
                     for (_, val) in self.checker.meter.each(fields) {
@@ -307,14 +353,14 @@ impl<'c, 'a> LowerState<'c, 'a> {
         origin_collection_depth: usize,
         ctx: &LowerCtx<'_>,
     ) -> Option<OperationExpr> {
-        if ctx.collection_depth > origin_collection_depth && self.op_expr_contains_item(expr) {
+        if ctx.collection_depth > origin_collection_depth && self.op_expr_has_free_item(expr) {
             self.fail(
                 span,
                 "cannot capture an outer collection item inside a nested collection operation; bind the outer value with `let` or restructure the expression".to_owned(),
             );
             return None;
         }
-        let (nodes, sub_depth) = self.measure_op_expr(expr)?;
+        let (nodes, sub_depth, bytes) = self.measure_op_expr(expr)?;
         if ctx.depth.saturating_add(sub_depth) > MAX_OPERATION_DEPTH {
             self.fail(
                 span,
@@ -322,11 +368,101 @@ impl<'c, 'a> LowerState<'c, 'a> {
             );
             return None;
         }
-        // One node was already charged by `lower_expr`; charge any extra nodes from duplication.
-        if nodes > 1 && !self.charge_expr_nodes(span, nodes.saturating_sub(1)) {
+        // One node was already charged by `lower_expr`; charge any extra nodes & full cloned bytes.
+        if !self.charge_expr_budget(span, nodes.saturating_sub(1), bytes) {
             return None;
         }
         Some(expr.clone())
+    }
+
+    /// Post-lowering pass verifying the final lowered `OperationStep` tree against
+    /// the exact step, host-call, frame-depth (root = 1, max = `MAX_OPERATION_DEPTH`),
+    /// expression-node, IR-byte, and array-literal ceilings enforced by
+    /// `nux-bundle-verify` and `nux-machine`.
+    fn validate_program_bounds(&mut self, span: Span, steps: &[OperationStep]) {
+        let mut step_count = 0usize;
+        let mut host_calls = 0usize;
+        let mut expr_nodes = 0usize;
+        let mut expr_bytes = 0usize;
+        let mut stack: Vec<(&[OperationStep], usize)> = vec![(steps, 1)];
+        let mut err_msg: Option<String> = None;
+        'outer: while let Some((slice, depth)) = stack.pop() {
+            if !self.checker.meter.charge(1) {
+                self.failed = true;
+                return;
+            }
+            if depth > MAX_OPERATION_DEPTH {
+                err_msg = Some(format!(
+                    "operation control-flow exceeds maximum nesting depth of {MAX_OPERATION_DEPTH}"
+                ));
+                break;
+            }
+            for step in self.checker.meter.each(slice) {
+                step_count = step_count.saturating_add(1);
+                if step_count > MAX_OPERATION_STEPS {
+                    err_msg = Some(format!(
+                        "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
+                    ));
+                    break 'outer;
+                }
+                let exprs: Vec<&OperationExpr> = match step {
+                    OperationStep::Call { args, .. } => {
+                        host_calls = host_calls.saturating_add(1);
+                        if host_calls > MAX_OPERATION_HOST_CALLS {
+                            err_msg = Some(format!(
+                                "operation exceeds maximum of {MAX_OPERATION_HOST_CALLS} host calls"
+                            ));
+                            break 'outer;
+                        }
+                        self.checker.meter.each(args).collect()
+                    }
+                    OperationStep::Let { value, .. } | OperationStep::Return { value } => {
+                        vec![value]
+                    }
+                    OperationStep::If {
+                        cond,
+                        then_steps,
+                        else_steps,
+                    } => {
+                        let next_depth = depth.saturating_add(1);
+                        if let Some(else_slice) = else_steps {
+                            stack.push((else_slice, next_depth));
+                        }
+                        stack.push((then_steps, next_depth));
+                        vec![cond]
+                    }
+                };
+                for expr in self.checker.meter.each(exprs) {
+                    let Some((n, d, b)) = self.measure_op_expr(expr) else {
+                        self.failed = true;
+                        return;
+                    };
+                    if d > MAX_OPERATION_DEPTH {
+                        err_msg = Some(format!(
+                            "operation expression exceeds maximum nesting depth of {MAX_OPERATION_DEPTH}"
+                        ));
+                        break 'outer;
+                    }
+                    expr_nodes = expr_nodes.saturating_add(n);
+                    if expr_nodes > MAX_OPERATION_INSTRUCTIONS {
+                        err_msg = Some(format!(
+                            "operation exceeds maximum of {MAX_OPERATION_INSTRUCTIONS} IR expression nodes"
+                        ));
+                        break 'outer;
+                    }
+                    expr_bytes = expr_bytes.saturating_add(b);
+                    if expr_bytes > MAX_OPERATION_IR_BYTES {
+                        err_msg = Some(format!(
+                            "operation exceeds maximum of {MAX_OPERATION_IR_BYTES} IR bytes"
+                        ));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if let Some(message) = err_msg {
+            self.fail(span, message);
+        }
     }
 
     fn lower_steps(&mut self, steps: &[CheckedOpStep], out_steps: &mut Vec<OperationStep>) {
@@ -563,43 +699,90 @@ impl<'c, 'a> LowerState<'c, 'a> {
                         self.lower_steps(branch_steps, &mut lowered_branch);
                         lowered_cases.push((variant.clone(), lowered_branch));
                     }
-                    let mut built_else: Option<Vec<OperationStep>> = None;
-                    for (variant, branch) in self.checker.meter.each(lowered_cases.into_iter().rev()) {
-                        match variant {
-                            None => {
-                                built_else = Some(branch);
+                    // When every non-final case unconditionally returns, emit a flat
+                    // sequence of guarded `if` steps (depth 1) instead of right-nested
+                    // `else` chains, so exhaustive matches over >16 enum members stay
+                    // within MAX_OPERATION_DEPTH across compiler, verifier, and machine.
+                    let all_non_final_return = lowered_cases.len() > 1
+                        && self
+                            .checker
+                            .meter
+                            .each(&lowered_cases[..lowered_cases.len().saturating_sub(1)])
+                            .all(|(variant, branch)| {
+                                variant.is_some() && steps_always_return(branch)
+                            });
+                    if all_non_final_return {
+                        let last_idx = lowered_cases.len().saturating_sub(1);
+                        for (idx, (variant, branch)) in
+                            self.checker.meter.each(lowered_cases.into_iter().enumerate())
+                        {
+                            if idx == last_idx {
+                                for step in self.checker.meter.each(branch) {
+                                    out_steps.push(step);
+                                }
+                            } else if let Some(val) = variant {
+                                self.steps_emitted = self.steps_emitted.saturating_add(1);
+                                if self.steps_emitted > MAX_OPERATION_STEPS {
+                                    self.fail(
+                                        subject.span,
+                                        format!(
+                                            "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
+                                        ),
+                                    );
+                                    return;
+                                }
+                                out_steps.push(OperationStep::If {
+                                    cond: OperationExpr::Binary {
+                                        op: OperationBinOp::Eq,
+                                        left: Box::new(subj_ref.clone()),
+                                        right: Box::new(OperationExpr::String(val)),
+                                    },
+                                    then_steps: branch,
+                                    else_steps: None,
+                                });
                             }
-                            Some(val) => {
-                                if built_else.is_none() {
-                                    // Last exhaustive enum branch becomes the `else` block.
+                        }
+                    } else {
+                        let mut built_else: Option<Vec<OperationStep>> = None;
+                        for (variant, branch) in
+                            self.checker.meter.each(lowered_cases.into_iter().rev())
+                        {
+                            match variant {
+                                None => {
                                     built_else = Some(branch);
-                                } else {
-                                    self.steps_emitted = self.steps_emitted.saturating_add(1);
-                                    if self.steps_emitted > MAX_OPERATION_STEPS {
-                                        self.fail(
-                                            subject.span,
-                                            format!(
-                                                "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
-                                            ),
-                                        );
-                                        return;
+                                }
+                                Some(val) => {
+                                    if built_else.is_none() {
+                                        // Last exhaustive enum branch becomes the `else` block.
+                                        built_else = Some(branch);
+                                    } else {
+                                        self.steps_emitted = self.steps_emitted.saturating_add(1);
+                                        if self.steps_emitted > MAX_OPERATION_STEPS {
+                                            self.fail(
+                                                subject.span,
+                                                format!(
+                                                    "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
+                                                ),
+                                            );
+                                            return;
+                                        }
+                                        built_else = Some(vec![OperationStep::If {
+                                            cond: OperationExpr::Binary {
+                                                op: OperationBinOp::Eq,
+                                                left: Box::new(subj_ref.clone()),
+                                                right: Box::new(OperationExpr::String(val)),
+                                            },
+                                            then_steps: branch,
+                                            else_steps: built_else,
+                                        }]);
                                     }
-                                    built_else = Some(vec![OperationStep::If {
-                                        cond: OperationExpr::Binary {
-                                            op: OperationBinOp::Eq,
-                                            left: Box::new(subj_ref.clone()),
-                                            right: Box::new(OperationExpr::String(val)),
-                                        },
-                                        then_steps: branch,
-                                        else_steps: built_else,
-                                    }]);
                                 }
                             }
                         }
-                    }
-                    if let Some(top) = built_else {
-                        for step in self.checker.meter.each(top) {
-                            out_steps.push(step);
+                        if let Some(top) = built_else {
+                            for step in self.checker.meter.each(top) {
+                                out_steps.push(step);
+                            }
                         }
                     }
                 }
@@ -622,7 +805,7 @@ impl<'c, 'a> LowerState<'c, 'a> {
     }
 
     fn lower_expr(&mut self, expr: &Expr, ctx: &LowerCtx<'_>) -> Option<OperationExpr> {
-        if self.failed || !self.charge_expr_nodes(expr.span, 1) {
+        if self.failed || !self.charge_expr_budget(expr.span, 1, 24) {
             return None;
         }
         if ctx.depth > MAX_OPERATION_DEPTH {
@@ -636,9 +819,23 @@ impl<'c, 'a> LowerState<'c, 'a> {
         match &expr.kind {
             ExprKind::Number(n) => Some(OperationExpr::Number(*n)),
             ExprKind::Boolean(b) => Some(OperationExpr::Bool(*b)),
-            ExprKind::Text(s) => Some(OperationExpr::String(s.clone())),
+            ExprKind::Text(s) => {
+                if !self.charge_expr_budget(expr.span, 0, s.len()) {
+                    return None;
+                }
+                Some(OperationExpr::String(s.clone()))
+            }
             ExprKind::None => Some(OperationExpr::Null),
             ExprKind::List(items) => {
+                if items.len() > MAX_OPERATION_ARRAY_LITERAL_ITEMS {
+                    self.fail(
+                        expr.span,
+                        format!(
+                            "list literal in an `export operation` exceeds maximum of {MAX_OPERATION_ARRAY_LITERAL_ITEMS} items"
+                        ),
+                    );
+                    return None;
+                }
                 let mut lowered = Vec::new();
                 for item in self.checker.meter.each(items) {
                     lowered.push(self.lower_expr(item, &next_ctx)?);
@@ -769,6 +966,9 @@ impl<'c, 'a> LowerState<'c, 'a> {
             }
             ExprKind::Negative(inner) => {
                 let right = self.lower_expr(inner, &next_ctx)?;
+                if !self.charge_expr_budget(expr.span, 1, 16) {
+                    return None;
+                }
                 Some(OperationExpr::Binary {
                     op: OperationBinOp::Sub,
                     left: Box::new(OperationExpr::Number(0.0)),
@@ -777,6 +977,9 @@ impl<'c, 'a> LowerState<'c, 'a> {
             }
             ExprKind::Given { value, equal } => {
                 let left = self.lower_expr(value, &next_ctx)?;
+                if !self.charge_expr_budget(expr.span, 1, 8) {
+                    return None;
+                }
                 Some(OperationExpr::Binary {
                     op: if *equal {
                         OperationBinOp::Eq
@@ -906,7 +1109,7 @@ impl<'c, 'a> LowerState<'c, 'a> {
                                 ctx.collection_depth,
                                 &next_ctx,
                             )?;
-                            if !self.charge_expr_nodes(case.span, 3) {
+                            if !self.charge_expr_budget(case.span, 3, 48) {
                                 return None;
                             }
                             Some(OperationExpr::If {
@@ -1015,7 +1218,7 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     if let OperationExpr::Number(n) = arg {
                         return Some(OperationExpr::Number(if n == 0.0 { 0.0 } else { n.abs() }));
                     }
-                    let (arg_nodes, arg_depth) = self.measure_op_expr(&arg)?;
+                    let (arg_nodes, arg_depth, arg_bytes) = self.measure_op_expr(&arg)?;
                     if ctx.depth.saturating_add(arg_depth).saturating_add(2) > MAX_OPERATION_DEPTH {
                         self.fail(
                             expr.span,
@@ -1024,9 +1227,10 @@ impl<'c, 'a> LowerState<'c, 'a> {
                         return None;
                     }
                     // Lowering `abs(arg)` into `if arg < 0 then 0 - arg else arg` duplicates `arg` twice
-                    // and adds 5 wrapper nodes (`if`, `<`, `0`, `-`, `0`). Charge before cloning.
+                    // and adds 5 wrapper nodes (`if`, `<`, `0`, `-`, `0`). Charge nodes & bytes before cloning.
                     let added_nodes = arg_nodes.saturating_mul(2).saturating_add(5);
-                    if !self.charge_expr_nodes(expr.span, added_nodes) {
+                    let added_bytes = arg_bytes.saturating_mul(2).saturating_add(80);
+                    if !self.charge_expr_budget(expr.span, added_nodes, added_bytes) {
                         return None;
                     }
                     Some(OperationExpr::If {
@@ -1404,6 +1608,19 @@ impl<'a> Checker<'a> {
 
             // Validate parameter names and JSON-serializable types.
             for param in self.meter.each(&params) {
+                if param.name.text.len() > MAX_OPERATION_NAME_BYTES {
+                    let message = format!(
+                        "operation `{name}` parameter `{}` exceeds maximum identifier length of {MAX_OPERATION_NAME_BYTES} bytes",
+                        param.name.text
+                    );
+                    self.refuse(
+                        file,
+                        param.name.span,
+                        ids::OPERATION_DECLARATION,
+                        message,
+                        ids::OPERATION_DECLARATION.remedy(),
+                    );
+                }
                 if is_forbidden_operation_key(&param.name.text) {
                     let message = format!(
                         "operation `{name}` parameter `{}` uses a forbidden property name",
@@ -1521,30 +1738,32 @@ impl<'a> Checker<'a> {
                 continue;
             }
 
-            // Build input and output JSON Schemas (enforcing MAX_OPERATION_SCHEMA_BYTES).
-            let Some(input_schema_json) = self.params_to_json_schema(&params) else {
-                self.refuse(
-                    file,
-                    syntax.name.span,
-                    ids::OPERATION_DECLARATION,
-                    format!(
-                        "operation `{name}` input schema exceeds maximum size of {MAX_OPERATION_SCHEMA_BYTES} bytes"
-                    ),
-                    ids::OPERATION_DECLARATION.remedy(),
-                );
-                continue;
+            // Build input and output JSON Schemas (enforcing byte, depth, node, and enum bounds).
+            let input_schema_json = match self.params_to_json_schema(&params) {
+                Ok(schema) => schema,
+                Err(reason) => {
+                    self.refuse(
+                        file,
+                        syntax.name.span,
+                        ids::OPERATION_DECLARATION,
+                        format!("operation `{name}` input schema {reason}"),
+                        ids::OPERATION_DECLARATION.remedy(),
+                    );
+                    continue;
+                }
             };
-            let Some(output_schema_json) = self.ty_to_json_schema(&returns) else {
-                self.refuse(
-                    file,
-                    syntax.returns.span,
-                    ids::OPERATION_DECLARATION,
-                    format!(
-                        "operation `{name}` output schema exceeds maximum size of {MAX_OPERATION_SCHEMA_BYTES} bytes"
-                    ),
-                    ids::OPERATION_DECLARATION.remedy(),
-                );
-                continue;
+            let output_schema_json = match self.ty_to_json_schema(&returns) {
+                Ok(schema) => schema,
+                Err(reason) => {
+                    self.refuse(
+                        file,
+                        syntax.returns.span,
+                        ids::OPERATION_DECLARATION,
+                        format!("operation `{name}` output schema {reason}"),
+                        ids::OPERATION_DECLARATION.remedy(),
+                    );
+                    continue;
+                }
             };
 
             // Lower checked steps into bounded `OperationProgram`.
@@ -1567,6 +1786,7 @@ impl<'a> Checker<'a> {
                 steps_emitted: 0,
                 host_calls_emitted: 0,
                 expr_nodes_emitted: 0,
+                expr_bytes_emitted: 0,
                 failed: false,
             };
             let mut local_vars = Vec::new();
@@ -1576,6 +1796,9 @@ impl<'a> Checker<'a> {
             lower.local_vars = local_vars;
             let mut lowered_steps = Vec::new();
             lower.lower_steps(&checked_steps, &mut lowered_steps);
+            if !lower.failed {
+                lower.validate_program_bounds(syntax.name.span, &lowered_steps);
+            }
             let failed = lower.failed;
             if failed {
                 continue;
@@ -2555,6 +2778,12 @@ impl<'a> Checker<'a> {
                     return None;
                 };
                 for field in self.meter.each(&shape.fields) {
+                    if field.name.text.len() > MAX_OPERATION_NAME_BYTES {
+                        return Some(format!(
+                            "field `{}` exceeds maximum identifier length of {MAX_OPERATION_NAME_BYTES} bytes",
+                            field.name.text
+                        ));
+                    }
                     if is_forbidden_operation_key(&field.name.text) {
                         return Some(format!(
                             "field `{}` uses a forbidden property name",
@@ -2573,19 +2802,27 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn params_to_json_schema(&self, params: &[FieldDecl]) -> Option<String> {
+    fn params_to_json_schema(&self, params: &[FieldDecl]) -> Result<String, String> {
         let mut out = String::new();
-        self.write_params_json_schema(&mut out, params)?;
-        Some(out)
+        let mut nodes = 0usize;
+        self.write_params_json_schema(&mut out, params, &mut nodes)?;
+        Ok(out)
     }
 
-    fn ty_to_json_schema(&self, ty: &Ty) -> Option<String> {
+    fn ty_to_json_schema(&self, ty: &Ty) -> Result<String, String> {
         let mut out = String::new();
-        self.write_ty_json_schema(&mut out, ty, 0)?;
-        Some(out)
+        let mut nodes = 0usize;
+        self.write_ty_json_schema(&mut out, ty, 0, &mut nodes)?;
+        Ok(out)
     }
 
-    fn write_params_json_schema(&self, out: &mut String, params: &[FieldDecl]) -> Option<()> {
+    fn write_params_json_schema(
+        &self,
+        out: &mut String,
+        params: &[FieldDecl],
+        nodes: &mut usize,
+    ) -> Result<(), String> {
+        charge_schema_node(nodes)?;
         let mut props: BTreeMap<&str, &Ty> = BTreeMap::new();
         let mut required: BTreeSet<&str> = BTreeSet::new();
         for param in self.meter.each(params) {
@@ -2601,7 +2838,7 @@ impl<'a> Checker<'a> {
             }
             schema_push_json_string(out, name)?;
             schema_push_str(out, ":")?;
-            self.write_ty_json_schema(out, ty, 1)?;
+            self.write_ty_json_schema(out, ty, 1, nodes)?;
         }
         schema_push_str(out, "},\"required\":[")?;
         for (idx, name) in self.meter.each(required.into_iter().enumerate()) {
@@ -2610,21 +2847,48 @@ impl<'a> Checker<'a> {
             }
             schema_push_json_string(out, name)?;
         }
-        schema_push_str(out, "],\"type\":\"object\"}")?;
-        Some(())
+        schema_push_str(out, "],\"type\":\"object\"}")
     }
 
-    fn write_ty_json_schema(&self, out: &mut String, ty: &Ty, depth: usize) -> Option<()> {
-        if !self.meter.charge(1) || depth > MAX_OPERATION_DEPTH {
-            return None;
+    fn write_ty_json_schema(
+        &self,
+        out: &mut String,
+        ty: &Ty,
+        depth: usize,
+        nodes: &mut usize,
+    ) -> Result<(), String> {
+        if !self.meter.charge(1) {
+            return Err("exceeded compiler work budget".to_owned());
+        }
+        if depth > MAX_OPERATION_DEPTH {
+            return Err(format!(
+                "exceeds maximum nesting depth of {MAX_OPERATION_DEPTH}"
+            ));
         }
         match ty {
-            Ty::Text => schema_push_str(out, "{\"type\":\"string\"}"),
-            Ty::Number => schema_push_str(out, "{\"type\":\"number\"}"),
-            Ty::Boolean => schema_push_str(out, "{\"type\":\"boolean\"}"),
+            Ty::Text => {
+                charge_schema_node(nodes)?;
+                schema_push_str(out, "{\"type\":\"string\"}")
+            }
+            Ty::Number => {
+                charge_schema_node(nodes)?;
+                schema_push_str(out, "{\"type\":\"number\"}")
+            }
+            Ty::Boolean => {
+                charge_schema_node(nodes)?;
+                schema_push_str(out, "{\"type\":\"boolean\"}")
+            }
             Ty::Enum(enum_id) => {
+                charge_schema_node(nodes)?;
                 schema_push_str(out, "{\"enum\":[")?;
                 if let Some(set) = self.sets.get(enum_id.set) {
+                    if set.members.is_empty() || set.members.len() > MAX_OPERATION_SCHEMA_ENUM_VALUES
+                    {
+                        return Err(format!(
+                            "enum has {} values, exceeding maximum of {MAX_OPERATION_SCHEMA_ENUM_VALUES}",
+                            set.members.len()
+                        ));
+                    }
                     for (idx, val) in self.meter.each(set.members.iter().enumerate()) {
                         if idx > 0 {
                             schema_push_str(out, ",")?;
@@ -2635,19 +2899,36 @@ impl<'a> Checker<'a> {
                 schema_push_str(out, "],\"type\":\"string\"}")
             }
             Ty::List(inner) => {
+                charge_schema_node(nodes)?;
                 schema_push_str(out, "{\"items\":")?;
-                self.write_ty_json_schema(out, inner, depth.saturating_add(1))?;
+                self.write_ty_json_schema(out, inner, depth.saturating_add(1), nodes)?;
                 schema_push_str(out, ",\"type\":\"array\"}")
             }
-            Ty::Shape(shape_id) => self.write_shape_json_schema(out, *shape_id, false, depth),
+            Ty::Shape(shape_id) => self.write_shape_json_schema(out, *shape_id, false, depth, nodes),
             Ty::Optional(inner) => match inner.as_ref() {
-                Ty::Text => schema_push_str(out, "{\"nullable\":true,\"type\":[\"string\",\"null\"]}"),
-                Ty::Number => schema_push_str(out, "{\"nullable\":true,\"type\":[\"number\",\"null\"]}"),
-                Ty::Boolean => schema_push_str(out, "{\"nullable\":true,\"type\":[\"boolean\",\"null\"]}"),
+                Ty::Text => {
+                    charge_schema_node(nodes)?;
+                    schema_push_str(out, "{\"nullable\":true,\"type\":[\"string\",\"null\"]}")
+                }
+                Ty::Number => {
+                    charge_schema_node(nodes)?;
+                    schema_push_str(out, "{\"nullable\":true,\"type\":[\"number\",\"null\"]}")
+                }
+                Ty::Boolean => {
+                    charge_schema_node(nodes)?;
+                    schema_push_str(out, "{\"nullable\":true,\"type\":[\"boolean\",\"null\"]}")
+                }
                 Ty::Enum(enum_id) => {
+                    charge_schema_node(nodes)?;
                     schema_push_str(out, "{\"enum\":[")?;
                     let mut wrote = false;
                     if let Some(set) = self.sets.get(enum_id.set) {
+                        let total_values = set.members.len().saturating_add(1);
+                        if total_values > MAX_OPERATION_SCHEMA_ENUM_VALUES {
+                            return Err(format!(
+                                "optional enum has {total_values} values (including null), exceeding maximum of {MAX_OPERATION_SCHEMA_ENUM_VALUES}"
+                            ));
+                        }
                         for val in self.meter.each(set.members.iter()) {
                             if wrote {
                                 schema_push_str(out, ",")?;
@@ -2662,14 +2943,25 @@ impl<'a> Checker<'a> {
                     schema_push_str(out, "null],\"nullable\":true,\"type\":[\"string\",\"null\"]}")
                 }
                 Ty::List(elem) => {
+                    charge_schema_node(nodes)?;
                     schema_push_str(out, "{\"items\":")?;
-                    self.write_ty_json_schema(out, elem, depth.saturating_add(1))?;
+                    self.write_ty_json_schema(out, elem, depth.saturating_add(1), nodes)?;
                     schema_push_str(out, ",\"nullable\":true,\"type\":[\"array\",\"null\"]}")
                 }
-                Ty::Shape(shape_id) => self.write_shape_json_schema(out, *shape_id, true, depth),
-                other => self.write_ty_json_schema(out, &optional(other.clone()), depth.saturating_add(1)),
+                Ty::Shape(shape_id) => {
+                    self.write_shape_json_schema(out, *shape_id, true, depth, nodes)
+                }
+                other => self.write_ty_json_schema(
+                    out,
+                    &optional(other.clone()),
+                    depth.saturating_add(1),
+                    nodes,
+                ),
             },
-            _ => schema_push_str(out, "{}"),
+            _ => {
+                charge_schema_node(nodes)?;
+                schema_push_str(out, "{}")
+            }
         }
     }
 
@@ -2679,10 +2971,14 @@ impl<'a> Checker<'a> {
         shape_id: ShapeId,
         nullable: bool,
         depth: usize,
-    ) -> Option<()> {
+        nodes: &mut usize,
+    ) -> Result<(), String> {
         if depth > MAX_OPERATION_DEPTH {
-            return None;
+            return Err(format!(
+                "exceeds maximum nesting depth of {MAX_OPERATION_DEPTH}"
+            ));
         }
+        charge_schema_node(nodes)?;
         let Some(shape) = self.shapes.get(shape_id.0) else {
             return schema_push_str(
                 out,
@@ -2708,7 +3004,7 @@ impl<'a> Checker<'a> {
             }
             schema_push_json_string(out, name)?;
             schema_push_str(out, ":")?;
-            self.write_ty_json_schema(out, ty, depth.saturating_add(1))?;
+            self.write_ty_json_schema(out, ty, depth.saturating_add(1), nodes)?;
         }
         schema_push_str(out, "},\"required\":[")?;
         for (idx, name) in self.meter.each(required.into_iter().enumerate()) {
@@ -2756,15 +3052,39 @@ impl<'a> Checker<'a> {
     }
 }
 
-fn schema_push_str(out: &mut String, s: &str) -> Option<()> {
-    if out.len().saturating_add(s.len()) > MAX_OPERATION_SCHEMA_BYTES {
-        return None;
+fn steps_always_return(steps: &[OperationStep]) -> bool {
+    match steps.last() {
+        Some(OperationStep::Return { .. }) => true,
+        Some(OperationStep::If {
+            then_steps,
+            else_steps: Some(else_steps),
+            ..
+        }) => steps_always_return(then_steps) && steps_always_return(else_steps),
+        _ => false,
     }
-    out.push_str(s);
-    Some(())
 }
 
-fn schema_push_json_string(out: &mut String, s: &str) -> Option<()> {
+fn charge_schema_node(nodes: &mut usize) -> Result<(), String> {
+    *nodes = nodes.saturating_add(1);
+    if *nodes > MAX_OPERATION_SCHEMA_NODES {
+        return Err(format!(
+            "exceeds maximum of {MAX_OPERATION_SCHEMA_NODES} schema nodes"
+        ));
+    }
+    Ok(())
+}
+
+fn schema_push_str(out: &mut String, s: &str) -> Result<(), String> {
+    if out.len().saturating_add(s.len()) > MAX_OPERATION_SCHEMA_BYTES {
+        return Err(format!(
+            "exceeds maximum size of {MAX_OPERATION_SCHEMA_BYTES} bytes"
+        ));
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+fn schema_push_json_string(out: &mut String, s: &str) -> Result<(), String> {
     let mut encoded = String::new();
     write_json_string(&mut encoded, s);
     schema_push_str(out, &encoded)
