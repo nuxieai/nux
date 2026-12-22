@@ -3486,3 +3486,182 @@ component Home
         "expected WebDomError::Unsupported for conditional canvas-island descendant presentation haptics, got {arm_pres_err:?}"
     );
 }
+
+#[test]
+fn external_library_host_widgets_emit_typed_props_and_events_without_enabling_raw_host_features() {
+    use primer_compile::{CatalogSpec, CheckOptions, ExternalPackages, Header, HostFeatures, check_with_options, emit_for_host};
+
+    let ui_lib = "\
+export shape GridRow
+  id: string
+  cells: string[]
+
+export tag acme-grid host=\"acme-ui\"
+  rows: GridRow[]
+  selected_id: option<string>
+  sort_dir: enum<\"asc\", \"desc\">
+  loading: boolean
+  event on_select(id: string)
+  event on_sort(key: string, dir: string)
+  event on_load_more()
+";
+
+    let app_pr = "\
+use GridRow, acme-grid from \"acme/ui\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  state selected: option<string> = none
+  state sort_key = \"name\"
+  state page = 1
+
+  derive rows = [
+    GridRow(id=\"r1\", cells=[\"Alpha\", \"Running\"])
+  ]
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path(\"home\"))
+
+  action pick(id: string)
+    selected = some(id)
+
+  action load_more
+    page = page + 1
+
+  view
+    for e in stack(nav) key=e.id
+      Home(rows=rows, selected=selected, pick=pick, load_more=load_more)
+
+component Home
+  props
+    rows: GridRow[]
+    selected: option<string>
+    pick: action(string)
+    load_more: action
+  state sort_key = \"name\"
+  action sort_by(key: string, dir: string)
+    sort_key = key
+  view
+    column
+      acme-grid rows=rows selected_id=selected sort_dir=\"asc\" loading=false on_select=pick on_sort=sort_by on_load_more=load_more
+";
+
+    let files = [("main.pr", app_pr)];
+    let checked = check_with_options(
+        &files,
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["acme"],
+                modules: &[("acme/ui", ui_lib)],
+                ..Default::default()
+            },
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("widget app should check:\n{}", r.text(&files)));
+    let header = Header {
+        app: "widget-test",
+        experience: "widget-test",
+        version: 1,
+    };
+    let host = emit_for_host(&checked, &files, &header).expect("emit_for_host");
+
+    // 1. Default CompileOptions (`allow_library_widgets: false`) must fail closed.
+    let err = compile_plan_with_options(&host.plan, &CompileOptions::default())
+        .expect_err("library widgets require CompileOptions::allow_library_widgets");
+    assert!(
+        matches!(err, primer_web_dom::WebDomError::Unsupported(_)),
+        "expected WebDomError::Unsupported, got {err:?}"
+    );
+
+    // 2. Enabling `allow_library_widgets: true` with `allow_host_features: false` succeeds
+    //    and emits typed props + custom event handlers for `acme-grid`.
+    let bundle = compile_plan_with_options(
+        &host.plan,
+        &CompileOptions {
+            allow_host_features: false,
+            allow_library_widgets: true,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("compile_plan_with_options with allow_library_widgets=true");
+
+    assert!(
+        bundle.module_js.contains("hostModule(\"acme-grid\",")
+            && bundle.module_js.contains("props: {")
+            && bundle.module_js.contains("handlers: {"),
+        "expected hostModule for acme-grid:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("\"rows\"")
+            && bundle.module_js.contains("\"selected_id\"")
+            && bundle.module_js.contains("\"sort_dir\"")
+            && bundle.module_js.contains("\"loading\""),
+        "expected declared widget props in emitted module_js:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("\"on_select\"")
+            && bundle.module_js.contains("\"on_sort\"")
+            && bundle.module_js.contains("\"on_load_more\""),
+        "expected declared widget events in emitted module_js:\n{}",
+        bundle.module_js
+    );
+
+    // 3. `allow_library_widgets: true` with `allow_host_features: false` MUST STILL refuse
+    //    arbitrary `[modules]` custom host tags and `hatch=`.
+    let raw_host_pr = "\
+routes nav
+  home \"/\"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      RawHome()
+
+component RawHome
+  view
+    column hatch=\"escape\"
+      custom-host title=\"nope\"
+";
+    let raw_files = [("main.pr", raw_host_pr)];
+    let raw_checked = check_with_options(
+        &raw_files,
+        CheckOptions {
+            catalog: CatalogSpec::STANDALONE,
+            host_features: HostFeatures {
+                allow_hatches: true,
+                allow_host_modules: true,
+                host_modules: &["custom-host"],
+            },
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("raw host app should check under STANDALONE:\n{}", r.text(&raw_files)));
+    let raw_host = emit_for_host(&raw_checked, &raw_files, &header).expect("emit raw host");
+    let raw_err = compile_plan_with_options(
+        &raw_host.plan,
+        &CompileOptions {
+            allow_host_features: false,
+            allow_library_widgets: true,
+            ..CompileOptions::default()
+        },
+    )
+    .expect_err("allow_library_widgets must NOT admit raw hatches or custom [modules] tags");
+    assert!(
+        matches!(raw_err, primer_web_dom::WebDomError::Unsupported(_)),
+        "expected WebDomError::Unsupported, got {raw_err:?}"
+    );
+}

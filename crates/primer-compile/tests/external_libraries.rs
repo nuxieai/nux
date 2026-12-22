@@ -752,6 +752,7 @@ component Home
         name: "acme/workspace@1",
         standalone: true,
         allow_host_features: false,
+        allow_library_widgets: true,
         require_declared_capabilities: true,
         shipped: ShippedAdmission::Allowlist {
             libraries: &[],
@@ -1836,5 +1837,226 @@ component Home
     assert!(
         lowering.with_look(col_key, "color", "\"secret_ink\"").is_err(),
         "with_look must refuse unexported private theme token from package"
+    );
+}
+
+#[test]
+fn external_library_host_widgets_check_compound_props_events_aliases_and_catalog_gates() {
+    let ui_lib = "\
+export shape GridRow
+  id: string
+  cells: string[]
+
+// @capability ui.grid effect=read draft_required=false
+export tag acme-grid host=\"acme-ui\"
+  rows: GridRow[]
+  selected_id: option<string>
+  sort_dir: enum<\"asc\", \"desc\">
+  loading: boolean
+  event on_select(id: string)
+  event on_sort(key: string, dir: string)
+  event on_load_more()
+
+export tag acme-dead host=\"acme-ui\"
+  label: string
+";
+
+    let valid_main = "\
+use GridRow, acme-grid as data-grid, acme-dead from \"acme/ui\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  state selected: option<string> = none
+  state sort_key = \"name\"
+  state sort_dir: enum<\"asc\", \"desc\"> = \"asc\"
+  state page_count = 1
+
+  derive rows = [
+    GridRow(id=\"r1\", cells=[\"Alpha\", \"Running\"]),
+    GridRow(id=\"r2\", cells=[\"Beta\", \"Paused\"])
+  ]
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path(\"home\"))
+
+  action pick(id: string)
+    selected = some(id)
+
+  action load_more
+    page_count = page_count + 1
+
+  view
+    for e in stack(nav) key=e.id
+      Home(rows=rows, selected=selected, sort_dir=sort_dir, pick=pick, load_more=load_more)
+
+component Home
+  props
+    rows: GridRow[]
+    selected: option<string>
+    sort_dir: enum<\"asc\", \"desc\">
+    pick: action(string)
+    load_more: action
+  state sort_key = \"name\"
+  action sort_by(key: string, dir: string)
+    sort_key = key
+  view
+    column
+      data-grid rows=rows selected_id=selected sort_dir=sort_dir loading=false on_select=pick on_sort=sort_by on_load_more=load_more
+
+component Unreachable
+  view
+    column
+      acme-dead label=\"never mounted\"
+";
+
+    let external = ExternalPackages {
+        prefixes: &["acme"],
+        modules: &[("acme/ui", ui_lib)],
+        ..Default::default()
+    };
+
+    // 1. Allowed under closed sandboxed catalog with `allow_host_features: false`,
+    //    `allow_library_widgets: true`, and declared capability `ui.grid`.
+    let checked = check_with_options(
+        &[("main.pr", valid_main)],
+        CheckOptions {
+            external,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["ui.grid"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("library widget must compile under SANDBOXED:\n{}", r.text(&[("main.pr", valid_main)])));
+
+    assert_eq!(
+        checked.used_library_widgets,
+        vec!["acme-grid".to_owned()],
+        "aliased widget must record canonical tag name and ignore unreachable components"
+    );
+    assert_eq!(checked.required_capabilities, vec!["ui.grid".to_owned()]);
+
+    // 2. Missing declared capability on library widget is refused.
+    let missing_cap = check_with_options(
+        &[("main.pr", valid_main)],
+        CheckOptions {
+            external,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("undeclared widget capability must be refused");
+    assert!(
+        missing_cap.refusals.iter().any(|r| r.id == "capability.undeclared"),
+        "expected capability.undeclared, got: {missing_cap:#?}"
+    );
+
+    // 3. HOSTED catalog (`allow_library_widgets: false`) refuses library host widgets.
+    let hosted_catalog = CatalogSpec {
+        name: "acme/hosted@1",
+        standalone: false,
+        allow_host_features: false,
+        allow_library_widgets: false,
+        require_declared_capabilities: false,
+        shipped: primer_compile::ShippedAdmission::All,
+        allowed_external_prefixes: Some(&["acme"]),
+    };
+    let hosted_err = check_with_options(
+        &[("main.pr", valid_main)],
+        CheckOptions {
+            external,
+            catalog: hosted_catalog,
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("catalog with allow_library_widgets=false must refuse widget tag");
+    assert!(
+        hosted_err.refusals.iter().any(|r| r.id == "catalog.library_disallowed"),
+        "expected catalog.library_disallowed, got: {hosted_err:#?}"
+    );
+
+    // 4. Missing non-optional prop raises `tag.missing`.
+    let missing_prop_main = "\
+use GridRow, acme-grid from \"acme/ui\"
+
+routes nav
+  home \"/\"
+
+component App
+  state rows: GridRow[] = []
+  view
+    for e in stack(nav) key=e.id
+      MissingHome(rows=rows)
+
+component MissingHome
+  props
+    rows: GridRow[]
+  view
+    column
+      acme-grid rows=rows sort_dir=\"asc\"
+";
+    let missing_prop_err = check_with_options(
+        &[("main.pr", missing_prop_main)],
+        CheckOptions {
+            external,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["ui.grid"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("omitting required non-optional widget prop `loading` must fail");
+    assert!(
+        missing_prop_err.refusals.iter().any(|r| r.id == "tag.missing"),
+        "expected tag.missing, got: {missing_prop_err:#?}"
+    );
+
+    // 5. Event payload type mismatch raises `event.action`.
+    let bad_event_main = "\
+use GridRow, acme-grid from \"acme/ui\"
+
+routes nav
+  home \"/\"
+
+component App
+  state rows: GridRow[] = []
+  view
+    for e in stack(nav) key=e.id
+      BadEventHome(rows=rows)
+
+component BadEventHome
+  props
+    rows: GridRow[]
+  state last = 0
+  action bad_sort(key: string, count: number)
+    last = count
+  view
+    column
+      acme-grid rows=rows selected_id=none sort_dir=\"asc\" loading=false on_sort=bad_sort
+";
+    let bad_event_err = check_with_options(
+        &[("main.pr", bad_event_main)],
+        CheckOptions {
+            external,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["ui.grid"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("mismatched second widget event payload parameter must fail");
+    assert!(
+        bad_event_err.refusals.iter().any(|r| r.id == "event.action"),
+        "expected event.action, got: {bad_event_err:#?}"
     );
 }

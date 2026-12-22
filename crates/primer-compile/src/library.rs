@@ -225,6 +225,11 @@ pub struct CatalogSpec<'a> {
     /// `data-*` and `[modules]` custom host element tags) when opted into via
     /// [`HostFeatures`].
     pub allow_host_features: bool,
+    /// When `true`, permits external-library host widget declarations
+    /// (`tag <hyphenated-name> host="..."` with typed props and `event`
+    /// clauses) imported from admitted external packages, independently of
+    /// [`Self::allow_host_features`].
+    pub allow_library_widgets: bool,
     /// When `true`, enforces `used_capabilities ⊆ declared_capabilities` even
     /// if `[capabilities]` is omitted from `nux.toml` (treating omitted as empty).
     pub require_declared_capabilities: bool,
@@ -243,6 +248,7 @@ impl CatalogSpec<'static> {
         name: "hosted",
         standalone: false,
         allow_host_features: false,
+        allow_library_widgets: false,
         require_declared_capabilities: false,
         shipped: ShippedAdmission::All,
         allowed_external_prefixes: None,
@@ -255,6 +261,7 @@ impl CatalogSpec<'static> {
         name: "standalone",
         standalone: true,
         allow_host_features: true,
+        allow_library_widgets: true,
         require_declared_capabilities: false,
         shipped: ShippedAdmission::Prefixes(&[NUX_NAMESPACE_PREFIX]),
         allowed_external_prefixes: None,
@@ -270,6 +277,7 @@ impl CatalogSpec<'static> {
         name: "sandboxed",
         standalone: true,
         allow_host_features: false,
+        allow_library_widgets: true,
         require_declared_capabilities: true,
         shipped: ShippedAdmission::Allowlist {
             libraries: &[TEXT, GRAPHICS],
@@ -286,6 +294,7 @@ impl CatalogSpec<'static> {
         name: "closed",
         standalone: true,
         allow_host_features: false,
+        allow_library_widgets: true,
         require_declared_capabilities: true,
         shipped: ShippedAdmission::Allowlist {
             libraries: &[],
@@ -326,6 +335,11 @@ impl<'a> CatalogSpec<'a> {
     /// Whether this catalog permits trusted host escape hatches (`[host]` and `[modules]`).
     pub const fn allows_host_features(&self) -> bool {
         self.allow_host_features
+    }
+
+    /// Whether this catalog permits external-library host widget tags (`tag <name> host="..."`).
+    pub const fn allows_library_widgets(&self) -> bool {
+        self.allow_library_widgets
     }
 
     /// Whether built-in shipped library `path` is admitted (in whole or in part).

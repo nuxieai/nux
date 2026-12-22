@@ -993,6 +993,7 @@ fn empty_starter_checked(
         budget,
         targets: targets.iter().map(|t| (*t).to_owned()).collect(), // unmetered: small configured target list
         required_capabilities: Vec::new(),
+        used_library_widgets: Vec::new(),
         steps: Vec::new(),
         call_tests: Vec::new(),
         keyframes: Vec::new(),
@@ -2421,6 +2422,9 @@ struct ComponentInfo<'a> {
     /// Internal metadata parallel to `host_tags` (tag declaration index and
     /// view-tree steps of the enclosing element).
     host_tag_meta: Vec<tags::HostTagMeta>,
+    /// External-library host widget tags instantiated in this component's production view:
+    /// `(declared_tag_index, tag_span)`.
+    pub(super) library_widget_uses: Vec<(usize, Span)>,
     /// Recording metadata when this component is a valid recording.
     recording: Option<out::RecordingInfo>,
 }
@@ -2632,6 +2636,8 @@ pub(crate) struct Checker<'a> {
     pub(super) derive_reads: Vec<(CapabilityOwner, usize, usize)>,
     /// Derived deduplicated sorted capability IDs computed by [`Self::check_capabilities`].
     pub(super) required_capabilities: Vec<String>,
+    /// Deduplicated sorted external-library host widget tag names instantiated in production views.
+    pub(super) used_library_widgets: std::collections::BTreeSet<String>,
     /// Structural admission budget for this check (`CheckOptions::budget`).
     pub(super) budget: primer_plan::AdmissionBudget,
     /// Declared deployment targets from `CheckOptions::targets`.
@@ -3143,6 +3149,7 @@ impl<'a> Checker<'a> {
             fact_reads: Vec::new(),
             derive_reads: Vec::new(),
             required_capabilities: Vec::new(),
+            used_library_widgets: std::collections::BTreeSet::new(),
             budget: mode.budget,
             targets: meter.each(mode.targets).map(|t| (*t).to_owned()).collect(),
             allow_hatches: mode.allow_hatches,
@@ -3908,6 +3915,7 @@ impl<'a> Checker<'a> {
             host_tags: Vec::new(),
             recording_syntax: recording,
             host_tag_meta: Vec::new(),
+            library_widget_uses: Vec::new(),
             recording: None,
         };
         if root {
@@ -4616,6 +4624,7 @@ impl<'a> Checker<'a> {
         self.shape_loops();
         self.shape_entries();
         self.shape_depths();
+        self.resolve_library_widgets();
         for resource in self.meter.each(0..self.resources.len()) {
             let Some((file, syntax)) = self.resources.get(resource).map(|info| (info.file, info.syntax)) else {
                 continue;
@@ -7311,6 +7320,7 @@ impl<'a> Checker<'a> {
             budget: self.budget,
             targets: self.targets,
             required_capabilities: self.required_capabilities,
+            used_library_widgets: meter.each(self.used_library_widgets).collect(),
             steps: self.bodies.into_iter().filter_map(|body| body.checked.map(std::rc::Rc::unwrap_or_clone)).collect(), // unmetered: one for each send with steps, each charged as it was checked
             call_tests: self.call_tests,
             keyframes: self.keyframes.into_iter().filter_map(|info| info.checked).collect(), // unmetered: one for each block, each charged as it was checked

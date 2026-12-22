@@ -1588,17 +1588,17 @@ impl<'p> Emit<'p> {
             }
             if let Some(app) = one.element.app.as_deref() {
                 for ev in self.m().each(&app.events) {
-                    if let Some(handler) = self.handler_with_payload(
+                    if let Some(handler) = self.handler_with_payloads(
                         id,
                         object,
                         component,
                         one.element,
                         &ev.press,
-                        ev.event,
-                        ev.has_payload,
+                        ev.event.as_str(),
+                        ev.payload_count,
                         cx,
                     ) {
-                        handlers.push((object, handler, ev.event));
+                        handlers.push((object, handler, ev.event.as_str()));
                     }
                 }
             }
@@ -3823,6 +3823,11 @@ impl<'p> Emit<'p> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn handler_with_payload(&mut self, id: ComponentId, object: ObjectId, component: &'p ComponentDecl, element: &'p ElementDecl, press: &'p Press, event: &str, has_payload: bool, cx: &Cx<'p>) -> Option<HandlerId> {
+        self.handler_with_payloads(id, object, component, element, press, event, usize::from(has_payload), cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handler_with_payloads(&mut self, id: ComponentId, object: ObjectId, component: &'p ComponentDecl, element: &'p ElementDecl, press: &'p Press, event: &str, payload_count: usize, cx: &Cx<'p>) -> Option<HandlerId> {
         let (span, does, arguments, takes) = self.runs(component, press)?;
         self.at = (cx.file, span);
         let position = self.position(does.1)?;
@@ -3832,20 +3837,28 @@ impl<'p> Emit<'p> {
             _ => Does::Prop(position),
         };
         let mut dones = self.argued(arguments, &takes, cx);
-        // Events carrying a runtime payload (`change`, `timeupdate`,
-        // `durationchange`, or a typed `scene3d` `Event<T>`) hand their action
-        // the payload value last, read as the handler's first parameter.
+        // Events carrying runtime payloads (`change`, `timeupdate`,
+        // `durationchange`, `scene3d` `Event<T>`, or library host-widget events)
+        // hand their action `payload_count` trailing payload values, read as
+        // handler parameters `0..payload_count`.
         let mut values = Vec::new();
-        if has_payload {
-            let (Some(ty), true) = (takes.last(), arguments.len().saturating_add(1) == takes.len()) else {
+        if payload_count > 0 {
+            if arguments.len().saturating_add(payload_count) != takes.len() {
                 let _ = self.fault("an event handler whose action takes no value after the ones written");
                 return None;
-            };
-            let mut code = Code::new(self.program, self.meter);
-            code.of(Instr::Param(0), ty);
-            dones.push(self.finished(code, Ok(()), Leaves::Value(ty)));
-            let value = Self::value_name(0);
-            values.push((value, self.ty(ty).ok()?));
+            }
+            for param_index in self.m().each(0..payload_count) {
+                let Some(ty) = takes.get(arguments.len().saturating_add(param_index)) else {
+                    let _ = self.fault("an event handler whose action takes no value after the ones written");
+                    return None;
+                };
+                let param_slot = u16::try_from(param_index).ok()?;
+                let mut code = Code::new(self.program, self.meter);
+                code.of(Instr::Param(param_slot), ty);
+                dones.push(self.finished(code, Ok(()), Leaves::Value(ty)));
+                let value = Self::value_name(param_index);
+                values.push((value, self.ty(ty).ok()?));
+            }
         }
         let mut names = vec![event];
         names.extend(self.m().each(&values).map(|(name, _)| name.as_str()));

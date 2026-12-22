@@ -1138,7 +1138,12 @@ pub(super) fn shader_input_fixed(
 }
 
 /// The compile-time constant value of a scalar `Shown`, if fixed.
+/// Arbitrary Primer values (`DATA_ATTR_KIND_VALUE`) always lower as bindings so
+/// compound values (shapes, lists, options) preserve their runtime representation.
 pub(super) fn app_data_attr_fixed(meter: &Meter, attr: &crate::checked::AppDataAttr) -> Option<primer_plan::property::Written> {
+    if attr.kind_tag == primer_plan::property::app_keys::DATA_ATTR_KIND_VALUE {
+        return None;
+    }
     shown_fixed(meter, &attr.value).and_then(|v| attr.kind.written(&v))
 }
 

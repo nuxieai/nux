@@ -570,6 +570,25 @@ impl<'a> Checker<'a> {
                     &mut dynamic_refusals,
                 );
             }
+            for &(declared, tag_span) in self.meter.each(&comp.library_widget_uses) {
+                let Some(tag_info) = self.tags.get(declared) else { continue };
+                let Some(lib_file) = self.files.get(tag_info.file) else { continue };
+                if !lib_file.is_library() {
+                    continue;
+                }
+                self.used_library_widgets.insert(tag_info.syntax.name.text.clone());
+                if let Some(ann) = &tag_info.capability
+                    && let Some(cap_id) = ann.static_id()
+                {
+                    uses.push(CapabilityUse {
+                        capability_id: cap_id.to_owned(),
+                        file: comp_file,
+                        span: tag_span,
+                        lib_path: lib_file.path.to_owned(),
+                        decl_name: tag_info.syntax.name.text.clone(),
+                    });
+                }
+            }
             for tag_pos in self.meter.each(0..comp.host_tags.len()) {
                 let (Some(host_tag), Some(meta)) =
                     (comp.host_tags.get(tag_pos), comp.host_tag_meta.get(tag_pos))

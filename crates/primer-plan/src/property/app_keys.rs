@@ -6,10 +6,18 @@
 //! changes to `PLAN_FORMAT_VERSION` (`36`).
 
 /// Child object marking a registered host module tag (e.g. `<nuxie-canvas>`)
-/// attached under its root `LayoutComponent`.
+/// or external library widget tag attached under its root `LayoutComponent`.
 pub const TYPE_HOST_MODULE: u16 = 64000;
-/// String constant naming the registered host module tag (e.g. `"nuxie-canvas"`).
+/// String constant naming the registered host module or library widget tag.
 pub const PROP_HOST_MODULE_TAG: u16 = 64001;
+/// Optional unsigned kind marker on [`TYPE_HOST_MODULE`] distinguishing a
+/// trusted `[modules]` custom host module (`0`, default when omitted) from an
+/// external library host widget declared via `tag <name> host="..."` (`1`).
+pub const PROP_HOST_MODULE_KIND: u16 = 64002;
+
+/// Kind values for [`PROP_HOST_MODULE_KIND`].
+pub const HOST_MODULE_KIND_CUSTOM: u32 = 0;
+pub const HOST_MODULE_KIND_LIBRARY_WIDGET: u32 = 1;
 
 /// Escape hatch identifier on `LayoutCssStyle` (`hatch="selection-bar"`).
 pub const PROP_HATCH_NAME: u16 = 64010;
@@ -56,7 +64,9 @@ pub const TYPE_DATA_ATTR: u16 = 64040;
 pub const PROP_DATA_ATTR_NAME: u16 = 64041;
 /// Static constant or reactive `BindingTargetRow` holding the attribute/prop value.
 pub const PROP_DATA_ATTR_VALUE: u16 = 64042;
-/// Optional unsigned type tag on [`TYPE_DATA_ATTR`] (`0` string, `1` number, `2` boolean).
+/// Optional unsigned type tag on [`TYPE_DATA_ATTR`] (`0` string, `1` number,
+/// `2` boolean, `3` arbitrary typed Primer value bound directly to the host
+/// widget prop getter without HTML attribute stringification).
 /// Numbers are stored as full-precision text via `ValueKind::Text` so `f64` integers
 /// never lose precision through `f32` engine constants.
 pub const PROP_DATA_ATTR_KIND: u16 = 64043;
@@ -65,3 +75,4 @@ pub const PROP_DATA_ATTR_KIND: u16 = 64043;
 pub const DATA_ATTR_KIND_STRING: u32 = 0;
 pub const DATA_ATTR_KIND_NUMBER: u32 = 1;
 pub const DATA_ATTR_KIND_BOOL: u32 = 2;
+pub const DATA_ATTR_KIND_VALUE: u32 = 3;

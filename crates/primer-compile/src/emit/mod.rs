@@ -4550,6 +4550,7 @@ fn covered(program: &Checked) {
         theme_visible_files: _, // preserved for incremental editor lowering (`Lowering::probe_preamble`)
         targets: _,      // deployment targets used by target-compatibility warnings (`warnings::target_web_only`)
         required_capabilities: _, // statically derived capability IDs carried to `primer-folder` & bundle manifests
+        used_library_widgets: _,  // statically derived external-library host widget tags carried to `primer-folder` & bundle manifests
     } = program;
     for component in components { // unmetered: a check the compiler makes, never run
         let ComponentDecl {
@@ -5488,6 +5489,7 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
             if let Some(app) = app {
                 let crate::checked::AppElementDecl {
                     host_module_tag: _,
+                    host_module_is_widget: _,
                     hatch: _,
                     popover: _,
                     popover_span: _,

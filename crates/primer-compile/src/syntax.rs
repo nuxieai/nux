@@ -523,10 +523,20 @@ pub enum Declaration {
     Tag(Tag),
 }
 
-/// `tag name`, the attributes on its line (`engine=`, `inside=`), and
-/// the attributes the tag takes, one `name: type` field a line beneath
-/// it, each with what follows its type kept as a shape's field's rules
-/// are (`property="offset"`).
+/// `event on_select(id: string)` declared beneath a library `tag <name> host="..."`:
+/// one typed host-widget event with zero or more positional payload parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagEvent {
+    pub span: Span,
+    pub name: Name,
+    pub parameters: Vec<Parameter>,
+    pub comments: Vec<Comment>,
+}
+
+/// `tag name`, the attributes on its line (`engine=`, `inside=`, `host=`), the
+/// attributes the tag takes, one `name: type` field a line beneath it (each
+/// with what follows its type kept as a shape's field's rules are), and any
+/// `event name(params...)` lines declared beneath a host widget tag.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tag {
     pub span: Span,
@@ -537,6 +547,8 @@ pub struct Tag {
     pub attributes: Vec<Attribute>,
     /// In the order written.
     pub fields: Vec<Field>,
+    /// Typed events declared beneath a host widget tag, in the order written.
+    pub events: Vec<TagEvent>,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,
 }

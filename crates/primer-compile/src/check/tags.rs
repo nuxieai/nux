@@ -38,10 +38,11 @@ use super::look::Within;
 use super::meter::Meter;
 use super::view::Named;
 use super::near::{Pick, What};
-use super::{Checker, Found, Item, Site, Space, near};
+use super::{Checker, Found, Item, Site, Space, TypeAt, Untyped, near};
 use crate::checked::{
-    self as out, Animation, HostTagAttribute, HostTagDecl, HostTagFrame, HostTagJoin, HostTagKey, HostTagPlace, HostTagValue, Leads, TagDecl, TagFrame, TagJoin, TagKey, TagValue, ViewNode,
+    self as out, Animation, FieldDecl, HostTagAttribute, HostTagDecl, HostTagFrame, HostTagJoin, HostTagKey, HostTagPlace, HostTagValue, Leads, TagDecl, TagFrame, TagJoin, TagKey, TagValue, Ty, ViewNode,
 };
+use crate::hashed::HashMap;
 use crate::library;
 use crate::refusals::{self as ids, Edit, Kind, Raised, Remedy, Seen, Written};
 use crate::syntax::{self as syn, Span};
@@ -54,25 +55,43 @@ pub(super) struct HostTagMeta {
     pub(super) at: Vec<Step>,
 }
 
-/// Whether a library's tag makes an engine object or is read by a host.
+/// One typed event declared beneath an external library host widget tag
+/// (`event on_select(id: string)` or `event on_sort(key: string, dir: string)`).
+#[derive(Clone)]
+pub(super) struct WidgetEvent<'a> {
+    pub(super) name: &'a str,
+    pub(super) params: Vec<Ty>,
+}
+
+/// Whether a library's tag makes an engine object, is read by a shipped host
+/// tool (such as recording), or is a renderer-agnostic external-library host
+/// widget lowered as a layout host-module leaf (`TYPE_HOST_MODULE`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TagKind<'a> {
     Engine(&'a str),
     Host { host: &'a str, boxed: bool },
+    Widget { host: &'a str },
 }
 
 /// A tag a library declares, read from its declaration.
 pub(super) struct TagInfo<'a> {
     pub(super) file: usize,
     pub(super) syntax: &'a syn::Tag,
-    /// Whether it makes an engine object (`engine=`) or is read by a host
-    /// (`host=`, with optional `layout="box"`).
+    /// Whether it makes an engine object (`engine=`), is read by a shipped host
+    /// (`host=`, with optional `layout="box"`), or is an external-library host
+    /// widget (`tag <hyphenated-name> host="..."`).
     kind: TagKind<'a>,
     /// The tags it stands directly beneath, `inside="text-motion"`; none
     /// when it stands wherever an element does.
     inside: Vec<&'a str>,
-    /// The attributes it takes, in the order declared.
+    /// The attributes it takes, in the order declared (shipped tags).
     fields: Vec<TagField<'a>>,
+    /// Fully typed Primer prop declarations for `TagKind::Widget` (resolved in [`Checker::resolve_library_widgets`]).
+    pub(super) widget_props: Vec<FieldDecl>,
+    /// Index into `widget_props` by prop name.
+    pub(super) widget_props_by_name: HashMap<&'a str, usize>,
+    /// Typed event declarations for `TagKind::Widget` (resolved in [`Checker::resolve_library_widgets`]).
+    pub(super) widget_events: Vec<WidgetEvent<'a>>,
     /// Parsed `// @capability` annotation on a library `tag` declaration.
     pub(super) capability: Option<crate::capabilities::CapabilityAnnotation>,
 }
@@ -80,6 +99,10 @@ pub(super) struct TagInfo<'a> {
 impl<'a> TagInfo<'a> {
     pub(super) fn is_host(&self) -> bool {
         matches!(self.kind, TagKind::Host { .. })
+    }
+
+    pub(super) fn is_widget(&self) -> bool {
+        matches!(self.kind, TagKind::Widget { .. })
     }
 
     pub(super) fn has_keyable(&self) -> bool {
@@ -113,6 +136,75 @@ impl<'a> Checker<'a> {
 
     pub(super) fn is_scene3d_tag(&self, declared: usize) -> bool {
         self.is_graphics_tag(declared, library::SCENE3D)
+    }
+
+    pub(super) fn is_library_widget_tag(&self, declared: usize) -> bool {
+        self.tags.get(declared).is_some_and(TagInfo::is_widget)
+    }
+
+    /// Resolves full Primer prop types and event parameter types on every
+    /// external-library `tag <name> host="..."` widget once shapes are resolved.
+    pub(super) fn resolve_library_widgets(&mut self) {
+        for idx in self.meter.each(0..self.tags.len()) {
+            let Some((file, syntax, is_widget)) = self
+                .tags
+                .get(idx)
+                .map(|info| (info.file, info.syntax, info.is_widget()))
+            else {
+                continue;
+            };
+            if !is_widget {
+                continue;
+            }
+            let (widget_props, widget_props_by_name) =
+                self.fields(Site::File(file), &syntax.fields, TypeAt::Field);
+            let mut widget_events = Vec::new();
+            let mut seen_events: HashMap<&'a str, Span> = HashMap::new();
+            for ev in self.meter.each(&syntax.events) {
+                let ev_name = ev.name.text.as_str();
+                if seen_events.insert(ev_name, ev.name.span).is_some() {
+                    let message = format!(
+                        "event `{ev_name}` is declared twice on `{}`",
+                        syntax.name.text
+                    );
+                    self.refuse(
+                        file,
+                        ev.name.span,
+                        ids::NAME_DECLARED_TWICE,
+                        message,
+                        ids::NAME_DECLARED_TWICE.remedy(),
+                    );
+                    continue;
+                }
+                if widget_props_by_name.contains_key(ev_name) {
+                    let message = format!(
+                        "`{ev_name}` is declared as both a prop and an event on `{}`",
+                        syntax.name.text
+                    );
+                    self.refuse(
+                        file,
+                        ev.name.span,
+                        ids::NAME_DECLARED_TWICE,
+                        message,
+                        ids::NAME_DECLARED_TWICE.remedy(),
+                    );
+                    continue;
+                }
+                let sig = self.signature(
+                    file,
+                    &ev.parameters,
+                    TypeAt::Parameter,
+                    Untyped::Refused(ev.span.start),
+                );
+                let params = self.meter.each(sig.parameters).map(|p| p.ty).collect();
+                widget_events.push(WidgetEvent { name: ev_name, params });
+            }
+            if let Some(info) = self.tags.get_mut(idx) {
+                info.widget_props = widget_props;
+                info.widget_props_by_name = widget_props_by_name;
+                info.widget_events = widget_events;
+            }
+        }
     }
 
     fn is_graphics_tag(&self, declared: usize, expected: &str) -> bool {
@@ -264,19 +356,44 @@ impl<'a> Checker<'a> {
     /// uses are refused nothing more.
     pub(super) fn declare_tag(&mut self, file: usize, tag: &'a syn::Tag) -> Item {
         let Some(info) = self.files.get(file) else { return Item::Broken };
-        if !info.shipped {
-            let path = info.path;
-            let name = &tag.name.text;
-            let message = format!("`{name}` is declared with `{}` in `{path}{}`, and only a library Nuxie ships declares a tag", words::TAG, words::SOURCE_EXTENSION);
-            self.refuse(file, tag.name.span, ids::TAG_PLACE, message, ids::TAG_PLACE.remedy());
-            return Item::Broken;
-        }
         let text = |name: &str| {
-            tag.attributes.iter().find(|attribute| attribute.name.text == name).and_then(|attribute| match &attribute.value.kind { // unmetered: the attributes of a shipped tag's line
+            tag.attributes.iter().find(|attribute| attribute.name.text == name).and_then(|attribute| match &attribute.value.kind { // unmetered: the attributes of a tag's header line
                 syn::ExprKind::Text(text) => Some(text.as_str()),
                 _ => None,
             })
         };
+        if !info.shipped {
+            let path = info.path;
+            let name = &tag.name.text;
+            let host = text(words::TAG_HOST);
+            let has_engine = text(words::ENGINE).is_some();
+            let has_inside = text(words::INSIDE).is_some();
+            if info.external && let Some(host) = host && !host.is_empty() && !has_engine && !has_inside {
+                if !library::is_valid_host_module_tag(name) {
+                    let message = format!(
+                        "`{name}` is not a valid library widget tag name in `{path}`: use a lowercase hyphenated name that does not collide with built-in tags"
+                    );
+                    self.refuse(file, tag.name.span, ids::TAG_PLACE, message, ids::TAG_PLACE.remedy());
+                    return Item::Broken;
+                }
+                let id = self.tags.len();
+                self.tags.push(TagInfo {
+                    file,
+                    syntax: tag,
+                    kind: TagKind::Widget { host },
+                    inside: Vec::new(),
+                    fields: Vec::new(),
+                    widget_props: Vec::new(),
+                    widget_props_by_name: HashMap::new(),
+                    widget_events: Vec::new(),
+                    capability: None,
+                });
+                return Item::Tag(id);
+            }
+            let message = format!("`{name}` is declared with `{}` in `{path}{}`, and only a library Nuxie ships declares a tag", words::TAG, words::SOURCE_EXTENSION);
+            self.refuse(file, tag.name.span, ids::TAG_PLACE, message, ids::TAG_PLACE.remedy());
+            return Item::Broken;
+        }
         let kind = match text(words::TAG_HOST) {
             Some(host) => TagKind::Host { host, boxed: text(words::LAYOUT) == Some("box") },
             None => TagKind::Engine(text(words::ENGINE).unwrap_or_default()),
@@ -308,7 +425,17 @@ impl<'a> Checker<'a> {
             fields.push(TagField { name: field.name.text.as_str(), is, optional, keyable, property });
         }
         let id = self.tags.len();
-        self.tags.push(TagInfo { file, syntax: tag, kind, inside, fields, capability: None });
+        self.tags.push(TagInfo {
+            file,
+            syntax: tag,
+            kind,
+            inside,
+            fields,
+            widget_props: Vec::new(),
+            widget_props_by_name: HashMap::new(),
+            widget_events: Vec::new(),
+            capability: None,
+        });
         Item::Tag(id)
     }
 
@@ -377,6 +504,7 @@ impl<'a> Checker<'a> {
             TagKind::Host { host, boxed } => {
                 self.host_tag_read(component, file, declared, host, boxed, element, named);
             }
+            TagKind::Widget { .. } => {}
         }
     }
 

@@ -166,6 +166,9 @@ pub struct Checked {
     /// program (covering built-in `nux/*` capabilities and `@capability`
     /// metadata on external library packages).
     pub required_capabilities: Vec<String>,
+    /// Deterministic, deduplicated, sorted tag names of external-library host
+    /// widgets (`tag <name> host="..."`) instantiated in production views.
+    pub used_library_widgets: Vec<String>,
     /// The steps of each `send server` that has lines beneath it, in the
     /// order the sends are declared: what the server program is written
     /// from ([`StepsDecl`]).
