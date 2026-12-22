@@ -628,6 +628,9 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 let name = name.text.as_str();
+                if info.shipped && !self.catalog.admits_shipped_item(info.path, name) {
+                    continue;
+                }
                 if near_word(name) && self.class(item).is_some_and(takes) {
                     keep(Candidate::Named(item), name, (info.path, rank));
                 }

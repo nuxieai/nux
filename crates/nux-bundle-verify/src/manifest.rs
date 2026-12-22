@@ -19,12 +19,20 @@ pub const BUNDLE_MANIFEST_SCHEMA_V2: &str = "nux.bundle.v2";
 /// Existing Nux publication manifest schema (`nuxie.nux-publication.v1`).
 pub const LEGACY_PUBLICATION_SCHEMA_V1: &str = "nuxie.nux-publication.v1";
 
-/// Maximum number of capability or library identifiers accepted in a single
-/// `nux.bundle.v2` manifest `capabilities` section.
+/// Maximum number of capability identifiers accepted in a single
+/// `nux.bundle.v2` manifest `capabilities.requiredCapabilities` list
+/// (aligned with `primer_compile::capabilities::MAX_REQUIRED_CAPABILITIES`).
 pub const MAX_MANIFEST_CAPABILITIES: usize = 256;
 
 /// Maximum byte length of a single capability identifier inside a manifest.
 pub const MAX_MANIFEST_CAPABILITY_BYTES: usize = 128;
+
+/// Maximum number of library module paths accepted in `capabilities.libraries`.
+pub const MAX_MANIFEST_LIBRARIES: usize = 1024;
+
+/// Maximum byte length of a single library module path inside `capabilities.libraries`
+/// (aligned with `primer_compile::limits::MAX_PATH_BYTES`).
+pub const MAX_MANIFEST_LIBRARY_PATH_BYTES: usize = 1024;
 
 /// Maximum accepted byte length of `manifest.json` (`1 MiB`).
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -793,10 +801,10 @@ fn parse_v2_capabilities(
             let arr = raw.as_array().ok_or_else(|| {
                 VerifyError::InvalidManifest("`capabilities.libraries` must be an array".to_owned())
             })?;
-            if arr.len() > MAX_MANIFEST_CAPABILITIES {
+            if arr.len() > MAX_MANIFEST_LIBRARIES {
                 return Err(VerifyError::LimitExceeded {
                     what: "capabilities.libraries",
-                    limit: MAX_MANIFEST_CAPABILITIES as u64,
+                    limit: MAX_MANIFEST_LIBRARIES as u64,
                     actual: arr.len() as u64,
                 });
             }
@@ -808,7 +816,7 @@ fn parse_v2_capabilities(
                         "`capabilities.libraries[]` entries must be strings".to_owned(),
                     )
                 })?;
-                if lib.trim().is_empty() || lib.len() > MAX_MANIFEST_CAPABILITY_BYTES {
+                if lib.trim().is_empty() || lib.len() > MAX_MANIFEST_LIBRARY_PATH_BYTES {
                     return Err(VerifyError::InvalidManifest(format!(
                         "invalid library identifier `{lib}` in `capabilities.libraries`"
                     )));

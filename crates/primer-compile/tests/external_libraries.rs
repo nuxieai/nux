@@ -966,3 +966,182 @@ component Home
     .unwrap_or_else(|r| panic!("declared wrapped capability should pass: {r:#?}"));
     assert_eq!(ok.required_capabilities, vec!["drafts.read"]);
 }
+
+#[test]
+fn unused_external_declarations_do_not_require_capabilities_but_transitive_derives_do() {
+    let ops_lib = r#"shape Scope
+  head: number
+
+// @capability drafts.read effect=read draft_required=false
+resource client scope: Scope
+"#;
+    let kit_lib = r#"use scope from "workspace/drafts"
+
+derive unused_head = scope.head
+
+component UnusedBanner
+  view
+    text `unused=${scope.head}`
+
+component HarmlessBadge
+  view
+    text "safe"
+"#;
+    let ext = ExternalPackages {
+        prefixes: &["workspace", "kit"],
+        modules: &[
+            ("workspace/drafts", ops_lib),
+            ("kit/mixed", kit_lib),
+        ],
+    };
+
+    // 1. Importing only `HarmlessBadge` from a module that also contains an unused
+    //    `derive` and unused `component` reading `scope` must derive ZERO capabilities.
+    let safe_main = r#"use HarmlessBadge from "kit/mixed"
+
+routes nav
+  home "/"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      HarmlessBadge
+"#;
+    let ok = check_with_options(
+        &[("main.pr", safe_main)],
+        CheckOptions {
+            external: ext,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("unused external declarations must not require capabilities: {r:#?}"));
+    assert!(ok.required_capabilities.is_empty(), "{:?}", ok.required_capabilities);
+
+    // 2. Referencing `unused_head` transitively through a local `derive` DOES require `drafts.read`.
+    let transitive_main = r#"use unused_head from "kit/mixed"
+
+derive local_head = unused_head
+
+routes nav
+  home "/"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      text `head=${local_head}`
+"#;
+    let err = check_with_options(
+        &[("main.pr", transitive_main)],
+        CheckOptions {
+            external: ext,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("transitive derive reading capability resource must fail closed");
+    assert!(
+        err.refusals.iter().any(|r| r.id == "capability.undeclared" && r.message.contains("drafts.read")),
+        "expected capability.undeclared for drafts.read: {err:#?}"
+    );
+    let ok_declared = check_with_options(
+        &[("main.pr", transitive_main)],
+        CheckOptions {
+            external: ext,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["drafts.read"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("declared transitive derive capability should pass: {r:#?}"));
+    assert_eq!(ok_declared.required_capabilities, vec!["drafts.read"]);
+}
+
+#[test]
+fn near_name_suggestions_filter_disallowed_shipped_items_and_cap_count_enforced() {
+    // 1. Under SANDBOXED, importing portable `device` from `nux/app` and mistyping
+    //    `cameraStatu()` must NOT suggest disallowed `cameraStatus` from `nux/app`.
+    let typo_main = r#"use device from "nux/app"
+
+event client opened()
+
+component App
+  resource cam = cameraStatu()
+  on opened
+    done
+  action done
+    exit
+"#;
+    let typo_err = check_with_options(
+        &[("main.pr", typo_main)],
+        CheckOptions {
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("cameraStatu must fail");
+    assert!(
+        !typo_err.refusals.iter().any(|r| {
+            r.message.contains("cameraStatus")
+                || r.fix.contains("cameraStatus")
+                || r.fix.contains("nux/app")
+        }),
+        "near-name suggestion leaked disallowed nux/app item: {typo_err:#?}"
+    );
+
+    // 2. Exceeding MAX_REQUIRED_CAPABILITIES (256) via parameterized capability
+    //    templates refuses cleanly at compile time with `limit.plan`.
+    let ops_lib = r#"// @capability ops.<item> effect=stage_draft draft_required=true
+send client invoke(item: string)
+"#;
+    let mut main_src = String::from("use invoke from \"ops/many\"\n\nevent client opened()\n\ncomponent App\n  on opened\n    run0\n");
+    // Spread 257 calls across small actions to stay well below per-action step limits.
+    let mut declared: Vec<String> = Vec::new();
+    for group in 0..11 {
+        main_src.push_str(&format!("  action run{group}\n"));
+        for offset in 0..25 {
+            let idx = group * 25 + offset;
+            if idx >= 257 {
+                break;
+            }
+            main_src.push_str(&format!("    invoke(item=\"cap_{idx}\")\n"));
+            declared.push(format!("ops.cap_{idx}"));
+        }
+    }
+    let declared_refs: Vec<&str> = declared.iter().map(String::as_str).collect();
+    let over_err = check_with_options(
+        &[("main.pr", &main_src)],
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["ops"],
+                modules: &[("ops/many", ops_lib)],
+            },
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&declared_refs),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("257 derived capabilities must exceed MAX_REQUIRED_CAPABILITIES");
+    assert!(
+        over_err.refusals.iter().any(|r| r.id == "limit.plan"),
+        "expected limit.plan for >256 required capabilities: {over_err:#?}"
+    );
+}

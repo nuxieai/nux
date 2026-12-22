@@ -720,6 +720,13 @@ fn apply_section_entry(
         Section::Capabilities => match key {
             "required" => {
                 let caps = parse_toml_string_array(raw_val, line_no)?;
+                if caps.len() > primer_compile::capabilities::MAX_REQUIRED_CAPABILITIES {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: `capabilities.required` lists {} capabilities, exceeding the maximum of {}",
+                        caps.len(),
+                        primer_compile::capabilities::MAX_REQUIRED_CAPABILITIES
+                    ));
+                }
                 let mut seen: BTreeSet<String> = BTreeSet::new();
                 for cap in &caps {
                     if !is_valid_capability_id(cap) {

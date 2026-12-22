@@ -1123,6 +1123,10 @@ impl<'a> Checker<'a> {
                         cx.server = true;
                     }
                     let ty = info.and_then(|info| info.ty.clone());
+                    if !self.in_non_production {
+                        let owner = self.capability_owner(cx);
+                        self.fact_reads.push((owner, fact));
+                    }
                     read(ty.unwrap_or_else(poison), Read::Fact(out::FactId(fact)))
                 }
                 Item::Resource(resource) => {
@@ -1134,7 +1138,8 @@ impl<'a> Checker<'a> {
                         return super::poisoned(span);
                     };
                     if !self.in_non_production {
-                        self.resource_reads.push((cx.file(), span, cx.component(), resource));
+                        let owner = self.capability_owner(cx);
+                        self.resource_reads.push((owner, cx.file(), span, resource));
                     }
                     read(ty, Read::Resource(out::ResourceId(resource)))
                 }
