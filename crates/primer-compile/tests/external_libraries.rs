@@ -984,8 +984,15 @@ component UnusedBanner
     text `unused=${scope.head}`
 
 component HarmlessBadge
+  derive unused_local_head = scope.head
   view
     text "safe"
+
+component UsedDeriveBadge
+  derive local_head = scope.head
+  derive formatted = `head=${local_head}`
+  view
+    text formatted
 "#;
     let ext = ExternalPackages {
         prefixes: &["workspace", "kit"],
@@ -1070,6 +1077,54 @@ component Home
     )
     .unwrap_or_else(|r| panic!("declared transitive derive capability should pass: {r:#?}"));
     assert_eq!(ok_declared.required_capabilities, vec!["drafts.read"]);
+
+    // 3. Using `UsedDeriveBadge` whose chained component-local derives reach `scope.head`
+    //    DOES require `drafts.read`, whereas `HarmlessBadge`'s unused local derive did not.
+    let used_derive_main = r#"use UsedDeriveBadge from "kit/mixed"
+
+routes nav
+  home "/"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      UsedDeriveBadge
+"#;
+    let err_local = check_with_options(
+        &[("main.pr", used_derive_main)],
+        CheckOptions {
+            external: ext,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("used chained component-local derive reading capability resource must fail closed");
+    assert!(
+        err_local
+            .refusals
+            .iter()
+            .any(|r| r.id == "capability.undeclared" && r.message.contains("drafts.read")),
+        "{err_local:#?}"
+    );
+    let ok_local = check_with_options(
+        &[("main.pr", used_derive_main)],
+        CheckOptions {
+            external: ext,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["drafts.read"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("declared chained component-local derive should pass: {r:#?}"));
+    assert_eq!(ok_local.required_capabilities, vec!["drafts.read"]);
 }
 
 #[test]
@@ -1143,5 +1198,39 @@ send client invoke(item: string)
     assert!(
         over_err.refusals.iter().any(|r| r.id == "limit.plan"),
         "expected limit.plan for >256 required capabilities: {over_err:#?}"
+    );
+
+    // 3. Exceeding MAX_IMPORTED_LIBRARIES (1024) refuses cleanly at compile time with `limit.plan`.
+    let mod_paths: Vec<String> = (0..1025).map(|i| format!("many/m{i}")).collect();
+    let mod_srcs: Vec<String> = (0..1025)
+        .map(|i| format!("shape S{i}\n  v: number\n"))
+        .collect();
+    let mut lib_main = String::new();
+    for i in 0..1025 {
+        lib_main.push_str(&format!("use S{i} from \"many/m{i}\"\n"));
+    }
+    lib_main.push_str("\ncomponent App\n");
+    let modules: Vec<(&str, &str)> = mod_paths
+        .iter()
+        .zip(mod_srcs.iter())
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let over_libs_err = check_with_options(
+        &[("main.pr", &lib_main)],
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["many"],
+                modules: &modules,
+            },
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("1025 imported libraries must exceed MAX_IMPORTED_LIBRARIES");
+    assert!(
+        over_libs_err.refusals.iter().any(|r| r.id == "limit.plan"),
+        "expected limit.plan for >1024 imported libraries: {over_libs_err:#?}"
     );
 }

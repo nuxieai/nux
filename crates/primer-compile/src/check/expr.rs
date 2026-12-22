@@ -1095,6 +1095,13 @@ impl<'a> Checker<'a> {
                         if component.and_then(|info| info.derive_server.get(derive)).copied().unwrap_or(false) {
                             cx.server = true;
                         }
+                        if !self.in_non_production
+                            && let Some(comp_idx) = cx.component()
+                            && comp_idx != self.root
+                        {
+                            let owner = self.capability_owner(cx);
+                            self.derive_reads.push((owner, comp_idx, derive));
+                        }
                         read(ty.unwrap_or_else(poison), Read::Derive(derive))
                     }
                     Member::Mutation(mutation) => {

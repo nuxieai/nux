@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use crate::hashed::{HashMap, HashSet};
 
 use crate::capabilities::{
-    CapabilityAnnotation, CapabilitySegment, MAX_REQUIRED_CAPABILITIES, is_valid_capability_id,
-    is_valid_capability_segment, parse_capability_annotations,
+    CapabilityAnnotation, CapabilitySegment, MAX_IMPORTED_LIBRARIES, MAX_REQUIRED_CAPABILITIES,
+    is_valid_capability_id, is_valid_capability_segment, parse_capability_annotations,
 };
 use crate::checked::{self as out, CanvasInputValue, ExprKind, FieldDecl, Step, To, Ty, ViewNode};
 use crate::refusals as ids;
@@ -29,7 +29,12 @@ impl<'a> Checker<'a> {
     /// Returns the declaration owner of an expression checked in `cx`.
     pub(super) fn capability_owner(&self, cx: &Cx<'a>) -> CapabilityOwner {
         match cx.site() {
-            Site::Component(comp) => CapabilityOwner::Component(comp),
+            Site::Component(comp) => match self.current_derive {
+                Some((derive_comp, derive_idx)) if derive_comp == comp => {
+                    CapabilityOwner::ComponentDerive(derive_comp, derive_idx)
+                }
+                _ => CapabilityOwner::Component(comp),
+            },
             Site::Steps(body) => CapabilityOwner::Steps(body),
             Site::File(file) => match self.current_fact {
                 Some(fact) => CapabilityOwner::Fact(fact),
@@ -391,8 +396,46 @@ impl<'a> Checker<'a> {
             );
         }
 
-        // 3. Reachable top-level `derive` (`fact`) declarations via metered BFS
-        //    from reachable components, reachable bodies, and local source files.
+        // 3. Reachable non-root component `derive` declarations via metered BFS
+        //    from reachable components (non-root derives are emitted only where read).
+        let mut reachable_derives: HashSet<(usize, usize)> = HashSet::new();
+        let mut derive_edges: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+        let mut derive_queue: Vec<(usize, usize)> = Vec::new();
+        for &(owner, comp_idx, derive_idx) in self.meter.each(&self.derive_reads) {
+            match owner {
+                CapabilityOwner::Component(owner_comp) => {
+                    if reachable_components.get(owner_comp).copied().unwrap_or(false)
+                        && reachable_derives.insert((comp_idx, derive_idx))
+                    {
+                        derive_queue.push((comp_idx, derive_idx));
+                    }
+                }
+                CapabilityOwner::ComponentDerive(outer_comp, outer_derive) => {
+                    derive_edges
+                        .entry((outer_comp, outer_derive))
+                        .or_default()
+                        .push((comp_idx, derive_idx));
+                }
+                CapabilityOwner::Fact(_)
+                | CapabilityOwner::Steps(_)
+                | CapabilityOwner::File(_) => {}
+            }
+        }
+        while let Some(key) = derive_queue.pop() {
+            if !self.meter.charge(1) {
+                break;
+            }
+            let Some(adj) = derive_edges.get(&key) else { continue };
+            for &target in self.meter.each(adj) {
+                if reachable_derives.insert(target) {
+                    derive_queue.push(target);
+                }
+            }
+        }
+
+        // 4. Reachable top-level `derive` (`fact`) declarations via metered BFS
+        //    from reachable components, reachable non-root derives, reachable
+        //    bodies, and local source files.
         let fact_count = self.facts.len();
         self.meter.charge(fact_count);
         let mut reachable_facts = vec![false; fact_count];
@@ -403,6 +446,15 @@ impl<'a> Checker<'a> {
             match owner {
                 CapabilityOwner::Component(comp_idx) => {
                     if reachable_components.get(comp_idx).copied().unwrap_or(false)
+                        && let Some(slot) = reachable_facts.get_mut(fact_idx)
+                        && !*slot
+                    {
+                        *slot = true;
+                        fact_queue.push(fact_idx);
+                    }
+                }
+                CapabilityOwner::ComponentDerive(comp_idx, derive_idx) => {
+                    if reachable_derives.contains(&(comp_idx, derive_idx))
                         && let Some(slot) = reachable_facts.get_mut(fact_idx)
                         && !*slot
                     {
@@ -453,11 +505,14 @@ impl<'a> Checker<'a> {
         let mut uses: Vec<CapabilityUse> = Vec::new();
         let mut dynamic_refusals: Vec<(usize, Span, String)> = Vec::new();
 
-        // 4. Production reads of library `resource` declarations from reachable owners.
+        // 5. Production reads of library `resource` declarations from reachable owners.
         for &(owner, use_file, use_span, res_idx) in self.meter.each(&self.resource_reads) {
             let reachable = match owner {
                 CapabilityOwner::Component(comp_idx) => {
                     reachable_components.get(comp_idx).copied().unwrap_or(false)
+                }
+                CapabilityOwner::ComponentDerive(comp_idx, derive_idx) => {
+                    reachable_derives.contains(&(comp_idx, derive_idx))
                 }
                 CapabilityOwner::Fact(fact_idx) => {
                     reachable_facts.get(fact_idx).copied().unwrap_or(false)
@@ -563,6 +618,24 @@ impl<'a> Checker<'a> {
                 message,
                 ids::CAPABILITY_DYNAMIC_ARGUMENT.remedy(),
             );
+        }
+
+        let mut imported_libraries: usize = 0;
+        for info in self.meter.each(&self.files) {
+            if info.is_library() && info.path != super::BUILT_IN_PATH {
+                imported_libraries = imported_libraries.saturating_add(1);
+            }
+        }
+        if imported_libraries > MAX_IMPORTED_LIBRARIES {
+            let (file, span) = self
+                .components
+                .get(self.root)
+                .map(|c| (c.file, c.syntax.name.span))
+                .unwrap_or((0, Span::default()));
+            let message = format!(
+                "program imports {imported_libraries} libraries, exceeding the maximum of {MAX_IMPORTED_LIBRARIES}"
+            );
+            self.refuse(file, span, ids::LIMIT_PLAN, message, ids::LIMIT_PLAN.remedy());
         }
 
         let mut derived: BTreeSet<String> = BTreeSet::new();
