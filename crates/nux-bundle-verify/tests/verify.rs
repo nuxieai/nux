@@ -1313,7 +1313,7 @@ fn parses_and_verifies_identity_bound_cloud_delivery_v1_manifests() {
 
 #[test]
 fn v2_manifest_parses_capabilities_and_enforces_allowed_capabilities_policy() {
-    let kp = SigningKeyPair::generate().unwrap();
+    let kp = SigningKeyPair::from_seed([0x77; 32]).unwrap();
     let plan = b"PRMP-caps";
     let plan_sha = sha256_hex(plan);
     let v2 = format!(

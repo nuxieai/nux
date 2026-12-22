@@ -31,6 +31,10 @@ pub const MAX_CAPABILITY_SEGMENT_BYTES: usize = 64;
 /// `nux_bundle_verify::manifest::MAX_MANIFEST_CAPABILITIES`).
 pub const MAX_REQUIRED_CAPABILITIES: usize = 256;
 
+/// Maximum number of distinct library modules a single compiled program may
+/// import (aligned with `nux_bundle_verify::manifest::MAX_MANIFEST_LIBRARIES`).
+pub const MAX_IMPORTED_LIBRARIES: usize = 1024;
+
 /// Effect class declared by a library extern's `@capability` metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CapabilityEffect {

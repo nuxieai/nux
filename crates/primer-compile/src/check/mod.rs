@@ -2032,6 +2032,7 @@ struct FontInfo<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CapabilityOwner {
     Component(usize),
+    ComponentDerive(usize, usize),
     Fact(usize),
     Steps(usize),
     File(usize),
@@ -2167,12 +2168,17 @@ pub(crate) struct Checker<'a> {
     pub(super) in_non_production: bool,
     /// Active top-level `derive` (`fact`) index while [`Self::facts`] checks its expression.
     pub(super) current_fact: Option<usize>,
+    /// Active non-root component `(component, derive)` while [`Self::starts_and_derives`] checks it.
+    pub(super) current_derive: Option<(usize, usize)>,
     /// Recorded production reads of top-level `resource` declarations:
     /// `(owner, use_file, use_span, resource_index)`.
     pub(super) resource_reads: Vec<(CapabilityOwner, usize, Span, usize)>,
     /// Recorded production reads of top-level `derive` (`fact`) declarations:
     /// `(owner, fact_index)`.
     pub(super) fact_reads: Vec<(CapabilityOwner, usize)>,
+    /// Recorded production reads of non-root component `derive` declarations:
+    /// `(owner, component_index, derive_index)`.
+    pub(super) derive_reads: Vec<(CapabilityOwner, usize, usize)>,
     /// Derived deduplicated sorted capability IDs computed by [`Self::check_capabilities`].
     pub(super) required_capabilities: Vec<String>,
     /// Structural admission budget for this check (`CheckOptions::budget`).
@@ -2673,8 +2679,10 @@ impl<'a> Checker<'a> {
             declared_capabilities: mode.declared_capabilities,
             in_non_production: false,
             current_fact: None,
+            current_derive: None,
             resource_reads: Vec::new(),
             fact_reads: Vec::new(),
+            derive_reads: Vec::new(),
             required_capabilities: Vec::new(),
             budget: mode.budget,
             targets: meter.each(mode.targets).map(|t| (*t).to_owned()).collect(),
@@ -6398,7 +6406,11 @@ impl<'a> Checker<'a> {
             }
             for &index in self.meter.each(&walked.order) {
                 if let Some(syntax) = derives.get(index) {
+                    if component != self.root {
+                        self.current_derive = Some((component, index));
+                    }
                     self.derive_value(component, index, syntax);
+                    self.current_derive = None;
                     order.push(out::Value::Derive(index));
                 } else if index.checked_sub(count).is_some_and(|resource| resource < asked.len()) {
                     self.read_bodies(component, index.saturating_sub(count));
