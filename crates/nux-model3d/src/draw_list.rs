@@ -85,7 +85,7 @@ impl<K: Eq + Hash, V> BucketMap<K, V> {
 }
 
 use super::budget::Budget;
-use super::error::ReadError;
+use super::error::{ReadError, ReadResult};
 use super::math::{self, Matrix};
 use super::model::{Bounds, Draw, Model, Primitive, SkipReason};
 
@@ -95,7 +95,7 @@ use super::model::{Bounds, Draw, Model, Primitive, SkipReason};
 /// once for each set of joints that moves it.
 const MOST_PLACED_VERTICES: usize = 1 << 26;
 
-pub(super) fn flatten(model: &Model, budget: &Budget) -> Result<(Vec<Draw>, Bounds), ReadError> {
+pub(super) fn flatten(model: &Model, budget: &Budget) -> ReadResult<(Vec<Draw>, Bounds)> {
     // Each node's rest transform and world, whether it is visited, and its
     // turn on the stack after the scene's top nodes.
     budget.charge(
@@ -199,11 +199,11 @@ pub(super) fn flatten(model: &Model, budget: &Budget) -> Result<(Vec<Draw>, Boun
         }
     }
     if draws.is_empty() || bounds.is_empty() {
-        return Err(
-            skipped.map_or(ReadError::NoTriangles, |reason| ReadError::Undrawable {
+        return Err(skipped
+            .map_or(ReadError::NoTriangles, |reason| ReadError::Undrawable {
                 reason,
-            }),
-        );
+            })
+            .boxed());
     }
     Ok((draws, bounds))
 }
@@ -236,7 +236,7 @@ impl Measure<'_> {
         primitive: &Primitive,
         morph_weights: &[f32],
         world: &Matrix,
-    ) -> Result<Bounds, ReadError> {
+    ) -> ReadResult<Bounds> {
         let active_targets = collect_active_position_morphs(primitive, morph_weights);
         let has_morph = !active_targets.is_empty();
         let vertices = primitive.positions.as_ptr().cast::<()>() as usize;
@@ -252,10 +252,10 @@ impl Measure<'_> {
             let unique_len = self.referenced.get(&ref_key).map_or(0, Vec::len);
             let per_vertex_work = 1usize
                 .checked_add(active_targets.len())
-                .ok_or(ReadError::TooLarge)?;
+                .ok_or_else(ReadError::too_large)?;
             let steps = unique_len
                 .checked_mul(per_vertex_work)
-                .ok_or(ReadError::TooLarge)?;
+                .ok_or_else(ReadError::too_large)?;
             self.charge_steps(steps)?;
             if !has_morph {
                 self.budget.charge(Some(
@@ -280,10 +280,7 @@ impl Measure<'_> {
         Ok(bounds)
     }
 
-    fn ensure_referenced(
-        &mut self,
-        primitive: &Primitive,
-    ) -> Result<(usize, usize, usize), ReadError> {
+    fn ensure_referenced(&mut self, primitive: &Primitive) -> ReadResult<(usize, usize, usize)> {
         let ref_key = (
             primitive.positions.as_ptr().cast::<()>() as usize,
             primitive.indices.as_ptr().cast::<()>() as usize,
@@ -294,7 +291,7 @@ impl Measure<'_> {
                 .indices
                 .len()
                 .checked_mul(2)
-                .ok_or(ReadError::TooLarge)?;
+                .ok_or_else(ReadError::too_large)?;
             self.charge_steps(scan_steps)?;
             let positions_len = primitive.positions.len();
             if positions_len > self.seen.len() {
@@ -302,7 +299,7 @@ impl Measure<'_> {
                 self.seen = Vec::new();
                 self.seen
                     .try_reserve_exact(positions_len)
-                    .map_err(|_| ReadError::TooLarge)?;
+                    .map_err(|_| ReadError::too_large())?;
                 self.seen.resize(positions_len, false);
             }
             let seen = &mut self.seen[..positions_len];
@@ -329,7 +326,7 @@ impl Measure<'_> {
                         *slot = false;
                     }
                 }
-                return Err(ReadError::TooLarge);
+                return Err(ReadError::too_large());
             }
             for &index in primitive.indices.iter() {
                 if let Some(slot) = seen.get_mut(index as usize)
@@ -350,7 +347,7 @@ impl Measure<'_> {
         primitive: &Primitive,
         morph_weights: &[f32],
         skinning: &[Matrix],
-    ) -> Result<(Bounds, bool), ReadError> {
+    ) -> ReadResult<(Bounds, bool)> {
         let active_targets = collect_active_position_morphs(primitive, morph_weights);
         let has_morph = !active_targets.is_empty();
         if !has_morph && let Some(measured) = self.skinned.get(&key) {
@@ -363,10 +360,10 @@ impl Measure<'_> {
             .len()
             .max(1)
             .checked_add(active_targets.len())
-            .ok_or(ReadError::TooLarge)?;
+            .ok_or_else(ReadError::too_large)?;
         let steps = unique_len
             .checked_mul(per_vertex_work)
-            .ok_or(ReadError::TooLarge)?;
+            .ok_or_else(ReadError::too_large)?;
         self.charge_steps(steps)?;
         if !has_morph {
             self.budget.charge(Some(
@@ -385,12 +382,12 @@ impl Measure<'_> {
         Ok(measured)
     }
 
-    fn charge_steps(&mut self, steps: usize) -> Result<(), ReadError> {
+    fn charge_steps(&mut self, steps: usize) -> ReadResult<()> {
         self.placed = self
             .placed
             .checked_add(steps)
             .filter(|placed| *placed <= MOST_PLACED_VERTICES)
-            .ok_or(ReadError::TooLarge)?;
+            .ok_or_else(ReadError::too_large)?;
         Ok(())
     }
 }
@@ -440,10 +437,10 @@ fn skinned(
     referenced: &[u32],
     active_targets: &[(&[[f32; 3]], f32)],
     skinning: &[Matrix],
-) -> Result<(Bounds, bool), ReadError> {
+) -> ReadResult<(Bounds, bool)> {
     let skinning_of = |joint: u16| {
         skinning.get(usize::from(joint)).ok_or_else(|| {
-            ReadError::damaged("a vertex is bound to a joint its skin does not have")
+            ReadError::damaged_box("a vertex is bound to a joint its skin does not have")
         })
     };
     let has_morph = !active_targets.is_empty();
@@ -495,7 +492,7 @@ fn finite(matrix: &Matrix) -> bool {
 /// A point the transforms moved, refused when they sent it past any number.
 /// `Bounds` skips a coordinate that is not a number, so without this a draw
 /// placed nowhere would pass beside a good one.
-fn placed(point: [f32; 3]) -> Result<[f32; 3], ReadError> {
+fn placed(point: [f32; 3]) -> ReadResult<[f32; 3]> {
     if point.iter().all(|value| value.is_finite()) {
         Ok(point)
     } else {
@@ -503,8 +500,10 @@ fn placed(point: [f32; 3]) -> Result<[f32; 3], ReadError> {
     }
 }
 
-fn beyond_any_size() -> ReadError {
-    ReadError::damaged("its transforms place it beyond any size")
+#[cold]
+#[inline(never)]
+fn beyond_any_size() -> Box<ReadError> {
+    ReadError::damaged_box("its transforms place it beyond any size")
 }
 
 #[cfg(test)]
@@ -613,7 +612,7 @@ mod tests {
         let too_small_for_seen = Budget::new(seen_bytes - 1);
         let mut measure = new_measure(&too_small_for_seen);
         assert_eq!(
-            measure.ensure_referenced(&primitive),
+            measure.ensure_referenced(&primitive).map_err(|e| *e),
             Err(ReadError::TooLarge)
         );
         assert_eq!(too_small_for_seen.remaining(), seen_bytes - 1);
@@ -625,7 +624,7 @@ mod tests {
         let too_small_for_unique = Budget::new(total_bytes - 1);
         let mut measure = new_measure(&too_small_for_unique);
         assert_eq!(
-            measure.ensure_referenced(&primitive),
+            measure.ensure_referenced(&primitive).map_err(|e| *e),
             Err(ReadError::TooLarge)
         );
         assert_eq!(too_small_for_unique.remaining(), unique_bytes - 1);
@@ -676,7 +675,7 @@ mod tests {
             .ensure_referenced(&smaller)
             .expect("initial smaller primitive succeeds");
         assert_eq!(
-            measure.ensure_referenced(&primitive),
+            measure.ensure_referenced(&primitive).map_err(|e| *e),
             Err(ReadError::TooLarge)
         );
         assert_eq!(short_for_full_seen.remaining(), seen_bytes - 1);
@@ -788,7 +787,10 @@ mod tests {
         );
 
         let short = Budget::new(exact_cost - 1);
-        assert_eq!(flatten(&model, &short), Err(ReadError::TooLarge));
+        assert_eq!(
+            flatten(&model, &short).map_err(|e| *e),
+            Err(ReadError::TooLarge)
+        );
 
         let exact = Budget::new(exact_cost);
         let (draws, bounds) = flatten(&model, &exact).expect("exact budget succeeds");
@@ -818,7 +820,10 @@ mod tests {
             );
 
             let short = Budget::new(exact_cost - 1);
-            assert_eq!(flatten(&model, &short), Err(ReadError::TooLarge));
+            assert_eq!(
+                flatten(&model, &short).map_err(|e| *e),
+                Err(ReadError::TooLarge)
+            );
 
             let exact = Budget::new(exact_cost);
             let (draws, bounds) = flatten(&model, &exact).expect("exact budget succeeds");

@@ -179,7 +179,7 @@ pub fn scene3d_shadow_shader_rstb() -> &'static [u8] {
 
 /// Reads a binary glTF (`.glb`) or self-contained `.gltf` (with embedded `data:` URIs).
 pub fn read(bytes: &[u8]) -> Result<Model, ReadError> {
-    read_within(bytes, &Budget::for_file(bytes.len()))
+    read_within(bytes, &Budget::for_file(bytes.len())).map_err(|e| *e)
 }
 
 /// Extracts the deduplicated raw encoded texture images (`PNG` / `JPEG`)
@@ -194,10 +194,10 @@ pub fn read(bytes: &[u8]) -> Result<Model, ReadError> {
 /// or `BakedModel3d::from_glb_with_images` even when `software-decoders` is
 /// disabled.
 pub fn extract_encoded_images(bytes: &[u8]) -> Result<Vec<Image>, ReadError> {
-    extract_encoded_images_within(bytes, &Budget::for_file(bytes.len()))
+    extract_encoded_images_within(bytes, &Budget::for_file(bytes.len())).map_err(|e| *e)
 }
 
-fn extract_encoded_images_within(bytes: &[u8], budget: &Budget) -> Result<Vec<Image>, ReadError> {
+fn extract_encoded_images_within(bytes: &[u8], budget: &Budget) -> error::ReadResult<Vec<Image>> {
     let container = container::open(bytes)?;
     let head = json::parse_bytes(container.json, Some(budget), schema::Head::parse)?;
     model::check_asset(head.asset.as_ref())?;
@@ -210,7 +210,7 @@ fn extract_encoded_images_within(bytes: &[u8], budget: &Budget) -> Result<Vec<Im
     Ok(images)
 }
 
-fn read_within(bytes: &[u8], budget: &Budget) -> Result<Model, ReadError> {
+fn read_within(bytes: &[u8], budget: &Budget) -> error::ReadResult<Model> {
     let container = container::open(bytes)?;
     let head = json::parse_bytes(container.json, Some(budget), schema::Head::parse)?;
     model::check_asset(head.asset.as_ref())?;
@@ -426,6 +426,9 @@ mod tests {
             "morph target delta buffers must be charged against Budget (cost={exact_cost})"
         );
         let short = Budget::new(exact_cost - 1);
-        assert_eq!(read_within(&glb, &short), Err(ReadError::TooLarge));
+        assert_eq!(
+            read_within(&glb, &short).map_err(|e| *e),
+            Err(ReadError::TooLarge)
+        );
     }
 }

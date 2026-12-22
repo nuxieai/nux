@@ -3,12 +3,12 @@ use super::*;
 
 #[cold]
 #[inline(never)]
-fn invalid_enum(kind: &str, value: &str) -> Error {
-    Error::runtime(format!("invalid {kind}: {value}"))
+fn invalid_enum(kind: &str, value: &str) -> Box<Error> {
+    ore_runtime_fmt(format_args!("invalid {kind}: {value}"))
 }
 
 #[inline(never)]
-pub(super) fn lookup_enum_name(value: &str, kind: &str, names: &[&str]) -> Result<usize> {
+pub(super) fn lookup_enum_name(value: &str, kind: &str, names: &[&str]) -> OreResult<usize> {
     names
         .iter()
         .position(|candidate| *candidate == value)
@@ -16,12 +16,12 @@ pub(super) fn lookup_enum_name(value: &str, kind: &str, names: &[&str]) -> Resul
 }
 
 #[inline(never)]
-pub(super) fn buffer_usage(value: &str) -> Result<BufferUsage> {
+pub(super) fn buffer_usage(value: &str) -> OreResult<BufferUsage> {
     match value {
         "vertex" => Ok(BufferUsage::vertex),
         "index" => Ok(BufferUsage::index),
         "uniform" => Ok(BufferUsage::uniform),
-        _ => Err(Error::runtime(format!(
+        _ => Err(ore_runtime_fmt(format_args!(
             "invalid BufferUsage '{value}' (expected 'vertex', 'index', or 'uniform')"
         ))),
     }
@@ -78,7 +78,7 @@ const TEXTURE_FORMAT_VALUES: &[TextureFormat] = &[
 ];
 
 #[inline(never)]
-pub(super) fn texture_format(value: &str) -> Result<TextureFormat> {
+pub(super) fn texture_format(value: &str) -> OreResult<TextureFormat> {
     let idx = lookup_enum_name(value, "TextureFormat", TEXTURE_FORMAT_NAMES)?;
     TEXTURE_FORMAT_VALUES
         .get(idx)
@@ -92,7 +92,7 @@ pub(super) fn opt_texture_format(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "TextureFormat", TEXTURE_FORMAT_NAMES)?
         && let Some(val) = TEXTURE_FORMAT_VALUES.get(idx).copied()
     {
@@ -110,7 +110,7 @@ const TEXTURE_TYPE_VALUES: &[TextureType] = &[
 ];
 
 #[inline(never)]
-pub(super) fn texture_type(value: &str) -> Result<TextureType> {
+pub(super) fn texture_type(value: &str) -> OreResult<TextureType> {
     let idx = lookup_enum_name(value, "TextureType", TEXTURE_TYPE_NAMES)?;
     TEXTURE_TYPE_VALUES
         .get(idx)
@@ -124,7 +124,7 @@ pub(super) fn opt_texture_type(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "TextureType", TEXTURE_TYPE_NAMES)?
         && let Some(val) = TEXTURE_TYPE_VALUES.get(idx).copied()
     {
@@ -155,7 +155,7 @@ const COMPARE_VALUES: &[CompareFunction] = &[
 ];
 
 #[inline(never)]
-pub(super) fn compare(value: &str) -> Result<CompareFunction> {
+pub(super) fn compare(value: &str) -> OreResult<CompareFunction> {
     let idx = lookup_enum_name(value, "CompareFunction", COMPARE_NAMES)?;
     COMPARE_VALUES
         .get(idx)
@@ -169,7 +169,7 @@ pub(super) fn opt_compare(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "CompareFunction", COMPARE_NAMES)?
         && let Some(val) = COMPARE_VALUES.get(idx).copied()
     {
@@ -187,7 +187,7 @@ pub(super) fn opt_filter(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "Filter", FILTER_NAMES)?
         && let Some(val) = FILTER_VALUES.get(idx).copied()
     {
@@ -209,7 +209,7 @@ pub(super) fn opt_wrap_mode(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "WrapMode", WRAP_MODE_NAMES)?
         && let Some(val) = WRAP_MODE_VALUES.get(idx).copied()
     {
@@ -247,7 +247,7 @@ pub(super) fn opt_vertex_format(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "VertexFormat", VERTEX_FORMAT_NAMES)?
         && let Some(val) = VERTEX_FORMAT_VALUES.get(idx).copied()
     {
@@ -265,7 +265,7 @@ pub(super) fn opt_cull_mode(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "CullMode", CULL_MODE_NAMES)?
         && let Some(val) = CULL_MODE_VALUES.get(idx).copied()
     {
@@ -295,7 +295,7 @@ pub(super) fn opt_topology(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "PrimitiveTopology", TOPOLOGY_NAMES)?
         && let Some(val) = TOPOLOGY_VALUES.get(idx).copied()
     {
@@ -341,7 +341,7 @@ pub(super) fn opt_blend_factor(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "BlendFactor", BLEND_FACTOR_NAMES)?
         && let Some(val) = BLEND_FACTOR_VALUES.get(idx).copied()
     {
@@ -365,7 +365,7 @@ pub(super) fn opt_blend_op(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "BlendOp", BLEND_OP_NAMES)?
         && let Some(val) = BLEND_OP_VALUES.get(idx).copied()
     {
@@ -383,7 +383,7 @@ pub(super) fn opt_winding(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "FaceWinding", WINDING_NAMES)?
         && let Some(val) = WINDING_VALUES.get(idx).copied()
     {
@@ -419,7 +419,7 @@ pub(super) fn opt_stencil_op(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<()> {
+) -> OreResult<()> {
     if let Some(idx) = opt_enum_index(table, loan, key, "StencilOp", STENCIL_OP_NAMES)?
         && let Some(val) = STENCIL_OP_VALUES.get(idx).copied()
     {

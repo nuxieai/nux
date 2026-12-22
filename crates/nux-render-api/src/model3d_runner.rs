@@ -16,18 +16,20 @@ use nux_ore_metal::context::{ContextApi, ShaderTarget};
 use nux_ore_metal::gpu_resource::AnyResourceHandle;
 use nux_ore_metal::ore_cmd::ore_deferred_render_pass::beginRecordedRenderPass;
 use nux_ore_metal::types::{
-    BindGroupDesc, BlendFactor, BlendOp, BlendState, BufferDesc, BufferUsage, ClearColor,
-    ColorAttachment, ColorTargetState, ColorWriteMask, CompareFunction, CullMode,
-    DepthStencilAttachment, DepthStencilState, FaceWinding, Filter, IndexFormat, LoadOp,
-    PipelineDesc, PrimitiveTopology, RenderPassDesc, SampEntry, SamplerDesc, StoreOp, TexEntry,
-    TextureAspect, TextureDataDesc, TextureDesc, TextureFormat, TextureViewDesc,
-    TextureViewDimension, UBOEntry, VertexAttribute, VertexBufferLayout, VertexFormat,
+    BlendFactor, BlendOp, BlendState, BufferUsage, ClearColor, ColorAttachment, ColorTargetState,
+    ColorWriteMask, CompareFunction, CullMode, DepthStencilAttachment, DepthStencilState,
+    FaceWinding, Filter, IndexFormat, LoadOp, PipelineDesc, PrimitiveTopology, RenderPassDesc,
+    SampEntry, SamplerDesc, StoreOp, TexEntry, TextureAspect, TextureDataDesc, TextureDesc,
+    TextureFormat, TextureViewDesc, UBOEntry, VertexAttribute, VertexBufferLayout, VertexFormat,
     VertexStepMode, WrapMode,
 };
 use sha2::{Digest, Sha256};
 
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
-use crate::shader_hook_runner::{RetainedTarget, decode_hook_artifact, ensure_retained_target};
+use crate::shader_hook_runner::{
+    RetainedTarget, decode_hook_artifact, ensure_retained_target, ensure_sized_ore_buffer,
+    ensure_ubo_pool, make_ore_bind_group, make_ore_buffer, make_render_target_texture_and_view,
+};
 use crate::{
     Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection, GpuCanvasShaderProfile,
     GpuCanvasShaderProvenance, GpuCanvasShaderStage, OreContextHandle, RenderCanvasHandle,
@@ -242,14 +244,8 @@ pub(crate) struct UploadedModelAsset {
 struct CompiledPbrPipelines {
     _shader: ExactGpuCanvasShaderOccurrence,
     group0_layout: AnyResourceHandle,
-    opaque_ccw: AnyResourceHandle,
-    opaque_cw: AnyResourceHandle,
-    opaque_double_sided_ccw: AnyResourceHandle,
-    opaque_double_sided_cw: AnyResourceHandle,
-    blend_ccw: AnyResourceHandle,
-    blend_cw: AnyResourceHandle,
-    blend_double_sided_ccw: AnyResourceHandle,
-    blend_double_sided_cw: AnyResourceHandle,
+    /// Indexed by `usize::from(alpha_blend) * 4 + usize::from(double_sided) * 2 + usize::from(mirrored)`.
+    variants: Vec<AnyResourceHandle>,
 }
 
 impl CompiledPbrPipelines {
@@ -259,16 +255,10 @@ impl CompiledPbrPipelines {
         double_sided: bool,
         mirrored: bool,
     ) -> &AnyResourceHandle {
-        match (alpha_blend, double_sided, mirrored) {
-            (false, true, false) => &self.opaque_double_sided_ccw,
-            (false, true, true) => &self.opaque_double_sided_cw,
-            (false, false, false) => &self.opaque_ccw,
-            (false, false, true) => &self.opaque_cw,
-            (true, true, false) => &self.blend_double_sided_ccw,
-            (true, true, true) => &self.blend_double_sided_cw,
-            (true, false, false) => &self.blend_ccw,
-            (true, false, true) => &self.blend_cw,
-        }
+        let idx = usize::from(alpha_blend) * 4
+            + usize::from(double_sided) * 2
+            + usize::from(mirrored);
+        &self.variants[idx]
     }
 }
 
@@ -494,87 +484,20 @@ impl Model3dGpuCache {
                 // Stage all fallible allocations BEFORE inserting/extending `assets_map`
                 // so a mid-upload GPU allocation failure never publishes a partial asset.
                 let mut ctx = ore.borrow_mut();
-                let mut new_primitives =
-                    Vec::with_capacity(params.primitives.len().saturating_sub(existing_prims));
-                for prim in params.primitives.iter().skip(existing_prims) {
-                    if prim.vertex_bytes.is_empty()
-                        || prim.index_bytes.is_empty()
-                        || prim.index_count == 0
-                    {
-                        new_primitives.push(None);
-                        continue;
-                    }
-                    ctx.clearLastError();
-                    let vb = ctx
-                        .makeBuffer(&BufferDesc {
-                            usage: BufferUsage::vertex,
-                            size: prim.vertex_bytes.len() as u32,
-                            data: Some(prim.vertex_bytes),
-                            immutable: true,
-                            label: Some("nux.model3d.vb"),
-                        })
-                        .ok_or_else(|| {
-                            format!("model3d vertex buffer failed: {}", ctx.lastError())
-                        })?;
-                    ctx.clearLastError();
-                    let ib = ctx
-                        .makeBuffer(&BufferDesc {
-                            usage: BufferUsage::index,
-                            size: prim.index_bytes.len() as u32,
-                            data: Some(prim.index_bytes),
-                            immutable: true,
-                            label: Some("nux.model3d.ib"),
-                        })
-                        .ok_or_else(|| {
-                            format!("model3d index buffer failed: {}", ctx.lastError())
-                        })?;
-                    new_primitives.push(Some(UploadedPrimitive {
-                        vertex_buffer: vb,
-                        index_buffer: ib,
-                        index_count: prim.index_count,
-                    }));
-                }
-                let mut new_images =
-                    Vec::with_capacity(params.images.len().saturating_sub(existing_imgs));
-                for img in params.images.iter().skip(existing_imgs) {
-                    let valid_pixels = img.width > 0
-                        && img.height > 0
-                        && (img.width as usize)
-                            .checked_mul(img.height as usize)
-                            .and_then(|n| n.checked_mul(4))
-                            .is_some_and(|expected| img.rgba_pixels.len() == expected);
-                    let uploaded_img = if !valid_pixels {
-                        None
-                    } else {
-                        // Propagate transient GPU upload failures so the shared asset
-                        // cache does not permanently retain missing textures.
-                        Some(upload_rgba_texture_with_mipmaps(&mut *ctx, *img)?)
-                    };
-                    new_images.push(uploaded_img);
-                }
-                let mut new_textures =
-                    Vec::with_capacity(params.textures.len().saturating_sub(existing_texs));
-                let existing_entry = assets_map.get(&params.asset_id);
-                for tex in params.textures.iter().skip(existing_texs) {
-                    let has_img = if tex.image_index < existing_imgs {
-                        existing_entry
-                            .and_then(|e| e.images.get(tex.image_index))
-                            .is_some_and(Option::is_some)
-                    } else {
-                        new_images
-                            .get(tex.image_index - existing_imgs)
-                            .is_some_and(Option::is_some)
-                    };
-                    let uploaded_tex = if has_img {
-                        Some(UploadedModelTexture {
-                            image_index: tex.image_index,
-                            sampler: make_model3d_sampler(&mut *ctx, tex.sampler)?,
-                        })
-                    } else {
-                        None
-                    };
-                    new_textures.push(uploaded_tex);
-                }
+                let existing_images = assets_map
+                    .get(&params.asset_id)
+                    .map_or(&[][..], |e| e.images.as_slice());
+                let (new_primitives, new_images, new_textures) = upload_model_asset_slices(
+                    &mut *ctx,
+                    &params.primitives[existing_prims..],
+                    &params.images[existing_imgs..],
+                    &params.textures[existing_texs..],
+                    existing_images,
+                    "nux.model3d.vb",
+                    "model3d vertex buffer",
+                    "nux.model3d.ib",
+                    "model3d index buffer",
+                )?;
                 if needs_full {
                     assets_map.insert(
                         params.asset_id,
@@ -634,29 +557,14 @@ impl Model3dGpuCache {
             } else {
                 state.msaa_color = None;
             }
-            if self.fallback_white_tex.is_none() {
-                self.fallback_white_tex = Some(make_solid_1x1_texture(
-                    &mut *ctx,
-                    [255, 255, 255, 255],
-                    "nux.model3d.fallback_white",
-                )?);
-            }
-            if self.fallback_normal_tex.is_none() {
-                self.fallback_normal_tex = Some(make_solid_1x1_texture(
-                    &mut *ctx,
-                    [128, 128, 255, 255],
-                    "nux.model3d.fallback_normal",
-                )?);
-            }
-            if self.fallback_sampler.is_none() {
-                self.fallback_sampler = Some(make_model3d_sampler(
-                    &mut *ctx,
-                    Model3dSamplerSpec {
-                        mipmap_filter: None,
-                        ..Model3dSamplerSpec::default()
-                    },
-                )?);
-            }
+            ensure_default_pbr_fallbacks(
+                &mut *ctx,
+                &mut self.fallback_white_tex,
+                &mut self.fallback_normal_tex,
+                &mut self.fallback_sampler,
+                "nux.model3d.fallback_white",
+                "nux.model3d.fallback_normal",
+            )?;
             let Some((_, fallback_white_view)) = self.fallback_white_tex.as_ref() else {
                 return Ok(None);
             };
@@ -666,50 +574,31 @@ impl Model3dGpuCache {
             let Some(fallback_sampler) = self.fallback_sampler.as_ref() else {
                 return Ok(None);
             };
-            let asset_images = &uploaded_asset.images;
-            let asset_textures = &uploaded_asset.textures;
 
-            while state.draw_ubos.len() < ordered_indices.len() {
-                ctx.clearLastError();
-                let zero = [0u8; MODEL3D_UBO_BYTE_SIZE];
-                let buf = ctx
-                    .makeBuffer(&BufferDesc {
-                        usage: BufferUsage::uniform,
-                        size: MODEL3D_UBO_BYTE_SIZE as u32,
-                        data: Some(&zero),
-                        immutable: false,
-                        label: Some("nux.model3d.globals"),
-                    })
-                    .ok_or_else(|| format!("model3d UBO failed: {}", ctx.lastError()))?;
-                state.draw_ubos.push(buf);
-            }
+            let zero = [0u8; MODEL3D_UBO_BYTE_SIZE];
+            ensure_ubo_pool(
+                &mut *ctx,
+                &mut state.draw_ubos,
+                ordered_indices.len(),
+                &zero,
+                "nux.model3d.globals",
+                "model3d UBO",
+            )?;
             if state.dynamic_vbs.len() < unique_dyn_streams.len() {
                 state
                     .dynamic_vbs
                     .resize_with(unique_dyn_streams.len(), || None);
             }
             for (vb_slot, dyn_bytes) in unique_dyn_streams.iter().enumerate() {
-                let byte_len = dyn_bytes.len() as u32;
-                let needs_alloc = state.dynamic_vbs[vb_slot]
-                    .as_ref()
-                    .is_none_or(|(_, cap)| *cap < byte_len);
-                if needs_alloc {
-                    ctx.clearLastError();
-                    let vb = ctx
-                        .makeBuffer(&BufferDesc {
-                            usage: BufferUsage::vertex,
-                            size: byte_len,
-                            data: Some(dyn_bytes),
-                            immutable: false,
-                            label: Some("nux.model3d.dyn_vb"),
-                        })
-                        .ok_or_else(|| {
-                            format!("model3d dynamic vertex buffer failed: {}", ctx.lastError())
-                        })?;
-                    state.dynamic_vbs[vb_slot] = Some((vb, byte_len));
-                } else if let Some((vb, _)) = &state.dynamic_vbs[vb_slot] {
-                    let _ = vb.update(dyn_bytes, byte_len, 0);
-                }
+                ensure_sized_ore_buffer(
+                    &mut *ctx,
+                    &mut state.dynamic_vbs[vb_slot],
+                    BufferUsage::vertex,
+                    dyn_bytes,
+                    false,
+                    "nux.model3d.dyn_vb",
+                    "model3d dynamic vertex buffer",
+                )?;
             }
 
             let mut groups = Vec::with_capacity(ordered_indices.len());
@@ -724,27 +613,25 @@ impl Model3dGpuCache {
                     offset: 0,
                     size: 0,
                 }];
-                let resolve_tex = |idx: Option<usize>, use_normal_fallback: bool| {
-                    if let Some(t) = idx
-                        .and_then(|i| asset_textures.get(i))
-                        .and_then(|o| o.as_ref())
-                        && let Some(img) = asset_images.get(t.image_index).and_then(|o| o.as_ref())
-                    {
-                        (&img.view, &t.sampler)
-                    } else {
-                        let fallback_view = if use_normal_fallback {
-                            fallback_normal_view
-                        } else {
-                            fallback_white_view
-                        };
-                        (fallback_view, fallback_sampler)
-                    }
-                };
-                let (base_view, base_samp) = resolve_tex(draw.base_color_texture, false);
-                let (mr_view, mr_samp) = resolve_tex(draw.metallic_roughness_texture, false);
-                let (em_view, em_samp) = resolve_tex(draw.emissive_texture, false);
-                let (normal_view, normal_samp) = resolve_tex(draw.normal_texture, true);
-                let (occ_view, occ_samp) = resolve_tex(draw.occlusion_texture, false);
+                let [
+                    (base_view, base_samp),
+                    (mr_view, mr_samp),
+                    (em_view, em_samp),
+                    (normal_view, normal_samp),
+                    (occ_view, occ_samp),
+                ] = resolve_pbr_texture_set(
+                    Some(uploaded_asset),
+                    [
+                        draw.base_color_texture,
+                        draw.metallic_roughness_texture,
+                        draw.emissive_texture,
+                        draw.normal_texture,
+                        draw.occlusion_texture,
+                    ],
+                    fallback_white_view,
+                    fallback_normal_view,
+                    fallback_sampler,
+                );
                 let tex_entries = [
                     TexEntry {
                         slot: 1,
@@ -789,19 +676,15 @@ impl Model3dGpuCache {
                         sampler: Some(occ_samp),
                     },
                 ];
-                ctx.clearLastError();
-                let bg = ctx
-                    .makeBindGroup(&BindGroupDesc {
-                        layout: Some(&pipelines.group0_layout),
-                        ubos: &ubos,
-                        uboCount: 1,
-                        textures: &tex_entries,
-                        textureCount: tex_entries.len() as u32,
-                        samplers: &samp_entries,
-                        samplerCount: samp_entries.len() as u32,
-                        label: Some("nux.model3d.bg0"),
-                    })
-                    .ok_or_else(|| format!("model3d bind group failed: {}", ctx.lastError()))?;
+                let bg = make_ore_bind_group(
+                    &mut *ctx,
+                    &pipelines.group0_layout,
+                    &ubos,
+                    &tex_entries,
+                    &samp_entries,
+                    "nux.model3d.bg0",
+                    "model3d bind group",
+                )?;
                 groups.push(bg);
             }
             groups
@@ -812,37 +695,18 @@ impl Model3dGpuCache {
             return Ok(None);
         };
 
-        let mut pass_desc = RenderPassDesc {
-            colorCount: 1,
-            depthStencil: DepthStencilAttachment {
-                view: Some(&depth_target.view),
-                depthLoadOp: LoadOp::clear,
-                depthStoreOp: StoreOp::discard,
-                depthClearValue: 1.0,
-                stencilLoadOp: LoadOp::clear,
-                stencilStoreOp: StoreOp::discard,
-                stencilClearValue: 0,
-            },
-            label: Some(MODEL3D_LABEL),
-            ..RenderPassDesc::default()
-        };
-        let msaa_view = state.msaa_color.as_ref().map(|m| &m.view);
-        pass_desc.colorAttachments[0] = ColorAttachment {
-            view: Some(msaa_view.unwrap_or(&color_target.view)),
-            resolveTarget: msaa_view.map(|_| &color_target.view),
-            loadOp: LoadOp::clear,
-            storeOp: if msaa_view.is_some() {
-                StoreOp::discard
-            } else {
-                StoreOp::store
-            },
-            clearColor: ClearColor {
+        let pass_desc = build_color_depth_pass_desc(
+            &color_target.view,
+            state.msaa_color.as_ref().map(|m| &m.view),
+            &depth_target.view,
+            ClearColor {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
                 a: 0.0,
             },
-        };
+            MODEL3D_LABEL,
+        );
 
         if let Some(mut pass) = beginRecordedRenderPass(ore.clone(), &pass_desc) {
             for (slot_idx, &draw_idx) in ordered_indices.iter().enumerate() {
@@ -875,18 +739,14 @@ impl Model3dGpuCache {
     }
 }
 
-/// Decodes the built-in `model3d_pbr.rstb` artifact. Native Metal/Vulkan
-/// provenance is granted ONLY when `rstb_bytes` matches the exact embedded
-/// `BUILTIN_MODEL3D_PBR_SHA256` digest.
-pub fn decode_builtin_pbr_artifact(
+pub(crate) fn decode_builtin_verified_artifact(
+    asset_id: u32,
     rstb_bytes: &[u8],
+    trusted_digests: &[[u8; 32]],
     profile: GpuCanvasShaderProfile,
 ) -> Result<GpuCanvasShaderArtifact, String> {
     let digest: [u8; 32] = Sha256::digest(rstb_bytes).into();
-    let provenance = if digest == BUILTIN_MODEL3D_PBR_SHA256
-        || digest == BUILTIN_MODEL3D_PBR_APPLE_METAL_SHA256
-        || digest == BUILTIN_MODEL3D_PBR_ANDROID_VULKAN_SHA256
-    {
+    let provenance = if trusted_digests.contains(&digest) {
         Some(GpuCanvasShaderProvenance {
             artifact_size: rstb_bytes.len() as u64,
             artifact_sha256: digest,
@@ -894,7 +754,255 @@ pub fn decode_builtin_pbr_artifact(
     } else {
         None
     };
-    decode_hook_artifact(MODEL3D_SHADER_ASSET_ID, rstb_bytes, provenance, profile)
+    decode_hook_artifact(asset_id, rstb_bytes, provenance, profile)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn upload_model_asset_slices(
+    ctx: &mut dyn ContextApi,
+    primitives: &[Model3dMeshPrimitiveData<'_>],
+    images: &[Model3dImageData<'_>],
+    textures: &[Model3dTextureData],
+    existing_images: &[Option<UploadedModelImage>],
+    vb_label: &str,
+    vb_err: &str,
+    ib_label: &str,
+    ib_err: &str,
+) -> Result<
+    (
+        Vec<Option<UploadedPrimitive>>,
+        Vec<Option<UploadedModelImage>>,
+        Vec<Option<UploadedModelTexture>>,
+    ),
+    String,
+> {
+    let mut new_primitives = Vec::with_capacity(primitives.len());
+    for prim in primitives {
+        if prim.vertex_bytes.is_empty() || prim.index_bytes.is_empty() || prim.index_count == 0 {
+            new_primitives.push(None);
+            continue;
+        }
+        let vb = make_ore_buffer(
+            ctx,
+            BufferUsage::vertex,
+            prim.vertex_bytes,
+            true,
+            vb_label,
+            vb_err,
+        )?;
+        let ib = make_ore_buffer(
+            ctx,
+            BufferUsage::index,
+            prim.index_bytes,
+            true,
+            ib_label,
+            ib_err,
+        )?;
+        new_primitives.push(Some(UploadedPrimitive {
+            vertex_buffer: vb,
+            index_buffer: ib,
+            index_count: prim.index_count,
+        }));
+    }
+
+    let mut new_images = Vec::with_capacity(images.len());
+    for img in images {
+        let valid_pixels = img.width > 0
+            && img.height > 0
+            && (img.width as usize)
+                .checked_mul(img.height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .is_some_and(|expected| img.rgba_pixels.len() == expected);
+        let uploaded_img = if !valid_pixels {
+            None
+        } else {
+            // Propagate transient GPU upload failures so the shared asset
+            // cache does not permanently retain missing textures.
+            Some(upload_rgba_texture_with_mipmaps(ctx, *img)?)
+        };
+        new_images.push(uploaded_img);
+    }
+
+    let existing_img_count = existing_images.len();
+    let mut new_textures = Vec::with_capacity(textures.len());
+    for tex in textures {
+        let has_img = if tex.image_index < existing_img_count {
+            existing_images
+                .get(tex.image_index)
+                .is_some_and(Option::is_some)
+        } else {
+            new_images
+                .get(tex.image_index - existing_img_count)
+                .is_some_and(Option::is_some)
+        };
+        let uploaded_tex = if has_img {
+            Some(UploadedModelTexture {
+                image_index: tex.image_index,
+                sampler: make_model3d_sampler(ctx, tex.sampler)?,
+            })
+        } else {
+            None
+        };
+        new_textures.push(uploaded_tex);
+    }
+    Ok((new_primitives, new_images, new_textures))
+}
+
+pub(crate) fn ensure_default_pbr_fallbacks(
+    ctx: &mut dyn ContextApi,
+    white: &mut Option<(AnyResourceHandle, AnyResourceHandle)>,
+    normal: &mut Option<(AnyResourceHandle, AnyResourceHandle)>,
+    sampler: &mut Option<AnyResourceHandle>,
+    white_label: &str,
+    normal_label: &str,
+) -> Result<(), String> {
+    if white.is_none() {
+        *white = Some(make_solid_1x1_texture(
+            ctx,
+            [255, 255, 255, 255],
+            white_label,
+        )?);
+    }
+    if normal.is_none() {
+        *normal = Some(make_solid_1x1_texture(
+            ctx,
+            [128, 128, 255, 255],
+            normal_label,
+        )?);
+    }
+    if sampler.is_none() {
+        *sampler = Some(make_model3d_sampler(
+            ctx,
+            Model3dSamplerSpec {
+                mipmap_filter: None,
+                ..Model3dSamplerSpec::default()
+            },
+        )?);
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_pbr_texture<'a>(
+    asset: Option<&'a UploadedModelAsset>,
+    idx: Option<usize>,
+    fallback_view: &'a AnyResourceHandle,
+    fallback_sampler: &'a AnyResourceHandle,
+) -> (&'a AnyResourceHandle, &'a AnyResourceHandle) {
+    if let Some(asset) = asset
+        && let Some(t) = idx
+            .and_then(|i| asset.textures.get(i))
+            .and_then(|o| o.as_ref())
+        && let Some(img) = asset.images.get(t.image_index).and_then(|o| o.as_ref())
+    {
+        (&img.view, &t.sampler)
+    } else {
+        (fallback_view, fallback_sampler)
+    }
+}
+
+pub(crate) fn resolve_pbr_texture_set<'a>(
+    asset: Option<&'a UploadedModelAsset>,
+    indices: [Option<usize>; 5],
+    fallback_white: &'a AnyResourceHandle,
+    fallback_normal: &'a AnyResourceHandle,
+    fallback_sampler: &'a AnyResourceHandle,
+) -> [(&'a AnyResourceHandle, &'a AnyResourceHandle); 5] {
+    [
+        resolve_pbr_texture(asset, indices[0], fallback_white, fallback_sampler),
+        resolve_pbr_texture(asset, indices[1], fallback_white, fallback_sampler),
+        resolve_pbr_texture(asset, indices[2], fallback_white, fallback_sampler),
+        resolve_pbr_texture(asset, indices[3], fallback_normal, fallback_sampler),
+        resolve_pbr_texture(asset, indices[4], fallback_white, fallback_sampler),
+    ]
+}
+
+pub(crate) fn build_color_depth_pass_desc<'a>(
+    color_view: &'a AnyResourceHandle,
+    msaa_view: Option<&'a AnyResourceHandle>,
+    depth_view: &'a AnyResourceHandle,
+    clear_color: ClearColor,
+    label: &'a str,
+) -> RenderPassDesc<'a> {
+    let mut pass_desc = RenderPassDesc {
+        colorCount: 1,
+        depthStencil: DepthStencilAttachment {
+            view: Some(depth_view),
+            depthLoadOp: LoadOp::clear,
+            depthStoreOp: StoreOp::discard,
+            depthClearValue: 1.0,
+            stencilLoadOp: LoadOp::clear,
+            stencilStoreOp: StoreOp::discard,
+            stencilClearValue: 0,
+        },
+        label: Some(label),
+        ..RenderPassDesc::default()
+    };
+    pass_desc.colorAttachments[0] = ColorAttachment {
+        view: Some(msaa_view.unwrap_or(color_view)),
+        resolveTarget: msaa_view.map(|_| color_view),
+        loadOp: LoadOp::clear,
+        storeOp: if msaa_view.is_some() {
+            StoreOp::discard
+        } else {
+            StoreOp::store
+        },
+        clearColor: clear_color,
+    };
+    pass_desc
+}
+
+pub(crate) fn pbr_vertex_attributes() -> [VertexAttribute; 5] {
+    [
+        VertexAttribute {
+            offset: 0,
+            shaderSlot: 0,
+            format: VertexFormat::float3,
+            pad: [0; 3],
+        },
+        VertexAttribute {
+            offset: 12,
+            shaderSlot: 1,
+            format: VertexFormat::float3,
+            pad: [0; 3],
+        },
+        VertexAttribute {
+            offset: 24,
+            shaderSlot: 2,
+            format: VertexFormat::float2,
+            pad: [0; 3],
+        },
+        VertexAttribute {
+            offset: 32,
+            shaderSlot: 3,
+            format: VertexFormat::float4,
+            pad: [0; 3],
+        },
+        VertexAttribute {
+            offset: 48,
+            shaderSlot: 4,
+            format: VertexFormat::float2,
+            pad: [0; 3],
+        },
+    ]
+}
+
+/// Decodes the built-in `model3d_pbr.rstb` artifact. Native Metal/Vulkan
+/// provenance is granted ONLY when `rstb_bytes` matches the exact embedded
+/// `BUILTIN_MODEL3D_PBR_SHA256` digest.
+pub fn decode_builtin_pbr_artifact(
+    rstb_bytes: &[u8],
+    profile: GpuCanvasShaderProfile,
+) -> Result<GpuCanvasShaderArtifact, String> {
+    decode_builtin_verified_artifact(
+        MODEL3D_SHADER_ASSET_ID,
+        rstb_bytes,
+        &[
+            BUILTIN_MODEL3D_PBR_SHA256,
+            BUILTIN_MODEL3D_PBR_APPLE_METAL_SHA256,
+            BUILTIN_MODEL3D_PBR_ANDROID_VULKAN_SHA256,
+        ],
+        profile,
+    )
 }
 
 fn map_wrap_mode(mode: Model3dAddressMode) -> WrapMode {
@@ -1158,32 +1266,17 @@ pub(crate) fn ensure_depth_target_msaa(
     {
         return Ok(());
     }
-    ctx.clearLastError();
-    let tex = ctx
-        .makeTexture(&TextureDesc {
-            width,
-            height,
-            depthOrArrayLayers: 1,
-            format: TextureFormat::depth32float,
-            renderTarget: true,
-            numMipmaps: 1,
-            sampleCount: samples,
-            label: Some("nux.model3d.depth"),
-            ..TextureDesc::default()
-        })
-        .ok_or_else(|| format!("model3d depth texture failed: {}", ctx.lastError()))?;
-    ctx.clearLastError();
-    let view = ctx
-        .makeTextureView(&TextureViewDesc {
-            texture: Some(&tex),
-            dimension: TextureViewDimension::texture2D,
-            aspect: TextureAspect::depthOnly,
-            baseMipLevel: 0,
-            mipCount: 1,
-            baseLayer: 0,
-            layerCount: 1,
-        })
-        .ok_or_else(|| format!("model3d depth view failed: {}", ctx.lastError()))?;
+    let (tex, view) = make_render_target_texture_and_view(
+        ctx,
+        width,
+        height,
+        TextureFormat::depth32float,
+        samples,
+        TextureAspect::depthOnly,
+        "nux.model3d.depth",
+        "model3d depth texture",
+        "model3d depth view",
+    )?;
     *slot = Some(RetainedDepthTarget {
         _texture: tex,
         view,
@@ -1209,32 +1302,17 @@ pub(crate) fn ensure_msaa_color_target(
     }) {
         return Ok(());
     }
-    ctx.clearLastError();
-    let tex = ctx
-        .makeTexture(&TextureDesc {
-            width,
-            height,
-            depthOrArrayLayers: 1,
-            format,
-            renderTarget: true,
-            numMipmaps: 1,
-            sampleCount: samples,
-            label: Some(label),
-            ..TextureDesc::default()
-        })
-        .ok_or_else(|| format!("{label} texture failed: {}", ctx.lastError()))?;
-    ctx.clearLastError();
-    let view = ctx
-        .makeTextureView(&TextureViewDesc {
-            texture: Some(&tex),
-            dimension: TextureViewDimension::texture2D,
-            aspect: TextureAspect::all,
-            baseMipLevel: 0,
-            mipCount: 1,
-            baseLayer: 0,
-            layerCount: 1,
-        })
-        .ok_or_else(|| format!("{label} view failed: {}", ctx.lastError()))?;
+    let (tex, view) = make_render_target_texture_and_view(
+        ctx,
+        width,
+        height,
+        format,
+        samples,
+        TextureAspect::all,
+        label,
+        &format!("{label} texture"),
+        &format!("{label} view"),
+    )?;
     *slot = Some(RetainedMsaaColorTarget {
         _texture: tex,
         view,
@@ -1297,38 +1375,7 @@ fn compile_pbr_pipelines(
     .ok_or_else(|| "model3d PBR missing Group 0 bind group layout".to_owned())?;
 
     let layout_refs = [Some(&group0_layout)];
-    let attrs = [
-        VertexAttribute {
-            offset: 0,
-            shaderSlot: 0,
-            format: VertexFormat::float3,
-            pad: [0; 3],
-        },
-        VertexAttribute {
-            offset: 12,
-            shaderSlot: 1,
-            format: VertexFormat::float3,
-            pad: [0; 3],
-        },
-        VertexAttribute {
-            offset: 24,
-            shaderSlot: 2,
-            format: VertexFormat::float2,
-            pad: [0; 3],
-        },
-        VertexAttribute {
-            offset: 32,
-            shaderSlot: 3,
-            format: VertexFormat::float4,
-            pad: [0; 3],
-        },
-        VertexAttribute {
-            offset: 48,
-            shaderSlot: 4,
-            format: VertexFormat::float2,
-            pad: [0; 3],
-        },
-    ];
+    let attrs = pbr_vertex_attributes();
     let buffers = [VertexBufferLayout {
         stride: MODEL3D_VERTEX_STRIDE,
         stepMode: VertexStepMode::vertex,
@@ -1345,10 +1392,15 @@ fn compile_pbr_pipelines(
         alphaOp: BlendOp::add,
     };
 
-    let mut build_variant = |alpha_blend: bool,
-                             double_sided: bool,
-                             winding: FaceWinding|
-     -> Result<AnyResourceHandle, String> {
+    let mut variants = Vec::with_capacity(8);
+    for idx in 0..8usize {
+        let alpha_blend = (idx & 4) != 0;
+        let double_sided = (idx & 2) != 0;
+        let winding = if (idx & 1) != 0 {
+            FaceWinding::clockwise
+        } else {
+            FaceWinding::counterClockwise
+        };
         let mut desc = PipelineDesc {
             vertexModule: Some(&vs_mod),
             vertexEntryPoint: Some(vs_entry.as_str()),
@@ -1384,30 +1436,16 @@ fn compile_pbr_pipelines(
             writeMask: ColorWriteMask::all,
         };
         let mut error = String::new();
-        ctx.makePipeline(&desc, Some(&mut error))
-            .ok_or_else(|| format!("model3d PBR pipeline failed: {error}"))
-    };
-
-    let opaque_ccw = build_variant(false, false, FaceWinding::counterClockwise)?;
-    let opaque_cw = build_variant(false, false, FaceWinding::clockwise)?;
-    let opaque_double_sided_ccw = build_variant(false, true, FaceWinding::counterClockwise)?;
-    let opaque_double_sided_cw = build_variant(false, true, FaceWinding::clockwise)?;
-    let blend_ccw = build_variant(true, false, FaceWinding::counterClockwise)?;
-    let blend_cw = build_variant(true, false, FaceWinding::clockwise)?;
-    let blend_double_sided_ccw = build_variant(true, true, FaceWinding::counterClockwise)?;
-    let blend_double_sided_cw = build_variant(true, true, FaceWinding::clockwise)?;
+        let pipe = ctx
+            .makePipeline(&desc, Some(&mut error))
+            .ok_or_else(|| format!("model3d PBR pipeline failed: {error}"))?;
+        variants.push(pipe);
+    }
 
     Ok(CompiledPbrPipelines {
         _shader: shader,
         group0_layout,
-        opaque_ccw,
-        opaque_cw,
-        opaque_double_sided_ccw,
-        opaque_double_sided_cw,
-        blend_ccw,
-        blend_cw,
-        blend_double_sided_ccw,
-        blend_double_sided_cw,
+        variants,
     })
 }
 

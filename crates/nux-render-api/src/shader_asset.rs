@@ -74,6 +74,25 @@ impl std::fmt::Display for ShaderAssetError {
 impl std::error::Error for ShaderAssetError {}
 
 type Result<T> = std::result::Result<T, ShaderAssetError>;
+type CursorResult<T> = std::result::Result<T, ()>;
+
+#[cold]
+#[inline(never)]
+fn asset_err_str(msg: &str) -> ShaderAssetError {
+    ShaderAssetError::new(msg)
+}
+
+#[cold]
+#[inline(never)]
+fn asset_err_fmt(args: std::fmt::Arguments<'_>) -> ShaderAssetError {
+    ShaderAssetError::new(std::fmt::format(args))
+}
+
+#[cold]
+#[inline(never)]
+fn rstb_malformed() -> ShaderAssetError {
+    ShaderAssetError::new("ShaderAsset RSTB table is malformed")
+}
 
 /// The RSTB v4 table inside one signed-content envelope (`[flags:1]
 /// [signature:64 if signed] [content]`), read exactly as the runtime's
@@ -94,28 +113,30 @@ impl<'a> RstbIndex<'a> {
     pub fn parse(artifact: &'a [u8]) -> Result<Self> {
         let (&flags, rest) = artifact
             .split_first()
-            .ok_or_else(|| ShaderAssetError::new("signed-content envelope is empty"))?;
+            .ok_or_else(|| asset_err_str("signed-content envelope is empty"))?;
         let content = if flags & 0x80 == 0 {
             rest
         } else {
             rest.get(ENVELOPE_SIGNATURE_BYTES..).ok_or_else(|| {
-                ShaderAssetError::new("signed-content envelope truncated before signature end")
+                asset_err_str("signed-content envelope truncated before signature end")
             })?
         };
-        let malformed = || ShaderAssetError::new("ShaderAsset RSTB table is malformed");
-        let mut cursor = Cursor::new(content);
-        if cursor.read_u32("header").map_err(|_| malformed())? != RSTB_MAGIC
-            || cursor.read_u16("header").map_err(|_| malformed())? != RSTB_VERSION
-        {
-            return Err(malformed());
+        let mut cursor = Cursor::new_malformed(content);
+        let res = Self::parse_inner(&mut cursor);
+        cursor.finish(res)
+    }
+
+    fn parse_inner(cursor: &mut Cursor<'a>) -> CursorResult<Self> {
+        if cursor.read_u32("header")? != RSTB_MAGIC || cursor.read_u16("header")? != RSTB_VERSION {
+            return cursor.fail_malformed();
         }
-        let variant_count = cursor.read_u8("header").map_err(|_| malformed())?;
-        let section_count = cursor.read_u8("header").map_err(|_| malformed())?;
+        let variant_count = cursor.read_u8("header")?;
+        let section_count = cursor.read_u8("header")?;
         let mut descriptors: Vec<(u8, (u32, u32))> = Vec::with_capacity(usize::from(variant_count));
         for _ in 0..variant_count {
-            let target = cursor.read_u8("variant").map_err(|_| malformed())?;
-            let offset = cursor.read_u32("variant").map_err(|_| malformed())?;
-            let size = cursor.read_u32("variant").map_err(|_| malformed())?;
+            let target = cursor.read_u8("variant")?;
+            let offset = cursor.read_u32("variant")?;
+            let size = cursor.read_u32("variant")?;
             if let Some(slot) = descriptors.iter_mut().find(|(t, _)| *t == target) {
                 slot.1 = (offset, size);
             } else {
@@ -127,11 +148,9 @@ impl<'a> RstbIndex<'a> {
         let mut supplemental_reflection = None;
         let mut nux_interface = None;
         for _ in 0..section_count {
-            let tag = cursor.read_u8("section").map_err(|_| malformed())?;
-            let length = usize::from(cursor.read_u16("section").map_err(|_| malformed())?);
-            let data = cursor
-                .read_bytes(length, "section")
-                .map_err(|_| malformed())?;
+            let tag = cursor.read_u8("section")?;
+            let length = usize::from(cursor.read_u16("section")?);
+            let data = cursor.read_bytes(length, "section")?;
             match tag {
                 TEXTURE_SAMPLER_PAIR_SECTION => {
                     if let Some((&count, pairs)) = data.split_first() {
@@ -163,14 +182,12 @@ impl<'a> RstbIndex<'a> {
                 ENTRY_BINDINGS_SECTION if !data.is_empty() => entry_bindings = data,
                 SUPPLEMENTAL_REFLECTION_SECTION => {
                     if supplemental_reflection.replace(data).is_some() {
-                        return Err(ShaderAssetError::new(
-                            "duplicate supplemental reflection sections",
-                        ));
+                        return cursor.fail_str("duplicate supplemental reflection sections");
                     }
                 }
                 NUX_INTERFACE_SECTION => {
                     if nux_interface.replace(data).is_some() {
-                        return Err(ShaderAssetError::new("duplicate NXIF sections"));
+                        return cursor.fail_str("duplicate NXIF sections");
                     }
                 }
                 _ => {}
@@ -179,12 +196,15 @@ impl<'a> RstbIndex<'a> {
         let blob_data = cursor.rest;
         let mut variants = Vec::with_capacity(descriptors.len());
         for (target, (offset, size)) in descriptors {
-            let start = usize::try_from(offset).map_err(|_| malformed())?;
-            let size = usize::try_from(size).map_err(|_| malformed())?;
-            let bytes = blob_data
-                .get(start..)
-                .and_then(|tail| tail.get(..size))
-                .ok_or_else(malformed)?;
+            let Ok(start) = usize::try_from(offset) else {
+                return cursor.fail_malformed();
+            };
+            let Ok(size) = usize::try_from(size) else {
+                return cursor.fail_malformed();
+            };
+            let Some(bytes) = blob_data.get(start..).and_then(|tail| tail.get(..size)) else {
+                return cursor.fail_malformed();
+            };
             variants.push((target, bytes));
         }
         Ok(Self {
@@ -381,34 +401,54 @@ impl std::str::FromStr for RstbTargetProfile {
 /// section required by `profile` is missing or empty).
 pub fn slice_rstb(rstb_bytes: &[u8], profile: RstbTargetProfile) -> Result<Vec<u8>> {
     if rstb_bytes.len() > MAX_RSTB_BYTES {
-        return Err(ShaderAssetError::new(format!(
+        return Err(asset_err_fmt(format_args!(
             "ShaderAsset RSTB exceeds {MAX_RSTB_BYTES} bytes"
         )));
     }
-    let malformed = || ShaderAssetError::new("ShaderAsset RSTB table is malformed");
-    let mut cursor = Cursor::new(rstb_bytes);
-    if cursor.read_u32("header").map_err(|_| malformed())? != RSTB_MAGIC
-        || cursor.read_u16("header").map_err(|_| malformed())? != RSTB_VERSION
-    {
-        return Err(malformed());
+    let mut cursor = Cursor::new_malformed(rstb_bytes);
+    let (kept_variants, kept_sections, complete_mask) = {
+        let res = parse_slice_rstb_header(&mut cursor, profile);
+        cursor.finish(res)?
+    };
+    let (webgpu_complete, webgl2_complete, metal_complete, vulkan_complete) = complete_mask;
+
+    validate_retained_payloads(
+        &kept_variants,
+        &kept_sections,
+        webgpu_complete,
+        webgl2_complete,
+        metal_complete,
+        vulkan_complete,
+    )?;
+
+    encode_canonical_rstb(&kept_variants, &kept_sections)
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_slice_rstb_header<'a>(
+    cursor: &mut Cursor<'a>,
+    profile: RstbTargetProfile,
+) -> CursorResult<(Vec<(u8, &'a [u8])>, Vec<(u8, &'a [u8])>, (bool, bool, bool, bool))> {
+    if cursor.read_u32("header")? != RSTB_MAGIC || cursor.read_u16("header")? != RSTB_VERSION {
+        return cursor.fail_malformed();
     }
-    let variant_count = usize::from(cursor.read_u8("header").map_err(|_| malformed())?);
-    let section_count = usize::from(cursor.read_u8("header").map_err(|_| malformed())?);
+    let variant_count = usize::from(cursor.read_u8("header")?);
+    let section_count = usize::from(cursor.read_u8("header")?);
 
     let mut descriptors = Vec::with_capacity(variant_count);
     let mut seen_targets = [false; 256];
     for _ in 0..variant_count {
-        let target = cursor.read_u8("variant").map_err(|_| malformed())?;
+        let target = cursor.read_u8("variant")?;
         if let Some(seen) = seen_targets.get_mut(usize::from(target)) {
             if *seen {
-                return Err(ShaderAssetError::new(format!(
+                return cursor.fail_fmt(format_args!(
                     "ShaderAsset RSTB contains duplicate variant target {target}"
-                )));
+                ));
             }
             *seen = true;
         }
-        let offset = cursor.read_u32("variant").map_err(|_| malformed())?;
-        let size = cursor.read_u32("variant").map_err(|_| malformed())?;
+        let offset = cursor.read_u32("variant")?;
+        let size = cursor.read_u32("variant")?;
         descriptors.push((target, offset, size));
     }
 
@@ -416,21 +456,17 @@ pub fn slice_rstb(rstb_bytes: &[u8], profile: RstbTargetProfile) -> Result<Vec<u
     let mut seen_supplemental = false;
     let mut seen_nxif = false;
     for _ in 0..section_count {
-        let tag = cursor.read_u8("section").map_err(|_| malformed())?;
-        let length = usize::from(cursor.read_u16("section").map_err(|_| malformed())?);
-        let payload = cursor
-            .read_bytes(length, "section")
-            .map_err(|_| malformed())?;
+        let tag = cursor.read_u8("section")?;
+        let length = usize::from(cursor.read_u16("section")?);
+        let payload = cursor.read_bytes(length, "section")?;
         if tag == SUPPLEMENTAL_REFLECTION_SECTION {
             if seen_supplemental {
-                return Err(ShaderAssetError::new(
-                    "duplicate supplemental reflection sections",
-                ));
+                return cursor.fail_str("duplicate supplemental reflection sections");
             }
             seen_supplemental = true;
         } else if tag == NUX_INTERFACE_SECTION {
             if seen_nxif {
-                return Err(ShaderAssetError::new("duplicate NXIF sections"));
+                return cursor.fail_str("duplicate NXIF sections");
             }
             seen_nxif = true;
         }
@@ -439,29 +475,33 @@ pub fn slice_rstb(rstb_bytes: &[u8], profile: RstbTargetProfile) -> Result<Vec<u
 
     let blob_data = cursor.rest;
     let mut expected_offset = 0usize;
-    let mut kept_variants: Vec<(u8, &[u8])> = Vec::with_capacity(variant_count);
+    let mut kept_variants: Vec<(u8, &'a [u8])> = Vec::with_capacity(variant_count);
     for (target, offset, size) in descriptors {
-        let offset = usize::try_from(offset).map_err(|_| malformed())?;
-        let size = usize::try_from(size).map_err(|_| malformed())?;
+        let Ok(offset) = usize::try_from(offset) else {
+            return cursor.fail_malformed();
+        };
+        let Ok(size) = usize::try_from(size) else {
+            return cursor.fail_malformed();
+        };
         if offset != expected_offset {
-            return Err(ShaderAssetError::new(
-                "ShaderAsset RSTB variant blobs are not canonically packed",
-            ));
+            return cursor.fail_str("ShaderAsset RSTB variant blobs are not canonically packed");
         }
-        let end = expected_offset.checked_add(size).ok_or_else(malformed)?;
-        let blob = blob_data.get(offset..end).ok_or_else(malformed)?;
+        let Some(end) = expected_offset.checked_add(size) else {
+            return cursor.fail_malformed();
+        };
+        let Some(blob) = blob_data.get(offset..end) else {
+            return cursor.fail_malformed();
+        };
         expected_offset = end;
         if profile.retains_variant(target) {
             kept_variants.push((target, blob));
         }
     }
     if expected_offset != blob_data.len() {
-        return Err(ShaderAssetError::new(
-            "ShaderAsset RSTB has trailing bytes after variant blobs",
-        ));
+        return cursor.fail_str("ShaderAsset RSTB has trailing bytes after variant blobs");
     }
 
-    let kept_sections: Vec<(u8, &[u8])> = parsed_sections
+    let kept_sections: Vec<(u8, &'a [u8])> = parsed_sections
         .into_iter()
         .filter(|(tag, _)| profile.retains_section(*tag))
         .collect();
@@ -484,9 +524,8 @@ pub fn slice_rstb(rstb_bytes: &[u8], profile: RstbTargetProfile) -> Result<Vec<u
     let webgpu_complete =
         has_variant(WGSL_SOURCE_TARGET) && has_variant(WGSL_BINDING_MAP_TARGET);
     if has_any_webgpu && !webgpu_complete {
-        return Err(ShaderAssetError::new(
-            "ShaderAsset RSTB contains an incomplete WebGPU backend target set",
-        ));
+        return cursor
+            .fail_str("ShaderAsset RSTB contains an incomplete WebGPU backend target set");
     }
 
     let has_any_webgl2 = has_raw_variant(WEBGL2_SOURCE_TARGET)
@@ -498,9 +537,8 @@ pub fn slice_rstb(rstb_bytes: &[u8], profile: RstbTargetProfile) -> Result<Vec<u
         && has_variant(WEBGL2_VERTEX_FIXUP_TARGET)
         && has_variant(WEBGL2_FRAGMENT_FIXUP_TARGET);
     if has_any_webgl2 && !webgl2_complete {
-        return Err(ShaderAssetError::new(
-            "ShaderAsset RSTB contains an incomplete WebGL2 backend target set",
-        ));
+        return cursor
+            .fail_str("ShaderAsset RSTB contains an incomplete WebGL2 backend target set");
     }
 
     let has_any_metal = has_raw_variant(APPLE_METAL_SOURCE_TARGET)
@@ -510,9 +548,8 @@ pub fn slice_rstb(rstb_bytes: &[u8], profile: RstbTargetProfile) -> Result<Vec<u
         && has_variant(APPLE_METAL_BINDING_MAP_TARGET)
         && has_section(SUPPLEMENTAL_REFLECTION_SECTION);
     if has_any_metal && !metal_complete {
-        return Err(ShaderAssetError::new(
-            "ShaderAsset RSTB contains an incomplete Apple Metal backend target set",
-        ));
+        return cursor
+            .fail_str("ShaderAsset RSTB contains an incomplete Apple Metal backend target set");
     }
 
     let has_any_vulkan = has_raw_variant(VULKAN_SPIRV_SOURCE_TARGET)
@@ -520,42 +557,39 @@ pub fn slice_rstb(rstb_bytes: &[u8], profile: RstbTargetProfile) -> Result<Vec<u
     let vulkan_complete =
         has_variant(VULKAN_SPIRV_SOURCE_TARGET) && has_variant(VULKAN_SPIRV_BINDING_MAP_TARGET);
     if has_any_vulkan && !vulkan_complete {
-        return Err(ShaderAssetError::new(
-            "ShaderAsset RSTB contains an incomplete Vulkan SPIR-V backend target set",
-        ));
+        return cursor
+            .fail_str("ShaderAsset RSTB contains an incomplete Vulkan SPIR-V backend target set");
     }
 
     if !(webgpu_complete || webgl2_complete || metal_complete || vulkan_complete) {
-        return Err(ShaderAssetError::new(
-            "ShaderAsset RSTB contains no complete usable backend target",
-        ));
+        return cursor.fail_str("ShaderAsset RSTB contains no complete usable backend target");
     }
 
     for &required in profile.required_variants() {
         if !has_variant(required) {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset RSTB is missing required {profile} variant target {required}"
-            )));
+            ));
         }
     }
     for &required in profile.required_sections() {
         if !has_section(required) {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset RSTB is missing required {profile} section tag {required}"
-            )));
+            ));
         }
     }
 
-    validate_retained_payloads(
-        &kept_variants,
-        &kept_sections,
-        webgpu_complete,
-        webgl2_complete,
-        metal_complete,
-        vulkan_complete,
-    )?;
-
-    encode_canonical_rstb(&kept_variants, &kept_sections)
+    Ok((
+        kept_variants,
+        kept_sections,
+        (
+            webgpu_complete,
+            webgl2_complete,
+            metal_complete,
+            vulkan_complete,
+        ),
+    ))
 }
 
 fn validate_retained_payloads(
@@ -665,21 +699,28 @@ fn validate_whole_module_container(
     require_utf8_source: bool,
 ) -> Result<Vec<GpuCanvasShaderEntry>> {
     let mut cursor = Cursor::new(blob);
+    let res = validate_whole_module_container_inner(&mut cursor, target, require_utf8_source);
+    cursor.finish(res)
+}
+
+fn validate_whole_module_container_inner(
+    cursor: &mut Cursor<'_>,
+    target: u8,
+    require_utf8_source: bool,
+) -> CursorResult<Vec<GpuCanvasShaderEntry>> {
     let entry_count = usize::from(cursor.read_u8("shader entry count")?);
     if entry_count == 0 {
-        return Err(ShaderAssetError::new(
-            "ShaderAsset whole-module entry table is empty",
-        ));
+        return cursor.fail_str("ShaderAsset whole-module entry table is empty");
     }
     let mut entries = Vec::with_capacity(entry_count);
     for _ in 0..entry_count {
-        let stage = decode_stage("<slice>", cursor.read_u8("shader stage")?, "whole-module")?;
+        let stage = decode_stage(cursor, "<slice>", "shader stage", "whole-module")?;
         let logical_entry_point = cursor.read_string("shader logical entry point")?;
         let physical_entry_point = cursor.read_string("shader physical entry point")?;
         if logical_entry_point.is_empty() || physical_entry_point.is_empty() {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset target {target} entry names must not be empty"
-            )));
+            ));
         }
         entries.push(GpuCanvasShaderEntry {
             stage,
@@ -687,75 +728,83 @@ fn validate_whole_module_container(
             physical_entry_point,
         });
     }
-    let source_length = usize::try_from(cursor.read_u32("shader source length")?)
-        .map_err(|_| ShaderAssetError::new("shader source length is not addressable"))?;
+    let Ok(source_length) = usize::try_from(cursor.read_u32("shader source length")?) else {
+        return cursor.fail_str("shader source length is not addressable");
+    };
     if source_length == 0 || source_length > MAX_SHADER_MODULE_BYTES {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset target {target} module size must be between 1 and {MAX_SHADER_MODULE_BYTES} bytes"
-        )));
+        ));
     }
     let source_bytes = cursor.read_bytes(source_length, "shader source")?;
     if require_utf8_source && std::str::from_utf8(source_bytes).is_err() {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset target {target} source is not UTF-8"
-        )));
+        ));
     }
     if cursor.remaining() != 0 {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset target {target} source container has trailing bytes"
-        )));
+        ));
     }
     Ok(entries)
 }
 
 fn validate_binding_map_payload(target: u8, bytes: &[u8]) -> Result<Vec<GpuCanvasShaderBinding>> {
     let mut cursor = Cursor::new(bytes);
-    if cursor.read_u8("binding-map blob version")? != BINDING_MAP_BLOB_VERSION {
-        return Err(ShaderAssetError::new(format!(
-            "ShaderAsset target {target} has unsupported binding-map blob version"
-        )));
-    }
-    if cursor.read_u8("binding-map allocator version")? != BINDING_MAP_ALLOCATOR_VERSION {
-        return Err(ShaderAssetError::new(format!(
-            "ShaderAsset target {target} has unsupported binding-map allocator version"
-        )));
-    }
-    let entry_size = usize::from(cursor.read_u16("binding-map entry size")?);
-    if entry_size < BINDING_MAP_LEGACY_ENTRY_WIRE_SIZE {
-        return Err(ShaderAssetError::new(format!(
-            "ShaderAsset target {target} binding-map entries are too small"
-        )));
-    }
-    let entry_count = usize::try_from(cursor.read_u32("binding-map entry count")?)
-        .map_err(|_| ShaderAssetError::new("binding-map entry count is not addressable"))?;
-    let group_size = usize::from(cursor.read_u16("binding-map group size")?);
-    let group_count = usize::from(cursor.read_u16("binding-map group count")?);
-    if group_count != 0 && group_size < 9 {
-        return Err(ShaderAssetError::new(
-            "binding-map group rows are too small",
-        ));
-    }
-    let required_bytes = entry_count
-        .checked_mul(entry_size)
-        .and_then(|entries| group_count.checked_mul(group_size)?.checked_add(entries))
-        .ok_or_else(|| ShaderAssetError::new("binding-map byte length overflow"))?;
-    if cursor.remaining() != required_bytes {
-        return Err(ShaderAssetError::new(format!(
-            "ShaderAsset target {target} binding map has invalid byte length"
-        )));
-    }
+    let res = validate_binding_map_header(&mut cursor, target);
+    cursor.finish(res)?;
     decode_binding_map("<slice>", bytes)
 }
 
+fn validate_binding_map_header(cursor: &mut Cursor<'_>, target: u8) -> CursorResult<()> {
+    if cursor.read_u8("binding-map blob version")? != BINDING_MAP_BLOB_VERSION {
+        return cursor.fail_fmt(format_args!(
+            "ShaderAsset target {target} has unsupported binding-map blob version"
+        ));
+    }
+    if cursor.read_u8("binding-map allocator version")? != BINDING_MAP_ALLOCATOR_VERSION {
+        return cursor.fail_fmt(format_args!(
+            "ShaderAsset target {target} has unsupported binding-map allocator version"
+        ));
+    }
+    let entry_size = usize::from(cursor.read_u16("binding-map entry size")?);
+    if entry_size < BINDING_MAP_LEGACY_ENTRY_WIRE_SIZE {
+        return cursor.fail_fmt(format_args!(
+            "ShaderAsset target {target} binding-map entries are too small"
+        ));
+    }
+    let Ok(entry_count) = usize::try_from(cursor.read_u32("binding-map entry count")?) else {
+        return cursor.fail_str("binding-map entry count is not addressable");
+    };
+    let group_size = usize::from(cursor.read_u16("binding-map group size")?);
+    let group_count = usize::from(cursor.read_u16("binding-map group count")?);
+    if group_count != 0 && group_size < 9 {
+        return cursor.fail_str("binding-map group rows are too small");
+    }
+    let Some(required_bytes) = entry_count
+        .checked_mul(entry_size)
+        .and_then(|entries| group_count.checked_mul(group_size)?.checked_add(entries))
+    else {
+        return cursor.fail_str("binding-map byte length overflow");
+    };
+    if cursor.remaining() != required_bytes {
+        return cursor.fail_fmt(format_args!(
+            "ShaderAsset target {target} binding map has invalid byte length"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_texture_sampler_pairs_section(payload: &[u8]) -> Result<()> {
-    let (&count, rest) = payload.split_first().ok_or_else(|| {
-        ShaderAssetError::new("ShaderAsset texture/sampler pair section is empty")
-    })?;
+    let (&count, rest) = payload
+        .split_first()
+        .ok_or_else(|| asset_err_str("ShaderAsset texture/sampler pair section is empty"))?;
     let expected_bytes = usize::from(count)
         .checked_mul(4)
-        .ok_or_else(|| ShaderAssetError::new("texture/sampler pair section length overflow"))?;
+        .ok_or_else(|| asset_err_str("texture/sampler pair section length overflow"))?;
     if rest.len() != expected_bytes {
-        return Err(ShaderAssetError::new(
+        return Err(asset_err_str(
             "ShaderAsset texture/sampler pair section is malformed",
         ));
     }
@@ -764,48 +813,43 @@ fn validate_texture_sampler_pairs_section(payload: &[u8]) -> Result<()> {
 
 fn validate_entry_bindings_section(payload: &[u8]) -> Result<()> {
     let mut cursor = Cursor::new(payload);
+    let res = validate_entry_bindings_section_inner(&mut cursor);
+    cursor.finish(res)
+}
+
+fn validate_entry_bindings_section_inner(cursor: &mut Cursor<'_>) -> CursorResult<()> {
     let entry_count = usize::from(cursor.read_u8("entry-bindings count")?);
     if entry_count == 0 {
-        return Err(ShaderAssetError::new(
-            "ShaderAsset entry-bindings section is empty",
-        ));
+        return cursor.fail_str("ShaderAsset entry-bindings section is empty");
     }
     for _ in 0..entry_count {
-        let _stage = decode_stage(
-            "<slice>",
-            cursor.read_u8("entry-bindings stage")?,
-            "entry-bindings",
-        )?;
+        let _stage = decode_stage(cursor, "<slice>", "entry-bindings stage", "entry-bindings")?;
         let name = cursor.read_string("entry-bindings entry name")?;
         if name.is_empty() {
-            return Err(ShaderAssetError::new(
-                "ShaderAsset entry-bindings entry name is empty",
-            ));
+            return cursor.fail_str("ShaderAsset entry-bindings entry name is empty");
         }
         let binding_count = usize::from(cursor.read_u8("entry-bindings binding count")?);
-        let binding_bytes = binding_count
-            .checked_mul(2)
-            .ok_or_else(|| ShaderAssetError::new("entry-bindings binding length overflow"))?;
+        let Some(binding_bytes) = binding_count.checked_mul(2) else {
+            return cursor.fail_str("entry-bindings binding length overflow");
+        };
         let _ = cursor.read_bytes(binding_bytes, "entry-bindings bindings")?;
     }
     if cursor.remaining() != 0 {
         let pair_entry_count = usize::from(cursor.read_u8("entry-bindings pair entry count")?);
         if pair_entry_count != entry_count {
-            return Err(ShaderAssetError::new(
+            return cursor.fail_str(
                 "ShaderAsset entry-bindings pair table count does not match entry count",
-            ));
+            );
         }
         for _ in 0..entry_count {
             let pair_count = usize::from(cursor.read_u8("entry-bindings pair count")?);
-            let pair_bytes = pair_count
-                .checked_mul(4)
-                .ok_or_else(|| ShaderAssetError::new("entry-bindings pair length overflow"))?;
+            let Some(pair_bytes) = pair_count.checked_mul(4) else {
+                return cursor.fail_str("entry-bindings pair length overflow");
+            };
             let _ = cursor.read_bytes(pair_bytes, "entry-bindings pairs")?;
         }
         if cursor.remaining() != 0 {
-            return Err(ShaderAssetError::new(
-                "ShaderAsset entry-bindings section has trailing bytes",
-            ));
+            return cursor.fail_str("ShaderAsset entry-bindings section has trailing bytes");
         }
     }
     Ok(())
@@ -955,20 +999,20 @@ impl GpuCanvasVulkanSpirVShader {
         shader_asset_id: u32,
     ) -> Result<Self> {
         if !provenance.authorizes_artifact(artifact) {
-            return Err(ShaderAssetError::new(format!(
+            return Err(asset_err_fmt(format_args!(
                 "ShaderAsset '{name}' Vulkan SPIR-V provenance does not authorize this artifact"
             )));
         }
         let rstb = RstbIndex::parse(artifact)?;
         let source_container = rstb.variant(VULKAN_SPIRV_SOURCE_TARGET).ok_or_else(|| {
-            ShaderAssetError::new(format!(
+            asset_err_fmt(format_args!(
                 "ShaderAsset '{name}' has no Vulkan RSTB target-5 SPIR-V source"
             ))
         })?;
         let binding_map = rstb
             .variant(VULKAN_SPIRV_BINDING_MAP_TARGET)
             .ok_or_else(|| {
-                ShaderAssetError::new(format!(
+                asset_err_fmt(format_args!(
                     "ShaderAsset '{name}' has no mandatory Vulkan RSTB target-13 binding map"
                 ))
             })?;
@@ -999,25 +1043,25 @@ impl GpuCanvasAppleMetalShader {
         shader_asset_id: u32,
     ) -> Result<Self> {
         if !provenance.authorizes_artifact(artifact) {
-            return Err(ShaderAssetError::new(format!(
+            return Err(asset_err_fmt(format_args!(
                 "ShaderAsset '{name}' Apple Metal provenance does not authorize this artifact"
             )));
         }
         let rstb = RstbIndex::parse(artifact)?;
         let source_container = rstb.variant(APPLE_METAL_SOURCE_TARGET).ok_or_else(|| {
-            ShaderAssetError::new(format!(
+            asset_err_fmt(format_args!(
                 "ShaderAsset '{name}' has no Apple Metal RSTB target-2 MSL source"
             ))
         })?;
         let binding_map = rstb
             .variant(APPLE_METAL_BINDING_MAP_TARGET)
             .ok_or_else(|| {
-                ShaderAssetError::new(format!(
+                asset_err_fmt(format_args!(
                     "ShaderAsset '{name}' has no mandatory Apple Metal RSTB target-10 binding map"
                 ))
             })?;
         let reflection = rstb.supplemental_reflection().ok_or_else(|| {
-            ShaderAssetError::new(format!(
+            asset_err_fmt(format_args!(
                 "ShaderAsset '{name}' has no supplemental reflection section tag 2"
             ))
         })?;
@@ -1047,65 +1091,146 @@ impl GpuCanvasAppleMetalShader {
 }
 
 /// Reads an RSTB byte sequence front to back. Every read either returns the
-/// bytes it asked for or a truncation error; nothing indexes the input.
+/// bytes it asked for or records an out-of-line error and returns `Err(())`;
+/// nothing indexes the input.
 struct Cursor<'a> {
     rest: &'a [u8],
+    malformed_on_eof: bool,
+    err: Option<Box<ShaderAssetError>>,
 }
 
 impl<'a> Cursor<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { rest: bytes }
+        Self {
+            rest: bytes,
+            malformed_on_eof: false,
+            err: None,
+        }
+    }
+
+    fn new_malformed(bytes: &'a [u8]) -> Self {
+        Self {
+            rest: bytes,
+            malformed_on_eof: true,
+            err: None,
+        }
     }
 
     fn remaining(&self) -> usize {
         self.rest.len()
     }
 
-    fn truncated(label: &str) -> ShaderAssetError {
-        ShaderAssetError::new(format!("RSTB is truncated in {label}"))
+    #[cold]
+    #[inline(never)]
+    fn record_str(&mut self, msg: &str) {
+        self.err = Some(Box::new(asset_err_str(msg)));
     }
 
-    fn read_bytes(&mut self, length: usize, label: &str) -> Result<&'a [u8]> {
-        let (value, rest) = self
-            .rest
-            .split_at_checked(length)
-            .ok_or_else(|| Self::truncated(label))?;
+    #[cold]
+    #[inline(never)]
+    fn record_fmt(&mut self, args: std::fmt::Arguments<'_>) {
+        self.err = Some(Box::new(asset_err_fmt(args)));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_truncated(&mut self, label: &str) {
+        if self.malformed_on_eof {
+            self.err = Some(Box::new(rstb_malformed()));
+        } else {
+            self.record_fmt(format_args!("RSTB is truncated in {label}"));
+        }
+    }
+
+    #[cold]
+    #[inline]
+    fn fail_str<T>(&mut self, msg: &str) -> CursorResult<T> {
+        self.record_str(msg);
+        Err(())
+    }
+
+    #[cold]
+    #[inline]
+    fn fail_fmt<T>(&mut self, args: std::fmt::Arguments<'_>) -> CursorResult<T> {
+        self.record_fmt(args);
+        Err(())
+    }
+
+    #[cold]
+    #[inline]
+    fn fail_malformed<T>(&mut self) -> CursorResult<T> {
+        self.err = Some(Box::new(rstb_malformed()));
+        Err(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_err(&mut self) -> ShaderAssetError {
+        self.err.take().map_or_else(rstb_malformed, |e| *e)
+    }
+
+    #[inline]
+    fn finish<T>(&mut self, res: CursorResult<T>) -> Result<T> {
+        match res {
+            Ok(v) => Ok(v),
+            Err(()) => Err(self.take_err()),
+        }
+    }
+
+    #[inline(never)]
+    fn read_bytes(&mut self, length: usize, label: &str) -> CursorResult<&'a [u8]> {
+        let Some((value, rest)) = self.rest.split_at_checked(length) else {
+            self.record_truncated(label);
+            return Err(());
+        };
         self.rest = rest;
         Ok(value)
     }
 
-    fn read_array<const N: usize>(&mut self, label: &str) -> Result<[u8; N]> {
-        let (value, rest) = self
-            .rest
-            .split_first_chunk::<N>()
-            .ok_or_else(|| Self::truncated(label))?;
-        self.rest = rest;
-        Ok(*value)
+    #[inline(never)]
+    fn read_digest(&mut self, label: &str) -> CursorResult<[u8; 32]> {
+        let bytes = self.read_bytes(32, label)?;
+        bytes.try_into().map_err(|_| self.record_truncated(label))
     }
 
-    fn read_u8(&mut self, label: &str) -> Result<u8> {
-        let [value] = self.read_array(label)?;
+    #[inline(never)]
+    fn read_u8(&mut self, label: &str) -> CursorResult<u8> {
+        let Some((&value, rest)) = self.rest.split_first() else {
+            self.record_truncated(label);
+            return Err(());
+        };
+        self.rest = rest;
         Ok(value)
     }
 
-    fn read_u16(&mut self, label: &str) -> Result<u16> {
-        self.read_array(label).map(u16::from_le_bytes)
+    #[inline(never)]
+    fn read_u16(&mut self, label: &str) -> CursorResult<u16> {
+        let bytes = self.read_bytes(2, label)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
     }
 
-    fn read_u32(&mut self, label: &str) -> Result<u32> {
-        self.read_array(label).map(u32::from_le_bytes)
+    #[inline(never)]
+    fn read_u32(&mut self, label: &str) -> CursorResult<u32> {
+        let bytes = self.read_bytes(4, label)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn read_u64(&mut self, label: &str) -> Result<u64> {
-        self.read_array(label).map(u64::from_le_bytes)
+    #[inline(never)]
+    fn read_u64(&mut self, label: &str) -> CursorResult<u64> {
+        let bytes = self.read_bytes(8, label)?;
+        Ok(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
     }
 
-    fn read_string(&mut self, label: &str) -> Result<String> {
+    #[inline(never)]
+    fn read_string(&mut self, label: &str) -> CursorResult<String> {
         let length = usize::from(self.read_u16(label)?);
         let bytes = self.read_bytes(length, label)?;
-        std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| ShaderAssetError::new(format!("RSTB {label} is not UTF-8")))
+        match std::str::from_utf8(bytes) {
+            Ok(s) => Ok(s.to_owned()),
+            Err(_) => self.fail_fmt(format_args!("RSTB {label} is not UTF-8")),
+        }
     }
 }
 
@@ -1121,7 +1246,7 @@ pub fn decode_whole_module_wgsl(
     Ok(GpuCanvasShader {
         source,
         entries,
-        bindings: decode_binding_map(name, &binding_map)?,
+        bindings: decode_binding_map(name, binding_map)?,
         binding_map_bytes: Arc::from(binding_map),
         entry_binding_bytes,
         shader_asset_id,
@@ -1134,29 +1259,27 @@ pub fn decode_per_entry_glsl(
     source_container: &[u8],
 ) -> Result<(Vec<GpuCanvasShaderEntry>, Vec<String>)> {
     let mut cursor = Cursor::new(source_container);
+    let res = decode_per_entry_glsl_inner(&mut cursor, name);
+    cursor.finish(res)
+}
+
+fn decode_per_entry_glsl_inner(
+    cursor: &mut Cursor<'_>,
+    name: &str,
+) -> CursorResult<(Vec<GpuCanvasShaderEntry>, Vec<String>)> {
     let entry_count = usize::from(cursor.read_u8("GLSL entry count")?);
     if entry_count == 0 {
-        return Err(ShaderAssetError::new(format!(
-            "ShaderAsset '{name}' GLSL entry table is empty"
-        )));
+        return cursor.fail_fmt(format_args!("ShaderAsset '{name}' GLSL entry table is empty"));
     }
     let mut entries = Vec::with_capacity(entry_count);
     let mut sources = Vec::with_capacity(entry_count);
     for _ in 0..entry_count {
-        let stage = match cursor.read_u8("GLSL shader stage")? {
-            0 => GpuCanvasShaderStage::Vertex,
-            1 => GpuCanvasShaderStage::Fragment,
-            2 => GpuCanvasShaderStage::Compute,
-            other => {
-                return Err(ShaderAssetError::new(format!(
-                    "ShaderAsset '{name}' WebGL2 stage {other} is unsupported"
-                )));
-            }
-        };
+        let stage = decode_stage(cursor, name, "GLSL shader stage", "WebGL2")?;
         let logical_entry_point = cursor.read_string("GLSL logical entry point")?;
         let physical_entry_point = cursor.read_string("GLSL physical entry point")?;
-        let source_length = usize::try_from(cursor.read_u32("GLSL source length")?)
-            .map_err(|_| ShaderAssetError::new("GLSL source length is not addressable"))?;
+        let Ok(source_length) = usize::try_from(cursor.read_u32("GLSL source length")?) else {
+            return cursor.fail_str("GLSL source length is not addressable");
+        };
         let source_bytes = cursor.read_bytes(source_length, "GLSL source")?;
         // visitShaderAssetModules parses the whole per-entry container, but
         // only vertex/fragment entries create GLSL modules.
@@ -1164,24 +1287,23 @@ pub fn decode_per_entry_glsl(
             continue;
         }
         if logical_entry_point.is_empty() || physical_entry_point != "main" {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset '{name}' WebGL2 entries require a logical name and physical entry 'main'"
-            )));
+            ));
         }
         if source_length == 0 || source_length > MAX_SHADER_MODULE_BYTES {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset '{name}' GLSL module size must be between 1 and {MAX_SHADER_MODULE_BYTES} bytes"
-            )));
+            ));
         }
-        let source = std::str::from_utf8(source_bytes)
-            .map_err(|_| {
-                ShaderAssetError::new(format!("ShaderAsset '{name}' GLSL source is not UTF-8"))
-            })?
-            .to_owned();
+        let Ok(source_str) = std::str::from_utf8(source_bytes) else {
+            return cursor.fail_fmt(format_args!("ShaderAsset '{name}' GLSL source is not UTF-8"));
+        };
+        let source = source_str.to_owned();
         if !source.starts_with("#version 300 es") {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset '{name}' WebGL2 source is not GLSL ES 3.00"
-            )));
+            ));
         }
         entries.push(GpuCanvasShaderEntry {
             stage,
@@ -1191,42 +1313,75 @@ pub fn decode_per_entry_glsl(
         sources.push(source);
     }
     if cursor.remaining() != 0 {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' GLSL entry container has trailing bytes"
-        )));
+        ));
     }
     Ok((entries, sources))
 }
 
 pub fn validate_gl_fixup(name: &str, stage: &str, bytes: &[u8]) -> Result<()> {
     let mut cursor = Cursor::new(bytes);
+    let res = validate_gl_fixup_inner(&mut cursor, name, stage);
+    cursor.finish(res)
+}
+
+fn validate_gl_fixup_inner(cursor: &mut Cursor<'_>, name: &str, stage: &str) -> CursorResult<()> {
     if cursor.read_u8("GL fixup version")? != 1 {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' {stage} GL fixup has unsupported version"
-        )));
+        ));
     }
     let count = usize::from(cursor.read_u16("GL fixup count")?);
     for _ in 0..count {
         let kind = cursor.read_u8("GL fixup kind")?;
         if kind > 1 {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset '{name}' {stage} GL fixup has unknown kind {kind}"
-            )));
+            ));
         }
         let _slot = cursor.read_u8("GL fixup slot")?;
         let entry_name = cursor.read_string("GL fixup name")?;
         if entry_name.is_empty() {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset '{name}' {stage} GL fixup has an empty name"
-            )));
+            ));
         }
     }
     if cursor.remaining() != 0 {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' {stage} GL fixup has trailing bytes"
-        )));
+        ));
     }
     Ok(())
+}
+
+#[inline(never)]
+fn decode_whole_module_header<'a>(
+    cursor: &mut Cursor<'a>,
+    name: &str,
+    language: &str,
+) -> CursorResult<(Vec<GpuCanvasShaderEntry>, usize)> {
+    let entry_count = usize::from(cursor.read_u8("shader entry count")?);
+    if entry_count == 0 {
+        return cursor.fail_fmt(format_args!(
+            "ShaderAsset '{name}' {language} entry table is empty"
+        ));
+    }
+    let mut entries = Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        let stage = decode_stage(cursor, name, "shader stage", language)?;
+        entries.push(GpuCanvasShaderEntry {
+            stage,
+            logical_entry_point: cursor.read_string("shader logical entry point")?,
+            physical_entry_point: cursor.read_string("shader physical entry point")?,
+        });
+    }
+
+    let Ok(source_length) = usize::try_from(cursor.read_u32("shader source length")?) else {
+        return cursor.fail_str("shader source length is not addressable");
+    };
+    Ok((entries, source_length))
 }
 
 fn decode_whole_module_source(
@@ -1235,46 +1390,22 @@ fn decode_whole_module_source(
     source_container: &[u8],
 ) -> Result<(String, Vec<GpuCanvasShaderEntry>)> {
     let mut cursor = Cursor::new(source_container);
-    let entry_count = usize::from(cursor.read_u8("shader entry count")?);
-    if entry_count == 0 {
-        return Err(ShaderAssetError::new(format!(
-            "ShaderAsset '{name}' {language} entry table is empty"
-        )));
-    }
-    let mut entries = Vec::with_capacity(entry_count);
-    for _ in 0..entry_count {
-        let stage = match cursor.read_u8("shader stage")? {
-            0 => GpuCanvasShaderStage::Vertex,
-            1 => GpuCanvasShaderStage::Fragment,
-            2 => GpuCanvasShaderStage::Compute,
-            other => {
-                return Err(ShaderAssetError::new(format!(
-                    "ShaderAsset '{name}' {language} stage {other} is unsupported"
-                )));
-            }
-        };
-        entries.push(GpuCanvasShaderEntry {
-            stage,
-            logical_entry_point: cursor.read_string("shader logical entry point")?,
-            physical_entry_point: cursor.read_string("shader physical entry point")?,
-        });
-    }
-
-    let source_length = usize::try_from(cursor.read_u32("shader source length")?)
-        .map_err(|_| ShaderAssetError::new("shader source length is not addressable"))?;
-    if source_length == 0 || source_length > MAX_SHADER_MODULE_BYTES {
-        return Err(ShaderAssetError::new(format!(
-            "ShaderAsset '{name}' {language} module size must be between 1 and {MAX_SHADER_MODULE_BYTES} bytes"
-        )));
-    }
-    let source = std::str::from_utf8(cursor.read_bytes(source_length, "shader source")?)
-        .map_err(|_| {
-            ShaderAssetError::new(format!(
+    let res = (|| {
+        let (entries, source_length) = decode_whole_module_header(&mut cursor, name, language)?;
+        if source_length == 0 || source_length > MAX_SHADER_MODULE_BYTES {
+            return cursor.fail_fmt(format_args!(
+                "ShaderAsset '{name}' {language} module size must be between 1 and {MAX_SHADER_MODULE_BYTES} bytes"
+            ));
+        }
+        let raw = cursor.read_bytes(source_length, "shader source")?;
+        let Ok(source_str) = std::str::from_utf8(raw) else {
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset '{name}' {language} source is not UTF-8"
-            ))
-        })?
-        .to_owned();
-    Ok((source, entries))
+            ));
+        };
+        Ok((source_str.to_owned(), entries))
+    })();
+    cursor.finish(res)
 }
 
 fn decode_whole_module_bytes(
@@ -1283,72 +1414,58 @@ fn decode_whole_module_bytes(
     source_container: &[u8],
 ) -> Result<(Vec<u8>, Vec<GpuCanvasShaderEntry>)> {
     let mut cursor = Cursor::new(source_container);
-    let entry_count = usize::from(cursor.read_u8("shader entry count")?);
-    if entry_count == 0 {
-        return Err(ShaderAssetError::new(format!(
-            "ShaderAsset '{name}' {language} entry table is empty"
-        )));
-    }
-    let mut entries = Vec::with_capacity(entry_count);
-    for _ in 0..entry_count {
-        let stage = match cursor.read_u8("shader stage")? {
-            0 => GpuCanvasShaderStage::Vertex,
-            1 => GpuCanvasShaderStage::Fragment,
-            2 => GpuCanvasShaderStage::Compute,
-            other => {
-                return Err(ShaderAssetError::new(format!(
-                    "ShaderAsset '{name}' {language} stage {other} is unsupported"
-                )));
-            }
-        };
-        entries.push(GpuCanvasShaderEntry {
-            stage,
-            logical_entry_point: cursor.read_string("shader logical entry point")?,
-            physical_entry_point: cursor.read_string("shader physical entry point")?,
-        });
-    }
-
-    let source_length = usize::try_from(cursor.read_u32("shader source length")?)
-        .map_err(|_| ShaderAssetError::new("shader source length is not addressable"))?;
-    let source = cursor.read_bytes(source_length, "shader source")?.to_vec();
-    Ok((source, entries))
+    let res = (|| {
+        let (entries, source_length) = decode_whole_module_header(&mut cursor, name, language)?;
+        let source = cursor.read_bytes(source_length, "shader source")?.to_vec();
+        Ok((source, entries))
+    })();
+    cursor.finish(res)
 }
 
 pub fn decode_binding_map(name: &str, bytes: &[u8]) -> Result<Vec<GpuCanvasShaderBinding>> {
     let mut cursor = Cursor::new(bytes);
+    let res = decode_binding_map_inner(&mut cursor, name);
+    cursor.finish(res)
+}
+
+fn decode_binding_map_inner(
+    cursor: &mut Cursor<'_>,
+    name: &str,
+) -> CursorResult<Vec<GpuCanvasShaderBinding>> {
     if cursor.read_u8("binding-map blob version")? != BINDING_MAP_BLOB_VERSION {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' has unsupported WGSL binding-map blob version"
-        )));
+        ));
     }
     if cursor.read_u8("binding-map allocator version")? != BINDING_MAP_ALLOCATOR_VERSION {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' has unsupported WGSL binding-map allocator version"
-        )));
+        ));
     }
     let entry_size = usize::from(cursor.read_u16("binding-map entry size")?);
     if entry_size < BINDING_MAP_LEGACY_ENTRY_WIRE_SIZE {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' WGSL binding-map entries are too small"
-        )));
+        ));
     }
-    let entry_count = usize::try_from(cursor.read_u32("binding-map entry count")?)
-        .map_err(|_| ShaderAssetError::new("binding-map entry count is not addressable"))?;
+    let Ok(entry_count) = usize::try_from(cursor.read_u32("binding-map entry count")?) else {
+        return cursor.fail_str("binding-map entry count is not addressable");
+    };
     let group_size = usize::from(cursor.read_u16("binding-map group size")?);
     let group_count = usize::from(cursor.read_u16("binding-map group count")?);
     if group_count != 0 && group_size < 9 {
-        return Err(ShaderAssetError::new(
-            "binding-map group rows are too small",
-        ));
+        return cursor.fail_str("binding-map group rows are too small");
     }
-    let required_bytes = entry_count
+    let Some(required_bytes) = entry_count
         .checked_mul(entry_size)
         .and_then(|entries| group_count.checked_mul(group_size)?.checked_add(entries))
-        .ok_or_else(|| ShaderAssetError::new("binding-map byte length overflow"))?;
+    else {
+        return cursor.fail_str("binding-map byte length overflow");
+    };
     if cursor.remaining() < required_bytes {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' WGSL binding map is truncated"
-        )));
+        ));
     }
 
     let mut bindings = Vec::with_capacity(entry_count);
@@ -1356,32 +1473,42 @@ pub fn decode_binding_map(name: &str, bytes: &[u8]) -> Result<Vec<GpuCanvasShade
     for _ in 0..entry_count {
         // A row is at least the legacy 14 bytes (checked above); bytes past the
         // fields this reader knows are append-only extensions and are skipped.
-        let mut row = Cursor::new(cursor.read_bytes(entry_size, "binding-map entry")?);
+        let row_bytes = cursor.read_bytes(entry_size, "binding-map entry")?;
+        let saved_rest = cursor.rest;
+        cursor.rest = row_bytes;
+        let group = cursor.read_u8("binding-map entry")?;
+        let binding = cursor.read_u8("binding-map entry")?;
+        let kind_raw = cursor.read_u8("binding-map entry")?;
+        let kind = decode_resource_kind(cursor, name, kind_raw)?;
+        let stage_mask = cursor.read_u8("binding-map entry")?;
+        let backend_space = cursor.read_u8("binding-map entry")?;
+        let backend_slots = [
+            slot(cursor.read_u16("binding-map entry")?),
+            slot(cursor.read_u16("binding-map entry")?),
+            slot(cursor.read_u16("binding-map entry")?),
+        ];
+        let view_dim_raw = cursor.read_u8("binding-map entry")?;
+        let texture_view_dimension = decode_texture_view_dimension(cursor, name, view_dim_raw)?;
+        let sample_type_raw = cursor.read_u8("binding-map entry")?;
+        let texture_sample_type = decode_texture_sample_type(cursor, name, sample_type_raw)?;
+        let texture_multisampled = cursor.read_u8("binding-map entry")? != 0;
+        let min_binding_size = if entry_size >= BINDING_MAP_ENTRY_WIRE_SIZE {
+            cursor.read_u32("binding-map entry")?
+        } else {
+            0
+        };
+        cursor.rest = saved_rest;
         bindings.push(GpuCanvasShaderBinding {
-            group: row.read_u8("binding-map entry")?,
-            binding: row.read_u8("binding-map entry")?,
-            kind: decode_resource_kind(name, row.read_u8("binding-map entry")?)?,
-            stage_mask: row.read_u8("binding-map entry")?,
-            backend_space: row.read_u8("binding-map entry")?,
-            backend_slots: [
-                slot(row.read_u16("binding-map entry")?),
-                slot(row.read_u16("binding-map entry")?),
-                slot(row.read_u16("binding-map entry")?),
-            ],
-            texture_view_dimension: decode_texture_view_dimension(
-                name,
-                row.read_u8("binding-map entry")?,
-            )?,
-            texture_sample_type: decode_texture_sample_type(
-                name,
-                row.read_u8("binding-map entry")?,
-            )?,
-            texture_multisampled: row.read_u8("binding-map entry")? != 0,
-            min_binding_size: if entry_size >= BINDING_MAP_ENTRY_WIRE_SIZE {
-                row.read_u32("binding-map entry")?
-            } else {
-                0
-            },
+            group,
+            binding,
+            kind,
+            stage_mask,
+            backend_space,
+            backend_slots,
+            texture_view_dimension,
+            texture_sample_type,
+            texture_multisampled,
+            min_binding_size,
         });
     }
     Ok(bindings)
@@ -1399,43 +1526,61 @@ fn decode_supplemental_reflection(
     Vec<GpuCanvasShaderBindingReflection>,
 )> {
     let mut cursor = Cursor::new(bytes);
+    let res = decode_supplemental_reflection_inner(
+        &mut cursor,
+        name,
+        source_container,
+        binding_map,
+        entries,
+        bindings,
+    );
+    cursor.finish(res)
+}
+
+fn decode_supplemental_reflection_inner(
+    cursor: &mut Cursor<'_>,
+    name: &str,
+    source_container: &[u8],
+    binding_map: &[u8],
+    entries: &[GpuCanvasShaderEntry],
+    bindings: &[GpuCanvasShaderBinding],
+) -> CursorResult<(
+    Vec<GpuCanvasShaderEntryReflection>,
+    Vec<GpuCanvasShaderBindingReflection>,
+)> {
     if cursor.read_u8("reflection version")? != SUPPLEMENTAL_REFLECTION_VERSION {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' has unsupported supplemental reflection version"
-        )));
+        ));
     }
-    let expected_source: [u8; 32] = cursor.read_array("reflection source digest")?;
-    let expected_map: [u8; 32] = cursor.read_array("reflection binding-map digest")?;
+    let expected_source = cursor.read_digest("reflection source digest")?;
+    let expected_map = cursor.read_digest("reflection binding-map digest")?;
     if expected_source != <[u8; 32]>::from(Sha256::digest(source_container))
         || expected_map != <[u8; 32]>::from(Sha256::digest(binding_map))
     {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' supplemental reflection does not match target 2/10 bytes"
-        )));
+        ));
     }
 
     let entry_count = usize::from(cursor.read_u8("reflection entry count")?);
     if entry_count != entries.len() {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' supplemental reflection entry count does not match MSL"
-        )));
+        ));
     }
     let mut entry_reflection = Vec::with_capacity(entry_count);
     for expected in entries {
-        let stage = decode_stage(
-            name,
-            cursor.read_u8("reflection entry stage")?,
-            "reflection",
-        )?;
+        let stage = decode_stage(cursor, name, "reflection entry stage", "reflection")?;
         let logical_entry_point = cursor.read_string("reflection logical entry point")?;
         let physical_entry_point = cursor.read_string("reflection physical entry point")?;
         if stage != expected.stage
             || logical_entry_point != expected.logical_entry_point
             || physical_entry_point != expected.physical_entry_point
         {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset '{name}' supplemental reflection entry does not match MSL entry table"
-            )));
+            ));
         }
         let workgroup_size = [
             cursor.read_u32("reflection workgroup x")?,
@@ -1445,14 +1590,14 @@ fn decode_supplemental_reflection(
         if workgroup_size.contains(&0)
             || (stage != GpuCanvasShaderStage::Compute && workgroup_size != [1, 1, 1])
         {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset '{name}' has invalid reflected workgroup size"
-            )));
+            ));
         }
         let input_count = usize::from(cursor.read_u8("reflection input count")?);
         let output_count = usize::from(cursor.read_u8("reflection output count")?);
-        let inputs = decode_interface_variables(name, &mut cursor, input_count)?;
-        let outputs = decode_interface_variables(name, &mut cursor, output_count)?;
+        let inputs = decode_interface_variables(name, cursor, input_count)?;
+        let outputs = decode_interface_variables(name, cursor, output_count)?;
         entry_reflection.push(GpuCanvasShaderEntryReflection {
             stage,
             logical_entry_point,
@@ -1465,9 +1610,9 @@ fn decode_supplemental_reflection(
 
     let binding_count = usize::from(cursor.read_u16("reflection binding count")?);
     if binding_count != bindings.len() {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' supplemental reflection binding count does not match target 10"
-        )));
+        ));
     }
     let mut binding_reflection = Vec::with_capacity(binding_count);
     for expected in bindings {
@@ -1476,9 +1621,9 @@ fn decode_supplemental_reflection(
         let array_count = cursor.read_u16("reflection binding array count")?;
         let min_buffer_size = cursor.read_u64("reflection minimum buffer size")?;
         if (group, binding) != (expected.group, expected.binding) || array_count == 0 {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset '{name}' supplemental reflection binding does not match target 10"
-            )));
+            ));
         }
         let is_buffer = matches!(
             expected.kind,
@@ -1487,9 +1632,9 @@ fn decode_supplemental_reflection(
                 | GpuCanvasShaderResourceKind::StorageBufferReadWrite
         );
         if is_buffer == (min_buffer_size == 0) {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset '{name}' supplemental reflection has invalid minimum buffer size"
-            )));
+            ));
         }
         binding_reflection.push(GpuCanvasShaderBindingReflection {
             group,
@@ -1499,9 +1644,9 @@ fn decode_supplemental_reflection(
         });
     }
     if cursor.remaining() != 0 {
-        return Err(ShaderAssetError::new(format!(
+        return cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' supplemental reflection has trailing bytes"
-        )));
+        ));
     }
     Ok((entry_reflection, binding_reflection))
 }
@@ -1510,36 +1655,37 @@ fn decode_interface_variables(
     name: &str,
     cursor: &mut Cursor<'_>,
     count: usize,
-) -> Result<Vec<GpuCanvasShaderInterfaceVariable>> {
+) -> CursorResult<Vec<GpuCanvasShaderInterfaceVariable>> {
     let mut result = Vec::with_capacity(count);
     for _ in 0..count {
         let binding_kind = cursor.read_u8("interface binding kind")?;
         let value = cursor.read_u16("interface binding value")?;
-        let interface_type = decode_interface_type(name, cursor.read_u8("interface type")?)?;
+        let type_raw = cursor.read_u8("interface type")?;
+        let interface_type = decode_interface_type(cursor, name, type_raw)?;
         let interpolation = cursor.read_u8("interface interpolation")?;
         let sampling = cursor.read_u8("interface sampling")?;
         let binding = match binding_kind {
             0 => GpuCanvasShaderInterfaceBinding::Location {
                 location: value,
-                interpolation: decode_optional_interpolation(name, interpolation)?,
-                sampling: decode_optional_sampling(name, sampling)?,
+                interpolation: decode_optional_interpolation(cursor, name, interpolation)?,
+                sampling: decode_optional_sampling(cursor, name, sampling)?,
             },
             1 if interpolation == u8::MAX && sampling == u8::MAX => {
-                GpuCanvasShaderInterfaceBinding::Builtin(decode_builtin(name, value)?)
+                GpuCanvasShaderInterfaceBinding::Builtin(decode_builtin(cursor, name, value)?)
             }
             _ => {
-                return Err(ShaderAssetError::new(format!(
+                return cursor.fail_fmt(format_args!(
                     "ShaderAsset '{name}' has invalid reflected interface binding"
-                )));
+                ));
             }
         };
         if result
             .iter()
             .any(|variable: &GpuCanvasShaderInterfaceVariable| variable.binding == binding)
         {
-            return Err(ShaderAssetError::new(format!(
+            return cursor.fail_fmt(format_args!(
                 "ShaderAsset '{name}' has duplicate reflected interface binding"
-            )));
+            ));
         }
         result.push(GpuCanvasShaderInterfaceVariable {
             binding,
@@ -1549,69 +1695,86 @@ fn decode_interface_variables(
     Ok(result)
 }
 
-fn decode_stage(name: &str, value: u8, label: &str) -> Result<GpuCanvasShaderStage> {
-    match value {
+#[inline(never)]
+fn decode_stage(
+    cursor: &mut Cursor<'_>,
+    name: &str,
+    read_label: &str,
+    label: &str,
+) -> CursorResult<GpuCanvasShaderStage> {
+    match cursor.read_u8(read_label)? {
         0 => Ok(GpuCanvasShaderStage::Vertex),
         1 => Ok(GpuCanvasShaderStage::Fragment),
         2 => Ok(GpuCanvasShaderStage::Compute),
-        other => Err(ShaderAssetError::new(format!(
+        other => cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' {label} stage {other} is unsupported"
-        ))),
+        )),
     }
 }
 
-fn decode_interface_type(name: &str, value: u8) -> Result<GpuCanvasShaderInterfaceType> {
+fn decode_interface_type(
+    cursor: &mut Cursor<'_>,
+    name: &str,
+    value: u8,
+) -> CursorResult<GpuCanvasShaderInterfaceType> {
     use GpuCanvasShaderInterfaceType::*;
-    [
+    match [
         Float, Float2, Float3, Float4, Sint, Sint2, Sint3, Sint4, Uint, Uint2, Uint3, Uint4, Bool,
     ]
     .get(usize::from(value))
     .copied()
-    .ok_or_else(|| {
-        ShaderAssetError::new(format!(
+    {
+        Some(v) => Ok(v),
+        None => cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' has invalid reflected interface type"
-        ))
-    })
+        )),
+    }
 }
 
 fn decode_optional_interpolation(
+    cursor: &mut Cursor<'_>,
     name: &str,
     value: u8,
-) -> Result<Option<GpuCanvasShaderInterpolation>> {
+) -> CursorResult<Option<GpuCanvasShaderInterpolation>> {
     use GpuCanvasShaderInterpolation::*;
     if value == u8::MAX {
         return Ok(None);
     }
-    [Perspective, Linear, Flat]
-        .get(usize::from(value))
-        .copied()
-        .map(Some)
-        .ok_or_else(|| {
-            ShaderAssetError::new(format!(
-                "ShaderAsset '{name}' has invalid reflected interpolation"
-            ))
-        })
+    match [Perspective, Linear, Flat].get(usize::from(value)).copied() {
+        Some(v) => Ok(Some(v)),
+        None => cursor.fail_fmt(format_args!(
+            "ShaderAsset '{name}' has invalid reflected interpolation"
+        )),
+    }
 }
 
-fn decode_optional_sampling(name: &str, value: u8) -> Result<Option<GpuCanvasShaderSampling>> {
+fn decode_optional_sampling(
+    cursor: &mut Cursor<'_>,
+    name: &str,
+    value: u8,
+) -> CursorResult<Option<GpuCanvasShaderSampling>> {
     use GpuCanvasShaderSampling::*;
     if value == u8::MAX {
         return Ok(None);
     }
-    [Center, Centroid, Sample, First, Either]
+    match [Center, Centroid, Sample, First, Either]
         .get(usize::from(value))
         .copied()
-        .map(Some)
-        .ok_or_else(|| {
-            ShaderAssetError::new(format!(
-                "ShaderAsset '{name}' has invalid reflected sampling"
-            ))
-        })
+    {
+        Some(v) => Ok(Some(v)),
+        None => cursor.fail_fmt(format_args!(
+            "ShaderAsset '{name}' has invalid reflected sampling"
+        )),
+    }
 }
 
-fn decode_builtin(name: &str, value: u16) -> Result<GpuCanvasShaderBuiltin> {
+fn decode_builtin(
+    cursor: &mut Cursor<'_>,
+    name: &str,
+    value: u16,
+) -> CursorResult<GpuCanvasShaderBuiltin> {
     use GpuCanvasShaderBuiltin::*;
-    [
+    match [
         VertexIndex,
         InstanceIndex,
         Position,
@@ -1622,14 +1785,19 @@ fn decode_builtin(name: &str, value: u16) -> Result<GpuCanvasShaderBuiltin> {
     ]
     .get(usize::from(value))
     .copied()
-    .ok_or_else(|| {
-        ShaderAssetError::new(format!(
+    {
+        Some(v) => Ok(v),
+        None => cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' has invalid reflected builtin"
-        ))
-    })
+        )),
+    }
 }
 
-fn decode_resource_kind(name: &str, value: u8) -> Result<GpuCanvasShaderResourceKind> {
+fn decode_resource_kind(
+    cursor: &mut Cursor<'_>,
+    name: &str,
+    value: u8,
+) -> CursorResult<GpuCanvasShaderResourceKind> {
     match value {
         0 => Ok(GpuCanvasShaderResourceKind::UniformBuffer),
         1 => Ok(GpuCanvasShaderResourceKind::StorageBufferReadOnly),
@@ -1638,16 +1806,17 @@ fn decode_resource_kind(name: &str, value: u8) -> Result<GpuCanvasShaderResource
         4 => Ok(GpuCanvasShaderResourceKind::StorageTexture),
         5 => Ok(GpuCanvasShaderResourceKind::Sampler),
         6 => Ok(GpuCanvasShaderResourceKind::ComparisonSampler),
-        other => Err(ShaderAssetError::new(format!(
+        other => cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' WGSL binding map has unknown resource kind {other}"
-        ))),
+        )),
     }
 }
 
 fn decode_texture_view_dimension(
+    cursor: &mut Cursor<'_>,
     name: &str,
     value: u8,
-) -> Result<GpuCanvasShaderTextureViewDimension> {
+) -> CursorResult<GpuCanvasShaderTextureViewDimension> {
     match value {
         0 => Ok(GpuCanvasShaderTextureViewDimension::Undefined),
         1 => Ok(GpuCanvasShaderTextureViewDimension::D1),
@@ -1656,13 +1825,17 @@ fn decode_texture_view_dimension(
         4 => Ok(GpuCanvasShaderTextureViewDimension::Cube),
         5 => Ok(GpuCanvasShaderTextureViewDimension::CubeArray),
         6 => Ok(GpuCanvasShaderTextureViewDimension::D3),
-        other => Err(ShaderAssetError::new(format!(
+        other => cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' WGSL binding map has unknown texture view dimension {other}"
-        ))),
+        )),
     }
 }
 
-fn decode_texture_sample_type(name: &str, value: u8) -> Result<GpuCanvasShaderTextureSampleType> {
+fn decode_texture_sample_type(
+    cursor: &mut Cursor<'_>,
+    name: &str,
+    value: u8,
+) -> CursorResult<GpuCanvasShaderTextureSampleType> {
     match value {
         0 => Ok(GpuCanvasShaderTextureSampleType::Undefined),
         1 => Ok(GpuCanvasShaderTextureSampleType::Float),
@@ -1670,9 +1843,9 @@ fn decode_texture_sample_type(name: &str, value: u8) -> Result<GpuCanvasShaderTe
         3 => Ok(GpuCanvasShaderTextureSampleType::Depth),
         4 => Ok(GpuCanvasShaderTextureSampleType::Sint),
         5 => Ok(GpuCanvasShaderTextureSampleType::Uint),
-        other => Err(ShaderAssetError::new(format!(
+        other => cursor.fail_fmt(format_args!(
             "ShaderAsset '{name}' WGSL binding map has unknown texture sample type {other}"
-        ))),
+        )),
     }
 }
 

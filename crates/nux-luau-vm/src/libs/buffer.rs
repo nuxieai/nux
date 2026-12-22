@@ -81,95 +81,123 @@ fn len(vm: &mut Core, args: Args) -> VmResult<usize> {
     vm.ret(&[Value::Number(n as f64)])
 }
 
-/// Reads `N` bytes at argument 2's offset.
-fn read_bytes<const N: usize>(vm: &mut Core, args: Args) -> VmResult<[u8; N]> {
+/// Reads `n` (<= 8) bytes at argument 2's offset into the prefix of `[u8; 8]`.
+#[inline(never)]
+fn read_bytes_n(vm: &mut Core, args: Args, n: usize) -> VmResult<[u8; 8]> {
     let id = vm.check_buffer_arg(args, 1)?;
     let offset = vm.check_integer(args, 2)?;
     let len = vm.heap.buffer(id).len();
-    let r = range(vm, offset, len, N)?;
-    let mut out = [0u8; N];
-    if let Some(src) = vm.heap.buffer(id).get(r) {
-        out.copy_from_slice(src);
+    let r = range(vm, offset, len, n)?;
+    let mut out = [0u8; 8];
+    if let (Some(src), Some(dst)) = (vm.heap.buffer(id).get(r), out.get_mut(..n)) {
+        dst.copy_from_slice(src);
     }
     Ok(out)
 }
 
-/// Checks the buffer and offset, then argument 3 with `value`, then the
-/// bounds (C++'s order), and writes the bytes `value` returns.
-fn write_bytes<const N: usize>(
+#[inline(never)]
+fn read_number_op(
     vm: &mut Core,
     args: Args,
-    value: impl FnOnce(&mut Core) -> VmResult<[u8; N]>,
+    n: usize,
+    decode: fn([u8; 8]) -> f64,
 ) -> VmResult<usize> {
+    let b = read_bytes_n(vm, args, n)?;
+    vm.ret(&[Value::Number(decode(b))])
+}
+
+#[inline(never)]
+fn check_buf_offset(vm: &mut Core, args: Args) -> VmResult<(BufId, i32)> {
     let id = vm.check_buffer_arg(args, 1)?;
     let offset = vm.check_integer(args, 2)?;
-    let bytes = value(vm)?;
+    Ok((id, offset))
+}
+
+#[inline(never)]
+fn write_slice(vm: &mut Core, id: BufId, offset: i32, bytes: &[u8]) -> VmResult<usize> {
     let len = vm.heap.buffer(id).len();
-    let r = range(vm, offset, len, N)?;
+    let r = range(vm, offset, len, bytes.len())?;
     if let Some(dst) = vm.heap.buffer_mut(id).get_mut(r) {
-        dst.copy_from_slice(&bytes);
+        dst.copy_from_slice(bytes);
     }
     Ok(0)
 }
 
-macro_rules! read_int {
-    ($name:ident, $t:ty) => {
-        fn $name(vm: &mut Core, args: Args) -> VmResult<usize> {
-            let v = <$t>::from_le_bytes(read_bytes(vm, args)?);
-            vm.ret(&[Value::Number(f64::from(v))])
-        }
-    };
+#[inline(never)]
+fn write_uint(vm: &mut Core, args: Args, n: usize) -> VmResult<usize> {
+    // `luaL_checkunsigned`, then the low bytes (C++ copies the
+    // first `sizeof(T)` bytes of the `uint32`).
+    let (id, offset) = check_buf_offset(vm, args)?;
+    let bytes = vm.check_unsigned(args, 3)?.to_le_bytes();
+    write_slice(vm, id, offset, bytes.get(..n).unwrap_or(&bytes))
 }
 
-read_int!(readi8, i8);
-read_int!(readu8, u8);
-read_int!(readi16, i16);
-read_int!(readu16, u16);
-read_int!(readi32, i32);
-read_int!(readu32, u32);
-read_int!(readf32, f32);
-read_int!(readf64, f64);
-
-macro_rules! write_int {
-    ($name:ident, $t:ty) => {
-        fn $name(vm: &mut Core, args: Args) -> VmResult<usize> {
-            // `luaL_checkunsigned`, then the low bytes (C++ copies the
-            // first `sizeof(T)` bytes of the `uint32`).
-            write_bytes(vm, args, |vm| {
-                Ok((vm.check_unsigned(args, 3)? as $t).to_le_bytes())
-            })
-        }
-    };
+fn readi8(vm: &mut Core, args: Args) -> VmResult<usize> {
+    read_number_op(vm, args, 1, |b| f64::from(b[0] as i8))
+}
+fn readu8(vm: &mut Core, args: Args) -> VmResult<usize> {
+    read_number_op(vm, args, 1, |b| f64::from(b[0]))
+}
+fn readi16(vm: &mut Core, args: Args) -> VmResult<usize> {
+    read_number_op(vm, args, 2, |b| f64::from(i16::from_le_bytes([b[0], b[1]])))
+}
+fn readu16(vm: &mut Core, args: Args) -> VmResult<usize> {
+    read_number_op(vm, args, 2, |b| f64::from(u16::from_le_bytes([b[0], b[1]])))
+}
+fn readi32(vm: &mut Core, args: Args) -> VmResult<usize> {
+    read_number_op(vm, args, 4, |b| {
+        f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    })
+}
+fn readu32(vm: &mut Core, args: Args) -> VmResult<usize> {
+    read_number_op(vm, args, 4, |b| {
+        f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    })
+}
+fn readf32(vm: &mut Core, args: Args) -> VmResult<usize> {
+    read_number_op(vm, args, 4, |b| {
+        f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    })
+}
+fn readf64(vm: &mut Core, args: Args) -> VmResult<usize> {
+    read_number_op(vm, args, 8, f64::from_le_bytes)
 }
 
-write_int!(writei8, u8);
-write_int!(writeu8, u8);
-write_int!(writei16, u16);
-write_int!(writeu16, u16);
-write_int!(writei32, u32);
-write_int!(writeu32, u32);
+fn writeu8(vm: &mut Core, args: Args) -> VmResult<usize> {
+    write_uint(vm, args, 1)
+}
+fn writeu16(vm: &mut Core, args: Args) -> VmResult<usize> {
+    write_uint(vm, args, 2)
+}
+fn writeu32(vm: &mut Core, args: Args) -> VmResult<usize> {
+    write_uint(vm, args, 4)
+}
 
 fn writef32(vm: &mut Core, args: Args) -> VmResult<usize> {
-    write_bytes(vm, args, |vm| {
-        Ok((vm.check_number(args, 3)? as f32).to_le_bytes())
-    })
+    let (id, offset) = check_buf_offset(vm, args)?;
+    let bytes = (vm.check_number(args, 3)? as f32).to_le_bytes();
+    write_slice(vm, id, offset, &bytes)
 }
 
 fn writef64(vm: &mut Core, args: Args) -> VmResult<usize> {
-    write_bytes(vm, args, |vm| Ok(vm.check_number(args, 3)?.to_le_bytes()))
+    let (id, offset) = check_buf_offset(vm, args)?;
+    let bytes = vm.check_number(args, 3)?.to_le_bytes();
+    write_slice(vm, id, offset, &bytes)
 }
 
 fn readinteger(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let v = i64::from_le_bytes(read_bytes(vm, args)?);
+    let v = i64::from_le_bytes(read_bytes_n(vm, args, 8)?);
     vm.ret(&[Value::Integer(v)])
 }
 
 fn writeinteger(vm: &mut Core, args: Args) -> VmResult<usize> {
-    write_bytes(vm, args, |vm| match vm.arg(args, 3) {
+    let (id, offset) = check_buf_offset(vm, args)?;
+    let bytes = match vm.arg(args, 3) {
         // `luaL_checkinteger64` takes the integer type only.
-        Some(Value::Integer(v)) => Ok(v.to_le_bytes()),
-        _ => Err(vm.arg_type_error(args, 3, "integer")),
-    })
+        Some(Value::Integer(v)) => v.to_le_bytes(),
+        _ => return Err(vm.arg_type_error(args, 3, "integer")),
+    };
+    write_slice(vm, id, offset, &bytes)
 }
 
 // ---- fast bodies -----------------------------------------------------------
@@ -186,148 +214,93 @@ fn fast_range(vm: &Core, id: BufId, offset: f64, size: usize) -> Option<std::ops
     Some(start..start.saturating_add(size))
 }
 
-/// `luauF_readinteger<T>`, `luauF_readfp<T>`, `luauF_bufferreadlong`:
-/// `N` bytes at a number offset, made a value by `conv`.
-fn fast_read<const N: usize>(
+/// All `buffer.read*` and `buffer.write*` fastcall builtins.
+#[inline(never)]
+pub(crate) fn fast_dispatch(
     vm: &mut Core,
+    id: u8,
     ra: usize,
-    nresults: i32,
-    [a0, a1, _]: [Value; 3],
-    nparams: usize,
-    conv: fn([u8; N]) -> Value,
-) -> Option<usize> {
-    let (Value::Buffer(id), Value::Number(offset)) = (a0, a1) else {
-        return None;
-    };
-    if nparams < 2 || nresults > 1 {
-        return None;
-    }
-    let r = fast_range(vm, id, offset, N)?;
-    let bytes: [u8; N] = vm.heap.buffer(id).get(r)?.try_into().ok()?;
-    vm.set(ra, conv(bytes));
-    Some(1)
-}
-
-/// `luauF_writeinteger<T>`, `luauF_writefp<T>`, `luauF_bufferwritelong`:
-/// the bytes `conv` makes of argument 3 (or `None`), at a number offset,
-/// no results wanted.
-fn fast_write<const N: usize>(
-    vm: &mut Core,
     nresults: i32,
     [a0, a1, a2]: [Value; 3],
     nparams: usize,
-    conv: fn(Value) -> Option<[u8; N]>,
 ) -> Option<usize> {
-    let (Value::Buffer(id), Value::Number(offset)) = (a0, a1) else {
+    let (Value::Buffer(buf), Value::Number(offset)) = (a0, a1) else {
         return None;
     };
-    if nparams < 3 || nresults > 0 {
-        return None;
+    match id {
+        65 | 66 | 68 | 69 | 71 | 72 | 74 | 76 | 131 => {
+            if nparams < 2 || nresults > 1 {
+                return None;
+            }
+            let size = match id {
+                65 | 66 => 1,
+                68 | 69 => 2,
+                71 | 72 | 74 => 4,
+                _ => 8,
+            };
+            let r = fast_range(vm, buf, offset, size)?;
+            let src = vm.heap.buffer(buf).get(r)?;
+            let mut b = [0u8; 8];
+            b.get_mut(..size)?.copy_from_slice(src);
+            let val = match id {
+                65 => Value::Number(f64::from(b[0] as i8)),
+                66 => Value::Number(f64::from(b[0])),
+                68 => Value::Number(f64::from(i16::from_le_bytes([b[0], b[1]]))),
+                69 => Value::Number(f64::from(u16::from_le_bytes([b[0], b[1]]))),
+                71 => Value::Number(f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+                72 => Value::Number(f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+                74 => Value::Number(f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+                76 => Value::Number(f64::from_le_bytes(b)),
+                _ => Value::Integer(i64::from_le_bytes(b)),
+            };
+            vm.set(ra, val);
+            Some(1)
+        }
+        67 | 70 | 73 | 75 | 77 | 132 => {
+            if nparams < 3 || nresults > 0 {
+                return None;
+            }
+            let mut b = [0u8; 8];
+            let size = match (id, a2) {
+                (67, Value::Number(x)) => {
+                    b[0] = crate::libs::bit32::num2unsigned(x) as u8;
+                    1
+                }
+                (70, Value::Number(x)) => {
+                    let s = (crate::libs::bit32::num2unsigned(x) as u16).to_le_bytes();
+                    b[0] = s[0];
+                    b[1] = s[1];
+                    2
+                }
+                (73, Value::Number(x)) => {
+                    let s = crate::libs::bit32::num2unsigned(x).to_le_bytes();
+                    b[..4].copy_from_slice(&s);
+                    4
+                }
+                (75, Value::Number(x)) => {
+                    let s = (x as f32).to_le_bytes();
+                    b[..4].copy_from_slice(&s);
+                    4
+                }
+                (77, Value::Number(x)) => {
+                    b = x.to_le_bytes();
+                    8
+                }
+                (132, Value::Integer(i)) => {
+                    b = i.to_le_bytes();
+                    8
+                }
+                _ => return None,
+            };
+            let r = fast_range(vm, buf, offset, size)?;
+            vm.heap
+                .buffer_mut(buf)
+                .get_mut(r)?
+                .copy_from_slice(b.get(..size)?);
+            Some(0)
+        }
+        _ => None,
     }
-    let bytes = conv(a2)?;
-    let r = fast_range(vm, id, offset, N)?;
-    vm.heap.buffer_mut(id).get_mut(r)?.copy_from_slice(&bytes);
-    Some(0)
-}
-
-macro_rules! fast_read_number {
-    ($name:ident, $t:ty) => {
-        pub(crate) fn $name(
-            vm: &mut Core,
-            ra: usize,
-            nresults: i32,
-            args: [Value; 3],
-            nparams: usize,
-        ) -> Option<usize> {
-            fast_read(vm, ra, nresults, args, nparams, |b| {
-                Value::Number(f64::from(<$t>::from_le_bytes(b)))
-            })
-        }
-    };
-}
-
-fast_read_number!(fast_readi8, i8);
-fast_read_number!(fast_readu8, u8);
-fast_read_number!(fast_readi16, i16);
-fast_read_number!(fast_readu16, u16);
-fast_read_number!(fast_readi32, i32);
-fast_read_number!(fast_readu32, u32);
-fast_read_number!(fast_readf32, f32);
-fast_read_number!(fast_readf64, f64);
-
-/// The low `sizeof(T)` bytes of the number through `luai_num2unsigned`.
-macro_rules! fast_write_unsigned {
-    ($name:ident, $t:ty) => {
-        pub(crate) fn $name(
-            vm: &mut Core,
-            _: usize,
-            nresults: i32,
-            args: [Value; 3],
-            nparams: usize,
-        ) -> Option<usize> {
-            fast_write(vm, nresults, args, nparams, |v| match v {
-                Value::Number(x) => Some((crate::libs::bit32::num2unsigned(x) as $t).to_le_bytes()),
-                _ => None,
-            })
-        }
-    };
-}
-
-fast_write_unsigned!(fast_writeu8, u8);
-fast_write_unsigned!(fast_writeu16, u16);
-fast_write_unsigned!(fast_writeu32, u32);
-
-pub(crate) fn fast_writef32(
-    vm: &mut Core,
-    _: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_write(vm, nresults, args, nparams, |v| match v {
-        Value::Number(x) => Some((x as f32).to_le_bytes()),
-        _ => None,
-    })
-}
-
-pub(crate) fn fast_writef64(
-    vm: &mut Core,
-    _: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_write(vm, nresults, args, nparams, |v| match v {
-        Value::Number(x) => Some(x.to_le_bytes()),
-        _ => None,
-    })
-}
-
-/// `luauF_bufferreadlong` (`buffer.readinteger`).
-pub(crate) fn fast_readinteger(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_read(vm, ra, nresults, args, nparams, |b| {
-        Value::Integer(i64::from_le_bytes(b))
-    })
-}
-
-/// `luauF_bufferwritelong` (`buffer.writeinteger`): the integer type only.
-pub(crate) fn fast_writeinteger(
-    vm: &mut Core,
-    _: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_write(vm, nresults, args, nparams, |v| match v {
-        Value::Integer(i) => Some(i.to_le_bytes()),
-        _ => None,
-    })
 }
 
 fn readstring(vm: &mut Core, args: Args) -> VmResult<usize> {
@@ -477,11 +450,11 @@ pub(crate) fn open(vm: &mut Core) -> VmResult<()> {
         ("readu32", plain(readu32)),
         ("readf32", plain(readf32)),
         ("readf64", plain(readf64)),
-        ("writei8", plain(writei8)),
+        ("writei8", plain(writeu8)),
         ("writeu8", plain(writeu8)),
-        ("writei16", plain(writei16)),
+        ("writei16", plain(writeu16)),
         ("writeu16", plain(writeu16)),
-        ("writei32", plain(writei32)),
+        ("writei32", plain(writeu32)),
         ("writeu32", plain(writeu32)),
         ("writef32", plain(writef32)),
         ("writef64", plain(writef64)),

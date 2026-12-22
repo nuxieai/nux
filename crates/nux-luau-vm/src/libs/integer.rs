@@ -14,53 +14,8 @@ use crate::fastcall::arg;
 use crate::value::Value;
 use crate::vm::Core;
 
-/// Two integers in, one value out: `nparams >= 2`, `nresults <= 1`; `f`
-/// may refuse (`None`).
-macro_rules! fast_integer2 {
-    ($name:ident, $f:expr) => {
-        pub(crate) fn $name(
-            vm: &mut Core,
-            ra: usize,
-            nresults: i32,
-            [a0, a1, _]: [Value; 3],
-            nparams: usize,
-        ) -> Option<usize> {
-            let (Value::Integer(a), Value::Integer(b)) = (a0, a1) else {
-                return None;
-            };
-            if nparams < 2 || nresults > 1 {
-                return None;
-            }
-            let f: fn(i64, i64) -> Option<Value> = $f;
-            vm.set(ra, f(a, b)?);
-            Some(1)
-        }
-    };
-}
-
-/// One integer in, one value out.
-macro_rules! fast_integer1 {
-    ($name:ident, $f:expr) => {
-        pub(crate) fn $name(
-            vm: &mut Core,
-            ra: usize,
-            nresults: i32,
-            [a0, ..]: [Value; 3],
-            nparams: usize,
-        ) -> Option<usize> {
-            let Value::Integer(a) = a0 else { return None };
-            if nparams < 1 || nresults > 1 {
-                return None;
-            }
-            let f: fn(i64) -> Value = $f;
-            vm.set(ra, f(a));
-            Some(1)
-        }
-    };
-}
-
 /// `luauF_integercreate`: a number with an exact `int64` value, else nil.
-pub(crate) fn fast_create(
+fn fast_create(
     vm: &mut Core,
     ra: usize,
     nresults: i32,
@@ -90,109 +45,109 @@ fn boolean(b: bool) -> Option<Value> {
     Some(Value::Boolean(b))
 }
 
-fast_integer1!(fast_tonumber, |a| Value::Number(a as f64));
-fast_integer1!(fast_neg, |a| Value::Integer(a.wrapping_neg()));
-fast_integer1!(fast_bnot, |a| Value::Integer(!a));
-fast_integer1!(fast_countrz, |a| Value::Integer(i64::from(
-    a.trailing_zeros()
-)));
-fast_integer1!(fast_countlz, |a| Value::Integer(i64::from(
-    a.leading_zeros()
-)));
-fast_integer1!(fast_bswap, |a| Value::Integer(a.swap_bytes()));
+fn fast_op1(id: u8, a: i64) -> Option<Value> {
+    Some(match id {
+        95 => Value::Number(a as f64),
+        96 => Value::Integer(a.wrapping_neg()),
+        111 => Value::Integer(!a),
+        128 => Value::Integer(i64::from(a.trailing_zeros())),
+        129 => Value::Integer(i64::from(a.leading_zeros())),
+        130 => Value::Integer(a.swap_bytes()),
+        _ => return None,
+    })
+}
 
-fast_integer2!(fast_add, |a, b| int(a.wrapping_add(b)));
-fast_integer2!(fast_sub, |a, b| int(a.wrapping_sub(b)));
-fast_integer2!(fast_mul, |a, b| int(a.wrapping_mul(b)));
-// Truncating; division by zero and `MIN / -1` fall through.
-fast_integer2!(fast_div, |a, b| a.checked_div(b).map(Value::Integer));
-// Flooring; the same two fall through.
-fast_integer2!(fast_idiv, |a, b| {
-    let q = a.checked_div(b)?;
-    let r = a.checked_rem(b)?;
-    int(if q < 0 && r != 0 {
-        q.wrapping_sub(1)
-    } else {
-        q
-    })
-});
-fast_integer2!(fast_udiv, |a, b| (a as u64)
-    .checked_div(b as u64)
-    .map(|q| Value::Integer(q as i64)));
-fast_integer2!(fast_urem, |a, b| (a as u64)
-    .checked_rem(b as u64)
-    .map(|r| Value::Integer(r as i64)));
-// Truncating remainder; `MIN % -1` is 0, a zero divisor falls through.
-fast_integer2!(fast_rem, |a, b| {
-    if b == 0 {
-        return None;
-    }
-    int(a.checked_rem(b).unwrap_or(0))
-});
-// Flooring remainder (the sign of the divisor).
-fast_integer2!(fast_mod, |a, b| {
-    if b == 0 {
-        return None;
-    }
-    let Some(r) = a.checked_rem(b) else {
-        return int(0);
-    };
-    int(if r != 0 && (a < 0) != (b < 0) {
-        r.wrapping_add(b)
-    } else {
-        r
-    })
-});
-fast_integer2!(fast_lt, |a, b| boolean(a < b));
-fast_integer2!(fast_le, |a, b| boolean(a <= b));
-fast_integer2!(fast_gt, |a, b| boolean(a > b));
-fast_integer2!(fast_ge, |a, b| boolean(a >= b));
-fast_integer2!(fast_ult, |a, b| boolean((a as u64) < (b as u64)));
-fast_integer2!(fast_ule, |a, b| boolean((a as u64) <= (b as u64)));
-fast_integer2!(fast_ugt, |a, b| boolean((a as u64) > (b as u64)));
-fast_integer2!(fast_uge, |a, b| boolean((a as u64) >= (b as u64)));
-// A negative count shifts the other way; past 63 either way gives 0.
-fast_integer2!(fast_lshift, |n, i| {
-    let n = n as u64;
-    int(match i {
-        -63..=-1 => n.wrapping_shr(i.unsigned_abs() as u32),
-        0..=63 => n.wrapping_shl(i as u32),
-        _ => 0,
-    } as i64)
-});
-fast_integer2!(fast_rshift, |n, i| {
-    let n = n as u64;
-    int(match i {
-        -63..=-1 => n.wrapping_shl(i.unsigned_abs() as u32),
-        0..=63 => n.wrapping_shr(i as u32),
-        _ => 0,
-    } as i64)
-});
-// Arithmetic: past 63 to the right gives the sign, past 63 to the left 0.
-fast_integer2!(fast_arshift, |n, i| {
-    int(match i {
-        -63..=-1 => (n as u64).wrapping_shl(i.unsigned_abs() as u32) as i64,
-        0..=63 => n.wrapping_shr(i as u32),
-        i64::MIN..=-64 => 0,
-        _ => {
-            if n < 0 {
-                -1
-            } else {
-                0
+fn fast_op2(id: u8, a: i64, b: i64) -> Option<Value> {
+    match id {
+        97 => int(a.wrapping_add(b)),
+        98 => int(a.wrapping_sub(b)),
+        99 => int(a.wrapping_mul(b)),
+        // Truncating; division by zero and `MIN / -1` fall through.
+        100 => a.checked_div(b).map(Value::Integer),
+        // Truncating remainder; `MIN % -1` is 0, a zero divisor falls through.
+        103 => {
+            if b == 0 {
+                return None;
             }
+            int(a.checked_rem(b).unwrap_or(0))
         }
-    })
-});
-// The count is taken mod 64 as unsigned.
-fast_integer2!(fast_lrotate, |n, s| int(
-    (n as u64).rotate_left(((s as u64) % 64) as u32) as i64
-));
-fast_integer2!(fast_rrotate, |n, s| int(
-    (n as u64).rotate_right(((s as u64) % 64) as u32) as i64
-));
+        // Flooring; division by zero and `MIN / -1` fall through.
+        104 => {
+            let q = a.checked_div(b)?;
+            let r = a.checked_rem(b)?;
+            int(if q < 0 && r != 0 {
+                q.wrapping_sub(1)
+            } else {
+                q
+            })
+        }
+        105 => (a as u64)
+            .checked_div(b as u64)
+            .map(|q| Value::Integer(q as i64)),
+        106 => (a as u64)
+            .checked_rem(b as u64)
+            .map(|r| Value::Integer(r as i64)),
+        // Flooring remainder (the sign of the divisor).
+        107 => {
+            if b == 0 {
+                return None;
+            }
+            let Some(r) = a.checked_rem(b) else {
+                return int(0);
+            };
+            int(if r != 0 && (a < 0) != (b < 0) {
+                r.wrapping_add(b)
+            } else {
+                r
+            })
+        }
+        113 => boolean(a < b),
+        114 => boolean(a <= b),
+        115 => boolean((a as u64) < (b as u64)),
+        116 => boolean((a as u64) <= (b as u64)),
+        117 => boolean(a > b),
+        118 => boolean(a >= b),
+        119 => boolean((a as u64) > (b as u64)),
+        120 => boolean((a as u64) >= (b as u64)),
+        // A negative count shifts the other way; past 63 either way gives 0.
+        121 => {
+            let n = a as u64;
+            int(match b {
+                -63..=-1 => n.wrapping_shr(b.unsigned_abs() as u32),
+                0..=63 => n.wrapping_shl(b as u32),
+                _ => 0,
+            } as i64)
+        }
+        122 => {
+            let n = a as u64;
+            int(match b {
+                -63..=-1 => n.wrapping_shl(b.unsigned_abs() as u32),
+                0..=63 => n.wrapping_shr(b as u32),
+                _ => 0,
+            } as i64)
+        }
+        // Arithmetic: past 63 to the right gives the sign, past 63 to the left 0.
+        123 => int(match b {
+            -63..=-1 => (a as u64).wrapping_shl(b.unsigned_abs() as u32) as i64,
+            0..=63 => a.wrapping_shr(b as u32),
+            i64::MIN..=-64 => 0,
+            _ => {
+                if a < 0 {
+                    -1
+                } else {
+                    0
+                }
+            }
+        }),
+        // The count is taken mod 64 as unsigned.
+        124 => int((a as u64).rotate_left(((b as u64) % 64) as u32) as i64),
+        125 => int((a as u64).rotate_right(((b as u64) % 64) as u32) as i64),
+        _ => None,
+    }
+}
 
 /// `luauF_integerclamp`: unordered bounds fall through.
-pub(crate) fn fast_clamp(
+fn fast_clamp(
     vm: &mut Core,
     ra: usize,
     nresults: i32,
@@ -237,26 +192,6 @@ fn fast_fold(
     Some(1)
 }
 
-pub(crate) fn fast_min(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_fold(vm, ra, nresults, args, nparams, |x, r| x < r)
-}
-
-pub(crate) fn fast_max(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_fold(vm, ra, nresults, args, nparams, |x, r| x > r)
-}
-
 /// `luauF_integerband`, `bor`, `bxor`, `btest`: one or more integers.
 fn fast_bits(
     vm: &mut Core,
@@ -288,58 +223,10 @@ fn integer(r: u64) -> Value {
     Value::Integer(r as i64)
 }
 
-pub(crate) fn fast_band(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_bits(vm, ra, nresults, args, nparams, |a, b| a & b, integer)
-}
-
-pub(crate) fn fast_bor(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_bits(vm, ra, nresults, args, nparams, |a, b| a | b, integer)
-}
-
-pub(crate) fn fast_bxor(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_bits(vm, ra, nresults, args, nparams, |a, b| a ^ b, integer)
-}
-
-pub(crate) fn fast_btest(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_bits(
-        vm,
-        ra,
-        nresults,
-        args,
-        nparams,
-        |a, b| a & b,
-        |r| Value::Boolean(r != 0),
-    )
-}
-
 /// `luauF_integerextract`: field `f` (0 to 63) of width `w` (default 1,
 /// at most 64 with `f + w <= 64`); a non-integer width falls through
 /// before anything else.
-pub(crate) fn fast_extract(
+fn fast_extract(
     vm: &mut Core,
     ra: usize,
     nresults: i32,
@@ -371,9 +258,61 @@ pub(crate) fn fast_extract(
     Some(1)
 }
 
+/// All `integer.*` fastcall builtins (`94..=130`).
+#[inline(never)]
+pub(crate) fn fast_dispatch(
+    vm: &mut Core,
+    id: u8,
+    ra: usize,
+    nresults: i32,
+    args: [Value; 3],
+    nparams: usize,
+) -> Option<usize> {
+    match id {
+        94 => fast_create(vm, ra, nresults, args, nparams),
+        95 | 96 | 111 | 128 | 129 | 130 => {
+            let Value::Integer(a) = args[0] else {
+                return None;
+            };
+            if nparams < 1 || nresults > 1 {
+                return None;
+            }
+            vm.set(ra, fast_op1(id, a)?);
+            Some(1)
+        }
+        97..=100 | 103..=107 | 113..=125 => {
+            let (Value::Integer(a), Value::Integer(b)) = (args[0], args[1]) else {
+                return None;
+            };
+            if nparams < 2 || nresults > 1 {
+                return None;
+            }
+            vm.set(ra, fast_op2(id, a, b)?);
+            Some(1)
+        }
+        101 => fast_fold(vm, ra, nresults, args, nparams, |x, r| x < r),
+        102 => fast_fold(vm, ra, nresults, args, nparams, |x, r| x > r),
+        108 => fast_clamp(vm, ra, nresults, args, nparams),
+        109 => fast_bits(vm, ra, nresults, args, nparams, |a, b| a & b, integer),
+        110 => fast_bits(vm, ra, nresults, args, nparams, |a, b| a | b, integer),
+        112 => fast_bits(vm, ra, nresults, args, nparams, |a, b| a ^ b, integer),
+        126 => fast_extract(vm, ra, nresults, args, nparams),
+        127 => fast_bits(
+            vm,
+            ra,
+            nresults,
+            args,
+            nparams,
+            |a, b| a & b,
+            |r| Value::Boolean(r != 0),
+        ),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::fastcall::entry;
+    use crate::fastcall::run;
     use crate::limits::Limits;
     use crate::value::Value;
     use crate::vm::Core;
@@ -391,8 +330,7 @@ mod tests {
         for (i, &v) in args.iter().enumerate().skip(3) {
             vm.set(i.checked_add(1)?, v);
         }
-        let f = entry(id)?.f;
-        let n = f(&mut vm, 0, 1, three, args.len())?;
+        let (n, _) = run(&mut vm, id, 0, 1, three, args.len())?;
         assert_eq!(n, 1);
         Some(vm.get(0))
     }

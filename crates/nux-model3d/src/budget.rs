@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::Deref;
 
-use super::error::ReadError;
+use super::error::{ReadError, ReadResult};
 
 /// Decoding widens what a file stores (8-bit indices become 32-bit), so
 /// eight times the file's size covers any real model while refusing one
@@ -52,26 +52,34 @@ impl Budget {
     }
 
     /// Counts `bytes` against the budget; `None` is an overflowed size.
-    pub fn charge(&self, bytes: Option<usize>) -> Result<(), ReadError> {
-        let remaining = bytes
-            .and_then(|bytes| self.remaining.get().checked_sub(bytes))
-            .ok_or(ReadError::TooLarge)?;
+    #[inline(never)]
+    pub fn charge(&self, bytes: Option<usize>) -> ReadResult<()> {
+        let Some(remaining) = bytes.and_then(|bytes| self.remaining.get().checked_sub(bytes)) else {
+            return Err(ReadError::too_large());
+        };
         self.remaining.set(remaining);
         Ok(())
     }
 
+    /// Counts `count` values of `elem_size` bytes.
+    #[inline(never)]
+    pub fn charge_count(&self, count: usize, elem_size: usize) -> ReadResult<()> {
+        self.charge(count.checked_mul(elem_size))
+    }
+
     /// Counts `count` values of `T`.
-    pub fn charge_for<T>(&self, count: usize) -> Result<(), ReadError> {
-        self.charge(count.checked_mul(size_of::<T>()))
+    #[inline]
+    pub fn charge_for<T>(&self, count: usize) -> ReadResult<()> {
+        self.charge_count(count, size_of::<T>())
     }
 
     /// An empty vector with room for `capacity` values, counted first.
-    pub fn vec<T>(&self, capacity: usize) -> Result<Vec<T>, ReadError> {
+    pub fn vec<T>(&self, capacity: usize) -> ReadResult<Vec<T>> {
         self.charge_for::<T>(capacity)?;
         let mut values = Vec::new();
         values
             .try_reserve_exact(capacity)
-            .map_err(|_| ReadError::TooLarge)?;
+            .map_err(|_| ReadError::too_large())?;
         Ok(values)
     }
 
@@ -135,15 +143,17 @@ impl<V> Default for Map<V> {
 }
 
 impl<V> Map<V> {
-    pub(super) fn insert(&mut self, key: String, value: V) -> Result<(), ReadError> {
+    pub(super) fn insert(&mut self, key: String, value: V) -> ReadResult<()> {
         if let Some(&slot) = self.index.get(&key) {
             if let Some(existing) = self.values.get_mut(slot as usize) {
                 *existing = value;
             }
             return Ok(());
         }
-        let slot = u32::try_from(self.values.len()).map_err(|_| ReadError::TooLarge)?;
-        self.values.try_reserve(1).map_err(|_| ReadError::TooLarge)?;
+        let slot = u32::try_from(self.values.len()).map_err(|_| ReadError::too_large())?;
+        self.values
+            .try_reserve(1)
+            .map_err(|_| ReadError::too_large())?;
         self.values.push(value);
         self.index.insert(key, slot);
         Ok(())

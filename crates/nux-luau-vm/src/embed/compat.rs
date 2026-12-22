@@ -30,11 +30,11 @@ use super::handle::{
     ReleaseQueue, Table, Thread, Value as HandleValue,
 };
 use super::{DirectFields, DirectGetter, StackInfo, ThreadState};
-use crate::call::Saved;
+use crate::call::{Exit, HostCall, Saved};
 use crate::error::{Error, VmErr, VmResult};
 use crate::heap::{Function, NativeClosure};
 use crate::host::{CallStatus, HostError};
-use crate::hosted::{Host, HostEntry, HostedVm, LoanFamily, NoLoan};
+use crate::hosted::{Host, HostEntry, HostedVm, Lent, LoanFamily, NoLoan, VmDriver, reborrow};
 use crate::native::{HostFnId, NativeFn};
 use crate::roots::Root;
 use crate::thread::{CoStatus, ThreadStatus};
@@ -991,6 +991,176 @@ impl CompatCore {
     }
 }
 
+impl Drop for CompatCore {
+    #[inline(never)]
+    fn drop(&mut self) {
+        let _ = std::mem::take(&mut self.payloads);
+        let _ = std::mem::take(&mut self.free_payloads);
+        let _ = std::mem::take(&mut self.type_metas);
+        let _ = std::mem::take(&mut self.app_data);
+        let _ = std::mem::take(&mut self.direct_fields);
+        self.interrupt = None;
+        self.error_object = None;
+    }
+}
+
+/// Object-safe driver for lane-6 `Compat` VMs so handle, table, function,
+/// thread, and run operations compile once across every `LoanFamily`.
+pub(crate) trait CompatDriver: VmDriver {
+    fn compat_core(&self) -> &CompatCore;
+    fn compat_core_mut(&mut self) -> &mut CompatCore;
+    fn split_core_compat(&mut self) -> (&mut Core, &mut CompatCore);
+    fn drain_freed(&mut self);
+}
+
+pub(crate) struct CompatDrv<'v, 'l, L: LoanFamily> {
+    pub(crate) vm: &'v mut Vm<L>,
+    pub(crate) loan: Lent<'l, Compat<L>>,
+}
+
+impl<L: LoanFamily> VmDriver for CompatDrv<'_, '_, L> {
+    #[inline]
+    fn core(&self) -> &Core {
+        &self.vm.core
+    }
+
+    #[inline]
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.vm.core
+    }
+
+    fn run_frames(&mut self) -> VmResult<Exit> {
+        let loan = reborrow::<Compat<L>>(&mut self.loan);
+        self.vm.run_frames_with(loan)
+    }
+
+    fn invoke_host(&mut self, call: HostCall) -> Result<usize, HostError> {
+        let loan = reborrow::<Compat<L>>(&mut self.loan);
+        self.vm.invoke_host(call, loan)
+    }
+}
+
+impl<L: LoanFamily> CompatDriver for CompatDrv<'_, '_, L> {
+    #[inline]
+    fn compat_core(&self) -> &CompatCore {
+        &self.vm.host.state
+    }
+
+    #[inline]
+    fn compat_core_mut(&mut self) -> &mut CompatCore {
+        &mut self.vm.host.state
+    }
+
+    #[inline]
+    fn split_core_compat(&mut self) -> (&mut Core, &mut CompatCore) {
+        (&mut self.vm.core, &mut self.vm.host.state)
+    }
+
+    fn drain_freed(&mut self) {
+        self.vm.drain_freed();
+    }
+}
+
+#[inline(never)]
+pub(crate) fn compat_protect_enter(
+    drv: &mut dyn CompatDriver,
+) -> Result<(usize, usize, Saved), Error> {
+    drv.core().check_entry()?;
+    drv.drain_freed();
+    let core = drv.core_mut();
+    Ok((
+        core.frames_observed().len(),
+        core.exec.top,
+        core.saved_calls(),
+    ))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn compat_protect_err(
+    drv: &mut dyn CompatDriver,
+    (depth, top, saved): (usize, usize, Saved),
+    err: VmErr,
+) -> Error {
+    let (core, compat) = drv.split_core_compat();
+    let err = compat.protect_err_core(core, depth, top, saved, err);
+    drv.drain_freed();
+    err
+}
+
+#[inline(never)]
+pub(crate) fn compat_host_safepoint(drv: &mut dyn CompatDriver) {
+    drv.drain_freed();
+    drv.core_mut().safepoint();
+    drv.drain_freed();
+}
+
+#[inline(never)]
+pub(crate) fn compat_settle(drv: &mut dyn CompatDriver) {
+    let core = drv.core_mut();
+    if core.host_depth == 0 && !core.has_frames() && core.current == core.main_thread {
+        core.exec.top = 0;
+        compat_host_safepoint(drv);
+    }
+}
+
+#[inline]
+pub(crate) fn compat_protect<R>(
+    drv: &mut dyn CompatDriver,
+    op: impl FnOnce(&mut dyn CompatDriver) -> VmResult<R>,
+) -> Result<R, Error> {
+    let saved = compat_protect_enter(drv)?;
+    match op(drv) {
+        Ok(r) => {
+            drv.drain_freed();
+            Ok(r)
+        }
+        Err(throw) => Err(compat_protect_err(drv, saved, throw)),
+    }
+}
+
+#[inline]
+pub(crate) fn compat_protect_value(
+    drv: &mut dyn CompatDriver,
+    op: impl FnOnce(&mut dyn CompatDriver) -> VmResult<Value>,
+) -> Result<HandleValue, Error> {
+    let raw = compat_protect(drv, op);
+    let out = raw.and_then(|raw| {
+        let (core, compat) = drv.split_core_compat();
+        compat.wrap(core, raw)
+    });
+    compat_settle(drv);
+    out
+}
+
+#[inline(never)]
+pub(crate) fn compat_new_userdata(
+    drv: &mut dyn CompatDriver,
+    payload: Payload,
+    size: usize,
+    tag: u8,
+    meta: Option<TableId>,
+) -> VmResult<UdId> {
+    drv.drain_freed();
+    let (core, compat) = drv.split_core_compat();
+    let Some(key) = compat.insert_payload(payload) else {
+        return Err(core.heap.memory_error());
+    };
+    let ud = crate::userdata::Userdata {
+        key,
+        meta,
+        tag,
+        size,
+    };
+    match core.heap.new_userdata(ud) {
+        Ok(id) => Ok(id),
+        Err(throw) => {
+            compat.release_payload(key);
+            Err(throw)
+        }
+    }
+}
+
 /// The lane-6 API's host state.
 pub struct Compat<L: LoanFamily = NoLoan> {
     closures: Vec<Option<Closure<L>>>,
@@ -1086,6 +1256,11 @@ fn cont<L: LoanFamily>(ctx: &mut HostCtx<'_, L>, status: CallStatus) -> Result<u
 }
 
 impl<L: LoanFamily> Vm<L> {
+    #[inline]
+    pub(crate) fn driver<'v, 'l>(&'v mut self, loan: Lent<'l, Compat<L>>) -> CompatDrv<'v, 'l, L> {
+        CompatDrv { vm: self, loan }
+    }
+
     /// `core` hosted by an empty closure store.
     pub(crate) fn with_compat(core: Core) -> Result<Vm<L>, Error> {
         let mut vm = HostedVm::from_core(core, Compat::default());
@@ -1161,33 +1336,6 @@ impl<L: LoanFamily> Vm<L> {
     /// Handles held by the host (dropped ones waiting for release excluded).
     pub(crate) fn live_handle_count(&self) -> usize {
         self.host.state.live_handle_count()
-    }
-
-    /// A new userdata holding `payload`, with metatable `meta`.
-    pub(crate) fn new_userdata(
-        &mut self,
-        payload: Payload,
-        size: usize,
-        tag: u8,
-        meta: Option<TableId>,
-    ) -> VmResult<UdId> {
-        self.drain_freed();
-        let Some(key) = self.host.state.insert_payload(payload) else {
-            return Err(self.core.heap.memory_error());
-        };
-        let ud = crate::userdata::Userdata {
-            key,
-            meta,
-            tag,
-            size,
-        };
-        match self.core.heap.new_userdata(ud) {
-            Ok(id) => Ok(id),
-            Err(throw) => {
-                self.host.state.release_payload(key);
-                Err(throw)
-            }
-        }
     }
 
     /// The payload of userdata `id`.

@@ -205,6 +205,7 @@ impl Core {
     }
 
     /// A native closure value.
+    #[inline(never)]
     pub(crate) fn new_builtin(
         &mut self,
         name: &'static str,
@@ -248,6 +249,7 @@ impl Core {
     }
 
     /// Registers `functions` into `table` (C++ `luaL_register`).
+    #[inline(never)]
     pub(crate) fn register_builtins(
         &mut self,
         table: TableId,
@@ -261,6 +263,7 @@ impl Core {
     }
 
     /// A library table registered as a global.
+    #[inline(never)]
     pub(crate) fn open_lib(
         &mut self,
         name: &str,

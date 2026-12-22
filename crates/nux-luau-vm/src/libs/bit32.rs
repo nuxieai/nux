@@ -4,7 +4,7 @@
 //! the others (a shift count outside `0..32`, a bad field).
 
 use crate::error::VmResult;
-use crate::fastcall::{arg, fast_number1, fast_number2};
+use crate::fastcall::arg;
 use crate::native::{Args, NativeFn, plain};
 use crate::value::Value;
 use crate::vm::Core;
@@ -29,43 +29,42 @@ fn ret_u32(vm: &mut Core, r: u32) -> VmResult<usize> {
     vm.ret(&[Value::Number(f64::from(r))])
 }
 
-fn andaux(vm: &mut Core, args: Args) -> VmResult<u32> {
-    let mut r = u32::MAX;
+#[inline(never)]
+fn fold_u32(vm: &mut Core, args: Args, mut r: u32, op: fn(u32, u32) -> u32) -> VmResult<u32> {
     for i in 1..=args.nargs {
-        r &= vm.check_unsigned(args, i)?;
+        r = op(r, vm.check_unsigned(args, i)?);
     }
     Ok(r)
 }
 
+#[inline(never)]
+fn unary_u32(vm: &mut Core, args: Args, f: fn(u32) -> u32) -> VmResult<usize> {
+    let r = f(vm.check_unsigned(args, 1)?);
+    ret_u32(vm, r)
+}
+
 fn band(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let r = andaux(vm, args)?;
+    let r = fold_u32(vm, args, u32::MAX, |a, b| a & b)?;
     ret_u32(vm, r)
 }
 
 fn btest(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let r = andaux(vm, args)?;
+    let r = fold_u32(vm, args, u32::MAX, |a, b| a & b)?;
     vm.ret(&[Value::Boolean(r != 0)])
 }
 
 fn bor(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let mut r = 0u32;
-    for i in 1..=args.nargs {
-        r |= vm.check_unsigned(args, i)?;
-    }
+    let r = fold_u32(vm, args, 0, |a, b| a | b)?;
     ret_u32(vm, r)
 }
 
 fn bxor(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let mut r = 0u32;
-    for i in 1..=args.nargs {
-        r ^= vm.check_unsigned(args, i)?;
-    }
+    let r = fold_u32(vm, args, 0, |a, b| a ^ b)?;
     ret_u32(vm, r)
 }
 
 fn bnot(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let r = !vm.check_unsigned(args, 1)?;
-    ret_u32(vm, r)
+    unary_u32(vm, args, |v| !v)
 }
 
 /// C++ `b_shift`: a negative count shifts right; `|i| >= 32` gives 0.
@@ -162,18 +161,15 @@ fn replace(vm: &mut Core, args: Args) -> VmResult<usize> {
 }
 
 fn countlz(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let v = vm.check_unsigned(args, 1)?;
-    ret_u32(vm, v.leading_zeros())
+    unary_u32(vm, args, u32::leading_zeros)
 }
 
 fn countrz(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let v = vm.check_unsigned(args, 1)?;
-    ret_u32(vm, v.trailing_zeros())
+    unary_u32(vm, args, u32::trailing_zeros)
 }
 
 fn byteswap(vm: &mut Core, args: Args) -> VmResult<usize> {
-    let v = vm.check_unsigned(args, 1)?;
-    ret_u32(vm, v.swap_bytes())
+    unary_u32(vm, args, u32::swap_bytes)
 }
 
 // ---- fast bodies -------------------------------------------------------
@@ -210,121 +206,6 @@ fn fast_fold(
     Some(1)
 }
 
-pub(crate) fn fast_band(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_fold(vm, ra, nresults, args, nparams, |a, b| a & b, number)
-}
-
-pub(crate) fn fast_bor(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_fold(vm, ra, nresults, args, nparams, |a, b| a | b, number)
-}
-
-pub(crate) fn fast_bxor(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_fold(vm, ra, nresults, args, nparams, |a, b| a ^ b, number)
-}
-
-pub(crate) fn fast_btest(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_fold(
-        vm,
-        ra,
-        nresults,
-        args,
-        nparams,
-        |a, b| a & b,
-        |r| Value::Boolean(r != 0),
-    )
-}
-
-fast_number1!(fast_bnot, |x| number(!num2unsigned(x)));
-fast_number1!(fast_countlz, |x| number(num2unsigned(x).leading_zeros()));
-fast_number1!(fast_countrz, |x| number(num2unsigned(x).trailing_zeros()));
-fast_number1!(fast_byteswap, |x| number(num2unsigned(x).swap_bytes()));
-fast_number2!(fast_lrotate, |x, s| number(
-    num2unsigned(x).rotate_left(s as i32 as u32)
-));
-fast_number2!(fast_rrotate, |x, s| number(
-    num2unsigned(x).rotate_right(s as i32 as u32)
-));
-
-/// `luauF_lshift`, `rshift`, `arshift`: a count in `0..32` (read as
-/// unsigned, so a negative one falls through), applied by `op`.
-fn fast_shift(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    [a0, a1, _]: [Value; 3],
-    nparams: usize,
-    op: fn(u32, u32) -> u32,
-) -> Option<usize> {
-    let (Value::Number(x), Value::Number(s)) = (a0, a1) else {
-        return None;
-    };
-    if nparams < 2 || nresults > 1 {
-        return None;
-    }
-    let s = s as i32 as u32;
-    if s >= 32 {
-        return None;
-    }
-    vm.set(ra, number(op(num2unsigned(x), s)));
-    Some(1)
-}
-
-pub(crate) fn fast_lshift(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_shift(vm, ra, nresults, args, nparams, |u, s| u.wrapping_shl(s))
-}
-
-pub(crate) fn fast_rshift(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_shift(vm, ra, nresults, args, nparams, |u, s| u.wrapping_shr(s))
-}
-
-pub(crate) fn fast_arshift(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    args: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    fast_shift(vm, ra, nresults, args, nparams, |u, s| {
-        (u as i32).wrapping_shr(s) as u32
-    })
-}
-
 /// `!(0xfffffffe << (w - 1))`: the low `w` bits for `1 <= w <= 32`.
 fn fast_mask(w: i32) -> u32 {
     !0xffff_fffe_u32.wrapping_shl(w.wrapping_sub(1) as u32)
@@ -337,7 +218,7 @@ fn field_ok(f: i32, w: i32) -> bool {
 
 /// `luauF_extract`: the width defaults to 1; a bad field falls through, so
 /// the library raises.
-pub(crate) fn fast_extract(
+fn fast_extract(
     vm: &mut Core,
     ra: usize,
     nresults: i32,
@@ -369,31 +250,8 @@ pub(crate) fn fast_extract(
     Some(1)
 }
 
-/// `luauF_extractk`: the field and width packed by the compiler into one
-/// constant, `f | (w - 1) << 5`.
-pub(crate) fn fast_extractk(
-    vm: &mut Core,
-    ra: usize,
-    nresults: i32,
-    [a0, a1, _]: [Value; 3],
-    nparams: usize,
-) -> Option<usize> {
-    let (Value::Number(x), Value::Number(fw)) = (a0, a1) else {
-        return None;
-    };
-    if nparams < 2 || nresults > 1 {
-        return None;
-    }
-    let fw = fw as i32;
-    let f = (fw & 31) as u32;
-    let w1 = (fw >> 5) as u32;
-    let m = !0xffff_fffe_u32.wrapping_shl(w1);
-    vm.set(ra, number(num2unsigned(x).wrapping_shr(f) & m));
-    Some(1)
-}
-
 /// `luauF_replace`: the width defaults to 1; a bad field falls through.
-pub(crate) fn fast_replace(
+fn fast_replace(
     vm: &mut Core,
     ra: usize,
     nresults: i32,
@@ -428,6 +286,85 @@ pub(crate) fn fast_replace(
     let r = (n & !m.wrapping_shl(f)) | (v & m).wrapping_shl(f);
     vm.set(ra, number(r));
     Some(1)
+}
+
+/// All `bit32.*` fastcall builtins.
+#[inline(never)]
+pub(crate) fn fast_dispatch(
+    vm: &mut Core,
+    id: u8,
+    ra: usize,
+    nresults: i32,
+    args: [Value; 3],
+    nparams: usize,
+) -> Option<usize> {
+    match id {
+        30 | 55 | 56 | 64 => {
+            let Value::Number(x) = args[0] else {
+                return None;
+            };
+            if nparams < 1 || nresults > 1 {
+                return None;
+            }
+            let u = num2unsigned(x);
+            let r = match id {
+                30 => !u,
+                55 => u.leading_zeros(),
+                56 => u.trailing_zeros(),
+                _ => u.swap_bytes(),
+            };
+            vm.set(ra, number(r));
+            Some(1)
+        }
+        28 | 35 | 36 | 38 | 39 | 59 => {
+            let (Value::Number(x), Value::Number(y)) = (args[0], args[1]) else {
+                return None;
+            };
+            if nparams < 2 || nresults > 1 {
+                return None;
+            }
+            let u = num2unsigned(x);
+            let s = y as i32;
+            let r = match id {
+                35 => u.rotate_left(s as u32),
+                38 => u.rotate_right(s as u32),
+                59 => {
+                    let f = (s & 31) as u32;
+                    let w1 = (s >> 5) as u32;
+                    let m = !0xffff_fffe_u32.wrapping_shl(w1);
+                    u.wrapping_shr(f) & m
+                }
+                _ => {
+                    let su = s as u32;
+                    if su >= 32 {
+                        return None;
+                    }
+                    match id {
+                        28 => (u as i32).wrapping_shr(su) as u32,
+                        36 => u.wrapping_shl(su),
+                        _ => u.wrapping_shr(su),
+                    }
+                }
+            };
+            vm.set(ra, number(r));
+            Some(1)
+        }
+        29 => fast_fold(vm, ra, nresults, args, nparams, |a, b| a & b, number),
+        31 => fast_fold(vm, ra, nresults, args, nparams, |a, b| a | b, number),
+        32 => fast_fold(vm, ra, nresults, args, nparams, |a, b| a ^ b, number),
+        33 => fast_fold(
+            vm,
+            ra,
+            nresults,
+            args,
+            nparams,
+            |a, b| a & b,
+            |r| Value::Boolean(r != 0),
+        ),
+        34 => fast_extract(vm, ra, nresults, args, nparams),
+        37 => fast_replace(vm, ra, nresults, args, nparams),
+        _ => None,
+    }
 }
 
 pub(crate) fn open(vm: &mut Core) -> VmResult<()> {

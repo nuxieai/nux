@@ -433,118 +433,96 @@ fn path_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     Ok(1)
 }
 
-fn path_move_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+#[inline(never)]
+fn path_verb_op(ctx: &mut HostCtx<'_>, op: u8) -> std::result::Result<usize, HostError> {
     crate::luau::run_in_script_boundary(|| {
         let cell = check_path(ctx, 1)?;
-        let point = ctx.check_vector(2)?;
-        let mut this = cell
-            .try_borrow_mut()
-            .map_err(|_| HostError::new("Path is in use"))?;
-        this.reserve_vm(ctx, 1, 1)
-            .map_err(|e| HostError::raw(e.to_string()))?;
-        this.raw_path.move_to(point[0], point[1]);
-        this.mark_dirty_with_finite(point[0].is_finite() && point[1].is_finite());
-        Ok(0)
-    })
-}
-
-fn path_line_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    crate::luau::run_in_script_boundary(|| {
-        let cell = check_path(ctx, 1)?;
-        let point = ctx.check_vector(2)?;
-        let mut this = cell
-            .try_borrow_mut()
-            .map_err(|_| HostError::new("Path is in use"))?;
-        this.reserve_vm(ctx, 2, 2)
-            .map_err(|e| HostError::raw(e.to_string()))?;
-        this.raw_path.line_to(point[0], point[1]);
-        this.mark_dirty_with_finite(point[0].is_finite() && point[1].is_finite());
-        Ok(0)
-    })
-}
-
-fn path_quad_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    crate::luau::run_in_script_boundary(|| {
-        let cell = check_path(ctx, 1)?;
-        let control = ctx.check_vector(2)?;
-        let point = ctx.check_vector(3)?;
-        let mut this = cell
-            .try_borrow_mut()
-            .map_err(|_| HostError::new("Path is in use"))?;
-        this.reserve_vm(ctx, 2, 3)
-            .map_err(|e| HostError::raw(e.to_string()))?;
-        this.raw_path
-            .quad_to(control[0], control[1], point[0], point[1]);
-        this.mark_dirty_with_finite(
-            control[0].is_finite()
-                && control[1].is_finite()
-                && point[0].is_finite()
-                && point[1].is_finite(),
-        );
-        Ok(0)
-    })
-}
-
-fn path_cubic_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    crate::luau::run_in_script_boundary(|| {
-        let cell = check_path(ctx, 1)?;
-        let out = ctx.check_vector(2)?;
-        let inn = ctx.check_vector(3)?;
-        let point = ctx.check_vector(4)?;
-        let mut this = cell
-            .try_borrow_mut()
-            .map_err(|_| HostError::new("Path is in use"))?;
-        this.reserve_vm(ctx, 2, 4)
-            .map_err(|e| HostError::raw(e.to_string()))?;
-        this.raw_path
-            .cubic_to(out[0], out[1], inn[0], inn[1], point[0], point[1]);
-        this.mark_dirty_with_finite(
-            out[0].is_finite()
-                && out[1].is_finite()
-                && inn[0].is_finite()
-                && inn[1].is_finite()
-                && point[0].is_finite()
-                && point[1].is_finite(),
-        );
-        Ok(0)
-    })
-}
-
-fn path_close(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    crate::luau::run_in_script_boundary(|| {
-        let cell = check_path(ctx, 1)?;
-        let mut this = cell
-            .try_borrow_mut()
-            .map_err(|_| HostError::new("Path is in use"))?;
-        this.reserve_vm(ctx, 1, 0)
-            .map_err(|e| HostError::raw(e.to_string()))?;
-        this.raw_path.close();
-        this.mark_dirty_with_finite(true);
-        Ok(0)
-    })
-}
-
-fn path_reset(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    crate::luau::run_in_script_boundary(|| {
-        let cell = check_path(ctx, 1)?;
-        let mut this = cell
-            .try_borrow_mut()
-            .map_err(|_| HostError::new("Path is in use"))?;
-        // `RawPath::reset` releases both vectors' capacity. A render
-        // path already built is kept (the next draw rewinds it, the
-        // factory is not asked for another) and keeps its allocation,
-        // so then the charge stays as a high-water mark.
-        this.raw_path.reset();
-        if this.render_path.is_none() {
-            // Both buffers were released: nothing is left to charge.
-            this.charge
-                .set(0)
-                .map_err(|e| HostError::raw(e.to_string()))?;
+        match op {
+            0 | 1 => {
+                let point = ctx.check_vector(2)?;
+                let mut this = borrow_tagged_mut(&cell, "Path")?;
+                let (v, p) = if op == 0 { (1, 1) } else { (2, 2) };
+                this.reserve_vm(ctx, v, p).map_err(Error::into_host)?;
+                if op == 0 {
+                    this.raw_path.move_to(point[0], point[1]);
+                } else {
+                    this.raw_path.line_to(point[0], point[1]);
+                }
+                this.mark_dirty_with_finite(point[0].is_finite() && point[1].is_finite());
+            }
+            2 => {
+                let control = ctx.check_vector(2)?;
+                let point = ctx.check_vector(3)?;
+                let mut this = borrow_tagged_mut(&cell, "Path")?;
+                this.reserve_vm(ctx, 2, 3).map_err(Error::into_host)?;
+                this.raw_path
+                    .quad_to(control[0], control[1], point[0], point[1]);
+                this.mark_dirty_with_finite(
+                    control[0].is_finite()
+                        && control[1].is_finite()
+                        && point[0].is_finite()
+                        && point[1].is_finite(),
+                );
+            }
+            3 => {
+                let out = ctx.check_vector(2)?;
+                let inn = ctx.check_vector(3)?;
+                let point = ctx.check_vector(4)?;
+                let mut this = borrow_tagged_mut(&cell, "Path")?;
+                this.reserve_vm(ctx, 2, 4).map_err(Error::into_host)?;
+                this.raw_path
+                    .cubic_to(out[0], out[1], inn[0], inn[1], point[0], point[1]);
+                this.mark_dirty_with_finite(
+                    out[0].is_finite()
+                        && out[1].is_finite()
+                        && inn[0].is_finite()
+                        && inn[1].is_finite()
+                        && point[0].is_finite()
+                        && point[1].is_finite(),
+                );
+            }
+            4 => {
+                let mut this = borrow_tagged_mut(&cell, "Path")?;
+                this.reserve_vm(ctx, 1, 0).map_err(Error::into_host)?;
+                this.raw_path.close();
+                this.mark_dirty_with_finite(true);
+            }
+            _ => {
+                let mut this = borrow_tagged_mut(&cell, "Path")?;
+                // `RawPath::reset` releases both vectors' capacity. A render
+                // path already built is kept (the next draw rewinds it, the
+                // factory is not asked for another) and keeps its allocation,
+                // so then the charge stays as a high-water mark.
+                this.raw_path.reset();
+                if this.render_path.is_none() {
+                    // Both buffers were released: nothing is left to charge.
+                    this.charge.set(0).map_err(Error::into_host)?;
+                }
+                this.dirty = true;
+                this.non_finite_cache.set(NonFinitePointCache::AllFinite);
+            }
         }
-        this.dirty = true;
-        this.non_finite_cache.set(NonFinitePointCache::AllFinite);
         Ok(0)
     })
+}
+
+fn path_move_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    path_verb_op(ctx, 0)
+}
+fn path_line_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    path_verb_op(ctx, 1)
+}
+fn path_quad_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    path_verb_op(ctx, 2)
+}
+fn path_cubic_to(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    path_verb_op(ctx, 3)
+}
+fn path_close(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    path_verb_op(ctx, 4)
+}
+fn path_reset(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
+    path_verb_op(ctx, 5)
 }
 
 fn path_add(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {

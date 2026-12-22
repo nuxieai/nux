@@ -94,82 +94,103 @@ pub(crate) fn dump(t: &Tables) -> String {
     out
 }
 
-/// Non-generic writer over `dyn Write` with small `#[inline(never)]` helpers.
-/// Avoiding per-line `write!` / `format!` expansions keeps the compiled code
-/// compact across Wasm and native targets while performing zero temporary
-/// heap allocations while hashing a plan's name.
-struct Out<'a>(&'a mut dyn Write);
+/// Non-generic writer over `dyn Write` with small `#[inline(never)]` helpers
+/// and a sticky error flag. Keeping error propagation inside `Out` avoids
+/// hundreds of per-field `?` branches in `write_dump` while still stopping on
+/// the first failed write (no further bytes are written to the underlying
+/// sink once `err` is set) and performing zero temporary heap allocations
+/// while hashing a plan's name.
+struct Out<'a> {
+    out: &'a mut dyn Write,
+    err: bool,
+}
 
-impl Out<'_> {
+impl<'a> Out<'a> {
+    fn new(out: &'a mut dyn Write) -> Self {
+        Self { out, err: false }
+    }
+
     #[inline(never)]
-    fn s(&mut self, text: &str) -> fmt::Result {
-        self.0.write_str(text)
+    fn finish(&self) -> fmt::Result {
+        if self.err { Err(fmt::Error) } else { Ok(()) }
+    }
+
+    #[inline(never)]
+    fn s(&mut self, text: &str) {
+        if !self.err && self.out.write_str(text).is_err() {
+            self.err = true;
+        }
     }
 
     #[inline(never)]
     fn nl(&mut self) -> fmt::Result {
-        self.0.write_str("\n")
+        self.s("\n");
+        self.finish()
     }
 
     #[inline(never)]
-    fn u(&mut self, n: u64) -> fmt::Result {
-        write!(self.0, "{n}")
+    fn u(&mut self, n: u64) {
+        if !self.err && write!(self.out, "{n}").is_err() {
+            self.err = true;
+        }
     }
 
     #[inline(never)]
-    fn ss(&mut self, prefix: &str, value: &str) -> fmt::Result {
-        self.0.write_str(prefix)?;
-        self.0.write_str(value)
+    fn ss(&mut self, prefix: &str, value: &str) {
+        self.s(prefix);
+        self.s(value);
     }
 
     #[inline(never)]
-    fn su(&mut self, prefix: &str, n: u32) -> fmt::Result {
-        self.0.write_str(prefix)?;
-        self.u(u64::from(n))
+    fn su(&mut self, prefix: &str, n: u32) {
+        self.s(prefix);
+        self.u(u64::from(n));
     }
 
     #[inline(never)]
-    fn si(&mut self, prefix: &str, n: i64) -> fmt::Result {
-        self.0.write_str(prefix)?;
-        write!(self.0, "{n}")
+    fn si(&mut self, prefix: &str, n: i64) {
+        self.s(prefix);
+        if !self.err && write!(self.out, "{n}").is_err() {
+            self.err = true;
+        }
     }
 
     #[inline(never)]
-    fn row(&mut self, name: &str, index: usize) -> fmt::Result {
-        self.0.write_str(name)?;
-        self.0.write_str(" ")?;
-        self.u(index as u64)
+    fn row(&mut self, name: &str, index: usize) {
+        self.s(name);
+        self.s(" ");
+        self.u(index as u64);
     }
 
     #[inline(never)]
-    fn yn(&mut self, prefix: &str, flag: bool) -> fmt::Result {
-        self.ss(prefix, if flag { "yes" } else { "no" })
+    fn yn(&mut self, prefix: &str, flag: bool) {
+        self.ss(prefix, if flag { "yes" } else { "no" });
     }
 
     #[inline(never)]
-    fn boolean(&mut self, prefix: &str, flag: bool) -> fmt::Result {
-        self.ss(prefix, if flag { "true" } else { "false" })
+    fn boolean(&mut self, prefix: &str, flag: bool) {
+        self.ss(prefix, if flag { "true" } else { "false" });
     }
 
     #[inline(never)]
-    fn rows_raw(&mut self, prefix: &str, start: u32, len: u32) -> fmt::Result {
-        self.su(prefix, start)?;
-        self.su("+", len)
+    fn rows_raw(&mut self, prefix: &str, start: u32, len: u32) {
+        self.su(prefix, start);
+        self.su("+", len);
     }
 
-    fn rows<I>(&mut self, prefix: &str, r: Rows<I>) -> fmt::Result {
-        self.rows_raw(prefix, r.start, r.len)
-    }
-
-    #[inline(never)]
-    fn code(&mut self, prefix: &str, c: Code) -> fmt::Result {
-        self.su(prefix, c.start)?;
-        self.su("+", c.len)?;
-        self.su("/", u32::from(c.locals))
+    fn rows<I>(&mut self, prefix: &str, r: Rows<I>) {
+        self.rows_raw(prefix, r.start, r.len);
     }
 
     #[inline(never)]
-    fn opt_code(&mut self, prefix: &str, c: Option<Code>) -> fmt::Result {
+    fn code(&mut self, prefix: &str, c: Code) {
+        self.su(prefix, c.start);
+        self.su("+", c.len);
+        self.su("/", u32::from(c.locals));
+    }
+
+    #[inline(never)]
+    fn opt_code(&mut self, prefix: &str, c: Option<Code>) {
         match c {
             Some(c) => self.code(prefix, c),
             None => self.ss(prefix, "none"),
@@ -177,19 +198,21 @@ impl Out<'_> {
     }
 
     #[inline(never)]
-    fn opt_action(&mut self, prefix: &str, a: Option<ActionId>) -> fmt::Result {
-        match a {
-            Some(a) => {
-                self.0.write_str(prefix)?;
-                self.su("a", a.0)
-            }
-            None => self.ss(prefix, "none"),
+    fn opt_id(&mut self, prefix: &str, tag: &str, id: Option<u32>) {
+        self.s(prefix);
+        match id {
+            Some(v) => self.su(tag, v),
+            None => self.s("none"),
         }
     }
 
+    fn opt_action(&mut self, prefix: &str, a: Option<ActionId>) {
+        self.opt_id(prefix, "a", a.map(|a| a.0));
+    }
+
     #[inline(never)]
-    fn does(&mut self, prefix: &str, does: Does) -> fmt::Result {
-        self.0.write_str(prefix)?;
+    fn does(&mut self, prefix: &str, does: Does) {
+        self.s(prefix);
         match does {
             Does::Action(n) => self.su("action ", u32::from(n)),
             Does::Prop(n) => self.su("prop ", u32::from(n)),
@@ -197,87 +220,122 @@ impl Out<'_> {
     }
 
     #[inline(never)]
-    fn seat(&mut self, prefix: &str, seat: Option<Seat>) -> fmt::Result {
-        self.0.write_str(prefix)?;
+    fn seat(&mut self, prefix: &str, seat: Option<Seat>) {
+        self.s(prefix);
         match seat {
             None => self.s("none"),
             Some(Seat { after, order }) => {
-                match after {
-                    None => self.s("after:none")?,
-                    Some(o) => self.su("after:o", o.0)?,
-                }
-                self.su(",order:", order)
+                self.opt_id("after:", "o", after.map(|o| o.0));
+                self.su(",order:", order);
             }
         }
     }
 
     #[inline(never)]
-    fn fill(&mut self, fill: Fill) -> fmt::Result {
+    fn fill(&mut self, fill: Fill) {
         match fill {
             Fill::Value(c) => self.code(" fill=value ", c),
             Fill::Action { action, leading } => {
-                self.su(" fill=action a", action.0)?;
-                self.rows(" leading=", leading)
+                self.su(" fill=action a", action.0);
+                self.rows(" leading=", leading);
             }
         }
     }
 
     #[inline(never)]
-    fn follow_ref(&mut self, prefix: &str, r: FollowRef) -> fmt::Result {
-        self.0.write_str(prefix)?;
+    fn follow_ref(&mut self, prefix: &str, r: FollowRef) {
+        self.s(prefix);
         match r {
             FollowRef::File(o) => self.su("file o", o.0),
             FollowRef::Made { element, position } => {
-                self.su("made e", element.0)?;
-                self.su(" position=", position)
+                self.su("made e", element.0);
+                self.su(" position=", position);
             }
             FollowRef::Presentation => self.s("presentation"),
         }
     }
 
     #[inline(never)]
-    fn hex8(&mut self, prefix: &str, value: u32) -> fmt::Result {
-        self.0.write_str(prefix)?;
-        write!(self.0, "{value:08x}")
-    }
-
-    #[inline(never)]
-    fn timing_half(&mut self, half: TimingHalf) -> fmt::Result {
-        match half.curve {
-            TimingCurve::CubicBezier([x1, y1, x2, y2]) => {
-                write!(self.0, "{}ms:cubic({x1},{y1},{x2},{y2})", half.duration_ms)
-            }
-            TimingCurve::SpringBounce { duration_ms, bounce } => {
-                write!(self.0, "{duration_ms}ms:spring({bounce})")
-            }
-            TimingCurve::SpringPhysics { stiffness, damping, mass } => {
-                write!(self.0, "{}ms:spring({stiffness},{damping},{mass})", half.duration_ms)
-            }
+    fn hex8(&mut self, prefix: &str, value: u32) {
+        self.s(prefix);
+        if !self.err && write!(self.out, "{value:08x}").is_err() {
+            self.err = true;
         }
     }
 
     #[inline(never)]
-    fn timing(&mut self, prefix: &str, timing: PresentationTiming) -> fmt::Result {
-        self.0.write_str(prefix)?;
-        self.timing_half(timing.enter)?;
-        self.0.write_str("/")?;
-        self.timing_half(timing.exit)
+    fn num(&mut self, n: f64) {
+        if !self.err && number(self.out, n).is_err() {
+            self.err = true;
+        }
     }
 
     #[inline(never)]
-    fn engine_value(&mut self, value: &EngineValue) -> fmt::Result {
+    fn quoted(&mut self, s: &str) {
+        if !self.err && quote(self.out, s).is_err() {
+            self.err = true;
+        }
+    }
+
+    #[inline(never)]
+    fn val(&mut self, v: &Value) {
+        if !self.err && value(self.out, v).is_err() {
+            self.err = true;
+        }
+    }
+
+    #[inline(never)]
+    fn timing_half(&mut self, half: TimingHalf) {
+        if self.err {
+            return;
+        }
+        let res = match half.curve {
+            TimingCurve::CubicBezier([x1, y1, x2, y2]) => {
+                write!(self.out, "{}ms:cubic({x1},{y1},{x2},{y2})", half.duration_ms)
+            }
+            TimingCurve::SpringBounce { duration_ms, bounce } => {
+                write!(self.out, "{duration_ms}ms:spring({bounce})")
+            }
+            TimingCurve::SpringPhysics { stiffness, damping, mass } => {
+                write!(self.out, "{}ms:spring({stiffness},{damping},{mass})", half.duration_ms)
+            }
+        };
+        if res.is_err() {
+            self.err = true;
+        }
+    }
+
+    #[inline(never)]
+    fn timing(&mut self, prefix: &str, timing: PresentationTiming) {
+        self.s(prefix);
+        self.timing_half(timing.enter);
+        self.s("/");
+        self.timing_half(timing.exit);
+    }
+
+    #[inline(never)]
+    fn engine_value(&mut self, value: &EngineValue) {
         match value {
-            EngineValue::Number(n) => write!(self.0, "number {n:?}#{:08x}", n.to_bits()),
+            EngineValue::Number(n) => {
+                if !self.err && write!(self.out, "number {n:?}#{:08x}", n.to_bits()).is_err() {
+                    self.err = true;
+                }
+            }
             EngineValue::Unsigned(n) => self.su("unsigned ", *n),
             EngineValue::Bool(b) => self.boolean("bool ", *b),
             EngineValue::Color(c) => self.hex8("color 0x", *c),
             EngineValue::Text(s) => self.su("text s", s.0),
             EngineValue::Bytes(bytes) => {
-                self.s("bytes ")?;
+                self.s("bytes ");
                 for byte in bytes {
-                    write!(self.0, "{byte:02x}")?;
+                    if self.err {
+                        return;
+                    }
+                    if write!(self.out, "{byte:02x}").is_err() {
+                        self.err = true;
+                        return;
+                    }
                 }
-                Ok(())
             }
             EngineValue::Object(p) => self.su("object ", *p),
             EngineValue::Asset(s) => self.su("asset s", s.0),
@@ -285,7 +343,7 @@ impl Out<'_> {
     }
 
     #[inline(never)]
-    fn value_kind(&mut self, kind: ValueKind) -> fmt::Result {
+    fn value_kind(&mut self, kind: ValueKind) {
         let plain = match kind {
             ValueKind::Number => "number",
             ValueKind::Size => "size",
@@ -315,8 +373,14 @@ impl Out<'_> {
             ValueKind::VideoAsset => "video_asset",
             ValueKind::PlaybackRate => "playback_rate",
             ValueKind::FlightKey => "flight_key",
-            ValueKind::Points(m) => return self.measure("points ", m),
-            ValueKind::Percent(m) => return self.measure("percent ", m),
+            ValueKind::Points(m) => {
+                self.measure("points ", m);
+                return;
+            }
+            ValueKind::Percent(m) => {
+                self.measure("percent ", m);
+                return;
+            }
             ValueKind::Keyword(words) => {
                 let word = match words {
                     Keywords::Direction => "direction",
@@ -333,12 +397,17 @@ impl Out<'_> {
                     Keywords::WhiteSpace => "white_space",
                     Keywords::TextTransform => "text_transform",
                 };
-                return self.ss("keyword ", word);
+                self.ss("keyword ", word);
+                return;
             }
-            ValueKind::Face(table) => return self.su("face ", table),
+            ValueKind::Face(table) => {
+                self.su("face ", table);
+                return;
+            }
             ValueKind::GradientStop { stop, after } => {
-                self.su("gradient_stop stop:", stop)?;
-                return self.boolean(",after:", after);
+                self.su("gradient_stop stop:", stop);
+                self.boolean(",after:", after);
+                return;
             }
             ValueKind::Shadow(part) => {
                 let name = match part {
@@ -348,7 +417,8 @@ impl Out<'_> {
                     ShadowPart::Blur => "blur",
                     ShadowPart::Spread => "spread",
                 };
-                return self.ss("shadow ", name);
+                self.ss("shadow ", name);
+                return;
             }
             ValueKind::Filter(part) => {
                 let name = match part {
@@ -369,61 +439,62 @@ impl Out<'_> {
                     FilterPart::BackdropContrast => "backdrop_contrast",
                     FilterPart::BackdropSaturate => "backdrop_saturate",
                 };
-                return self.ss("filter ", name);
+                self.ss("filter ", name);
+                return;
             }
         };
-        self.s(plain)
+        self.s(plain);
     }
 
     #[inline(never)]
-    fn measure(&mut self, prefix: &str, m: Measure) -> fmt::Result {
-        self.0.write_str(prefix)?;
-        self.su("side:", u32::from(m.side))?;
-        self.boolean(",floor:", m.floor)
+    fn measure(&mut self, prefix: &str, m: Measure) {
+        self.s(prefix);
+        self.su("side:", u32::from(m.side));
+        self.boolean(",floor:", m.floor);
     }
 
     #[inline(never)]
     fn constant_row(&mut self, table: &str, i: usize, property: u16, val: &EngineValue) -> fmt::Result {
-        self.row(table, i)?;
-        self.su(" property=", u32::from(property))?;
-        self.s(" value=")?;
-        self.engine_value(val)?;
+        self.row(table, i);
+        self.su(" property=", u32::from(property));
+        self.s(" value=");
+        self.engine_value(val);
         self.nl()
     }
 
     #[inline(never)]
     fn part_row(&mut self, table: &str, i: usize, kind: u16, start: u32, len: u32) -> fmt::Result {
-        self.row(table, i)?;
-        self.su(" kind=", u32::from(kind))?;
-        self.rows_raw(" constants=", start, len)?;
+        self.row(table, i);
+        self.su(" kind=", u32::from(kind));
+        self.rows_raw(" constants=", start, len);
         self.nl()
     }
 
     #[inline(never)]
     fn event_row(&mut self, table: &str, i: usize, row: EventRowFields) -> fmt::Result {
-        self.row(table, i)?;
-        self.su(" component=c", row.component)?;
-        self.su(" object=o", row.object)?;
-        self.su(" event=s", row.event)?;
-        self.su(" values=t", row.values)?;
-        self.does(" does=", row.does)?;
-        self.rows_raw(" arguments=", row.args_start, row.args_len)?;
+        self.row(table, i);
+        self.su(" component=c", row.component);
+        self.su(" object=o", row.object);
+        self.su(" event=s", row.event);
+        self.su(" values=t", row.values);
+        self.does(" does=", row.does);
+        self.rows_raw(" arguments=", row.args_start, row.args_len);
         self.nl()
     }
 
     #[inline(never)]
     fn quoted_asset(&mut self, prefix: &str, path: &str) -> fmt::Result {
-        self.s(prefix)?;
-        quote(self.0, path)?;
+        self.s(prefix);
+        self.quoted(path);
         self.nl()
     }
 
     #[inline(never)]
     fn sized_asset(&mut self, prefix: &str, path: &str, width: u32, height: u32) -> fmt::Result {
-        self.s(prefix)?;
-        quote(self.0, path)?;
-        self.su(" ", width)?;
-        self.su("x", height)?;
+        self.s(prefix);
+        self.quoted(path);
+        self.su(" ", width);
+        self.su("x", height);
         self.nl()
     }
 }
@@ -440,202 +511,202 @@ struct EventRowFields {
 }
 
 fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
-    let mut w = Out(out);
+    let mut w = Out::new(out);
     let h = &t.header;
-    w.su("header level=", h.level)?;
-    w.su(" app=s", h.app.0)?;
-    w.su(" experience=s", h.experience.0)?;
-    w.su(" version=", h.version)?;
-    w.yn(" needs_server=", h.needs_server)?;
+    w.su("header level=", h.level);
+    w.su(" app=s", h.app.0);
+    w.su(" experience=s", h.experience.0);
+    w.su(" version=", h.version);
+    w.yn(" needs_server=", h.needs_server);
     // Written only for a server program, so every Experience plan keeps the
     // dump, and so the name, it had before there were two kinds.
     if h.kind != PlanKind::Experience {
-        w.ss(" kind=", h.kind.name())?;
+        w.ss(" kind=", h.kind.name());
     }
     w.nl()?;
     for (i, s) in t.strings.iter().enumerate() {
-        w.row("string", i)?;
-        w.s(" ")?;
-        quote(w.0, s)?;
+        w.row("string", i);
+        w.s(" ");
+        w.quoted(s);
         w.nl()?;
     }
     for (i, v) in t.data.iter().enumerate() {
-        w.row("data", i)?;
-        w.s(" ")?;
-        value(w.0, v)?;
+        w.row("data", i);
+        w.s(" ");
+        w.val(v);
         w.nl()?;
     }
     for (i, kind) in t.types.iter().enumerate() {
-        w.row("type", i)?;
-        w.s(" ")?;
+        w.row("type", i);
+        w.s(" ");
         match kind {
-            TypeKind::Number => w.s("number")?,
-            TypeKind::Boolean => w.s("boolean")?,
-            TypeKind::Text => w.s("text")?,
-            TypeKind::Duration => w.s("duration")?,
-            TypeKind::Moment => w.s("moment")?,
-            TypeKind::Enum { values } => w.rows("enum values=", *values)?,
+            TypeKind::Number => w.s("number"),
+            TypeKind::Boolean => w.s("boolean"),
+            TypeKind::Text => w.s("text"),
+            TypeKind::Duration => w.s("duration"),
+            TypeKind::Moment => w.s("moment"),
+            TypeKind::Enum { values } => w.rows("enum values=", *values),
             TypeKind::Shape { fields, label } => {
-                w.rows("shape fields=", *fields)?;
+                w.rows("shape fields=", *fields);
                 if let Some(label) = label {
-                    w.su(" label=s", label.0)?;
+                    w.su(" label=s", label.0);
                 }
             }
-            TypeKind::List(item) => w.su("list of=t", item.0)?,
-            TypeKind::Optional(item) => w.su("optional of=t", item.0)?,
+            TypeKind::List(item) => w.su("list of=t", item.0),
+            TypeKind::Optional(item) => w.su("optional of=t", item.0),
             TypeKind::Map { key, value } => {
-                w.su("map key=t", key.0)?;
-                w.su(" value=t", value.0)?;
+                w.su("map key=t", key.0);
+                w.su(" value=t", value.0);
             }
         }
         w.nl()?;
     }
     for (i, f) in t.fields.iter().enumerate() {
-        w.row("field", i)?;
-        w.su(" shape=t", f.shape.0)?;
-        w.su(" name=s", f.name.0)?;
-        w.su(" type=t", f.ty.0)?;
+        w.row("field", i);
+        w.su(" shape=t", f.shape.0);
+        w.su(" name=s", f.name.0);
+        w.su(" type=t", f.ty.0);
         if let Some(label) = f.label {
-            w.su(" label=s", label.0)?;
+            w.su(" label=s", label.0);
         }
         w.nl()?;
     }
     // A line only for each rule, so a plan with none dumps as it did
     // before there were rules.
     for (i, rule) in t.rules.iter().enumerate() {
-        w.row("rule", i)?;
-        w.su(" field=", rule.field.0)?;
-        w.s(" ")?;
+        w.row("rule", i);
+        w.su(" field=", rule.field.0);
+        w.s(" ");
         match rule.kind {
-            RuleKind::Required => w.s("required")?,
-            RuleKind::Format(format) => w.ss("format=", format.name())?,
+            RuleKind::Required => w.s("required"),
+            RuleKind::Format(format) => w.ss("format=", format.name()),
             RuleKind::Least(n) => {
-                w.s("least=")?;
-                number(w.0, n)?;
+                w.s("least=");
+                w.num(n);
             }
             RuleKind::Most(n) => {
-                w.s("most=")?;
-                number(w.0, n)?;
+                w.s("most=");
+                w.num(n);
             }
         }
         w.nl()?;
     }
     for (i, v) in t.enum_values.iter().enumerate() {
-        w.row("enum_value", i)?;
-        w.su(" of=t", v.of.0)?;
-        w.su(" name=s", v.name.0)?;
+        w.row("enum_value", i);
+        w.su(" of=t", v.of.0);
+        w.su(" name=s", v.name.0);
         w.nl()?;
     }
     for (i, f) in t.features.iter().enumerate() {
-        w.row("feature", i)?;
-        w.su(" name=s", f.name.0)?;
+        w.row("feature", i);
+        w.su(" name=s", f.name.0);
         w.nl()?;
     }
     for (i, s) in t.slots.iter().enumerate() {
-        w.row("slot", i)?;
-        w.su(" name=s", s.name.0)?;
-        w.su(" type=t", s.ty.0)?;
-        w.code(" start=", s.start)?;
-        w.yn(" record=", s.in_record)?;
+        w.row("slot", i);
+        w.su(" name=s", s.name.0);
+        w.su(" type=t", s.ty.0);
+        w.code(" start=", s.start);
+        w.yn(" record=", s.in_record);
         // Written only for a saved slot, so a plan with none keeps its name.
         if s.saved {
-            w.s(" saved=yes")?;
+            w.s(" saved=yes");
         }
         // Written only for a slot the author marked, so a plan with none
         // keeps its name.
         if s.persist {
-            w.s(" persist=yes")?;
+            w.s(" persist=yes");
         }
         w.nl()?;
     }
     for (i, d) in t.derives.iter().enumerate() {
-        w.row("derive", i)?;
-        w.su(" name=s", d.name.0)?;
-        w.su(" type=t", d.ty.0)?;
-        w.code(" body=", d.body)?;
-        w.yn(" fact=", d.fact)?;
+        w.row("derive", i);
+        w.su(" name=s", d.name.0);
+        w.su(" type=t", d.ty.0);
+        w.code(" body=", d.body);
+        w.yn(" fact=", d.fact);
         w.nl()?;
     }
     for (i, a) in t.actions.iter().enumerate() {
-        w.row("action", i)?;
-        w.su(" name=s", a.name.0)?;
-        w.su(" params=t", a.params.0)?;
-        w.rows(" writes=", a.writes)?;
-        w.code(" body=", a.body)?;
-        w.ss(" home=", a.home.name())?;
+        w.row("action", i);
+        w.su(" name=s", a.name.0);
+        w.su(" params=t", a.params.0);
+        w.rows(" writes=", a.writes);
+        w.code(" body=", a.body);
+        w.ss(" home=", a.home.name());
         w.nl()?;
     }
     for (i, row) in t.writes.iter().enumerate() {
-        w.row("write", i)?;
-        w.su(" action=a", row.action.0)?;
-        w.su(" slot=v", row.slot.0)?;
+        w.row("write", i);
+        w.su(" action=a", row.action.0);
+        w.su(" slot=v", row.slot.0);
         w.nl()?;
     }
     for (i, c) in t.components.iter().enumerate() {
-        w.row("component", i)?;
-        w.su(" name=s", c.name.0)?;
-        w.rows(" props=", c.props)?;
-        w.rows(" slots=", c.slots)?;
-        w.rows(" actions=", c.actions)?;
-        w.rows(" bindings=", c.bindings)?;
-        w.su(" objects=", c.objects)?;
-        w.su(" root=o", c.root.0)?;
+        w.row("component", i);
+        w.su(" name=s", c.name.0);
+        w.rows(" props=", c.props);
+        w.rows(" slots=", c.slots);
+        w.rows(" actions=", c.actions);
+        w.rows(" bindings=", c.bindings);
+        w.su(" objects=", c.objects);
+        w.su(" root=o", c.root.0);
         w.nl()?;
         // A component with no view rows dumps as it did before they were
         // columns, so its plan keeps its name.
         if c.regions.len != 0 || c.inputs.len != 0 || c.engine_events.len != 0 {
-            w.row("component_view", i)?;
-            w.rows(" regions=", c.regions)?;
-            w.rows(" inputs=", c.inputs)?;
-            w.rows(" engine_events=", c.engine_events)?;
+            w.row("component_view", i);
+            w.rows(" regions=", c.regions);
+            w.rows(" inputs=", c.inputs);
+            w.rows(" engine_events=", c.engine_events);
             w.nl()?;
         }
         if c.canvas != 0 {
-            w.row("component_canvas", i)?;
-            w.hex8(" argb=", c.canvas)?;
+            w.row("component_canvas", i);
+            w.hex8(" argb=", c.canvas);
             w.nl()?;
         }
         if c.system_bars != crate::flow::ComponentSystemBars::default() {
-            w.row("component_system_bars", i)?;
-            w.s(" status=")?;
-            w.s(c.system_bars.status_bar.as_str())?;
-            w.s(" home=")?;
-            w.s(c.system_bars.home_bar.as_str())?;
-            w.s(" scheme=")?;
-            w.s(match c.system_bars.root_color_scheme {
-                crate::flow::RootColorScheme::None => "None",
-                crate::flow::RootColorScheme::Light => "Light",
-                crate::flow::RootColorScheme::Dark => "Dark",
-            })?;
-            w.hex8(" light=", c.system_bars.root_backdrop_light)?;
-            w.hex8(" dark=", c.system_bars.root_backdrop_dark)?;
+            w.row("component_system_bars", i);
+            w.ss(" status=", c.system_bars.status_bar.as_str());
+            w.ss(" home=", c.system_bars.home_bar.as_str());
+            w.ss(
+                " scheme=",
+                match c.system_bars.root_color_scheme {
+                    crate::flow::RootColorScheme::None => "None",
+                    crate::flow::RootColorScheme::Light => "Light",
+                    crate::flow::RootColorScheme::Dark => "Dark",
+                },
+            );
+            w.hex8(" light=", c.system_bars.root_backdrop_light);
+            w.hex8(" dark=", c.system_bars.root_backdrop_dark);
             w.nl()?;
         }
     }
     for (i, p) in t.props.iter().enumerate() {
-        w.row("prop", i)?;
-        w.su(" component=c", p.component.0)?;
-        w.su(" name=s", p.name.0)?;
+        w.row("prop", i);
+        w.su(" component=c", p.component.0);
+        w.su(" name=s", p.name.0);
         match p.ty {
-            PropType::Value(ty) => w.su(" type=value t", ty.0)?,
-            PropType::Action(ty) => w.su(" type=action t", ty.0)?,
+            PropType::Value(ty) => w.su(" type=value t", ty.0),
+            PropType::Action(ty) => w.su(" type=action t", ty.0),
         }
         w.nl()?;
     }
     for (i, v) in t.component_slots.iter().enumerate() {
-        w.row("component_slot", i)?;
-        w.su(" component=c", v.component.0)?;
-        w.su(" name=s", v.name.0)?;
-        w.su(" type=t", v.ty.0)?;
-        w.code(" start=", v.start)?;
+        w.row("component_slot", i);
+        w.su(" component=c", v.component.0);
+        w.su(" name=s", v.name.0);
+        w.su(" type=t", v.ty.0);
+        w.code(" start=", v.start);
         w.nl()?;
     }
     for (i, a) in t.component_actions.iter().enumerate() {
-        w.row("component_action", i)?;
-        w.su(" component=c", a.component.0)?;
-        w.su(" name=s", a.name.0)?;
-        w.su(" params=t", a.params.0)?;
-        w.code(" body=", a.body)?;
+        w.row("component_action", i);
+        w.su(" component=c", a.component.0);
+        w.su(" name=s", a.name.0);
+        w.su(" params=t", a.params.0);
+        w.code(" body=", a.body);
         w.nl()?;
     }
     for (i, b) in t.bindings.iter().enumerate() {
@@ -643,125 +714,116 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
             When::Changes => "changes",
             When::EveryFrame => "every_frame",
         };
-        w.row("binding", i)?;
-        w.su(" component=c", b.component.0)?;
-        w.su(" object=o", b.object.0)?;
-        w.su(" key=s", b.key.0)?;
-        w.code(" value=", b.value)?;
-        w.ss(" when=", when)?;
+        w.row("binding", i);
+        w.su(" component=c", b.component.0);
+        w.su(" object=o", b.object.0);
+        w.su(" key=s", b.key.0);
+        w.code(" value=", b.value);
+        w.ss(" when=", when);
         w.nl()?;
     }
     for (i, r) in t.regions.iter().enumerate() {
-        w.row("region", i)?;
-        w.su(" component=c", r.component.0)?;
-        w.ss(" kind=", r.kind.name())?;
-        w.opt_code(" subject=", r.subject)?;
-        w.opt_code(" key=", r.key)?;
-        match r.item {
-            Some(ty) => w.su(" item=t", ty.0)?,
-            None => w.s(" item=none")?,
-        }
-        w.su(" object=o", r.object.0)?;
-        w.boolean(" reset=", r.reset)?;
-        w.rows(" arms=", r.arms)?;
-        w.seat(" seat=", r.seat)?;
+        w.row("region", i);
+        w.su(" component=c", r.component.0);
+        w.ss(" kind=", r.kind.name());
+        w.opt_code(" subject=", r.subject);
+        w.opt_code(" key=", r.key);
+        w.opt_id(" item=", "t", r.item.map(|ty| ty.0));
+        w.su(" object=o", r.object.0);
+        w.boolean(" reset=", r.reset);
+        w.rows(" arms=", r.arms);
+        w.seat(" seat=", r.seat);
         w.nl()?;
     }
     for (i, a) in t.arms.iter().enumerate() {
-        w.row("arm", i)?;
-        w.su(" region=r", a.region.0)?;
-        w.ss(" route=", a.route.name())?;
+        w.row("arm", i);
+        w.su(" region=r", a.region.0);
+        w.ss(" route=", a.route.name());
         match a.shows {
-            Shows::Object(o) => w.su(" shows=object o", o.0)?,
+            Shows::Object(o) => w.su(" shows=object o", o.0),
             Shows::Component { component, props } => {
-                w.su(" shows=component c", component.0)?;
-                w.rows(" props=", props)?;
+                w.su(" shows=component c", component.0);
+                w.rows(" props=", props);
             }
         }
-        w.rows(" site=", a.site)?;
+        w.rows(" site=", a.site);
         if let Some(slot) = a.slot {
-            w.su(" slot=c", slot.component.0)?;
-            w.rows(" slot_props=", slot.props)?;
+            w.su(" slot=c", slot.component.0);
+            w.rows(" slot_props=", slot.props);
         }
         w.nl()?;
     }
     for (i, one) in t.object_arms.iter().enumerate() {
-        w.row("object_arm", i)?;
-        w.su(" component=c", one.component.0)?;
-        w.su(" object=o", one.object.0)?;
-        w.su(" arm=m", one.arm.0)?;
+        w.row("object_arm", i);
+        w.su(" component=c", one.component.0);
+        w.su(" object=o", one.object.0);
+        w.su(" arm=m", one.arm.0);
         w.nl()?;
     }
     for (i, e) in t.elements.iter().enumerate() {
-        w.row("element", i)?;
-        w.su(" component=c", e.component.0)?;
-        w.rows(" objects=", e.objects)?;
+        w.row("element", i);
+        w.su(" component=c", e.component.0);
+        w.rows(" objects=", e.objects);
         match e.at {
-            ElementAt::Arm(arm) => w.su(" at=arm m", arm.0)?,
+            ElementAt::Arm(arm) => w.su(" at=arm m", arm.0),
             ElementAt::Instance { holder, seat } => {
-                w.su(" at=instance holder=o", holder.0)?;
-                w.seat(" seat=", Some(seat))?;
+                w.su(" at=instance holder=o", holder.0);
+                w.seat(" seat=", Some(seat));
             }
             ElementAt::Under { element, position } => {
-                w.su(" at=under e", element.0)?;
-                w.su(" position=", position)?;
+                w.su(" at=under e", element.0);
+                w.su(" position=", position);
             }
         }
         w.nl()?;
     }
     for (i, o) in t.element_objects.iter().enumerate() {
-        w.row("element_object", i)?;
-        w.su(" kind=", u32::from(o.kind))?;
-        match o.parent {
-            Some(p) => w.su(" parent=", p)?,
-            None => w.s(" parent=none")?,
-        }
-        match o.object {
-            Some(o) => w.su(" object=o", o.0)?,
-            None => w.s(" object=none")?,
-        }
-        w.rows(" constants=", o.constants)?;
+        w.row("element_object", i);
+        w.su(" kind=", u32::from(o.kind));
+        w.opt_id(" parent=", "", o.parent);
+        w.opt_id(" object=", "o", o.object.map(|o| o.0));
+        w.rows(" constants=", o.constants);
         w.nl()?;
     }
     for (i, c) in t.constants.iter().enumerate() {
         w.constant_row("constant", i, c.property, &c.value)?;
     }
     for (i, b) in t.binding_targets.iter().enumerate() {
-        w.row("binding_target", i)?;
-        w.su(" binding=b", b.binding.0)?;
-        w.su(" element=e", b.element.0)?;
-        w.su(" position=", b.position)?;
-        w.su(" property=", u32::from(b.property))?;
-        w.s(" kind=")?;
-        w.value_kind(b.kind)?;
+        w.row("binding_target", i);
+        w.su(" binding=b", b.binding.0);
+        w.su(" element=e", b.element.0);
+        w.su(" position=", b.position);
+        w.su(" property=", u32::from(b.property));
+        w.s(" kind=");
+        w.value_kind(b.kind);
         w.nl()?;
     }
     for (i, c) in t.site_constants.iter().enumerate() {
-        w.row("site_constant", i)?;
-        w.su(" root=", c.root)?;
-        w.su(" position=", c.position)?;
-        w.su(" property=", u32::from(c.property))?;
-        w.s(" value=")?;
-        w.engine_value(&c.value)?;
+        w.row("site_constant", i);
+        w.su(" root=", c.root);
+        w.su(" position=", c.position);
+        w.su(" property=", u32::from(c.property));
+        w.s(" value=");
+        w.engine_value(&c.value);
         w.nl()?;
     }
     for (i, s) in t.site_targets.iter().enumerate() {
-        w.row("site_target", i)?;
-        w.su(" binding=b", s.binding.0)?;
-        w.su(" arm=m", s.arm.0)?;
-        w.su(" root=", s.root)?;
-        w.su(" position=", s.position)?;
-        w.su(" property=", u32::from(s.property))?;
-        w.s(" kind=")?;
-        w.value_kind(s.kind)?;
+        w.row("site_target", i);
+        w.su(" binding=b", s.binding.0);
+        w.su(" arm=m", s.arm.0);
+        w.su(" root=", s.root);
+        w.su(" position=", s.position);
+        w.su(" property=", u32::from(s.property));
+        w.s(" kind=");
+        w.value_kind(s.kind);
         w.nl()?;
     }
     for (i, e) in t.exit_animations.iter().enumerate() {
-        w.row("exit_animation", i)?;
-        w.su(" element=e", e.element.0)?;
-        w.su(" definition=", e.definition)?;
-        w.rows(" objects=", e.objects)?;
-        w.rows(" targets=", e.targets)?;
+        w.row("exit_animation", i);
+        w.su(" element=e", e.element.0);
+        w.su(" definition=", e.definition);
+        w.rows(" objects=", e.objects);
+        w.rows(" targets=", e.targets);
         w.nl()?;
     }
     for (i, o) in t.exit_objects.iter().enumerate() {
@@ -771,37 +833,34 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         w.constant_row("exit_constant", i, c.property, &c.value)?;
     }
     for (i, t_row) in t.exit_targets.iter().enumerate() {
-        w.row("exit_target", i)?;
-        w.su(" element=e", t_row.element.0)?;
-        w.su(" position=", t_row.position)?;
+        w.row("exit_target", i);
+        w.su(" element=e", t_row.element.0);
+        w.su(" position=", t_row.position);
         w.nl()?;
     }
     for (i, f) in t.faces.iter().enumerate() {
-        w.row("face", i)?;
-        w.rows(" slots=", f.slots)?;
+        w.row("face", i);
+        w.rows(" slots=", f.slots);
         w.nl()?;
     }
     for (i, s) in t.face_slots.iter().enumerate() {
-        w.row("face_slot", i)?;
-        w.s(" weights=")?;
-        number(w.0, s.weights.0)?;
-        w.s("..")?;
-        number(w.0, s.weights.1)?;
-        w.boolean(" italic=", s.italic)?;
-        w.su(" asset=s", s.asset.0)?;
+        w.row("face_slot", i);
+        w.s(" weights=");
+        w.num(s.weights.0);
+        w.s("..");
+        w.num(s.weights.1);
+        w.boolean(" italic=", s.italic);
+        w.su(" asset=s", s.asset.0);
         w.nl()?;
     }
     for (i, f) in t.follows.iter().enumerate() {
-        w.row("follow", i)?;
-        w.su(" component=c", f.component.0)?;
-        match f.arm {
-            Some(a) => w.su(" arm=m", a.0)?,
-            None => w.s(" arm=none")?,
-        }
-        w.rows(" parts=", f.parts)?;
-        w.su(" animation=", f.animation)?;
-        w.rows(" targets=", f.targets)?;
-        w.follow_ref(" source=", f.source)?;
+        w.row("follow", i);
+        w.su(" component=c", f.component.0);
+        w.opt_id(" arm=", "m", f.arm.map(|a| a.0));
+        w.rows(" parts=", f.parts);
+        w.su(" animation=", f.animation);
+        w.rows(" targets=", f.targets);
+        w.follow_ref(" source=", f.source);
         w.nl()?;
     }
     for (i, p) in t.follow_parts.iter().enumerate() {
@@ -811,25 +870,22 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         w.constant_row("follow_constant", i, c.property, &c.value)?;
     }
     for (i, tgt) in t.follow_targets.iter().enumerate() {
-        w.row("follow_target", i)?;
-        w.follow_ref(" target=", tgt.target)?;
+        w.row("follow_target", i);
+        w.follow_ref(" target=", tgt.target);
         w.nl()?;
     }
     for (i, m) in t.motions.iter().enumerate() {
-        w.row("motion", i)?;
-        w.su(" component=c", m.component.0)?;
-        match m.arm {
-            Some(a) => w.su(" arm=m", a.0)?,
-            None => w.s(" arm=none")?,
-        }
-        w.rows(" parts=", m.parts)?;
-        w.su(" definition=", m.definition)?;
-        w.rows(" targets=", m.targets)?;
-        w.rows(" inputs=", m.inputs)?;
+        w.row("motion", i);
+        w.su(" component=c", m.component.0);
+        w.opt_id(" arm=", "m", m.arm.map(|a| a.0));
+        w.rows(" parts=", m.parts);
+        w.su(" definition=", m.definition);
+        w.rows(" targets=", m.targets);
+        w.rows(" inputs=", m.inputs);
         if m.triggers.len > 0 {
-            w.rows(" triggers=", m.triggers)?;
+            w.rows(" triggers=", m.triggers);
         }
-        w.boolean(" has_events=", m.has_events)?;
+        w.boolean(" has_events=", m.has_events);
         w.nl()?;
     }
     for (i, p) in t.motion_parts.iter().enumerate() {
@@ -839,55 +895,55 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         w.constant_row("motion_constant", i, c.property, &c.value)?;
     }
     for (i, tgt) in t.motion_targets.iter().enumerate() {
-        w.row("motion_target", i)?;
+        w.row("motion_target", i);
         match tgt.target {
-            MotionTarget::File(o) => w.su(" target=file o", o.0)?,
+            MotionTarget::File(o) => w.su(" target=file o", o.0),
             MotionTarget::Made { element, position } => {
-                w.su(" target=made e", element.0)?;
-                w.su(" position=", position)?;
+                w.su(" target=made e", element.0);
+                w.su(" position=", position);
             }
-            MotionTarget::Part(p) => w.su(" target=part ", p)?,
+            MotionTarget::Part(p) => w.su(" target=part ", p),
         }
         w.nl()?;
     }
     for (i, inp) in t.motion_inputs.iter().enumerate() {
-        w.row("motion_input", i)?;
-        w.su(" input=", inp.input.0)?;
-        w.su(" part=", inp.part)?;
+        w.row("motion_input", i);
+        w.su(" input=", inp.input.0);
+        w.su(" part=", inp.part);
         w.nl()?;
     }
     for (i, tr) in t.motion_triggers.iter().enumerate() {
-        w.row("motion_trigger", i)?;
-        w.su(" object=o", tr.object.0)?;
-        w.su(" trigger=s", tr.trigger.0)?;
-        w.su(" part=", tr.part)?;
+        w.row("motion_trigger", i);
+        w.su(" object=o", tr.object.0);
+        w.su(" trigger=s", tr.trigger.0);
+        w.su(" part=", tr.part);
         w.nl()?;
     }
     for (i, r) in t.arm_props.iter().enumerate() {
-        w.row("arm_prop", i)?;
-        w.su(" arm=m", r.arm.0)?;
+        w.row("arm_prop", i);
+        w.su(" arm=m", r.arm.0);
         match r.fill {
-            ArmPropFill::Value(c) => w.code(" fill=value ", c)?,
+            ArmPropFill::Value(c) => w.code(" fill=value ", c),
             ArmPropFill::Action { does, values } => {
-                w.does(" fill=does ", does)?;
-                w.rows(" values=", values)?;
+                w.does(" fill=does ", does);
+                w.rows(" values=", values);
             }
         }
         w.nl()?;
     }
     for (i, h) in t.handed.iter().enumerate() {
-        w.row("handed", i)?;
-        w.su(" fill=f", h.fill.0)?;
-        w.code(" body=", h.body)?;
+        w.row("handed", i);
+        w.su(" fill=f", h.fill.0);
+        w.code(" body=", h.body);
         w.nl()?;
     }
     for (i, n) in t.inputs.iter().enumerate() {
-        w.row("input", i)?;
-        w.su(" component=c", n.component.0)?;
-        w.su(" object=o", n.object.0)?;
-        w.su(" input=s", n.input.0)?;
-        w.su(" type=t", n.ty.0)?;
-        w.code(" value=", n.value)?;
+        w.row("input", i);
+        w.su(" component=c", n.component.0);
+        w.su(" object=o", n.object.0);
+        w.su(" input=s", n.input.0);
+        w.su(" type=t", n.ty.0);
+        w.code(" value=", n.value);
         w.nl()?;
     }
     for (i, e) in t.engine_events.iter().enumerate() {
@@ -906,24 +962,24 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         )?;
     }
     for (i, g) in t.event_arguments.iter().enumerate() {
-        w.row("event_argument", i)?;
-        w.su(" event=n", g.event.0)?;
-        w.code(" body=", g.body)?;
+        w.row("event_argument", i);
+        w.su(" event=n", g.event.0);
+        w.code(" body=", g.body);
         w.nl()?;
     }
     for (i, r) in t.routes.iter().enumerate() {
-        w.row("route", i)?;
-        w.su(" name=s", r.name.0)?;
-        w.su(" component=c", r.component.0)?;
-        w.ss(" presentation=", r.presentation.name())?;
-        w.opt_action(" close=", r.close)?;
-        w.rows(" props=", r.props)?;
+        w.row("route", i);
+        w.su(" name=s", r.name.0);
+        w.su(" component=c", r.component.0);
+        w.ss(" presentation=", r.presentation.name());
+        w.opt_action(" close=", r.close);
+        w.rows(" props=", r.props);
         w.nl()?;
     }
     for (i, r) in t.route_props.iter().enumerate() {
-        w.row("route_prop", i)?;
-        w.su(" route=p", r.route.0)?;
-        w.fill(r.fill)?;
+        w.row("route_prop", i);
+        w.su(" route=p", r.route.0);
+        w.fill(r.fill);
         w.nl()?;
     }
     // A plan with no router writes none of these lines.
@@ -931,124 +987,125 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         // A router with neither row an address reads writes neither, so a
         // plan with neither keeps its dump and its name; the location type
         // likewise, when the plan names none.
-        w.su("router slot=v", router.slot.0)?;
+        w.su("router slot=v", router.slot.0);
         if let Some(ty) = router.location {
-            w.su(" location=t", ty.0)?;
+            w.su(" location=t", ty.0);
         }
         if let Some(nf) = router.notfound {
-            w.su(" notfound=w", nf.0)?;
+            w.su(" notfound=w", nf.0);
         }
         if let Some(nav) = router.navigate {
-            w.su(" navigate=e", nav.0)?;
+            w.su(" navigate=e", nav.0);
         }
         w.nl()?;
     }
     for (i, r) in t.stack_routes.iter().enumerate() {
-        w.row("stack_route", i)?;
-        w.su(" name=s", r.name.0)?;
-        w.su(" path=s", r.path.0)?;
-        w.rows(" params=", r.params)?;
-        w.su(" component=c", r.component.0)?;
-        w.ss(" presentation=", r.presentation.name())?;
-        w.rows(" detents=", r.detents)?;
+        w.row("stack_route", i);
+        w.su(" name=s", r.name.0);
+        w.su(" path=s", r.path.0);
+        w.rows(" params=", r.params);
+        w.su(" component=c", r.component.0);
+        w.ss(" presentation=", r.presentation.name());
+        w.rows(" detents=", r.detents);
         match r.swipe {
-            Swipe::Unsaid => w.s(" swipe=unsaid")?,
-            Swipe::None => w.s(" swipe=none")?,
+            Swipe::Unsaid => w.s(" swipe=unsaid"),
+            Swipe::None => w.s(" swipe=none"),
             Swipe::Control { id, mode } => {
-                w.su(" swipe=s", id.0)?;
+                w.su(" swipe=s", id.0);
                 match mode {
                     SwipeMode::ContentLeft => {}
-                    _ => w.ss(":", mode.name())?,
+                    _ => w.ss(":", mode.name()),
                 }
             }
         }
-        w.rows(" props=", r.props)?;
+        w.rows(" props=", r.props);
         // A row nested under none writes no parent, so a plan with no
         // nested rows keeps its dump and its name. A nested row writes its
         // parent, then which of its parameters fills each of the parent's.
         if let Some(p) = r.parent {
-            w.su(" parent=w", p.0)?;
-            w.s(" fills=[")?;
+            w.su(" parent=w", p.0);
+            w.s(" fills=[");
             for (j, fill) in r.fills.iter().enumerate() {
                 if j > 0 {
-                    w.s(",")?;
+                    w.s(",");
                 }
-                w.u(u64::from(*fill))?;
+                w.u(u64::from(*fill));
+                w.finish()?;
             }
-            w.s("]")?;
+            w.s("]");
         }
         if let Some(a) = r.presentationend {
-            w.su(" presentationend=a", a.0)?;
+            w.su(" presentationend=a", a.0);
         }
         if let Some(tm) = r.timing {
-            w.timing(" timing=", tm)?;
+            w.timing(" timing=", tm);
         }
         match r.surface {
             RouteSurface::Default => {}
-            RouteSurface::Web => w.s(" surface=web")?,
+            RouteSurface::Web => w.s(" surface=web"),
         }
         w.nl()?;
     }
     for (i, p) in t.path_params.iter().enumerate() {
-        w.row("path_param", i)?;
-        w.su(" route=w", p.route.0)?;
-        w.su(" name=s", p.name.0)?;
+        w.row("path_param", i);
+        w.su(" route=w", p.route.0);
+        w.su(" name=s", p.name.0);
         w.nl()?;
     }
     for (i, d) in t.detents.iter().enumerate() {
-        w.row("detent", i)?;
-        w.su(" route=w", d.route.0)?;
-        w.ss(" detent=", d.detent.name())?;
+        w.row("detent", i);
+        w.su(" route=w", d.route.0);
+        w.ss(" detent=", d.detent.name());
         if let Detent::Points(n) | Detent::Percent(n) = d.detent {
-            w.s(" ")?;
-            number(w.0, n)?;
+            w.s(" ");
+            w.num(n);
         }
         w.nl()?;
     }
     for (i, r) in t.stack_props.iter().enumerate() {
-        w.row("stack_prop", i)?;
-        w.su(" route=w", r.route.0)?;
-        w.fill(r.fill)?;
+        w.row("stack_prop", i);
+        w.su(" route=w", r.route.0);
+        w.fill(r.fill);
         w.nl()?;
     }
     for (i, island) in t.islands.iter().enumerate() {
-        w.row("island", i)?;
-        w.su(" component=c", island.component.0)?;
-        w.su(" object=o", island.object.0)?;
-        w.su(" control_kind=", u32::from(island.control_kind))?;
-        w.su(" appearance=", u32::from(island.appearance))?;
-        w.su(" input_kind=", u32::from(island.input_kind))?;
-        w.su(" maxlength=", island.maxlength)?;
+        w.row("island", i);
+        w.su(" component=c", island.component.0);
+        w.su(" object=o", island.object.0);
+        w.su(" control_kind=", u32::from(island.control_kind));
+        w.su(" appearance=", u32::from(island.appearance));
+        w.su(" input_kind=", u32::from(island.input_kind));
+        w.su(" maxlength=", island.maxlength);
         if island.autofocus {
-            w.s(" autofocus=true")?;
+            w.s(" autofocus=true");
         }
         if island.autocomplete != 0 {
-            w.su(" autocomplete=", u32::from(island.autocomplete))?;
+            w.su(" autocomplete=", u32::from(island.autocomplete));
         }
         if island.return_key != 0 {
-            w.su(" return_key=", u32::from(island.return_key))?;
+            w.su(" return_key=", u32::from(island.return_key));
         }
         w.nl()?;
     }
     for (i, c) in t.swipe_controls.iter().enumerate() {
-        w.row("swipe_control", i)?;
-        w.su(" component=c", c.component.0)?;
-        w.su(" id=s", c.id.0)?;
-        w.su(" object=o", c.object.0)?;
-        w.su(" handler=h", c.handler.0)?;
-        w.rows(" sides=", c.sides)?;
+        w.row("swipe_control", i);
+        w.su(" component=c", c.component.0);
+        w.su(" id=s", c.id.0);
+        w.su(" object=o", c.object.0);
+        w.su(" handler=h", c.handler.0);
+        w.rows(" sides=", c.sides);
         match c.disabled {
-            SwipeDisabled::Never => w.s(" disabled=never")?,
-            SwipeDisabled::Always => w.s(" disabled=always")?,
-            SwipeDisabled::Bound(b) => w.su(" disabled=b", b.0)?,
+            SwipeDisabled::Never => w.s(" disabled=never"),
+            SwipeDisabled::Always => w.s(" disabled=always"),
+            SwipeDisabled::Bound(b) => w.su(" disabled=b", b.0),
         }
         w.nl()?;
     }
     for (i, side) in t.swipe_sides.iter().enumerate() {
-        w.row("swipe_side", i)?;
-        w.su(" control=x", side.control.0)?;
-        w.su(" region=r", side.region.0)?;
-        w.su(" arm=", side.arm)?;
+        w.row("swipe_side", i);
+        w.su(" control=x", side.control.0);
+        w.su(" region=r", side.region.0);
+        w.su(" arm=", side.arm);
         w.nl()?;
     }
     for (i, h) in t.handlers.iter().enumerate() {
@@ -1067,222 +1124,221 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         )?;
     }
     for (i, g) in t.arguments.iter().enumerate() {
-        w.row("argument", i)?;
-        w.su(" handler=h", g.handler.0)?;
-        w.code(" body=", g.body)?;
+        w.row("argument", i);
+        w.su(" handler=h", g.handler.0);
+        w.code(" body=", g.body);
         w.nl()?;
     }
     for (i, e) in t.entries.iter().enumerate() {
-        w.row("entry", i)?;
-        w.ss(" starts=", e.starts.name())?;
+        w.row("entry", i);
+        w.ss(" starts=", e.starts.name());
         match e.on {
             On::Event(name) => {
-                w.su(" on=event(s", name.0)?;
-                w.s(")")?;
+                w.su(" on=event(s", name.0);
+                w.s(")");
             }
             On::Becomes(fact) => {
-                w.su(" on=becomes(f", fact.0)?;
-                w.s(")")?;
+                w.su(" on=becomes(f", fact.0);
+                w.s(")");
             }
             On::BecomesNot(fact) => {
-                w.su(" on=becomes_not(f", fact.0)?;
-                w.s(")")?;
+                w.su(" on=becomes_not(f", fact.0);
+                w.s(")");
             }
-            On::Api => w.s(" on=api")?,
-            On::Rest(None) => w.s(" on=rest")?,
+            On::Api => w.s(" on=api"),
+            On::Rest(None) => w.s(" on=rest"),
             On::Rest(Some(task)) => {
-                w.su(" on=rest(task", task.0)?;
-                w.s(")")?;
+                w.su(" on=rest(task", task.0);
+                w.s(")");
             }
         }
-        w.opt_code(" if=", e.if_)?;
+        w.opt_code(" if=", e.if_);
         match e.frequency {
-            Frequency::Always => w.s(" frequency=always")?,
-            Frequency::Once => w.s(" frequency=once")?,
+            Frequency::Always => w.s(" frequency=always"),
+            Frequency::Once => w.s(" frequency=once"),
             Frequency::Every(ms) => {
-                w.si(" frequency=every(", ms)?;
-                w.s(")")?;
+                w.si(" frequency=every(", ms);
+                w.s(")");
             }
         }
-        w.su(" action=a", e.action.0)?;
-        w.rows(" exits=", e.exits)?;
+        w.su(" action=a", e.action.0);
+        w.rows(" exits=", e.exits);
         match e.within {
-            Some(ms) => w.si(" within=", ms)?,
-            None => w.s(" within=none")?,
+            Some(ms) => w.si(" within=", ms),
+            None => w.s(" within=none"),
         }
-        w.opt_action(" else=", e.else_)?;
+        w.opt_action(" else=", e.else_);
         if e.wait_reads.len > 0 {
-            w.rows(" wait_reads=", e.wait_reads)?;
+            w.rows(" wait_reads=", e.wait_reads);
         }
         match e.entry_surface {
-            EntrySurface::Web => w.s(" surface=web")?,
+            EntrySurface::Web => w.s(" surface=web"),
             EntrySurface::Client | EntrySurface::Server => {}
         }
         w.nl()?;
         if let Some(answers) = e.answers {
-            w.row("answers", i)?;
-            w.su(" send=s", answers.send.0)?;
-            match answers.answer {
-                Some(ty) => w.su(" answer=t", ty.0)?,
-                None => w.s(" answer=none")?,
-            }
+            w.row("answers", i);
+            w.su(" send=s", answers.send.0);
+            w.opt_id(" answer=", "t", answers.answer.map(|ty| ty.0));
             w.nl()?;
         }
     }
     for (i, x) in t.exits.iter().enumerate() {
-        w.row("exit", i)?;
-        w.su(" entry=e", x.entry.0)?;
-        w.code(" condition=", x.condition)?;
+        w.row("exit", i);
+        w.su(" entry=e", x.entry.0);
+        w.code(" condition=", x.condition);
         w.nl()?;
     }
     for (i, wr) in t.entry_wait_reads.iter().enumerate() {
-        w.row("entry_wait_read", i)?;
-        w.su(" entry=e", wr.entry.0)?;
-        w.su(" read=q", wr.read.0)?;
+        w.row("entry_wait_read", i);
+        w.su(" entry=e", wr.entry.0);
+        w.su(" read=q", wr.read.0);
         w.nl()?;
     }
     if let Some(g) = t.goal {
-        w.su("goal event=s", g.event.0)?;
-        w.si(" within_ms=", g.within_ms)?;
+        w.su("goal event=s", g.event.0);
+        w.si(" within_ms=", g.within_ms);
         w.nl()?;
     }
     for (i, x) in t.externs.iter().enumerate() {
-        w.row("extern", i)?;
-        w.su(" name=s", x.name.0)?;
-        w.su(" params=t", x.params.0)?;
-        w.ss(" place=", x.place.name())?;
+        w.row("extern", i);
+        w.su(" name=s", x.name.0);
+        w.su(" params=t", x.params.0);
+        w.ss(" place=", x.place.name());
         // Written only for a declaration with an answer type; a told one has
         // none.
         if let Some(answer) = x.answer {
-            w.su(" answer=t", answer.0)?;
+            w.su(" answer=t", answer.0);
         }
         // Written only for a source, so a plan with none keeps its name.
         if x.source {
-            w.s(" source=yes")?;
+            w.s(" source=yes");
         }
         // Written only when the app does not answer it, so a plan whose
         // rows the app answers keeps its name.
         match x.by {
             AnsweredBy::App => {}
-            AnsweredBy::Steps => w.s(" by=steps")?,
-            AnsweredBy::Library(path) => w.su(" by=library s", path.0)?,
+            AnsweredBy::Steps => w.s(" by=steps"),
+            AnsweredBy::Library(path) => w.su(" by=library s", path.0),
         }
         w.nl()?;
     }
     for (i, m) in t.mutations.iter().enumerate() {
-        w.row("mutation", i)?;
-        w.su(" name=s", m.name.0)?;
-        w.su(" type=t", m.ty.0)?;
-        w.ss(" mode=", m.mode.name())?;
-        w.opt_action(" then=", m.then)?;
+        w.row("mutation", i);
+        w.su(" name=s", m.name.0);
+        w.su(" type=t", m.ty.0);
+        w.ss(" mode=", m.mode.name());
+        w.opt_action(" then=", m.then);
         // Written only for a mutation that refreshes reads, so a plan with
         // none keeps its name.
         if m.refreshes.len > 0 {
-            w.rows(" refreshes=", m.refreshes)?;
+            w.rows(" refreshes=", m.refreshes);
         }
         w.nl()?;
     }
     for (i, r) in t.refreshes.iter().enumerate() {
-        w.row("refresh", i)?;
-        w.su(" mutation=m", r.mutation.0)?;
-        w.su(" read=q", r.read.0)?;
+        w.row("refresh", i);
+        w.su(" mutation=m", r.mutation.0);
+        w.su(" read=q", r.read.0);
         w.nl()?;
     }
     for (i, r) in t.reads.iter().enumerate() {
-        w.row("read", i)?;
-        w.su(" name=s", r.name.0)?;
-        w.su(" source=x", r.source.0)?;
-        w.code(" arguments=", r.arguments)?;
-        w.opt_code(" when=", r.when)?;
-        w.su(" position=", r.position)?;
+        w.row("read", i);
+        w.su(" name=s", r.name.0);
+        w.su(" source=x", r.source.0);
+        w.code(" arguments=", r.arguments);
+        w.opt_code(" when=", r.when);
+        w.su(" position=", r.position);
         // Written only for a transient read, so a plan with none keeps its
         // name.
         if r.transient {
-            w.s(" transient=yes")?;
+            w.s(" transient=yes");
         }
         // Written only for a read that says its own answer type, so a plan
         // with none keeps its name.
         if let Some(answer) = r.answer {
-            w.su(" answer=t", answer.0)?;
+            w.su(" answer=t", answer.0);
         }
         w.nl()?;
     }
     for (i, p) in t.prepared.iter().enumerate() {
-        w.row("prepare", i)?;
-        w.su(" read=q", p.read.0)?;
+        w.row("prepare", i);
+        w.su(" read=q", p.read.0);
         w.nl()?;
     }
     for (i, r) in t.resources.iter().enumerate() {
-        w.row("resource", i)?;
-        w.su(" name=s", r.name.0)?;
-        w.su(" type=t", r.ty.0)?;
-        w.ss(" from=", r.from.name())?;
-        w.yn(" host_sets=", r.host_sets)?;
-        w.yn(" holder=", r.holder)?;
+        w.row("resource", i);
+        w.su(" name=s", r.name.0);
+        w.su(" type=t", r.ty.0);
+        w.ss(" from=", r.from.name());
+        w.yn(" host_sets=", r.host_sets);
+        w.yn(" holder=", r.holder);
         w.nl()?;
     }
     for (i, f) in t.facts.iter().enumerate() {
-        w.row("fact", i)?;
-        w.su(" name=s", f.name.0)?;
-        w.su(" type=t", f.ty.0)?;
-        w.su(" start=d", f.start.0)?;
-        w.yn(" holder=", f.holder)?;
+        w.row("fact", i);
+        w.su(" name=s", f.name.0);
+        w.su(" type=t", f.ty.0);
+        w.su(" start=d", f.start.0);
+        w.yn(" holder=", f.holder);
         // Written only for a fact that answers a call, so a plan with none
         // keeps its name.
         if let Some(call) = f.call {
-            w.su(" call=s", call.library.0)?;
-            w.su(".s", call.function.0)?;
-            w.su(" params=t", call.params.0)?;
-            w.rows(" arguments=", call.arguments)?;
+            w.su(" call=s", call.library.0);
+            w.su(".s", call.function.0);
+            w.su(" params=t", call.params.0);
+            w.rows(" arguments=", call.arguments);
         }
         w.nl()?;
     }
     for (i, k) in t.tasks.iter().enumerate() {
-        w.row("task", i)?;
-        w.su(" name=s", k.name.0)?;
-        w.code(" when=", k.when)?;
-        w.opt_code(" key=", k.key)?;
+        w.row("task", i);
+        w.su(" name=s", k.name.0);
+        w.code(" when=", k.when);
+        w.opt_code(" key=", k.key);
         match k.schedule {
-            Schedule::After(ms) => w.si(" after=", ms)?,
-            Schedule::AfterMoment(c) => w.code(" moment=", c)?,
-            Schedule::Every(ms) => w.si(" every=", ms)?,
-            Schedule::Change => w.s(" change")?,
+            Schedule::After(ms) => w.si(" after=", ms),
+            Schedule::AfterMoment(c) => w.code(" moment=", c),
+            Schedule::Every(ms) => w.si(" every=", ms),
+            Schedule::Change => w.s(" change"),
         }
-        w.su(" action=a", k.action.0)?;
+        w.su(" action=a", k.action.0);
         // Written only for a task marked her phone's, so a plan with none
         // keeps its name.
         if k.phone {
-            w.s(" phone=yes")?;
+            w.s(" phone=yes");
         }
         // Written only for a task that can start a record, likewise.
         if let Some(entry) = k.starts {
-            w.su(" starts=e", entry.0)?;
+            w.su(" starts=e", entry.0);
         }
         // Written only for a task with a waiting condition, likewise: a
         // standing task writes none.
         if let Some(waits) = k.waits {
-            w.code(" waits=", waits)?;
+            w.code(" waits=", waits);
         }
         w.nl()?;
     }
     for (i, h) in t.hearings.iter().enumerate() {
-        w.row("hearing", i)?;
-        w.s(" event=")?;
-        quote(w.0, &h.event)?;
-        w.s(" values=[")?;
+        w.row("hearing", i);
+        w.s(" event=");
+        w.quoted(&h.event);
+        w.s(" values=[");
         for (j, v) in h.values.iter().enumerate() {
             if j > 0 {
-                w.s(" ")?;
+                w.s(" ");
             }
-            quote(w.0, v)?;
+            w.quoted(v);
+            w.finish()?;
         }
-        w.s("]\n")?;
+        w.s("]");
+        w.nl()?;
     }
     for (i, a) in t.assets.iter().enumerate() {
-        w.row("asset", i)?;
+        w.row("asset", i);
         match a {
             SceneAsset::PlatformFont { italic } => {
-                w.yn(" platform_font italic=", *italic)?;
+                w.yn(" platform_font italic=", *italic);
                 w.nl()?;
             }
             SceneAsset::Font { path } => w.quoted_asset(" font ", path)?,
@@ -1295,57 +1351,57 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         }
     }
     for (i, tr) in t.transitions.iter().enumerate() {
-        w.row("transition", i)?;
-        w.su(" component=c", tr.component.0)?;
-        w.timing(" timing=", tr.timing)?;
+        w.row("transition", i);
+        w.su(" component=c", tr.component.0);
+        w.timing(" timing=", tr.timing);
         w.nl()?;
     }
     for (i, se) in t.shared_elements.iter().enumerate() {
-        w.row("shared_element", i)?;
-        w.su(" component=c", se.component.0)?;
+        w.row("shared_element", i);
+        w.su(" component=c", se.component.0);
         match se.target {
-            SharedElementTarget::Element(e) => w.su(" target=e", e.0)?,
-            SharedElementTarget::Use(a) => w.su(" target=a", a.0)?,
+            SharedElementTarget::Element(e) => w.su(" target=e", e.0),
+            SharedElementTarget::Use(a) => w.su(" target=a", a.0),
         }
         match se.key {
-            SharedElementKey::Static(s) => w.su(" key=s", s.0)?,
-            SharedElementKey::Binding(b) => w.su(" key=b", b.0)?,
+            SharedElementKey::Static(s) => w.su(" key=s", s.0),
+            SharedElementKey::Binding(b) => w.su(" key=b", b.0),
         }
         let size_mode = match se.size_mode {
             FlightSizeMode::Scale => "scale",
             FlightSizeMode::Layout => "layout",
         };
-        w.ss(" size=", size_mode)?;
-        w.boolean(" solid=", se.solid)?;
+        w.ss(" size=", size_mode);
+        w.boolean(" solid=", se.solid);
         if let Some(corners) = se.plain_corners {
-            w.s(" corners=(")?;
+            w.s(" corners=(");
             for (idx, c) in corners.iter().enumerate() {
                 if idx > 0 {
-                    w.s(",")?;
+                    w.s(",");
                 }
-                number(w.0, f64::from(*c))?;
+                w.num(f64::from(*c));
             }
-            w.s(")")?;
+            w.s(")");
         }
         if let Some(pose) = se.rest_pose {
-            w.s(" pose=(")?;
+            w.s(" pose=(");
             for (idx, v) in pose.iter().flatten().enumerate() {
                 if idx > 0 {
-                    w.s(",")?;
+                    w.s(",");
                 }
-                number(w.0, f64::from(*v))?;
+                w.num(f64::from(*v));
             }
-            w.s(")")?;
+            w.s(")");
         }
         if let Some(comp) = se.transferable {
-            w.su(" transferable=c", comp.0)?;
+            w.su(" transferable=c", comp.0);
         }
         w.nl()?;
     }
     for (i, instr) in t.code.iter().enumerate() {
-        w.row("code", i)?;
-        w.s(" ")?;
-        instruction(&mut w, *instr)?;
+        w.row("code", i);
+        w.s(" ");
+        instruction(&mut w, *instr);
         w.nl()?;
     }
     Ok(())
@@ -1430,7 +1486,7 @@ fn value(out: &mut dyn Write, v: &Value) -> fmt::Result {
 }
 
 #[inline(never)]
-fn instruction(w: &mut Out<'_>, instr: Instr) -> fmt::Result {
+fn instruction(w: &mut Out<'_>, instr: Instr) {
     enum Op {
         Text(&'static str),
         One(&'static str, u32),
@@ -1534,29 +1590,30 @@ fn instruction(w: &mut Out<'_>, instr: Instr) -> fmt::Result {
         Op::Text(name) => w.s(name),
         Op::One(prefix, val) => w.su(prefix, val),
         Op::Two(p1, v1, p2, v2) => {
-            w.su(p1, v1)?;
-            w.su(p2, v2)
+            w.su(p1, v1);
+            w.su(p2, v2);
         }
         Op::Number(n) => {
-            w.s("number ")?;
-            number(w.0, n)
+            w.s("number ");
+            w.num(n);
         }
         Op::Bool(b) => w.boolean("boolean ", b),
         Op::I64(prefix, n) => w.si(prefix, n),
         Op::Call(n) => {
-            w.su("call ", u32::from(n))?;
+            w.su("call ", u32::from(n));
             if let Some(builtin) = Builtin::from_number(n) {
-                w.ss(" ", builtin.name())?;
+                w.ss(" ", builtin.name());
             }
-            Ok(())
         }
         Op::Go(route, replace) => {
-            w.su("go p", route)?;
-            w.boolean(" replace=", replace)
+            w.su("go p", route);
+            w.boolean(" replace=", replace);
         }
         Op::Env(field) => {
-            w.s("env ")?;
-            write!(w.0, "{field}")
+            w.s("env ");
+            if !w.err && write!(w.out, "{field}").is_err() {
+                w.err = true;
+            }
         }
     }
 }

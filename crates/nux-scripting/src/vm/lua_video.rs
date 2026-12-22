@@ -118,42 +118,86 @@ fn extract_live_controller(
 }
 
 #[inline(never)]
-fn video_mutate_dyn(
-    ctx: &mut HostCtx<'_>,
-    op: &mut dyn FnMut(&dyn nux_runtime::ScriptVideoController),
-) -> std::result::Result<usize, HostError> {
+fn video_op(ctx: &mut HostCtx<'_>, op: u8) -> std::result::Result<usize, HostError> {
+    enum VideoOut {
+        Mutated,
+        Num(f64),
+        Bool(bool),
+        Str(String),
+        OptStr(Option<&'static str>),
+    }
+
     let cell = check_video(ctx)?;
+    let (a0, a1, b0) = match op {
+        3 => (get_arg::<f64>(ctx, 2)?, 0.0, false),
+        4 | 5 => (f64::from(get_arg::<f32>(ctx, 2)?), 0.0, false),
+        6 | 7 => (0.0, 0.0, get_arg::<bool>(ctx, 2)?),
+        8 => (get_arg::<f64>(ctx, 2)?, get_arg::<f64>(ctx, 3)?, false),
+        _ => (0.0, 0.0, false),
+    };
     let (controller, needs_update) = extract_live_controller(ctx, &cell)?;
-    with_lent_vm_result(ctx, move || {
-        op(&*controller);
-        Ok(())
+    if op == 9 {
+        let image = super::lua_image::create_scripted_image_vm(
+            ctx,
+            super::lua_image::ScriptedImage::from_video_controller(controller),
+        )?;
+        return userdata_tags::push_val(ctx, vm::Value::UserData(image));
+    }
+    let out = with_lent_vm_result(ctx, move || {
+        Ok(match op {
+            0 => VideoOut::Num(controller.duration()),
+            1 => {
+                controller.play();
+                VideoOut::Mutated
+            }
+            2 => {
+                controller.pause();
+                VideoOut::Mutated
+            }
+            3 => {
+                controller.seek(a0);
+                VideoOut::Mutated
+            }
+            4 => {
+                controller.set_rate(a0 as f32);
+                VideoOut::Mutated
+            }
+            5 => {
+                controller.set_volume(a0 as f32);
+                VideoOut::Mutated
+            }
+            6 => {
+                controller.set_muted(b0);
+                VideoOut::Mutated
+            }
+            7 => {
+                controller.set_looping(b0);
+                VideoOut::Mutated
+            }
+            8 => {
+                controller.set_loop_range(a0, a1);
+                VideoOut::Mutated
+            }
+            10 => VideoOut::Str(controller.caption()),
+            11 => VideoOut::Num(controller.position()),
+            12 => VideoOut::Num(f64::from(controller.state())),
+            13 => VideoOut::Bool(controller.is_resource_limited()),
+            14 => VideoOut::Bool(controller.wants_play()),
+            _ => VideoOut::OptStr(controller.next_event()),
+        })
     })?;
-    needs_update.set(true);
-    Ok(0)
-}
-
-#[inline(never)]
-fn video_query_f64(
-    ctx: &mut HostCtx<'_>,
-    op: fn(&dyn nux_runtime::ScriptVideoController) -> f64,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_video(ctx)?;
-    let (controller, _) = extract_live_controller(ctx, &cell)?;
-    let value = with_lent_vm_result(ctx, move || Ok(op(&*controller)))?;
-    ctx.push(value)?;
-    Ok(1)
-}
-
-#[inline(never)]
-fn video_query_bool(
-    ctx: &mut HostCtx<'_>,
-    op: fn(&dyn nux_runtime::ScriptVideoController) -> bool,
-) -> std::result::Result<usize, HostError> {
-    let cell = check_video(ctx)?;
-    let (controller, _) = extract_live_controller(ctx, &cell)?;
-    let value = with_lent_vm_result(ctx, move || Ok(op(&*controller)))?;
-    ctx.push(value)?;
-    Ok(1)
+    let val = match out {
+        VideoOut::Mutated => {
+            needs_update.set(true);
+            return Ok(0);
+        }
+        VideoOut::Num(n) => vm::Value::Number(n),
+        VideoOut::Bool(b) => vm::Value::Boolean(b),
+        VideoOut::Str(s) => vm::Value::String(ctx.create_string(s.as_bytes())?),
+        VideoOut::OptStr(Some(s)) => vm::Value::String(ctx.create_string(s.as_bytes())?),
+        VideoOut::OptStr(None) => vm::Value::Nil,
+    };
+    userdata_tags::push_val(ctx, val)
 }
 
 fn video_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -161,100 +205,50 @@ fn video_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
 }
 
 fn video_duration(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    video_query_f64(ctx, |c| c.duration())
+    video_op(ctx, 0)
 }
-
 fn video_play(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    video_mutate_dyn(ctx, &mut |c| c.play())
+    video_op(ctx, 1)
 }
-
 fn video_pause(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    video_mutate_dyn(ctx, &mut |c| c.pause())
+    video_op(ctx, 2)
 }
-
 fn video_seek(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let _ = check_video(ctx)?;
-    let seconds = get_arg::<f64>(ctx, 2)?;
-    video_mutate_dyn(ctx, &mut |c| c.seek(seconds))
+    video_op(ctx, 3)
 }
-
 fn video_set_rate(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let _ = check_video(ctx)?;
-    let rate = get_arg::<f32>(ctx, 2)?;
-    video_mutate_dyn(ctx, &mut |c| c.set_rate(rate))
+    video_op(ctx, 4)
 }
-
 fn video_set_volume(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let _ = check_video(ctx)?;
-    let volume = get_arg::<f32>(ctx, 2)?;
-    video_mutate_dyn(ctx, &mut |c| c.set_volume(volume))
+    video_op(ctx, 5)
 }
-
 fn video_set_muted(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let _ = check_video(ctx)?;
-    let muted = get_arg::<bool>(ctx, 2)?;
-    video_mutate_dyn(ctx, &mut |c| c.set_muted(muted))
+    video_op(ctx, 6)
 }
-
 fn video_set_looping(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let _ = check_video(ctx)?;
-    let enabled = get_arg::<bool>(ctx, 2)?;
-    video_mutate_dyn(ctx, &mut |c| c.set_looping(enabled))
+    video_op(ctx, 7)
 }
-
 fn video_set_loop_range(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let _ = check_video(ctx)?;
-    let start = get_arg::<f64>(ctx, 2)?;
-    let end = get_arg::<f64>(ctx, 3)?;
-    video_mutate_dyn(ctx, &mut |c| c.set_loop_range(start, end))
+    video_op(ctx, 8)
 }
-
 fn video_image(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_video(ctx)?;
-    let (controller, _) = extract_live_controller(ctx, &cell)?;
-    let image = super::lua_image::create_scripted_image_vm(
-        ctx,
-        super::lua_image::ScriptedImage::from_video_controller(controller),
-    )?;
-    ctx.push(image)?;
-    Ok(1)
+    video_op(ctx, 9)
 }
-
 fn video_caption(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_video(ctx)?;
-    let (controller, _) = extract_live_controller(ctx, &cell)?;
-    let caption = with_lent_vm_result(ctx, move || Ok(controller.caption()))?;
-    let s = ctx.create_string(caption.as_bytes())?;
-    ctx.push(s)?;
-    Ok(1)
+    video_op(ctx, 10)
 }
-
 fn video_position(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    video_query_f64(ctx, |c| c.position())
+    video_op(ctx, 11)
 }
-
 fn video_state(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    video_query_f64(ctx, |c| f64::from(c.state()))
+    video_op(ctx, 12)
 }
-
 fn video_is_resource_limited(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    video_query_bool(ctx, |c| c.is_resource_limited())
+    video_op(ctx, 13)
 }
-
 fn video_wants_play(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    video_query_bool(ctx, |c| c.wants_play())
+    video_op(ctx, 14)
 }
-
 fn video_next_event(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
-    let cell = check_video(ctx)?;
-    let (controller, _) = extract_live_controller(ctx, &cell)?;
-    let event = with_lent_vm_result(ctx, move || Ok(controller.next_event()))?;
-    match event {
-        Some(text) => {
-            let s = ctx.create_string(text.as_bytes())?;
-            ctx.push(s)?;
-        }
-        None => ctx.push(vm::Value::Nil)?,
-    }
-    Ok(1)
+    video_op(ctx, 15)
 }

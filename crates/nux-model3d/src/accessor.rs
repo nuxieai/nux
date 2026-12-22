@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use super::budget::Budget;
 use super::container::BufferData;
-use super::error::ReadError;
+use super::error::{ReadError, ReadResult};
 use super::model::MESHOPT;
 use super::schema::{Accessor, Document};
 
@@ -118,9 +118,10 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(accessor: &Accessor, index: usize) -> Result<Self, ReadError> {
+    #[inline(never)]
+    fn new(accessor: &Accessor, index: usize) -> ReadResult<Self> {
         let component = Component::from_gltf(accessor.component_type).ok_or_else(|| {
-            ReadError::damaged(format!("accessor {index} has an unknown component type"))
+            ReadError::damaged_fmt(format_args!("accessor {index} has an unknown component type"))
         })?;
         let (components, rows) = match accessor.kind.as_str() {
             "SCALAR" => (1, 1),
@@ -131,7 +132,7 @@ impl Layout {
             "MAT3" => (9, 3),
             "MAT4" => (16, 4),
             _ => {
-                return Err(ReadError::damaged(format!(
+                return Err(ReadError::damaged_fmt(format_args!(
                     "accessor {index} has an unknown type"
                 )));
             }
@@ -183,6 +184,7 @@ impl DecodedCache {
         h.finish()
     }
 
+    #[inline(never)]
     fn get(&self, key: &(usize, TypeId)) -> Option<&dyn Any> {
         let h = Self::hash_key(key);
         let &slot = self.index.get(&h)?;
@@ -193,6 +195,7 @@ impl DecodedCache {
             .map(|(_, v)| &**v)
     }
 
+    #[inline(never)]
     fn insert(&mut self, key: (usize, TypeId), value: Box<dyn Any>) {
         let h = Self::hash_key(&key);
         if let Some(&slot) = self.index.get(&h)
@@ -265,57 +268,55 @@ impl<'d, 'a> Accessors<'d, 'a> {
         self.budget
     }
 
-    fn accessor(&self, index: usize) -> Result<&'d Accessor, ReadError> {
-        self.document
-            .accessors
-            .get(index)
-            .ok_or_else(|| ReadError::damaged(format!("accessor {index} does not exist")))
+    fn accessor(&self, index: usize) -> ReadResult<&'d Accessor> {
+        self.document.accessors.get(index).ok_or_else(|| {
+            ReadError::damaged_fmt(format_args!("accessor {index} does not exist"))
+        })
     }
 
     /// The accessor's element count, without reading it.
-    pub fn count(&self, index: usize) -> Result<usize, ReadError> {
+    pub fn count(&self, index: usize) -> ReadResult<usize> {
         Ok(self.accessor(index)?.count)
     }
 
     /// Components per element: 1 for a scalar, 3 for a VEC3, 16 for a MAT4.
-    pub fn components(&self, index: usize) -> Result<usize, ReadError> {
+    pub fn components(&self, index: usize) -> ReadResult<usize> {
         Ok(Layout::new(self.accessor(index)?, index)?.components)
     }
 
     /// Whether the accessor has data of its own: a buffer view, or sparse
     /// values over zeros. Compressed primitives leave both out.
-    pub fn has_data(&self, index: usize) -> Result<bool, ReadError> {
+    pub fn has_data(&self, index: usize) -> ReadResult<bool> {
         let accessor = self.accessor(index)?;
         Ok(accessor.buffer_view.is_some() || accessor.sparse.is_some())
     }
 
     /// A buffer view's bytes and its byte stride.
-    pub fn view(&self, index: usize) -> Result<(&'d [u8], Option<usize>), ReadError> {
-        let view = self
-            .document
-            .buffer_views
-            .get(index)
-            .ok_or_else(|| ReadError::damaged(format!("buffer view {index} does not exist")))?;
+    #[inline(never)]
+    pub fn view(&self, index: usize) -> ReadResult<(&'d [u8], Option<usize>)> {
+        let view = self.document.buffer_views.get(index).ok_or_else(|| {
+            ReadError::damaged_fmt(format_args!("buffer view {index} does not exist"))
+        })?;
         let buffer = match self.buffers.get(view.buffer) {
             Some(BufferData::Bytes(bytes)) => bytes.as_ref(),
             Some(BufferData::Outside(uri)) => {
-                return Err(ReadError::OutsideFile { uri: uri.clone() });
+                return Err(ReadError::OutsideFile { uri: uri.clone() }.boxed());
             }
             Some(BufferData::Empty)
                 if MESHOPT
                     .iter()
                     .any(|name| view.extensions.contains_key(*name)) =>
             {
-                return Err(ReadError::Meshopt);
+                return Err(ReadError::Meshopt.boxed());
             }
             Some(BufferData::Empty) => {
-                return Err(ReadError::damaged(format!(
+                return Err(ReadError::damaged_fmt(format_args!(
                     "buffer {} has no data",
                     view.buffer
                 )));
             }
             None => {
-                return Err(ReadError::damaged(format!(
+                return Err(ReadError::damaged_fmt(format_args!(
                     "buffer {} does not exist",
                     view.buffer
                 )));
@@ -326,13 +327,14 @@ impl<'d, 'a> Accessors<'d, 'a> {
             .checked_add(view.byte_length)
             .and_then(|end| buffer.get(view.byte_offset..end))
             .ok_or_else(|| {
-                ReadError::damaged(format!("buffer view {index} runs past its buffer"))
+                ReadError::damaged_fmt(format_args!("buffer view {index} runs past its buffer"))
             })?;
         Ok((bytes, view.byte_stride))
     }
 
     /// The bytes of `count` elements laid out as `layout`, `stride` apart,
     /// starting `offset` into a buffer view.
+    #[inline(never)]
     fn elements(
         &self,
         accessor: usize,
@@ -341,11 +343,11 @@ impl<'d, 'a> Accessors<'d, 'a> {
         count: usize,
         layout: &Layout,
         use_stride: bool,
-    ) -> Result<(&'d [u8], usize), ReadError> {
+    ) -> ReadResult<(&'d [u8], usize)> {
         let (bytes, byte_stride) = self.view(view)?;
         let stride = match byte_stride.filter(|_| use_stride) {
             Some(stride) if stride < layout.element_size => {
-                return Err(ReadError::damaged(format!(
+                return Err(ReadError::damaged_fmt(format_args!(
                     "buffer view {view} has a stride smaller than accessor {accessor}'s elements"
                 )));
             }
@@ -362,14 +364,16 @@ impl<'d, 'a> Accessors<'d, 'a> {
             .and_then(|length| offset.checked_add(length))
             .and_then(|end| bytes.get(offset..end))
             .ok_or_else(|| {
-                ReadError::damaged(format!("accessor {accessor} runs past its buffer view"))
+                ReadError::damaged_fmt(format_args!(
+                    "accessor {accessor} runs past its buffer view"
+                ))
             })?;
         Ok((bytes, stride))
     }
 
     /// Every component of every element, as floats, and the component count
     /// per element.
-    pub fn floats(&self, index: usize) -> Result<(usize, Arc<[f32]>), ReadError> {
+    pub fn floats(&self, index: usize) -> ReadResult<(usize, Arc<[f32]>)> {
         let components = self.components(index)?;
         let values = self.decode(index, components, |layout, element, component| {
             layout.float(element, component)
@@ -380,9 +384,9 @@ impl<'d, 'a> Accessors<'d, 'a> {
     /// Each element as `N` floats. An element with fewer components reads 1
     /// for the rest, so a color without alpha is opaque; one with more is
     /// refused.
-    pub fn vectors<const N: usize>(&self, index: usize) -> Result<Arc<[[f32; N]]>, ReadError> {
+    pub fn vectors<const N: usize>(&self, index: usize) -> ReadResult<Arc<[[f32; N]]>> {
         if self.components(index)? > N {
-            return Err(ReadError::damaged(format!(
+            return Err(ReadError::damaged_fmt(format_args!(
                 "accessor {index} has more components than its use takes"
             )));
         }
@@ -398,13 +402,13 @@ impl<'d, 'a> Accessors<'d, 'a> {
     }
 
     /// A scalar accessor of unsigned integers, as glTF writes indices.
-    pub fn indices(&self, index: usize) -> Result<Arc<[u32]>, ReadError> {
-        self.check_integers(index, "SCALAR", |component| component.is_unsigned())?;
+    pub fn indices(&self, index: usize) -> ReadResult<Arc<[u32]>> {
+        self.check_integers(index, "SCALAR", Component::is_unsigned)?;
         self.decode(index, 1, |layout, element, _| layout.integer(element, 0))
     }
 
     /// A VEC4 of unsigned bytes or shorts, as glTF writes joint indices.
-    pub fn joints(&self, index: usize) -> Result<Arc<[[u16; 4]]>, ReadError> {
+    pub fn joints(&self, index: usize) -> ReadResult<Arc<[[u16; 4]]>> {
         self.check_integers(index, "VEC4", |component| {
             matches!(component, Component::U8 | Component::U16)
         })?;
@@ -415,11 +419,11 @@ impl<'d, 'a> Accessors<'d, 'a> {
     }
 
     /// `0..count`: the indices of a primitive that has none.
-    pub fn sequence(&self, count: usize) -> Result<Arc<[u32]>, ReadError> {
+    pub fn sequence(&self, count: usize) -> ReadResult<Arc<[u32]>> {
         if let Some(sequence) = self.sequences.borrow().get(count) {
             return Ok(Arc::clone(sequence));
         }
-        let end = u32::try_from(count).map_err(|_| ReadError::TooLarge)?;
+        let end = u32::try_from(count).map_err(|_| ReadError::too_large())?;
         self.budget.charge_for::<u32>(count)?;
         let sequence: Arc<[u32]> = (0..end).collect();
         self.sequences
@@ -428,25 +432,74 @@ impl<'d, 'a> Accessors<'d, 'a> {
         Ok(sequence)
     }
 
+    #[inline(never)]
     fn check_integers(
         &self,
         index: usize,
         kind: &str,
-        allowed: impl Fn(Component) -> bool,
-    ) -> Result<(), ReadError> {
+        allowed: fn(Component) -> bool,
+    ) -> ReadResult<()> {
         let accessor = self.accessor(index)?;
         let layout = Layout::new(accessor, index)?;
         if !allowed(layout.component) || layout.normalized {
-            return Err(ReadError::damaged(format!(
+            return Err(ReadError::damaged_fmt(format_args!(
                 "accessor {index} should hold unsigned integers"
             )));
         }
         if accessor.kind != kind {
-            return Err(ReadError::damaged(format!(
+            return Err(ReadError::damaged_fmt(format_args!(
                 "accessor {index} should be a {kind}"
             )));
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn prepare_decode(
+        &self,
+        index: usize,
+        units: usize,
+        elem_size: usize,
+    ) -> ReadResult<PreparedDecode<'d>> {
+        let accessor = self.accessor(index)?;
+        let layout = Layout::new(accessor, index)?;
+        let total = accessor
+            .count
+            .checked_mul(units)
+            .ok_or_else(ReadError::too_large)?;
+        self.budget.charge_count(total, elem_size)?;
+        let source = match accessor.buffer_view {
+            Some(view) => Some(self.elements(
+                index,
+                view,
+                accessor.byte_offset,
+                accessor.count,
+                &layout,
+                true,
+            )?),
+            None => None,
+        };
+        let sparse = match &accessor.sparse {
+            Some(sparse) => {
+                let targets = self.sparse_indices(index, accessor)?;
+                let (bytes, stride) = self.elements(
+                    index,
+                    sparse.values.buffer_view,
+                    sparse.values.byte_offset,
+                    sparse.count,
+                    &layout,
+                    false,
+                )?;
+                Some((targets, bytes, stride))
+            }
+            None => None,
+        };
+        Ok(PreparedDecode {
+            layout,
+            total,
+            source,
+            sparse,
+        })
     }
 
     /// The accessor read as `units` values of `T` per element, each made by
@@ -458,66 +511,42 @@ impl<'d, 'a> Accessors<'d, 'a> {
         index: usize,
         units: usize,
         read: impl Fn(&Layout, &[u8], usize) -> T,
-    ) -> Result<Arc<[T]>, ReadError> {
+    ) -> ReadResult<Arc<[T]>> {
         let key = (index, TypeId::of::<T>());
         if let Some(decoded) = self.decoded.borrow().get(&key)
             && let Some(decoded) = decoded.downcast_ref::<Arc<[T]>>()
         {
             return Ok(Arc::clone(decoded));
         }
-        let accessor = self.accessor(index)?;
-        let layout = Layout::new(accessor, index)?;
-        let total = accessor
-            .count
-            .checked_mul(units)
-            .ok_or(ReadError::TooLarge)?;
-        self.budget.charge_for::<T>(total)?;
+        let prep = self.prepare_decode(index, units, size_of::<T>())?;
+        let layout = prep.layout;
         // Collecting from a range allocates the array once, at its size.
-        let mut values: Arc<[T]> = match accessor.buffer_view {
-            Some(view) => {
-                let (bytes, stride) = self.elements(
-                    index,
-                    view,
-                    accessor.byte_offset,
-                    accessor.count,
-                    &layout,
-                    true,
-                )?;
-                (0..total)
-                    .map(|value| {
-                        let start = value / units * stride;
-                        read(
-                            &layout,
-                            &bytes[start..start + layout.element_size],
-                            value % units,
-                        )
-                    })
-                    .collect()
-            }
+        let mut values: Arc<[T]> = match prep.source {
+            Some((bytes, stride)) => (0..prep.total)
+                .map(|value| {
+                    let start = value / units * stride;
+                    read(
+                        &layout,
+                        &bytes[start..start + layout.element_size],
+                        value % units,
+                    )
+                })
+                .collect(),
             None => {
                 let zeros = &ZEROS[..layout.element_size];
-                (0..total)
+                (0..prep.total)
                     .map(|value| read(&layout, zeros, value % units))
                     .collect()
             }
         };
-        if let Some(sparse) = &accessor.sparse {
-            let targets = self.sparse_indices(index, accessor)?;
-            let (bytes, stride) = self.elements(
-                index,
-                sparse.values.buffer_view,
-                sparse.values.byte_offset,
-                sparse.count,
-                &layout,
-                false,
-            )?;
-            if let Some(slots) = Arc::get_mut(&mut values) {
-                for (substitute, target) in targets.into_iter().enumerate() {
-                    let start = substitute * stride;
-                    let element = &bytes[start..start + layout.element_size];
-                    for unit in 0..units {
-                        slots[target * units + unit] = read(&layout, element, unit);
-                    }
+        if let Some((targets, bytes, stride)) = prep.sparse
+            && let Some(slots) = Arc::get_mut(&mut values)
+        {
+            for (substitute, target) in targets.into_iter().enumerate() {
+                let start = substitute * stride;
+                let element = &bytes[start..start + layout.element_size];
+                for unit in 0..units {
+                    slots[target * units + unit] = read(&layout, element, unit);
                 }
             }
         }
@@ -529,14 +558,15 @@ impl<'d, 'a> Accessors<'d, 'a> {
 
     /// The elements a sparse accessor replaces, each checked against its
     /// element count.
-    fn sparse_indices(&self, index: usize, accessor: &Accessor) -> Result<Vec<usize>, ReadError> {
+    #[inline(never)]
+    fn sparse_indices(&self, index: usize, accessor: &Accessor) -> ReadResult<Vec<usize>> {
         let Some(sparse) = &accessor.sparse else {
             return Ok(Vec::new());
         };
         let component = Component::from_gltf(sparse.indices.component_type)
             .filter(|component| component.is_unsigned())
             .ok_or_else(|| {
-                ReadError::damaged(format!(
+                ReadError::damaged_fmt(format_args!(
                     "accessor {index} has sparse indices of the wrong type"
                 ))
             })?;
@@ -564,11 +594,18 @@ impl<'d, 'a> Accessors<'d, 'a> {
                 if target < accessor.count {
                     Ok(target)
                 } else {
-                    Err(ReadError::damaged(format!(
+                    Err(ReadError::damaged_fmt(format_args!(
                         "accessor {index} replaces an element it does not have"
                     )))
                 }
             })
             .collect()
     }
+}
+
+struct PreparedDecode<'d> {
+    layout: Layout,
+    total: usize,
+    source: Option<(&'d [u8], usize)>,
+    sparse: Option<(Vec<usize>, &'d [u8], usize)>,
 }

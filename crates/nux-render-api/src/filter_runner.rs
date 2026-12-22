@@ -28,20 +28,21 @@ use nux_ore_metal::context::ContextApi;
 use nux_ore_metal::gpu_resource::AnyResourceHandle;
 use nux_ore_metal::ore_cmd::ore_deferred_render_pass::beginRecordedRenderPass;
 use nux_ore_metal::types::{
-    BindGroupDesc, BlendState, BufferDesc, BufferUsage, ClearColor, ColorAttachment,
-    ColorTargetState, ColorWriteMask, CullMode, DepthStencilAttachment, DepthStencilState,
-    FaceWinding, Filter, LoadOp, PipelineDesc, PrimitiveTopology, RenderPassDesc, SampEntry,
-    SamplerDesc, StoreOp, TexEntry, TextureAspect, TextureDesc, TextureFormat, TextureViewDesc,
-    TextureViewDimension, UBOEntry, WrapMode,
+    BlendState, ClearColor, ColorAttachment, ColorTargetState, ColorWriteMask, CullMode,
+    DepthStencilAttachment, DepthStencilState, FaceWinding, Filter, LoadOp, PipelineDesc,
+    PrimitiveTopology, RenderPassDesc, SampEntry, SamplerDesc, StoreOp, TexEntry, TextureAspect,
+    TextureFormat, UBOEntry, WrapMode,
 };
-use sha2::{Digest, Sha256};
 
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
-use crate::shader_hook_runner::{RetainedTarget, decode_hook_artifact, ensure_retained_target};
+use crate::model3d_runner::decode_builtin_verified_artifact;
+use crate::shader_hook_runner::{
+    RetainedTarget, ensure_retained_target, ensure_ubo_pool, make_ore_bind_group,
+    make_render_target_texture_and_view, wrap_canvas_for_sampling,
+};
 use crate::{
     ColorInt, Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
-    GpuCanvasShaderProfile, GpuCanvasShaderProvenance, GpuCanvasShaderStage, OreContextHandle,
-    RenderCanvasHandle, canvas_texture_info,
+    GpuCanvasShaderProfile, GpuCanvasShaderStage, OreContextHandle, RenderCanvasHandle,
 };
 
 const FILTER_LABEL: &str = "nuxie.css_filter";
@@ -558,19 +559,16 @@ pub fn decode_builtin_filter_artifact(
     rstb_bytes: &[u8],
     profile: GpuCanvasShaderProfile,
 ) -> Result<GpuCanvasShaderArtifact, String> {
-    let digest: [u8; 32] = Sha256::digest(rstb_bytes).into();
-    let provenance = if digest == BUILTIN_CSS_FILTER_FULL_SHA256
-        || digest == BUILTIN_CSS_FILTER_APPLE_METAL_SHA256
-        || digest == BUILTIN_CSS_FILTER_ANDROID_VULKAN_SHA256
-    {
-        Some(GpuCanvasShaderProvenance {
-            artifact_size: rstb_bytes.len() as u64,
-            artifact_sha256: digest,
-        })
-    } else {
-        None
-    };
-    decode_hook_artifact(FILTER_SHADER_ASSET_ID, rstb_bytes, provenance, profile)
+    decode_builtin_verified_artifact(
+        FILTER_SHADER_ASSET_ID,
+        rstb_bytes,
+        &[
+            BUILTIN_CSS_FILTER_FULL_SHA256,
+            BUILTIN_CSS_FILTER_APPLE_METAL_SHA256,
+            BUILTIN_CSS_FILTER_ANDROID_VULKAN_SHA256,
+        ],
+        profile,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1237,13 +1235,14 @@ fn run_blur_chain(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_single_tex_pass(
+fn run_filter_tex_pass(
     ore: &OreContextHandle,
     pass_pipe: &CompiledPassPipeline,
     sampler: &AnyResourceHandle,
     state: &mut FilterSurfaceState,
     ubo_cursor: &mut usize,
     src_view: &AnyResourceHandle,
+    aux_view: Option<&AnyResourceHandle>,
     dst_view: &AnyResourceHandle,
     ubo_data: &FilterUniformData,
 ) -> Result<(), String> {
@@ -1257,28 +1256,86 @@ fn run_single_tex_pass(
             offset: 0,
             size: 0,
         }];
-        let tex_entries = [TexEntry {
-            slot: 1,
-            view: Some(src_view),
-        }];
-        let samp_entries = [SampEntry {
-            slot: 3,
-            sampler: Some(sampler),
-        }];
-        ctx.clearLastError();
-        ctx.makeBindGroup(&BindGroupDesc {
-            layout: Some(&pass_pipe.layout),
-            ubos: &ubo_entries,
-            uboCount: ubo_entries.len() as u32,
-            textures: &tex_entries,
-            textureCount: tex_entries.len() as u32,
-            samplers: &samp_entries,
-            samplerCount: samp_entries.len() as u32,
-            label: Some("nux.css_filter.bg1"),
-        })
-        .ok_or_else(|| format!("css_filter bind group failed: {}", ctx.lastError()))?
+        let (tex_entries, samp_entries, count, label, err_ctx) = if let Some(aux) = aux_view {
+            (
+                [
+                    TexEntry {
+                        slot: 1,
+                        view: Some(src_view),
+                    },
+                    TexEntry {
+                        slot: 2,
+                        view: Some(aux),
+                    },
+                ],
+                [
+                    SampEntry {
+                        slot: 3,
+                        sampler: Some(sampler),
+                    },
+                    SampEntry {
+                        slot: 4,
+                        sampler: Some(sampler),
+                    },
+                ],
+                2usize,
+                "nux.css_filter.bg2",
+                "css_filter 2-tex bind group",
+            )
+        } else {
+            (
+                [
+                    TexEntry {
+                        slot: 1,
+                        view: Some(src_view),
+                    },
+                    TexEntry {
+                        slot: 2,
+                        view: None,
+                    },
+                ],
+                [
+                    SampEntry {
+                        slot: 3,
+                        sampler: Some(sampler),
+                    },
+                    SampEntry {
+                        slot: 4,
+                        sampler: None,
+                    },
+                ],
+                1usize,
+                "nux.css_filter.bg1",
+                "css_filter bind group",
+            )
+        };
+        make_ore_bind_group(
+            &mut *ctx,
+            &pass_pipe.layout,
+            &ubo_entries,
+            &tex_entries[..count],
+            &samp_entries[..count],
+            label,
+            err_ctx,
+        )?
     };
     issue_fullscreen_triangle(ore, &pass_pipe.pipeline, &bind_group, dst_view)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_tex_pass(
+    ore: &OreContextHandle,
+    pass_pipe: &CompiledPassPipeline,
+    sampler: &AnyResourceHandle,
+    state: &mut FilterSurfaceState,
+    ubo_cursor: &mut usize,
+    src_view: &AnyResourceHandle,
+    dst_view: &AnyResourceHandle,
+    ubo_data: &FilterUniformData,
+) -> Result<(), String> {
+    run_filter_tex_pass(
+        ore, pass_pipe, sampler, state, ubo_cursor, src_view, None, dst_view, ubo_data,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1293,50 +1350,17 @@ fn run_two_tex_pass(
     dst_view: &AnyResourceHandle,
     ubo_data: &FilterUniformData,
 ) -> Result<(), String> {
-    let bytes = ubo_data.to_bytes();
-    let bind_group = {
-        let mut ctx = ore.borrow_mut();
-        let ubo = next_ubo(&mut *ctx, state, ubo_cursor, &bytes)?;
-        let ubo_entries = [UBOEntry {
-            slot: 0,
-            buffer: Some(&ubo),
-            offset: 0,
-            size: 0,
-        }];
-        let tex_entries = [
-            TexEntry {
-                slot: 1,
-                view: Some(src_view),
-            },
-            TexEntry {
-                slot: 2,
-                view: Some(aux_view),
-            },
-        ];
-        let samp_entries = [
-            SampEntry {
-                slot: 3,
-                sampler: Some(sampler),
-            },
-            SampEntry {
-                slot: 4,
-                sampler: Some(sampler),
-            },
-        ];
-        ctx.clearLastError();
-        ctx.makeBindGroup(&BindGroupDesc {
-            layout: Some(&pass_pipe.layout),
-            ubos: &ubo_entries,
-            uboCount: ubo_entries.len() as u32,
-            textures: &tex_entries,
-            textureCount: tex_entries.len() as u32,
-            samplers: &samp_entries,
-            samplerCount: samp_entries.len() as u32,
-            label: Some("nux.css_filter.bg2"),
-        })
-        .ok_or_else(|| format!("css_filter 2-tex bind group failed: {}", ctx.lastError()))?
-    };
-    issue_fullscreen_triangle(ore, &pass_pipe.pipeline, &bind_group, dst_view)
+    run_filter_tex_pass(
+        ore,
+        pass_pipe,
+        sampler,
+        state,
+        ubo_cursor,
+        src_view,
+        Some(aux_view),
+        dst_view,
+        ubo_data,
+    )
 }
 
 fn issue_fullscreen_triangle(
@@ -1384,20 +1408,15 @@ fn next_ubo(
 ) -> Result<AnyResourceHandle, String> {
     let idx = *cursor;
     *cursor = idx.saturating_add(1);
-    while state.ubos.len() <= idx {
-        ctx.clearLastError();
-        let zero = [0u8; FILTER_UBO_BYTE_SIZE];
-        let buf = ctx
-            .makeBuffer(&BufferDesc {
-                usage: BufferUsage::uniform,
-                size: FILTER_UBO_BYTE_SIZE as u32,
-                data: Some(&zero),
-                immutable: false,
-                label: Some("nux.css_filter.ubo"),
-            })
-            .ok_or_else(|| format!("css_filter UBO create failed: {}", ctx.lastError()))?;
-        state.ubos.push(buf);
-    }
+    let zero = [0u8; FILTER_UBO_BYTE_SIZE];
+    ensure_ubo_pool(
+        ctx,
+        &mut state.ubos,
+        idx + 1,
+        &zero,
+        "nux.css_filter.ubo",
+        "css_filter UBO create",
+    )?;
     let buf = state.ubos[idx].clone();
     let _ = buf.update(bytes, FILTER_UBO_BYTE_SIZE as u32, 0);
     Ok(buf)
@@ -1447,50 +1466,25 @@ fn make_scratch_tex(
     height: u32,
     format: TextureFormat,
 ) -> Result<ScratchTex, String> {
-    ctx.clearLastError();
-    let tex = ctx
-        .makeTexture(&TextureDesc {
-            width: width.max(1),
-            height: height.max(1),
-            depthOrArrayLayers: 1,
-            format,
-            renderTarget: true,
-            numMipmaps: 1,
-            sampleCount: 1,
-            label: Some("nux.css_filter.scratch"),
-            ..TextureDesc::default()
-        })
-        .ok_or_else(|| format!("css_filter scratch texture failed: {}", ctx.lastError()))?;
-    ctx.clearLastError();
-    let view = ctx
-        .makeTextureView(&TextureViewDesc {
-            texture: Some(&tex),
-            dimension: TextureViewDimension::texture2D,
-            aspect: TextureAspect::all,
-            baseMipLevel: 0,
-            mipCount: 1,
-            baseLayer: 0,
-            layerCount: 1,
-        })
-        .ok_or_else(|| format!("css_filter scratch view failed: {}", ctx.lastError()))?;
+    let w = width.max(1);
+    let h = height.max(1);
+    let (tex, view) = make_render_target_texture_and_view(
+        ctx,
+        w,
+        h,
+        format,
+        1,
+        TextureAspect::all,
+        "nux.css_filter.scratch",
+        "css_filter scratch texture",
+        "css_filter scratch view",
+    )?;
     Ok(ScratchTex {
         _texture: tex,
         view,
-        width: width.max(1),
-        height: height.max(1),
+        width: w,
+        height: h,
     })
-}
-
-fn wrap_canvas_for_sampling(
-    ctx: &mut dyn ContextApi,
-    canvas: &RenderCanvasHandle,
-) -> Option<AnyResourceHandle> {
-    let info = canvas_texture_info(canvas);
-    if ctx.isRecording() {
-        ctx.recordWrapCanvasImage(info)
-    } else {
-        unsafe { ctx.wrapCanvasSampleView(info) }
-    }
 }
 
 fn estimate_element_filter_bytes(src_w: u32, src_h: u32, spec: &CssFilterSpec) -> u64 {
@@ -1672,6 +1666,7 @@ fn unpack_argb_straight(color: ColorInt) -> (f32, f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     const RAW_CSS_FILTER_RSTB: &[u8] = include_bytes!("../shaders/css_filter.rstb");
 

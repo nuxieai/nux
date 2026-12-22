@@ -106,13 +106,13 @@ impl BindGroup {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let resource = make_bind_group(
+        let resource = ore_unbox(make_bind_group(
             lua,
             &inputs.layout,
             &inputs.ubos,
             &textures,
             &inputs.samplers,
-        )?;
+        ))?;
         this.resource = resource;
         Ok(())
     }
@@ -124,7 +124,7 @@ fn make_bind_group(
     ubos: &[(u32, AnyResourceHandle, u32, u32)],
     textures: &[(u32, AnyResourceHandle)],
     samplers: &[(u32, AnyResourceHandle)],
-) -> Result<AnyResourceHandle> {
+) -> OreResult<AnyResourceHandle> {
     let context = context(lua)?;
     let ubos: Vec<_> = ubos
         .iter()
@@ -159,23 +159,23 @@ fn make_bind_group(
         samplerCount: samplers.len() as u32,
         label: None,
     };
-    let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
+    let mut ctx = ore_borrow_ctx_mut(&context)?;
     ctx.clearLastError();
     let value = ctx.makeBindGroup(&desc);
     resource_result(&*ctx, value, "GPUBindGroup.new", "bind group")
 }
 
 #[inline(never)]
-fn tables(table: &Table, loan: &mut Loan<'_>, key: &str, max: usize) -> Result<Vec<Table>> {
+fn tables(table: &Table, loan: &mut Loan<'_>, key: &str, max: usize) -> OreResult<Vec<Table>> {
     let Some(values) = optional_table(table, loan, key)? else {
         return Ok(Vec::new());
     };
     (1..=values.raw_len().min(max))
-        .map(|index| values.raw_get::<Table>(index))
+        .map(|index| ore_raw_get_table(&values, index))
         .collect()
 }
 #[inline(never)]
-fn write_mask(value: &str) -> Result<ColorWriteMask> {
+fn write_mask(value: &str) -> OreResult<ColorWriteMask> {
     if value == "all" || value == "rgba" {
         return Ok(ColorWriteMask::all);
     }
@@ -190,7 +190,7 @@ fn write_mask(value: &str) -> Result<ColorWriteMask> {
             b'b' => ColorWriteMask::blue.0,
             b'a' => ColorWriteMask::alpha.0,
             _ => {
-                return Err(Error::runtime(format!(
+                return Err(ore_runtime_fmt(format_args!(
                     "invalid ColorWriteMask: '{value}' (expected r/g/b/a chars or 'all'/'none')"
                 )));
             }
@@ -199,7 +199,7 @@ fn write_mask(value: &str) -> Result<ColorWriteMask> {
     Ok(ColorWriteMask(bits))
 }
 #[inline(never)]
-fn stencil(table: Option<Table>, loan: &mut Loan<'_>) -> Result<StencilFaceState> {
+fn stencil(table: Option<Table>, loan: &mut Loan<'_>) -> OreResult<StencilFaceState> {
     let mut face = StencilFaceState::default();
     if let Some(table) = table {
         opt_compare(&mut face.compare, &table, loan, "compare")?;
@@ -214,7 +214,7 @@ fn stencil(table: Option<Table>, loan: &mut Loan<'_>) -> Result<StencilFaceState
     Ok(face)
 }
 #[inline(never)]
-fn read_bind_slot(entry: &Table, loan: &mut Loan<'_>, kind: &str) -> Result<u32> {
+fn read_bind_slot(entry: &Table, loan: &mut Loan<'_>, kind: &str) -> OreResult<u32> {
     let slot = field_u32(entry, loan, "slot", 0.0)?;
     if slot > 7 {
         return Err(bind_slot_out_of_range(kind, slot));
@@ -224,8 +224,8 @@ fn read_bind_slot(entry: &Table, loan: &mut Loan<'_>, kind: &str) -> Result<u32>
 
 #[cold]
 #[inline(never)]
-fn bind_slot_out_of_range(kind: &str, slot: u32) -> Error {
-    Error::runtime(format!(
+fn bind_slot_out_of_range(kind: &str, slot: u32) -> Box<Error> {
+    ore_runtime_fmt(format_args!(
         "GPUBindGroup.new: {kind} slot must be 0-7 (got {slot})"
     ))
 }
@@ -233,14 +233,14 @@ fn bind_slot_out_of_range(kind: &str, slot: u32) -> Error {
 pub(super) fn install(lua: &Lua) -> Result<()> {
     constructor(lua, "GPUBindGroup", |lua, loan, table| {
         let layout_data = required_userdata_field(&table, loan, "layout")?;
-        let layout = layout_data.borrow::<Layout>()?;
+        let layout = layout_data.borrow::<Layout>().map_err(ore_err)?;
         let mut ubos = Vec::new();
         let mut charges = Vec::new();
         for entry in tables(&table, loan, "ubos", 8)? {
             let slot = read_bind_slot(&entry, loan, "UBO")?;
             let buffer = required_userdata_field(&entry, loan, "buffer")?;
             let resource = {
-                let buffer = buffer.borrow::<Buffer>()?;
+                let buffer = buffer.borrow::<Buffer>().map_err(ore_err)?;
                 charges.push(Rc::clone(&buffer.charge));
                 buffer.resource.clone()
             };
@@ -254,9 +254,9 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         for entry in tables(&table, loan, "textures", 8)? {
             let slot = read_bind_slot(&entry, loan, "texture")?;
             let view = required_userdata_field(&entry, loan, "view")?;
-            let view_cell = view.shared_cell::<TextureView>()?;
+            let view_cell = view.shared_cell::<TextureView>().map_err(ore_err)?;
             let (resource, follows) = {
-                let view = crate::SafeRefCell::safe_borrow(&*view_cell)?;
+                let view = crate::SafeRefCell::safe_borrow(&*view_cell).map_err(ore_err)?;
                 charges.extend(view.charge.clone());
                 (view.resource.clone(), view.follows.is_some())
             };
@@ -267,7 +267,10 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         for entry in tables(&table, loan, "samplers", 8)? {
             let slot = read_bind_slot(&entry, loan, "sampler")?;
             let sampler = required_userdata_field(&entry, loan, "sampler")?;
-            samplers.push((slot, sampler.borrow::<Sampler>()?.resource.clone()));
+            samplers.push((
+                slot,
+                sampler.borrow::<Sampler>().map_err(ore_err)?.resource.clone(),
+            ));
         }
         let resource = make_bind_group(lua, &layout.resource, &ubos, &textures, &samplers)?;
         let remake = views
@@ -282,7 +285,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                     .collect(),
                 samplers,
             });
-        create_ore_userdata(
+        create_ore_userdata_box(
             lua,
             BindGroup {
                 resource,
@@ -296,7 +299,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let context = context(lua)?;
         let (vertex_shader, vertex) =
             resolve_stage_entry(&table, loan, "vertex", ShaderStage::vertex)?
-                .ok_or_else(|| runtime_err("GPUPipeline.new: 'vertex' is required"))?;
+                .ok_or_else(|| ore_runtime("GPUPipeline.new: 'vertex' is required"))?;
         let mut fragment = resolve_stage_entry(&table, loan, "fragment", ShaderStage::fragment)?
             .map(|(_, entry)| entry);
         let layouts = required_table_field(&table, loan, "vertexLayout")?;
@@ -306,42 +309,41 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         // The C++ fixed arrays have eight layouts and 32 total attributes.
         // Reject overflow before constructing Rust spans, rather than reproducing an out-of-bounds read.
         if layouts.raw_len() > 8 {
-            return Err(Error::runtime(
+            return Err(ore_err(Error::runtime(
                 nux_ore_metal::script_guards::vertex_layout_count_message(
                     layouts.raw_len() as u32,
                     8,
                 ),
-            ));
+            )));
         }
         for index in 1..=layouts.raw_len() {
-            let layout: Table = layouts.raw_get(index)?;
+            let layout = ore_raw_get_table(&layouts, index)?;
             strides.push((
                 field_u32(&layout, loan, "stride", 0.0)?,
-                if string(&layout, loan, "stepMode")?.as_deref() == Some("instance") {
+                if ore_string(&layout, loan, "stepMode")?.as_deref() == Some("instance") {
                     VertexStepMode::instance
                 } else {
                     VertexStepMode::vertex
                 },
             ));
-            let attributes_value =
-                layout.get_field_value_with(reborrow_loan(loan), "attributes")?;
+            let attributes_value = ore_get_field_val(&layout, loan, "attributes")?;
             // The source reads lua_objlen before checking its fixed array
             // budget. This includes raw string/buffer/userdata byte lengths,
             // even though a later lua_rawgeti requires a table.
             // Seam row R32: `lua_objlen` of any value.
-            let attribute_count = lua.objlen(&attributes_value)?;
+            let attribute_count = lua.objlen(&attributes_value).map_err(ore_err)?;
             let Some(layout_total) = total_attributes
                 .checked_add(attribute_count)
                 .filter(|total| *total <= 32)
             else {
-                return Err(Error::runtime(
+                return Err(ore_runtime(
                     "GPUPipeline.new: more than 32 vertex attributes",
                 ));
             };
             let attributes = match attributes_value {
                 Value::Table(attributes) => Some(attributes),
                 _ if attribute_count > 0 => {
-                    return Err(Error::runtime("vertex attributes must be a table"));
+                    return Err(ore_runtime("vertex attributes must be a table"));
                 }
                 _ => None,
             };
@@ -349,7 +351,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             // `attributes` is `None` only when `attribute_count` is zero.
             if let Some(attributes) = &attributes {
                 for index in 1..=attribute_count {
-                    let attribute: Table = attributes.raw_get(index)?;
+                    let attribute = ore_raw_get_table(attributes, index)?;
                     let mut attr = VertexAttribute::default();
                     opt_vertex_format(&mut attr.format, &attribute, loan, "format")?;
                     let mut so = [0u32; 2];
@@ -381,7 +383,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         };
         if let Some(colors) = optional_table(&table, loan, "colorTargets")? {
             if colors.raw_len() > 4 {
-                return Err(Error::runtime(format!(
+                return Err(ore_runtime_fmt(format_args!(
                     "GPUPipeline.new: colorTargets count {} exceeds maximum of 4",
                     colors.raw_len()
                 )));
@@ -389,19 +391,31 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             desc.colorCount = colors.raw_len() as u32;
             // At most four entries (checked above), one per target slot.
             for (index, target) in (1..=colors.raw_len()).zip(desc.colorTargets.iter_mut()) {
-                let color: Table = colors.raw_get(index)?;
+                let color = ore_raw_get_table(&colors, index)?;
                 opt_texture_format(&mut target.format, &color, loan, "format")?;
-                if let Some(value) = string(&color, loan, "writeMask")? {
+                if let Some(value) = ore_string(&color, loan, "writeMask")? {
                     target.writeMask = write_mask(&value)?;
                 }
                 if let Some(blend) = optional_table(&color, loan, "blend")? {
                     target.blendEnabled = true;
-                    opt_blend_factor(&mut target.blend.srcColor, &blend, loan, "srcColor")?;
-                    opt_blend_factor(&mut target.blend.dstColor, &blend, loan, "dstColor")?;
-                    opt_blend_op(&mut target.blend.colorOp, &blend, loan, "colorOp")?;
-                    opt_blend_factor(&mut target.blend.srcAlpha, &blend, loan, "srcAlpha")?;
-                    opt_blend_factor(&mut target.blend.dstAlpha, &blend, loan, "dstAlpha")?;
-                    opt_blend_op(&mut target.blend.alphaOp, &blend, loan, "alphaOp")?;
+                    for (src, dst, op, keys) in [
+                        (
+                            &mut target.blend.srcColor,
+                            &mut target.blend.dstColor,
+                            &mut target.blend.colorOp,
+                            ["srcColor", "dstColor", "colorOp"],
+                        ),
+                        (
+                            &mut target.blend.srcAlpha,
+                            &mut target.blend.dstAlpha,
+                            &mut target.blend.alphaOp,
+                            ["srcAlpha", "dstAlpha", "alphaOp"],
+                        ),
+                    ] {
+                        opt_blend_factor(src, &blend, loan, keys[0])?;
+                        opt_blend_factor(dst, &blend, loan, keys[1])?;
+                        opt_blend_op(op, &blend, loan, keys[2])?;
+                    }
                 }
             }
         }
@@ -432,20 +446,20 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let (layouts, auto) =
             if let Some(layouts) = optional_table(&table, loan, "bindGroupLayouts")? {
                 if layouts.raw_len() > kMaxBindGroups as usize {
-                    return Err(Error::runtime(
+                    return Err(ore_runtime(
                         "GPUPipeline.new: bindGroupLayouts count exceeds maximum",
                     ));
                 }
                 let mut values = Vec::with_capacity(layouts.raw_len());
                 for index in 1..=layouts.raw_len() {
-                    let data: AnyUserData = layouts.raw_get(index)?;
-                    values.push(Some(data.borrow::<Layout>()?.clone()));
+                    let data = ore_raw_get_ud(&layouts, index)?;
+                    values.push(Some(data.borrow::<Layout>().map_err(ore_err)?.clone()));
                 }
                 (values, false)
             } else {
                 (
                     auto_layouts(
-                        &mut *crate::SafeRefCell::safe_borrow_mut(&*context)?,
+                        &mut *ore_borrow_ctx_mut(&context)?,
                         desc.vertexModule
                             .and_then(|module| module.shaderModuleBase()),
                         desc.vertexEntryPoint,
@@ -467,21 +481,21 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         opt_topology(&mut desc.topology, &table, loan, "topology")?;
         desc.sampleCount = field_u32(&table, loan, "sampleCount", 1.0)?;
         let mut error = String::new();
-        let mut ctx = crate::SafeRefCell::safe_borrow_mut(&*context)?;
+        let mut ctx = ore_borrow_ctx_mut(&context)?;
         check_guard(|error| {
             nux_ore_metal::script_guards::validateVertexLayout(Some(&*ctx), &desc, Some(error))
         })?;
         let resource = ctx.makePipeline(&desc, Some(&mut error)).ok_or_else(|| {
-            Error::runtime(if error.is_empty() {
-                "GPUPipeline.new: failed to create pipeline".to_owned()
+            if error.is_empty() {
+                ore_runtime("GPUPipeline.new: failed to create pipeline")
             } else {
-                format!("GPUPipeline.new: {error}")
-            })
+                ore_runtime_fmt(format_args!("GPUPipeline.new: {error}"))
+            }
         })?;
         // Release the context before allocating in the VM: a collection step there
         // can drop other GPU userdata, which must find the context free.
         drop(ctx);
-        create_ore_userdata(
+        create_ore_userdata_box(
             lua,
             Pipeline {
                 resource,

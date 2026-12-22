@@ -262,6 +262,19 @@ impl MultiPassPlan {
     }
 }
 
+#[inline]
+fn is_non_same_frame_read(read: &str) -> bool {
+    read == NUX_PASS_INPUT_LAYER
+        || read == NUX_PASS_INPUT_PREV
+        || parse_pass_prev_read(read).is_some()
+}
+
+#[cold]
+#[inline(never)]
+fn fmt_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Validates a declared `@pass` list, prunes passes unreachable from the final
 /// output pass via `reads` (including `<pass>.prev` temporal edges), and
 /// returns a topological execution order over same-frame dependencies.
@@ -276,48 +289,51 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
         });
     }
     if passes.len() > MAX_NXIF_PASSES {
-        return Err(format!(
+        return Err(fmt_err(format_args!(
             "multi-pass shader declares {} passes, exceeding limit of {MAX_NXIF_PASSES}",
             passes.len()
-        ));
+        )));
     }
 
     let mut name_to_idx: Vec<(&str, usize)> = Vec::with_capacity(passes.len());
     for (idx, pass) in passes.iter().enumerate() {
         if pass.name.is_empty() {
-            return Err(format!("pass {idx} has an empty name"));
+            return Err(fmt_err(format_args!("pass {idx} has an empty name")));
         }
         if pass.name == NUX_PASS_INPUT_LAYER || pass.name == NUX_PASS_INPUT_PREV {
-            return Err(format!(
+            return Err(fmt_err(format_args!(
                 "pass {idx} uses reserved input name '{}'",
                 pass.name
-            ));
+            )));
         }
         if parse_pass_prev_read(&pass.name).is_some() {
-            return Err(format!(
+            return Err(fmt_err(format_args!(
                 "pass {idx} name '{}' cannot end with '{NUX_PASS_PREV_SUFFIX}'",
                 pass.name
-            ));
+            )));
         }
         if name_to_idx.iter().any(|&(n, _)| n == pass.name.as_str()) {
-            return Err(format!("duplicate pass name '{}'", pass.name));
+            return Err(fmt_err(format_args!("duplicate pass name '{}'", pass.name)));
         }
         name_to_idx.push((pass.name.as_str(), idx));
         if pass.entry_point.is_empty() {
-            return Err(format!("pass '{}' has an empty entry_point", pass.name));
+            return Err(fmt_err(format_args!(
+                "pass '{}' has an empty entry_point",
+                pass.name
+            )));
         }
         if !pass.scale.is_finite() || pass.scale <= 0.0 || pass.scale > 2.0 {
-            return Err(format!(
+            return Err(fmt_err(format_args!(
                 "pass '{}' has invalid scale {} (expected finite value in (0.0, 2.0])",
                 pass.name, pass.scale
-            ));
+            )));
         }
         if pass.reads.len() > MAX_NXIF_PASS_READS {
-            return Err(format!(
+            return Err(fmt_err(format_args!(
                 "pass '{}' declares {} reads, exceeding limit of {MAX_NXIF_PASS_READS}",
                 pass.name,
                 pass.reads.len()
-            ));
+            )));
         }
     }
 
@@ -331,7 +347,10 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
     for pass in passes {
         for read in &pass.reads {
             if read.is_empty() {
-                return Err(format!("pass '{}' has an empty read target", pass.name));
+                return Err(fmt_err(format_args!(
+                    "pass '{}' has an empty read target",
+                    pass.name
+                )));
             }
             if read == NUX_PASS_INPUT_LAYER || read == NUX_PASS_INPUT_PREV {
                 continue;
@@ -341,27 +360,30 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
                     || target == NUX_PASS_INPUT_LAYER
                     || target == NUX_PASS_INPUT_PREV
                 {
-                    return Err(format!(
+                    return Err(fmt_err(format_args!(
                         "pass '{}' has invalid temporal feedback read target '{read}'",
                         pass.name
-                    ));
+                    )));
                 }
                 if find_pass_idx(&name_to_idx, target).is_none() {
-                    return Err(format!(
+                    return Err(fmt_err(format_args!(
                         "pass '{}' reads unknown feedback pass '{target}'",
                         pass.name
-                    ));
+                    )));
                 }
                 continue;
             }
             if read == &pass.name {
-                return Err(format!(
+                return Err(fmt_err(format_args!(
                     "pass '{}' cannot directly read its own output (use '{}{NUX_PASS_PREV_SUFFIX}' or '{NUX_PASS_INPUT_PREV}' for feedback)",
                     pass.name, pass.name
-                ));
+                )));
             }
             if find_pass_idx(&name_to_idx, read.as_str()).is_none() {
-                return Err(format!("pass '{}' reads unknown pass '{read}'", pass.name));
+                return Err(fmt_err(format_args!(
+                    "pass '{}' reads unknown pass '{read}'",
+                    pass.name
+                )));
             }
         }
     }
@@ -427,19 +449,16 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
     ) -> Result<(), String> {
         state[idx] = 1;
         for read in &passes[idx].reads {
-            if read == NUX_PASS_INPUT_LAYER
-                || read == NUX_PASS_INPUT_PREV
-                || parse_pass_prev_read(read).is_some()
-            {
+            if is_non_same_frame_read(read) {
                 continue;
             }
             if let Some(dep_idx) = find_pass_idx(name_to_idx, read.as_str()) {
                 match state[dep_idx] {
                     1 => {
-                        return Err(format!(
+                        return Err(fmt_err(format_args!(
                             "cyclic pass dependency detected between '{}' and '{}'",
                             passes[idx].name, passes[dep_idx].name
-                        ));
+                        )));
                     }
                     0 => check_same_frame_cycles(dep_idx, passes, name_to_idx, state)?,
                     _ => {}
@@ -476,10 +495,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
         }
         let mut depends = false;
         for read in &passes[idx].reads {
-            if read == NUX_PASS_INPUT_LAYER
-                || read == NUX_PASS_INPUT_PREV
-                || parse_pass_prev_read(read).is_some()
-            {
+            if is_non_same_frame_read(read) {
                 continue;
             }
             if let Some(dep_idx) = find_pass_idx(name_to_idx, read.as_str())
@@ -506,10 +522,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
         }
         emitted[idx] = true;
         for read in &passes[idx].reads {
-            if read == NUX_PASS_INPUT_LAYER
-                || read == NUX_PASS_INPUT_PREV
-                || parse_pass_prev_read(read).is_some()
-            {
+            if is_non_same_frame_read(read) {
                 continue;
             }
             if let Some(dep_idx) = find_pass_idx(name_to_idx, read.as_str()) {
@@ -525,10 +538,7 @@ pub fn plan_multipass_dag(passes: &[ShaderPassSpec]) -> Result<MultiPassPlan, St
 
     // Step 3a: same-frame deps of `final_idx` in declared `reads` order.
     for read in &passes[final_idx].reads {
-        if read == NUX_PASS_INPUT_LAYER
-            || read == NUX_PASS_INPUT_PREV
-            || parse_pass_prev_read(read).is_some()
-        {
+        if is_non_same_frame_read(read) {
             continue;
         }
         if let Some(dep_idx) = find_pass_idx(&name_to_idx, read.as_str()) {
@@ -788,6 +798,14 @@ impl ShaderInterface {
         &self,
         lookup: &dyn Fn(&str) -> Option<ShaderUniformValue>,
     ) -> Vec<u8> {
+        fn write_f32s(slot: &mut [u8], vals: &[f32], range: Option<(f32, f32)>) {
+            for (i, &comp) in vals.iter().enumerate() {
+                let v = clamp_range(comp, range);
+                if let Some(dst) = slot.get_mut(i * 4..i * 4 + 4) {
+                    dst.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
         let mut buf = vec![0u8; self.ubo_size as usize];
         for field in &self.fields {
             let offset = field.byte_offset as usize;
@@ -796,7 +814,7 @@ impl ShaderInterface {
                 continue;
             };
             let override_val = lookup(&field.name);
-            match field.kind {
+            let scalar_word: Option<u32> = match field.kind {
                 UniformFieldKind::F32 => {
                     let raw = match override_val {
                         Some(ShaderUniformValue::Float(v)) => v,
@@ -804,22 +822,16 @@ impl ShaderInterface {
                         Some(ShaderUniformValue::Uint(v)) => v as f32,
                         _ => field.default.map_or(0.0, |d| d[0]),
                     };
-                    let v = clamp_range(raw, field.range);
-                    if let Some(dst) = slot.get_mut(0..4) {
-                        dst.copy_from_slice(&v.to_le_bytes());
-                    }
+                    write_f32s(slot, &[raw], field.range);
+                    None
                 }
                 UniformFieldKind::Vec2 => {
                     let raw = match override_val {
                         Some(ShaderUniformValue::Vec2(v)) => v,
                         _ => field.default.map_or([0.0, 0.0], |d| [d[0], d[1]]),
                     };
-                    for (i, comp) in raw.into_iter().enumerate() {
-                        let v = clamp_range(comp, field.range);
-                        if let Some(dst) = slot.get_mut(i * 4..i * 4 + 4) {
-                            dst.copy_from_slice(&v.to_le_bytes());
-                        }
-                    }
+                    write_f32s(slot, &raw, field.range);
+                    None
                 }
                 UniformFieldKind::Vec3 => {
                     let raw = match override_val {
@@ -828,12 +840,8 @@ impl ShaderInterface {
                             .default
                             .map_or([0.0, 0.0, 0.0], |d| [d[0], d[1], d[2]]),
                     };
-                    for (i, comp) in raw.into_iter().enumerate() {
-                        let v = clamp_range(comp, field.range);
-                        if let Some(dst) = slot.get_mut(i * 4..i * 4 + 4) {
-                            dst.copy_from_slice(&v.to_le_bytes());
-                        }
-                    }
+                    write_f32s(slot, &raw, field.range);
+                    None
                 }
                 UniformFieldKind::Vec4 => {
                     let raw = match override_val {
@@ -841,12 +849,8 @@ impl ShaderInterface {
                         Some(ShaderUniformValue::Color(c)) => color_int_to_rgba_f32(c),
                         _ => field.default.unwrap_or([0.0, 0.0, 0.0, 0.0]),
                     };
-                    for (i, comp) in raw.into_iter().enumerate() {
-                        let v = clamp_range(comp, field.range);
-                        if let Some(dst) = slot.get_mut(i * 4..i * 4 + 4) {
-                            dst.copy_from_slice(&v.to_le_bytes());
-                        }
-                    }
+                    write_f32s(slot, &raw, field.range);
+                    None
                 }
                 UniformFieldKind::Color => {
                     let raw = match override_val {
@@ -854,25 +858,16 @@ impl ShaderInterface {
                         Some(ShaderUniformValue::Vec4(v)) => v,
                         _ => field.default.unwrap_or([1.0, 1.0, 1.0, 1.0]),
                     };
-                    for (i, comp) in raw.into_iter().enumerate() {
-                        let v = clamp_range(comp, field.range);
-                        if let Some(dst) = slot.get_mut(i * 4..i * 4 + 4) {
-                            dst.copy_from_slice(&v.to_le_bytes());
-                        }
-                    }
+                    write_f32s(slot, &raw, field.range);
+                    None
                 }
-                UniformFieldKind::Bool => {
-                    let b: u32 = match override_val {
-                        Some(ShaderUniformValue::Bool(v)) => u32::from(v),
-                        Some(ShaderUniformValue::Float(v)) => u32::from(v != 0.0),
-                        Some(ShaderUniformValue::Uint(v)) => u32::from(v != 0),
-                        Some(ShaderUniformValue::Int(v)) => u32::from(v != 0),
-                        _ => u32::from(field.default.is_some_and(|d| d[0] != 0.0)),
-                    };
-                    if let Some(dst) = slot.get_mut(0..4) {
-                        dst.copy_from_slice(&b.to_le_bytes());
-                    }
-                }
+                UniformFieldKind::Bool => Some(match override_val {
+                    Some(ShaderUniformValue::Bool(v)) => u32::from(v),
+                    Some(ShaderUniformValue::Float(v)) => u32::from(v != 0.0),
+                    Some(ShaderUniformValue::Uint(v)) => u32::from(v != 0),
+                    Some(ShaderUniformValue::Int(v)) => u32::from(v != 0),
+                    _ => u32::from(field.default.is_some_and(|d| d[0] != 0.0)),
+                }),
                 UniformFieldKind::U32 => {
                     let raw: u32 = match override_val {
                         Some(ShaderUniformValue::Uint(v)) => v,
@@ -889,10 +884,7 @@ impl ShaderInterface {
                         }
                         _ => field.default.map_or(0, |d| d[0].max(0.0) as u32),
                     };
-                    let u = clamp_u32_range(raw, field.range);
-                    if let Some(dst) = slot.get_mut(0..4) {
-                        dst.copy_from_slice(&u.to_le_bytes());
-                    }
+                    Some(clamp_u32_range(raw, field.range))
                 }
                 UniformFieldKind::I32 => {
                     let raw: i32 = match override_val {
@@ -901,11 +893,13 @@ impl ShaderInterface {
                         Some(ShaderUniformValue::Float(v)) => clamp_range(v, field.range) as i32,
                         _ => field.default.map_or(0, |d| d[0] as i32),
                     };
-                    let iv = clamp_i32_range(raw, field.range);
-                    if let Some(dst) = slot.get_mut(0..4) {
-                        dst.copy_from_slice(&iv.to_le_bytes());
-                    }
+                    Some(clamp_i32_range(raw, field.range) as u32)
                 }
+            };
+            if let Some(word) = scalar_word
+                && let Some(dst) = slot.get_mut(0..4)
+            {
+                dst.copy_from_slice(&word.to_le_bytes());
             }
         }
         buf
@@ -1062,86 +1056,150 @@ pub fn encode_shader_interface(iface: &ShaderInterface) -> Result<Vec<u8>, Shade
     Ok(out)
 }
 
+#[cold]
+#[inline(never)]
+fn nxif_malformed(why: &str) -> ShaderAssetError {
+    ShaderAssetError::new(format!("NXIF section malformed: {why}"))
+}
+
+struct NxifDecoder<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+    err: Option<ShaderAssetError>,
+}
+
+impl<'a> NxifDecoder<'a> {
+    #[cold]
+    #[inline(never)]
+    fn fail_record(&mut self, why: &str) {
+        self.err = Some(nxif_malformed(why));
+    }
+
+    #[cold]
+    #[inline]
+    fn fail<T>(&mut self, why: &str) -> Result<T, ()> {
+        self.fail_record(why);
+        Err(())
+    }
+
+    #[inline(never)]
+    fn read_u8(&mut self, why: &'static str) -> Result<u8, ()> {
+        match read_u8(self.bytes, &mut self.cursor) {
+            Some(v) => Ok(v),
+            None => self.fail(why),
+        }
+    }
+
+    #[inline(never)]
+    fn read_u32(&mut self, why: &'static str) -> Result<u32, ()> {
+        match read_u32(self.bytes, &mut self.cursor) {
+            Some(v) => Ok(v),
+            None => self.fail(why),
+        }
+    }
+
+    #[inline(never)]
+    fn read_f32(&mut self, why: &'static str) -> Result<f32, ()> {
+        match read_f32(self.bytes, &mut self.cursor) {
+            Some(v) => Ok(v),
+            None => self.fail(why),
+        }
+    }
+
+    #[inline(never)]
+    fn read_string(&mut self, why: &'static str) -> Result<String, ()> {
+        match read_string(self.bytes, &mut self.cursor) {
+            Some(v) => Ok(v),
+            None => self.fail(why),
+        }
+    }
+}
+
 /// Strictly decode canonical `NXIF` bytes (v1 single-pass, v2 multi-pass DAG,
 /// or v3 `Material3D`) into a [`ShaderInterface`]. Rejects unknown versions,
 /// invalid flags, out-of-bounds offsets, non-finite floats, cyclic/invalid pass
 /// DAGs, and trailing bytes.
 pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAssetError> {
-    let malformed = |why: &str| ShaderAssetError::new(format!("NXIF section malformed: {why}"));
-    if bytes.get(0..4) != Some(&NXIF_MAGIC[..]) {
-        return Err(malformed("bad magic"));
+    let mut dec = NxifDecoder {
+        bytes,
+        cursor: 4,
+        err: None,
+    };
+    decode_shader_interface_inner(&mut dec)
+        .map_err(|()| dec.err.unwrap_or_else(|| nxif_malformed("bad magic")))
+}
+
+fn decode_shader_interface_inner(dec: &mut NxifDecoder<'_>) -> Result<ShaderInterface, ()> {
+    if dec.bytes.get(0..4) != Some(&NXIF_MAGIC[..]) {
+        return dec.fail("bad magic");
     }
-    let mut cursor = 4usize;
-    let version = read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated version"))?;
+    let version = dec.read_u8("truncated version")?;
     if version != NXIF_VERSION_V1 && version != NXIF_VERSION_V2 && version != NXIF_VERSION_V3 {
-        return Err(malformed("unsupported version"));
+        return dec.fail("unsupported version");
     }
-    let hook_kind = read_u8(bytes, &mut cursor)
-        .and_then(ShaderHookKind::from_wire)
-        .ok_or_else(|| malformed("invalid hook kind"))?;
+    let hook_kind_raw = dec.read_u8("invalid hook kind")?;
+    let Some(hook_kind) = ShaderHookKind::from_wire(hook_kind_raw) else {
+        return dec.fail("invalid hook kind");
+    };
     if version < NXIF_VERSION_V3 && hook_kind == ShaderHookKind::Material3d {
-        return Err(malformed("material3d hook requires NXIF v3"));
+        return dec.fail("material3d hook requires NXIF v3");
     }
     if version == NXIF_VERSION_V3 && hook_kind != ShaderHookKind::Material3d {
-        return Err(malformed("NXIF v3 is only valid for material3d hooks"));
+        return dec.fail("NXIF v3 is only valid for material3d hooks");
     }
-    let geometry = read_u8(bytes, &mut cursor)
-        .and_then(ShaderGeometryKind::from_wire)
-        .ok_or_else(|| malformed("invalid geometry kind"))?;
-    let reads = read_u8(bytes, &mut cursor)
-        .and_then(ShaderReadFlags::from_bits)
-        .ok_or_else(|| malformed("invalid read flags"))?;
-    let ubo_size = read_u32(bytes, &mut cursor).ok_or_else(|| malformed("truncated ubo size"))?;
+    let geometry_raw = dec.read_u8("invalid geometry kind")?;
+    let Some(geometry) = ShaderGeometryKind::from_wire(geometry_raw) else {
+        return dec.fail("invalid geometry kind");
+    };
+    let reads_raw = dec.read_u8("invalid read flags")?;
+    let Some(reads) = ShaderReadFlags::from_bits(reads_raw) else {
+        return dec.fail("invalid read flags");
+    };
+    let ubo_size = dec.read_u32("truncated ubo size")?;
     if ubo_size > MAX_INPUTS_UBO_BYTES || ubo_size % 16 != 0 {
-        return Err(malformed("invalid ubo size or alignment"));
+        return dec.fail("invalid ubo size or alignment");
     }
-    let field_count =
-        usize::from(read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated field count"))?);
-    let texture_count = usize::from(
-        read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated texture count"))?,
-    );
+    let field_count = usize::from(dec.read_u8("truncated field count")?);
+    let texture_count = usize::from(dec.read_u8("truncated texture count")?);
 
     let mut fields = Vec::with_capacity(field_count);
     for _ in 0..field_count {
-        let name =
-            read_string(bytes, &mut cursor).ok_or_else(|| malformed("truncated field name"))?;
+        let name = dec.read_string("truncated field name")?;
         if name.is_empty() {
-            return Err(malformed("empty field name"));
+            return dec.fail("empty field name");
         }
-        let kind = read_u8(bytes, &mut cursor)
-            .and_then(UniformFieldKind::from_wire)
-            .ok_or_else(|| malformed("invalid field kind"))?;
-        let meta_flags =
-            read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated field flags"))?;
+        let kind_raw = dec.read_u8("invalid field kind")?;
+        let Some(kind) = UniformFieldKind::from_wire(kind_raw) else {
+            return dec.fail("invalid field kind");
+        };
+        let meta_flags = dec.read_u8("truncated field flags")?;
         if meta_flags & !0x03 != 0 {
-            return Err(malformed("unknown field metadata bits"));
+            return dec.fail("unknown field metadata bits");
         }
-        let byte_offset =
-            read_u32(bytes, &mut cursor).ok_or_else(|| malformed("truncated byte offset"))?;
-        let byte_size =
-            read_u32(bytes, &mut cursor).ok_or_else(|| malformed("truncated byte size"))?;
+        let byte_offset = dec.read_u32("truncated byte offset")?;
+        let byte_size = dec.read_u32("truncated byte size")?;
         if byte_size < kind.expected_byte_size()
             || byte_offset
                 .checked_add(byte_size)
                 .is_none_or(|end| end > ubo_size)
         {
-            return Err(malformed("field offset/size exceeds ubo"));
+            return dec.fail("field offset/size exceeds ubo");
         }
         let default = if (meta_flags & 1) != 0 {
             Some([
-                read_f32(bytes, &mut cursor).ok_or_else(|| malformed("invalid default[0]"))?,
-                read_f32(bytes, &mut cursor).ok_or_else(|| malformed("invalid default[1]"))?,
-                read_f32(bytes, &mut cursor).ok_or_else(|| malformed("invalid default[2]"))?,
-                read_f32(bytes, &mut cursor).ok_or_else(|| malformed("invalid default[3]"))?,
+                dec.read_f32("invalid default[0]")?,
+                dec.read_f32("invalid default[1]")?,
+                dec.read_f32("invalid default[2]")?,
+                dec.read_f32("invalid default[3]")?,
             ])
         } else {
             None
         };
         let range = if (meta_flags & 2) != 0 {
-            let lo = read_f32(bytes, &mut cursor).ok_or_else(|| malformed("invalid range lo"))?;
-            let hi = read_f32(bytes, &mut cursor).ok_or_else(|| malformed("invalid range hi"))?;
+            let lo = dec.read_f32("invalid range lo")?;
+            let hi = dec.read_f32("invalid range hi")?;
             if lo > hi {
-                return Err(malformed("range lo > hi"));
+                return dec.fail("range lo > hi");
             }
             Some((lo, hi))
         } else {
@@ -1159,19 +1217,15 @@ pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAs
 
     let mut textures = Vec::with_capacity(texture_count);
     for _ in 0..texture_count {
-        let name =
-            read_string(bytes, &mut cursor).ok_or_else(|| malformed("truncated texture name"))?;
+        let name = dec.read_string("truncated texture name")?;
         if name.is_empty() {
-            return Err(malformed("empty texture name"));
+            return dec.fail("empty texture name");
         }
-        let group =
-            read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated texture group"))?;
-        let binding =
-            read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated texture binding"))?;
-        let sampled_byte =
-            read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated texture sampled"))?;
+        let group = dec.read_u8("truncated texture group")?;
+        let binding = dec.read_u8("truncated texture binding")?;
+        let sampled_byte = dec.read_u8("truncated texture sampled")?;
         if sampled_byte > 1 {
-            return Err(malformed("invalid texture sampled flag"));
+            return dec.fail("invalid texture sampled flag");
         }
         textures.push(TextureSlot {
             name,
@@ -1183,31 +1237,22 @@ pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAs
 
     let mut passes = Vec::new();
     if version >= NXIF_VERSION_V2 {
-        let pass_count = usize::from(
-            read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated pass count"))?,
-        );
+        let pass_count = usize::from(dec.read_u8("truncated pass count")?);
         if pass_count > MAX_NXIF_PASSES {
-            return Err(malformed("pass count exceeds limit"));
+            return dec.fail("pass count exceeds limit");
         }
         passes.reserve(pass_count);
         for _ in 0..pass_count {
-            let name =
-                read_string(bytes, &mut cursor).ok_or_else(|| malformed("truncated pass name"))?;
-            let entry_point = read_string(bytes, &mut cursor)
-                .ok_or_else(|| malformed("truncated pass entry point"))?;
-            let scale =
-                read_f32(bytes, &mut cursor).ok_or_else(|| malformed("invalid pass scale"))?;
-            let read_count = usize::from(
-                read_u8(bytes, &mut cursor)
-                    .ok_or_else(|| malformed("truncated pass read count"))?,
-            );
+            let name = dec.read_string("truncated pass name")?;
+            let entry_point = dec.read_string("truncated pass entry point")?;
+            let scale = dec.read_f32("invalid pass scale")?;
+            let read_count = usize::from(dec.read_u8("truncated pass read count")?);
             if read_count > MAX_NXIF_PASS_READS {
-                return Err(malformed("pass read count exceeds limit"));
+                return dec.fail("pass read count exceeds limit");
             }
             let mut pass_reads = Vec::with_capacity(read_count);
             for _ in 0..read_count {
-                let target = read_string(bytes, &mut cursor)
-                    .ok_or_else(|| malformed("truncated pass read target"))?;
+                let target = dec.read_string("truncated pass read target")?;
                 pass_reads.push(target);
             }
             passes.push(ShaderPassSpec {
@@ -1217,22 +1262,25 @@ pub fn decode_shader_interface(bytes: &[u8]) -> Result<ShaderInterface, ShaderAs
                 reads: pass_reads,
             });
         }
-        if !passes.is_empty() {
-            plan_multipass_dag(&passes).map_err(|why| malformed(&why))?;
+        if !passes.is_empty()
+            && let Err(why) = plan_multipass_dag(&passes)
+        {
+            return dec.fail(&why);
         }
     }
 
     let material_flags = if version == NXIF_VERSION_V3 {
-        let raw_flags =
-            read_u8(bytes, &mut cursor).ok_or_else(|| malformed("truncated material3d flags"))?;
-        Material3dFlags::from_bits(raw_flags)
-            .ok_or_else(|| malformed("invalid material3d flags"))?
+        let raw_flags = dec.read_u8("truncated material3d flags")?;
+        let Some(flags) = Material3dFlags::from_bits(raw_flags) else {
+            return dec.fail("invalid material3d flags");
+        };
+        flags
     } else {
         Material3dFlags::default()
     };
 
-    if cursor != bytes.len() {
-        return Err(malformed("trailing bytes"));
+    if dec.cursor != dec.bytes.len() {
+        return dec.fail("trailing bytes");
     }
 
     Ok(ShaderInterface {

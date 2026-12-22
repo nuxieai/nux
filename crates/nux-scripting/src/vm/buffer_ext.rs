@@ -1,10 +1,17 @@
 use crate::luau::vm::{self, HostCtx, HostError};
 #[cfg(test)]
-use crate::luau::Lua;
-use crate::luau::{Error, Result};
-use crate::vm::userdata_tags::{HostFn, get_arg, get_string_arg};
+use crate::luau::{Error, Lua, Result};
+use crate::vm::userdata_tags::{HostFn, get_arg, get_string_arg, runtime_host_err};
 
 const OUT_OF_BOUNDS: &str = "buffer access out of bounds";
+
+type BufResult<T> = std::result::Result<T, HostError>;
+
+#[cold]
+#[inline(never)]
+fn oob() -> HostError {
+    runtime_host_err(OUT_OF_BOUNDS)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BufferFormat {
@@ -20,7 +27,7 @@ enum BufferFormat {
 }
 
 impl BufferFormat {
-    fn parse(name: &str) -> Result<Self> {
+    fn parse(name: &str) -> BufResult<Self> {
         match name {
             "f16" => Ok(Self::F16),
             "f32" => Ok(Self::F32),
@@ -31,7 +38,7 @@ impl BufferFormat {
             "u16norm" => Ok(Self::U16Norm),
             "i16norm" => Ok(Self::I16Norm),
             "u32" => Ok(Self::U32),
-            _ => Err(Error::runtime(format!("unknown buffer format '{name}'"))),
+            _ => Err(runtime_host_err(&format!("unknown buffer format '{name}'"))),
         }
     }
 
@@ -76,7 +83,7 @@ fn buffer_readf16(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
     let buffer = get_arg::<vm::Buffer>(ctx, 1)?;
     let offset = get_arg::<i32>(ctx, 2)?;
     let len = buffer.len(ctx)?;
-    let offset = checked_range(offset, len, 2).map_err(Error::into_host)?;
+    let offset = checked_range(offset, len, 2)?;
     let mut raw = [0u8; 2];
     buffer.copy_range(ctx, offset, &mut raw)?;
     let bits = u16::from_ne_bytes(raw);
@@ -89,7 +96,7 @@ fn buffer_writef16(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostErro
     let offset = get_arg::<i32>(ctx, 2)?;
     let value = get_arg::<f64>(ctx, 3)?;
     let len = buffer.len(ctx)?;
-    let offset = checked_range(offset, len, 2).map_err(Error::into_host)?;
+    let offset = checked_range(offset, len, 2)?;
     buffer.write_bytes(ctx, offset, &float_to_half(value as f32).to_ne_bytes())?;
     Ok(0)
 }
@@ -117,8 +124,7 @@ fn buffer_stridedcopy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         },
         element_size,
         count,
-    )
-    .map_err(Error::into_host)?;
+    )?;
     Ok(0)
 }
 
@@ -135,7 +141,7 @@ fn buffer_convert(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
         destination_stride: get_arg::<Option<i32>>(ctx, 9)?,
         source_stride: get_arg::<Option<i32>>(ctx, 10)?,
     };
-    convert(ctx, arguments).map_err(Error::into_host)?;
+    convert(ctx, arguments)?;
     Ok(0)
 }
 
@@ -160,18 +166,18 @@ fn strided_copy(
     source: Strided<'_>,
     element_size: i32,
     count: i32,
-) -> Result<()> {
+) -> BufResult<()> {
     if element_size < 0 {
-        return Err(Error::runtime("elementSize must be non-negative"));
+        return Err(runtime_host_err("elementSize must be non-negative"));
     }
     if count < 0 {
-        return Err(Error::runtime("count must be non-negative"));
+        return Err(runtime_host_err("count must be non-negative"));
     }
     if count == 0 {
         return Ok(());
     }
     if source.stride < element_size || destination.stride < element_size {
-        return Err(Error::runtime("stride must be >= elementSize"));
+        return Err(runtime_host_err("stride must be >= elementSize"));
     }
     let source_len = source.buffer.len(vm).unwrap_or(0);
     let destination_len = destination.buffer.len(vm).unwrap_or(0);
@@ -183,13 +189,20 @@ fn strided_copy(
         return Ok(());
     }
     let element_size = to_index(element_size)?;
+    let src_stride = to_index(source.stride)?;
+    let dst_stride = to_index(destination.stride)?;
+    let count = to_index(count)?;
     let mut target = Target::new(vm, source.buffer, destination.buffer);
-    let positions = positions(source_span.start, source.stride)?
-        .zip(positions(destination_span.start, destination.stride)?)
-        .take(to_index(count)?);
-    for (from, to) in positions {
-        let element = bytes_at(target.readable(), from, element_size)?.to_vec();
-        target.write(vm, to, &element)?;
+    let mut from = Some(source_span.start);
+    let mut to = Some(destination_span.start);
+    for _ in 0..count {
+        let (Some(f), Some(t)) = (from, to) else {
+            break;
+        };
+        let element = bytes_at(target.readable(), f, element_size)?.to_vec();
+        target.write(vm, t, &element)?;
+        from = f.checked_add(src_stride);
+        to = t.checked_add(dst_stride);
     }
     target.finish(vm, destination_span)
 }
@@ -233,7 +246,7 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn write(&mut self, vm: &mut vm::Vm, at: usize, written: &[u8]) -> Result<()> {
+    fn write(&mut self, vm: &mut vm::Vm, at: usize, written: &[u8]) -> BufResult<()> {
         match self {
             Self::Shared { bytes, .. } => {
                 bytes_at_mut(bytes, at, written.len())?.copy_from_slice(written);
@@ -248,14 +261,12 @@ impl<'a> Target<'a> {
 
     /// Writes a shared buffer's local copy back over `range`, the bytes the
     /// operation may have changed.
-    fn finish(self, vm: &mut vm::Vm, range: std::ops::Range<usize>) -> Result<()> {
+    fn finish(self, vm: &mut vm::Vm, range: std::ops::Range<usize>) -> BufResult<()> {
         let Self::Shared { bytes, buffer } = self else {
             return Ok(());
         };
         let start = range.start;
-        let changed = bytes
-            .get(range)
-            .ok_or_else(|| Error::runtime(OUT_OF_BOUNDS))?;
+        let changed = bytes.get(range).ok_or_else(oob)?;
         let _ = buffer.write_bytes(vm, start, changed);
         Ok(())
     }
@@ -278,22 +289,6 @@ struct ConvertArguments {
 /// while looking for the destination bytes to repeat (see [`convert`]).
 const MAX_REPEATED_CONVERSIONS: usize = 1 << 22;
 
-/// `buffer.convert`, as the pinned C++ extension: the same argument checks
-/// and errors, then `count` elements of `components` scalars, each read and
-/// written in order (reading what earlier ones wrote when source and
-/// destination are one buffer). The C++ SIMD fast paths for packed f32/f16
-/// are not reproduced; this follows the scalar path, as before.
-///
-/// The work is bounded by the buffers: a nonzero stride on either side
-/// limits `count` to that buffer's length. With both strides zero, every
-/// element converts the same scalars: apart, a repeat changes nothing; in
-/// one buffer, a repeat can feed the next. Repeats stop when the destination
-/// bytes return to a checkpoint (Brent's power-of-two checkpoints: a fixed
-/// point or a cycle), and the rest of `count` is taken modulo the cycle, so
-/// the result is the one `count` repeats give. A repeat that has not come
-/// back within [`MAX_REPEATED_CONVERSIONS`] scalars is an error instead of a
-/// hang (in one buffer only: between two, one conversion is the result).
-/// See [`Target`] for where reads and writes go.
 fn convert(
     vm: &mut vm::Vm,
     ConvertArguments {
@@ -308,16 +303,16 @@ fn convert(
         destination_stride,
         source_stride,
     }: ConvertArguments,
-) -> Result<()> {
+) -> BufResult<()> {
     let destination_format = BufferFormat::parse(&destination_format)?;
     let source_format = BufferFormat::parse(&source_format)?;
     let components = components.unwrap_or(1);
 
     if count < 0 {
-        return Err(Error::runtime("count must be non-negative"));
+        return Err(runtime_host_err("count must be non-negative"));
     }
     if components < 1 {
-        return Err(Error::runtime("components must be at least 1"));
+        return Err(runtime_host_err("components must be at least 1"));
     }
     if count == 0 {
         return Ok(());
@@ -331,15 +326,15 @@ fn convert(
     let destination_stride = destination_stride.map_or(destination_span, i64::from);
     let source_stride = source_stride.map_or(source_span, i64::from);
     if source_stride < 0 || destination_stride < 0 {
-        return Err(Error::runtime("stride must be non-negative"));
+        return Err(runtime_host_err("stride must be non-negative"));
     }
     if source_stride > 0 && source_stride < source_span {
-        return Err(Error::runtime(
+        return Err(runtime_host_err(
             "srcStride must be >= components * element size",
         ));
     }
     if destination_stride > 0 && destination_stride < destination_span {
-        return Err(Error::runtime(
+        return Err(runtime_host_err(
             "dstStride must be >= components * element size",
         ));
     }
@@ -362,9 +357,7 @@ fn convert(
     if source_format == destination_format && packed {
         // One copy of the whole run (both ranges are `count * span` long).
         let bytes = source.to_vec(vm).unwrap_or_default();
-        let run = bytes
-            .get(source_range)
-            .ok_or_else(|| Error::runtime(OUT_OF_BOUNDS))?;
+        let run = bytes.get(source_range).ok_or_else(oob)?;
         let _ = destination.write_bytes(vm, destination_range.start, run);
         return Ok(());
     }
@@ -373,9 +366,8 @@ fn convert(
         source_format,
         destination_format,
         components: to_index(components)?,
-        source_stride: usize::try_from(source_stride).map_err(|_| Error::runtime(OUT_OF_BOUNDS))?,
-        destination_stride: usize::try_from(destination_stride)
-            .map_err(|_| Error::runtime(OUT_OF_BOUNDS))?,
+        source_stride: usize::try_from(source_stride).map_err(|_| oob())?,
+        destination_stride: usize::try_from(destination_stride).map_err(|_| oob())?,
     };
     let count = to_index(count)?;
     let mut target = Target::new(vm, &source, &destination);
@@ -392,18 +384,22 @@ fn convert(
             }
         }
     } else {
-        let starts = positions(source_range.start, elements.source_stride)?
-            .zip(positions(
-                destination_range.start,
-                elements.destination_stride,
-            )?)
-            .take(count);
-        for (from, to) in starts {
-            let element = Element {
-                source: from,
-                destination: to,
+        let mut from = Some(source_range.start);
+        let mut to = Some(destination_range.start);
+        for _ in 0..count {
+            let (Some(f), Some(t)) = (from, to) else {
+                break;
             };
-            elements.convert(vm, element, &mut target)?;
+            elements.convert(
+                vm,
+                Element {
+                    source: f,
+                    destination: t,
+                },
+                &mut target,
+            )?;
+            from = f.checked_add(elements.source_stride);
+            to = t.checked_add(elements.destination_stride);
         }
     }
     target.finish(vm, destination_range)
@@ -427,50 +423,61 @@ struct Element {
 
 impl Elements {
     /// Converts one element's scalars in order.
-    fn convert(&self, vm: &mut vm::Vm, element: Element, target: &mut Target<'_>) -> Result<()> {
-        for (from, to) in self.scalars(element)? {
-            let value = read_element(target.readable(), from, self.source_format)?;
-            encode(self.destination_format, value, |bytes| {
-                target.write(vm, to, bytes)
-            })?;
+    fn convert(&self, vm: &mut vm::Vm, element: Element, target: &mut Target<'_>) -> BufResult<()> {
+        let sw = self.source_format.width();
+        let dw = self.destination_format.width();
+        let mut from = Some(element.source);
+        let mut to = Some(element.destination);
+        for _ in 0..self.components {
+            let (Some(f), Some(t)) = (from, to) else {
+                break;
+            };
+            let value = read_element(target.readable(), f, self.source_format)?;
+            let (buf, len) = encode_scalar(self.destination_format, value);
+            let encoded = buf.get(..len).ok_or_else(oob)?;
+            target.write(vm, t, encoded)?;
+            from = f.checked_add(sw);
+            to = t.checked_add(dw);
         }
         Ok(())
     }
 
     /// [`Self::convert`] within one buffer's local copy.
-    fn convert_in_place(&self, element: Element, bytes: &mut [u8]) -> Result<()> {
-        for (from, to) in self.scalars(element)? {
-            let value = read_element(bytes, from, self.source_format)?;
-            write_element(bytes, to, self.destination_format, value)?;
+    fn convert_in_place(&self, element: Element, bytes: &mut [u8]) -> BufResult<()> {
+        let sw = self.source_format.width();
+        let dw = self.destination_format.width();
+        let mut from = Some(element.source);
+        let mut to = Some(element.destination);
+        for _ in 0..self.components {
+            let (Some(f), Some(t)) = (from, to) else {
+                break;
+            };
+            let value = read_element(bytes, f, self.source_format)?;
+            let (buf, len) = encode_scalar(self.destination_format, value);
+            let encoded = buf.get(..len).ok_or_else(oob)?;
+            bytes_at_mut(bytes, t, len)?.copy_from_slice(encoded);
+            from = f.checked_add(sw);
+            to = t.checked_add(dw);
         }
         Ok(())
-    }
-
-    /// Where each scalar of `element` is read and written.
-    fn scalars(&self, element: Element) -> Result<impl Iterator<Item = (usize, usize)>> {
-        Ok(positions(element.source, self.source_format.width())?
-            .zip(positions(
-                element.destination,
-                self.destination_format.width(),
-            )?)
-            .take(self.components))
     }
 }
 
 /// `count` conversions of the same element (both strides zero) within one
 /// buffer's local copy; see [`convert`].
+#[inline(never)]
 fn repeat_until_settled(
     elements: &Elements,
     element: Element,
     count: usize,
     target: &mut [u8],
     destination: &std::ops::Range<usize>,
-) -> Result<()> {
-    let region = |target: &[u8]| -> Result<Vec<u8>> {
+) -> BufResult<()> {
+    let region = |target: &[u8]| -> BufResult<Vec<u8>> {
         target
             .get(destination.clone())
             .map(<[u8]>::to_vec)
-            .ok_or_else(|| Error::runtime(OUT_OF_BOUNDS))
+            .ok_or_else(oob)
     };
     // At least two repeats, whatever the element's size: the first is the
     // conversion itself and the second shows a fixed point.
@@ -506,19 +513,9 @@ fn repeat_until_settled(
     if remaining == 0 {
         return Ok(());
     }
-    Err(Error::runtime(format!(
+    Err(runtime_host_err(&format!(
         "buffer.convert with zero strides did not settle within {MAX_REPEATED_CONVERSIONS} conversions"
     )))
-}
-
-/// `offset`, `offset + stride`, ...: the element starts of one side.
-fn positions(offset: usize, stride: impl TryInto<usize>) -> Result<impl Iterator<Item = usize>> {
-    let stride = stride
-        .try_into()
-        .map_err(|_| Error::runtime(OUT_OF_BOUNDS))?;
-    Ok(std::iter::successors(Some(offset), move |at: &usize| {
-        at.checked_add(stride)
-    }))
 }
 
 /// The byte range one side of a strided copy covers, after the bounds check.
@@ -527,7 +524,7 @@ fn strided_span(
     buffer_len: usize,
     element_size: i64,
     count: i32,
-) -> Result<std::ops::Range<usize>> {
+) -> BufResult<std::ops::Range<usize>> {
     checked_strided_range(
         i64::from(side.offset),
         i64::from(side.stride),
@@ -537,83 +534,78 @@ fn strided_span(
     )
 }
 
-fn to_index(value: i32) -> Result<usize> {
-    usize::try_from(value).map_err(|_| Error::runtime(OUT_OF_BOUNDS))
+fn to_index(value: i32) -> BufResult<usize> {
+    usize::try_from(value).map_err(|_| oob())
 }
 
-fn bytes_at(bytes: &[u8], at: usize, len: usize) -> Result<&[u8]> {
+fn bytes_at(bytes: &[u8], at: usize, len: usize) -> BufResult<&[u8]> {
     bytes
         .get(at..)
         .and_then(|rest| rest.get(..len))
-        .ok_or_else(|| Error::runtime(OUT_OF_BOUNDS))
+        .ok_or_else(oob)
 }
 
-fn bytes_at_mut(bytes: &mut [u8], at: usize, len: usize) -> Result<&mut [u8]> {
+fn bytes_at_mut(bytes: &mut [u8], at: usize, len: usize) -> BufResult<&mut [u8]> {
     bytes
         .get_mut(at..)
         .and_then(|rest| rest.get_mut(..len))
-        .ok_or_else(|| Error::runtime(OUT_OF_BOUNDS))
+        .ok_or_else(oob)
 }
 
-fn array_at<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {
-    bytes
-        .get(at..)
-        .and_then(<[u8]>::first_chunk::<N>)
-        .copied()
-        .ok_or_else(|| Error::runtime(OUT_OF_BOUNDS))
-}
-
-fn read_element(bytes: &[u8], at: usize, format: BufferFormat) -> Result<f64> {
+#[inline(never)]
+fn read_element(bytes: &[u8], at: usize, format: BufferFormat) -> BufResult<f64> {
+    let raw = bytes_at(bytes, at, format.width())?;
+    let (b0, b1, b2, b3) = match raw {
+        &[a] => (a, 0, 0, 0),
+        &[a, b] => (a, b, 0, 0),
+        &[a, b, c, d] => (a, b, c, d),
+        _ => return Err(oob()),
+    };
+    let u16v = u16::from_ne_bytes([b0, b1]);
+    let u32v = u32::from_ne_bytes([b0, b1, b2, b3]);
     Ok(match format {
-        BufferFormat::F16 => f64::from(half_to_float(u16::from_ne_bytes(array_at(bytes, at)?))),
-        BufferFormat::F32 => f64::from(f32::from_ne_bytes(array_at(bytes, at)?)),
-        BufferFormat::U8 => f64::from(u8::from_ne_bytes(array_at(bytes, at)?)),
-        BufferFormat::U8Norm => f64::from(u8::from_ne_bytes(array_at(bytes, at)?)) / 255.0,
-        BufferFormat::I8Norm => {
-            (f64::from(i8::from_ne_bytes(array_at(bytes, at)?)) / 127.0).max(-1.0)
-        }
-        BufferFormat::U16 => f64::from(u16::from_ne_bytes(array_at(bytes, at)?)),
-        BufferFormat::U16Norm => f64::from(u16::from_ne_bytes(array_at(bytes, at)?)) / 65_535.0,
-        BufferFormat::I16Norm => {
-            (f64::from(i16::from_ne_bytes(array_at(bytes, at)?)) / 32_767.0).max(-1.0)
-        }
-        BufferFormat::U32 => f64::from(u32::from_ne_bytes(array_at(bytes, at)?)),
+        BufferFormat::F16 => f64::from(half_to_float(u16v)),
+        BufferFormat::F32 => f64::from(f32::from_bits(u32v)),
+        BufferFormat::U8 => f64::from(b0),
+        BufferFormat::U8Norm => f64::from(b0) / 255.0,
+        BufferFormat::I8Norm => (f64::from(b0 as i8) / 127.0).max(-1.0),
+        BufferFormat::U16 => f64::from(u16v),
+        BufferFormat::U16Norm => f64::from(u16v) / 65_535.0,
+        BufferFormat::I16Norm => (f64::from(u16v as i16) / 32_767.0).max(-1.0),
+        BufferFormat::U32 => f64::from(u32v),
     })
 }
 
-fn write_element(target: &mut [u8], at: usize, format: BufferFormat, value: f64) -> Result<()> {
-    encode(format, value, |bytes| {
-        bytes_at_mut(target, at, bytes.len())?.copy_from_slice(bytes);
-        Ok(())
-    })
-}
-
-/// `value` in `format`'s bytes, handed to `put`.
-fn encode(format: BufferFormat, value: f64, put: impl FnOnce(&[u8]) -> Result<()>) -> Result<()> {
+/// Encodes `value` in `format`'s bytes into a 4-byte stack buffer plus its byte length.
+#[inline(never)]
+fn encode_scalar(format: BufferFormat, value: f64) -> ([u8; 4], usize) {
     // Pinned C++ float-to-integer casts are undefined for NaN and values outside
     // the destination range. Follow the workspace policy in docs/PORTING.md
     // section 3.3: Rust casts deliberately saturate (and map NaN to zero).
+    let mut out = [0u8; 4];
+    let len = format.width();
     match format {
-        BufferFormat::F16 => put(&float_to_half(value as f32).to_ne_bytes()),
-        BufferFormat::F32 => put(&(value as f32).to_ne_bytes()),
-        BufferFormat::U8 => put(&[(value as u32) as u8]),
-        BufferFormat::U8Norm => put(&[(value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8]),
+        BufferFormat::F16 => out[..2].copy_from_slice(&float_to_half(value as f32).to_ne_bytes()),
+        BufferFormat::F32 => out.copy_from_slice(&(value as f32).to_ne_bytes()),
+        BufferFormat::U8 => out[0] = (value as u32) as u8,
+        BufferFormat::U8Norm => out[0] = (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
         BufferFormat::I8Norm => {
             let value = value.clamp(-1.0, 1.0);
             let rounded = value * 127.0 + if value >= 0.0 { 0.5 } else { -0.5 };
-            put(&(rounded as i8).to_ne_bytes())
+            out[0] = (rounded as i8) as u8;
         }
-        BufferFormat::U16 => put(&((value as u32) as u16).to_ne_bytes()),
-        BufferFormat::U16Norm => {
-            put(&((value.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16).to_ne_bytes())
-        }
+        BufferFormat::U16 => out[..2].copy_from_slice(&((value as u32) as u16).to_ne_bytes()),
+        BufferFormat::U16Norm => out[..2].copy_from_slice(
+            &((value.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16).to_ne_bytes(),
+        ),
         BufferFormat::I16Norm => {
             let value = value.clamp(-1.0, 1.0);
             let rounded = value * 32_767.0 + if value >= 0.0 { 0.5 } else { -0.5 };
-            put(&(rounded as i16).to_ne_bytes())
+            out[..2].copy_from_slice(&(rounded as i16).to_ne_bytes());
         }
-        BufferFormat::U32 => put(&(value as u32).to_ne_bytes()),
+        BufferFormat::U32 => out.copy_from_slice(&(value as u32).to_ne_bytes()),
     }
+    (out, len)
 }
 
 /// The byte range `offset .. offset + (count - 1) * stride + element_size`,
@@ -624,28 +616,28 @@ fn checked_strided_range(
     element_size: i64,
     count: i64,
     buffer_len: usize,
-) -> Result<std::ops::Range<usize>> {
+) -> BufResult<std::ops::Range<usize>> {
     let end = count
         .checked_sub(1)
         .and_then(|tail| tail.checked_mul(stride))
         .and_then(|tail| offset.checked_add(tail))
         .and_then(|last| last.checked_add(element_size))
-        .ok_or_else(|| Error::runtime(OUT_OF_BOUNDS))?;
+        .ok_or_else(oob)?;
     if offset < 0 || end > i64::try_from(buffer_len).unwrap_or(i64::MAX) {
-        return Err(Error::runtime(OUT_OF_BOUNDS));
+        return Err(oob());
     }
-    let start = usize::try_from(offset).map_err(|_| Error::runtime(OUT_OF_BOUNDS))?;
-    let end = usize::try_from(end).map_err(|_| Error::runtime(OUT_OF_BOUNDS))?;
+    let start = usize::try_from(offset).map_err(|_| oob())?;
+    let end = usize::try_from(end).map_err(|_| oob())?;
     Ok(start..end)
 }
 
-fn checked_range(offset: i32, buffer_len: usize, access_size: usize) -> Result<usize> {
-    let offset = usize::try_from(offset).map_err(|_| Error::runtime(OUT_OF_BOUNDS))?;
+fn checked_range(offset: i32, buffer_len: usize, access_size: usize) -> BufResult<usize> {
+    let offset = usize::try_from(offset).map_err(|_| oob())?;
     if !matches!(
         offset.checked_add(access_size),
         Some(end) if end <= buffer_len
     ) {
-        return Err(Error::runtime(OUT_OF_BOUNDS));
+        return Err(oob());
     }
     Ok(offset)
 }
@@ -838,7 +830,10 @@ mod tests {
                 let from = src_offset + index * src_stride + component * src_format.width();
                 let to = dst_offset + index * dst_stride + component * dst_format.width();
                 let value = read_element(source.unwrap_or(destination), from, src_format).unwrap();
-                write_element(destination, to, dst_format, value).unwrap();
+                let (buf, len) = encode_scalar(dst_format, value);
+                bytes_at_mut(destination, to, len)
+                    .unwrap()
+                    .copy_from_slice(&buf[..len]);
             }
         }
     }
@@ -934,6 +929,7 @@ mod tests {
                         source_stride: Some(src_stride as i32),
                     },
                 )
+                .map_err(|e| Error::runtime(format!("{e:?}")))
             })
             .unwrap();
             assert_eq!(
@@ -1003,6 +999,7 @@ mod tests {
                     element as i32,
                     count as i32,
                 )
+                .map_err(|e| Error::runtime(format!("{e:?}")))
             })
             .unwrap();
             assert_eq!(destination.to_vec(), expected);
@@ -1033,6 +1030,7 @@ mod tests {
                         source_stride: Some(0),
                     },
                 )
+                .map_err(|e| Error::runtime(format!("{e:?}")))
             })
             .unwrap();
         }
@@ -1095,6 +1093,7 @@ mod tests {
                         source_stride: Some(0),
                     },
                 )
+                .map_err(|e| Error::runtime(format!("{e:?}")))
             })
             .unwrap();
             assert_eq!(buffer.to_vec(), expected, "period {period}");

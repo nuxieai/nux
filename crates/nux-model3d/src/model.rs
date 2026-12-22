@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::accessor::Accessors;
 use super::budget::Budget;
 use super::container;
-use super::error::ReadError;
+use super::error::{ReadError, ReadResult};
 use super::math::{self, Matrix};
 use super::schema::{self, Document};
 
@@ -594,10 +594,10 @@ impl Model {
     }
 }
 
-pub(super) fn check_asset(asset: Option<&schema::Asset>) -> Result<(), ReadError> {
+pub(super) fn check_asset(asset: Option<&schema::Asset>) -> ReadResult<()> {
     // Every glTF file says which version it is; JSON that does not is some
     // other file.
-    let asset = asset.ok_or(ReadError::NotGltf)?;
+    let asset = asset.ok_or_else(ReadError::not_gltf)?;
     let major = |version: &str| {
         version
             .split('.')
@@ -617,23 +617,25 @@ pub(super) fn check_asset(asset: Option<&schema::Asset>) -> Result<(), ReadError
             .min_version
             .clone()
             .unwrap_or_else(|| asset.version.clone()),
-    })
+    }
+    .boxed())
 }
 
 /// Refuses a file that needs an extension the reader does not read. The
 /// compressions the converter decodes get their own reasons.
-pub(super) fn check_required_extensions(document: &Document) -> Result<(), ReadError> {
+pub(super) fn check_required_extensions(document: &Document) -> ReadResult<()> {
     for name in &document.extensions_required {
         match name.as_str() {
-            DRACO => return Err(ReadError::Draco),
-            name if MESHOPT.contains(&name) => return Err(ReadError::Meshopt),
-            BASISU => return Err(ReadError::Basis),
-            WEBP => return Err(ReadError::WebP),
+            DRACO => return Err(ReadError::Draco.boxed()),
+            name if MESHOPT.contains(&name) => return Err(ReadError::Meshopt.boxed()),
+            BASISU => return Err(ReadError::Basis.boxed()),
+            WEBP => return Err(ReadError::WebP.boxed()),
             name if READ_EXTENSIONS.contains(&name) => {}
             name => {
                 return Err(ReadError::UnsupportedExtension {
                     name: name.to_owned(),
-                });
+                }
+                .boxed());
             }
         }
     }
@@ -653,10 +655,7 @@ pub(super) struct Built {
     pub scene: Vec<usize>,
 }
 
-pub(super) fn build(
-    document: &Document,
-    accessors: &Accessors<'_, '_>,
-) -> Result<Built, ReadError> {
+pub(super) fn build(document: &Document, accessors: &Accessors<'_, '_>) -> ReadResult<Built> {
     let budget = accessors.budget();
     let (textures, images) = textures(document, accessors)?;
     let mut materials = budget.vec(document.materials.len())?;
@@ -670,7 +669,9 @@ pub(super) fn build(
         .iter()
         .any(|node| node.skin.is_some_and(|skin| skin >= skins.len()))
     {
-        return Err(ReadError::damaged("a node uses a skin that does not exist"));
+        return Err(ReadError::damaged_box(
+            "a node uses a skin that does not exist",
+        ));
     }
     let animations = animations(document, accessors, &nodes)?;
     let scene = scene(document, &nodes, budget)?;
@@ -693,7 +694,7 @@ pub(super) fn build(
 pub(super) fn textures(
     document: &Document,
     accessors: &Accessors<'_, '_>,
-) -> Result<(Vec<Texture>, Vec<Image>), ReadError> {
+) -> ReadResult<(Vec<Texture>, Vec<Image>)> {
     let budget = accessors.budget();
     let mut used = budget.vec(document.textures.len())?;
     let mut textures = budget.vec(document.textures.len())?;
@@ -705,14 +706,18 @@ pub(super) fn textures(
         // fallback, if any, in `source`.
         let source = match texture.source {
             Some(source) => source,
-            None if texture.extensions.contains_key(BASISU) => return Err(ReadError::Basis),
-            None if texture.extensions.contains_key(WEBP) => return Err(ReadError::WebP),
+            None if texture.extensions.contains_key(BASISU) => {
+                return Err(ReadError::Basis.boxed());
+            }
+            None if texture.extensions.contains_key(WEBP) => return Err(ReadError::WebP.boxed()),
             None => {
-                return Err(ReadError::damaged(format!("texture {index} has no image")));
+                return Err(ReadError::damaged_fmt(format_args!(
+                    "texture {index} has no image"
+                )));
             }
         };
         if source >= document.images.len() {
-            return Err(ReadError::damaged(format!(
+            return Err(ReadError::damaged_fmt(format_args!(
                 "texture {index} uses an image that does not exist"
             )));
         }
@@ -722,7 +727,7 @@ pub(super) fn textures(
                 .get(sampler)
                 .map(self::sampler)
                 .ok_or_else(|| {
-                    ReadError::damaged(format!(
+                    ReadError::damaged_fmt(format_args!(
                         "texture {index} uses a sampler that does not exist"
                     ))
                 })?,
@@ -738,7 +743,7 @@ pub(super) fn textures(
     let images = used
         .into_iter()
         .map(|source| image(document, accessors, source))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<ReadResult<Vec<_>>>()?;
     Ok((textures, images))
 }
 
@@ -746,7 +751,7 @@ fn image(
     document: &Document,
     accessors: &Accessors<'_, '_>,
     index: usize,
-) -> Result<Image, ReadError> {
+) -> ReadResult<Image> {
     let image = &document.images[index];
     let bytes = match (&image.uri, image.buffer_view) {
         (_, Some(view)) => {
@@ -756,10 +761,12 @@ fn image(
         }
         (Some(uri), None) => match container::decode_data_uri(uri, accessors.budget())? {
             Some(bytes) => bytes,
-            None => return Err(ReadError::OutsideFile { uri: uri.clone() }),
+            None => return Err(ReadError::OutsideFile { uri: uri.clone() }.boxed()),
         },
         (None, None) => {
-            return Err(ReadError::damaged(format!("image {index} has no data")));
+            return Err(ReadError::damaged_fmt(format_args!(
+                "image {index} has no data"
+            )));
         }
     };
     // The bytes decide, not the declared type: a mislabelled PNG still reads.
@@ -768,11 +775,11 @@ fn image(
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         ImageFormat::Jpeg
     } else if bytes.starts_with(b"\xABKTX 20\xBB\r\n\x1A\n") {
-        return Err(ReadError::Basis);
+        return Err(ReadError::Basis.boxed());
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Err(ReadError::WebP);
+        return Err(ReadError::WebP.boxed());
     } else {
-        return Err(ReadError::UnsupportedImage);
+        return Err(ReadError::UnsupportedImage.boxed());
     };
     Ok(Image {
         name: image.name.clone(),
@@ -808,10 +815,10 @@ fn sampler(sampler: &schema::Sampler) -> Sampler {
     }
 }
 
-fn material(material: &schema::Material, textures: usize) -> Result<Material, ReadError> {
+fn material(material: &schema::Material, textures: usize) -> ReadResult<Material> {
     let reference = |index: usize, tex_coord: u32, extensions: &schema::Extensions| {
         if index >= textures {
-            return Err(ReadError::damaged(format!(
+            return Err(ReadError::damaged_fmt(format_args!(
                 "a material uses texture {index}, which does not exist"
             )));
         }
@@ -902,7 +909,7 @@ fn meshes(
     document: &Document,
     accessors: &Accessors<'_, '_>,
     materials: usize,
-) -> Result<(Vec<Mesh>, Vec<SkippedPrimitive>), ReadError> {
+) -> ReadResult<(Vec<Mesh>, Vec<SkippedPrimitive>)> {
     let budget = accessors.budget();
     let mut shared = Shared::new(document.accessors.len(), budget)?;
     let mut skipped = Vec::new();
@@ -930,7 +937,7 @@ fn meshes(
                 .material
                 .is_some_and(|material| material >= materials)
             {
-                return Err(ReadError::damaged(format!(
+                return Err(ReadError::damaged_fmt(format_args!(
                     "mesh {mesh_index} uses a material that does not exist"
                 )));
             }
@@ -942,10 +949,10 @@ fn meshes(
             )?);
         }
         if mesh.weights.len() > MAX_MORPH_TARGETS_PER_PRIMITIVE {
-            return Err(ReadError::TooLarge);
+            return Err(ReadError::too_large());
         }
         if mesh.weights.iter().any(|w| !w.is_finite()) {
-            return Err(ReadError::damaged(format!(
+            return Err(ReadError::damaged_fmt(format_args!(
                 "mesh {mesh_index} has a morph weight that is not a number"
             )));
         }
@@ -981,7 +988,7 @@ fn parse_bounded_morph_target_names(
     raw_json: &str,
     cap: usize,
     budget: &Budget,
-) -> Result<Vec<String>, ReadError> {
+) -> ReadResult<Vec<String>> {
     use super::json::{JsonError, JsonReader};
 
     if cap == 0 {
@@ -1014,7 +1021,7 @@ fn parse_bounded_morph_target_names(
     });
     match parsed {
         Ok(()) => Ok(result.unwrap_or_default()),
-        Err(JsonError::TooLarge) => Err(ReadError::TooLarge),
+        Err(JsonError::TooLarge) => Err(ReadError::too_large()),
         Err(_) => Ok(Vec::new()),
     }
 }
@@ -1035,7 +1042,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(accessors: usize, budget: &Budget) -> Result<Self, ReadError> {
+    fn new(accessors: usize, budget: &Budget) -> ReadResult<Self> {
         budget.charge(accessors.checked_mul(
             size_of::<Option<Bounds>>() + size_of::<Option<Option<u32>>>() + 2 * size_of::<bool>(),
         ))?;
@@ -1053,7 +1060,7 @@ fn primitive(
     index_in_file: usize,
     accessors: &Accessors<'_, '_>,
     shared: &mut Shared,
-) -> Result<Primitive, ReadError> {
+) -> ReadResult<Primitive> {
     // A Draco primitive may keep uncompressed accessors as a fallback; when
     // it does not, its accessors have no data and would read as zeros.
     if primitive.extensions.contains_key(DRACO) {
@@ -1063,25 +1070,25 @@ fn primitive(
             .chain(primitive.indices.iter())
         {
             if !accessors.has_data(*accessor)? {
-                return Err(ReadError::Draco);
+                return Err(ReadError::Draco.boxed());
             }
         }
     }
     let position_accessor = *primitive
         .attributes
         .get("POSITION")
-        .ok_or_else(|| ReadError::damaged("a primitive has no positions"))?;
+        .ok_or_else(|| ReadError::damaged_box("a primitive has no positions"))?;
     let vertex_count = accessors.count(position_accessor)?;
     // The accessor named `name`, if the primitive has it, checked to hold
     // one of `components` per vertex.
-    let attribute = |name: &str, components: &[usize]| -> Result<Option<usize>, ReadError> {
+    let attribute = |name: &str, components: &[usize]| -> ReadResult<Option<usize>> {
         let Some(&accessor) = primitive.attributes.get(name) else {
             return Ok(None);
         };
         if !components.contains(&accessors.components(accessor)?)
             || accessors.count(accessor)? != vertex_count
         {
-            return Err(ReadError::damaged(format!(
+            return Err(ReadError::damaged_fmt(format_args!(
                 "its {name} does not match its positions"
             )));
         }
@@ -1096,7 +1103,7 @@ fn primitive(
             let mut bounds = Bounds::EMPTY;
             for position in positions.iter() {
                 if position.iter().any(|value| !value.is_finite()) {
-                    return Err(ReadError::damaged("a vertex position is not a number"));
+                    return Err(ReadError::damaged_box("a vertex position is not a number"));
                 }
                 bounds.include(*position);
             }
@@ -1130,13 +1137,13 @@ fn primitive(
     let tex_coords = (0..tex_coord_sets)
         .map(|set| {
             let accessor = attribute(&format!("TEXCOORD_{set}"), &[2])?
-                .ok_or_else(|| ReadError::damaged("its texture coordinate sets skip a number"))?;
+                .ok_or_else(|| ReadError::damaged_box("its texture coordinate sets skip a number"))?;
             accessors.vectors::<2>(accessor)
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<ReadResult<Vec<_>>>()?;
     let influence_sets = sets("JOINTS_");
     if sets("WEIGHTS_") != influence_sets {
-        return Err(ReadError::damaged(
+        return Err(ReadError::damaged_box(
             "its joint and weight sets do not come in pairs",
         ));
     }
@@ -1149,13 +1156,13 @@ fn primitive(
                 attribute(&format!("JOINTS_{set}"), &[4])?,
                 attribute(&format!("WEIGHTS_{set}"), &[4])?,
             ) else {
-                return Err(ReadError::damaged("its joint sets skip a number"));
+                return Err(ReadError::damaged_box("its joint sets skip a number"));
             };
             let weights_accessor = weights;
             let weights = accessors.vectors::<4>(weights_accessor)?;
             if !shared.finite_weights[weights_accessor] {
                 if weights.iter().flatten().any(|weight| !weight.is_finite()) {
-                    return Err(ReadError::damaged("a vertex weight is not a number"));
+                    return Err(ReadError::damaged_box("a vertex weight is not a number"));
                 }
                 shared.finite_weights[weights_accessor] = true;
             }
@@ -1164,7 +1171,7 @@ fn primitive(
                 weights,
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<ReadResult<Vec<_>>>()?;
 
     let indices = match primitive.indices {
         Some(accessor) => {
@@ -1172,7 +1179,7 @@ fn primitive(
             let largest = *shared.largest_index[accessor]
                 .get_or_insert_with(|| indices.iter().copied().max());
             if largest.is_some_and(|largest| largest as usize >= vertex_count) {
-                return Err(ReadError::damaged("an index points past its vertices"));
+                return Err(ReadError::damaged_box("an index points past its vertices"));
             }
             indices
         }
@@ -1185,29 +1192,29 @@ fn primitive(
         // A fan's triangle i is v(i + 1), v(i + 2), v(0).
         TRIANGLE_FAN => unroll(accessors, &indices, |i| [i + 1, i + 2, 0])?,
         _ if indices.len() % 3 != 0 => {
-            return Err(ReadError::damaged("its triangles do not come in threes"));
+            return Err(ReadError::damaged_box("its triangles do not come in threes"));
         }
         _ => indices,
     };
 
     if primitive.targets.len() > MAX_MORPH_TARGETS_PER_PRIMITIVE {
-        return Err(ReadError::TooLarge);
+        return Err(ReadError::too_large());
     }
     let mut morph_targets = accessors.budget().vec(primitive.targets.len())?;
     for target in &primitive.targets {
-        let mut read_target_vec3 = |name: &str| -> Result<Option<Arc<[[f32; 3]]>>, ReadError> {
+        let mut read_target_vec3 = |name: &str| -> ReadResult<Option<Arc<[[f32; 3]]>>> {
             let Some(&accessor) = target.get(name) else {
                 return Ok(None);
             };
             if accessors.components(accessor)? != 3 || accessors.count(accessor)? != vertex_count {
-                return Err(ReadError::damaged(format!(
+                return Err(ReadError::damaged_fmt(format_args!(
                     "morph target {name} does not match its positions"
                 )));
             }
             let deltas = accessors.vectors::<3>(accessor)?;
             if !shared.finite_vec3[accessor] {
                 if deltas.iter().flatten().any(|v| !v.is_finite()) {
-                    return Err(ReadError::damaged(format!(
+                    return Err(ReadError::damaged_fmt(format_args!(
                         "a morph target {name} delta is not a number"
                     )));
                 }
@@ -1242,13 +1249,14 @@ fn primitive(
 
 /// A strip's or fan's triangles as a list: triangle `i` takes the vertices
 /// `corners(i)` names, by their position in `indices`.
+#[inline(never)]
 fn unroll(
     accessors: &Accessors<'_, '_>,
     indices: &[u32],
-    corners: impl Fn(usize) -> [usize; 3],
-) -> Result<Arc<[u32]>, ReadError> {
+    corners: fn(usize) -> [usize; 3],
+) -> ReadResult<Arc<[u32]>> {
     let triangles = indices.len().saturating_sub(2);
-    let count = triangles.checked_mul(3).ok_or(ReadError::TooLarge)?;
+    let count = triangles.checked_mul(3).ok_or_else(ReadError::too_large)?;
     accessors.budget().charge_for::<u32>(count)?;
     Ok((0..count)
         .map(|corner| indices[corners(corner / 3)[corner % 3]])
@@ -1262,7 +1270,7 @@ fn nodes(
     document: &Document,
     meshes: usize,
     budget: &Budget,
-) -> Result<(Vec<Node>, Vec<usize>), ReadError> {
+) -> ReadResult<(Vec<Node>, Vec<usize>)> {
     let count = document.nodes.len();
     // Each node's parent, its place in the order and on the stack, and
     // itself.
@@ -1274,24 +1282,24 @@ fn nodes(
         budget.charge_for::<usize>(node.children.len())?;
         for &child in &node.children {
             let parent = parents.get_mut(child).ok_or_else(|| {
-                ReadError::damaged(format!("node {index} has a child that does not exist"))
+                ReadError::damaged_fmt(format_args!("node {index} has a child that does not exist"))
             })?;
             if parent.is_some() || child == index {
-                return Err(ReadError::NodeTree);
+                return Err(ReadError::node_tree());
             }
             *parent = Some(index);
         }
         if node.mesh.is_some_and(|mesh| mesh >= meshes) {
-            return Err(ReadError::damaged(format!(
+            return Err(ReadError::damaged_fmt(format_args!(
                 "node {index} uses a mesh that does not exist"
             )));
         }
         if let Some(ref weights) = node.weights {
             if weights.len() > MAX_MORPH_TARGETS_PER_PRIMITIVE {
-                return Err(ReadError::TooLarge);
+                return Err(ReadError::too_large());
             }
             if weights.iter().any(|w| !w.is_finite()) {
-                return Err(ReadError::damaged(format!(
+                return Err(ReadError::damaged_fmt(format_args!(
                     "node {index} has a morph weight that is not a number"
                 )));
             }
@@ -1309,7 +1317,7 @@ fn nodes(
     }
     // With one parent each, a node no top node reaches sits on a loop.
     if order.len() != count {
-        return Err(ReadError::NodeTree);
+        return Err(ReadError::node_tree());
     }
     let nodes = document
         .nodes
@@ -1342,13 +1350,13 @@ fn skins(
     accessors: &Accessors<'_, '_>,
     nodes: &[Node],
     order: &[usize],
-) -> Result<Vec<Skin>, ReadError> {
+) -> ReadResult<Vec<Skin>> {
     let budget = accessors.budget();
     let mut skins = budget.vec(document.skins.len())?;
     let mut ancestry = None;
     for (index, skin) in document.skins.iter().enumerate() {
         if skin.joints.is_empty() || skin.joints.iter().any(|joint| *joint >= nodes.len()) {
-            return Err(ReadError::damaged(format!(
+            return Err(ReadError::damaged_fmt(format_args!(
                 "skin {index} has a joint that does not exist"
             )));
         }
@@ -1361,13 +1369,15 @@ fn skins(
         let inverse_bind_matrices = match skin.inverse_bind_matrices {
             Some(accessor) => {
                 if accessors.components(accessor)? != 16 {
-                    return Err(ReadError::damaged(format!(
+                    return Err(ReadError::damaged_fmt(format_args!(
                         "skin {index} has inverse bind matrices that are not 4 x 4"
                     )));
                 }
                 let matrices = accessors.vectors::<16>(accessor)?;
                 let matrices = matrices.get(..skin.joints.len()).ok_or_else(|| {
-                    ReadError::damaged(format!("skin {index} has too few inverse bind matrices"))
+                    ReadError::damaged_fmt(format_args!(
+                        "skin {index} has too few inverse bind matrices"
+                    ))
                 })?;
                 matrices.to_vec()
             }
@@ -1375,7 +1385,7 @@ fn skins(
         };
         let skeleton = match skin.skeleton {
             Some(skeleton) if skeleton >= nodes.len() => {
-                return Err(ReadError::damaged(format!(
+                return Err(ReadError::damaged_fmt(format_args!(
                     "skin {index} names a skeleton that does not exist"
                 )));
             }
@@ -1411,7 +1421,7 @@ struct Ancestry {
 }
 
 impl Ancestry {
-    fn new(nodes: &[Node], order: &[usize], budget: &Budget) -> Result<Self, ReadError> {
+    fn new(nodes: &[Node], order: &[usize], budget: &Budget) -> ReadResult<Self> {
         let count = nodes.len();
         // Enough levels to rise from the deepest node, fewer than `count`
         // below its root, to the root.
@@ -1477,14 +1487,16 @@ fn animations(
     document: &Document,
     accessors: &Accessors<'_, '_>,
     nodes: &[Node],
-) -> Result<Vec<Animation>, ReadError> {
+) -> ReadResult<Vec<Animation>> {
     let budget = accessors.budget();
     let mut animations = budget.vec(document.animations.len())?;
     // Whether an accessor is known to hold key times in order.
     budget.charge_for::<bool>(document.accessors.len())?;
     let mut ordered_times = vec![false; document.accessors.len()];
     for (index, animation) in document.animations.iter().enumerate() {
-        let damaged = |detail: &str| ReadError::damaged(format!("animation {index} {detail}"));
+        let damaged = |detail: &str| {
+            ReadError::damaged_fmt(format_args!("animation {index} {detail}"))
+        };
         let mut samplers = budget.vec(animation.samplers.len())?;
         let mut duration = 0.0_f32;
         for sampler in &animation.samplers {
@@ -1517,7 +1529,7 @@ fn animations(
             let keys = times
                 .len()
                 .checked_mul(per_key)
-                .ok_or(ReadError::TooLarge)?;
+                .ok_or_else(ReadError::too_large)?;
             // Weights come as one scalar per morph target per key.
             let components = if components == 1 {
                 values.len() / keys
@@ -1586,10 +1598,12 @@ fn animations(
     Ok(animations)
 }
 
-fn scene(document: &Document, nodes: &[Node], budget: &Budget) -> Result<Vec<usize>, ReadError> {
+fn scene(document: &Document, nodes: &[Node], budget: &Budget) -> ReadResult<Vec<usize>> {
     let listed = match document.scene.map(|scene| document.scenes.get(scene)) {
         Some(Some(scene)) => Some(&scene.nodes),
-        Some(None) => return Err(ReadError::damaged("its default scene does not exist")),
+        Some(None) => {
+            return Err(ReadError::damaged_box("its default scene does not exist"));
+        }
         None => document.scenes.first().map(|scene| &scene.nodes),
     };
     let roots = match listed {
@@ -1605,7 +1619,7 @@ fn scene(document: &Document, nodes: &[Node], budget: &Budget) -> Result<Vec<usi
         }
     };
     if roots.iter().any(|node| *node >= nodes.len()) {
-        return Err(ReadError::damaged(
+        return Err(ReadError::damaged_box(
             "its scene lists a node that does not exist",
         ));
     }
@@ -1758,7 +1772,7 @@ mod tests {
         let tiny_budget = Budget::new(16);
         let big = format!(r#"{{"targetNames":["{}"]}}"#, "x".repeat(64));
         assert!(matches!(
-            parse_bounded_morph_target_names(&big, 1, &tiny_budget),
+            parse_bounded_morph_target_names(&big, 1, &tiny_budget).map_err(|e| *e),
             Err(ReadError::TooLarge)
         ));
     }

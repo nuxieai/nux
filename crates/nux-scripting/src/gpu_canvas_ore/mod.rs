@@ -76,13 +76,13 @@ pub(crate) fn view_aspect(value: AnyUserData) -> Result<i32> {
 // The direct-host plan collector shares the live Lua enum mapping and ORE
 // descriptor validation without manufacturing a backend resource.
 pub(super) fn texture_format_for_host(value: &str) -> Result<TextureFormat> {
-    texture_format(value)
+    ore_unbox(texture_format(value))
 }
 pub(super) fn texture_type_for_host(value: &str) -> Result<TextureType> {
-    texture_type(value)
+    ore_unbox(texture_type(value))
 }
 pub(super) fn compare_for_host(value: &str) -> Result<CompareFunction> {
-    compare(value)
+    ore_unbox(compare(value))
 }
 
 /// Largest width or height of a canvas or texture a script creates: the
@@ -200,11 +200,116 @@ pub(super) fn texture_bytes(desc: &TextureDesc<'_>) -> u64 {
         .saturating_mul(u64::from(desc.sampleCount.max(1)))
 }
 
+pub(super) type OreResult<T> = std::result::Result<T, Box<Error>>;
+
+#[cold]
 #[inline(never)]
-fn context(lua: &Lua) -> Result<OreContextHandle> {
+pub(super) fn ore_err(err: Error) -> Box<Error> {
+    Box::new(err)
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn ore_runtime(msg: &str) -> Box<Error> {
+    Box::new(Error::runtime(msg))
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn ore_runtime_fmt(args: std::fmt::Arguments<'_>) -> Box<Error> {
+    Box::new(Error::runtime(args))
+}
+
+#[inline(never)]
+pub(super) fn ore_unbox<T>(res: OreResult<T>) -> Result<T> {
+    res.map_err(|e| *e)
+}
+
+#[inline(never)]
+pub(super) fn ore_raw_get_val(table: &Table, index: usize) -> OreResult<Value> {
+    table.raw_get::<Value>(index).map_err(ore_err)
+}
+
+#[inline(never)]
+pub(super) fn ore_raw_get_table(table: &Table, index: usize) -> OreResult<Table> {
+    table.raw_get::<Table>(index).map_err(ore_err)
+}
+
+#[inline(never)]
+pub(super) fn ore_raw_get_ud(table: &Table, index: usize) -> OreResult<AnyUserData> {
+    table.raw_get::<AnyUserData>(index).map_err(ore_err)
+}
+
+#[inline(never)]
+pub(super) fn ore_raw_get_string(table: &Table, index: usize) -> OreResult<String> {
+    table.raw_get::<String>(index).map_err(ore_err)
+}
+
+#[inline(never)]
+pub(super) fn ore_get_field_val(
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> OreResult<Value> {
+    table
+        .get_field_value_with(reborrow_loan(loan), key)
+        .map_err(ore_err)
+}
+
+#[inline(never)]
+pub(super) fn ore_get_field_opt_buf(
+    table: &Table,
+    loan: &mut Loan<'_>,
+    key: &str,
+) -> OreResult<Option<LuaBuffer>> {
+    table
+        .get_field_with::<Option<LuaBuffer>>(reborrow_loan(loan), key)
+        .map_err(ore_err)
+}
+
+#[inline(never)]
+pub(super) fn ore_borrow_ctx(
+    context: &OreContextHandle,
+) -> OreResult<std::cell::Ref<'_, dyn ContextApi + 'static>> {
+    crate::SafeRefCell::safe_borrow(&**context).map_err(ore_err)
+}
+
+#[inline(never)]
+pub(super) fn ore_borrow_ctx_mut(
+    context: &OreContextHandle,
+) -> OreResult<std::cell::RefMut<'_, dyn ContextApi + 'static>> {
+    crate::SafeRefCell::safe_borrow_mut(&**context).map_err(ore_err)
+}
+
+#[inline(never)]
+pub(super) fn create_ore_userdata_box<T: 'static>(
+    lua: &Lua,
+    value: T,
+    tag: u8,
+) -> OreResult<AnyUserData> {
+    create_ore_userdata(lua, value, tag).map_err(ore_err)
+}
+
+#[inline(never)]
+pub(super) fn check_gpu_size_ore(
+    caller: &str,
+    width: u32,
+    height: u32,
+    layers: u32,
+) -> OreResult<()> {
+    check_gpu_size(caller, width, height, layers).map_err(ore_err)
+}
+
+#[inline(never)]
+pub(super) fn charge_gpu_bytes_ore(lua: &Lua, bytes: u64) -> OreResult<GpuCharge> {
+    charge_gpu_bytes(lua, bytes).map_err(ore_err)
+}
+
+#[inline(never)]
+fn context(lua: &Lua) -> OreResult<OreContextHandle> {
     RendererBindings::for_lua(lua)
         .and_then(|bindings| bindings.ore_context())
-        .ok_or_else(|| Error::runtime("GPU context not initialized"))
+        .ok_or_else(|| ore_runtime("GPU context not initialized"))
 }
 #[inline(never)]
 fn optional_context_vm(
@@ -222,19 +327,15 @@ fn context_vm(vm: &mut vm::Vm) -> std::result::Result<OreContextHandle, HostErro
 // Descriptor reads honor `__index`, and pass on the loan of the call that
 // reads them, so a metamethod reached during a draw can still draw.
 #[inline(never)]
-fn number(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> Result<f64> {
-    number_value(
-        &table.lua(),
-        table.get_field_value_with(reborrow_loan(loan), key)?,
-        default,
-    )
+fn number(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> OreResult<f64> {
+    number_value(&table.lua(), ore_get_field_val(table, loan, key)?, default)
 }
 #[inline(never)]
-fn field_u32(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> Result<u32> {
+fn field_u32(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> OreResult<u32> {
     Ok(number(table, loan, key, default)? as u32)
 }
 #[inline(never)]
-fn field_f32(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> Result<f32> {
+fn field_f32(table: &Table, loan: &mut Loan<'_>, key: &str, default: f64) -> OreResult<f32> {
     Ok(number(table, loan, key, default)? as f32)
 }
 #[inline(never)]
@@ -243,7 +344,7 @@ fn read_u32_fields(
     loan: &mut Loan<'_>,
     specs: &[(&str, f64)],
     out: &mut [u32],
-) -> Result<()> {
+) -> OreResult<()> {
     for ((key, default), slot) in specs.iter().zip(out.iter_mut()) {
         *slot = field_u32(table, loan, key, *default)?;
     }
@@ -254,23 +355,23 @@ fn required_userdata_field(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<AnyUserData> {
-    let value = table.get_field_value_with(reborrow_loan(loan), key)?;
-    <AnyUserData as crate::luau::FromLua>::from_lua(value, &table.lua())
+) -> OreResult<AnyUserData> {
+    let value = ore_get_field_val(table, loan, key)?;
+    <AnyUserData as crate::luau::FromLua>::from_lua(value, &table.lua()).map_err(ore_err)
 }
 #[inline(never)]
 fn optional_userdata_field(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<Option<AnyUserData>> {
-    let value = table.get_field_value_with(reborrow_loan(loan), key)?;
-    <Option<AnyUserData> as crate::luau::FromLua>::from_lua(value, &table.lua())
+) -> OreResult<Option<AnyUserData>> {
+    let value = ore_get_field_val(table, loan, key)?;
+    <Option<AnyUserData> as crate::luau::FromLua>::from_lua(value, &table.lua()).map_err(ore_err)
 }
 #[inline(never)]
-fn required_table_field(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Table> {
-    let value = table.get_field_value_with(reborrow_loan(loan), key)?;
-    <Table as crate::luau::FromLua>::from_lua(value, &table.lua())
+fn required_table_field(table: &Table, loan: &mut Loan<'_>, key: &str) -> OreResult<Table> {
+    let value = ore_get_field_val(table, loan, key)?;
+    <Table as crate::luau::FromLua>::from_lua(value, &table.lua()).map_err(ore_err)
 }
 #[inline(never)]
 fn opt_enum_index(
@@ -279,8 +380,8 @@ fn opt_enum_index(
     key: &str,
     kind: &str,
     names: &[&str],
-) -> Result<Option<usize>> {
-    let Some(value) = string(table, loan, key)? else {
+) -> OreResult<Option<usize>> {
+    let Some(value) = ore_string(table, loan, key)? else {
         return Ok(None);
     };
     lookup_enum_name(&value, kind, names).map(Some)
@@ -290,44 +391,45 @@ fn opt_texture_view_field(
     table: &Table,
     loan: &mut Loan<'_>,
     key: &str,
-) -> Result<Option<TextureView>> {
+) -> OreResult<Option<TextureView>> {
     optional_userdata_field(table, loan, key)?
-        .map(|value| value.borrow::<TextureView>().map(|view| view.clone()))
+        .map(|value| {
+            value
+                .borrow::<TextureView>()
+                .map(|view| view.clone())
+                .map_err(ore_err)
+        })
         .transpose()
 }
-#[cold]
 #[inline(never)]
-fn runtime_err(msg: &str) -> Error {
-    Error::runtime(msg)
-}
-#[inline(never)]
-fn number_value(lua: &Lua, value: Value, default: f64) -> Result<f64> {
+fn number_value(lua: &Lua, value: Value, default: f64) -> OreResult<f64> {
     // lua_isnumber/lua_tonumber accept integral numbers and Lua numeric strings.
-    Ok(lua.coerce_number(value)?.unwrap_or(default))
+    Ok(lua.coerce_number(value).map_err(ore_err)?.unwrap_or(default))
 }
 #[inline(never)]
-fn optional_table(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<Table>> {
-    Ok(match table.get_field_value_with(reborrow_loan(loan), key)? {
+fn optional_table(table: &Table, loan: &mut Loan<'_>, key: &str) -> OreResult<Option<Table>> {
+    Ok(match ore_get_field_val(table, loan, key)? {
         Value::Table(value) => Some(value),
         _ => None,
     })
 }
 #[inline(never)]
-fn boolean(table: &Table, loan: &mut Loan<'_>, key: &str, default: bool) -> Result<bool> {
-    Ok(match table.get_field_value_with(reborrow_loan(loan), key)? {
+fn boolean(table: &Table, loan: &mut Loan<'_>, key: &str, default: bool) -> OreResult<bool> {
+    Ok(match ore_get_field_val(table, loan, key)? {
         Value::Boolean(value) => value,
         _ => default,
     })
 }
 #[inline(never)]
-pub(super) fn string(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<String>> {
-    string_value(
-        &table.lua(),
-        table.get_field_value_with(reborrow_loan(loan), key)?,
-    )
+fn ore_string(table: &Table, loan: &mut Loan<'_>, key: &str) -> OreResult<Option<String>> {
+    string_value(&table.lua(), ore_get_field_val(table, loan, key)?)
 }
 #[inline(never)]
-fn string_value(lua: &Lua, value: Value) -> Result<Option<String>> {
+pub(super) fn string(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<String>> {
+    ore_unbox(ore_string(table, loan, key))
+}
+#[inline(never)]
+fn string_value(lua: &Lua, value: Value) -> OreResult<Option<String>> {
     if !matches!(
         value,
         Value::String(_) | Value::Integer(_) | Value::Number(_)
@@ -337,24 +439,24 @@ fn string_value(lua: &Lua, value: Value) -> Result<Option<String>> {
     // luaur's FromLua<String> formats numbers with Rust's formatter, while the
     // source uses lua_tostring. Retain the converted Lua string as the result.
     // Seam row R31: `lua_tolstring` through the safe VM's `coerce_string`.
-    let Some(value) = lua.coerce_string(value)? else {
+    let Some(value) = lua.coerce_string(value).map_err(ore_err)? else {
         return Ok(None);
     };
     let bytes = value.as_bytes();
     let bytes = bytes.split(|byte| *byte == 0).next().unwrap_or_default();
     std::str::from_utf8(bytes)
         .map(|value| Some(value.to_owned()))
-        .map_err(|error| Error::runtime(error.to_string()))
+        .map_err(|error| ore_runtime_fmt(format_args!("{error}")))
 }
 #[inline(never)]
-fn checked_string(table: &Table, loan: &mut Loan<'_>, key: &str) -> Result<Option<String>> {
-    let value = table.get_field_value_with(reborrow_loan(loan), key)?;
+fn checked_string(table: &Table, loan: &mut Loan<'_>, key: &str) -> OreResult<Option<String>> {
+    let value = ore_get_field_val(table, loan, key)?;
     if matches!(value, Value::Nil) {
         return Ok(None);
     }
     string_value(&table.lua(), value)?
         .map(Some)
-        .ok_or_else(|| Error::runtime(format!("{key}: expected string")))
+        .ok_or_else(|| ore_runtime_fmt(format_args!("{key}: expected string")))
 }
 #[inline(never)]
 fn clear_context_last_error(context: &OreContextHandle) -> std::result::Result<(), HostError> {
@@ -368,7 +470,9 @@ fn check_context_last_error(
 ) -> std::result::Result<(), HostError> {
     let error = crate::SafeRefCell::safe_borrow_host(&**context)?.lastError();
     if !error.is_empty() {
-        return Err(userdata_tags::runtime_host_err(&format!("{caller}: {error}")));
+        return Err(userdata_tags::runtime_host_err_display(&format_args!(
+            "{caller}: {error}"
+        )));
     }
     Ok(())
 }
@@ -378,24 +482,24 @@ fn resource_result(
     value: Option<AnyResourceHandle>,
     caller: &str,
     noun: &str,
-) -> Result<AnyResourceHandle> {
+) -> OreResult<AnyResourceHandle> {
     value.ok_or_else(|| {
         let error = ctx.lastError();
-        Error::runtime(if error.is_empty() {
-            format!("{caller}: failed to create {noun}")
+        if error.is_empty() {
+            ore_runtime_fmt(format_args!("{caller}: failed to create {noun}"))
         } else {
-            format!("{caller}: {error}")
-        })
+            ore_runtime_fmt(format_args!("{caller}: {error}"))
+        }
     })
 }
 #[inline(never)]
-fn check_sample_count(ctx: &dyn ContextApi, samples: u32) -> Result<()> {
+fn check_sample_count(ctx: &dyn ContextApi, samples: u32) -> OreResult<()> {
     check_guard(|error| {
         nux_ore_metal::script_guards::validateSampleCount(Some(ctx), samples, Some(error))
     })
 }
 #[inline(never)]
-fn check_guard_result(ok: bool, mut error: String) -> Result<()> {
+fn check_guard_result(ok: bool, mut error: String) -> OreResult<()> {
     if !ok && !error.is_empty() {
         // The source carries at most 255 message bytes to luaL_error.
         let end = error
@@ -407,7 +511,7 @@ fn check_guard_result(ok: bool, mut error: String) -> Result<()> {
         if error.len() > 255 {
             error.truncate(end);
         }
-        Err(Error::runtime(error))
+        Err(ore_err(Error::runtime(error)))
     } else {
         Ok(())
     }
@@ -415,14 +519,14 @@ fn check_guard_result(ok: bool, mut error: String) -> Result<()> {
 // Rust errors unwind owned strings normally; unlike luaL_error's C longjmp,
 // this boundary does not require a temporary character array for destruction.
 #[inline]
-fn check_guard(guard: impl FnOnce(&mut String) -> bool) -> Result<()> {
+fn check_guard(guard: impl FnOnce(&mut String) -> bool) -> OreResult<()> {
     let mut error = String::new();
     let ok = guard(&mut error);
     check_guard_result(ok, error)
 }
 enum ConstructorFn {
-    Table(fn(&Lua, &mut Loan<'_>, Table) -> Result<AnyUserData>),
-    Value(fn(&Lua, &mut Loan<'_>, Value) -> Result<AnyUserData>),
+    Table(fn(&Lua, &mut Loan<'_>, Table) -> OreResult<AnyUserData>),
+    Value(fn(&Lua, &mut Loan<'_>, Value) -> OreResult<AnyUserData>),
 }
 
 #[inline(never)]
@@ -430,12 +534,14 @@ fn install_constructor_fn(lua: &Lua, name: &str, function: ConstructorFn) -> Res
     let table = lua.create_table();
     table.set(
         "new",
-        lua.create_function_lent(move |lua, mut loan, descriptor: Value| match function {
-            ConstructorFn::Table(build) => {
-                let descriptor = <Table as crate::luau::FromLua>::from_lua(descriptor, lua)?;
-                build(lua, &mut loan, descriptor)
+        lua.create_function_lent(move |lua, mut loan, descriptor: Value| {
+            match function {
+                ConstructorFn::Table(build) => {
+                    let descriptor = <Table as crate::luau::FromLua>::from_lua(descriptor, lua)?;
+                    ore_unbox(build(lua, &mut loan, descriptor))
+                }
+                ConstructorFn::Value(build) => ore_unbox(build(lua, &mut loan, descriptor)),
             }
-            ConstructorFn::Value(build) => build(lua, &mut loan, descriptor),
         })?,
     )?;
     table.set_readonly(true);
@@ -446,7 +552,7 @@ fn install_constructor_fn(lua: &Lua, name: &str, function: ConstructorFn) -> Res
 fn constructor(
     lua: &Lua,
     name: &str,
-    function: fn(&Lua, &mut Loan<'_>, Table) -> Result<AnyUserData>,
+    function: fn(&Lua, &mut Loan<'_>, Table) -> OreResult<AnyUserData>,
 ) -> Result<()> {
     install_constructor_fn(lua, name, ConstructorFn::Table(function))
 }
@@ -455,7 +561,7 @@ fn constructor(
 fn constructor_value(
     lua: &Lua,
     name: &str,
-    function: fn(&Lua, &mut Loan<'_>, Value) -> Result<AnyUserData>,
+    function: fn(&Lua, &mut Loan<'_>, Value) -> OreResult<AnyUserData>,
 ) -> Result<()> {
     install_constructor_fn(lua, name, ConstructorFn::Value(function))
 }

@@ -80,7 +80,7 @@ pub(super) fn resolve_shader_entry(
     shader: &Shader,
     stage: ShaderStage,
     requested: Option<&str>,
-) -> Result<ShaderEntry> {
+) -> OreResult<ShaderEntry> {
     let requested = requested.filter(|name| !name.is_empty());
     if let Some(entry) = shader.entries.iter().find(|entry| {
         entry.stage == stage_tag(stage) && requested.is_none_or(|name| name == entry.logical)
@@ -100,7 +100,7 @@ pub(super) fn resolve_shader_entry(
             .map(|entry| entry.logical.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        return Err(Error::runtime(format!(
+        return Err(ore_runtime_fmt(format_args!(
             "GPUPipeline.new: {stage_name} entry point '{requested}' not found (available: {})",
             if available.is_empty() {
                 "<none>"
@@ -109,7 +109,7 @@ pub(super) fn resolve_shader_entry(
             }
         )));
     }
-    Err(Error::runtime(format!(
+    Err(ore_runtime_fmt(format_args!(
         "GPUPipeline.new: {stage_name} shader has no {stage_name} entry point"
     )))
 }
@@ -119,23 +119,30 @@ pub(super) fn resolve_stage_entry(
     loan: &mut Loan<'_>,
     key: &str,
     stage: ShaderStage,
-) -> Result<Option<(Shader, ShaderEntry)>> {
-    let value = table.get_field_value_with(reborrow_loan(loan), key)?;
+) -> OreResult<Option<(Shader, ShaderEntry)>> {
+    let value = ore_get_field_val(table, loan, key)?;
     if matches!(value, Value::Nil) {
         return Ok(None);
     }
     let (module, requested) = match value {
         Value::Table(desc) => (
-            desc.get_field_value_with(reborrow_loan(loan), "module")?,
-            string(&desc, loan, "entryPoint")?,
+            ore_get_field_val(&desc, loan, "module")?,
+            ore_string(&desc, loan, "entryPoint")?,
         ),
         value => (value, None),
     };
     let shader = match module {
-        Value::UserData(value) if value.is::<Shader>() => Some(value.borrow::<Shader>()?.clone()),
+        Value::UserData(value) if value.is::<Shader>() => {
+            Some(value.borrow::<Shader>().map_err(ore_err)?.clone())
+        }
         _ => None,
-    }.filter(|shader| !shader.entries.is_empty()).ok_or_else(||
-        Error::runtime(format!("GPUPipeline.new: '{key}' must be a Shader or {{ module = Shader, entryPoint = string? }}")))?;
+    }
+    .filter(|shader| !shader.entries.is_empty())
+    .ok_or_else(|| {
+        ore_runtime_fmt(format_args!(
+            "GPUPipeline.new: '{key}' must be a Shader or {{ module = Shader, entryPoint = string? }}"
+        ))
+    })?;
     let entry = resolve_shader_entry(&shader, stage, requested.as_deref())?;
     Ok(Some((shader, entry)))
 }
@@ -151,7 +158,7 @@ pub(super) fn auto_layouts(
     vertex_entry: Option<&str>,
     fragment: Option<&ShaderModule>,
     fragment_entry: Option<&str>,
-) -> Result<Vec<Option<Layout>>> {
+) -> OreResult<Vec<Option<Layout>>> {
     let binding_map = bindingMapForEntries(vertex, vertex_entry, fragment, fragment_entry);
     let mut seen = [false; kMaxBindGroups as usize];
     for index in 0..binding_map.size() {
@@ -190,14 +197,18 @@ pub(super) fn auto_layouts(
     Ok(layouts)
 }
 
-pub(super) fn dynamic_ubo_bindings(desc: &Table, loan: &mut Loan<'_>) -> Result<Vec<u32>> {
+pub(super) fn dynamic_ubo_bindings(desc: &Table, loan: &mut Loan<'_>) -> OreResult<Vec<u32>> {
     let mut dynamic = Vec::new();
     if let Some(table) = optional_table(desc, loan, "dynamicUBOs")? {
         for index in 1..=table.raw_len() {
             if dynamic.len() == 16 {
                 break;
             }
-            if let Some(value) = table.lua().coerce_number(table.raw_get::<Value>(index)?)? {
+            if let Some(value) = table
+                .lua()
+                .coerce_number(ore_raw_get_val(&table, index)?)
+                .map_err(ore_err)?
+            {
                 dynamic.push(value as u32);
             }
         }
@@ -210,35 +221,35 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let context = context(lua)?;
         let group = field_u32(&desc, loan, "groupIndex", 0.0)?;
         if group >= kMaxBindGroups {
-            return Err(Error::runtime(format!(
+            return Err(ore_runtime_fmt(format_args!(
                 "GPUBindGroupLayout.new: groupIndex must be in [0, {kMaxBindGroups})"
             )));
         }
-        let shader = match desc.get_field_value_with(reborrow_loan(loan), "shader")? {
+        let shader = match ore_get_field_val(&desc, loan, "shader")? {
             Value::UserData(value) if value.is::<Shader>() => {
-                Some(value.borrow::<Shader>()?.clone())
+                Some(value.borrow::<Shader>().map_err(ore_err)?.clone())
             }
             _ => None,
         }
         .filter(|shader| !shader.entries.is_empty())
         .ok_or_else(|| {
-            Error::runtime("GPUBindGroupLayout.new: 'shader' must be a Shader with a loaded module")
+            ore_runtime("GPUBindGroupLayout.new: 'shader' must be a Shader with a loaded module")
         })?;
         let dynamic = dynamic_ubo_bindings(&desc, loan)?;
-        let fragment = match desc.get_field_value_with(reborrow_loan(loan), "fragment")? {
+        let fragment = match ore_get_field_val(&desc, loan, "fragment")? {
             Value::Nil => None,
             Value::UserData(value) if value.is::<Shader>() => {
-                Some(value.borrow::<Shader>()?.clone())
+                Some(value.borrow::<Shader>().map_err(ore_err)?.clone())
             }
             _ => {
-                return Err(Error::runtime(
+                return Err(ore_runtime(
                     "GPUBindGroupLayout.new: 'fragment' must be a Shader with a @fragment entry point",
                 ));
             }
         };
         let fragment_module = if let Some(fragment) = &fragment {
             Some(fragment.first_of_stage(ShaderStage::fragment).ok_or_else(||
-                Error::runtime("GPUBindGroupLayout.new: 'fragment' must be a Shader with a @fragment entry point"))?)
+                ore_runtime("GPUBindGroupLayout.new: 'fragment' must be a Shader with a @fragment entry point"))?)
                 .and_then(|entry| entry.module.shaderModuleBase())
         } else {
             shader
@@ -247,7 +258,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
                 .and_then(|entry| entry.module.shaderModuleBase())
         };
         let binding_map = bindingMapForStages(shader.vertex_module(), fragment_module);
-        let mut context = crate::SafeRefCell::safe_borrow_mut(&*context)?;
+        let mut context = ore_borrow_ctx_mut(&context)?;
         let resource = makeBindGroupLayoutFromBindingMap(
             &mut *context,
             &binding_map,
@@ -261,7 +272,7 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         let Some(resource) = resource else {
             let error = context.lastError();
             context.clearLastError();
-            return Err(Error::runtime(format!(
+            return Err(ore_runtime_fmt(format_args!(
                 "GPUBindGroupLayout.new: {}",
                 if error.is_empty() { "failed" } else { &error }
             )));
@@ -269,6 +280,6 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
         // Release the context before allocating in the VM: a collection step there
         // can drop other GPU userdata, which must find the context free.
         drop(context);
-        create_ore_userdata(lua, Layout { resource }, userdata_tags::ORE_LAYOUT)
+        create_ore_userdata_box(lua, Layout { resource }, userdata_tags::ORE_LAYOUT)
     })
 }

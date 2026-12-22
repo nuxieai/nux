@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 
 use super::budget::{Budget, List, Map, PER_VALUE};
-use super::error::ReadError;
+use super::error::{ReadError, ReadResult};
 
 /// Maximum container nesting depth, matching `serde_json`'s default recursion
 /// limit.
@@ -31,11 +31,13 @@ pub(super) enum JsonError {
 }
 
 impl JsonError {
-    pub(super) fn into_read_error(self) -> ReadError {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn into_read_error(self) -> Box<ReadError> {
         match self {
-            Self::Syntax => ReadError::damaged("its description is not valid JSON"),
-            Self::Data => ReadError::damaged("its description does not follow glTF 2.0"),
-            Self::TooLarge => ReadError::TooLarge,
+            Self::Syntax => ReadError::damaged_box("its description is not valid JSON"),
+            Self::Data => ReadError::damaged_box("its description does not follow glTF 2.0"),
+            Self::TooLarge => ReadError::too_large(),
         }
     }
 }
@@ -45,7 +47,7 @@ pub(super) fn parse_bytes<'a, T>(
     bytes: &'a [u8],
     budget: Option<&'a Budget>,
     parse_fn: fn(&mut JsonReader<'a>) -> Result<T, JsonError>,
-) -> Result<T, ReadError> {
+) -> ReadResult<T> {
     let text = std::str::from_utf8(bytes).map_err(|_| JsonError::Syntax.into_read_error())?;
     parse_str(text, budget, parse_fn).map_err(JsonError::into_read_error)
 }
@@ -155,14 +157,22 @@ impl<'a> JsonReader<'a> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn try_consume_null(&mut self) -> Result<bool, JsonError> {
+        self.skip_ws();
+        if self.peek() == Some(b'n') {
+            self.consume_literal(b"null")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Reads `null` as `Ok(None)`, or delegates any other value to `read_val`.
     pub(super) fn read_opt<T>(
         &mut self,
         read_val: fn(&mut Self) -> Result<T, JsonError>,
     ) -> Result<Option<T>, JsonError> {
-        self.skip_ws();
-        if self.peek() == Some(b'n') {
-            self.consume_literal(b"null")?;
+        if self.try_consume_null()? {
             return Ok(None);
         }
         read_val(self).map(Some)
@@ -640,24 +650,85 @@ impl<'a> JsonReader<'a> {
         result
     }
 
+    #[inline(never)]
+    fn enter_array(&mut self) -> Result<bool, JsonError> {
+        self.skip_ws();
+        if self.peek() != Some(b'[') {
+            return Err(self.wrong_type());
+        }
+        self.enter_depth()?;
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    #[inline(never)]
+    fn next_array_item(&mut self) -> Result<bool, JsonError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b',') => {
+                self.pos += 1;
+                Ok(true)
+            }
+            Some(b']') => {
+                self.pos += 1;
+                self.depth -= 1;
+                Ok(false)
+            }
+            _ => {
+                self.depth -= 1;
+                Err(JsonError::Syntax)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn charge_list_growth(&self, cap: usize, elem_size: usize) -> Result<usize, JsonError> {
+        let more = cap.max(4);
+        self.charge_budget(more.checked_mul(elem_size.saturating_add(PER_VALUE)))?;
+        Ok(more)
+    }
+
     /// Reads a memory-budgeted JSON array into [`List<T>`].
     pub(super) fn read_list<T>(
         &mut self,
         read_elem: fn(&mut Self) -> Result<T, JsonError>,
     ) -> Result<List<T>, JsonError> {
         let mut values = Vec::new();
-        self.read_array(&mut |r| {
-            let elem = read_elem(r)?;
+        if !self.enter_array()? {
+            return Ok(List::from_vec(values));
+        }
+        loop {
+            let elem = match read_elem(self) {
+                Ok(elem) => elem,
+                Err(err) => {
+                    self.depth -= 1;
+                    return Err(err);
+                }
+            };
             if values.len() == values.capacity() {
-                let more = values.capacity().max(4);
-                r.charge_budget(more.checked_mul(size_of::<T>().saturating_add(PER_VALUE)))?;
-                values
-                    .try_reserve_exact(more)
-                    .map_err(|_| JsonError::TooLarge)?;
+                let more = match self.charge_list_growth(values.capacity(), size_of::<T>()) {
+                    Ok(more) => more,
+                    Err(err) => {
+                        self.depth -= 1;
+                        return Err(err);
+                    }
+                };
+                if values.try_reserve_exact(more).is_err() {
+                    self.depth -= 1;
+                    return Err(JsonError::TooLarge);
+                }
             }
             values.push(elem);
-            Ok(())
-        })?;
+            if !self.next_array_item()? {
+                break;
+            }
+        }
         Ok(List::from_vec(values))
     }
 

@@ -91,6 +91,232 @@ pub trait Host: 'static {
     }
 }
 
+/// Object-safe driver bridging a [`HostedVm<H>`] and its active call loan into
+/// the non-generic execution/call/metamethod engine so all driver logic compiles
+/// once across every `Host` and `LoanFamily`.
+pub(crate) trait VmDriver {
+    fn core(&self) -> &Core;
+    fn core_mut(&mut self) -> &mut Core;
+    fn run_frames(&mut self) -> VmResult<Exit>;
+    fn invoke_host(&mut self, call: HostCall) -> Result<usize, HostError>;
+}
+
+struct HostedDriver<'v, 'l, H: Host> {
+    vm: &'v mut HostedVm<H>,
+    loan: Lent<'l, H>,
+}
+
+impl<H: Host> VmDriver for HostedDriver<'_, '_, H> {
+    #[inline]
+    fn core(&self) -> &Core {
+        &self.vm.core
+    }
+
+    #[inline]
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.vm.core
+    }
+
+    fn run_frames(&mut self) -> VmResult<Exit> {
+        self.vm.core.run_frames(&mut Hosted {
+            host: &mut *self.vm.host,
+            fns: &self.vm.fns,
+            loan: reborrow::<H>(&mut self.loan),
+        })
+    }
+
+    fn invoke_host(&mut self, call: HostCall) -> Result<usize, HostError> {
+        self.vm.invoke_host(call, reborrow::<H>(&mut self.loan))
+    }
+}
+
+#[inline(never)]
+pub(crate) fn execute_from_dyn(drv: &mut dyn VmDriver, floor: usize) -> VmResult<Exit> {
+    let entry = drv.core().current;
+    let mut host_call = None;
+    loop {
+        let next = match host_call.take() {
+            Some(call) => Ok(Exit::Host(call)),
+            None => drv.run_frames(),
+        };
+        let err = match next {
+            Ok(Exit::Host(call)) => match run_host_call_dyn(drv, call) {
+                Ok(Flow::Exit(Exit::Host(call))) => {
+                    host_call = Some(call);
+                    continue;
+                }
+                Ok(Flow::Exit(exit)) => return Ok(exit),
+                Ok(Flow::Inline | Flow::Continue) => continue,
+                Err(err) => err,
+            },
+            Ok(exit) => return Ok(exit),
+            Err(err) => err,
+        };
+        let throw = drv.core_mut().take_throw(err);
+        catch_dyn(drv, throw, entry, floor)?;
+    }
+}
+
+#[inline(never)]
+fn run_host_call_dyn(drv: &mut dyn VmDriver, call: HostCall) -> VmResult<Flow> {
+    let args = match call {
+        HostCall::Call { args, .. } | HostCall::Cont { args, .. } => args,
+    };
+    let pending = {
+        let core = drv.core_mut();
+        let pending = core.host_errors.len();
+        core.host_depth = core.host_depth.saturating_add(1);
+        pending
+    };
+    let result = drv.invoke_host(call);
+    let core = drv.core_mut();
+    core.host_depth = core.host_depth.saturating_sub(1);
+    let result = result.map_err(|e| core.raise_host_error(e));
+    core.host_errors.truncate(pending);
+    core.finish_native(args, result)
+}
+
+#[inline(never)]
+fn catch_dyn(
+    drv: &mut dyn VmDriver,
+    throw: Throw,
+    entry: ThreadId,
+    floor: usize,
+) -> VmResult<()> {
+    let Some(mut catcher) = drv.core_mut().find_catcher(throw, entry, floor)? else {
+        return Ok(());
+    };
+    if let Some(slot) = catcher.catch.handler {
+        catcher.throw = run_error_handler_dyn(drv, slot as usize, catcher.throw);
+    }
+    drv.core_mut().finish_catch(catcher);
+    Ok(())
+}
+
+#[inline(never)]
+fn run_error_handler_dyn(drv: &mut dyn VmDriver, slot: usize, throw: Throw) -> Throw {
+    let at = drv.core().scratch();
+    let result = (|| {
+        let core = drv.core_mut();
+        core.ensure_stack(at.saturating_add(2).saturating_add(MIN_STACK))?;
+        let handler = core.get(slot);
+        core.set(at, handler);
+        core.set(at.saturating_add(1), throw.value);
+        core.exec.top = at.saturating_add(2);
+        call_value_dyn(drv, at, 1, 1)
+    })();
+    match result {
+        Ok(()) => Throw {
+            value: drv.core().get(at),
+            kind: ErrorKind::Runtime,
+        },
+        Err(second) => {
+            let core = drv.core_mut();
+            let second = core.take_throw(second);
+            core.handler_failed(throw, second)
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn call_value_dyn(
+    drv: &mut dyn VmDriver,
+    func: usize,
+    nargs: usize,
+    nresults: i32,
+) -> VmResult<()> {
+    let saved_pc = {
+        let core = drv.core_mut();
+        if core.reentry >= core.limits.max_reentry {
+            return Err(core.runtime_error("C stack overflow"));
+        }
+        core.reentry = core.reentry.saturating_add(1);
+        core.exec.pc
+    };
+    let result = call_value_inner_dyn(drv, func, nargs, nresults);
+    let core = drv.core_mut();
+    core.reentry = core.reentry.saturating_sub(1);
+    core.exec.pc = saved_pc;
+    result
+}
+
+fn call_value_inner_dyn(
+    drv: &mut dyn VmDriver,
+    func: usize,
+    nargs: usize,
+    nresults: i32,
+) -> VmResult<()> {
+    let floor = {
+        let core = drv.core_mut();
+        core.push_call(func, nargs, nresults, CallMode::Counted)?;
+        core.mark_boundary();
+        core.frames_observed().len().saturating_sub(1)
+    };
+    match execute_from_dyn(drv, floor)? {
+        Exit::Returned => Ok(()),
+        _ => Err(drv
+            .core_mut()
+            .runtime_error("internal error: a thread left a host call")),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn call_function_dyn(
+    drv: &mut dyn VmDriver,
+    f: Value,
+    args: &[Value],
+    nresults: i32,
+) -> VmResult<Value> {
+    let (saved_top, at) = {
+        let core = drv.core_mut();
+        let saved_top = core.exec.top;
+        let at = core.scratch();
+        core.ensure_stack(
+            at.saturating_add(1)
+                .saturating_add(args.len())
+                .saturating_add(MIN_STACK),
+        )?;
+        core.set(at, f);
+        for (i, &v) in args.iter().enumerate() {
+            core.set(at.saturating_add(1).saturating_add(i), v);
+        }
+        core.exec.top = at.saturating_add(1).saturating_add(args.len());
+        (saved_top, at)
+    };
+    call_value_dyn(drv, at, args.len(), nresults)?;
+    let core = drv.core_mut();
+    let result = if nresults > 0 {
+        core.get(at)
+    } else {
+        Value::Nil
+    };
+    core.exec.top = saved_top;
+    Ok(result)
+}
+
+#[inline(never)]
+pub(crate) fn meta_now_dyn(drv: &mut dyn VmDriver, meta: Meta) -> VmResult<Value> {
+    match meta {
+        Meta::Done(v) => Ok(v),
+        Meta::Call(call) => {
+            let args = call.args.get(..call.nargs).unwrap_or_default();
+            let v = call_function_dyn(drv, call.f, args, call.nresults)?;
+            drv.core_mut().apply_post(call.post, v)
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn tostring_value_dyn(drv: &mut dyn VmDriver, value: Value) -> VmResult<StrId> {
+    let step = drv.core_mut().tostring_step(value)?;
+    match meta_now_dyn(drv, step)? {
+        Value::String(id) => Ok(id),
+        _ => Err(drv
+            .core_mut()
+            .lib_error("'__tostring' must return a string")),
+    }
+}
+
 /// The host as the frame loop sees it: object-safe, so the interpreter is
 /// compiled once, on `Core`, for every host.
 pub(crate) trait Dispatch {
@@ -109,13 +335,13 @@ pub(crate) trait Dispatch {
 
 /// The driver's [`Dispatch`]: the host and its function table, split from
 /// the core by field.
-struct Hosted<'a, H: Host> {
+struct Hosted<'a, 'l, H: Host> {
     host: &'a mut H,
     fns: &'a [HostEntry<H>],
-    loan: Lent<'a, H>,
+    loan: Lent<'l, H>,
 }
 
-impl<H: Host> Dispatch for Hosted<'_, H> {
+impl<H: Host> Dispatch for Hosted<'_, '_, H> {
     #[inline]
     fn interrupt(&mut self) -> Result<(), HostError> {
         self.host.interrupt()
@@ -313,6 +539,27 @@ impl Core {
         crate::libs::debug::open(self)?;
         Ok(())
     }
+
+    #[inline(never)]
+    pub(crate) fn check_entry(&self) -> Result<(), Error> {
+        if self.host_depth == 0 && (self.has_frames() || self.current != self.main_thread) {
+            return Err(Error::Host(
+                "the main thread is suspended in a yield; resume it before calling into the VM"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(crate) fn callee_slot(&self, base: usize, nargs: usize) -> Result<usize, HostError> {
+        self.exec
+            .top
+            .checked_sub(nargs)
+            .and_then(|s| s.checked_sub(1))
+            .filter(|&s| s >= base)
+            .ok_or_else(|| HostError::raw("not enough values on the frame for the call"))
+    }
 }
 
 impl<H: Host> HostedVm<H> {
@@ -353,15 +600,9 @@ impl<H: Host> HostedVm<H> {
     }
 
     /// Refuses the API on top of a main thread parked in a yield.
+    #[inline]
     pub(crate) fn check_entry(&self) -> Result<(), Error> {
-        let core = &self.core;
-        if core.host_depth == 0 && (core.has_frames() || core.current != core.main_thread) {
-            return Err(Error::Host(
-                "the main thread is suspended in a yield; resume it before calling into the VM"
-                    .to_owned(),
-            ));
-        }
-        Ok(())
+        self.core.check_entry()
     }
 
     /// Runs `op` on a frame of its own above the stack in use: the host's
@@ -490,59 +731,16 @@ impl<H: Host> HostedVm<H> {
     /// Errors are caught by `pcall`/`xpcall` frames at or above that frame;
     /// an error no frame catches is returned with the frames left in place
     /// for the caller to unwind.
-    pub(crate) fn execute(&mut self, loan: Lent<'_, H>) -> VmResult<Exit> {
-        let depth = self.core.frames_observed().len();
-        self.execute_from(depth.saturating_sub(1), loan)
+    #[inline]
+    pub(crate) fn run_frames_with(&mut self, loan: Lent<'_, H>) -> VmResult<Exit> {
+        self.core.run_frames(&mut Hosted {
+            host: &mut *self.host,
+            fns: &self.fns,
+            loan,
+        })
     }
 
-    /// `execute` catching errors in the frames from `floor` up.
-    pub(crate) fn execute_from(&mut self, floor: usize, loan: Lent<'_, H>) -> VmResult<Exit> {
-        let mut loan = loan;
-        let entry = self.core.current;
-        let mut host_call = None;
-        loop {
-            let next = match host_call.take() {
-                Some(call) => Ok(Exit::Host(call)),
-                None => self.core.run_frames(&mut Hosted {
-                    host: &mut *self.host,
-                    fns: &self.fns,
-                    loan: reborrow::<H>(&mut loan),
-                }),
-            };
-            let err = match next {
-                Ok(Exit::Host(call)) => match self.run_host_call(call, reborrow::<H>(&mut loan)) {
-                    Ok(Flow::Exit(Exit::Host(call))) => {
-                        host_call = Some(call);
-                        continue;
-                    }
-                    Ok(Flow::Exit(exit)) => return Ok(exit),
-                    Ok(Flow::Inline | Flow::Continue) => continue,
-                    Err(err) => err,
-                },
-                Ok(exit) => return Ok(exit),
-                Err(err) => err,
-            };
-            let throw = self.core.take_throw(err);
-            self.catch(throw, entry, floor, reborrow::<H>(&mut loan))?;
-        }
-    }
-
-    /// Runs the host entry the core left its loop for, then finishes the
-    /// native frame.
-    fn run_host_call(&mut self, call: HostCall, loan: Lent<'_, H>) -> VmResult<Flow> {
-        let args = match call {
-            HostCall::Call { args, .. } | HostCall::Cont { args, .. } => args,
-        };
-        let pending = self.core.host_errors.len();
-        self.core.host_depth = self.core.host_depth.saturating_add(1);
-        let result = self.invoke_host(call, loan);
-        self.core.host_depth = self.core.host_depth.saturating_sub(1);
-        let result = result.map_err(|e| self.core.raise_host_error(e));
-        self.core.host_errors.truncate(pending);
-        self.core.finish_native(args, result)
-    }
-
-    fn invoke_host(&mut self, call: HostCall, loan: Lent<'_, H>) -> Result<usize, HostError> {
+    pub(crate) fn invoke_host(&mut self, call: HostCall, loan: Lent<'_, H>) -> Result<usize, HostError> {
         let mut loan = loan;
         match call {
             HostCall::Call { id, data, args } => {
@@ -581,96 +779,10 @@ impl<H: Host> HostedVm<H> {
         }
     }
 
-    /// Delivers an error to the nearest catching frame (`Core::find_catcher`),
-    /// running an `xpcall` handler first.
-    fn catch(
-        &mut self,
-        throw: Throw,
-        entry: ThreadId,
-        floor: usize,
-        loan: Lent<'_, H>,
-    ) -> VmResult<()> {
-        let Some(mut catcher) = self.core.find_catcher(throw, entry, floor)? else {
-            return Ok(());
-        };
-        if let Some(slot) = catcher.catch.handler {
-            catcher.throw = self.run_error_handler(slot as usize, catcher.throw, loan);
-        }
-        self.core.finish_catch(catcher);
-        Ok(())
-    }
-
-    /// C++ `luaD_pcall`'s error-function call: runs the handler at `slot`
-    /// on the stack as it was when the error was raised, with the error's
-    /// C-call count, and maps its failure as C++ does.
-    fn run_error_handler(&mut self, slot: usize, throw: Throw, loan: Lent<'_, H>) -> Throw {
-        let at = self.core.scratch();
-        let result = (|| {
-            self.core
-                .ensure_stack(at.saturating_add(2).saturating_add(MIN_STACK))?;
-            let handler = self.core.get(slot);
-            self.core.set(at, handler);
-            self.core.set(at.saturating_add(1), throw.value);
-            self.core.exec.top = at.saturating_add(2);
-            self.call_value(at, 1, 1, loan)
-        })();
-        match result {
-            Ok(()) => Throw {
-                value: self.core.get(at),
-                kind: ErrorKind::Runtime,
-            },
-            Err(second) => {
-                let second = self.core.take_throw(second);
-                self.core.handler_failed(throw, second)
-            }
-        }
-    }
-
-    // ---- calls from Rust ---------------------------------------------------
-
-    /// C++ `luaD_call` from Rust: calls the value at `func` with the `nargs`
-    /// values above it and runs it to completion. Results are left at
-    /// `func ..`: exactly `nresults` of them, or all of them with `top`
-    /// after the last when `nresults` is `MULTRET`. Each nesting holds one
-    /// `execute` on the Rust stack, bounded by `Limits::max_reentry`.
-    pub(crate) fn call_value(
-        &mut self,
-        func: usize,
-        nargs: usize,
-        nresults: i32,
-        loan: Lent<'_, H>,
-    ) -> VmResult<()> {
-        if self.core.reentry >= self.core.limits.max_reentry {
-            return Err(self.core.runtime_error("C stack overflow"));
-        }
-        self.core.reentry = self.core.reentry.saturating_add(1);
-        let saved_pc = self.core.exec.pc;
-        let result = self.call_value_inner(func, nargs, nresults, loan);
-        self.core.reentry = self.core.reentry.saturating_sub(1);
-        self.core.exec.pc = saved_pc;
-        result
-    }
-
-    fn call_value_inner(
-        &mut self,
-        func: usize,
-        nargs: usize,
-        nresults: i32,
-        loan: Lent<'_, H>,
-    ) -> VmResult<()> {
-        self.core
-            .push_call(func, nargs, nresults, CallMode::Counted)?;
-        self.core.mark_boundary();
-        match self.execute(loan)? {
-            Exit::Returned => Ok(()),
-            _ => Err(self
-                .core
-                .runtime_error("internal error: a thread left a host call")),
-        }
-    }
-
     /// Calls `f(args..)` from Rust with `nresults` results (0 or 1) and
     /// returns the first, restoring `top`.
+    #[cfg(test)]
+    #[inline]
     pub(crate) fn call_function(
         &mut self,
         f: Value,
@@ -678,48 +790,8 @@ impl<H: Host> HostedVm<H> {
         nresults: i32,
         loan: Lent<'_, H>,
     ) -> VmResult<Value> {
-        let saved_top = self.core.exec.top;
-        let at = self.core.scratch();
-        self.core.ensure_stack(
-            at.saturating_add(1)
-                .saturating_add(args.len())
-                .saturating_add(MIN_STACK),
-        )?;
-        self.core.set(at, f);
-        for (i, &v) in args.iter().enumerate() {
-            self.core.set(at.saturating_add(1).saturating_add(i), v);
-        }
-        self.core.exec.top = at.saturating_add(1).saturating_add(args.len());
-        self.call_value(at, args.len(), nresults, loan)?;
-        let result = if nresults > 0 {
-            self.core.get(at)
-        } else {
-            Value::Nil
-        };
-        self.core.exec.top = saved_top;
-        Ok(result)
-    }
-
-    /// Finishes a metamethod step from Rust: makes its call (`call_value`)
-    /// and applies its `Post`.
-    pub(crate) fn meta_now(&mut self, meta: Meta, loan: Lent<'_, H>) -> VmResult<Value> {
-        match meta {
-            Meta::Done(v) => Ok(v),
-            Meta::Call(call) => {
-                let args = call.args.get(..call.nargs).unwrap_or_default();
-                let v = self.call_function(call.f, args, call.nresults, loan)?;
-                self.core.apply_post(call.post, v)
-            }
-        }
-    }
-
-    /// C++ `luaL_tolstring`: `__tostring`, else the default rendering.
-    pub(crate) fn tostring_value(&mut self, value: Value, loan: Lent<'_, H>) -> VmResult<StrId> {
-        let step = self.core.tostring_step(value)?;
-        match self.meta_now(step, loan)? {
-            Value::String(id) => Ok(id),
-            _ => Err(self.core.lib_error("'__tostring' must return a string")),
-        }
+        let mut drv = HostedDriver { vm: self, loan };
+        call_function_dyn(&mut drv, f, args, nresults)
     }
 }
 
@@ -811,93 +883,53 @@ impl<H: Host> HostedCtx<'_, H> {
         )
     }
 
-    /// The slot of the function under the top `nargs` values, in the frame.
-    fn callee(&self, nargs: usize) -> Result<usize, HostError> {
-        self.vm
-            .core
-            .exec
-            .top
-            .checked_sub(nargs)
-            .and_then(|s| s.checked_sub(1))
-            .filter(|&s| s >= self.args.base)
-            .ok_or_else(|| HostError::raw("not enough values on the frame for the call"))
-    }
-
     /// C++ `lua_call`: calls the function under the top `nargs` values and
     /// leaves `nresults` results in their place (all of them with
     /// `nresults < 0`). An error propagates as the host function's.
+    #[inline]
     pub fn call_top(&mut self, nargs: usize, nresults: i32) -> Result<(), HostError> {
-        let func = self.callee(nargs)?;
+        let base = self.args.base;
         let loan = reborrow::<H>(&mut self.loan);
-        self.vm
-            .call_value(func, nargs, nresults, loan)
-            .map_err(|e| self.vm.core.host_err(e))
+        let mut drv = HostedDriver { vm: self.vm, loan };
+        ctx_call_top_dyn(&mut drv, base, nargs, nresults)
     }
 
     /// C++ `lua_pcall` without a handler: `call_top`, but an error is
     /// caught. The error's value is then on top, in place of the function
     /// and its arguments, and its status is returned.
+    #[inline]
     pub fn pcall_top(&mut self, nargs: usize, nresults: i32) -> Result<CallStatus, HostError> {
-        let func = self.callee(nargs)?;
-        let core = &mut self.vm.core;
-        let (depth, saved) = (core.frames_observed().len(), core.saved_calls());
+        let base = self.args.base;
         let loan = reborrow::<H>(&mut self.loan);
-        match self.vm.call_value(func, nargs, nresults, loan) {
-            Ok(()) => Ok(CallStatus::Ok),
-            Err(err) => {
-                let core = &mut self.vm.core;
-                let throw = core.take_throw(err);
-                core.unwind(depth, func, saved);
-                if depth == 0 {
-                    core.request.clear();
-                }
-                core.set(func, throw.value);
-                core.exec.top = func.saturating_add(1);
-                Ok(CallStatus::Error(throw.kind))
-            }
-        }
+        let mut drv = HostedDriver { vm: self.vm, loan };
+        ctx_pcall_top_dyn(&mut drv, base, nargs, nresults)
     }
 
     /// C++ `luaL_tolstring`: pushes the value at `i` rendered as `tostring`
     /// does (`__tostring` honored).
+    #[inline]
     pub fn push_tostring(&mut self, i: isize) -> Result<(), HostError> {
-        let v = self
-            .stack()
-            .slot(i)
-            .map_or(Value::Nil, |s| self.vm.core.get(s));
+        let base = self.args.base;
         let loan = reborrow::<H>(&mut self.loan);
-        let s = self
-            .vm
-            .tostring_value(v, loan)
-            .map_err(|e| self.vm.core.host_err(e))?;
-        self.stack().push(Value::String(s))
+        let mut drv = HostedDriver { vm: self.vm, loan };
+        ctx_push_tostring_dyn(&mut drv, base, i)
     }
 
     /// C++ `lua_getfield`: pushes field `name` of the value at `i`,
     /// `__index` honored.
+    #[inline]
     pub fn push_field(&mut self, i: isize, name: &[u8]) -> Result<(), HostError> {
-        let object = self
-            .stack()
-            .slot(i)
-            .map_or(Value::Nil, |s| self.vm.core.get(s));
+        let base = self.args.base;
         let loan = reborrow::<H>(&mut self.loan);
-        let got = (|| {
-            let key = Value::String(self.vm.core.heap.intern(name)?);
-            let step = self.vm.core.get_table_step(object, key)?;
-            self.vm.meta_now(step, loan)
-        })();
-        let v = got.map_err(|e| self.vm.core.host_err(e))?;
-        self.stack().push(v)
+        let mut drv = HostedDriver { vm: self.vm, loan };
+        ctx_push_field_dyn(&mut drv, base, i, name)
     }
 
     /// C++ `luau_load` with the running thread's globals: pushes the
     /// chunk's main function. Nothing runs.
+    #[inline]
     pub fn push_loaded(&mut self, chunk_name: &[u8], bytecode: &[u8]) -> Result<(), Error> {
-        let globals = self.vm.core.exec.globals;
-        let f = crate::bytecode::load::load(&mut self.vm.core, chunk_name, bytecode, globals)?;
-        let core = &mut self.vm.core;
-        core.push(Value::Function(f))
-            .map_err(|e| core.error_of_err(e))
+        ctx_push_loaded_core(&mut self.vm.core, chunk_name, bytecode)
     }
 
     /// Pushes a function value for host entry `id` with `data`
@@ -911,4 +943,98 @@ impl<H: Host> HostedCtx<'_, H> {
         let f = self.vm.new_host_function(name, id, data)?;
         self.stack().push(Value::Function(f))
     }
+}
+
+#[inline(never)]
+fn ctx_call_top_dyn(
+    drv: &mut dyn VmDriver,
+    base: usize,
+    nargs: usize,
+    nresults: i32,
+) -> Result<(), HostError> {
+    let func = drv.core().callee_slot(base, nargs)?;
+    call_value_dyn(drv, func, nargs, nresults).map_err(|e| drv.core_mut().host_err(e))
+}
+
+#[inline(never)]
+fn ctx_pcall_top_dyn(
+    drv: &mut dyn VmDriver,
+    base: usize,
+    nargs: usize,
+    nresults: i32,
+) -> Result<CallStatus, HostError> {
+    let func = drv.core().callee_slot(base, nargs)?;
+    let (depth, saved) = {
+        let core = drv.core_mut();
+        (core.frames_observed().len(), core.saved_calls())
+    };
+    match call_value_dyn(drv, func, nargs, nresults) {
+        Ok(()) => Ok(CallStatus::Ok),
+        Err(err) => {
+            let core = drv.core_mut();
+            let throw = core.take_throw(err);
+            core.unwind(depth, func, saved);
+            if depth == 0 {
+                core.request.clear();
+            }
+            core.set(func, throw.value);
+            core.exec.top = func.saturating_add(1);
+            Ok(CallStatus::Error(throw.kind))
+        }
+    }
+}
+
+#[inline(never)]
+fn ctx_push_tostring_dyn(
+    drv: &mut dyn VmDriver,
+    base: usize,
+    i: isize,
+) -> Result<(), HostError> {
+    let v = {
+        let core = drv.core_mut();
+        Stack { core, base }
+            .slot(i)
+            .map_or(Value::Nil, |s| core.get(s))
+    };
+    let s = tostring_value_dyn(drv, v).map_err(|e| drv.core_mut().host_err(e))?;
+    let core = drv.core_mut();
+    Stack { core, base }.push(Value::String(s))
+}
+
+#[inline(never)]
+fn ctx_push_field_dyn(
+    drv: &mut dyn VmDriver,
+    base: usize,
+    i: isize,
+    name: &[u8],
+) -> Result<(), HostError> {
+    let object = {
+        let core = drv.core_mut();
+        Stack { core, base }
+            .slot(i)
+            .map_or(Value::Nil, |s| core.get(s))
+    };
+    let got = (|| {
+        let step = {
+            let core = drv.core_mut();
+            let key = Value::String(core.heap.intern(name)?);
+            core.get_table_step(object, key)?
+        };
+        meta_now_dyn(drv, step)
+    })();
+    let v = got.map_err(|e| drv.core_mut().host_err(e))?;
+    let core = drv.core_mut();
+    Stack { core, base }.push(v)
+}
+
+#[inline(never)]
+fn ctx_push_loaded_core(
+    core: &mut Core,
+    chunk_name: &[u8],
+    bytecode: &[u8],
+) -> Result<(), Error> {
+    let globals = core.exec.globals;
+    let f = crate::bytecode::load::load(core, chunk_name, bytecode, globals)?;
+    core.push(Value::Function(f))
+        .map_err(|e| core.error_of_err(e))
 }
