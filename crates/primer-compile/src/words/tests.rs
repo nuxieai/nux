@@ -546,6 +546,45 @@ impl Found {
         }
     }
 
+    fn operation_steps(&mut self, steps: &[syn::OperationStep]) {
+        for step in steps {
+            match step {
+                syn::OperationStep::Let { is, value, .. } => {
+                    self.at(LET, Place::Action);
+                    if let Some(is) = is {
+                        self.at(COLON, Place::Mark);
+                        self.ty(is);
+                    }
+                    self.at(EQUALS, Place::Mark);
+                    self.value(value);
+                }
+                syn::OperationStep::If { condition, then, otherwise, .. } => {
+                    self.at(IF, Place::Action);
+                    self.value(condition);
+                    self.operation_steps(then);
+                    if let Some(otherwise) = otherwise {
+                        self.at(ELSE, Place::Action);
+                        self.operation_steps(&otherwise.steps);
+                    }
+                }
+                syn::OperationStep::Match { subject, cases, .. } => {
+                    self.at(MATCH, Place::Action);
+                    self.value(subject);
+                    for case in cases {
+                        self.at(CASE, Place::Action);
+                        match &case.pattern {
+                            syn::Pattern::Name(_) | syn::Pattern::Text(_) | syn::Pattern::Number(_) | syn::Pattern::Some(_) => {}
+                            syn::Pattern::None => self.at(NONE, Place::Value),
+                            syn::Pattern::Else => self.at(ELSE, Place::Action),
+                        }
+                        self.operation_steps(&case.steps);
+                    }
+                }
+                syn::OperationStep::Expr { value, .. } => self.value(value),
+            }
+        }
+    }
+
     fn nodes(&mut self, nodes: &[syn::Node]) {
         for node in nodes {
             match node {
@@ -836,6 +875,13 @@ impl Found {
                 self.ty(&function.returns);
                 self.at(EQUALS, Place::Mark);
                 self.value(&function.body);
+            }
+            syn::Declaration::Operation(operation) => {
+                self.at(OPERATION, place);
+                self.parameters(&operation.parameters);
+                self.at(COLON, Place::Mark);
+                self.ty(&operation.returns);
+                self.operation_steps(&operation.steps);
             }
             syn::Declaration::Derive(derive) => {
                 self.at(DERIVE, place);

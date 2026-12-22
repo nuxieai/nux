@@ -36,6 +36,7 @@ impl<'a> Checker<'a> {
                 _ => CapabilityOwner::Component(comp),
             },
             Site::Steps(body) => CapabilityOwner::Steps(body),
+            Site::Operation(op) => CapabilityOwner::Operation(op),
             Site::File(file) => match self.current_fact {
                 Some(fact) => CapabilityOwner::Fact(fact),
                 None => CapabilityOwner::File(file),
@@ -418,6 +419,7 @@ impl<'a> Checker<'a> {
                 }
                 CapabilityOwner::Fact(_)
                 | CapabilityOwner::Steps(_)
+                | CapabilityOwner::Operation(_)
                 | CapabilityOwner::File(_) => {}
             }
         }
@@ -471,6 +473,14 @@ impl<'a> Checker<'a> {
                         fact_queue.push(fact_idx);
                     }
                 }
+                CapabilityOwner::Operation(_) => {
+                    if let Some(slot) = reachable_facts.get_mut(fact_idx)
+                        && !*slot
+                    {
+                        *slot = true;
+                        fact_queue.push(fact_idx);
+                    }
+                }
                 CapabilityOwner::File(file_idx) => {
                     if self.files.get(file_idx).is_some_and(|f| !f.is_library() && !f.test_file)
                         && let Some(slot) = reachable_facts.get_mut(fact_idx)
@@ -504,6 +514,9 @@ impl<'a> Checker<'a> {
 
         let mut uses: Vec<CapabilityUse> = Vec::new();
         let mut dynamic_refusals: Vec<(usize, Span, String)> = Vec::new();
+        let op_count = self.operations.len();
+        self.meter.charge(op_count);
+        let mut op_caps: Vec<BTreeSet<String>> = vec![BTreeSet::new(); op_count];
 
         // 5. Production reads of library `resource` declarations from reachable owners.
         for &(owner, use_file, use_span, res_idx) in self.meter.each(&self.resource_reads) {
@@ -520,6 +533,7 @@ impl<'a> Checker<'a> {
                 CapabilityOwner::Steps(body_idx) => {
                     reachable_bodies.get(body_idx).copied().unwrap_or(false)
                 }
+                CapabilityOwner::Operation(_) => true,
                 CapabilityOwner::File(file_idx) => {
                     self.files.get(file_idx).is_some_and(|f| !f.is_library() && !f.test_file)
                 }
@@ -535,6 +549,11 @@ impl<'a> Checker<'a> {
             if let Some(ann) = &res.capability
                 && let Some(cap_id) = ann.static_id()
             {
+                if let CapabilityOwner::Operation(op_idx) = owner
+                    && let Some(bucket) = op_caps.get_mut(op_idx)
+                {
+                    bucket.insert(cap_id.to_owned());
+                }
                 uses.push(CapabilityUse {
                     capability_id: cap_id.to_owned(),
                     file: use_file,
@@ -627,6 +646,60 @@ impl<'a> Checker<'a> {
                 &mut uses,
                 &mut dynamic_refusals,
             );
+        }
+
+        // 7. Exported operations: derive per-operation required capabilities and
+        //    feed them into the program-level capability inventory.
+        for op_idx in self.meter.each(0..op_count) {
+            let Some(op) = self.operations.get(op_idx) else { continue };
+            let op_file = op.file;
+            let mut op_uses: Vec<CapabilityUse> = Vec::new();
+            for (call_span, ext_idx, arguments) in self.meter.each(&op.extern_calls) {
+                self.collect_extern_use(
+                    op_file,
+                    *call_span,
+                    *ext_idx,
+                    arguments,
+                    &mut op_uses,
+                    &mut dynamic_refusals,
+                );
+            }
+            if let Some(bucket) = op_caps.get_mut(op_idx) {
+                for u in self.meter.each(&op_uses) {
+                    bucket.insert(u.capability_id.clone());
+                }
+            }
+            for u in self.meter.each(op_uses) {
+                uses.push(u);
+            }
+        }
+        for op_idx in self.meter.each(0..op_count) {
+            let caps_vec: Vec<String> = match op_caps.get(op_idx) {
+                Some(set) => self.meter.each(set).cloned().collect(),
+                None => Vec::new(),
+            };
+            if caps_vec.len() > primer_plan::MAX_OPERATION_CAPABILITIES
+                && let Some(op) = self.operations.get(op_idx)
+            {
+                let message = format!(
+                    "operation `{}` requires {} distinct capabilities, exceeding the maximum of {}",
+                    op.syntax.name.text,
+                    caps_vec.len(),
+                    primer_plan::MAX_OPERATION_CAPABILITIES
+                );
+                self.refuse(
+                    op.file,
+                    op.syntax.name.span,
+                    ids::OPERATION_DECLARATION,
+                    message,
+                    ids::OPERATION_DECLARATION.remedy(),
+                );
+            }
+            if let Some(op) = self.operations.get_mut(op_idx)
+                && let Some(desc) = op.descriptor.as_mut()
+            {
+                desc.required_capabilities = caps_vec;
+            }
         }
 
         for (file, span, message) in self.meter.each(dynamic_refusals) {

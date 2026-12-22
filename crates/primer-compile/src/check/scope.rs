@@ -45,6 +45,9 @@ pub(super) enum Site {
     /// `let`s, then the file's names, of which they read only sends,
     /// sources, functions, shapes and enums ([`Checker::steps_reach`]).
     Steps(usize),
+    /// The body of an `export operation`, by its position in
+    /// [`Checker::operations`].
+    Operation(usize),
 }
 
 /// What an expression is checked against: where it is, what it may read,
@@ -349,7 +352,7 @@ impl<'a> Cx<'a> {
     pub(super) fn component(&self) -> Option<usize> {
         match self.site {
             Site::Component(component) => Some(component),
-            Site::File(_) | Site::Function(_) | Site::Steps(_) => None,
+            Site::File(_) | Site::Function(_) | Site::Steps(_) | Site::Operation(_) => None,
         }
     }
 
@@ -511,6 +514,7 @@ impl<'a> Checker<'a> {
             Site::Function(function) => self.functions.get(function).map(|info| info.file),
             Site::Component(component) => self.components.get(component).map(|info| info.file),
             Site::Steps(steps) => self.bodies.get(steps).map(|body| body.file),
+            Site::Operation(op) => self.operations.get(op).map(|info| info.file),
         };
         file.unwrap_or_default()
     }

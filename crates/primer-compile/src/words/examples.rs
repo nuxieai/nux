@@ -3632,3 +3632,29 @@ test \"haptic fires on confirm\"
     assets: &[],
     drawings: &[],
 };
+
+/// A program declaring a bounded exported operation (`export operation`).
+pub(super) const EXPORTED_OPERATION: Program = Program {
+    files: &[File {
+        path: "main.pr",
+        text: "\
+shape Greeting
+  label: string
+
+export operation greet(name: string): Greeting
+  let text_label = name
+  Greeting(label=text_label)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+",
+    }],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};

@@ -848,6 +848,9 @@ impl<'p> Emit<'p> {
                 result?;
                 code.end_filter(head, local, &list.ty);
             }
+            Call::BuiltinRound { .. } | Call::BuiltinSum { .. } | Call::BuiltinSortBy { .. } => {
+                return Err(self.fault("operation-only builtin reached client plan emitter"));
+            }
         }
         Ok(())
     }

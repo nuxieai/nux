@@ -106,6 +106,7 @@ mod motion;
 pub(crate) mod meter;
 mod names;
 mod near;
+mod operations;
 mod recording;
 mod router;
 mod rules;
@@ -760,6 +761,9 @@ fn check_once(
         checker.send_steps();
     }
     if !meter.out() {
+        checker.check_operations();
+    }
+    if !meter.out() {
         checker.keyframes_blocks();
     }
     if !meter.out() {
@@ -994,6 +998,7 @@ fn empty_starter_checked(
         targets: targets.iter().map(|t| (*t).to_owned()).collect(), // unmetered: small configured target list
         required_capabilities: Vec::new(),
         used_library_widgets: Vec::new(),
+        compiled_operations: primer_plan::CompiledOperations::default(),
         steps: Vec::new(),
         call_tests: Vec::new(),
         keyframes: Vec::new(),
@@ -1897,7 +1902,11 @@ fn declared_class(declaration: &syn::Declaration) -> Option<Class> {
         syn::Declaration::Style(_) => Class::Style,
         syn::Declaration::Event(_) => Class::Event,
         syn::Declaration::Tag(_) => Class::Tag,
-        syn::Declaration::Theme(_) | syn::Declaration::Font(_) | syn::Declaration::Keyframes(_) | syn::Declaration::Haptic(_) => return None,
+        syn::Declaration::Operation(_)
+        | syn::Declaration::Theme(_)
+        | syn::Declaration::Font(_)
+        | syn::Declaration::Keyframes(_)
+        | syn::Declaration::Haptic(_) => return None,
     })
 }
 
@@ -2484,6 +2493,7 @@ pub(super) enum CapabilityOwner {
     ComponentDerive(usize, usize),
     Fact(usize),
     Steps(usize),
+    Operation(usize),
     File(usize),
 }
 
@@ -2511,6 +2521,7 @@ pub(crate) struct Checker<'a> {
     sends: Vec<SendInfo<'a>>,
     events: Vec<EventInfo<'a>>,
     functions: Vec<FunctionInfo<'a>>,
+    operations: Vec<operations::OperationInfo<'a>>,
     facts: Vec<FactInfo<'a>>,
     fact_order: Vec<usize>,
     components: Vec<ComponentInfo<'a>>,
@@ -3097,6 +3108,7 @@ impl<'a> Checker<'a> {
             sends: Vec::new(),
             events: Vec::new(),
             functions: Vec::new(),
+            operations: Vec::new(),
             facts: Vec::new(),
             fact_order: Vec::new(),
             components: Vec::new(),
@@ -3542,6 +3554,21 @@ impl<'a> Checker<'a> {
                             body: None,
                         });
                         (&function.name, Item::Function(id))
+                    }
+                    syn::Declaration::Operation(operation) => {
+                        let explicitly_exported = source.file.is_declaration_exported(decl_idx);
+                        self.operations.push(operations::OperationInfo {
+                            file,
+                            exported: explicitly_exported,
+                            syntax: operation,
+                            signature: Signature::empty(),
+                            returns: poison(),
+                            mode: primer_plan::OperationMode::Read,
+                            extern_calls: Vec::new(),
+                            descriptor: None,
+                            program: None,
+                        });
+                        continue;
                     }
                     syn::Declaration::Derive(derive) => {
                         self.persist_not_state(file, &derive.persist, ids::PERSIST_DERIVE, &derive.name.text);
@@ -4625,6 +4652,7 @@ impl<'a> Checker<'a> {
         self.shape_entries();
         self.shape_depths();
         self.resolve_library_widgets();
+        self.resolve_operations();
         for resource in self.meter.each(0..self.resources.len()) {
             let Some((file, syntax)) = self.resources.get(resource).map(|info| (info.file, info.syntax)) else {
                 continue;
@@ -5364,7 +5392,10 @@ impl<'a> Checker<'a> {
                 out::Call::Valid { of, .. }
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
-                | out::Call::BuiltinAbs(of) => self.reads_device(component, of, walk),
+                | out::Call::BuiltinAbs(of)
+                | out::Call::BuiltinRound { value: of, .. }
+                | out::Call::BuiltinSum { list: of, .. }
+                | out::Call::BuiltinSortBy { list: of, .. } => self.reads_device(component, of, walk),
                 out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                     self.reads_device(component, list, walk) || self.reads_device(component, body, walk)
                 }
@@ -5706,7 +5737,10 @@ impl<'a> Checker<'a> {
                 out::Call::Valid { of, .. }
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
-                | out::Call::BuiltinAbs(of) => self.outside_read(component, of, walk),
+                | out::Call::BuiltinAbs(of)
+                | out::Call::BuiltinRound { value: of, .. }
+                | out::Call::BuiltinSum { list: of, .. }
+                | out::Call::BuiltinSortBy { list: of, .. } => self.outside_read(component, of, walk),
                 out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                     let first = self.outside_read(component, list, walk);
                     if first.found() { first } else { self.outside_read(component, body, walk) }
@@ -5880,7 +5914,10 @@ impl<'a> Checker<'a> {
                 | out::Call::Valid { of, .. }
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
-                | out::Call::BuiltinAbs(of) => self.phone_read(component, of, walk),
+                | out::Call::BuiltinAbs(of)
+                | out::Call::BuiltinRound { value: of, .. }
+                | out::Call::BuiltinSum { list: of, .. }
+                | out::Call::BuiltinSortBy { list: of, .. } => self.phone_read(component, of, walk),
                 out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                     self.phone_read(component, list, walk).or_else(|| self.phone_read(component, body, walk))
                 }
@@ -7321,6 +7358,22 @@ impl<'a> Checker<'a> {
             targets: self.targets,
             required_capabilities: self.required_capabilities,
             used_library_widgets: meter.each(self.used_library_widgets).collect(),
+            compiled_operations: {
+                let mut op_pairs: Vec<(primer_plan::OperationDescriptor, primer_plan::OperationProgram)> = Vec::new();
+                for info in meter.each(self.operations) {
+                    if let (Some(desc), Some(prog)) = (info.descriptor, info.program) {
+                        op_pairs.push((desc, prog));
+                    }
+                }
+                op_pairs.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name)); // unmetered: at most MAX_OPERATIONS_PER_BUNDLE
+                let mut descriptors = Vec::new();
+                let mut programs = Vec::new();
+                for (desc, prog) in meter.each(op_pairs) {
+                    descriptors.push(desc);
+                    programs.push(prog);
+                }
+                primer_plan::CompiledOperations { descriptors, programs }
+            },
             steps: self.bodies.into_iter().filter_map(|body| body.checked.map(std::rc::Rc::unwrap_or_clone)).collect(), // unmetered: one for each send with steps, each charged as it was checked
             call_tests: self.call_tests,
             keyframes: self.keyframes.into_iter().filter_map(|info| info.checked).collect(), // unmetered: one for each block, each charged as it was checked

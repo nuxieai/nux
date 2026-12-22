@@ -328,6 +328,7 @@ fn declared_name(declaration: &Declaration) -> &str {
         Declaration::Resource(declared) => &declared.name.text,
         Declaration::Send(declared) => &declared.name.text,
         Declaration::Function(declared) => &declared.name.text,
+        Declaration::Operation(declared) => &declared.name.text,
         Declaration::Derive(declared) => &declared.name.text,
         Declaration::Style(declared) => &declared.name.text,
         Declaration::Event(declared) => &declared.name.text,

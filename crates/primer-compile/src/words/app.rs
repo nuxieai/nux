@@ -68,6 +68,10 @@ pub(crate) const BUILTIN_LENGTH: &str = "length";
 pub(crate) const BUILTIN_ABS: &str = "abs";
 pub(crate) const BUILTIN_MAP: &str = "map";
 pub(crate) const BUILTIN_FILTER: &str = "filter";
+/// Pure operation-only expression helpers lowered directly to bounded operation IR.
+pub(crate) const BUILTIN_ROUND: &str = "round";
+pub(crate) const BUILTIN_SUM: &str = "sum";
+pub(crate) const BUILTIN_SORT_BY: &str = "sort_by";
 
 /// Whether `name` is a valid `hatch="..."` identifier slug (`[a-z][a-z0-9_-]*`).
 pub(crate) fn is_valid_hatch_name(name: &str) -> bool {

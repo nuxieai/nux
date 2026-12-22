@@ -114,6 +114,10 @@ pub(crate) const PLAN_FILE: &str = "plan.bin";
 pub(crate) const DRAWN_FOLDER: &str = "sha256";
 /// The name of the manifest in `<out>`.
 pub(crate) const MANIFEST_FILE: &str = "manifest.json";
+/// The compiled bounded operations bundle file in `<out>` (emitted when operations are declared).
+pub(crate) const OPERATIONS_FILE: &str = "operations.json";
+/// The generated Markdown skill guide in `<out>` (emitted when operations are declared).
+pub(crate) const SKILL_FILE: &str = "SKILL.md";
 /// The opt-in folder of `<out>` holding compiled recordings (never shipped).
 pub(crate) const RECORDINGS_FOLDER: &str = "recordings";
 /// The opt-in folder of `<out>` holding AOT web DOM build artifacts.
@@ -873,6 +877,14 @@ fn validate_signed_dir_targets(
         nux_bundle_verify::validate_directory_write_target(out, &web_file.key)
             .map_err(|error| not_written(&on_disk(out, &web_file.key), &error.to_string()))?;
     }
+    if publication.operations.is_some() {
+        nux_bundle_verify::validate_directory_write_target(out, OPERATIONS_FILE)
+            .map_err(|error| not_written(&on_disk(out, OPERATIONS_FILE), &error.to_string()))?;
+    }
+    if publication.generated_skill_md.is_some() {
+        nux_bundle_verify::validate_directory_write_target(out, SKILL_FILE)
+            .map_err(|error| not_written(&on_disk(out, SKILL_FILE), &error.to_string()))?;
+    }
     nux_bundle_verify::validate_directory_write_target(out, MANIFEST_FILE)
         .map_err(|error| not_written(&on_disk(out, MANIFEST_FILE), &error.to_string()))?;
     nux_bundle_verify::validate_directory_write_target(out, "signature.json")
@@ -966,6 +978,12 @@ fn write(
     }
     for web_file in web_dom_files {
         put(&web_file.key, &web_file.file.bytes)?;
+    }
+    if let Some(ops) = &publication.operations {
+        put(OPERATIONS_FILE, &ops.bytes)?;
+    }
+    if let Some(skill) = &publication.generated_skill_md {
+        put(SKILL_FILE, &skill.bytes)?;
     }
     put(MANIFEST_FILE, manifest.as_bytes())
 }
@@ -1114,6 +1132,12 @@ fn write_archive_out(
     }
     for web_file in web_dom_files {
         owned.push((web_file.key.clone(), web_file.file.bytes.clone()));
+    }
+    if let Some(ops) = &publication.operations {
+        owned.push((OPERATIONS_FILE.to_owned(), ops.bytes.clone()));
+    }
+    if let Some(skill) = &publication.generated_skill_md {
+        owned.push((SKILL_FILE.to_owned(), skill.bytes.clone()));
     }
     let refs: Vec<(&str, &[u8])> = owned.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
     let archive_bytes = nux_bundle_verify::write_archive(&refs)

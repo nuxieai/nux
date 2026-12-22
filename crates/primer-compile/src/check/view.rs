@@ -7152,7 +7152,15 @@ impl<'a> Checker<'a> {
                 ) => return report("what a send or a resource is doing"),
                 Kind::Call(Call::Since(_)) => return report("how long ago something was"),
                 Kind::Call(Call::Env(_)) => return report("the environment"),
-                Kind::Call(Call::Valid { of, .. } | Call::Problem { of, .. } | Call::BuiltinLength(of) | Call::BuiltinAbs(of)) => work.push((of, outer_span)),
+                Kind::Call(
+                    Call::Valid { of, .. }
+                    | Call::Problem { of, .. }
+                    | Call::BuiltinLength(of)
+                    | Call::BuiltinAbs(of)
+                    | Call::BuiltinRound { value: of, .. }
+                    | Call::BuiltinSum { list: of, .. }
+                    | Call::BuiltinSortBy { list: of, .. },
+                ) => work.push((of, outer_span)),
                 Kind::Call(Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. }) => {
                     work.push((body, outer_span));
                     work.push((list, outer_span));

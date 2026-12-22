@@ -1332,7 +1332,11 @@ impl Walk<'_> {
                 }
             }
             Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_) | Call::Env(_) => {}
-            Call::BuiltinLength(of) | Call::BuiltinAbs(of) => self.expr(at, of),
+            Call::BuiltinLength(of)
+            | Call::BuiltinAbs(of)
+            | Call::BuiltinRound { value: of, .. }
+            | Call::BuiltinSum { list: of, .. }
+            | Call::BuiltinSortBy { list: of, .. } => self.expr(at, of),
             Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
                 self.expr(at, list);
                 self.expr(at, body);
@@ -1382,13 +1386,6 @@ impl Walk<'_> {
                     self.found.push(format!("{at}: `problem` of a {:?} gives {ty:?}", of.ty));
                 }
                 self.expr(at, of);
-            }
-            Call::BuiltinLength(arg) | Call::BuiltinAbs(arg) => {
-                self.expr(at, arg);
-            }
-            Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
-                self.expr(at, list);
-                self.expr(at, body);
             }
             Call::Function { function, arguments } => {
                 let Some(declared) = self.program.functions.get(function.0) else {
@@ -1491,7 +1488,13 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
                     left.extend(arguments.iter().map(|argument| &argument.value));
                 }
                 Call::Shape { shape: _, fields } => left.extend(fields),
-                Call::Valid { shape: _, of } | Call::Problem { shape: _, field: _, of } | Call::BuiltinLength(of) | Call::BuiltinAbs(of) => left.push(of),
+                Call::Valid { shape: _, of }
+                | Call::Problem { shape: _, field: _, of }
+                | Call::BuiltinLength(of)
+                | Call::BuiltinAbs(of)
+                | Call::BuiltinRound { value: of, .. }
+                | Call::BuiltinSum { list: of, .. }
+                | Call::BuiltinSortBy { list: of, .. } => left.push(of),
                 Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
                     left.push(list);
                     left.push(body);
@@ -1505,11 +1508,6 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
                 }
                 Call::Router(RouterCall::Top { router } | RouterCall::Depth { router }) => left.push(router),
                 Call::Router(RouterCall::Query { entry, .. }) => left.push(entry),
-                Call::BuiltinLength(arg) | Call::BuiltinAbs(arg) => left.push(arg),
-                Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
-                    left.push(list);
-                    left.push(body);
-                }
                 Call::Router(RouterCall::New)
                 | Call::Pending(_)
                 | Call::Failed(_)
@@ -1818,6 +1816,9 @@ impl Shower<'_> {
             ExprKind::Call(Call::BuiltinAbs(of)) => format!("abs({})", self.expr(of)),
             ExprKind::Call(Call::BuiltinMap { list, body, .. }) => format!("map({}, {})", self.expr(list), self.expr(body)),
             ExprKind::Call(Call::BuiltinFilter { list, body, .. }) => format!("filter({}, {})", self.expr(list), self.expr(body)),
+            ExprKind::Call(Call::BuiltinRound { value, digits }) => format!("round({}, {digits:?})", self.expr(value)),
+            ExprKind::Call(Call::BuiltinSum { list, field }) => format!("sum({}, {field:?})", self.expr(list)),
+            ExprKind::Call(Call::BuiltinSortBy { list, field, desc }) => format!("sort_by({}, {field:?}, {desc})", self.expr(list)),
             ExprKind::Call(Call::Since(of)) => format!("since({})", self.expr(of)),
             ExprKind::Call(Call::Valid { of, .. }) => format!("valid({})", self.expr(of)),
             ExprKind::Call(Call::Problem { of, .. }) => format!("problem({})", self.expr(of)),
@@ -1835,10 +1836,6 @@ impl Shower<'_> {
                 RouterCall::Depth { router } => format!("depth({})", self.expr(router)),
                 RouterCall::Query { entry, name } => format!("query({}, {name:?})", self.expr(entry)),
             },
-            ExprKind::Call(Call::BuiltinLength(arg)) => format!("length({})", self.expr(arg)),
-            ExprKind::Call(Call::BuiltinAbs(arg)) => format!("abs({})", self.expr(arg)),
-            ExprKind::Call(Call::BuiltinMap { list, body, .. }) => format!("map({}, {})", self.expr(list), self.expr(body)),
-            ExprKind::Call(Call::BuiltinFilter { list, body, .. }) => format!("filter({}, {})", self.expr(list), self.expr(body)),
             ExprKind::Not(inner) => format!("not {}", self.expr(inner)),
             ExprKind::Negative(inner) => format!("-{}", self.expr(inner)),
             ExprKind::As(inner) => format!("as({})", self.expr(inner)),

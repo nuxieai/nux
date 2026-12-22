@@ -1680,7 +1680,10 @@ impl<'a> Checker<'a> {
                     | Call::Valid { of, .. }
                     | Call::Problem { of, .. }
                     | Call::BuiltinLength(of)
-                    | Call::BuiltinAbs(of),
+                    | Call::BuiltinAbs(of)
+                    | Call::BuiltinRound { value: of, .. }
+                    | Call::BuiltinSum { list: of, .. }
+                    | Call::BuiltinSortBy { list: of, .. },
                 ) => pending.push(of),
                 ExprKind::Call(Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. }) => {
                     pending.push(list);
@@ -4564,6 +4567,7 @@ fn declared_word(declaration: &syn::Declaration) -> &'static str {
         syn::Declaration::Resource(_) => words::RESOURCE,
         syn::Declaration::Send(_) => words::SEND,
         syn::Declaration::Function(_) => words::FN,
+        syn::Declaration::Operation(_) => words::OPERATION,
         syn::Declaration::Derive(_) => words::DERIVE,
         syn::Declaration::Style(_) => words::STYLE,
         syn::Declaration::Theme(_) => words::THEME,

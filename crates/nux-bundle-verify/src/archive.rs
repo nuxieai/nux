@@ -920,6 +920,32 @@ fn verify_manifest_files_inner(
         count = count.saturating_add(1);
     }
 
+    for extra_file in manifest
+        .operations
+        .iter()
+        .chain(manifest.generated_skill_md.iter())
+    {
+        if verified_keys.insert(extra_file.key.clone(), 0).is_none() {
+            let bytes = load_bounded_entry(
+                &extra_file.key,
+                &extra_file.key,
+                extra_file.size_bytes,
+                size_policy.max_file_bytes,
+                &mut load,
+            )?;
+            verify_file_bytes(
+                &extra_file.key,
+                &extra_file.sha256,
+                extra_file.size_bytes,
+                &bytes,
+            )?;
+            if let Some(files) = collected.as_deref_mut() {
+                files.insert(extra_file.key.clone(), bytes);
+            }
+        }
+        count = count.saturating_add(1);
+    }
+
     Ok((count, verified_keys))
 }
 

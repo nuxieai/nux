@@ -566,7 +566,7 @@ impl<'a> Checker<'a> {
 
     /// Refuses what is written here with `kind` and the remedy of this
     /// place, and stands in for it.
-    fn refused_with(&mut self, cx: &Cx<'a>, span: Span, kind: Kind, message: String, fix: Remedy) -> Expr {
+    pub(super) fn refused_with(&mut self, cx: &Cx<'a>, span: Span, kind: Kind, message: String, fix: Remedy) -> Expr {
         self.refuse(cx.file(), span, kind, message, fix);
         super::poisoned(span)
     }
@@ -1056,6 +1056,10 @@ impl<'a> Checker<'a> {
                     self.steps_reach(cx, span, &format!("`{name}`, which asks where the person is,"));
                     return super::poisoned(span);
                 }
+                ValueWord::Here if matches!(cx.site(), Site::Operation(_)) => {
+                    let message = format!("`{name}` is not available inside an `export operation`");
+                    return self.refused_with(cx, span, ids::OPERATION_BODY, message, ids::OPERATION_BODY.remedy());
+                }
                 ValueWord::Here => return read(Ty::Boolean, Read::Here),
                 ValueWord::Since => (
                     format!("`{name}` is called with a moment or a fact, and is not read alone: `{name}(last_seen)`"),
@@ -1448,7 +1452,7 @@ impl<'a> Checker<'a> {
 
     /// What a field or an index is read of: `field` is the field's name,
     /// for a field.
-    fn part(&mut self, cx: &mut Cx<'a>, of: &'a syn::Expr, field: Option<&'a str>) -> Expr {
+    pub(super) fn part(&mut self, cx: &mut Cx<'a>, of: &'a syn::Expr, field: Option<&'a str>) -> Expr {
         match &of.kind {
             syn::ExprKind::Name(name) => self.read_name(cx, of.span, name, None, field),
             _ => self.expr(cx, of, None),
@@ -1847,6 +1851,10 @@ impl<'a> Checker<'a> {
                     self.steps_reach(cx, span, &format!("`{text}`, which reads the person's clock,"));
                     return super::poisoned(span);
                 }
+                ValueWord::Since if matches!(cx.site(), Site::Operation(_)) => {
+                    let message = format!("`{text}` is not available inside an `export operation`");
+                    return self.refused_with(cx, span, ids::OPERATION_BODY, message, ids::OPERATION_BODY.remedy());
+                }
                 ValueWord::Since => return self.since(cx, span, arguments),
                 word if word.is_request() => (
                     format!("`{text}` is {}: it is a line of an action, and gives no value", word.what()),
@@ -1893,6 +1901,17 @@ impl<'a> Checker<'a> {
             {
                 self.app_builtin_call(cx, span, text, arguments)
             }
+            Found::Nothing
+                if matches!(cx.site(), Site::Operation(_))
+                    && matches!(
+                        text,
+                        words::app::BUILTIN_ROUND
+                            | words::app::BUILTIN_SUM
+                            | words::app::BUILTIN_SORT_BY
+                    ) =>
+            {
+                self.operation_builtin_call(cx, span, text, arguments)
+            }
             Found::Nothing if text == words::CALC => {
                 let message = format!("`{text}()` is a length of the look, written in quotes as the whole of a length's value in a style or on a tag: logic cannot read it");
                 self.refused_with(cx, span, ids::ENV_IN_LOGIC, message, ids::ENV_IN_LOGIC.remedy())
@@ -1925,6 +1944,11 @@ impl<'a> Checker<'a> {
     /// ([`Self::source_handed_more`]); then a name of a kind no such call
     /// takes ([`Self::call_role`]).
     pub(super) fn call_verdict(&self, cx: &Cx<'a>, span: Span, named: Span, name: &str, found: Found, arguments: &'a [syn::Argument]) -> Verdict {
+        if matches!(cx.site(), Site::Operation(_))
+            && let Some(said) = self.operation_call_said(span, name, found)
+        {
+            return Verdict::Refused(said);
+        }
         if matches!(cx.site(), Site::Steps(_)) {
             if let Some((at, send, ty)) = &cx.answering
                 && *at == span
@@ -2666,7 +2690,15 @@ impl<'a> Checker<'a> {
                         work.push((field, outer_span));
                     }
                 }
-                ExprKind::Call(Call::Valid { of, .. } | Call::Problem { of, .. } | Call::BuiltinLength(of) | Call::BuiltinAbs(of)) => work.push((of, outer_span)),
+                ExprKind::Call(
+                    Call::Valid { of, .. }
+                    | Call::Problem { of, .. }
+                    | Call::BuiltinLength(of)
+                    | Call::BuiltinAbs(of)
+                    | Call::BuiltinRound { value: of, .. }
+                    | Call::BuiltinSum { list: of, .. }
+                    | Call::BuiltinSortBy { list: of, .. },
+                ) => work.push((of, outer_span)),
                 ExprKind::Call(Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. }) => {
                     work.push((body, outer_span));
                     work.push((list, outer_span));
@@ -5127,6 +5159,9 @@ pub(super) fn origin(kind: &ExprKind) -> Origin {
             Call::BuiltinAbs(_) => Origin::Never,
             Call::BuiltinMap { list: _, item_id: _, body: _ } => Origin::May,
             Call::BuiltinFilter { list: _, item_id: _, body: _ } => Origin::May,
+            Call::BuiltinRound { value: _, digits: _ } => Origin::Never,
+            Call::BuiltinSum { list: _, field: _ } => Origin::Never,
+            Call::BuiltinSortBy { list: _, field: _, desc: _ } => Origin::May,
         },
         // Refused already: it stands for nothing, and is not refused twice.
         ExprKind::Refused => Origin::May,

@@ -47,6 +47,9 @@ pub(crate) const SOURCE: &str = "source";
 
 pub(crate) const FN: &str = "fn";
 
+/// `export operation summarize(id: string): Summary`: a bounded exported operation.
+pub(crate) const OPERATION: &str = "operation";
+
 pub(crate) const DERIVE: &str = "derive";
 
 /// `style Card`: a reused look, which an element takes with [`CLASS`].
@@ -125,6 +128,12 @@ pub(crate) const WORDS: &[Word] = &[
     word(SEND, Place::Top, "Declares a call a host performs: `send server log(name: string, props?)`; a call hands `props` a shape. A `: Type` after it is its answer.", HOST),
     word(SOURCE, Place::Top, "Declares what a host answers: `source server check(code): Answer`; a read hands `code` a shape. Leave `: Answer` out and each read writes it.", HOST),
     word(FN, Place::Top, "Declares a function: its parameters and type, then `=` and the value it works out.", STREAK),
+    word(
+        OPERATION,
+        Place::Top,
+        "Declares a bounded exported operation: `export operation summarize(id: string): Summary`.",
+        EXPORTED_OPERATION,
+    ),
     word(DERIVE, Place::Top, "Declares a value worked out from others, which any component of the file can read and nothing writes.", STREAK),
     word(STYLE, Place::Top, "Declares a look an element takes with `class=`: style properties beneath it, as in CSS, such as `padding=16`.", PLANS),
     word(THEME, Place::Top, "Declares the colors, one token a line, `ink = #hex` or `ink = \"light-dark(#hex, #hex)\"`, written in quotes where a color goes: `color=\"ink\"`.", PLANS),

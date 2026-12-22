@@ -943,6 +943,10 @@ impl<'a> Checker<'a> {
                 let name = self.functions.get(function).map_or("", |info| info.syntax.name.text.as_str());
                 format!("a parameter of `{name}`")
             }
+            What::Receives(Site::Operation(op)) => {
+                let name = self.operations.get(op).map_or("", |info| info.syntax.name.text.as_str());
+                format!("a parameter of operation `{name}`")
+            }
             What::Receives(_) => "a value this action receives".to_string(),
             What::Member(component, member) => {
                 let owner = self.components.get(component).map_or("", |info| info.syntax.name.text.as_str());
@@ -961,6 +965,7 @@ impl<'a> Checker<'a> {
             What::Row(false) => format!("the item of this `{}`", words::FOR),
             What::Row(true) => format!("the index of this `{}`", words::FOR),
             What::Let(Site::Steps(_)) => "a value of the steps".to_string(),
+            What::Let(Site::Operation(_)) => "a local of this operation".to_string(),
             What::Let(_) => format!("a `{}` of this action", words::LET),
         }
     }
@@ -1356,7 +1361,11 @@ pub(super) fn declared_name(declaration: &syn::Declaration) -> Option<&syn::Name
         syn::Declaration::Style(style) => &style.name,
         syn::Declaration::Event(event) => &event.name,
         syn::Declaration::Tag(tag) => &tag.name,
-        syn::Declaration::Theme(_) | syn::Declaration::Font(_) | syn::Declaration::Keyframes(_) | syn::Declaration::Haptic(_) => return None,
+        syn::Declaration::Operation(_)
+        | syn::Declaration::Theme(_)
+        | syn::Declaration::Font(_)
+        | syn::Declaration::Keyframes(_)
+        | syn::Declaration::Haptic(_) => return None,
     })
 }
 
@@ -1375,7 +1384,7 @@ mod tests {
     use super::*;
 
     /// The checker's sources, each by its file's name.
-    const CHECK: [(&str, &str); 29] = [
+    const CHECK: [(&str, &str); 30] = [
         ("animator.rs", include_str!("animator.rs")),
         ("capabilities.rs", include_str!("capabilities.rs")),
         ("expected.rs", include_str!("expected.rs")),
@@ -1393,6 +1402,7 @@ mod tests {
         ("mod.rs", include_str!("mod.rs")),
         ("names.rs", include_str!("names.rs")),
         ("near.rs", include_str!("near.rs")),
+        ("operations.rs", include_str!("operations.rs")),
         ("recording.rs", include_str!("recording.rs")),
         ("router.rs", include_str!("router.rs")),
         ("rules.rs", include_str!("rules.rs")),

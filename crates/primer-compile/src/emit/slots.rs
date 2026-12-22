@@ -883,7 +883,10 @@ fn charge_expr_clone(meter: &Meter, root: &Expr) -> bool {
                 | Call::Valid { of, .. }
                 | Call::Problem { of, .. }
                 | Call::BuiltinLength(of)
-                | Call::BuiltinAbs(of) => {
+                | Call::BuiltinAbs(of)
+                | Call::BuiltinRound { value: of, .. }
+                | Call::BuiltinSum { list: of, .. }
+                | Call::BuiltinSortBy { list: of, .. } => {
                     stack.push(of);
                 }
                 Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
@@ -2516,7 +2519,10 @@ impl<'a> Capture<'a> {
                 | Call::Valid { of, .. }
                 | Call::Problem { of, .. }
                 | Call::BuiltinLength(of)
-                | Call::BuiltinAbs(of) => self.rewrite_expr(of),
+                | Call::BuiltinAbs(of)
+                | Call::BuiltinRound { value: of, .. }
+                | Call::BuiltinSum { list: of, .. }
+                | Call::BuiltinSortBy { list: of, .. } => self.rewrite_expr(of),
                 Call::BuiltinMap { list, item_id, body } | Call::BuiltinFilter { list, item_id, body } => {
                     let c1 = self.rewrite_expr(list);
                     let bound = self.bound_matched.insert(*item_id);
