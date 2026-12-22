@@ -1066,11 +1066,17 @@ fn mark_json(files: &[File], mark: &Mark) -> String {
     )
 }
 
+fn targets_json(targets: &[&str]) -> String {
+    let items: Vec<String> = targets.iter().map(|target| json_string(target)).collect();
+    format!("[{}]", items.join(","))
+}
+
 fn warning_json(kind: &warnings::Kind) -> String {
     // The quiet program is checked beside the same files as the warned one.
     let assets = assets_json(kind.warned.assets);
+    let targets = targets_json(kind.warned.targets);
     format!(
-        "{{\"kind\":{},\"id\":{},\"rule\":{},\"fix\":{},\"warned\":{{\"root\":{},\"files\":{},\"assets\":{assets},\"at\":{}}},\"quiet\":{{\"root\":{},\"files\":{},\"assets\":{assets}}}}}",
+        "{{\"kind\":{},\"id\":{},\"rule\":{},\"fix\":{},\"warned\":{{\"root\":{},\"files\":{},\"assets\":{assets},\"targets\":{targets},\"at\":{}}},\"quiet\":{{\"root\":{},\"files\":{},\"assets\":{assets},\"targets\":{targets}}}}}",
         json_string(warnings::WORD),
         json_string(kind.id),
         json_string(kind.rule),

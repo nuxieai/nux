@@ -1576,3 +1576,108 @@ component Home
     let numeric_count = web_only.iter().filter(|w| w.message.contains("`font-variant-numeric`")).count();
     assert_eq!(numeric_count, 1, "expected exactly 1 font-variant-numeric warning: {web_only:#?}");
 }
+
+#[test]
+fn target_web_only_respects_disabled_reachability_and_preserves_conditional_class_warnings() {
+    // 1. Unreachable :disabled inset shadow on disabled=false produces zero warnings;
+    //    disabled=true warns specifically on the :disabled line (line 8), not the base line (line 6).
+    let make_disabled_src = |base_shadow: &str, disabled_expr: &str| {
+        format!(
+            "\
+routes nav
+  home \"/\"
+event client started()
+style Card
+  box-shadow=\"{base_shadow}\"
+  :disabled
+    box-shadow=\"inset 0 1 2 #00000040\"
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state blocked = false
+  view
+    column
+      button class=Card disabled={disabled_expr} press=close
+        text \"Go\"
+"
+        )
+    };
+    let native = CheckOptions { targets: &["ios:apple_app_store"], ..CheckOptions::default() };
+
+    let off_src = make_disabled_src("0 2 6 #00000030", "false");
+    let off_files = [("main.pr", off_src.as_str())];
+    let off_prog = check_with_options(&off_files, native, "main").unwrap();
+    let (res, off_w) = emit_with_warnings(&off_prog, &off_files, &HEADER);
+    res.unwrap();
+    assert!(
+        off_w.warnings.iter().all(|w| w.id != "target.web_only"),
+        "disabled=false must not warn on unreachable :disabled inset shadow: {off_w:#?}"
+    );
+
+    let on_src = make_disabled_src("0 2 6 #00000030", "true");
+    let on_files = [("main.pr", on_src.as_str())];
+    let on_prog = check_with_options(&on_files, native, "main").unwrap();
+    let (res, on_w) = emit_with_warnings(&on_prog, &on_files, &HEADER);
+    res.unwrap();
+    let on_web: Vec<&Warning> = on_w.warnings.iter().filter(|w| w.id == "target.web_only").collect();
+    assert_eq!(on_web.len(), 1, "disabled=true must warn once: {on_web:#?}");
+    assert_eq!(on_web[0].at.start.line, 7, "warning must point at :disabled shadow line (7), not base line (5): {on_web:#?}");
+
+    let dyn_src = make_disabled_src("none", "blocked");
+    let dyn_files = [("main.pr", dyn_src.as_str())];
+    let dyn_prog = check_with_options(&dyn_files, native, "main").unwrap();
+    let (res, dyn_w) = emit_with_warnings(&dyn_prog, &dyn_files, &HEADER);
+    res.unwrap();
+    let dyn_web: Vec<&Warning> = dyn_w.warnings.iter().filter(|w| w.id == "target.web_only").collect();
+    assert_eq!(dyn_web.len(), 1, "dynamic disabled= must warn on reachable :disabled inset shadow: {dyn_web:#?}");
+    assert_eq!(dyn_web[0].at.start.line, 7, "warning must point at :disabled shadow line (7): {dyn_web:#?}");
+
+    // 2. Conditional class= with both inset box-shadow and font-variant-numeric reports both features.
+    let cond_src = "\
+routes nav
+  home \"/\"
+event client started()
+style Rich
+  box-shadow=\"inset 0 1 2 #00000040\"
+  font-variant-numeric=\"tabular-nums\"
+style Plain
+  opacity=1
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=leave)
+component Home
+  props
+    close: action
+  state rich = true
+  view
+    column
+      text \"42\" class=(rich ? Rich : Plain)
+      button press=close
+        text \"Close\"
+";
+    let cond_files = [("main.pr", cond_src)];
+    let cond_prog = check_with_options(&cond_files, native, "main").unwrap();
+    let (res, cond_w) = emit_with_warnings(&cond_prog, &cond_files, &HEADER);
+    res.unwrap();
+    let cond_web: Vec<&Warning> = cond_w.warnings.iter().filter(|w| w.id == "target.web_only").collect();
+    assert_eq!(cond_web.len(), 1, "conditional class fallback combines distinct features: {cond_web:#?}");
+    assert!(cond_web[0].message.contains("`box-shadow` with `inset`"), "{cond_web:#?}");
+    assert!(cond_web[0].message.contains("`font-variant-numeric`"), "{cond_web:#?}");
+}
